@@ -27,11 +27,74 @@ fn short_ver(v: Option<&str>) -> String {
     }
 }
 
-fn flight_target(flight: &Value) -> Option<(String, String)> {
+fn escape_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+struct FlightInfo {
+    id: String,
+    host: String,
+    unit: String,
+    build: String,
+    platform: String,
+}
+
+fn flight_info(flight: &Value) -> Option<FlightInfo> {
     let order = &flight["signed"]["order"];
     let host = order["host"].as_str()?;
     let unit = order["unit"].as_str()?;
-    Some((host.to_owned(), unit.to_owned()))
+    Some(FlightInfo {
+        id: order["id"].as_str().unwrap_or_default().to_owned(),
+        host: host.to_owned(),
+        unit: unit.to_owned(),
+        build: order["build"].as_str().unwrap_or_default().to_owned(),
+        platform: flight["platform"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
+struct AskInfo {
+    unit: String,
+    version: String,
+    forced: bool,
+    builds: Map<String, String>,
+    signed_host: Option<String>,
+    signed_build: Option<String>,
+}
+
+fn ask_info(roll: &Value) -> Option<AskInfo> {
+    let unit = roll["unit"].as_str()?.to_owned();
+    let version = roll["version"].as_str().unwrap_or_default().to_owned();
+    let forced = !roll["force"].is_null();
+    let mut builds = Map::new();
+    if let Some(map) = roll["builds"].as_object() {
+        for (plat, bid) in map {
+            if let Some(bid) = bid.as_str() {
+                builds.insert(plat.clone(), bid.to_owned());
+            }
+        }
+    }
+    let order = &roll["signed"]["order"];
+    let signed_host = order["host"].as_str().map(str::to_owned);
+    let signed_build = order["build"].as_str().map(str::to_owned);
+    Some(AskInfo {
+        unit,
+        version,
+        forced,
+        builds,
+        signed_host,
+        signed_build,
+    })
 }
 
 fn restart_unfinished(v: &Value) -> bool {
@@ -64,15 +127,56 @@ fn restart_state_label(v: &Value) -> &'static str {
     "pending"
 }
 
-fn host_has_unit(known: &Map<String, Set<String>>, host: &str, unit: &str) -> bool {
-    known.get(host).is_some_and(|units| units.contains(unit))
-}
-
 fn object_keys(v: &Value) -> Set<String> {
     let Some(map) = v.as_object() else {
         return Set::new();
     };
     map.keys().cloned().collect()
+}
+
+fn copy_meta(
+    units: &mut Map<String, String>,
+    plats: &mut Map<String, String>,
+    src: &str,
+    dst: &str,
+) -> bool {
+    let mut changed = false;
+    if !units.contains_key(dst)
+        && let Some(u) = units.get(src).cloned()
+    {
+        units.insert(dst.to_owned(), u);
+        changed = true;
+    }
+    if !plats.contains_key(dst)
+        && let Some(p) = plats.get(src).cloned()
+    {
+        plats.insert(dst.to_owned(), p);
+        changed = true;
+    }
+    changed
+}
+
+fn insert_if_absent(map: &mut Map<String, String>, k: &str, v: &str) {
+    if !map.contains_key(k) {
+        map.insert(k.to_owned(), v.to_owned());
+    }
+}
+
+fn find_signed_host(asks: &[AskInfo], unit: &str, ver: &str) -> Option<String> {
+    let mut fallback = None;
+    for ask in asks {
+        if ask.unit != unit {
+            continue;
+        }
+        let Some(host) = &ask.signed_host else {
+            continue;
+        };
+        if ask.version == ver {
+            return Some(host.clone());
+        }
+        fallback.get_or_insert_with(|| host.clone());
+    }
+    fallback
 }
 
 fn row6(a: &str, b: &str, c: &str, d: &str, e: &str, f: &str) -> Vec<String> {
@@ -192,32 +296,50 @@ pub async fn query(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
 
 struct SetIndex {
     wanted: Map<String, String>,
+    release_builds: Map<String, (String, Map<String, String>)>,
     id_unit: Map<String, String>,
-    stalled: Set<String>,
-    cancelled: Set<String>,
-    waiting_units: Set<String>,
-    flight: Option<(String, String)>,
-    ended: Map<String, String>,
+    id_platform: Map<String, String>,
+    stalled: Map<String, String>,
+    stalled_signed_host: Map<String, String>,
+    cancelled: Map<String, (String, String)>,
+    waiting_ids: Vec<(String, String)>,
+    flight: Option<FlightInfo>,
+    ended: Map<String, FlightInfo>,
     pending_ends: Vec<(String, String)>,
-    asks: Vec<(String, Option<String>)>,
+    asks: Vec<AskInfo>,
     missing: Set<String>,
 }
 
 impl SetIndex {
     fn from_set(set: &Value) -> Self {
         let mut wanted = Map::new();
+        let mut release_builds = Map::new();
         let mut id_unit = Map::new();
+        let mut id_platform = Map::new();
+
         if let Some(units) = set["units"].as_object() {
             for (unit, entry) in units {
-                if let Some(version) = entry["version"].as_str() {
-                    wanted.insert(unit.clone(), version.to_owned());
-                }
-                for map_key in ["builds", "runs"] {
-                    if let Some(ids) = entry[map_key].as_object() {
-                        for id in ids.values().filter_map(Value::as_str) {
-                            id_unit.insert(id.to_owned(), unit.clone());
+                let mut builds = Map::new();
+                if let Some(map) = entry["builds"].as_object() {
+                    for (plat, bid) in map {
+                        if let Some(bid) = bid.as_str() {
+                            builds.insert(plat.clone(), bid.to_owned());
+                            id_unit.insert(bid.to_owned(), unit.clone());
+                            id_platform.insert(bid.to_owned(), plat.clone());
                         }
                     }
+                }
+                if let Some(map) = entry["runs"].as_object() {
+                    for (plat, rid) in map {
+                        if let Some(rid) = rid.as_str() {
+                            id_unit.insert(rid.to_owned(), unit.clone());
+                            id_platform.insert(rid.to_owned(), plat.clone());
+                        }
+                    }
+                }
+                if let Some(version) = entry["version"].as_str() {
+                    wanted.insert(unit.clone(), version.to_owned());
+                    release_builds.insert(unit.clone(), (version.to_owned(), builds));
                 }
             }
         }
@@ -234,46 +356,118 @@ impl SetIndex {
                     if let Some(unit) = artifact["unit"].as_str() {
                         id_unit.insert(id.clone(), unit.to_owned());
                     }
+                    if let Some(plat) = artifact["platform"].as_str().filter(|s| !s.is_empty()) {
+                        id_platform.insert(id.clone(), plat.to_owned());
+                    }
                 }
             }
         }
-        if let Some(runs) = set["runs"].as_object() {
-            for (build_id, run_id) in runs {
-                let Some(run_id) = run_id.as_str() else {
-                    continue;
-                };
-                let Some(unit) = id_unit.get(build_id).cloned() else {
-                    continue;
-                };
-                id_unit.insert(run_id.to_owned(), unit);
+
+        let flight = flight_info(&set["flight"]);
+        if let Some(f) = &flight
+            && !f.build.is_empty()
+        {
+            insert_if_absent(&mut id_unit, &f.build, &f.unit);
+            if !f.platform.is_empty() {
+                insert_if_absent(&mut id_platform, &f.build, &f.platform);
             }
         }
-        let mut stalled = Set::new();
+
+        let mut asks = Vec::new();
+        if let Some(map) = set["asks"].as_object() {
+            for roll in map.values() {
+                let Some(info) = ask_info(roll) else {
+                    continue;
+                };
+                for (plat, bid) in &info.builds {
+                    insert_if_absent(&mut id_unit, bid, &info.unit);
+                    insert_if_absent(&mut id_platform, bid, plat);
+                }
+                if let Some(bid) = &info.signed_build {
+                    insert_if_absent(&mut id_unit, bid, &info.unit);
+                }
+                asks.push(info);
+            }
+        }
+
+        // Propagate unit and platform ownership across `runs`, `retried`, and `waiting`.
+        loop {
+            let mut changed = false;
+            if let Some(runs) = set["runs"].as_object() {
+                for (build_id, run_id) in runs {
+                    let Some(run_id) = run_id.as_str() else {
+                        continue;
+                    };
+                    changed |= copy_meta(&mut id_unit, &mut id_platform, build_id, run_id);
+                }
+            }
+            if let Some(retried) = set["retried"].as_object() {
+                for (old_id, new_id) in retried {
+                    let Some(new_id) = new_id.as_str() else {
+                        continue;
+                    };
+                    changed |= copy_meta(&mut id_unit, &mut id_platform, old_id, new_id);
+                    changed |= copy_meta(&mut id_unit, &mut id_platform, new_id, old_id);
+                }
+            }
+            if let Some(waiting) = set["waiting"].as_object() {
+                for (parent_id, cause_id) in waiting {
+                    let Some(cause_id) = cause_id.as_str() else {
+                        continue;
+                    };
+                    changed |= copy_meta(&mut id_unit, &mut id_platform, parent_id, cause_id);
+                    changed |= copy_meta(&mut id_unit, &mut id_platform, cause_id, parent_id);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut stalled = Map::new();
         if let Some(map) = set["stalled"].as_object() {
             for (unit, reason) in map {
-                if reason.as_str().is_some_and(|s| !s.is_empty()) {
-                    stalled.insert(unit.clone());
+                if let Some(why) = reason.as_str().filter(|s| !s.is_empty()) {
+                    stalled.insert(unit.clone(), why.to_owned());
                 }
             }
         }
-        let cancelled = object_keys(&set["cancelled"]);
-        let mut waiting_units = Set::new();
+        let mut stalled_signed_host = Map::new();
+        if let Some(orders) = set["stalled_orders"].as_object() {
+            for (unit, ver) in orders {
+                let ver = ver.as_str().unwrap_or_default();
+                if let Some(host) = find_signed_host(&asks, unit, ver) {
+                    stalled_signed_host.insert(unit.clone(), host);
+                }
+            }
+        }
+
+        let mut cancelled = Map::new();
+        if let Some(map) = set["cancelled"].as_object() {
+            for (unit, entry) in map {
+                let build = entry["build"].as_str().unwrap_or_default().to_owned();
+                let reason = entry["reason"].as_str().unwrap_or_default().to_owned();
+                cancelled.insert(unit.clone(), (build, reason));
+            }
+        }
+
+        let mut waiting_ids = Vec::new();
         if let Some(map) = set["waiting"].as_object() {
-            for id in map.keys() {
-                if let Some(unit) = id_unit.get(id) {
-                    waiting_units.insert(unit.clone());
-                }
+            for (id, cause) in map {
+                let cause = cause.as_str().unwrap_or_default().to_owned();
+                waiting_ids.push((id.clone(), cause));
             }
         }
-        let flight = flight_target(&set["flight"]);
+
         let mut ended = Map::new();
         if let Some(map) = set["ended"].as_object() {
             for (host, f) in map {
-                if let Some((_, unit)) = flight_target(f) {
-                    ended.insert(host.clone(), unit);
+                if let Some(info) = flight_info(f) {
+                    ended.insert(host.clone(), info);
                 }
             }
         }
+
         let mut pending_ends = Vec::new();
         if let Some(map) = set["ends"].as_object() {
             for end in map.values() {
@@ -289,29 +483,23 @@ impl SetIndex {
                 pending_ends.push((host.to_owned(), unit.to_owned()));
             }
         }
-        let mut asks = Vec::new();
-        if let Some(map) = set["asks"].as_object() {
-            for roll in map.values() {
-                let Some(unit) = roll["unit"].as_str() else {
-                    continue;
-                };
-                let order = &roll["signed"]["order"];
-                let host = order["host"].as_str().map(str::to_owned);
-                asks.push((unit.to_owned(), host));
-            }
-        }
+
         let mut missing = Set::new();
         if let Some(arr) = set["health"]["missing"].as_array() {
             for host in arr.iter().filter_map(Value::as_str) {
                 missing.insert(host.to_owned());
             }
         }
+
         Self {
             wanted,
+            release_builds,
             id_unit,
+            id_platform,
             stalled,
+            stalled_signed_host,
             cancelled,
-            waiting_units,
+            waiting_ids,
             flight,
             ended,
             pending_ends,
@@ -320,11 +508,118 @@ impl SetIndex {
         }
     }
 
-    fn has_flight(&self, host: &str, unit: &str) -> bool {
-        let Some((h, u)) = &self.flight else {
+    fn expected_build(&self, unit: &str, platform: &str) -> Option<&str> {
+        let want = self.wanted.get(unit)?;
+        let (ver, builds) = self.release_builds.get(unit)?;
+        if ver != want {
+            return None;
+        }
+        let b = builds.get(platform)?;
+        (!b.is_empty()).then_some(b.as_str())
+    }
+
+    fn host_needs_ordinary(&self, platform: &str, unit: &str, rec: &Value) -> bool {
+        let Some(want) = self.wanted.get(unit) else {
             return false;
         };
-        h == host && u == unit
+        if rec["installed"].as_str() != Some(want.as_str()) {
+            return true;
+        }
+        if let Some(want_build) = self.expected_build(unit, platform) {
+            return rec["build"].as_str() != Some(want_build);
+        }
+        false
+    }
+
+    fn host_needs_ask(&self, host: &str, platform: &str, rec: &Value, ask: &AskInfo) -> bool {
+        if let Some(signed_host) = &ask.signed_host {
+            if signed_host != host {
+                return false;
+            }
+            let ver_ok = rec["installed"].as_str() == Some(ask.version.as_str());
+            let sb = ask.signed_build.as_deref();
+            let build_ok = sb.is_none_or(|b| rec["build"].as_str() == Some(b));
+            return !(ver_ok && build_ok);
+        }
+        if rec["installed"].as_str() != Some(ask.version.as_str()) {
+            return true;
+        }
+        let builds = if ask.forced {
+            Some(&ask.builds)
+        } else {
+            let entry = self.release_builds.get(&ask.unit);
+            entry.filter(|(v, _)| v == &ask.version).map(|(_, b)| b)
+        };
+        let want = builds.and_then(|m| m.get(platform));
+        if let Some(b) = want.filter(|s| !s.is_empty()) {
+            return rec["build"].as_str() != Some(b.as_str());
+        }
+        false
+    }
+
+    fn host_needs_any_ask(&self, host: &str, platform: &str, unit: &str, rec: &Value) -> bool {
+        for ask in &self.asks {
+            if ask.unit == unit && self.host_needs_ask(host, platform, rec, ask) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn host_needs_rollout(&self, host: &str, platform: &str, unit: &str, rec: &Value) -> bool {
+        self.host_needs_ordinary(platform, unit, rec)
+            || self.host_needs_any_ask(host, platform, unit, rec)
+    }
+
+    fn host_has_stall(&self, host: &str, platform: &str, unit: &str, rec: &Value) -> bool {
+        if !self.stalled.contains_key(unit) {
+            return false;
+        }
+        if let Some(signed_host) = self.stalled_signed_host.get(unit) {
+            return signed_host == host;
+        }
+        self.host_needs_rollout(host, platform, unit, rec)
+    }
+
+    fn host_has_cancelled(&self, host: &str, platform: &str, unit: &str, rec: &Value) -> bool {
+        let Some((build, _)) = self.cancelled.get(unit) else {
+            return false;
+        };
+        if !build.is_empty() && rec["build"].as_str() == Some(build.as_str()) {
+            return false;
+        }
+        self.host_needs_rollout(host, platform, unit, rec)
+    }
+
+    fn host_has_waiting_id(
+        &self,
+        host: &str,
+        platform: &str,
+        unit: &str,
+        rec: &Value,
+        id: &str,
+    ) -> bool {
+        if self.id_unit.get(id).map(String::as_str) != Some(unit) {
+            return false;
+        }
+        if let Some(ep) = self.id_platform.get(id)
+            && !platform.is_empty()
+            && ep != platform
+        {
+            return false;
+        }
+        self.host_needs_rollout(host, platform, unit, rec)
+    }
+
+    fn has_flight(&self, host: &str, unit: &str) -> bool {
+        let Some(f) = &self.flight else {
+            return false;
+        };
+        f.host == host && f.unit == unit
+    }
+
+    fn has_ended(&self, host: &str, unit: &str) -> bool {
+        self.ended.get(host).is_some_and(|f| f.unit == unit)
     }
 
     fn has_pending_end(&self, host: &str, unit: &str) -> bool {
@@ -333,37 +628,80 @@ impl SetIndex {
     }
 
     fn host_active(&self, host: &str) -> bool {
-        let in_flight = self.flight.as_ref().is_some_and(|(h, _)| h == host);
+        let in_flight = self.flight.as_ref().is_some_and(|f| f.host == host);
         let in_ends = self.pending_ends.iter().any(|(h, _)| h == host);
         in_flight || self.ended.contains_key(host) || in_ends || self.missing.contains(host)
     }
 
-    fn unit_waiting(&self, host: &str, unit: &str, rec: &Value) -> bool {
+    fn unit_waiting(&self, host: &str, platform: &str, unit: &str, rec: &Value) -> bool {
         let active = rec["state"].as_str() != Some("idle") || !rec["work"].is_null();
         if active || !rec["pending"].is_null() {
             return true;
         }
-        if let Some(want) = self.wanted.get(unit)
-            && rec["installed"].as_str() != Some(want.as_str())
+        if self.has_flight(host, unit)
+            || self.has_ended(host, unit)
+            || self.has_pending_end(host, unit)
         {
             return true;
         }
-        let held = self.stalled.contains(unit) || self.cancelled.contains(unit);
-        if held || self.waiting_units.contains(unit) {
+        if self.host_needs_rollout(host, platform, unit, rec)
+            || self.host_has_stall(host, platform, unit, rec)
+            || self.host_has_cancelled(host, platform, unit, rec)
+        {
             return true;
         }
-        if self.has_flight(host, unit) || self.has_pending_end(host, unit) {
-            return true;
-        }
-        if self.ended.get(host).is_some_and(|u| u == unit) {
-            return true;
-        }
-        for (u, ah) in &self.asks {
-            if u == unit && ah.as_deref().is_none_or(|h| h == host) {
+        for (id, _) in &self.waiting_ids {
+            if self.host_has_waiting_id(host, platform, unit, rec, id) {
                 return true;
             }
         }
         false
+    }
+}
+
+fn collect_unit_orders(rec: &Value, out: &mut Set<String>) {
+    if let Some(id) = rec["journal"]["change"]["id"].as_str() {
+        out.insert(id.to_owned());
+    }
+    if let Some(id) = rec["order"]["signed"]["order"]["id"].as_str() {
+        out.insert(id.to_owned());
+    }
+    if let Some(id) = rec["pending"].as_str() {
+        out.insert(id.to_owned());
+    }
+    if let Some(id) = rec["cancelling"].as_str() {
+        out.insert(id.to_owned());
+    }
+}
+
+fn filter_host_fields(host: &str, host_val: &mut Value, index: &SetIndex, filter: &StatusFilter) {
+    if filter.unit.is_none() && !filter.waiting {
+        return;
+    }
+    let kept_units = object_keys(&host_val["units"]);
+    if let Some(services) = host_val["services"].as_array_mut() {
+        services.retain(|s| s.as_str().is_some_and(|u| kept_units.contains(u)));
+    }
+    let mut kept_orders = Set::new();
+    if let Some(units) = host_val["units"].as_object() {
+        for rec in units.values() {
+            collect_unit_orders(rec, &mut kept_orders);
+        }
+    }
+    let unit_ok = |u: &str| filter.unit.as_deref().is_none_or(|w| w == u);
+    if let Some(f) = &index.flight
+        && f.host == host
+        && unit_ok(&f.unit)
+    {
+        kept_orders.insert(f.id.clone());
+    }
+    if let Some(f) = index.ended.get(host)
+        && unit_ok(&f.unit)
+    {
+        kept_orders.insert(f.id.clone());
+    }
+    if let Some(active) = host_val["active"].as_object_mut() {
+        active.retain(|id, _| kept_orders.contains(id));
     }
 }
 
@@ -372,14 +710,35 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
         return;
     }
     let index = SetIndex::from_set(&value["set"]);
-    let mut known_host_units = Map::new();
+    let mut known_hosts: Map<String, (String, Map<String, Value>)> = Map::new();
     if let Some(hosts) = value["hosts"].as_object() {
-        for (doc_key, host) in hosts {
+        for (doc_key, host_val) in hosts {
             let name = host_name(doc_key).to_owned();
-            known_host_units.insert(name, object_keys(&host["units"]));
+            let plat = host_val["platform"].as_str().unwrap_or_default().to_owned();
+            let mut units = Map::new();
+            if let Some(map) = host_val["units"].as_object() {
+                for (u, rec) in map {
+                    units.insert(u.clone(), rec.clone());
+                }
+            }
+            known_hosts.insert(name, (plat, units));
         }
     }
     let restart_hosts = object_keys(&value["restarts"]);
+
+    // Original host membership for `--unit`, before `--waiting` drops settled units.
+    let mut unit_member_hosts = Set::new();
+    if let Some(want_unit) = filter.unit.as_deref() {
+        for (host, (_, units)) in &known_hosts {
+            if units.contains_key(want_unit)
+                || index.has_flight(host, want_unit)
+                || index.has_ended(host, want_unit)
+                || index.has_pending_end(host, want_unit)
+            {
+                unit_member_hosts.insert(host.clone());
+            }
+        }
+    }
 
     let mut kept_hosts = Set::new();
     let mut matched_units = Set::new();
@@ -389,26 +748,31 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
             if filter.host.as_deref().is_some_and(|w| w != host) {
                 return false;
             }
+            let platform = host_val["platform"].as_str().unwrap_or_default().to_owned();
             if let Some(units) = host_val["units"].as_object_mut() {
                 units.retain(|unit, rec| {
                     if filter.unit.as_deref().is_some_and(|w| w != unit) {
                         return false;
                     }
-                    !filter.waiting || index.unit_waiting(host, unit, rec)
+                    !filter.waiting || index.unit_waiting(host, &platform, unit, rec)
                 });
             }
+            filter_host_fields(host, host_val, &index, filter);
             let units_map = host_val["units"].as_object();
             let has_units = units_map.is_some_and(|u| !u.is_empty());
+            let has_restart = has_unfinished_host_restart(host_val) || restart_hosts.contains(host);
             let keep = if let Some(want) = filter.unit.as_deref() {
+                let member = unit_member_hosts.contains(host);
+                let restart_keep = filter.waiting && member && has_restart;
                 has_units
+                    || restart_keep
                     || index.has_flight(host, want)
-                    || index.ended.get(host).is_some_and(|u| u == want)
+                    || index.has_ended(host, want)
                     || index.has_pending_end(host, want)
             } else if filter.waiting {
                 has_units
                     || !host_val["blocked"].is_null()
-                    || has_unfinished_host_restart(host_val)
-                    || restart_hosts.contains(host)
+                    || has_restart
                     || index.host_active(host)
             } else {
                 true
@@ -425,9 +789,9 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
 
     if let Some(restarts) = value["restarts"].as_object_mut() {
         restarts.retain(|host, _| match (&filter.host, &filter.unit) {
-            (Some(want_host), Some(_)) => host == want_host && kept_hosts.contains(host),
+            (Some(want_host), Some(_)) => host == want_host && unit_member_hosts.contains(host),
             (Some(want_host), None) => host == want_host,
-            (None, Some(_)) => kept_hosts.contains(host),
+            (None, Some(_)) => unit_member_hosts.contains(host),
             (None, None) => true,
         });
     }
@@ -439,23 +803,31 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
     let host_ok = |h: &str| filter.host.as_deref().is_none_or(|w| w == h);
     let unit_ok = |u: &str| filter.unit.as_deref().is_none_or(|w| w == u);
 
+    let mut flight_excluded = false;
     if let Some(flight) = set.get_mut("flight")
-        && let Some((h, u)) = flight_target(flight)
+        && let Some(info) = flight_info(flight)
     {
-        if host_ok(&h) && unit_ok(&u) {
-            matched_units.insert(u);
+        if host_ok(&info.host) && unit_ok(&info.unit) {
+            matched_units.insert(info.unit);
         } else {
             *flight = Value::Null;
+            flight_excluded = true;
         }
     }
+    if let Some(blocked) = set.get_mut("blocked")
+        && flight_excluded
+    {
+        *blocked = Value::Null;
+    }
+
     if let Some(ended) = set.get_mut("ended").and_then(Value::as_object_mut) {
         ended.retain(|host, flight| {
-            let Some((_, unit)) = flight_target(flight) else {
+            let Some(info) = flight_info(flight) else {
                 return false;
             };
-            let keep = host_ok(host) && unit_ok(&unit);
+            let keep = host_ok(host) && unit_ok(&info.unit);
             if keep {
-                matched_units.insert(unit);
+                matched_units.insert(info.unit);
             }
             keep
         });
@@ -478,32 +850,81 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
     }
     if let Some(asks) = set.get_mut("asks").and_then(Value::as_object_mut) {
         asks.retain(|_, roll| {
-            let Some(unit) = roll["unit"].as_str() else {
+            let Some(ask) = ask_info(roll) else {
                 return false;
             };
-            if !unit_ok(unit) {
+            if !unit_ok(&ask.unit) {
                 return false;
             }
-            let keep = match roll["signed"]["order"]["host"].as_str() {
-                Some(host) => host_ok(host),
+            let keep = match &ask.signed_host {
+                Some(host) => {
+                    if !host_ok(host) {
+                        false
+                    } else if !filter.waiting {
+                        true
+                    } else {
+                        match known_hosts.get(host) {
+                            Some((plat, units)) => units
+                                .get(&ask.unit)
+                                .is_none_or(|r| index.host_needs_ask(host, plat, r, &ask)),
+                            None => true,
+                        }
+                    }
+                }
                 None => match filter.host.as_deref() {
-                    Some(want_host) => host_has_unit(&known_host_units, want_host, unit),
-                    None => true,
+                    Some(want_host) => match known_hosts.get(want_host) {
+                        Some((plat, units)) => match units.get(&ask.unit) {
+                            Some(rec) => {
+                                !filter.waiting || index.host_needs_ask(want_host, plat, rec, &ask)
+                            }
+                            None => false,
+                        },
+                        None => false,
+                    },
+                    None => {
+                        if !filter.waiting || known_hosts.is_empty() {
+                            true
+                        } else {
+                            let mut any_running = false;
+                            let mut any_needed = false;
+                            for (host, (plat, units)) in &known_hosts {
+                                if let Some(rec) = units.get(&ask.unit) {
+                                    any_running = true;
+                                    if index.host_needs_ask(host, plat, rec, &ask) {
+                                        any_needed = true;
+                                    }
+                                }
+                            }
+                            !any_running || any_needed
+                        }
+                    }
                 },
             };
             if keep {
-                matched_units.insert(unit.to_owned());
+                matched_units.insert(ask.unit);
             }
             keep
         });
     }
 
     if filter.host.is_none() {
-        for units in [&index.stalled, &index.cancelled, &index.waiting_units] {
-            for unit in units {
-                if unit_ok(unit) {
-                    matched_units.insert(unit.clone());
-                }
+        let unit_unhosted = |u: &str| known_hosts.values().all(|(_, us)| !us.contains_key(u));
+        for unit in index.stalled.keys() {
+            if unit_ok(unit) && unit_unhosted(unit) {
+                matched_units.insert(unit.clone());
+            }
+        }
+        for unit in index.cancelled.keys() {
+            if unit_ok(unit) && unit_unhosted(unit) {
+                matched_units.insert(unit.clone());
+            }
+        }
+        for (id, _) in &index.waiting_ids {
+            if let Some(unit) = index.id_unit.get(id)
+                && unit_ok(unit)
+                && unit_unhosted(unit)
+            {
+                matched_units.insert(unit.clone());
             }
         }
         if let Some(unit) = &filter.unit
@@ -529,13 +950,77 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
             map.retain(|unit, _| matched_units.contains(unit));
         }
     }
+
+    // Scope host-specific stalls, cancellations, and ways when `--host` is set.
+    if let Some(want_host) = filter.host.as_deref() {
+        let host_entry = known_hosts.get(want_host);
+        let stall_applies = |unit: &str| {
+            if let Some(sh) = index.stalled_signed_host.get(unit) {
+                return sh == want_host;
+            }
+            match host_entry {
+                Some((plat, units)) => match units.get(unit) {
+                    Some(rec) => index.host_needs_rollout(want_host, plat, unit, rec),
+                    None => false,
+                },
+                None => false,
+            }
+        };
+        if let Some(stalled) = set.get_mut("stalled").and_then(Value::as_object_mut) {
+            stalled.retain(|unit, _| stall_applies(unit));
+        }
+        if let Some(orders) = set.get_mut("stalled_orders").and_then(Value::as_object_mut) {
+            orders.retain(|unit, _| stall_applies(unit));
+        }
+        if let Some(cancelled) = set.get_mut("cancelled").and_then(Value::as_object_mut) {
+            cancelled.retain(|unit, _| match host_entry {
+                Some((plat, units)) => units
+                    .get(unit)
+                    .is_some_and(|r| index.host_has_cancelled(want_host, plat, unit, r)),
+                None => false,
+            });
+        }
+        if let Some(ways) = set.get_mut("ways").and_then(Value::as_object_mut) {
+            ways.retain(|unit, cmd| {
+                let cmd_str = cmd.as_str().unwrap_or_default();
+                if let Some(f) = &index.flight
+                    && flight_excluded
+                    && f.unit == *unit
+                {
+                    let is_flight_way = (!f.id.is_empty() && cmd_str.contains(&f.id))
+                        || cmd_str.starts_with("hgl-ai rules set pins.");
+                    if is_flight_way {
+                        return false;
+                    }
+                }
+                if index.stalled.contains_key(unit) {
+                    return stall_applies(unit);
+                }
+                true
+            });
+        }
+    }
+
     if let Some(waiting) = set.get_mut("waiting").and_then(Value::as_object_mut) {
         let keep_unmapped = filter.host.is_none() && filter.unit.is_none();
-        waiting.retain(|id, _| match index.id_unit.get(id) {
-            Some(unit) => matched_units.contains(unit),
-            None => keep_unmapped,
+        waiting.retain(|id, _| {
+            let Some(unit) = index.id_unit.get(id) else {
+                return keep_unmapped;
+            };
+            if !matched_units.contains(unit) {
+                return false;
+            }
+            if let Some(want_host) = filter.host.as_deref()
+                && let Some((plat, units)) = known_hosts.get(want_host)
+            {
+                return units
+                    .get(unit)
+                    .is_some_and(|r| index.host_has_waiting_id(want_host, plat, unit, r, id));
+            }
+            true
         });
     }
+
     for key in ["builds", "unbuilt"] {
         if let Some(map) = set.get_mut(key).and_then(Value::as_object_mut) {
             map.retain(|_, art| {
@@ -544,13 +1029,28 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
             });
         }
     }
-    for key in ["runs", "verdicts"] {
+    for key in [
+        "origins",
+        "runs",
+        "verdicts",
+        "retries",
+        "retried",
+        "refused_retries",
+        "build_dispatches",
+        "side_attempts",
+    ] {
         if let Some(map) = set.get_mut(key).and_then(Value::as_object_mut) {
             map.retain(|id, _| {
                 let unit = index.id_unit.get(id);
                 unit.is_some_and(|u| matched_units.contains(u))
             });
         }
+    }
+    if let Some(sup) = set.get_mut("superseded_runs").and_then(Value::as_array_mut) {
+        sup.retain(|id| {
+            let unit = id.as_str().and_then(|s| index.id_unit.get(s));
+            unit.is_some_and(|u| matched_units.contains(u))
+        });
     }
     if let Some(closed) = set.get_mut("closed").and_then(Value::as_array_mut) {
         if filter.waiting {
@@ -595,8 +1095,12 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
 
 fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let cols = headers.len();
+    let escaped: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| escape_cell(cell)).collect())
+        .collect();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for row in rows {
+    for row in &escaped {
         for (i, cell) in row.iter().enumerate().take(cols) {
             widths[i] = widths[i].max(cell.chars().count());
         }
@@ -618,7 +1122,7 @@ fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
         out.push('\n');
     };
     write_row(&mut out, headers);
-    for row in rows {
+    for row in &escaped {
         let cells: Vec<&str> = row.iter().map(String::as_str).collect();
         write_row(&mut out, &cells);
     }
@@ -640,7 +1144,7 @@ fn ask_detail(set: &Value, unit: &str, roll: &Value) -> String {
 
 fn flight_rows(set: &Value, index: &SetIndex) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
-    if let Some((host, unit)) = flight_target(&set["flight"]) {
+    if let Some(info) = flight_info(&set["flight"]) {
         let flight = &set["flight"];
         let order = &flight["signed"]["order"];
         let id = order["id"].as_str().unwrap_or("-");
@@ -651,17 +1155,17 @@ fn flight_rows(set: &Value, index: &SetIndex) -> Vec<Vec<String>> {
         if !flight["force"].is_null() {
             detail.push_str("; override");
         }
-        rows.push(row6("active", id, &host, &unit, &ver, &detail));
+        rows.push(row6("active", id, &info.host, &info.unit, &ver, &detail));
     }
     if let Some(ended) = set["ended"].as_object() {
         for (host, flight) in ended {
-            let Some((_, unit)) = flight_target(flight) else {
+            let Some(info) = flight_info(flight) else {
                 continue;
             };
             let order = &flight["signed"]["order"];
             let id = order["id"].as_str().unwrap_or("-");
             let ver = short_ver(order["version"].as_str());
-            rows.push(row6("ended", id, host, &unit, &ver, "awaiting host"));
+            rows.push(row6("ended", id, host, &info.unit, &ver, "awaiting host"));
         }
     }
     if let Some(ends) = set["ends"].as_object() {
@@ -707,6 +1211,12 @@ fn flight_rows(set: &Value, index: &SetIndex) -> Vec<Vec<String>> {
     rows
 }
 
+fn push_unique(reasons: &mut Vec<String>, item: String) {
+    if !reasons.contains(&item) {
+        reasons.push(item);
+    }
+}
+
 fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
     let set = &value["set"];
     let mut rows = Vec::new();
@@ -714,6 +1224,7 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
     if let Some(hosts) = value["hosts"].as_object() {
         for (doc_key, host_val) in hosts {
             let host = host_name(doc_key);
+            let platform = host_val["platform"].as_str().unwrap_or_default();
             let Some(units) = host_val["units"].as_object() else {
                 continue;
             };
@@ -724,35 +1235,61 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
                 let state = rec["state"].as_str().unwrap_or("-");
                 let mut reasons = Vec::new();
                 if let Some(reason) = rec["reason"].as_str().filter(|s| !s.is_empty()) {
-                    reasons.push(reason.to_owned());
+                    push_unique(&mut reasons, reason.to_owned());
+                }
+                if let Some(pending) = rec["pending"].as_str().filter(|s| !s.is_empty()) {
+                    push_unique(&mut reasons, format!("pending notify {pending}"));
                 }
                 if let Some(work) = rec["work"].as_str().filter(|s| !s.is_empty()) {
-                    reasons.push(format!("work {}", short_ver(Some(work))));
+                    push_unique(&mut reasons, format!("work {}", short_ver(Some(work))));
                 }
-                if let Some(want) = index.wanted.get(unit)
-                    && rec["installed"].as_str() != Some(want.as_str())
-                {
-                    reasons.push(format!("wanted {}", short_ver(Some(want))));
+                if let Some(want) = index.wanted.get(unit) {
+                    if rec["installed"].as_str() != Some(want.as_str()) {
+                        push_unique(&mut reasons, format!("wanted {}", short_ver(Some(want))));
+                    } else if let Some(b) = index.expected_build(unit, platform)
+                        && rec["build"].as_str() != Some(b)
+                    {
+                        push_unique(&mut reasons, format!("wanted build {b}"));
+                    }
                 }
-                let stalled = set["stalled"][unit].as_str();
-                if let Some(why) = stalled.filter(|s| !s.is_empty()) {
-                    reasons.push(why.to_owned());
-                }
-                let cancelled = set["cancelled"][unit]["reason"].as_str();
-                if let Some(why) = cancelled.filter(|s| !s.is_empty()) {
-                    reasons.push(format!("cancelled: {why}"));
-                }
-                if let Some(waiting) = set["waiting"].as_object() {
-                    for (id, cause) in waiting {
-                        if index.id_unit.get(id).map(String::as_str) != Some(unit.as_str()) {
-                            continue;
-                        }
-                        if cause.as_str() == Some(id.as_str()) {
-                            reasons.push(format!("held {id} (still in force)"));
-                        } else if let Some(cause) = cause.as_str() {
-                            reasons.push(format!("waiting on {cause}"));
+                for ask in &index.asks {
+                    if ask.unit != *unit || !index.host_needs_ask(host, platform, rec, ask) {
+                        continue;
+                    }
+                    if rec["installed"].as_str() != Some(ask.version.as_str()) {
+                        let v = short_ver(Some(&ask.version));
+                        push_unique(&mut reasons, format!("wanted {v}"));
+                    } else {
+                        let build = ask
+                            .signed_build
+                            .as_deref()
+                            .or_else(|| ask.builds.get(platform).map(String::as_str));
+                        if let Some(b) = build.filter(|b| rec["build"].as_str() != Some(*b)) {
+                            push_unique(&mut reasons, format!("wanted build {b}"));
                         }
                     }
+                }
+                if index.host_has_stall(host, platform, unit, rec)
+                    && let Some(why) = index.stalled.get(unit)
+                {
+                    push_unique(&mut reasons, why.clone());
+                }
+                if index.host_has_cancelled(host, platform, unit, rec)
+                    && let Some((_, why)) = index.cancelled.get(unit)
+                    && !why.is_empty()
+                {
+                    push_unique(&mut reasons, format!("cancelled: {why}"));
+                }
+                for (id, cause) in &index.waiting_ids {
+                    if !index.host_has_waiting_id(host, platform, unit, rec, id) {
+                        continue;
+                    }
+                    let note = if cause == id {
+                        format!("held {id} (still in force)")
+                    } else {
+                        format!("waiting on {cause}")
+                    };
+                    push_unique(&mut reasons, note);
                 }
                 let reason = if reasons.is_empty() {
                     "-".into()
@@ -830,17 +1367,19 @@ pub fn render(value: &Value) -> String {
 
     let mut alerts = Vec::new();
     if let Some(why) = set["blocked"].as_str().filter(|s| !s.is_empty()) {
-        alerts.push(format!("Blocked: {why}"));
+        alerts.push(format!("Blocked: {}", escape_cell(why)));
     }
     if let Some(hosts) = value["hosts"].as_object() {
         for (doc_key, host_val) in hosts {
             if let Some(why) = host_val["blocked"].as_str().filter(|s| !s.is_empty()) {
-                alerts.push(format!("Host {} blocked: {why}", host_name(doc_key)));
+                let host = host_name(doc_key);
+                let clean = escape_cell(why);
+                alerts.push(format!("Host {host} blocked: {clean}"));
             }
         }
     }
     for host in &index.missing {
-        alerts.push(format!("Host {host}: missing-round"));
+        alerts.push(format!("Host {}: missing-round", escape_cell(host)));
     }
     if !alerts.is_empty() {
         sections.push(alerts.join("\n"));
@@ -916,6 +1455,10 @@ mod tests {
     const B_DEPLOY: &str = "20261225-010000-abcdef";
     const B_OLD: &str = "20261225-000000-111111";
     const B_NEW: &str = "20261225-000100-222222";
+    const B_RETRY: &str = "20261225-000200-333333";
+    const B_BLD_1: &str = "20261225-000300-444444";
+    const B_BLD_2: &str = "20261225-000400-555555";
+    const B_MAC_1: &str = "20261225-000500-666666";
     const NONE_TEXT: &str = "Flights: none\nUnits: none\nRestarts: none\n";
 
     fn unit_rec(installed: &str, prior: &str, state: &str, work: Option<&str>) -> Value {
@@ -934,12 +1477,28 @@ mod tests {
         })
     }
 
+    fn unit_rec_build(
+        installed: &str,
+        prior: &str,
+        build: &str,
+        state: &str,
+        work: Option<&str>,
+    ) -> Value {
+        let mut rec = unit_rec(installed, prior, state, work);
+        rec["build"] = json!(build);
+        rec
+    }
+
     fn words(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| (*s).to_owned()).collect()
     }
 
     fn keys(v: &Value) -> Vec<&str> {
         v.as_object().unwrap().keys().map(String::as_str).collect()
+    }
+
+    fn find_line<'a>(text: &'a str, prefix: &str) -> &'a str {
+        text.lines().find(|l| l.starts_with(prefix)).unwrap()
     }
 
     async fn put_doc(client: &MemoryClient, key: &str, val: Value) {
@@ -957,8 +1516,16 @@ mod tests {
         let rules = hub.connect("rules");
         let set = json!({
             "units": {
-                "builder": {"version": V_A, "builds": {}, "runs": {}},
-                "deploy": {"version": V_2, "builds": {}, "runs": {}},
+                "builder": {
+                    "version": V_A,
+                    "builds": {"linux-x86_64": B_BLD_1, "macos-arm64": B_MAC_1},
+                    "runs": {}
+                },
+                "deploy": {
+                    "version": V_2,
+                    "builds": {"linux-x86_64": B_DEPLOY},
+                    "runs": {}
+                },
                 "tester": {"version": V_3, "builds": {}, "runs": {}},
                 "bridge": {"version": V_B, "builds": {}, "runs": {}}
             },
@@ -988,9 +1555,19 @@ mod tests {
                     "seq": 2
                 }
             },
+            "origins": {
+                B_OLD: {"event": "evt-old"},
+                B_DEPLOY: {"event": "evt-deploy"}
+            },
             "runs": {},
             "verdicts": {},
-            "waiting": {B_OLD: B_NEW},
+            "retries": {B_OLD: "builder"},
+            "retried": {B_OLD: B_RETRY},
+            "refused_retries": {B_RETRY: 1},
+            "build_dispatches": {B_RETRY: 3},
+            "side_attempts": {},
+            "superseded_runs": [],
+            "waiting": {B_OLD: B_NEW, B_RETRY: B_RETRY},
             "flight": {
                 "signed": {
                     "order": {
@@ -1043,15 +1620,28 @@ mod tests {
         });
         put_doc(&deploy, SET, set).await;
 
+        let mut dep_rec = unit_rec_build(V_1, V_0, B_BLD_1, "installing", Some(V_2));
+        dep_rec["journal"] = json!({
+            "change": {
+                "id": "f1",
+                "prior": V_1,
+                "target": V_2,
+                "reverting": false,
+                "unready": null
+            },
+            "results": {},
+            "dirty": []
+        });
         let host_a = json!({
             "running_version": "0.1.0",
             "updated_at": "20261225T000000Z",
-            "active": {},
+            "active": {"f1": "installing"},
             "blocked": null,
             "platform": "linux-x86_64",
+            "services": ["builder", "deploy", "tester"],
             "units": {
-                "builder": unit_rec(V_A, V_0, "idle", None),
-                "deploy": unit_rec(V_1, V_0, "installing", Some(V_2)),
+                "builder": unit_rec_build(V_A, V_0, B_BLD_1, "idle", None),
+                "deploy": dep_rec,
                 "tester": unit_rec(V_3, V_2, "idle", None)
             },
             "restarts": {}
@@ -1064,9 +1654,10 @@ mod tests {
             "active": {},
             "blocked": null,
             "platform": "macos-arm64",
+            "services": ["bridge", "builder"],
             "units": {
                 "bridge": unit_rec(V_B, V_A, "idle", None),
-                "builder": unit_rec(V_A, V_0, "idle", None)
+                "builder": unit_rec_build(V_A, V_0, B_MAC_1, "idle", None)
             },
             "restarts": {"7": {"Waiting": "20261225T000000Z"}}
         });
@@ -1177,6 +1768,7 @@ mod tests {
         assert_eq!(keys(&value["restarts"]).len(), 2);
         assert_eq!(value["set"]["flight"]["signed"]["order"]["id"], "f1");
         assert_eq!(value["set"]["waiting"][B_OLD], B_NEW);
+        assert_eq!(value["set"]["waiting"][B_RETRY], B_RETRY);
 
         let text = render(&value);
         assert!(text.contains("Flights:\n"), "{text}");
@@ -1184,6 +1776,10 @@ mod tests {
         assert!(text.contains("f1"), "{text}");
         assert!(text.contains("ask-1"), "{text}");
         assert!(text.contains(B_OLD), "{text}");
+        // Refused retry ID linked only via `retried` resolves to unit `tester`.
+        let retry_line = text.lines().find(|l| l.contains(B_RETRY)).unwrap();
+        assert!(retry_line.contains("tester"), "{retry_line}");
+        assert!(retry_line.contains("refused (still in force)"), "{retry_line}");
         assert!(text.contains("Units:\n"), "{text}");
         assert!(text.contains(&V_A[..12]), "{text}");
         assert!(text.contains(&V_0[..12]), "{text}");
@@ -1211,7 +1807,7 @@ mod tests {
         assert_eq!(keys(&a["set"]["asks"]), vec!["ask-1"]);
         assert_eq!(keys(&a["set"]["stalled"]), vec!["tester"]);
         assert!(!keys(&a["set"]["wanted"]).contains(&"bridge"));
-        assert_eq!(keys(&a["set"]["waiting"]), vec![B_OLD]);
+        assert_eq!(keys(&a["set"]["waiting"]), vec![B_OLD, B_RETRY]);
 
         let b = status(&client, &["--host", "host-b"]).await;
         assert_eq!(keys(&b["hosts"]), vec!["doc.deploy.host.host-b"]);
@@ -1233,25 +1829,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn filter_by_unit_narrows_hosts_units_and_set() {
+    async fn filter_by_unit_narrows_hosts_units_and_work_indexes() {
         let (hub, _) = MemoryHub::scripted();
         seed_sample(&hub).await;
         let client = hub.connect("operator");
 
         let tester = status(&client, &["--unit", "tester"]).await;
         assert_eq!(keys(&tester["hosts"]), vec!["doc.deploy.host.host-a"]);
-        let a_units = keys(&tester["hosts"]["doc.deploy.host.host-a"]["units"]);
-        assert_eq!(a_units, vec!["tester"]);
+        let host_a = &tester["hosts"]["doc.deploy.host.host-a"];
+        assert_eq!(keys(&host_a["units"]), vec!["tester"]);
+        assert_eq!(host_a["services"], json!(["tester"]));
+        assert!(keys(&host_a["active"]).is_empty());
         assert!(tester["set"]["flight"].is_null());
         assert_eq!(keys(&tester["set"]["asks"]), vec!["ask-1"]);
         assert_eq!(keys(&tester["set"]["stalled"]), vec!["tester"]);
-        assert_eq!(keys(&tester["set"]["waiting"]), vec![B_OLD]);
+        assert_eq!(keys(&tester["set"]["waiting"]), vec![B_OLD, B_RETRY]);
+        assert_eq!(keys(&tester["set"]["origins"]), vec![B_OLD]);
+        assert_eq!(keys(&tester["set"]["retries"]), vec![B_OLD]);
+        assert_eq!(keys(&tester["set"]["retried"]), vec![B_OLD]);
+        assert_eq!(keys(&tester["set"]["refused_retries"]), vec![B_RETRY]);
+        assert_eq!(keys(&tester["set"]["build_dispatches"]), vec![B_RETRY]);
         assert!(keys(&tester["restarts"]).is_empty());
 
-        let deploy_only = status(&client, &["--unit", "deploy"]).await;
-        assert_eq!(deploy_only["set"]["flight"]["signed"]["order"]["id"], "f1");
-        assert!(keys(&deploy_only["set"]["asks"]).is_empty());
-        assert!(keys(&deploy_only["set"]["waiting"]).is_empty());
+        let dep = status(&client, &["--unit", "deploy"]).await;
+        let dep_host = &dep["hosts"]["doc.deploy.host.host-a"];
+        assert_eq!(dep_host["services"], json!(["deploy"]));
+        assert_eq!(keys(&dep_host["active"]), vec!["f1"]);
+        assert_eq!(dep["set"]["flight"]["signed"]["order"]["id"], "f1");
+        assert_eq!(keys(&dep["set"]["origins"]), vec![B_DEPLOY]);
+        assert!(keys(&dep["set"]["asks"]).is_empty());
+        assert!(keys(&dep["set"]["waiting"]).is_empty());
+        assert!(keys(&dep["set"]["retries"]).is_empty());
+        assert!(keys(&dep["set"]["retried"]).is_empty());
+        assert!(keys(&dep["set"]["refused_retries"]).is_empty());
+        assert!(keys(&dep["set"]["build_dispatches"]).is_empty());
 
         let bridge = status(&client, &["--unit", "bridge"]).await;
         assert_eq!(keys(&bridge["hosts"]), vec!["doc.deploy.host.host-b"]);
@@ -1265,10 +1876,13 @@ mod tests {
         let client = hub.connect("operator");
 
         let waiting = status(&client, &["--waiting"]).await;
-        let a_units = keys(&waiting["hosts"]["doc.deploy.host.host-a"]["units"]);
-        assert_eq!(a_units, vec!["deploy", "tester"]);
+        let host_a = &waiting["hosts"]["doc.deploy.host.host-a"];
+        assert_eq!(keys(&host_a["units"]), vec!["deploy", "tester"]);
+        assert_eq!(host_a["services"], json!(["deploy", "tester"]));
+        assert_eq!(keys(&host_a["active"]), vec!["f1"]);
         // host-b has only settled units, kept in hosts because it has a pending restart.
-        assert!(keys(&waiting["hosts"]["doc.deploy.host.host-b"]["units"]).is_empty());
+        let b_units = keys(&waiting["hosts"]["doc.deploy.host.host-b"]["units"]);
+        assert!(b_units.is_empty());
         assert_eq!(keys(&waiting["restarts"]), vec!["host-b", "host-c"]);
         assert_eq!(waiting["set"]["flight"]["signed"]["order"]["id"], "f1");
         assert!(waiting["set"]["closed"].as_array().unwrap().is_empty());
@@ -1283,7 +1897,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn combined_filters_compose_correctly() {
+    async fn combined_filters_and_settled_unit_pending_restart() {
         let (hub, _) = MemoryHub::scripted();
         seed_sample(&hub).await;
         let client = hub.connect("operator");
@@ -1291,13 +1905,11 @@ mod tests {
         let flags = ["--host", "host-a", "--unit", "tester", "--waiting"];
         let hit = status(&client, &flags).await;
         assert_eq!(keys(&hit["hosts"]), vec!["doc.deploy.host.host-a"]);
-        assert_eq!(
-            keys(&hit["hosts"]["doc.deploy.host.host-a"]["units"]),
-            vec!["tester"]
-        );
+        let a_units = keys(&hit["hosts"]["doc.deploy.host.host-a"]["units"]);
+        assert_eq!(a_units, vec!["tester"]);
         assert!(hit["set"]["flight"].is_null());
         assert_eq!(keys(&hit["set"]["asks"]), vec!["ask-1"]);
-        assert_eq!(keys(&hit["set"]["waiting"]), vec![B_OLD]);
+        assert_eq!(keys(&hit["set"]["waiting"]), vec![B_OLD, B_RETRY]);
         assert!(keys(&hit["restarts"]).is_empty());
 
         let flags = ["--host", "host-a", "--unit", "builder", "--waiting"];
@@ -1310,6 +1922,276 @@ mod tests {
         assert!(keys(&settled["set"]["waiting"]).is_empty());
         assert!(keys(&settled["set"]["wanted"]).is_empty());
         assert_eq!(render(&settled), NONE_TEXT);
+
+        // Settled unit on a host with a pending restart retains its restart hold.
+        let bridge_w = status(&client, &["--unit", "bridge", "--waiting"]).await;
+        assert_eq!(keys(&bridge_w["restarts"]), vec!["host-b"]);
+        assert_eq!(keys(&bridge_w["hosts"]), vec!["doc.deploy.host.host-b"]);
+        let text = render(&bridge_w);
+        assert!(text.contains("Units: none"), "{text}");
+        assert!(text.contains("hgl-ai hold clear 7 --reason TEXT"), "{text}");
+        assert!(text.contains("waiting"), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_detects_platform_build_mismatch_and_per_host_rollout_completion() {
+        let (hub, _) = MemoryHub::scripted();
+        let deploy = hub.connect("deploy");
+        let set = json!({
+            "units": {
+                "builder": {
+                    "version": V_A,
+                    "builds": {"linux-x86_64": B_BLD_2, "macos-arm64": B_MAC_1},
+                    "runs": {}
+                }
+            },
+            "wanted": {"builder": V_A},
+            "builds": {
+                B_BLD_2: {
+                    "unit": "builder",
+                    "version": V_A,
+                    "platform": "linux-x86_64",
+                    "without": [],
+                    "passed": true,
+                    "evidence": "doc.builder.build.b2",
+                    "seq": 1
+                }
+            },
+            "asks": {
+                "ov-1": {
+                    "unit": "builder",
+                    "version": V_A,
+                    "prior": null,
+                    "signed": null,
+                    "force": "ov-1",
+                    "builds": {"linux-x86_64": B_BLD_2, "macos-arm64": B_MAC_1},
+                    "since": "20261225T000000Z"
+                }
+            },
+            "stalled": {"builder": "waiting for host-a"},
+            "cancelled": {"builder": {"build": B_BLD_2, "order": 1, "reason": "interrupted"}},
+            "waiting": {B_BLD_2: B_NEW},
+            "ways": {"builder": format!("hgl-ai deploy recover {B_BLD_2} --reason TEXT")},
+            "flight": null,
+            "ended": {},
+            "ends": {}
+        });
+        put_doc(&deploy, SET, set).await;
+
+        // host-a is on V_A with old build B_BLD_1; host-b is already on V_A + B_MAC_1.
+        let host_a = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {"builder": unit_rec_build(V_A, V_0, B_BLD_1, "idle", None)},
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-a", host_a).await;
+
+        let host_b = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "macos-arm64",
+            "units": {"builder": unit_rec_build(V_A, V_0, B_MAC_1, "idle", None)},
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-b", host_b).await;
+
+        let client = hub.connect("operator");
+
+        // Unfiltered table: host-a shows wanted build + stall; host-b is settled (`-`).
+        let full = status(&client, &[]).await;
+        let text = render(&full);
+        let line_a = find_line(&text, "host-a  builder");
+        assert!(line_a.contains(&format!("wanted build {B_BLD_2}")), "{line_a}");
+        assert!(line_a.contains("waiting for host-a"), "{line_a}");
+        let line_b = find_line(&text, "host-b  builder");
+        assert!(line_b.ends_with("idle   -"), "{line_b}");
+
+        // `--waiting` keeps host-a and drops already-current host-b.
+        let w = status(&client, &["--waiting"]).await;
+        assert_eq!(keys(&w["hosts"]), vec!["doc.deploy.host.host-a"]);
+
+        // `--host host-b --unit builder --waiting` drops host-b, ask, stall, and waiting.
+        let flags = ["--host", "host-b", "--unit", "builder", "--waiting"];
+        let b_w = status(&client, &flags).await;
+        assert!(keys(&b_w["hosts"]).is_empty());
+        assert!(keys(&b_w["set"]["asks"]).is_empty());
+        assert!(keys(&b_w["set"]["stalled"]).is_empty());
+        assert!(keys(&b_w["set"]["cancelled"]).is_empty());
+        assert!(keys(&b_w["set"]["waiting"]).is_empty());
+        assert_eq!(render(&b_w), NONE_TEXT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signed_order_stall_and_blocked_flight_are_scoped_to_target_host() {
+        let (hub, _) = MemoryHub::scripted();
+        let deploy = hub.connect("deploy");
+        let end_cmd = "hgl-ai deploy override end f1 --reason TEXT";
+        let set = json!({
+            "units": {
+                "builder": {"version": V_A, "builds": {}, "runs": {}},
+                "deploy": {"version": V_2, "builds": {}, "runs": {}}
+            },
+            "wanted": {"builder": V_A, "deploy": V_2},
+            "asks": {
+                "s1": {
+                    "unit": "builder",
+                    "version": V_B,
+                    "prior": V_A,
+                    "signed": {
+                        "order": {
+                            "id": "ord-s1",
+                            "unit": "builder",
+                            "host": "host-a",
+                            "version": V_B,
+                            "prior": V_A,
+                            "build": B_BLD_2
+                        },
+                        "signer": "U1",
+                        "signature": "00"
+                    },
+                    "force": null,
+                    "builds": {},
+                    "since": "20261225T000000Z"
+                }
+            },
+            "stalled": {"builder": "signed build missing"},
+            "stalled_orders": {"builder": V_B},
+            "ways": {
+                "builder": format!("hgl-ai build again {B_BLD_2}"),
+                "deploy": end_cmd
+            },
+            "flight": {
+                "signed": {
+                    "order": {
+                        "id": "f1",
+                        "unit": "deploy",
+                        "host": "host-a",
+                        "version": V_2,
+                        "prior": V_1,
+                        "build": B_DEPLOY
+                    },
+                    "signer": "U1",
+                    "signature": "00"
+                },
+                "prior_build": B_BLD_1,
+                "platform": "linux-x86_64",
+                "without": [],
+                "force": null,
+                "request": null
+            },
+            "blocked": format!("host-a does not report, `{end_cmd}` ends its order for deploy"),
+            "ended": {},
+            "ends": {}
+        });
+        put_doc(&deploy, SET, set).await;
+
+        let host_a = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {
+                "builder": unit_rec(V_A, V_0, "idle", None),
+                "deploy": unit_rec(V_1, V_0, "installing", Some(V_2))
+            },
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-a", host_a).await;
+
+        let host_b = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "macos-arm64",
+            "units": {
+                "builder": unit_rec(V_A, V_0, "idle", None),
+                "deploy": unit_rec(V_2, V_1, "idle", None)
+            },
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-b", host_b).await;
+
+        let client = hub.connect("operator");
+
+        // Under `--host host-b`, signed stall, its way, and the excluded flight's blocked/way go.
+        let b = status(&client, &["--host", "host-b"]).await;
+        assert!(b["set"]["flight"].is_null());
+        assert!(b["set"]["blocked"].is_null());
+        assert!(keys(&b["set"]["asks"]).is_empty());
+        assert!(keys(&b["set"]["stalled"]).is_empty());
+        assert!(keys(&b["set"]["stalled_orders"]).is_empty());
+        assert!(keys(&b["set"]["ways"]).is_empty());
+        let b_text = render(&b);
+        assert!(!b_text.contains("Blocked:"), "{b_text}");
+        assert!(!b_text.contains("override end f1"), "{b_text}");
+        assert!(!b_text.contains("signed build missing"), "{b_text}");
+
+        // Under `--host host-b --waiting`, idle host-b has nothing waiting.
+        let b_w = status(&client, &["--host", "host-b", "--waiting"]).await;
+        assert!(keys(&b_w["hosts"]).is_empty());
+        assert_eq!(render(&b_w), NONE_TEXT);
+
+        // Under `--unit builder`, excluded deploy flight's `blocked` is cleared.
+        let u = status(&client, &["--unit", "builder"]).await;
+        assert!(u["set"]["blocked"].is_null());
+        let u_text = render(&u);
+        assert!(!u_text.contains("Blocked:"), "{u_text}");
+        let line_a = find_line(&u_text, "host-a  builder");
+        assert!(line_a.contains("signed build missing"), "{line_a}");
+        let line_b = find_line(&u_text, "host-b  builder");
+        assert!(line_b.ends_with("idle   -"), "{line_b}");
+
+        // Under `--host host-a`, both flight alert and signed stall stay.
+        let a = status(&client, &["--host", "host-a"]).await;
+        assert!(a["set"]["blocked"].is_string());
+        let a_text = render(&a);
+        assert!(a_text.contains("Blocked: host-a does not report"), "{a_text}");
+        assert!(a_text.contains("signed build missing"), "{a_text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_notify_and_control_chars_render_cleanly() {
+        let (hub, _) = MemoryHub::scripted();
+        let deploy = hub.connect("deploy");
+        let set = json!({
+            "units": {"builder": {"version": V_A, "builds": {}, "runs": {}}},
+            "wanted": {"builder": V_A},
+            "blocked": "line1\nline2\tbad\x1b[31m",
+            "flight": null,
+            "ended": {},
+            "ends": {}
+        });
+        put_doc(&deploy, SET, set).await;
+
+        let mut rec = unit_rec(V_A, V_0, "idle", None);
+        rec["pending"] = json!("ord-99");
+        let host_a = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {"builder": rec},
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-a", host_a).await;
+
+        let client = hub.connect("operator");
+        let val = status(&client, &["--waiting"]).await;
+        assert_eq!(keys(&val["hosts"]), vec!["doc.deploy.host.host-a"]);
+        let text = render(&val);
+        assert!(text.contains("Blocked: line1\\nline2\\tbad\\u{1b}[31m"), "{text}");
+        assert!(text.contains("pending notify ord-99"), "{text}");
+        assert!(!text.contains('\t'), "{text}");
+        assert!(!text.contains('\x1b'), "{text}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1380,6 +2262,23 @@ mod tests {
             client: hub.connect("operator"),
             runtime,
         };
+
+        // Explicit expected-output checks for `--json` and tabular CLI output.
+        let json_cmd = ["deploy", "status", "--unit", "tester", "--json"];
+        let (code, json_out, err) = invoke(&cli, &json_cmd);
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(keys(&parsed["hosts"]), vec!["doc.deploy.host.host-a"]);
+        assert_eq!(keys(&parsed["set"]["waiting"]), vec![B_OLD, B_RETRY]);
+        assert!(parsed["set"]["flight"].is_null());
+
+        let (code, text_out, err) = invoke(&cli, &["deploy", "status", "--unit", "tester"]);
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+        assert!(text_out.contains("Flights:\n"), "{text_out}");
+        assert!(text_out.contains("waiting  ask-1"), "{text_out}");
+        assert!(text_out.contains(B_RETRY), "{text_out}");
+        assert!(text_out.contains("host-a  tester"), "{text_out}");
+        assert!(text_out.contains("Restarts: none"), "{text_out}");
 
         let combos: &[&[&str]] = &[
             &[],
