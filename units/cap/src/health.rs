@@ -97,11 +97,9 @@ pub fn check_settings(host_file: Option<&Path>) -> Check {
                 ),
                 "create the host file or check --host-file",
             ),
-            SettingsLoad::Invalid(why) => Check::fail(
-                "settings",
-                sanitize(&why),
-                "correct [cap] in the host file",
-            ),
+            SettingsLoad::Invalid(why) => {
+                Check::fail("settings", sanitize(&why), "correct [cap] in the host file")
+            }
         });
     }
 
@@ -117,11 +115,9 @@ pub fn check_settings(host_file: Option<&Path>) -> Check {
                     let detail = format!("defaults (no host file at {shown}); {summary}");
                     Check::ok("settings", detail)
                 }
-                SettingsLoad::Invalid(why) => Check::fail(
-                    "settings",
-                    sanitize(&why),
-                    "correct [cap] in the host file",
-                ),
+                SettingsLoad::Invalid(why) => {
+                    Check::fail("settings", sanitize(&why), "correct [cap] in the host file")
+                }
             }
         }
         Err(err) => Check::warn(
