@@ -44,10 +44,11 @@ needs. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `[builder.waits]` sets the builder's waits, each a duration such as `30s`
 or `2m`. A running builder reads the table again, so a change needs no
 restart. A bad table is refused as a whole and the last good one stays in
-force, also over a restart. `builder waits [--host HOST]` prints what is
-in force on a builder (`doc.builder.waits.<host>`), the `owner` epoch of
-the start that wrote it, and why its table was refused. A refusal names
-the key and never its value.
+force, also over a restart. `builder waits [--host HOST]` prints a
+human-readable summary of what is in force on a builder
+(`doc.builder.waits.<host>`), the `owner` epoch of the start that wrote
+it, and why its table was refused, or the full JSON document with
+`--json`. A refusal names the key and never its value.
 
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |

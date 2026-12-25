@@ -634,9 +634,10 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
 
 ### Wide landings
 
-A landing of `kit/` or `contracts/` voids every other gate, and nothing passes one whose gate
-is under way. Two live settings under `[lander.wide]` hold new wide gates to quiet hours and
-bound how many run at once (#5659):
+A landing whose gate is `kit` or `contracts` voids every other gate, and nothing passes one
+whose gate is under way. Two live settings under `[lander.wide]` hold new wide gates to quiet
+hours and bound how many run at once (#5659). They apply where `kit` or `contracts` is the
+chosen gate (not in a `repository`-only repository, which has no separate units):
 
 - `wide.at_once` (default `1`): how many wide asks may have a gate or land at once. With `0`,
   no new wide gate starts while any already begun may finish.
@@ -645,10 +646,11 @@ bound how many run at once (#5659):
 - An ask outside them waits without a gate and holds up nobody: it takes no place in
   `gates_ahead`, nothing is stacked on it, and later asks land past it. Line 5 is `missing`
   and says until when (the next opening time in UTC, the wide pull requests ahead of it, or
-  that `wide.at_once` is `0`).
+  that `wide.at_once` is `0`). Admission is rechecked against live settings and the clock right
+  before saving and sending fresh wide gate requests.
 - One whose gate has already begun on the current `main` (work running or a proof passed) may
-  finish and land even after `wide.hours` ends or `wide.at_once` falls. `override merge` is
-  unaffected.
+  finish, retry untaken platforms, and land even after `wide.hours` ends or `wide.at_once`
+  falls. `override merge` is unaffected.
 
 ### A gate on top of those ahead
 

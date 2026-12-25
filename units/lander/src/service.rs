@@ -132,7 +132,10 @@ struct Lane {
     /// The asks with a gate request that the builder refused or did not answer. One stays
     /// here while any of its gates waits to be asked for again.
     untaken: BTreeSet<String>,
-    /// Wide (`kit/` or `contracts/`) asks whose saved gates on `main` were found neither
+    /// Wide (`kit` or `contracts`) asks confirmed to have an active begun gate on `main`
+    /// at the last look (`request -> main`).
+    wide_begun: BTreeMap<String, String>,
+    /// Wide (`kit` or `contracts`) asks whose saved gates on `main` were found neither
     /// running nor ready on the last look, so they do not hold up another wide ask.
     wide_idle: BTreeSet<String>,
     /// What each open ask changes, as the last look saw it.
@@ -167,6 +170,7 @@ impl Lane {
             words: BTreeMap::new(),
             gates: Vec::new(),
             untaken: BTreeSet::new(),
+            wide_begun: BTreeMap::new(),
             wide_idle: BTreeSet::new(),
             changes: BTreeMap::new(),
             stack: Stack::default(),
@@ -276,6 +280,9 @@ struct Asking {
     base: Option<(String, Vec<String>)>,
     /// Another gate of it was not taken, and is not due yet.
     held: bool,
+    /// Wide (`kit` or `contracts`) ask whose gate has not begun yet: rechecked against live
+    /// `[lander.wide]`, the clock and begun wide asks before saving and sending.
+    fresh_wide: bool,
 }
 
 impl Asking {
@@ -363,11 +370,14 @@ struct Ahead {
     left: u32,
     /// All open asks of this round (`request -> pr`), to see saved wide gates ahead of their turn.
     prs: BTreeMap<String, u64>,
-    /// Wide (`kit/` or `contracts/`) asks judged active in this round (`request -> pr`).
+    /// Wide (`kit` or `contracts`) asks judged active in this round (`request -> pr`).
     wide_active: BTreeMap<String, u64>,
+    /// Wide asks judged in this round whose gate has already begun and is active.
+    wide_begun: BTreeSet<String>,
     /// Asks already judged in this round.
     wide_seen: BTreeSet<String>,
-    /// Later asks assumed active from `lane.gates` when an earlier wide ask waited on them.
+    /// Later asks assumed active from `lane.wide_begun` or `lane.gates` when an earlier wide
+    /// ask waited on them.
     wide_assumed: BTreeSet<String>,
     /// One of `wide_assumed` was no longer active when judged, so look again at once.
     wide_recheck: bool,
@@ -376,8 +386,10 @@ struct Ahead {
 }
 
 impl Ahead {
-    /// Other wide asks currently active: already judged active in this round, or saved on
-    /// `main` for a later ask in this round that is neither untaken nor known idle.
+    /// Other wide asks currently active: already judged active in this round, confirmed begun
+    /// on `main` at the last look, or saved on `main` for a later ask in this round that is not
+    /// known idle. Does not skip `lane.untaken`, since one late platform marks the whole ask
+    /// untaken even while other platforms are running.
     fn wide_busy(
         &self,
         self_request: &str,
@@ -391,12 +403,20 @@ impl Ahead {
             }
         }
         if let Some(main) = main {
+            for (req, saved_main) in &lane.wide_begun {
+                if req != self_request
+                    && saved_main == main
+                    && !self.wide_seen.contains(req)
+                    && let Some(&pr) = self.prs.get(req)
+                {
+                    busy.entry(req.clone()).or_insert((pr, true));
+                }
+            }
             for row in &lane.gates {
                 if row.request != self_request
                     && row.main == main
                     && plan::is_area(&row.unit)
                     && !self.wide_seen.contains(&row.request)
-                    && !lane.untaken.contains(&row.request)
                     && !lane.wide_idle.contains(&row.request)
                     && let Some(&pr) = self.prs.get(&row.request)
                 {
@@ -1524,6 +1544,7 @@ impl Lander {
         lane.told.retain(|request, _| open(request));
         lane.unproven.retain(|request, _| open(request));
         lane.untaken.retain(open);
+        lane.wide_begun.retain(|request, _| open(request));
         lane.wide_idle.retain(open);
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
@@ -1550,6 +1571,7 @@ impl Lander {
             left: s.figures.gates_ahead,
             prs,
             wide_active: BTreeMap::new(),
+            wide_begun: BTreeSet::new(),
             wide_seen: BTreeSet::new(),
             wide_assumed: BTreeSet::new(),
             wide_recheck: false,
@@ -1565,7 +1587,8 @@ impl Lander {
                 }
             }
         }
-        match Box::pin(self.ask_gates(lane, &r, &s, ahead.open)).await {
+        let wide_begun = ahead.wide_begun.len();
+        match Box::pin(self.ask_gates(lane, &r, &s, ahead.open, wide_begun)).await {
             // Each status is to name the build that was asked for.
             Ok(true) => return Ok((true, None)),
             Ok(false) => {}
@@ -2030,20 +2053,21 @@ impl Lander {
         // may finish even after `wide.hours` ends or `wide.at_once` falls.
         let begun = judged.running || !judged.work.is_empty();
         if wide && judged.standing.end().is_none() && !begun && judged.gating {
+            let wide_cfg = self.settings.current().wide;
             let now = self.now();
             let only_gate_pre = !judged.standing.holds() && judged.standing.only_gate_open();
-            let defer = if s.wide.at_once == 0 {
+            let defer = if wide_cfg.at_once == 0 {
                 Some(WIDE_HELD.into())
-            } else if let Some(until) = s.wide.next_open(now) {
+            } else if let Some(until) = wide_cfg.next_open(now) {
                 Some(format!(
                     "no build yet: kit/ and contracts/ landings wait until {} \
                      (wide.hours is {} UTC)",
                     hgl_ai_kit::clock::utc_stamp(until),
-                    s.wide.hours
+                    wide_cfg.hours
                 ))
             } else if only_gate_pre {
                 let busy = ahead.wide_busy(&ask.request, judged.main.as_deref(), lane);
-                if busy.len() >= s.wide.at_once as usize {
+                if busy.len() >= wide_cfg.at_once as usize {
                     for (req, _, assumed) in &busy {
                         if *assumed {
                             ahead.wide_assumed.insert(req.clone());
@@ -2057,7 +2081,7 @@ impl Lander {
                     Some(format!(
                         "no build yet: kit/ and contracts/ landings wait for {names} to land \
                          (wide.at_once is {})",
-                        s.wide.at_once
+                        wide_cfg.at_once
                     ))
                 } else {
                     None
@@ -2092,7 +2116,16 @@ impl Lander {
             if active {
                 lane.wide_idle.remove(&ask.request);
                 ahead.wide_active.insert(ask.request.clone(), ask.pr);
+                if begun {
+                    ahead.wide_begun.insert(ask.request.clone());
+                    if let Some(main) = &judged.main {
+                        lane.wide_begun.insert(ask.request.clone(), main.clone());
+                    }
+                } else {
+                    lane.wide_begun.remove(&ask.request);
+                }
             } else {
+                lane.wide_begun.remove(&ask.request);
                 lane.wide_idle.insert(ask.request.clone());
                 if ahead.wide_assumed.contains(&ask.request) {
                     ahead.wide_recheck = true;
@@ -2134,6 +2167,7 @@ impl Lander {
                     requests: judged.open,
                     base: judged.base,
                     held: judged.held.is_some(),
+                    fresh_wide: wide && !begun,
                 });
                 return Ok(Next::Waits);
             }
@@ -2773,24 +2807,62 @@ impl Lander {
         trouble
     }
 
+    /// Recheck fresh wide asks against live `[lander.wide]`, the clock and begun wide asks of
+    /// this round before saving or sending. Retries of already-begun wide gates stay.
+    fn filter_fresh_wide(
+        &self,
+        lane: &mut Lane,
+        open: &mut Vec<Asking>,
+        wide_begun: usize,
+    ) -> bool {
+        if !open.iter().any(|asking| asking.fresh_wide) {
+            return false;
+        }
+        let wide = self.settings.current().wide;
+        let mut room = match wide.allows(self.now()) {
+            true => (wide.at_once as usize).saturating_sub(wide_begun),
+            false => 0,
+        };
+        let mut dropped = false;
+        open.retain(|asking| {
+            if !asking.fresh_wide {
+                return true;
+            }
+            if room > 0 {
+                room -= 1;
+                return true;
+            }
+            lane.wide_idle.insert(asking.ask.request.clone());
+            dropped = true;
+            false
+        });
+        dropped
+    }
+
     /// Send the gate requests of a round together, once the main of each is saved.
-    /// `true`: look again, as the builder took all of an ask, or no entry is left.
-    /// An unanswered request is sent again under its own id. The builder answers what it
-    /// did. One that it did not take is an error here, and goes again under another id
-    /// after the wait ([plan::Told]).
+    /// `true`: look again, as the builder took all of an ask, a fresh wide ask was held back,
+    /// or no entry is left. An unanswered request is sent again under its own id. The builder
+    /// answers what it did. One that it did not take is an error here, and goes again under
+    /// another id after the wait ([plan::Told]).
     async fn ask_gates(
         &self,
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
         mut open: Vec<Asking>,
+        wide_begun: usize,
     ) -> Result<bool> {
         let mut unkept = self.keep_bases(lane, &mut open).await;
+        let mut dropped = self.filter_fresh_wide(lane, &mut open, wide_begun);
         if open.is_empty() {
-            return unkept.map_or(Ok(false), Err);
+            return unkept.map_or(Ok(dropped), Err);
         }
         if !self.save_gates(lane, r, s, &mut open, &mut unkept).await? {
             return unkept.map_or(Ok(true), Err);
+        }
+        dropped |= self.filter_fresh_wide(lane, &mut open, wide_begun);
+        if open.is_empty() {
+            return unkept.map_or(Ok(dropped), Err);
         }
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
         let answers = join_all(open.into_iter().map(|asking| async move {
@@ -2834,7 +2906,7 @@ impl Lander {
         }
         match trouble {
             Some(e) if !sent => Err(e),
-            _ => Ok(sent),
+            _ => Ok(sent || dropped),
         }
     }
 

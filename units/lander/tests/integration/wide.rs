@@ -342,3 +342,83 @@ async fn midnight_wrapping_wide_hours_hold_outside_and_allow_past_midnight() -> 
     run.running.stop().await?;
     Ok(())
 }
+
+/// #34 is judged inside wide hours; before the batch is saved and sent, either the clock
+/// crosses the end of wide hours or `wide.at_once` is lowered to 0 live. Neither sends a
+/// fresh gate for #34, while #35 (a normal unit) still lands.
+#[tokio::test]
+async fn fresh_wide_gate_is_rechecked_before_dispatch() -> Result<()> {
+    for pause in [false, true] {
+        let files = ["kit/src/lib.rs", "units/demo/src/a"];
+        let wide = "at_once=1\nhours='01:00-07:00'";
+        let (run, _) = start_wide("20261218T065955Z", Work::Pass, &files, wide, "").await?;
+        let held = run.hub.gate("get:doc.forge.risk.demo.35");
+        let shift = async {
+            held.reached().await;
+            if pause {
+                run.fleet.wide("at_once=0\nhours='01:00-07:00'")?;
+            } else {
+                run.fleet.clock.set(stamp("20261218T070000Z"));
+            }
+            held.open();
+            std::future::pending::<Result<()>>().await
+        };
+        let wait = if pause {
+            "wide.at_once is 0"
+        } else {
+            "wait until 20261219T010000Z (wide.hours is 01:00-07:00 UTC)"
+        };
+        tokio::select! {
+            biased;
+            ended = shift => ended?,
+            ended = run.until(|hub| landings(hub) == [35] && says_line5(hub, 34, wait)) => ended?,
+        }
+        assert_eq!(gates_of(&run.hub, 34), 0, "pause={pause}");
+        assert_eq!(landings(&run.hub), [35], "pause={pause}");
+        assert!(stated(&run.hub, REFUSED).is_empty(), "pause={pause}");
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// #35 has `kit linux-x86_64` building while `kit macos-arm64` replies late, which puts #35
+/// in `untaken`. When #34 becomes ready ahead of it, #34 must still wait for #35, and once
+/// wide hours end, #35's already-begun gate keeps retrying its untaken platform.
+#[tokio::test]
+async fn partial_untaken_running_wide_gate_blocks_late_ask_and_retries_past_hours() -> Result<()> {
+    let files = ["kit/src/a.rs", "kit/src/b.rs"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let late = "evt.forge.review";
+    let at = "20261218T065000Z";
+    let work = Work::LateAndLost("kit");
+    let (run, facts) = start_wide(at, work, &files, wide, late).await?;
+    let main = run.fleet.rig.staged.main.clone();
+    let partial = |hub: &MemoryHub| {
+        told(hub, 35).iter().any(|m| {
+            let (_, rec) = row(m, 5);
+            m.body["main"] == json!(main)
+                && rec.contains("kit linux-x86_64: build ")
+                && rec.contains("kit macos-arm64: no build yet")
+        })
+    };
+    run.until(partial).await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+
+    // #34 becomes ready ahead in queue order and must wait for #35 despite #35's late macOS.
+    let missing: Vec<_> = facts.into_iter().filter(|m| m.env.kind == late).collect();
+    run.fleet.publish(&missing).await?;
+    let wait = "wait for #35 to land (wide.at_once is 1)";
+    run.until(|hub| says_line5(hub, 34, wait)).await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+
+    // Once wide hours end, #35 (already begun) still retries macOS while #34 waits for tomorrow.
+    let before_35 = gates_of(&run.hub, 35);
+    run.fleet.clock.set(stamp("20261218T073000Z"));
+    let until_next = "wait until 20261219T010000Z (wide.hours is 01:00-07:00 UTC)";
+    run.until(|hub| gates_of(hub, 35) > before_35 && says_line5(hub, 34, until_next))
+        .await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
