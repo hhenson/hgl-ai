@@ -369,6 +369,12 @@ fn a_new_sign_in_goes_to_every_binding() {
         assert_eq!(copy(&login), cleared());
         assert_eq!(account(&login), before);
         assert!(login.join("renewal.offer").exists());
+        // Both bindings are as set up above.
+        assert_eq!(copy(&one), sign_in("x", "y", i64::MAX));
+        assert!(!one.join(".credentials.json.hgl").exists());
+        assert_eq!(copy(&two), sign_in("access-0", "refresh-0", FAR));
+        let part = std::fs::read_to_string(two.join(".credentials.json.hgl")).unwrap();
+        assert_eq!(part, sign_in("x", "z", i64::MAX).to_string());
         return;
     }
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
