@@ -37,9 +37,10 @@ configuration and NULL `SYS_seccomp` prerequisite probe, and `--sockets` kernel
 external commands. When `--profile NAME` is passed, it also derives a `profile`
 check from the collected sandbox probe—reporting whether that profile (such as
 `seat`, `build`, `fetch`, or `source`) can run on the current host and failing
-when required prerequisites are missing (including Landlock ABI 6, seccomp, the
-metadata seccomp listener for `source` on Linux, or an already-confined macOS
-process where nested Seatbelt profiles are refused). With `--json` it prints a
+when required prerequisites are missing (including Landlock ABI 6, seccomp, and
+the metadata seccomp listener for `source` on Linux, warning when `AF_UNIX`
+restrictions leave its metadata socketpair unconfirmed, or failing on an
+already-confined macOS process where nested Seatbelt profiles are refused). With `--json` it prints a
 `health.v1` object on stdout; without it, human-readable check lines. It exits `0`
 when no check fails and `1` otherwise.
 

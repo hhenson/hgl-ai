@@ -1759,7 +1759,7 @@ impl Lander {
         let (pulls, through) = {
             let mut history = self.history.lock().await;
             history.configure(figures);
-            (history.told(repo, &known).await?, history.through())
+            (history.told(repo, &known).await?, history.whole_through())
         };
         let known = self.visits(seen, repo).await?;
         if let Err(e) = known.forget(|pr| pulls.get(&pr) == Some(&None)).await {

@@ -584,6 +584,7 @@ pub fn check_profile(profile: Profile, sandbox: &SandboxProbe) -> Check {
         seccomp_status,
         seccomp_install,
         sockets_listener,
+        sockets_unix,
         ..
     } = sandbox
     else {
@@ -658,8 +659,8 @@ pub fn check_profile(profile: Profile, sandbox: &SandboxProbe) -> Check {
         }
     };
 
-    // The `source` profile installs a seccomp user-notification listener to mediate
-    // file mode and timestamp updates (hgl-ai#3573).
+    // The `source` profile installs a seccomp user-notification listener over an
+    // AF_UNIX stream socketpair to mediate file mode and timestamp updates (hgl-ai#3573).
     if profile == Profile::Source && seccomp_usable {
         match sockets_listener {
             SyscallProbe::ReachedKernel => {}
@@ -675,6 +676,14 @@ pub fn check_profile(profile: Profile, sandbox: &SandboxProbe) -> Check {
                     .push("run outside an enclosing sandbox that restricts seccomp listeners");
             }
         }
+    }
+    if profile == Profile::Source
+        && let Err(why) = sockets_unix
+    {
+        let msg = format!("AF_UNIX restricted ({why}); stream socketpair unconfirmed");
+        warnings.push(msg);
+        let fix = "verify enclosing policy allows AF_UNIX SOCK_STREAM socketpair";
+        warn_fixes.push(fix);
     }
 
     let check = if !failures.is_empty() {
@@ -1172,6 +1181,28 @@ mod tests {
         assert!(src_warn.fix.is_some());
         let build_ok = check_profile(Profile::Build, &maybe_listener);
         assert_eq!(build_ok.level, Level::Ok);
+
+        // Restricted AF_UNIX warns `source` independently of listener denial, since the
+        // datagram probe cannot distinguish datagram-only vs blanket AF_UNIX denial.
+        let unix_restricted = LinuxFixture {
+            sockets_unix: Err("Permission denied (os error 13)".into()),
+            ..LinuxFixture::ready()
+        }
+        .probe();
+        let src_unix = check_profile(Profile::Source, &unix_restricted);
+        assert_eq!(src_unix.level, Level::Warn);
+        assert!(src_unix.detail.contains("AF_UNIX"));
+        assert!(src_unix.detail.contains("socketpair"));
+        assert!(src_unix.fix.is_some());
+        for profile in [
+            Profile::Seat,
+            Profile::Build,
+            Profile::Fetch,
+            Profile::Reviewer,
+        ] {
+            let ok = check_profile(profile, &unix_restricted);
+            assert_eq!(ok.level, Level::Ok, "{profile:?}: {ok:?}");
+        }
 
         // Missing or old Landlock ABI fails every profile with an actionable fix.
         for bad_abi in [Ok(5), Err("Function not implemented".into())] {
