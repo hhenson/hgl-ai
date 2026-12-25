@@ -566,6 +566,18 @@ fn many_links(tree: &Path, count: usize) {
     }
 }
 
+/// The answer of a removal with a long list fits in what the bridge reads. It names the
+/// directory of the copies, and the mark at `path` has the 800 files that were left.
+fn short_answer(gone: &Value, path: &Path) {
+    assert!(gone.to_string().len() < 64 << 10);
+    let mark: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let listed = &mark["result"]["kept"];
+    assert_eq!(listed["files"], json!(["demo#12/measured.txt"]));
+    assert_eq!(listed["left"].as_array().unwrap().len(), 800);
+    assert_eq!(gone["kept"], json!({"dir":listed["dir"]}));
+    assert!(dir(&gone["kept"]).join("demo#12/measured.txt").is_file());
+}
+
 /// The record of a removal can be long. Each of its references outlives the removal and the
 /// later lives, whose removals have long lists too.
 #[test]
@@ -584,15 +596,9 @@ fn a_long_record_loses_no_saved_work() {
     let gone = f.ok(&SALVAGE, Value::Null);
     let path = f.root.join("work/.tasks/.removed-demo#12");
     assert!(fs::metadata(&path).unwrap().len() > 1 << 20);
-    assert_eq!(gone["kept"]["files"], json!(["demo#12/measured.txt"]));
-    assert_eq!(gone["kept"]["left"].as_array().unwrap().len(), 800);
+    short_answer(&gone, &path);
     assert!(gone.get("rest").is_none(), "the place was kept");
-    // Told again it names the same places, and fits in what the bridge reads of an answer.
-    let told = asked_again(&f, KEY);
-    assert!(told.to_string().len() < 64 << 10);
-    let mut short = gone.clone();
-    short["kept"] = json!({"dir":gone["kept"]["dir"]});
-    assert_eq!(told, short);
+    assert_eq!(asked_again(&f, KEY), gone);
     let patch = Path::new(gone["salvage"].as_str().unwrap());
     let text = fs::read_to_string(patch).unwrap();
     let mut lines = text.lines();
@@ -606,7 +612,7 @@ fn a_long_record_loses_no_saved_work() {
         many_links(&tree, 800);
         f.free(KEY, turn("impl"));
         let gone = f.ok(&["remove", KEY], Value::Null);
-        assert_eq!(gone["kept"]["left"].as_array().unwrap().len(), 800);
+        short_answer(&gone, &path);
         tree = dir(&f.ok(&["make"], of(life)));
     }
     f.free(KEY, turn("impl"));

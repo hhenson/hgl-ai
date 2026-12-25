@@ -167,6 +167,13 @@ impl Local {
         Ok(self)
     }
 
+    /// `build shell`'s lane, beside the builder service of this root: it records nothing,
+    /// and heeds the service's records.
+    pub fn beside_service(mut self) -> Self {
+        self.launcher = Launcher::observing(self.root.join("records")).on_host(self.host.clone());
+        self
+    }
+
     /// `[builder] rust_default`: the toolchain provisioned as the default of each
     /// toolchain root the lane owns (BUILD-19).
     pub fn rust_default(mut self, channel: Option<String>) -> Self {
@@ -1767,6 +1774,7 @@ cargo fetch --offline --locked --target "$host""#;
             mem_bytes: 1 << 30,
             time: Duration::from_secs(120),
             address_limit: false,
+            pooled: false,
             macos_debug: false,
         };
         let cap = CapSpec::new(step.mem_bytes)
@@ -1851,7 +1859,8 @@ cargo fetch --offline --locked --target "$host""#;
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
-            .with_address_limit(step.address_limit);
+            .with_address_limit(step.address_limit)
+            .with_pooled(step.pooled);
         // A lane that owns its rustup home names it to every step (BUILD-19).
         let rustup = self.toolchain_dir();
         let direct = |launch: &mut super::launch::Launch| {
@@ -1989,13 +1998,16 @@ cargo fetch --offline --locked --target "$host""#;
                         continue;
                     }
                 };
+                // A command can set the mtime back, but not the ctime.
                 let version = format!(
-                    "{}:{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}:{}:{}",
                     meta.dev(),
                     meta.ino(),
                     meta.len(),
                     meta.mtime(),
-                    meta.mtime_nsec()
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec()
                 );
                 if !target.seen.insert((dir.join(&n), version)) {
                     continue;
@@ -2050,6 +2062,10 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn unsettled(&self) -> bool {
         self.launcher.unsettled()
+    }
+
+    fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.launcher.kept_changes()
     }
 
     fn keeps(&self, nonce: &str) -> Result<bool, HostError> {
@@ -2762,19 +2778,29 @@ mod tests {
         let archives = root.join("sources.1/archives");
         // The first start has no archive directory yet.
         assert!(!local.take_over(&Cancel::default()).unwrap().replaced);
-        std::fs::create_dir_all(archives.join(".partial-dir")).unwrap();
         let sum = "0".repeat(64);
         let partial = format!(".partial-{sum}-1-0");
+        // The publisher's name, but no regular file.
+        std::fs::create_dir_all(archives.join(format!(".partial-{sum}-1-1"))).unwrap();
         let outside = fixture.path().join("outside");
         for file in [
             &archives.join(&partial),
             &archives.join(&sum),
             &archives.join("notes"),
+            // Names that the publisher cannot make.
+            &archives.join(".partial-notes"),
+            &archives.join(format!(".partial-{sum}-1")),
+            &archives.join(format!(".partial-{sum}-1-x")),
+            &archives.join(format!(".partial-{sum}-01-0")),
+            &archives.join(format!(".partial-{sum}-1-00")),
+            &archives.join(format!(".partial-{sum}-{}-0", 1_u64 << 32)),
+            &archives.join(format!(".partial-{sum}-1-0-0")),
+            &archives.join(".partial-0-1-0"),
             &outside,
         ] {
             std::fs::write(file, b"archive").unwrap();
         }
-        std::os::unix::fs::symlink(&outside, archives.join(".partial-link")).unwrap();
+        std::os::unix::fs::symlink(&outside, archives.join(format!(".partial-{sum}-1-2"))).unwrap();
         let names = || {
             let entries = std::fs::read_dir(&archives).unwrap();
             entries
@@ -3033,6 +3059,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
             cargo: None,
         };
@@ -3091,6 +3118,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
             limit_slice: false,
             track_profile: false,
@@ -3168,6 +3196,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
         };
         for mode in [
@@ -3241,6 +3270,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
         };
         let mut cmd = Command::new("/usr/bin/env");

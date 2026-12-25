@@ -9,6 +9,7 @@ mod bound;
 mod chores;
 mod command;
 mod completion;
+mod deputy;
 mod dispatch;
 mod dispatch_hold;
 mod ending;
@@ -30,6 +31,7 @@ mod role_service;
 mod routing;
 mod seat;
 mod service;
+mod standby;
 mod status;
 mod topics;
 mod tuning;
@@ -411,6 +413,8 @@ struct SeatRt {
     owed: held::Owed,
     pending: VecDeque<Delivery>,
     known: passed::Known,
+    /// The deputy's alone ([`deputy`]).
+    desk: deputy::Desk,
     running: Option<RunningTurn>,
     /// The result of the running turn, whose end is still to be written.
     done: Option<TurnOut>,
@@ -431,6 +435,8 @@ struct RunState {
     logins: accounts::Shown,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
+    /// The documents of seats that are not served here and left sessions here ([`deputy`]).
+    left_behind: std::collections::BTreeSet<String>,
     /// The seats that are held as their documents cannot be read. A worker followed
     /// here and a served seat's topics keep their own.
     unread: BTreeMap<String, seat::Unread>,
@@ -473,7 +479,8 @@ impl Bridge {
             .0)
     }
 
-    /// Serve until `stop`, or until the seat loop or the request service ends,
+    /// Take `bridge.lock` of the data directory, as a standby while another bridge has
+    /// it. Then serve until `stop`, or until the seat loop or the request service ends,
     /// which is an error: nothing here starts them again. A stop cuts running
     /// turns short, as a crash does, and the next start recovers them.
     pub async fn serve(
@@ -483,7 +490,25 @@ impl Bridge {
         boot_id: Option<String>,
         stop: impl Future<Output = ()>,
     ) -> Result<()> {
-        service::serve(hub, opts, service::Boot::new(boot, boot_id), stop).await
+        let boot = service::Boot::new(boot, boot_id);
+        Self::serve_with(&mut None, hub, opts, boot, stop).await
+    }
+
+    /// The same, with the lock left in `lock`: what is cut short here ends only with the
+    /// caller's runtime, and the next bridge must not recover it before.
+    async fn serve_with(
+        lock: &mut Option<FileLock>,
+        hub: Arc<dyn Hub>,
+        opts: Options,
+        boot: service::Boot,
+        stop: impl Future<Output = ()>,
+    ) -> Result<()> {
+        tokio::pin!(stop);
+        *lock = standby::lock(&hub, &opts, &boot, &mut stop).await?;
+        if lock.is_none() {
+            return Ok(());
+        }
+        service::serve(hub, opts, boot, stop).await
     }
 
     async fn serve_inbox(
@@ -697,7 +722,10 @@ impl Bridge {
             .bound
             .get(name)
             .and_then(|b| bindings::in_force(&b.seen));
-        let binding = bound.or_else(|| self.seats.get(name).map(|s| &s.cfg.binding));
+        let binding = bound.or_else(|| {
+            let seat = self.seats.get(name)?;
+            Some(seat.desk.running.as_ref().unwrap_or(&seat.cfg.binding))
+        });
         binding.map_or(Value::Null, |b| b["account"].clone())
     }
 

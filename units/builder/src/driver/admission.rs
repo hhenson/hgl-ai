@@ -7,6 +7,7 @@ use super::peaks::Peaks;
 use crate::Step;
 use crate::build::{AdmissionBlock, AdmissionWait};
 use crate::exec::HostError;
+use crate::turn::{Turn, gates_first};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -300,13 +301,16 @@ impl Ask {
     }
 }
 
-/// A waiting step's place in line: when it joined, when its backfill bound ends and
-/// what it asks for.
+/// A waiting step's place in line: when it joined, when its backfill bound ends, what
+/// it asks for and how its build stands to a gate.
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Place {
     since: Duration,
     deadline: Duration,
     ask: Ask,
+    /// An older builder writes none and reads past it.
+    #[serde(default, skip_serializing_if = "Turn::is_asked")]
+    turn: Turn,
 }
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
@@ -384,6 +388,7 @@ impl WaitTime {
 struct Waiting {
     key: (u64, usize),
     ask: Ask,
+    turn: Turn,
     since: Duration,
     prior: WaitTime,
 }
@@ -395,6 +400,7 @@ impl Waiting {
             since: self.since,
             deadline: self.since.saturating_add(remaining),
             ask: self.ask.clone(),
+            turn: self.turn,
         }
     }
 
@@ -484,6 +490,9 @@ pub struct Host {
     ledger: Option<Ledger>,
     #[cfg(test)]
     queued: std::sync::Condvar,
+    /// Notified once the pool knows of a launch.
+    #[cfg(test)]
+    known: std::sync::Condvar,
     #[cfg(feature = "integration")]
     pub(crate) blocked: tokio::sync::Notify,
 }
@@ -768,6 +777,8 @@ impl Host {
             ledger,
             #[cfg(test)]
             queued: Default::default(),
+            #[cfg(test)]
+            known: Default::default(),
             #[cfg(feature = "integration")]
             blocked: Default::default(),
         })
@@ -1107,6 +1118,37 @@ impl Host {
         state.notify();
     }
 
+    /// A pool that reads `held` bytes for each step whose launch it knows, and expects no
+    /// growth.
+    #[cfg(all(test, target_os = "linux", feature = "integration"))]
+    pub(crate) fn reading(total: u64, held: u64) -> Arc<Self> {
+        let mut host = Self::new(total, 8, true);
+        let own = Arc::get_mut(&mut host).unwrap();
+        own.rss = Box::new(move |steps| vec![Some(held); steps.len()]);
+        let rules = own.rules.get_mut().unwrap();
+        (rules.growth_percent, rules.largest_percent) = (0, 0);
+        host
+    }
+
+    /// What the running steps are charged, once the pool knows of the launch `nonce`, if
+    /// one is given. `None`: it was not told of that one.
+    #[cfg(all(test, target_os = "linux", feature = "integration"))]
+    pub(crate) fn charged(&self, nonce: Option<&str>) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        let (mut state, waited) = self
+            .known
+            // test-sleeps: exception: guards the event wait for a launch that is never told
+            .wait_timeout_while(state, Duration::from_secs(60), |s| {
+                nonce.is_some() && !s.running.values().any(|r| r.slice.as_deref() == nonce)
+            })
+            .unwrap();
+        if waited.timed_out() {
+            return None;
+        }
+        let (_, view, _) = self.free(&mut state, None, monotonic()).unwrap();
+        Some(view.charged)
+    }
+
     #[cfg(test)]
     pub(super) fn wait_for_queued(&self) {
         let (state, _) = self
@@ -1135,7 +1177,10 @@ impl Host {
     }
 
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
-        BuildAdmission { host: self.clone() }
+        BuildAdmission {
+            host: self.clone(),
+            turn: Turn::default(),
+        }
     }
 }
 
@@ -1144,6 +1189,7 @@ impl Host {
 #[derive(Clone)]
 pub struct BuildAdmission {
     pub(super) host: Arc<Host>,
+    turn: Turn,
 }
 
 impl std::fmt::Debug for BuildAdmission {
@@ -1156,6 +1202,11 @@ impl std::fmt::Debug for BuildAdmission {
 }
 
 impl BuildAdmission {
+    /// Its steps wait as a build of `turn` does.
+    pub(crate) fn of(self, turn: Turn) -> Self {
+        Self { turn, ..self }
+    }
+
     pub(super) fn width(&self) -> usize {
         self.host.width()
     }
@@ -1200,7 +1251,8 @@ impl BuildAdmission {
         });
         loop {
             wait.check()?;
-            // The installer has its own client and holds its entire cap until exit.
+            // The installer has its own client. It holds the permit until it ends, and once
+            // it is launched it is charged as a step is.
             let mut state = self.host.state.lock().unwrap();
             let permit = if bytes > self.host.rules().total {
                 if !client.awaits_pool(&mut state, 0, bytes) {
@@ -1238,6 +1290,7 @@ impl BuildAdmission {
         state.builds.insert(id, wake.clone());
         Client {
             host: self.host.clone(),
+            turn: self.turn,
             id,
             wake,
             blocked: Mutex::default(),
@@ -1247,6 +1300,7 @@ impl BuildAdmission {
 
 pub(super) struct Client {
     host: Arc<Host>,
+    turn: Turn,
     id: u64,
     wake: Wake,
     /// Why its last request was refused.
@@ -1514,6 +1568,7 @@ impl Client {
                 state.queue.push_back(Waiting {
                     key,
                     ask,
+                    turn: self.turn,
                     since: requested,
                     prior: state.paused.remove(&key).unwrap_or_default(),
                 });
@@ -1574,18 +1629,31 @@ impl Client {
         // One line over both builder processes, so that each earlier step is held back
         // only by those before it. The path breaks a tie as it does for the peer.
         let own = ledger.map(|l| l.path.as_path());
-        let mut line: Vec<_> = state
-            .queue
+        let (earlier, others): (Vec<_>, Vec<_>) = peers
             .iter()
-            .take_while(|w| w.key != key)
-            .map(|w| (own, w.place(rules.backfill)))
-            .chain(
-                peers
-                    .iter()
-                    .map(|(path, p)| (Some(path.as_path()), p.clone())),
-            )
-            .collect();
+            .map(|(path, p)| (Some(path.as_path()), p.clone()))
+            .partition(|(path, p)| since.is_none_or(|ours| (p.since, *path) < (ours, own)));
+        let mut mine = state.queue.iter().map(|w| (w.key, w.place(rules.backfill)));
+        let before = mine.by_ref().take_while(|(k, _)| *k != key);
+        let mut line: Vec<_> = before.map(|(_, p)| (own, p)).chain(earlier).collect();
+        let mut later: Vec<_> = mine.map(|(_, p)| (own, p)).chain(others).collect();
         line.sort_by_key(|(path, p)| (p.since, *path));
+        later.sort_by_key(|(path, p)| (p.since, *path));
+        let waited = match state.queue.iter().find(|w| w.key == key) {
+            Some(w) => w.elapsed(now).queued,
+            None => state.paused.get(&key).map_or(Duration::ZERO, |t| t.queued),
+        };
+        let turn = self.turn.when(waited >= rules.backfill);
+        // `None` is this step. A gate that joined later can be ahead of it, and one that
+        // yields can be behind it. All steps see one order, so no two wait for each other.
+        let mut all: Vec<_> = line.into_iter().map(Some).collect();
+        all.push(None);
+        all.extend(later.into_iter().map(Some));
+        let line = gates_first(all, |w| match w {
+            Some((_, p)) => p.turn.when(now >= p.deadline),
+            None => turn,
+        });
+        let line = line.into_iter().map_while(|w| w);
         let behind = |(path, ahead): (_, u64), request| {
             if path == own {
                 refused(AdmissionBlock::Backfill, request, Some(ahead))
@@ -1610,7 +1678,10 @@ impl Client {
             if !fits && due {
                 protected.get_or_insert(first);
             }
-            if fits && path != own && !due {
+            // A gate of the other builder goes at once before a later gate and before a
+            // step that yields.
+            let passes = place.turn == Turn::Gate && turn != Turn::Asked;
+            if fits && path != own && !due && !passes {
                 early.get_or_insert(first);
             } else if fits || (protected.is_some() && !may_pass(least)) {
                 return behind(first, least);
@@ -1740,6 +1811,8 @@ impl SliceRegistration {
         };
         running.slice = slice;
         running.launched = Some(now);
+        #[cfg(test)]
+        host.known.notify_all();
         // This is optional telemetry. Never rewrite the durable byte charge
         // here. A missing or incomplete update gets no peer RSS credit.
         if let Some(ledger) = &host.ledger
@@ -1921,7 +1994,7 @@ type PeerPlace = (std::path::PathBuf, Place);
 struct Peers {
     /// A protected waiter of unknown size goes first.
     blocked: bool,
-    /// The waiters of known size that joined before ours.
+    /// The waiters of known size, also those that joined after ours: a gate can be one.
     places: Vec<PeerPlace>,
     /// A pool holds the whole of it: a macOS profile handover.
     held: bool,
@@ -2119,11 +2192,10 @@ impl Ledger {
                                 .is_some_and(|first| (first.since, first.deadline) == head)
                         });
                     match places {
-                        Some(line) => peers.places.extend(
-                            line.into_iter()
-                                .filter(|p| before(p.since))
-                                .map(|p| (path.clone(), p)),
-                        ),
+                        Some(line) => {
+                            let line = line.into_iter().map(|p| (path.clone(), p));
+                            peers.places.extend(line);
+                        }
                         None => peers.blocked |= blocked,
                     }
                 }
@@ -3380,6 +3452,96 @@ mod tests {
         assert!(new.take(2, false).is_none());
         assert!(new.take(1, false).is_some());
         drop(held);
+    }
+
+    fn asks_for(host: &Arc<Host>, purpose: &str) -> Client {
+        host.build().of(Turn::of(purpose)).client(|| {})
+    }
+
+    /// hgl-ai#3139
+    #[test]
+    fn a_gates_step_goes_before_a_waiting_step_that_is_not_overdue() {
+        let mut host = Host::new(100, 16, true);
+        let time = host.script_clock();
+        let (iterate, gate) = (asks_for(&host, "iterate"), asks_for(&host, "gate"));
+        let busy = host.build().client(|| {}).take(100, false).unwrap();
+        assert!(iterate.take(60, true).is_none());
+        time(119);
+        assert!(gate.take(60, true).is_none());
+        drop(busy);
+        assert!(iterate.take(60, true).is_none());
+        let why = iterate.blocked().unwrap();
+        assert_eq!(
+            (why.reason, why.ahead),
+            (AdmissionBlock::Backfill, Some(60))
+        );
+        let held = gate.take(60, true).unwrap();
+        // At its bound the older step is passed no more.
+        let next = asks_for(&host, "gate");
+        assert!(next.take(60, true).is_none());
+        time(120);
+        drop(held);
+        assert!(next.take(60, true).is_none());
+        drop(iterate.take(60, true).unwrap());
+        assert!(next.take(60, true).is_some());
+    }
+
+    /// hgl-ai#3139
+    #[test]
+    fn the_steps_of_two_gates_keep_their_order() {
+        let mut host = Host::new(100, 16, true);
+        let time = host.script_clock();
+        let busy = host.build().client(|| {}).take(100, false).unwrap();
+        let [ready, first, second] = ["ready", "gate", "gate"].map(|p| asks_for(&host, p));
+        for (at, client) in [&ready, &first, &second].into_iter().enumerate() {
+            time(at as u64);
+            assert!(client.take(60, true).is_none());
+        }
+        drop(busy);
+        assert!(second.take(60, true).is_none());
+        drop(first.take(60, true).unwrap());
+        assert!(ready.take(60, true).is_none());
+        drop(second.take(60, true).unwrap());
+        assert!(ready.take(60, true).is_some());
+    }
+
+    /// hgl-ai#3139
+    #[test]
+    fn the_gates_of_two_builders_keep_their_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let available = Arc::new(Mutex::new(0));
+        let ([a, b], time) = sharing_pools(dir.path(), &available, (1, 4));
+        let (first, second) = (asks_for(&a, "gate"), asks_for(&b, "gate"));
+        assert!(first.take(2, true).is_none());
+        time(1);
+        assert!(second.take(2, true).is_none());
+        *available.lock().unwrap() = 2;
+        assert!(second.take(2, true).is_none());
+        assert_eq!(second.blocked().unwrap().reason, AdmissionBlock::Paused);
+        drop(first.take(2, true).unwrap());
+        assert!(second.take(2, true).is_some());
+    }
+
+    /// hgl-ai#3139: in a handover the gate can be the other builder's.
+    #[test]
+    fn a_peers_gate_goes_before_a_waiting_step_that_is_not_overdue() {
+        let dir = tempfile::tempdir().unwrap();
+        let available = Arc::new(Mutex::new(0));
+        let ([a, b], time) = sharing_pools(dir.path(), &available, (1, 4));
+        let (iterate, gate) = (asks_for(&a, "iterate"), asks_for(&b, "gate"));
+        assert!(iterate.take(2, true).is_none());
+        time(1);
+        assert!(gate.take(2, true).is_none());
+        *available.lock().unwrap() = 2;
+        assert!(iterate.take(2, true).is_none());
+        assert_eq!(iterate.blocked().unwrap().reason, AdmissionBlock::Paused);
+        drop(gate.take(2, true).unwrap());
+        *available.lock().unwrap() = 0;
+        assert!(gate.take(2, true).is_none());
+        time(120);
+        *available.lock().unwrap() = 2;
+        assert!(gate.take(2, true).is_none());
+        assert!(iterate.take(2, true).is_some());
     }
 
     /// Before any request is protected, a step may still pass a fitting one of the other

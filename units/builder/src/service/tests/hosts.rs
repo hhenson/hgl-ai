@@ -756,6 +756,50 @@ async fn release_follows_complete_inputs_even_on_a_draining_peer() {
     assert!(missing["published"] == true);
 }
 
+/// hgl-ai#3219: a former command keeps host-a from making a new checkout. The inputs come
+/// first, and among those that have them all the one that can make it.
+#[tokio::test(start_paused = true)]
+async fn a_release_goes_behind_only_a_peer_with_all_its_inputs() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let other = Site::new(&memory, MAC).await;
+    let pair = second_linux(&other, &linux).await;
+    let recipe = RECIPE.replace("unit='demo'", "unit='release'");
+    let recipes = pair.lane.cfg.installed_recipes("demo");
+    fs::write(recipes.join("release"), recipe).unwrap();
+    let h = other.h.as_ref();
+    let mut b = ready(SECOND).body;
+    b["unit"] = "release".into();
+    b["purpose"] = "release".into();
+    let version = "b".repeat(40);
+    let packages = json!({"linux-x86_64":{"demo":version}});
+    let mut input = record(FIRST, "pass");
+    input["purpose"] = "artifact".into();
+    input["version"] = version.into();
+    input["head"] = b["head"].clone();
+    let holds = crate::waits::Waits::default().alive_for;
+    alive::give(linux.h.as_ref(), LINUX, 0, holds, true, true)
+        .await
+        .unwrap();
+    // While the inputs are not known, the claim stays: host-a may be the only one with them.
+    let claimed = pair.recheck_claim(h, &b, Some(LINUX)).await.unwrap();
+    assert!(matches!(&claimed, routing::Placement::Run(host)
+            | routing::Placement::AwaitingPackages(host) if host == LINUX));
+    let exact = pair.lane.cfg.root.join("placement").join("a".repeat(40));
+    fs::create_dir(&exact).unwrap();
+    fs::write(exact.join("packages.json"), packages.to_string()).unwrap();
+    for (id, host, worker) in [(FIRST, LINUX, &linux.worker), (THIRD, MAC, &pair)] {
+        input["id"] = id.into();
+        input["host"] = host.into();
+        h.doc_create(&key(id), input.clone()).await.unwrap();
+        fs::create_dir_all(worker.lane.cfg.root.join("artifacts").join(id)).unwrap();
+        worker.refresh_presence(h, id).await.unwrap();
+        // First host-a alone has the input, then both.
+        let chosen = pair.select(h, &b, None, None).await.unwrap();
+        assert_eq!(chosen.as_deref(), Some(host));
+    }
+}
+
 #[cfg(feature = "integration")]
 mod execution {
     use super::*;
@@ -1643,7 +1687,7 @@ mod execution {
             };
             let free = worker.slots.available_permits();
             let held = if late {
-                Some(worker.main_tree.acquire().await.unwrap())
+                Some(worker.slots.try_main().unwrap())
             } else {
                 replace().await;
                 None
@@ -1665,7 +1709,7 @@ mod execution {
                     drop(held);
                 }
                 says(SECOND).await;
-                assert_eq!(worker.main_tree.available_permits(), 1);
+                assert!(worker.slots.try_main().is_some());
                 assert_eq!(worker.slots.available_permits(), free);
                 let mut done = next.clone();
                 done["status"] = "pass".into();

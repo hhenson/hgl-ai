@@ -92,6 +92,8 @@ records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
 `remote.checks` and `remote.cap` to paths on the executor. The lane checks
 all three commands there before taking ownership. Tree owns the checkout
 and its removal. The proxy stages requested inputs in remote scratch.
+A stop and a step's time limit also end the setup of the step, such as the copy of
+the helper to the executor.
 A checkout stays with its build until every remote command that may write
 there is proven gone. The build answers at once, and the builder tries to
 free the checkout again every `waits.kept_retry` and at its next start.
@@ -116,7 +118,18 @@ builder start (`app-hgl_ai_builder_<records>_<start>.slice`, or inside the slice
 builder itself is in, `HGL_AI_SLICE`) is empty: cap
 puts its scope there, and so does each cap that the command starts. A cap
 that was killed, or on Linux one that ran without a systemd scope, gives no
-proof. Not seen: a process that the user's service manager started for the
+proof. That holds too for a cap that ends without its result, or by any
+signal, while its builder runs (#3219), except where its status says that
+nothing ran (2, 125, 126, 127). Before cap starts, the gate in its place
+notes in the same file that it waits, and then that it opens: one that ended
+while it waited ran nothing. A status 1 is
+kept, as cap also gives it for processes that outlive their KILL. `build shell`
+takes no checkout where a command of the builder may still write.
+While such a command keeps a builder from making a new checkout, its sign of
+life says so at once (`refuses`), and work goes to an equal peer first; a
+release only to one that has all its inputs. An artifact request that was
+passed to such a builder still goes by the packages.
+Not seen: a process that the user's service manager started for the
 command outside that slice. Without proof tree is not asked to make, copy
 or remove a checkout where the command may write, nor to make a new one if
 the command may write outside the listed checkouts. The error names the
@@ -180,6 +193,9 @@ purpose on this host, passed or failed. A step that was stopped does not count.
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.
 
+An SDK installation reserves 32 GiB. Once its installer runs it is charged as a running
+step is: what it holds, and a share of the growth still expected.
+
 The build's record has both for each step, `reserved_bytes` and `peak_bytes`, and `build
 status` shows them as `reserved` and `peak`, the latter with the limit. `peak_bytes` is the
 kernel's peak with the page cache in it, so it can be far above what the next run reserves.
@@ -232,10 +248,10 @@ A start reads the peaks from the hub's records of this host's builds. The builde
 processes of a lane share those of their steps in `ledger/.peaks`, so a handover
 loses none. The newest runs are those whose step ended last; its time is in the build's summary (`peak_at_us`). A
 write that fails is tried again at each admission check and before the
-process ends. Their waiting steps form one line, by the time each joined: an
-earlier step that fits goes before a small step that would pass a protected
-request, in either process. What an earlier step asks for follows from the
-peaks and the figures at the time of each check.
+process ends. Their waiting steps form one line, by the time each joined, with
+gates first (see below): an earlier step that fits goes before a small step
+that would pass a protected request, in either process. What an earlier step
+asks for follows from the peaks and the figures at the time of each check.
 
 While the first ready step of a running build waits for memory, the build's
 `status.json` in its log directory has `admission`: the step, what holds it
@@ -248,6 +264,17 @@ waits for memory before the first step shows the same, as the step
 `SDK installation`. `build status` reads the hub's record, which has no live
 step state, so it does not show the wait.
 
+## Gates go first
+
+A build gets its checkout and its place on the host together, so a waiting build holds
+neither. The next free place goes to the first waiting build whose checkout is free: a
+build with purpose `gate` before those with purpose `iterate`, `custom` or `ready`
+(#3139), and else in the order asked. A gate whose checkout is in use changes the order
+of no other build. The steps of a gate go before theirs in the pool in the same way, over
+both builders of a handover, but not before a step that has waited for
+`step_backfill_seconds`. Gates keep the order in which they were asked, and a gate passes
+no `artifact` or `release` build. No running build is stopped for one.
+
 ## What a pending record states
 
 `doc.builder.build.<id>` says where the build is, also for a build without a
@@ -255,9 +282,12 @@ task. Nothing acts on these fields. A write of them that fails ends no build,
 and the next one makes it good.
 
 - **Queued and waiting:** `reason` says for what, in words: the checkout, a
-  place on the host, or the end of a drain. `queue_position` is its place among
-  the waiting builds of its host. Those that have their checkout come first. A
-  build that starts at once states neither.
+  place on the host, a build that replaces an input of a release, or the end of
+  a drain. `queue_position` is its place among the waiting builds of its host.
+  Those whose checkout is free come first, and among them gates (see above).
+  Those that wait for a checkout follow in the order asked, with gates first
+  among those that wait for the same one. A build that starts at once states
+  neither.
 - **Running:** `steps` has a row for each step that started, ended or was left
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
   only the steps that this build runs, with the packing. `usual_ms` is the
@@ -357,9 +387,13 @@ builders take no new work. Work that only a builder in handover could run ends a
 work whose builder is away does (below): its successor is about to start (#3219).
 
 While it takes requests, a builder writes `doc.builder.sign.<host>` every
-`waits.alive_every`, and at once when its waits or its remote executor
-change. Before it stops taking requests it withdraws the sign, so its peers take it
-as away at once. The sign says how long it holds (`waits.alive_for`) and whether the
+`waits.alive_every`, and at once when its waits, its remote executor or
+`refuses` change. Before it stops taking requests it withdraws the sign, so its peers take it
+as away at once. SIGTERM and SIGINT are such a stop: the builder ends after its
+running builds. One that comes during the start is taken once that is done. The service
+manager must allow for both (`KillMode=mixed` and a long `TimeoutStopSec`, as the services
+of `install pair` have), or it ends their steps.
+The sign says how long it holds (`waits.alive_for`) and whether the
 builder can run a build now (`runs`). Its age is by the hub's times alone: a
 reader writes `doc.builder.mark.<its host>` to learn the hub's time. Once
 the sign is too old, or while it does not run builds, the peers take the

@@ -5,7 +5,7 @@ architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
 escalation, or the triage seat's for one pass over a repository's issues, or the
 turn of any of the first three control seats for the owner's words, or its last
-turn on a task. The bridge supplies the binding, deliveries and task context. It
+turn on a task, or the deputy's, which answers the owner in a thread. The bridge supplies the binding, deliveries and task context. It
 publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
@@ -29,8 +29,8 @@ The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
-`comment_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes` and `clone_url`.
+`comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib` and `clone_url`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -47,9 +47,11 @@ the message of what a wait ended names the value. All are durations but
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most |
+| `since_bytes` | `32768` | 1024 to 1048576 | the bytes that the deputy's prompt has at most of what was done since its last turn |
 | `run_poll_ms` | `50` | 10 to 1000 | the milliseconds between two looks at whether a run that outlived its role is gone |
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
+| `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
 | `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers from; it holds no credential |
 
 A journal beside the checkout records the writer and starting head before
@@ -121,7 +123,7 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | last turn of a control seat | false | null | `new` or `resume`, or `none` where no model runs |
 
 A `note.distil` names no task, so its turn has no number and no `--prepared-v1`.
-The same holds for the owner's words that name none.
+The same holds for the owner's words that name none, and for each turn of the deputy.
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
@@ -300,6 +302,7 @@ hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N]
            [--consequence LABEL:TEXT]... [--suggest LABEL] [--reason TEXT]
            [--example TEXT | --example-file FILE]
 hgl-ai ask reply ID (--body TEXT | --body-file FILE) [--outcome]
+           [--link TO[=TEXT]]... [--unknown] [--asks-back] [--thread-only]
 hgl-ai ask withdraw ID [--reason TEXT]
 ```
 
@@ -313,7 +316,9 @@ can be known is checked before it is accepted: the title, the labels, and
 that `--suggest` and `--consequence` name an option. `withdraw` takes only an
 open question of this worker: one that the handoff's `asked` holds and no
 `note.answer` of this turn answers, or one asked in this turn. `reply` also
-works after the answer, where `--outcome` marks what came of it. A thread's
+works after the answer, where `--outcome` marks what came of it. `--link` names a
+record that the message rests on, `--unknown` marks an "I don't know", `--asks-back` a
+question back, and `--thread-only` a message for the thread alone (#3961). A thread's
 ID is a question's (`q-`). `reply` also takes a conversation's (`c-`), which only
 the owner begins. Secrets are masked
 in every text before the checks, since a mask can be longer than what it
@@ -359,6 +364,7 @@ back unchanged. The bridge checks the role again.
 | --- | --- | --- |
 | controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | triage | yes | `req.builder.log`, `req.tester.log`, `req.forge.find`, and `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue` in the repository of its pass |
+| deputy | yes | `req.owner.find`, `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | any other control seat | yes | `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | the architect, for a layer's lines | yes | the same, and `req.forge.write` for a new issue in the layer's repository |
 | a worker | no | `req.builder.log`, `req.tester.log`, `req.forge.find`, `req.forge.write` |
@@ -371,8 +377,8 @@ Anything else is refused here with its reason. Events go out with
 commands of the row. The turns of a control seat so far are an architect's
 sign-off and its turn for a layer's lines, a designer's contract read, a
 controller's escalation, the turn of each of them for the owner's words, the
-last turn of each on a task, and a triage pass. The turn for a layer's lines and
-the triage pass have the relay without the flag. The owner's words that name no
+last turn of each on a task, a triage pass, and the deputy's. The turn for a layer's
+lines, the triage pass and the deputy's turn have the relay without the flag. The owner's words that name no
 task come without the flag too, and have no relay.
 
 Where the bridge gives no line within `relay_answer`:
@@ -644,8 +650,8 @@ The turn itself returns the run's usage and what it asked the owner.
 ## The owner's words to a control seat
 
 An architect's, a designer's or a controller's turn takes one `note.answer.v1`
-or `note.said.v1` from the owner (#3867, `src/said.rs`). Any other control seat
-is refused.
+or `note.said.v1` from the owner (#3867, `src/said.rs`). The deputy's is
+[below](#the-deputy). Any other control seat is refused.
 
 | The note | The turn |
 | --- | --- |
@@ -667,6 +673,51 @@ yet. The turn's record, usage and failure name no task and no binding.
 
 From the inbox the session has no earlier message of the conversation. The
 prompt says so, and that the seat can ask back.
+
+## The deputy
+
+The deputy's turn takes one `note.said.v1` from the owner and answers it in its thread
+(#3961, `src/deputy.rs`, `design/v3/9-chat.md`). It has no tree, round end, handoff,
+topic or `prepared`, and runs in an empty private directory under cap's `seat` profile. The
+session is a new one each time, under the number 1, which the bridge has forgotten after
+the turn.
+
+The prompt has, in this order:
+
+| Part | From |
+| --- | --- |
+| the core's layer and the deputy's | `context.core` and `context.layers.deputy` of `doc.rules`, at the commit in the request's `layers`, else at the tip of `main`. The result's `layers` has the commits |
+| the owner's ways of working | `ways` of the request, where it has them |
+| the standing instructions and the commands | `skills/deputy.md`, `skills/deputy-commands.md` |
+| the thread's record, and how many messages it leaves out | `owner_thread` of the request |
+| what was done since the seat's last turn | `req.owner.find` from `since`, up to `since_bytes` |
+| the note, and the owner's later messages that wait | the note, the record |
+
+Rules, a layer, a record or a list that is not at hand holds up no answer: the prompt says
+so. The bridge refuses `req.owner.find` until #3960, so until then that list is missing, and
+`thread find` and `thread show --at` fail in the run.
+
+**It only answers.** `ask reply` is taken for its own thread alone and without `--outcome`.
+`ask`, `ask withdraw` and `note send` are refused, and so is every write through the relay.
+That a statement has its link is asked for in the instructions, and checked with #3962.
+
+**One answer for all that is new.** The turn answers its note's message and each later one of
+the owner that has no answer. The role puts a link to `doc.owner.thread.THREAD/MESSAGE` for
+each of them before the answer's own links. The thread's record keeps these links, so a
+message is answered where a word of the deputy has its link, whatever host ran and whatever
+the times are. The model cannot give such a link itself. The note of a message that is
+answered runs no model, and the turn ends `clean`.
+
+| The record leaves out | Then |
+| --- | --- |
+| the note's message, or the end of the links after it | the turn looks for the answer in the thread's whole messages, by `req.owner.find`. The answers that it finds to later messages count too. Where that is refused, as until #3960, a model runs, and its prompt says that an answer can be there already |
+| the end of a later message | it is not answered in this turn. Its own note has a turn |
+
+| The run ends without an answer | Then |
+| --- | --- |
+| the model ended by itself | the role says so in the thread, as the answer to the note's message alone, and asks to be asked again. The turn is `clean`, with the reason in `why` |
+| a person ended it | the same, unless the turn has found the answer in the thread by then. The turn is `failed` |
+| it died, or the allowance is spent | nothing is said: the bridge runs the note once more, and states the end after that |
 
 ## Lines for a layer
 
@@ -702,7 +753,7 @@ the tip of `main`. The address is `clone_url` of `[roles]` in the host file.
 The result's `layers` has the commits of the base that were read. A layer that
 the rules do not place is left out. One that has a place and cannot be read is
 named in the prompt with the reason, and the run goes on, since the note does
-not come again. No other turn loads the layers yet.
+not come again. Only the deputy's turn loads layers too.
 
 ## Triage pass
 
@@ -816,7 +867,7 @@ Moved from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543` for #2487.
   limits and bounded audit. The kit commands and bridge request replace
   linked services, session selection and direct publication.
 - `crates/bridge` supplies the per-turn listener. `crates/hgl-ai` supplies the
-  in-turn note client and target checks. Redaction comes from `crates/proto`.
+  in-turn note client and target checks. Redaction is the module `redact` of `kit/`.
 
 The v3 binding, request and result conversion, two-part handoff, and
 Ready on a tester pass are new. Roles reads the summary in the adaptor's

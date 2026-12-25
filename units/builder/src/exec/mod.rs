@@ -39,6 +39,8 @@ struct CancelState {
     cancelled: bool,
     next: u64,
     hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
+    #[cfg(all(test, feature = "integration"))]
+    refused: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// Removes its hook when dropped.
@@ -73,6 +75,14 @@ impl Cancel {
                 h();
             }
         }
+    }
+
+    /// Told each time that a [`ResourceWait`] with this request finds its resource taken.
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) fn refusals(&self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.0.lock().unwrap().refused = Some(tx);
+        rx
     }
 
     /// The same request (a clone of it).
@@ -220,6 +230,10 @@ impl ResourceWait {
             if let Some(guard) = take().map_err(|e| format!("{} lock: {e}", self.what))? {
                 return Ok(guard);
             }
+            #[cfg(all(test, feature = "integration"))]
+            if let Some(refused) = &self.cancel.0.lock().unwrap().refused {
+                let _ = refused.send(());
+            }
             self.again()?;
         }
     }
@@ -312,6 +326,8 @@ pub struct StepSpec {
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
     pub address_limit: bool,
+    /// The pool admitted this step, so its cap takes no share of the host.
+    pub pooled: bool,
     /// Allow debugging within the same sandbox for a profiled macOS step.
     pub macos_debug: bool,
 }
@@ -842,6 +858,10 @@ pub trait Executor: Send + Sync {
     /// Whether some command is not proven gone, before another try to end it.
     fn unsettled(&self) -> bool {
         false
+    }
+    /// Its `changed` returns when `unsettled` may have changed, where that is told.
+    fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
     }
     /// Whether this executor keeps the record `nonce` of a former command that is not
     /// proven gone. An error: a process of it still runs.

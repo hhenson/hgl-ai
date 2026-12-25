@@ -80,6 +80,14 @@ impl Completion {
         *reason = Some(format!("{failed}{why}"));
     }
 
+    /// The lane went away before the retry was launched: the first attempt's failure stands,
+    /// and nothing more is to start on the lane.
+    fn retry_lost(&mut self, error: Option<&str>) {
+        self.unreachable = true;
+        let why = error.unwrap_or("the remote dropped");
+        self.no_retry(&format!("the retry could not start: {why}"));
+    }
+
     /// The first attempt's failure stands when a stop cuts off its retry. Only a stop of
     /// the whole build leaves the step without a verdict.
     fn retry_stopped(&mut self, build: bool) {
@@ -286,6 +294,7 @@ impl StepContext<'_> {
             mem_bytes: step.memcap_bytes(),
             time: step.time_limit(),
             address_limit: step.address_limit.unwrap_or(true),
+            pooled: self.opts.admission.is_some(),
             macos_debug: step.macos_debug.unwrap_or(false),
         })
     }
@@ -372,6 +381,8 @@ impl StepContext<'_> {
         if let Err(check) = self.verify_retry(&spec, cancel, started) {
             if check.stopped && !check.unreachable {
                 first.retry_stopped(build_stopped());
+            } else if check.unreachable && check.launched.is_none() {
+                first.retry_lost(check.error.as_deref());
             } else {
                 first.verification_failed(*check);
             }
@@ -403,13 +414,16 @@ impl StepContext<'_> {
             self.exec
                 .run_step(self.ws, &retry_spec, &self.log(step), cancel)
         };
+        let lost = run.unreachable && run.launched.is_none();
         let refused = run
             .error
             .as_ref()
             .filter(|_| run.launched.is_none() && !run.unreachable);
         // A stopped retry has no result either, even where cap reports its exit.
         let stopped = run.stopped && !run.unreachable;
-        if stopped || run.exit.is_none() && (run.limit.is_some() || refused.is_some()) {
+        if lost || stopped || run.exit.is_none() && (run.limit.is_some() || refused.is_some()) {
+            // Also where the log cannot be restored.
+            first.unreachable = lost;
             // The first attempt is the step's result, so STEP.log is its log again.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 first.summary.reason = Some(format!("could not restore the first log: {e}"));
@@ -420,7 +434,9 @@ impl StepContext<'_> {
             }
             let result = &mut first.summary;
             result.limit = run.limit.map(String::from);
-            if stopped {
+            if lost {
+                first.retry_lost(run.error.as_deref());
+            } else if stopped {
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
                 first.retry_stopped(build_stopped());
             } else if let Some(error) = refused {
@@ -440,7 +456,7 @@ impl StepContext<'_> {
                         ..failed
                     },
                     parsed: first.parsed,
-                    unreachable: false,
+                    unreachable: run.unreachable,
                     left_out: false,
                 };
             }

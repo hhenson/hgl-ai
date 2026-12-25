@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 impl Worker {
     /// Runs are found by the host that they name, so it has to be the one
     /// that the hub proves.
-    pub(super) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
+    pub(crate) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
         ensure!(
             h.host().is_none_or(|host| host == self.lane.cfg.host),
             "[tester] host is not the host of the hub identity"

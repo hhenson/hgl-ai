@@ -1,5 +1,5 @@
 //! The turns of each control seat and what they cost (`doc.usage.seat.v1`), counted from
-//! `evt.bridge.turn.v2` and `evt.roles.run.v2` (hgl-ai#3991).
+//! `evt.bridge.turn`, v2 and v3, and `evt.roles.run.v2` (hgl-ai#3991).
 //!
 //! Three kinds of document are private to usage. `doc.usage.turns.<seat>.<YYYYMMDD>` keeps
 //! the turns that began that day by their id, each with its runs by the id of their event,
@@ -250,11 +250,13 @@ enum What {
 /// worker's or a topic's, a legacy run, or a turn that only started. `Err`: it is refused.
 pub fn read(msg: &Message) -> Result<Option<(String, Change)>, String> {
     let kind = msg.env.kind.as_str();
-    if msg.env.v != 2 {
-        return Err(format!("unsupported {kind} v{}", msg.env.v));
+    let v = msg.env.v;
+    // A turn's v3 differs from v2 only in the ending kind `refused` (hgl-ai#4656).
+    if v != 2 && (kind, v) != (TURN, 3) {
+        return Err(format!("unsupported {kind} v{v}"));
     }
-    if !schema::accepts(&format!("{kind}.v2"), &msg.body) {
-        return Err(format!("invalid {kind}.v2"));
+    if !schema::accepts(&format!("{kind}.v{v}"), &msg.body) {
+        return Err(format!("invalid {kind}.v{v}"));
     }
     match kind {
         RUN => read_run(msg),
@@ -330,7 +332,7 @@ fn read_end(msg: &Message) -> Result<Option<(String, Change)>, String> {
         return Err("idle on a turn that cannot state it".into());
     }
     let seat: Seat = serde_json::from_value(body["seat"].clone())
-        .map_err(|e| format!("invalid {TURN}.v2: {e}"))?;
+        .map_err(|e| format!("invalid {TURN}.v{}: {e}", msg.env.v))?;
     let (Seat::Control { name }, Some("ended" | "failed")) = (seat, body["phase"].as_str()) else {
         return Ok(None);
     };

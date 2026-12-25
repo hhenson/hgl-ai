@@ -1,7 +1,9 @@
 //! The task portions of v2 prompt::build.
 use crate::{
+    base::Layer,
+    deputy::{News, Read, waiting},
     job::Job,
-    limits::{COMMENT_BYTES, Limits},
+    limits::{COMMENT_BYTES, Limits, SINCE_BYTES},
     redact::{escape, redact, single_line},
     review::{Delta, Review, Scope},
     target::Ask,
@@ -462,19 +464,9 @@ pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
     s
 }
 
-/// The architect's turn for a worker's lines for a context layer (hgl-ai#3433).
-pub fn lines(j: &Job, limits: &Limits) -> String {
-    let b = &j.binding;
-    let place = match j.layer.get() {
-        Some(place) => match &place.path {
-            Some(path) => format!("`{path}` in {}", place.repo),
-            None => format!("the `AGENTS.md` and the docs of {}", place.repo),
-        },
-        None => "a place that is not known".into(),
-    };
-    let mut s = String::new();
-    // The base comes before all else, with the same bytes in every session of its versions.
-    for layer in j.base.get().into_iter().flatten() {
+/// The base comes before all else, with the same bytes in every session of its versions.
+fn layers(base: &[Layer], s: &mut String) {
+    for layer in base {
         let (name, file, repo) = (&layer.name, layer.place.file(), &layer.place.repo);
         let _ = match &layer.read {
             Ok((commit, text)) => {
@@ -487,6 +479,185 @@ pub fn lines(j: &Job, limits: &Limits) -> String {
             Err(why) => writeln!(s, "The text of {name} is not at hand: {why}\n"),
         };
     }
+}
+
+/// The deputy's turn for the owner's words in a thread (hgl-ai#3961). What others wrote is
+/// in JSON, so no text of it passes for the role's.
+pub fn deputy(j: &Job, read: &Read, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let thread = crate::said::thread(j).unwrap_or_default();
+    let mut s = String::new();
+    match &read.base {
+        Ok(base) => layers(base, &mut s),
+        Err(why) => {
+            let why = single_line(why, 300);
+            let _ = writeln!(
+                s,
+                "The layers of the core and of your role are not at hand: {why}\n"
+            );
+        }
+    }
+    if let Some(ways) = j.ways.as_ref().filter(|w| !w.lines.is_empty()) {
+        let _ = writeln!(
+            s,
+            "The owner's ways of working, at revision {} of the rules. They hold for each message that you write",
+            ways.revision
+        );
+        for way in &ways.lines {
+            let _ = writeln!(s, "- {}", way.text);
+        }
+    }
+    let _ = write!(
+        s,
+        "You are seat `{}` (deputy) on host `{}`, running {} with {} model `{}`.\nThe owner wrote to you in the thread {thread}, and you answer there: `hgl-ai ask reply {thread} --link TO=TEXT --body-file -`, the body on stdin. It goes out when this turn ends. This is a new session: what you know of the conversation is in this text. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        include_str!("../skills/deputy.md")
+    );
+    if relay {
+        let _ = write!(
+            s,
+            "Commands that read from this turn\n{}",
+            include_str!("../skills/deputy-commands.md")
+        );
+    } else {
+        s.push_str("No command reads anything from this turn: you know only what is below.\n");
+    }
+    thread_record(j, thread, &mut s);
+    since(j, read.news.as_ref(), limits, &mut s);
+    let _ = writeln!(s, "What you answer now, as the note has it");
+    for item in j.items() {
+        let _ = writeln!(s, "{}\n{}", item.note["env"], item.note["body"]);
+    }
+    let (answers, cut) = waiting(j);
+    if let [_, later @ ..] = &answers[..]
+        && !later.is_empty()
+    {
+        let _ = writeln!(
+            s,
+            "The owner wrote more since, and no other turn answers it. Answer these messages of the thread in the same reply: {}.",
+            later.join(", ")
+        );
+    }
+    if !cut.is_empty() {
+        let _ = writeln!(
+            s,
+            "The record shortens these later messages of the owner, and each has a turn of its own that answers it. Leave them to it: {}.",
+            cut.join(", ")
+        );
+    }
+    if let Some(why) = &read.unsure {
+        let _ = writeln!(
+            s,
+            "You may have answered some of this before: what the record leaves out could not be read ({}).",
+            single_line(why, 300)
+        );
+    }
+    s
+}
+
+/// The thread as the bridge read it, and what its record leaves out.
+fn thread_record(j: &Job, thread: &str, s: &mut String) {
+    let Some(t) = &j.owner_thread else {
+        s.push_str("The thread's record is not at hand: you have the note alone. If you need what was said before, ask back.\n");
+        return;
+    };
+    let _ = writeln!(
+        s,
+        "The thread's record, at revision {}. Each message has its `sender`, and only those of `owner` are the owner's\n{}",
+        t.revision, t.record
+    );
+    if let Some(older) = t.record["older"].as_u64().filter(|n| *n > 0) {
+        let first = t.record["messages"][0]["id"].as_str();
+        let _ = write!(
+            s,
+            "The record leaves out {older} older messages of this thread. "
+        );
+        let _ = match first {
+            Some(first) => writeln!(
+                s,
+                "`hgl-ai thread show {thread} --at {first}` shows the ones before the first that it has."
+            ),
+            None => writeln!(s, "`hgl-ai thread show {thread}` shows what can be read."),
+        };
+    }
+    if t.record["cut"] == true {
+        let _ = writeln!(
+            s,
+            "The record shortens a text, or leaves out decisions, changes or proposals. `hgl-ai thread show {thread} --at MESSAGE` shows a message whole."
+        );
+    }
+}
+
+/// What was done since the seat's last turn, the newest first, as much as fits.
+fn since(j: &Job, news: Option<&News>, limits: &Limits, s: &mut String) {
+    let Some(from) = &j.since else {
+        s.push_str("This seat had no turn before, so there is no list of what was done since.\n");
+        return;
+    };
+    let (rows, more) = match news {
+        Some(Ok((rows, more))) => (rows, *more),
+        Some(Err(why)) => {
+            let _ = writeln!(
+                s,
+                "What was done since your last turn, at {from}, is not at hand: {}",
+                single_line(why, 300)
+            );
+            return;
+        }
+        None => return,
+    };
+    if rows.is_empty() {
+        let _ = writeln!(
+            s,
+            "No thread changed and nothing was done since your last turn, at {from}."
+        );
+        return;
+    }
+    let _ = writeln!(
+        s,
+        "The threads that changed and what was done since your last turn, at {from}, the newest first"
+    );
+    let mut room = usize::try_from(limits.count(&SINCE_BYTES)).unwrap_or(usize::MAX);
+    let mut shown = 0;
+    for row in rows {
+        let line = row.to_string();
+        // With the end of its line.
+        let Some(left) = room.checked_sub(line.len() + 1) else {
+            break;
+        };
+        room = left;
+        shown += 1;
+        let _ = writeln!(s, "{line}");
+    }
+    if shown < rows.len() {
+        let _ = writeln!(
+            s,
+            "{} older rows are left out, as they do not fit ({}).",
+            rows.len() - shown,
+            limits.shown_counts(&[&SINCE_BYTES])
+        );
+    }
+    if more || shown < rows.len() {
+        let _ = writeln!(s, "`hgl-ai thread find --from {from}` lists them.");
+    }
+}
+
+/// The architect's turn for a worker's lines for a context layer (hgl-ai#3433).
+pub fn lines(j: &Job, limits: &Limits) -> String {
+    let b = &j.binding;
+    let place = match j.layer.get() {
+        Some(place) => match &place.path {
+            Some(path) => format!("`{path}` in {}", place.repo),
+            None => format!("the `AGENTS.md` and the docs of {}", place.repo),
+        },
+        None => "a place that is not known".into(),
+    };
+    let mut s = String::new();
+    layers(j.base.get().map_or(&[][..], Vec::as_slice), &mut s);
     if let Some(topics) = j.topics.as_ref().filter(|t| !t.is_empty()) {
         s.push_str("Your open topics\n");
         for topic in topics {

@@ -208,7 +208,7 @@ pub async fn change(
         return fail(StatusCode::BAD_REQUEST, NO_CHANGE);
     }
     match ask(&app, Draft::new(REQUEST, body).v(2), &CHANGE).await {
-        Ok(()) => {
+        Ok(_) => {
             tracing::info!(way = id, by = handle, "a way of working is changed");
             Json(json!({})).into_response()
         }

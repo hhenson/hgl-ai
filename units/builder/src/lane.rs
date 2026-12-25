@@ -21,6 +21,7 @@ use crate::{
         ssh::{Conn, Dialect, Ssh},
     },
     request,
+    turn::Turn,
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;
@@ -138,6 +139,10 @@ pub struct Lane {
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     admission: Option<Arc<driver::admission::Host>>,
+    /// At the last look a former command kept this host from making a new checkout.
+    refuses: tokio::sync::watch::Sender<bool>,
+    /// Held during a look, so that an older one does not have the last word.
+    looking: std::sync::Mutex<()>,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
 }
 
@@ -240,6 +245,12 @@ pub(crate) fn task_issue(r: &Value) -> Option<u64> {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
+
+/// The build has no verdict. The summary has what is known of its steps, such as a failure
+/// whose retry could not start.
+#[derive(Debug, thiserror::Error)]
+#[error("executor lost supervision")]
+pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
     pub checked_base: String,
@@ -374,7 +385,11 @@ impl Lane {
                 .rust_default(cfg.rust_default.clone())
                 .programs([cfg.checks.clone()])
                 .require_seatbelt(cfg!(target_os = "macos"));
-            let local = if shell { local } else { local.recorded()? };
+            let local = if shell {
+                local.beside_service()
+            } else {
+                local.recorded()?
+            };
             if cfg.resources.concurrency > 0 {
                 let pool = driver::admission::Host::native(
                     cfg!(target_os = "macos"),
@@ -398,6 +413,8 @@ impl Lane {
             exec,
             arch,
             admission,
+            refuses: Default::default(),
+            looking: Default::default(),
             artifact_limit: crate::exec::ArtifactLimit::of(artifacts),
         };
         lane.check_site().await?;
@@ -664,18 +681,70 @@ impl Lane {
                 }
             }
             if !listed {
-                // Only tree knows where a new checkout goes: to none of the other ones,
-                // and to no directory of this service (README). A command that may write
-                // anywhere else may write there.
-                let service = self.cfg.root.canonicalize()?;
-                if self.ssh.is_none() && !others.iter().any(|o| Path::new(o).starts_with(&service))
-                {
-                    others.push(service.to_str().context("invalid root")?.into());
-                }
-                self.exec.settle_outside(&others).map_err(not_free)?;
+                self.settle_new(others)?;
             }
         }
         self.tree(cmd, &[], Some(request))
+    }
+
+    /// Before tree makes a new checkout, beside the listed ones `others`. Only tree knows
+    /// where it goes: to none of these, and to no directory of this service (README). A
+    /// command that may write anywhere else may write there.
+    fn settle_new(&self, mut others: Vec<String>) -> Result<()> {
+        // The records name what is below the root as it is configured, which can be
+        // through a link.
+        let service = [self.cfg.root.canonicalize()?, self.cfg.root.clone()];
+        let inside = |dir: &String| service.iter().any(|s| Path::new(dir).starts_with(s));
+        if self.ssh.is_none() && !others.iter().any(inside) {
+            for root in &service {
+                others.push(root.to_str().context("invalid root")?.into());
+            }
+        }
+        self.exec.settle_outside(&others).map_err(not_free)
+    }
+
+    /// Look whether a former command keeps this host from making a new checkout. A remote
+    /// executor ends its commands itself.
+    pub(crate) fn look_new(&self) {
+        let _one = self.looking.lock().unwrap_or_else(|e| e.into_inner());
+        let free = || {
+            let listed = self.checkouts()?.into_iter();
+            self.settle_new(listed.filter_map(|(_, dir)| dir.ok()).collect())
+        };
+        let refuses = self.ssh.is_none() && self.exec.unsettled() && free().is_err();
+        self.refuses
+            .send_if_modified(|was| std::mem::replace(was, refuses) != refuses);
+    }
+
+    /// Whether it did at the last look, and may still.
+    pub(crate) fn refuses(&self) -> bool {
+        *self.refuses.borrow() && self.exec.unsettled()
+    }
+
+    /// Its `changed` returns when a look found otherwise than the one before.
+    pub(crate) fn refusal_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.refuses.subscribe()
+    }
+
+    /// As after a look that found that no new checkout can be made.
+    #[cfg(test)]
+    pub(crate) fn refuse_new(&self) {
+        self.refuses.send_replace(true);
+    }
+
+    /// This lane as the proxy of an executor that is not connected.
+    #[cfg(test)]
+    pub(crate) fn cut_off(mut self) -> Self {
+        let root = &self.cfg.root;
+        let conn = Conn::direct("cut-off", "cut-off", "ssh".into(), root, Dialect::Posix);
+        self.ssh = Some(Arc::new(Ssh::new(
+            Platform::Linux,
+            Dialect::Posix,
+            "/unused",
+            Default::default(),
+            conn.unwrap(),
+        )));
+        self
     }
 
     /// The key and directory of each checkout that tree lists for this host.
@@ -1183,7 +1252,7 @@ impl Lane {
             log_dir,
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
-            admission: self.admission.as_ref().map(|a| a.build()),
+            admission: (self.admission.as_ref()).map(|a| a.build().of(Turn::of(purpose))),
             measured_as: driver::peaks::scope(record),
             artifact_limit: self.artifact_limit.clone(),
             waits: self.cfg.waits.clone(),
@@ -1296,7 +1365,10 @@ impl Lane {
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
-            bail!("executor lost supervision")
+            let last = counted(&summary);
+            // For the readers of its logs. The record can miss this one: the error has it too.
+            progress(&last);
+            return Err(Unsupervised(Box::new(last)).into());
         }
         summary.total_steps = Some(total);
         let running = |s: &Summary| Summary {

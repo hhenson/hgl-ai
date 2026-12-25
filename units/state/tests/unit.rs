@@ -8855,3 +8855,135 @@ async fn a_day_whose_only_event_is_skipped_is_withdrawn_until_it_is_given_again(
     apply(&p, &c, v, 3).await;
     assert_eq!(get(&c, "day.2026-12-18").await, good);
 }
+
+/// The same event as the bridge states it once it publishes v3 (hgl-ai#4656).
+fn in_v3(mut v: Value) -> Value {
+    if v["env"]["kind"] == "evt.bridge.turn" {
+        v["env"]["v"] = json!(3);
+    }
+    v
+}
+
+/// The picture of these events, which a replay of the last one keeps.
+async fn picture_of(events: &[Value]) -> BTreeMap<String, Value> {
+    let (_, c) = context();
+    let p = Projector::default();
+    for (event, seq) in events.iter().zip(1..) {
+        apply(&p, &c, event.clone(), seq).await;
+    }
+    let live = picture(&c).await;
+    let last = events.last().unwrap().clone();
+    apply(&Projector::default(), &c, last, events.len() as u64).await;
+    assert_eq!(picture(&c).await, live);
+    live
+}
+
+#[tokio::test]
+async fn a_v3_turn_gives_the_same_picture_as_the_same_v2_turn() {
+    let dir = "bridge/evt.bridge.turn.v2.examples/ok/";
+    let mut cases: Vec<Vec<Value>> = inputs::CONTRACTS
+        .iter()
+        .filter(|(name, _)| name.starts_with(dir) && name.ends_with(".json"))
+        .map(|(_, text)| vec![serde_json::from_str(text).unwrap()])
+        .collect();
+    assert!(!cases.is_empty());
+    for kind in ["assign", "sendback", "review"] {
+        cases.push(worker_turn(kind, "coordinator").into());
+    }
+    cases.push(refused_turn().into());
+    cases.push(vec![inbox_turn("started"), inbox_turn("ended")]);
+    let cut = example("evt.bridge.turn.v2", "failed-restart");
+    let done = cut_round_end_done(&cut);
+    cases.push(vec![cut, alone_after_restart(), done]);
+    let [start, mut end] = assign_turn_seven();
+    end["body"]["idle"] = json!({});
+    let report = report_seven("test", "20261219-083000-ab0001", "ended-ask");
+    let assign = assign_seven("impl", "assign-more", 122);
+    cases.push(vec![assign, start, report, end]);
+    for events in cases {
+        let v2 = picture_of(&events).await;
+        assert!(!v2.is_empty());
+        let v3: Vec<_> = events.iter().cloned().map(in_v3).collect();
+        assert_eq!(picture_of(&v3).await, v2);
+        // The bridge is rolled between a turn's start and its end.
+        let mut rolled = events;
+        let last = rolled.pop().unwrap();
+        rolled.push(in_v3(last));
+        assert_eq!(picture_of(&rolled).await, v2);
+    }
+}
+
+/// A refusal is a failed end as any other: no limit and no spent allowance.
+#[tokio::test]
+async fn a_turn_that_the_provider_refused_is_handled_as_any_failed_end() {
+    let why = "This content was flagged for possible cybersecurity risk.";
+    let key = "task.demo.12";
+    let failed = |kind: &str, forge_has: bool, committed: bool| {
+        let mut events = worker_turn("assign", "coordinator").map(in_v3);
+        let b = events[2]["body"].as_object_mut().unwrap();
+        b["phase"] = json!("failed");
+        b["outcome"] = json!("failed");
+        b["forge_has"] = json!(forge_has);
+        b.insert("ending".into(), json!({"kind":kind,"why":why}));
+        if !committed {
+            b.remove("end_head");
+        }
+        events
+    };
+    for (forge_has, committed, waits) in [
+        (true, true, None),
+        (false, true, Some(("push", "round end"))),
+        (false, false, Some(("change", why))),
+    ] {
+        let refused = picture_of(&failed("refused", forge_has, committed)).await;
+        let crashed = picture_of(&failed("crashed", forge_has, committed)).await;
+        assert_eq!(refused, crashed);
+        let task = &refused[&format!("doc.state.{key}")];
+        assert_ne!(task["state"]["for"], "allowance");
+        if let Some((on, detail)) = waits {
+            assert_waits(task, on, detail);
+        }
+    }
+    let spent = picture_of(&failed("allowance-spent", true, true)).await;
+    assert_waits(&spent[&format!("doc.state.{key}")], "allowance", "");
+
+    // After a restart, the round end that ran alone gives its reason.
+    let mut alone = alone_after_restart();
+    alone["body"]["phase"] = json!("failed");
+    alone["body"]["outcome"] = json!("failed");
+    alone["body"]["ending"] = json!({"kind":"refused","why":why});
+    let cut = example("evt.bridge.turn.v2", "failed-restart");
+    let shown = picture_of(&[cut, alone].map(in_v3)).await;
+    assert_waits(&shown["doc.state.task.demo.17"], "change", why);
+
+    // Only v3 has the kind.
+    let (_, c) = context();
+    let [.., mut old] = failed("refused", true, true);
+    old["env"]["v"] = json!(2);
+    refuse(&Projector::default(), &c, old, 1, "refused in v2").await;
+}
+
+#[tokio::test]
+async fn a_not_run_stall_that_names_its_seat_by_parts_is_a_row_of_the_task() {
+    for name in ["not-run-wait-worker-build", "not-run-wait-worker-run"] {
+        let stall = example("evt.watcher.stall.v2", name);
+        let mut parts_only = stall.clone();
+        parts_only["env"].as_object_mut().unwrap().remove("about");
+        parts_only["body"].as_object_mut().unwrap().remove("task");
+        for event in [stall.clone(), parts_only] {
+            let (_, c) = context();
+            apply(&Projector::default(), &c, event, 1).await;
+            let rows = get(&c, "timeline.hgl-ai.12").await["rows"].clone();
+            assert_eq!(rows.as_array().unwrap().len(), 1, "{name}");
+            assert_eq!(rows[0]["kind"], "evt.watcher.stall", "{name}");
+        }
+
+        let (_, c) = context();
+        let mut both = stall.clone();
+        both["body"]["seat"] = json!("impl-1");
+        refuse(&Projector::default(), &c, both, 1, "seat and parts").await;
+        let mut other = stall;
+        other["body"]["parts"]["issue"] = json!(13);
+        refuse(&Projector::default(), &c, other, 1, "parts of another task").await;
+    }
+}

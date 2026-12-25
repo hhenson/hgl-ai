@@ -32,6 +32,45 @@ pub(crate) fn git(src: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
+
+pub(crate) fn mkfifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+}
+
+/// Do `work`, whose command writes a line to the new pipe `path` and then waits: `then`
+/// gets the line and must let it end, and checks nothing before that. The line, and what
+/// `work` gave.
+pub(crate) fn during<T: std::fmt::Debug + Send>(
+    path: &Path,
+    work: impl FnOnce() -> T + Send,
+    then: impl FnOnce(&str),
+) -> (String, T) {
+    use std::io::{BufRead as _, Write as _};
+    mkfifo(path);
+    // Both ends are open before the work starts. If it ends without its command, also by a
+    // panic, the reader gets its result or the end of the file.
+    let hold = fs::File::options().read(true).write(true).open(path);
+    let hold = hold.unwrap();
+    let events = fs::File::open(path).unwrap();
+    let mut end = fs::File::options().write(true).open(path).unwrap();
+    drop(hold);
+    std::thread::scope(|s| {
+        let work = s.spawn(move || {
+            let done = work();
+            let _ = writeln!(end, "no command: {:.4000}", format!("{done:?}"));
+            done
+        });
+        let mut line = String::new();
+        std::io::BufReader::new(&events)
+            .read_line(&mut line)
+            .unwrap();
+        line.truncate(line.trim_end().len());
+        then(&line);
+        (line, work.join().unwrap())
+    })
+}
+
 async fn ask(player: &mut Player, example: &Value) -> Value {
     let (id, _) = player.give(example, false).unwrap();
     player.hub.until(|_| player.reply(&id).is_some()).await;
@@ -1241,6 +1280,55 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     refused(lane.remove_ended_place("host-a=hgl-ai=13"));
 }
 
+/// hgl-ai#3219: the service root is configured through a link, and `build shell` has the
+/// fence of the builder beside it.
+#[tokio::test]
+async fn a_former_command_below_a_linked_root_keeps_no_new_checkout() {
+    use crate::exec::record::{Container, Record, Records};
+    let fixture = LinkedFixture::new().await;
+    let root = &fixture.root;
+    std::os::unix::fs::symlink(root, root.join("link")).unwrap();
+    let mut cfg = fixture.lane.cfg.clone();
+    cfg.root = root.join("link/service");
+    let records = Records::new(cfg.root.join("records"));
+    let leave = |nonce: &str, place: std::path::PathBuf| {
+        let record = Record {
+            nonce: nonce.repeat(32),
+            what: "step".into(),
+            owner: 1,
+            container: Container::Session {
+                sid: Some(std::process::id()),
+                leader: Some(1),
+            },
+            roots: vec![place.display().to_string()],
+            boot: crate::procs::boot_id(),
+            slice: None,
+        };
+        drop(records.create(record).unwrap());
+    };
+    let cancel = crate::exec::Cancel::default();
+    let lane = Lane::new(cfg.clone()).await.unwrap();
+    leave("a", cfg.root.join("cargo/slot"));
+    lane.exec.take_over(&cancel).unwrap();
+    lane.look_new();
+    assert!(lane.exec.unsettled() && !lane.refuses());
+
+    leave("b", root.join("elsewhere"));
+    lane.exec.take_over(&cancel).unwrap();
+    lane.look_new();
+    assert!(lane.refuses());
+    let shell = Lane::for_shell(cfg).await.unwrap();
+    let record = json!({"id":"20261224-163500-4c2a50","repo":"hgl-ai","issue":12,
+        "head":fixture.head,"unit":"demo","purpose":"iterate","asked":{"request":{"body":{}}}});
+    let why = shell.take(&record, &cancel).unwrap_err().to_string();
+    assert!(why.starts_with("the checkout is not free"), "{why}");
+    assert!(!root.join("make.json").exists());
+    lane.exec.set_aside(&"b".repeat(32)).unwrap();
+    // The other record is still kept, so only the next look (`waits.kept_retry`) tells.
+    lane.look_new();
+    assert!(lane.exec.unsettled() && !lane.refuses());
+}
+
 /// The cap of this tree, for the grants that the stub cannot apply. It has a build
 /// directory of its own, kept beside this test program's. Cargo sets `CARGO_PKG_NAME`
 /// and more for a test, and ring's build script depends on them: in the shared
@@ -2077,6 +2165,7 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
             mem_bytes: 4 << 30,
             time: std::time::Duration::from_secs(300),
             address_limit: false,
+            pooled: false,
             macos_debug: false,
         };
         let log = logs.join("compile.log");
