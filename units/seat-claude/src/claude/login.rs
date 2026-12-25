@@ -24,8 +24,14 @@ use super::renewal::{Staged, signed_in};
 use super::{Config, VARIABLE, auth, keychain};
 use hgl_ai_kit::adaptor::binding::account_ok;
 
-/// The most time a sign-in may take, from the start of the CLI.
+/// The default most time a sign-in may take, from the start of the CLI.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The sign-in deadline from `cfg.login_timeout()`.
+pub fn deadline(cfg: &Config) -> tokio::time::Sleep {
+    tokio::time::sleep(cfg.login_timeout())
+}
+
 /// The most of the CLI's output read for the address, in lines and in all.
 const MAX_LINES: usize = 200;
 const MAX_OUTPUT: u64 = 1 << 20;
@@ -131,9 +137,9 @@ fn show_prompt(
 
 /// Sign `account` in. `out` gets the `code` line; `pasted` is the person's code (one
 /// line, `None` at the end of input), read off the runtime's thread so that the sign-in
-/// can give up while the person is away. `give_up` ends it: [`TIMEOUT`] after the start
-/// for the program, an event for a test. The CLI is then killed and reaped, and its exit
-/// ends the sign-in with whatever it left running.
+/// can give up while the person is away. `give_up` ends it: `cfg.login_timeout()`
+/// (default [`TIMEOUT`]) after the start for the program, an event for a test. The CLI
+/// is then killed and reaped, and its exit ends the sign-in with whatever it left running.
 pub async fn login(
     cfg: &Config,
     account: &str,

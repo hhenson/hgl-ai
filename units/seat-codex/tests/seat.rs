@@ -818,7 +818,7 @@ async fn at_its_limit<T: std::fmt::Debug>(
         }
         s = started => assert_eq!(s.unwrap(), "started\n"),
     }
-    tokio::time::advance(cfg.usage_timeout).await;
+    tokio::time::advance(cfg.usage_timeout()).await;
     tokio::time::resume();
     call.await
 }
@@ -879,7 +879,7 @@ fn describe_and_health_read_the_cli() {
     // hgl-ai#4125: the time in force is shown, and a bad one stops nothing.
     let shown = "the transcript of an ended task is kept for 14d";
     assert!(health.stdout.contains(shown), "{}", health.stdout);
-    let timeouts = "cleanup_timeout 5s, drain_timeout 2s";
+    let timeouts = "usage_timeout 120s, login_timeout 900s, cleanup_timeout 5s, drain_timeout 2s";
     assert!(health.stdout.contains(timeouts), "{}", health.stdout);
     h.set("keep_transcripts = \"soon\"");
     let health = h.call(&["health", "--json"], b"");
@@ -897,23 +897,34 @@ fn bad_or_zero_cleanup_and_drain_timeouts_keep_last_good_and_never_stop_turns() 
         std::fs::write(&h.host_file, format!("{base}{extra}\n")).unwrap();
     };
 
-    set("cleanup_timeout = \"9s\"\ndrain_timeout = \"4s\"");
+    let valid = r#"usage_timeout = "45s"
+login_timeout = "10m"
+cleanup_timeout = "9s"
+drain_timeout = "4s""#;
+    set(valid);
     assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
-    let timeouts = "cleanup_timeout 9s, drain_timeout 4s";
+    let timeouts = "usage_timeout 45s, login_timeout 600s, cleanup_timeout 9s, drain_timeout 4s";
     assert!(health.stdout.contains(timeouts), "{}", health.stdout);
 
-    set("cleanup_timeout = \"0s\"\ndrain_timeout = \"soon\"");
+    let bad = r#"usage_timeout = "soon"
+login_timeout = "0s"
+cleanup_timeout = "0s"
+drain_timeout = "soon""#;
+    set(bad);
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     for part in [
+        "usage_timeout: not a duration",
+        "login_timeout: must be greater than 0s",
         "cleanup_timeout: must be greater than 0s",
         "drain_timeout: not a duration",
-        "cleanup_timeout 9s, drain_timeout 4s",
+        timeouts,
     ] {
         assert!(health.stdout.contains(part), "{}: {part}", health.stdout);
     }
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
     assert_eq!(h.run("codex-a", 1, MODEL, None, "do the task").code, 0);
 }
 
@@ -1200,6 +1211,46 @@ async fn a_cancelled_login_reaps_the_cli() {
         .parse()
         .unwrap();
     assert!(!hgl_ai_kit::adaptor::proc::alive(pid));
+    assert!(!dir.join("auth.json").exists());
+}
+
+/// A sign-in that does not finish within `login_timeout` times out and kills its group.
+#[tokio::test]
+async fn a_timed_out_login_respects_configured_login_timeout() {
+    use hgl_ai_seat_codex::codex::{Config, login};
+    use std::time::Duration;
+    let h = Host::new();
+    h.set("login_timeout = \"45s\"");
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let cfg = Config::load(&h.host_file, &ctx).unwrap();
+    assert_eq!(cfg.login_timeout(), Duration::from_secs(45));
+    let dir = cfg.logins.create("codex-b").unwrap();
+    fifo(&dir.join("block"));
+    let _open = held_fifo(&h.root.join("helper"));
+    let (shown_tx, shown_rx) = tokio::sync::oneshot::channel();
+    let mut shown_tx = Some(shown_tx);
+    let attempt = login::login(&cfg, "codex-b", "device", login::deadline(&cfg), |line| {
+        if line["line"] != "code" {
+            return;
+        }
+        if let Some(tx) = shown_tx.take() {
+            let _ = tx.send(());
+        }
+    });
+    tokio::pin!(attempt);
+    tokio::select! {
+        r = &mut attempt => panic!("ended before showing code: {r:?}"),
+        s = shown_rx => s.unwrap(),
+    }
+    tokio::time::pause();
+    tokio::time::advance(cfg.login_timeout()).await;
+    tokio::time::resume();
+    let failed = attempt.await.unwrap_err();
+    assert_eq!(failed.code, Some("timed-out"));
+    assert_eq!(failed.error, "the sign-in was not done in time");
+    assert_groups_gone(&h, 1);
     assert!(!dir.join("auth.json").exists());
 }
 

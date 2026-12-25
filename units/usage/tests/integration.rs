@@ -20,11 +20,37 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-struct Daemon(Child);
+struct Daemon(Option<Child>);
+
+impl Daemon {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    /// Stop `hgl-ai-usage serve` gracefully via SIGTERM so any in-flight JetStream
+    /// delivery finishes and acknowledges before the process exits (avoids stranding
+    /// an unacked message for `ACK_WAIT` on restart).
+    fn stop(mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        let pid = child.id().to_string();
+        let status = Command::new("/bin/sh")
+            .args(["-c", "kill -TERM \"$1\"", "_", &pid])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -TERM {pid} failed: {status}");
+        let exited = child.wait().unwrap();
+        assert!(exited.success(), "usage daemon stopped with {exited}");
+    }
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -86,7 +112,7 @@ async fn live_account_reading_rewrite_restart_and_cli() {
 
     let key = "doc.usage.account.claude.5e1f0c2a9b77";
     let mut writes = usage_hub.doc_watch(key).await.unwrap();
-    let daemon = Daemon(command().arg("serve").spawn().unwrap());
+    let daemon = Daemon::new(command().arg("serve").spawn().unwrap());
 
     // Publish signed-out example (must produce no doc) followed by spent reading.
     let signed_out = example("bridge/evt.bridge.account.v1.examples/ok/not-signed-in.json");
@@ -168,8 +194,8 @@ async fn live_account_reading_rewrite_restart_and_cli() {
     );
 
     // Restart the daemon and verify a newer reading inside the hold preserves used_pct=0.
-    drop(daemon);
-    let _restarted = Daemon(command().arg("serve").spawn().unwrap());
+    daemon.stop();
+    let _restarted = Daemon::new(command().arg("serve").spawn().unwrap());
     let mut in_hold = spent["body"].clone();
     in_hold["observed_at"] = json!("20261218T170000Z");
     in_hold["collected_at"] = json!("20261218T170004Z");
@@ -224,7 +250,7 @@ async fn live_task_cost_over_a_restart() {
     let serve = || {
         let mut c = Command::new(program());
         c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
-        Daemon(c.spawn().unwrap())
+        Daemon::new(c.spawn().unwrap())
     };
     let bridge = live
         .connect("bridge.host-a", Arc::new(UtcClock))
@@ -274,7 +300,7 @@ async fn live_task_cost_over_a_restart() {
     send("bound-2", bound("impl", 2, "claude-b")).await;
     send("run-2", run("v3-binding-2-other-account")).await;
     until(240_000).await;
-    drop(daemon);
+    daemon.stop();
     send("bound-3", bound("impl", 3, "claude-a")).await;
     send("run-3", run("v3-binding-3-back-on-the-first-account")).await;
     let _restarted = serve();
@@ -323,7 +349,7 @@ async fn live_seat_days_over_a_restart() {
     let serve = || {
         let mut c = Command::new(program());
         c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
-        Daemon(c.spawn().unwrap())
+        Daemon::new(c.spawn().unwrap())
     };
     let clock = || Arc::new(UtcClock);
     let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
@@ -363,7 +389,7 @@ async fn live_seat_days_over_a_restart() {
     send("evt.roles.run", 2, "run-1", run(1)).await;
     send("evt.roles.run", 2, "run-2", run(2)).await;
     until("run-2").await;
-    drop(daemon);
+    daemon.stop();
     send("evt.bridge.turn", 3, "end-2", end(2, "wake")).await;
     let _restarted = serve();
 
@@ -399,7 +425,7 @@ async fn live_pr_cost_over_a_restart() {
     let serve = || {
         let mut c = Command::new(program());
         c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
-        Daemon(c.spawn().unwrap())
+        Daemon::new(c.spawn().unwrap())
     };
     let clock = || Arc::new(UtcClock);
     let usage = live.connect("usage", clock()).await.unwrap();
@@ -472,7 +498,7 @@ async fn live_pr_cost_over_a_restart() {
             break;
         }
     }
-    drop(daemon);
+    daemon.stop();
 
     // Publish reviewer turn (no run -> unknown tokens), second receipt, landing, and
     // head-only escaped defect (by merge commit) while the daemon is down.
@@ -524,7 +550,7 @@ async fn live_pr_cost_over_a_restart() {
     // Stop the daemon and replay exact original events (original envelope IDs and places)
     // both directly through `UsageService::handle` and via a fresh daemon history backfill:
     // `doc.usage.cost.demo.40` must keep the exact same value and revision.
-    drop(restarted);
+    restarted.stop();
     let replay_hub: Arc<dyn Hub> = Arc::new(live.connect("usage", clock()).await.unwrap());
     let ctx = Ctx {
         unit: "usage".into(),
@@ -587,7 +613,7 @@ async fn live_spent_over_a_restart() {
     let serve = || {
         let mut c = Command::new(program());
         c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
-        Daemon(c.spawn().unwrap())
+        Daemon::new(c.spawn().unwrap())
     };
     let clock = || Arc::new(UtcClock);
     let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
@@ -675,7 +701,7 @@ async fn live_spent_over_a_restart() {
     );
 
     // Restart daemon, replay Turn 1 under a new envelope id, then publish a distinct v3 turn.
-    drop(daemon);
+    daemon.stop();
     let _restarted = serve();
 
     send_turn(2, "turn-spent-1-replay", spent_one).await;
