@@ -95,6 +95,14 @@ impl Landed {
         format!("{}#{}", self.repo, self.pr)
     }
 
+    fn found(&mut self, task: Task) {
+        self.left_open = matches!(task, Task::Left);
+        if matches!(task, Task::Gone) {
+            // Nothing is left to close, to tell of or to read again.
+            self.issue = None;
+        }
+    }
+
     /// In the comment, so that a repeat finds it.
     fn marker(&self) -> String {
         format!("<!-- forge-landed-{} -->", self.merge)
@@ -330,7 +338,10 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
             Ok(mut landed) => {
                 // The skip took it out of the document.
                 landed.given = given.given;
-                landed.issue = landed.issue.or(given.issue);
+                // One that was settled without a skip has none where the issue is gone.
+                if !landed.settled || landed.skipped {
+                    landed.issue = landed.issue.or(given.issue);
+                }
                 landed.at = landed.at.or(given.at).or(Some(doc.created));
                 (landed, Some(doc.revision), doc.created)
             }
@@ -350,7 +361,7 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         landed.issue = issue;
     }
     match close(repo, writer, &ingress.main_branch, &landed, None).await {
-        Ok(closed) => landed.left_open = !closed,
+        Ok(task) => landed.found(task),
         Err(why) => return Handled::Stuck(why),
     }
     (landed.settled, landed.skipped, landed.given) = (true, false, None);
@@ -512,7 +523,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         } else {
             let main = &ingress.main_branch;
             match close(repo, writer, main, &landed, held.as_mut()).await {
-                Ok(closed) => landed.left_open = !closed,
+                Ok(task) => landed.found(task),
                 Err(mut why) => {
                     if let Some(given) = &landed.given {
                         // From here a skip can end it. The hub may not have settled the
@@ -599,22 +610,30 @@ pub(super) async fn left_open(
     Ok(true)
 }
 
-/// Whether the task's issue is known to be closed now. With `held` a skip that comes
-/// first stops each write that is still to come.
+/// What the forge shows of the task's issue once the landing is closed.
+enum Task {
+    Closed,
+    /// It is open, or the landing names none.
+    Left,
+    /// Somebody deleted it.
+    Gone,
+}
+
+/// With `held` a skip that comes first stops each write that is still to come.
 async fn close(
     repo: &ForgejoForge,
     writer: u64,
     main: &str,
     landed: &Landed,
     mut held: Option<&mut ready::Held<'_>>,
-) -> Result<bool, String> {
+) -> Result<Task, String> {
     const PULL: &str = "the pull request could not be read";
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
     let path = format!("{api}/pulls/{}", landed.pr);
     let pull = repo.get_opt("pull request", &path, MAX_JSON).await;
     let Some(pull) = pull.map_err(|_| PULL)? else {
         tracing::warn!(pr=%landed.name(), "a landed pull request is gone from the forge");
-        return Ok(false);
+        return Ok(Task::Left);
     };
     if pull["number"] != landed.pr {
         return Err("the forge answered with another pull request".into());
@@ -629,23 +648,31 @@ async fn close(
         shut(repo, &path, &what, held.as_deref_mut()).await?;
     }
     let Some(issue) = landed.issue else {
-        return Ok(false);
+        return Ok(Task::Left);
     };
     const ISSUE: &str = "the issue could not be read";
     let path = format!("{api}/issues/{issue}");
-    let row = repo.get("issue", &path, MAX_JSON).await;
-    let row = row.map_err(|_| ISSUE)?;
+    let row = repo.get_opt("issue", &path, MAX_JSON).await;
+    let Some(row) = row.map_err(|_| ISSUE)? else {
+        tracing::warn!(pr=%landed.name(), issue, "the issue of a landing is gone from the forge");
+        return Ok(Task::Gone);
+    };
     if row["number"] != issue {
         return Err("the forge answered with another issue".into());
     }
     if is_open(&row).ok_or(ISSUE)? {
+        // The forge has both under one kind of number, and closes either by this path.
+        if !row["pull_request"].is_null() {
+            tracing::warn!(pr=%landed.name(), issue, "a landing names a pull request as its issue");
+            return Ok(Task::Left);
+        }
         let closes = risk::closes(repo, landed.pr, issue).await;
         if !closes.map_err(|_| "the issue's record of the pull request could not be read")? {
-            return Ok(false);
+            return Ok(Task::Left);
         }
         shut(repo, &path, &format!("issue #{issue}"), held).await?;
     }
-    Ok(true)
+    Ok(Task::Closed)
 }
 
 fn is_open(row: &Value) -> Option<bool> {

@@ -3,7 +3,7 @@
 //! answer is lost.
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, NoteInbox, Place, Revision,
-    Revisions, Seat, SendReceipt, Time, hub::Result,
+    Revisions, Seat, SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
 use std::{
@@ -153,6 +153,10 @@ impl Hub for FailReads {
 
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.hub.doc_delete(name, revision).await
+    }
+
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        self.hub.stream_state(of).await
     }
 
     async fn events_tail(&self) -> Result<Place> {

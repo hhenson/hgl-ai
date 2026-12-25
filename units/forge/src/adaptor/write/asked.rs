@@ -48,7 +48,7 @@ pub(super) struct Asked {
     pub key: String,
     /// Where it is written.
     pub repo: String,
-    /// The owner's thread is named.
+    /// The owner's thread is named, and not by blanks alone, which the schema takes.
     thread: bool,
     /// The sender, the op and the whole body.
     pub bound: String,
@@ -150,7 +150,7 @@ impl Asked {
             op,
             key: text(&body["key"]),
             repo,
-            thread: body["thread"].is_string(),
+            thread: !text(&body["thread"]).trim().is_empty(),
             bound: digest(&(&env.sender, &body["op"], body)),
             body: body.clone(),
         })

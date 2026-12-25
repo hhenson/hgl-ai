@@ -89,10 +89,21 @@ struct Record {
     settled: Option<Settled>,
 }
 
+impl Record {
+    /// Whether the write that is looked for was sent for this request, also before a stop.
+    fn wrote(&self, asked: &Asked) -> bool {
+        let sent = self.sent.as_ref();
+        sent.is_some_and(|sent| sent.request.as_ref() == Some(&asked.request))
+    }
+}
+
 /// The write went out, or was about to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sent {
     at: Time,
+    /// The request that it was sent for. None: the document is from before #5280.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
     /// The last record of the issue's timeline before it, or 0 where none was recent.
     after: u64,
     /// The label that it renames.
@@ -306,9 +317,8 @@ impl Waiting {
                 ));
             }
         };
-        let mut wrote = false;
         let reply = loop {
-            let why = match attempt(ingress, hub, &asked, &mut wrote, end).await {
+            let why = match attempt(ingress, hub, &asked, end).await {
                 Ok(reply) => break reply,
                 Err(Stop::Refused(why)) => break Reply::refused(redact(&why)),
                 Err(Stop::Again(why)) => redact(&why),
@@ -359,7 +369,6 @@ async fn attempt(
     ingress: &Ingress,
     hub: &dyn Hub,
     asked: &Asked,
-    wrote: &mut bool,
     end: Time,
 ) -> Result<Reply, Stop> {
     let refused = |why: &str| Stop::Refused(why.into());
@@ -401,16 +410,17 @@ async fn attempt(
     }
     let clock = hub.clock();
     loop {
-        let plan = match target.look(&saved.record, *wrote).await? {
+        let plan = match target.look(&saved.record).await? {
             Look::There(value) => return saved.settle(asked, value).await,
             Look::Unlabelled(number, labels) => {
                 let why = format!(
                     "issue #{number} was made without {}: the forge token may not set labels",
                     labels.join(", ")
                 );
+                let wrote = saved.record.wrote(asked);
                 saved.record.settled = Some(Settled {
                     request: asked.request.clone(),
-                    value: json!({"number":number,"created":*wrote}),
+                    value: json!({"number":number,"created":wrote}),
                     refused: Some(why.clone()),
                 });
                 saved.save().await?;
@@ -420,7 +430,6 @@ async fn attempt(
                 saved.record.commented = true;
                 saved.record.sent = None;
                 saved.save().await?;
-                *wrote = false;
                 continue;
             }
             Look::Absent(plan) => plan,
@@ -441,8 +450,10 @@ async fn attempt(
                 "the time of the request is over, and the forge does not show the write",
             ));
         }
+        let earlier = saved.record.sent.take();
         saved.record.sent = Some(Sent {
             at: clock.now(),
+            request: Some(asked.request.clone()),
             after: plan.after,
             label: plan.label,
             answered: false,
@@ -454,18 +465,15 @@ async fn attempt(
             Ok(Sending::Declined) => {
                 return saved.settle(asked, json!({"outcome":"declined"})).await;
             }
-            Ok(Sending::Lost) => {
-                *wrote = true;
-                return Err(again("the forge gave no answer to the write"));
-            }
+            Ok(Sending::Lost) => return Err(again("the forge gave no answer to the write")),
             Err(stop) => {
+                // An earlier one can still be found. It is old enough to hold back no try.
                 // Where this is not saved, the next try only waits longer.
-                saved.record.sent = None;
+                saved.record.sent = earlier;
                 let _ = saved.save().await;
                 return Err(stop);
             }
         };
-        *wrote = true;
         let made = target.made(&plan, &answer);
         if let Some(sent) = &mut saved.record.sent {
             sent.answered = true;

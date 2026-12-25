@@ -428,6 +428,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                         .with_header("x-total-count", f.statuses.len().to_string()),
                 );
             }
+            // Somebody deleted it.
+            "issues/12" if f.issue.is_null() => return Ok(Reply::new(404, "")),
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),

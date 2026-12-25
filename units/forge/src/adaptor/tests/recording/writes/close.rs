@@ -123,7 +123,8 @@ async fn a_stop_at_any_point_of_a_close_makes_nothing_twice() {
         assert!(poll(&mut asked).is_none(), "{at}");
         drop(asked);
         rig.restart();
-        is_closed(&rig.end(rig.begin(msg)));
+        // This request closed it, though the program stopped since.
+        assert!(is_closed(&rig.end(rig.begin(msg))), "{at}");
         assert_eq!(rig.writes(), BOTH, "{at}");
         assert_eq!(rig.state(), "closed");
     }
@@ -144,6 +145,16 @@ async fn an_issue_that_is_closed_already_gets_no_comment() {
     rig.set_state("closed");
     assert!(!is_closed(&rig.end(asked)));
     assert_eq!(rig.writes(), BOTH[..1]);
+    // Also where the comment never arrived: it is not made on the closed issue.
+    let rig = Rig::new();
+    rig.board(|b| b.faults.push_back(Fault::Lost));
+    let mut asked = rig.begin(rig.v3("a", &close("k")));
+    assert!(poll(&mut asked).is_none());
+    rig.set_state("closed");
+    rig.clock.advance(chrono::Duration::seconds(120));
+    assert!(!is_closed(&rig.end(asked)));
+    assert_eq!(rig.writes(), BOTH[..1]);
+    assert!(rig.board(|b| !b.comments.contains_key(&12)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -153,7 +164,7 @@ async fn an_issue_that_somebody_opened_again_since_is_not_closed_again() {
     let mut asked = rig.begin(rig.v3("a", &close("k")));
     assert!(poll(&mut asked).is_none());
     rig.set_state("open");
-    is_closed(&rig.end(asked));
+    assert!(is_closed(&rig.end(asked)));
     assert_eq!(
         (rig.writes(), rig.state()),
         (BOTH.map(String::from).into(), json!("open"))

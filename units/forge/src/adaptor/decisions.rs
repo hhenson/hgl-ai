@@ -287,6 +287,8 @@ struct Open {
     has: BTreeSet<Issue>,
     /// It states no issue, and the rules' one is not fixed yet.
     unstated: bool,
+    /// Where its decision has its last comment is not read yet: that issue gets one too.
+    unplaced: bool,
     decision: Option<String>,
     /// A try failed, so a skip must be able to end it.
     failed: bool,
@@ -340,6 +342,7 @@ impl Decisions {
             to,
             has: BTreeSet::new(),
             unstated: entry.stated.is_none() && item.to.is_empty(),
+            unplaced: entry.decision.is_some() && item.to.is_empty(),
             decision: entry.decision.clone(),
             failed: false,
             behind: false,
@@ -362,21 +365,42 @@ impl Decisions {
     }
 
     /// Whether an earlier one still goes to this issue. `rule`: where those go that state
-    /// no issue.
+    /// no issue. One that is not known to go elsewhere only can go to any.
     fn behind(&self, key: &str, issue: &Issue, rule: Option<&Issue>) -> bool {
         self.after(key, |open| {
-            open.to.contains(issue) || open.unstated && rule == Some(issue)
+            open.unplaced || open.to.contains(issue) || open.unstated && rule == Some(issue)
         })
     }
 
-    /// This issue has it. The first time, those that waited for that are tried at once.
+    /// The last comment of its decision is on this issue, or there is none.
+    fn placed(&self, key: &str, on: Option<Issue>, now: Time) {
+        self.change(key, |open| {
+            open.unplaced = false;
+            open.to.extend(on.filter(|on| !open.has.contains(on)));
+        });
+        self.wake(key, now);
+    }
+
+    /// This issue has it. The later ones of its decision go there too, which no other may
+    /// pass before they are tried. The first time, those that waited for that are tried at once.
     /// Not at each try: they would be tried again without a pause.
     fn written(&self, key: &str, issue: &Issue, now: Time) {
         let mut new = false;
+        let mut decision = None;
         self.change(key, |open| {
             open.to.remove(issue);
             new = open.has.insert(issue.clone());
+            decision = open.decision.clone();
         });
+        if new && decision.is_some() {
+            let mut open = self.open.lock().unwrap();
+            let later = open.iter_mut().filter(|(other, _)| other.as_str() > key);
+            for (_, open) in later.filter(|(_, open)| open.decision == decision) {
+                if !open.has.contains(issue) {
+                    open.to.insert(issue.clone());
+                }
+            }
+        }
         if new {
             self.wake(key, now);
         }
@@ -544,12 +568,21 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     let decisions = &ingress.decisions;
     let known = {
         let open = decisions.open.lock().unwrap();
-        open.get(key).map(|open| (open.doc.clone(), open.failed))
+        open.get(key).map(|open| {
+            let unplaced = open.decision.clone().filter(|_| open.unplaced);
+            (open.doc.clone(), open.failed, unplaced)
+        })
     };
-    let Some((name, failed)) = known else {
+    let Some((name, failed, unplaced)) = known else {
         return Ok(());
     };
     let away = |_| (name.clone(), HUB.to_owned());
+    // Before all else that can fail: until this is known it holds back every later one.
+    if let Some(decision) = unplaced {
+        let last = last(hub, &decision).await.map_err(away)?;
+        let on = last.and_then(|(_, placed)| Some(placed?.on));
+        decisions.placed(key, on, hub.clock().now());
+    }
     let Some(doc) = hub.doc_get(&name).await.map_err(away)? else {
         tracing::warn!(%name, "the document of a decision or an answer is gone: it is not written");
         decisions.over(key, hub.clock().now());
@@ -678,13 +711,11 @@ async fn record(
     let decisions = &ingress.decisions;
     let rule = rule(hub).await?;
     let last = match &entry.decision {
-        Some(decision) => hub.doc_get(&format!("{PLACED}{decision}")).await,
-        None => Ok(None),
+        Some(decision) => last(hub, decision).await.map_err(away)?,
+        None => None,
     };
-    let last = last.map_err(away)?;
-    let placed = last
-        .as_ref()
-        .and_then(|doc| serde_json::from_value::<Placed>(doc.value.clone()).ok());
+    let (last, placed) = last.unzip();
+    let placed = placed.flatten();
     // An unskip can write one after a later one of its decision.
     let later = placed.as_ref().filter(|p| p.at > item.at());
     let fixed = !item.to.is_empty();
@@ -809,6 +840,15 @@ async fn settle(hub: &dyn Hub, name: &str, item: Item, doc: &Doc) -> Result<(), 
     };
     let saved = hub.doc_update(name, json!(settled), doc.revision).await;
     saved.map(|_| ()).map_err(|_| HUB)
+}
+
+/// The document of this decision, and what it says where that is readable.
+async fn last(hub: &dyn Hub, decision: &str) -> Result<Option<(Doc, Option<Placed>)>, HubError> {
+    let doc = hub.doc_get(&format!("{PLACED}{decision}")).await?;
+    Ok(doc.map(|doc| {
+        let placed = serde_json::from_value(doc.value.clone()).ok();
+        (doc, placed)
+    }))
 }
 
 /// The issue that the rules name for a decision that states none.

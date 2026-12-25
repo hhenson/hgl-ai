@@ -171,8 +171,9 @@ impl Target<'_> {
         Ok(record.and_then(|record| record.sent?.made))
     }
 
-    pub async fn look(&self, record: &Record, wrote: bool) -> std::result::Result<Look, Stop> {
+    pub async fn look(&self, record: &Record) -> std::result::Result<Look, Stop> {
         let sent = record.sent.as_ref();
+        let wrote = record.wrote(self.asked);
         match &self.asked.op {
             Op::Issue {
                 title,
@@ -233,7 +234,7 @@ impl Target<'_> {
                 plan.after = after;
                 Ok(Look::Absent(plan))
             }
-            Op::Close { number, comment } => self.close(*number, comment, record, wrote).await,
+            Op::Close { number, comment } => self.close(*number, comment, record).await,
         }
     }
 
@@ -302,13 +303,12 @@ impl Target<'_> {
         Ok(Plan::new(Method::Post, path, Some(body)))
     }
 
-    /// First the comment, then the close. `wrote` is of the one that is looked for.
+    /// First the comment, then the close.
     async fn close(
         &self,
         number: u64,
         comment: &str,
         record: &Record,
-        wrote: bool,
     ) -> std::result::Result<Look, Stop> {
         let issue = format!("{}/issues/{number}", self.api()?);
         let row = self.repo.get_opt("issue", &issue, MAX_JSON).await;
@@ -334,12 +334,16 @@ impl Target<'_> {
             if self.comment(number, record).await?.is_some() {
                 return Ok(Look::Commented);
             }
+            // Somebody closed it while the comment was looked for.
+            if closed {
+                return there(false);
+            }
             return Ok(Look::Absent(self.new_comment(number, comment)?));
         }
         let (after, made) = self.recorded(number, sent).await?;
         // Somebody may have opened it again since: then it is not closed again.
         if closed || made {
-            return there(wrote && made);
+            return there(made && record.wrote(self.asked));
         }
         let mut plan = Plan::new(Method::Patch, issue, Some(json!({"state":"closed"})));
         plan.after = after;

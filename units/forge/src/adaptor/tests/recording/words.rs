@@ -1,4 +1,5 @@
 //! Each decision and each answer of the owner is on its issue (#3968).
+use super::binding::skip::fault::FailReads;
 use super::*;
 use crate::http::{Method, Reply};
 use hgl_ai_kit::{About, Answer, Clock, Draft, Handled, Level, Message, Place, Running};
@@ -139,6 +140,16 @@ impl Rig {
         decisions::load(&self.ingress).await.unwrap();
         self.go();
         self.idle().await;
+    }
+
+    /// The program stops, and its next start has a hub whose reads can fail. The worker
+    /// does not run yet.
+    fn faulty(&mut self) -> Arc<FailReads> {
+        self.stop();
+        self.ingress = start(&self.bus, &self.state);
+        let faults = Arc::new(FailReads::new(self.ingress.hub.clone()));
+        Arc::get_mut(&mut self.ingress).unwrap().hub = faults.clone();
+        faults
     }
 
     async fn idle(&self) {
@@ -531,6 +542,72 @@ async fn a_later_one_does_not_pass_a_correction_on_the_old_issue() {
     rig.later().await;
     let texts = rig.at(30);
     assert_eq!((texts.len(), rig.owed()), (3, None));
+    has(&texts[1], &["Correction", "`dec-1`"]);
+    has(&texts[2], &["`dec-3`"]);
+}
+
+/// The document that says where the decision has its last comment.
+fn place_of(id: &str) -> String {
+    let decision = crate::fact::digest(&("c-39680001", id));
+    format!("doc.forge.decided.{decision}")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_one_does_not_pass_a_correction_while_the_hub_cannot_be_read() {
+    // Each document that the first try of the correction reads.
+    let recorded = format!("doc.forge.recorded.{}", crate::fact::digest(&"e-2"));
+    for name in [place_of("dec-1"), recorded, "doc.rules.rules".to_owned()] {
+        let mut rig = Rig::new();
+        rig.rule(30).await;
+        rig.decide("e-1", decision("dec-1")).await;
+        let doc = rig.ingress.hub.doc_get(&place_of("dec-1")).await;
+        assert!(doc.unwrap().is_some());
+        let faults = rig.faulty();
+        // The event does not say that the decision is on demo#30.
+        let given = json!({"what":"corrected","issue":"demo#13"});
+        let given = with(decision("dec-1"), given);
+        let given = rig.message(draft(decisions::DECIDED, "e-2", given, None));
+        let next = with(decision("dec-3"), json!({"issue":"demo#30"}));
+        let next = rig.message(draft(decisions::DECIDED, "e-3", next, None));
+        for m in [&given, &next] {
+            let done = decisions::handle(&rig.ingress, rig.ingress.hub.as_ref(), m).await;
+            assert_eq!(done, Handled::Done);
+        }
+        faults.reads.lock().unwrap().push_back(name.clone());
+        rig.go();
+        rig.idle().await;
+        assert!(faults.reads.lock().unwrap().is_empty(), "{name}");
+        assert_eq!((rig.at(30).len(), rig.at(13).len()), (1, 0), "{name}");
+        rig.later().await;
+        let texts = rig.at(30);
+        assert_eq!((texts.len(), rig.owed()), (3, None), "{name}");
+        has(&texts[1], &["Correction", "`dec-1`"]);
+        has(&texts[2], &["`dec-3`"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_correction_holds_the_issue_that_an_earlier_one_gets_only_later() {
+    let mut rig = Rig::new();
+    let faults = rig.faulty();
+    rig.go();
+    // Without the rule nothing says that the decision goes to demo#30.
+    rig.decide("e-1", decision("dec-1")).await;
+    let given = json!({"what":"corrected","issue":"demo#13"});
+    rig.decide("e-2", with(decision("dec-1"), given)).await;
+    rig.rule(30).await;
+    rig.decide("e-3", with(decision("dec-3"), json!({"issue":"demo#30"})))
+        .await;
+    assert_eq!(rig.all(), 0);
+    // The first is written, and then the correction's own document cannot be read.
+    let recorded = format!("doc.forge.recorded.{}", crate::fact::digest(&"e-2"));
+    faults.reads.lock().unwrap().push_back(recorded);
+    rig.later().await;
+    assert!(faults.reads.lock().unwrap().is_empty());
+    assert_eq!((rig.at(30).len(), rig.all()), (1, 1));
+    rig.later().await;
+    let texts = rig.at(30);
+    assert_eq!((texts.len(), rig.at(13).len(), rig.owed()), (3, 1, None));
     has(&texts[1], &["Correction", "`dec-1`"]);
     has(&texts[2], &["`dec-3`"]);
 }

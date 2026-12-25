@@ -584,6 +584,31 @@ async fn what_somebody_did_already_is_not_done_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_issue_that_is_gone_ends_the_landing_and_is_not_read_again() {
+    let mut rig = Rig::bound().await;
+    rig.forge(|f| f.issue = Value::Null);
+    rig.hear(event(Some(12))).await;
+    for _ in 0..2 {
+        assert_eq!(rig.written(), [COMMENT, PULL]);
+        assert_eq!(rig.trouble(), QUIET);
+        assert!(!rig.ingress.landings.holds("demo", 12));
+        let item = ("demo".to_owned(), 12);
+        assert!(!rig.ingress.deferred.items().contains_key(&item));
+        rig.restart().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pull_request_that_is_named_as_the_issue_is_not_closed() {
+    let rig = Rig::bound().await;
+    rig.forge(|f| f.issue["pull_request"] = json!({"merged":false}));
+    rig.hear(event(Some(12))).await;
+    assert_eq!(rig.written(), [COMMENT, PULL]);
+    assert_eq!(rig.states(), ["closed", "open"]);
+    assert_eq!(rig.trouble(), LEFT);
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_adaptors_own_comment_counts_and_a_moved_branch_is_told() {
     let rig = Rig::bound().await;
     let quoted = format!("> <!-- forge-landed-{MERGE} -->");
