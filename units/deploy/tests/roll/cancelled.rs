@@ -93,7 +93,15 @@ async fn a_new_build_of_a_cancelled_unit_does_not_wait_for_the_others() {
 // The builder wants OLD, and an override or a signed order names MAIN.
 async fn against_the_target(forced: bool, other: bool) -> (Fleet, hgl_ai_kit::Running) {
     let key = Credential::generate("signer").unwrap();
-    let (f, running) = signed_memory(&key).await;
+    against_the_target_by(&key, forced, other).await
+}
+
+pub(super) async fn against_the_target_by(
+    key: &Credential,
+    forced: bool,
+    other: bool,
+) -> (Fleet, hgl_ai_kit::Running) {
+    let (f, running) = signed_memory(key).await;
     f.seed().await;
     f.pin(&["builder", "deploy"]).await;
     if other {
@@ -106,7 +114,7 @@ async fn against_the_target(forced: bool, other: bool) -> (Fleet, hgl_ai_kit::Ru
     if forced {
         override_builder(&f, MAIN).await.unwrap();
     } else {
-        request_signed_roll(&f, &key, "builder", BUILD).await;
+        request_signed_roll(&f, key, "builder", BUILD).await;
         if !other {
             f.pin(&["deploy"]).await;
         }

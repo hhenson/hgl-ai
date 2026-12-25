@@ -442,7 +442,7 @@ impl Browser {
 
     /// Keep the cookies, and of the body what the scripts keep: the page key, and the ticket
     /// of an answer or of a page.
-    async fn keep(&mut self, r: reqwest::Response) -> reqwest::Response {
+    pub async fn keep(&mut self, r: reqwest::Response) -> reqwest::Response {
         for v in r.headers().get_all("set-cookie") {
             let v = v.to_str().unwrap();
             assert!(v.contains("HttpOnly; Secure;"), "{v}");

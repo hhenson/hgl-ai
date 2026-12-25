@@ -1016,9 +1016,21 @@ fn a_merge_journals_the_sizes_of_its_markers() {
             Some(BTreeSet::from([10])),
         ),
         // Git takes one side whole and writes no marker.
-        ("c.txt -merge\n", Some(BTreeSet::from([7]))),
+        (
+            "c.txt -merge conflict-marker-size=1\n",
+            Some(BTreeSet::new()),
+        ),
+        // The file has the markers in another form.
+        (
+            "c.txt filter=signs conflict-marker-size=10\n",
+            Some(BTreeSet::from([10])),
+        ),
     ] {
         let e = env();
+        for (name, tr) in [("smudge", "tr '<>' '()'"), ("clean", "tr '()' '<>'")] {
+            let name = format!("filter.signs.{name}");
+            e.git.run(&e.src(), ["config", &name, tr]).unwrap();
+        }
         commit(&e.git, &e.src(), ".gitattributes", attributes, "attributes");
         commit(&e.git, &e.src(), "c.txt", "ours\n", "ours");
         commit(&e.git, &e.seed, "c.txt", "theirs\n", "theirs");

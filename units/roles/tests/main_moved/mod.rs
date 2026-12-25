@@ -299,7 +299,7 @@ fn text_like_a_marker_goes_with_the_merge() {
     ] {
         let f = Fixture::new();
         let files = |side| [("both", side), ("whole", side)];
-        f.shared(&[(".gitattributes", "whole -merge\n")]);
+        f.shared(&[(".gitattributes", "whole -merge conflict-marker-size=1\n")]);
         f.shared(&files("base\n"));
         f.commit_files(&files("task\n"));
         f.at(&["push", "-q", "origin", "q12-fix"]);

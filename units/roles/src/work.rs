@@ -1921,31 +1921,60 @@ impl Trees {
         })
     }
 
-    /// The sizes of the markers that the merge of `base` just wrote in the work tree. A file
-    /// that shows none, such as a binary one or one that a filter changed, adds the size that
-    /// its path has.
-    fn written_sizes(&self, src: &Path, base: &str) -> Result<std::collections::BTreeSet<usize>> {
+    /// The sizes of the markers that the merge of `base` just wrote in the work tree, which
+    /// `tree` holds. Where a file shows none, Git wrote none if the file is still a side's own.
+    /// Else a filter changed them, and the size is the one of the path.
+    fn written_sizes(
+        &self,
+        src: &Path,
+        base: &str,
+        tree: &str,
+    ) -> Result<std::collections::BTreeSet<usize>> {
         let labels = Labels {
             heads: vec![base.to_string()],
             bases: vec![],
             sizes: None,
         };
+        let out = self
+            .git
+            .run_bytes_env(src, args(&["ls-files", "-u", "-z"]), &[])?;
+        // `<mode> <object> <stage>\t<path>`
+        let mut sides = BTreeMap::<&[u8], Vec<&[u8]>>::new();
+        for entry in crate::nul_paths(&out) {
+            if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
+                let object = entry[..tab].split(|b| *b == b' ').nth(1);
+                sides.entry(&entry[tab + 1..]).or_default().extend(object);
+            }
+        }
         let mut sizes = std::collections::BTreeSet::new();
-        let paths = self.unmerged(src)?;
-        let mut unseen: Vec<&[u8]> = vec![];
-        for path in &paths {
+        let mut filtered: Vec<&[u8]> = vec![];
+        for (path, objects) in &sides {
             let file = src.join(os_path(path));
             if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
                 continue;
             }
             let read =
                 std::fs::File::open(&file).and_then(|f| labels.written(std::io::BufReader::new(f)));
-            match read {
-                Ok(found) if !found.is_empty() => sizes.extend(found),
-                _ => unseen.push(path),
+            if let Ok(found) = read
+                && !found.is_empty()
+            {
+                sizes.extend(found);
+                continue;
+            }
+            let mut list: Vec<std::ffi::OsString> =
+                args(&["--literal-pathspecs", "ls-tree", "-z", tree, "--"])
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+            list.push(os_path(path).into_os_string());
+            // `<mode> <type> <object>\t<path>`
+            let listed = self.git.run_bytes_env(src, list, &[])?;
+            let object = listed.split(|b| b" \t".contains(b)).nth(2);
+            if !object.is_some_and(|object| objects.contains(&object)) {
+                filtered.push(path);
             }
         }
-        sizes.extend(self.marker_sizes(src, &unseen, &[])?.into_values());
+        sizes.extend(self.marker_sizes(src, &filtered, &[])?.into_values());
         Ok(sizes)
     }
 
@@ -2362,7 +2391,7 @@ impl Trees {
                 rec.behind = self.still_behind(src, &rec.behind)?;
                 rec.behind.extend(self.left_behind(src)?);
                 let tree = self.work_tree(src, &git_dir, &rec.behind)?;
-                let sizes = self.written_sizes(src, base)?;
+                let sizes = self.written_sizes(src, base, &tree)?;
                 let merging = rec.merging.as_mut().expect("set above");
                 merging.tree = Some(tree);
                 merging.sizes = Some(sizes);

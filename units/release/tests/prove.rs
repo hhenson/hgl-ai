@@ -4,8 +4,13 @@
 use std::cell::Cell;
 
 use chrono::{Duration, SecondsFormat};
-use hgl_ai_kit::{Draft, Handled, Hub, Running, clock::utc_stamp, hub::HubError};
-use hgl_ai_release::{prepare::Started, service, status};
+use hgl_ai_kit::{
+    Draft, Handled, Hub, Running, clock::utc_stamp, command::WithValue, hub::HubError,
+};
+use hgl_ai_release::{
+    prepare::{Act, Asked, Started},
+    service, status,
+};
 use serde_json::{Value, json};
 
 #[path = "support/fleet.rs"]
@@ -912,6 +917,8 @@ async fn a_comment_that_is_not_answered_is_asked_for_again_and_holds_nothing() {
     case.bench.board.lock().unwrap().no_comments = true;
     case.receipt(receipt(4, 800, "clean")).await;
     assert_eq!(states(&case.look().await), DONE);
+    // Until then the operator is to be told that the unit does not publish.
+    case.unheard().await;
     let next = case.bench.preparer().advance_all().await;
     assert_eq!(next, case.bench.now() + Duration::hours(1));
     assert!(case.bench.issues.comments().is_empty());
@@ -2882,6 +2889,171 @@ async fn a_second_attempt_that_is_cut_off_anywhere_is_one_attempt() {
     }
 }
 
+/// Every check holds, and the unit does not publish yet: the operator is told with the way, the
+/// owner releases it by hand, and the run ends for the next one.
+#[tokio::test]
+async fn a_run_that_is_proven_names_the_way_to_its_release() {
+    let case = Case::new().await;
+    case.prepare().await;
+    assert_eq!(states(&case.all_pass().await), DONE);
+    let text = case.status().await;
+    let shown = "stop at rehearsal: Every check holds";
+    let command = "    hgl-ai release withdraw hgraph\n";
+    assert!(text.contains(shown) && text.contains(command), "{text}");
+    case.unheard().await;
+    assert_eq!(case.bench.causes(), ["not_served rehearsal"]);
+    let at = case.bench.now();
+    let world = &case.bench.world;
+    world.publish("hgraph", "0.9.42", &case.first, at);
+    end(&case).await;
+    let fix = case.fix(4, None).await;
+    let next = case.bench.prepare("hgraph", "ask-2").await;
+    assert_eq!(
+        (&next["version"], &next["commit"]),
+        (&json!("0.9.43"), &json!(fix))
+    );
+}
+
+/// Change a document of the unit as nothing in it would.
+async fn damage(case: &Case, key: &str, spoil: impl FnOnce(&mut Value)) {
+    let unit = case.bench.unit();
+    let old = unit.doc_get(key).await.unwrap().unwrap();
+    let mut bad = old.value;
+    spoil(&mut bad);
+    unit.doc_update(key, bad, old.revision).await.unwrap();
+}
+
+async fn end(case: &Case) {
+    let asked = Asked {
+        id: "end-1",
+        repo: "hgraph",
+        run: Some("ask-1"),
+        version: None,
+        reason: None,
+        act: Act::Withdraw,
+    };
+    let went = case.bench.preparer().act(&asked).await.unwrap();
+    assert_eq!(went, Started::Yes);
+}
+
+/// What the run waits for cannot be read. The run stops with the command that ends it, and the
+/// next one begins without what is lost and goes on.
+#[tokio::test]
+async fn waits_that_cannot_be_read_stop_only_their_run() {
+    let key = "doc.release.waits.hgraph";
+    let case = Case::new().await;
+    case.prepare().await;
+    damage(&case, key, |waits| *waits = json!({ "run": 1 })).await;
+    let stop = case.look().await["stop"].take();
+    assert_eq!(stop["command"], "hgl-ai release withdraw hgraph", "{stop}");
+    assert!(stop["reason"].as_str().unwrap().contains(key), "{stop}");
+    end(&case).await;
+    let next = case.bench.prepare("hgraph", "ask-2").await;
+    assert!(next["stop"].is_null(), "{next}");
+    assert_eq!(next["proofs"].as_array().unwrap().len(), 3, "{next}");
+}
+
+/// The run once it has looked until the limit.
+async fn at_the_limit(case: &Case) -> Value {
+    case.bench
+        .settings(&format!("retry_for = \"1m\"\n{SETTINGS}"));
+    case.look().await;
+    case.bench.clock.advance(Duration::minutes(1));
+    case.look().await
+}
+
+/// What is known of a landing that passed cannot be read once all three steps held. The run
+/// stops at its limit and says so, and does not wait in silence.
+#[tokio::test]
+async fn a_proven_run_stops_where_a_review_cannot_be_read() {
+    const ROW: &str = "doc.release.landing.hgraph.3";
+    let case = Case::new().await;
+    case.prepare().await;
+    assert_eq!(states(&case.all_pass().await), DONE);
+    damage(&case, ROW, |row| *row = json!({ "landed": 1 })).await;
+    let stop = at_the_limit(&case).await["stop"].take();
+    assert_eq!(stop["step"], "reviews", "{stop}");
+    assert_eq!(stop["command"], "hgl-ai release again hgraph", "{stop}");
+    assert!(stop["reason"].as_str().unwrap().contains(ROW), "{stop}");
+}
+
+/// A row that cannot be read is refused whole, whatever part was damaged. No receipt for its
+/// landing counts, not in this run and not in the next, and the row stays as it is.
+#[tokio::test]
+async fn a_landing_whose_row_cannot_be_read_does_not_pass() {
+    const ROW: &str = "doc.release.landing.hgraph.4";
+    let answer = |request: u64| answers(receipt(4, 800, "clean"), request);
+    let spoils: [fn(&mut Value); 3] = [
+        |row| row["asked"] = json!({ "issue": 12 }),
+        |row| row["closing"] = json!(1),
+        |row| row["verdicts"][0]["checkout"] = json!("4000"),
+    ];
+    for (n, spoil) in spoils.into_iter().enumerate() {
+        let case = unreviewed().await;
+        case.receipt(answer(4000)).await;
+        let place = case.seq.get().to_string();
+        case.bench.revoked(&HOST_B.replace("SEQ", &place));
+        damage(&case, ROW, spoil).await;
+        let bad = landing(&case).await;
+        for next in [true, false] {
+            for whole in [answer(4000), answer(4001), receipt(4, 12, "clean")] {
+                let msg = case.event(whole, "evt.roles.receipt.v2");
+                let went = case.bench.preparer().receipt(&msg).await;
+                assert!(went.unwrap_err().to_string().contains(ROW), "{n}");
+            }
+            let run = at_the_limit(&case).await;
+            assert_eq!(step(&run, "reviews")["state"], "stopped", "{n}: {run}");
+            let why = run["stop"]["reason"].as_str().unwrap();
+            assert!(why.contains(ROW), "{n}: {why}");
+            assert_eq!(landing(&case).await, bad, "{n}");
+            if next {
+                end(&case).await;
+                case.bench.prepare("hgraph", "ask-2").await;
+            }
+        }
+    }
+}
+
+/// What a proven run waits for cannot be read: neither `status` nor an alert says that every
+/// check holds. Once it can be read, that is said again.
+#[tokio::test]
+async fn a_proven_run_whose_waits_cannot_be_read_is_not_called_ready() {
+    let case = Case::new().await;
+    case.bench
+        .settings(&format!("stop_wait = \"1m\"\n{SETTINGS}"));
+    case.prepare().await;
+    assert_eq!(states(&case.all_pass().await), DONE);
+    let key = "doc.release.waits.hgraph";
+    let unit = case.bench.unit();
+    let good = unit.doc_get(key).await.unwrap().unwrap();
+    let bad = json!({ "run": 1 });
+    unit.doc_update(key, bad, good.revision).await.unwrap();
+    for _ in 0..2 {
+        case.look().await;
+        case.bench.clock.advance(Duration::minutes(2));
+    }
+    assert_eq!(case.bench.causes(), ["unread waits"]);
+    let command = "hgl-ai release withdraw hgraph";
+    assert_eq!(case.bench.alerts()[0].2["command"], command);
+    let operator = case.bench.bus.connect("operator");
+    let shown = status::status(&operator, &case.bench.list, &Ok(Vec::new())).await;
+    let shown = shown.unwrap_err();
+    let shown: &WithValue = shown.downcast_ref().unwrap();
+    let text = &shown.text;
+    assert!(text.contains(&format!("    {command}\n")), "{text}");
+    assert!(text.contains(key), "{text}");
+    assert!(!text.contains("Every check holds"), "{text}");
+    let stops = shown.value["releases"][0]["stops"].as_array().unwrap();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0]["step"], "waits");
+
+    let old = unit.doc_get(key).await.unwrap().unwrap();
+    unit.doc_update(key, good.value, old.revision)
+        .await
+        .unwrap();
+    assert!(case.status().await.contains("Every check holds"));
+}
+
 /// A run that is over leaves rows behind. The next one takes away what is out, and what never
 /// landed and is old.
 #[tokio::test]
@@ -2944,6 +3116,21 @@ async fn an_event_for_a_run_that_cannot_be_read_is_passed_by() {
     }
 }
 
+/// Send an event as the unit that has the right to.
+async fn publish(bench: &Bench, who: &str, id: &str, mut whole: Value) {
+    let kind = whole["env"]["kind"].as_str().unwrap().to_owned();
+    let v = u32::try_from(whole["env"]["v"].as_u64().unwrap()).unwrap();
+    let mut draft = Draft::new(&kind, whole["body"].take()).v(v).id(id);
+    draft.about = serde_json::from_value(whole["env"]["about"].take()).unwrap();
+    if let Ok(seat) = serde_json::from_value(whole["env"]["seat_parts"].take()) {
+        draft = draft.from_parts(seat, "reviewer");
+        // A bridge stamps these two with the seat.
+        let stamped = |key: &str| whole["env"][key].as_str().map(str::to_owned);
+        (draft.account, draft.model) = (stamped("account"), stamped("model"));
+    }
+    bench.bus.connect(who).publish(draft).await.unwrap();
+}
+
 /// The proofs' events come to the service, each from the units that may send it.
 #[tokio::test]
 async fn the_service_takes_the_events_of_the_proofs() {
@@ -2955,19 +3142,7 @@ async fn the_service_takes_the_events_of_the_proofs() {
     let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
         .await
         .unwrap();
-    let publish = async |who: &str, id: &str, mut whole: Value| {
-        let kind = whole["env"]["kind"].as_str().unwrap().to_owned();
-        let v = u32::try_from(whole["env"]["v"].as_u64().unwrap()).unwrap();
-        let mut draft = Draft::new(&kind, whole["body"].take()).v(v).id(id);
-        draft.about = serde_json::from_value(whole["env"]["about"].take()).unwrap();
-        if let Ok(seat) = serde_json::from_value(whole["env"]["seat_parts"].take()) {
-            draft = draft.from_parts(seat, "reviewer");
-            // A bridge stamps these two with the seat.
-            let stamped = |key: &str| whole["env"][key].as_str().map(str::to_owned);
-            (draft.account, draft.model) = (stamped("account"), stamped("model"));
-        }
-        bench.bus.connect(who).publish(draft).await.unwrap();
-    };
+    let publish = async |who: &str, id: &str, whole: Value| publish(bench, who, id, whole).await;
     let state = |id: String, state: &'static str| {
         move |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
             let writes = hub.writes();
