@@ -643,11 +643,12 @@ and writes no handoff.
   the turn's note into it as `note`, and refuses one in which the role wrote a `note`, or that
   names another thread than that note's. It is staged and sent again as a message is.
 - **It may read,** beside what every role reads, `doc.usage.account.*`, `doc.usage.seat.*`,
-  `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes` and
-  `doc.coordinator.accounts`. Every other document of these units is private: among them
-  `doc.deploy.set`, which holds the pending requests, and `doc.notifier.item.*`, whose failures
-  can quote the servers and addresses of the owner's channels. `doc.usage.cost.*`, `model.*`
-  and `host.*` and `doc.notifier.report` are to be added once a unit writes them.
+  `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes`,
+  `doc.coordinator.accounts` and `doc.coordinator.blocked.*`. Every other document of these
+  units is private: among them `doc.deploy.set`, which holds the pending requests, and
+  `doc.notifier.item.*`, whose failures can quote the servers and addresses of the owner's
+  channels. `doc.usage.cost.*`, `model.*` and `host.*` and `doc.notifier.report` are to be
+  added once a unit writes them.
 
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
