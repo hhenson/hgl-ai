@@ -614,9 +614,11 @@ precedes the note. Replay checks both IDs.
 A missing route records one `escalate` decision for the controller with
 the rule, stage and constraint, unless a place or an allowance is all that is
 short (see `for` above). Changes to the explanation keep the same
-step under that head and policy. Live delivery stays pending until #2947
-and its readers land. A played recipient checks the note and lost reply.
-An assignment would change task admission.
+step under that head and policy. Where the rules name one controller seat, the
+live service sends one `note.escalate.v1` under the decision's ID; otherwise it
+stays a decision only. Pending orders from before #3677 send their note once at
+the task's next visit if they still stand. An assignment would change task
+admission.
 
 Receipts must match the sent request and its historical binding. Compare
 the fixed envelope without the event ID and the complete body for
@@ -849,8 +851,8 @@ the task's newest Ready and the task is not over:
 
 - `to` is `worker` and the implementor is bound: one `note.sendback` with the
   line and the paths, then its decision.
-- Otherwise: one `escalate` for the controller with the line. Its note waits,
-  as every escalation's does, for a live service that sends `note.escalate`.
+- Otherwise: one `escalate` for the controller with the line, and its
+  `note.escalate` where the rules name one controller seat.
 
 Both have the rule `ready-refused` and go by the task, since there is often no
 pull request yet. What to say is saved in the task's row before anything goes
@@ -898,9 +900,10 @@ where a turn names the task that the owner's thread is about. A task whose
 turns name it as a writer gets no review and no landing.
 
 IDs come from the event's place. What to say is saved in the task's row with
-the event, and the task's end takes back what is not out. The note is kept
-back, as every escalation's is, until a live service sends `note.escalate`. It
-then goes out, unless the worker's next turn has started.
+the event, and the task's end takes back what is not out. Where the rules name
+one controller seat, each sends one `note.escalate`. One whose note was held
+back before #3677 goes out at the task's next visit unless the task has ended
+or the worker's next turn has started.
 
 ### One more turn at the controller's word
 

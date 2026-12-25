@@ -436,8 +436,20 @@ impl Order {
             _ => return None,
         };
         let again = self.again.as_ref().map(ask_again::Again::text);
-        let mut body = json!({"text":format!("[coord] {title} {}#{} at {}. {}{}",
-            t.repo,i.pr,i.head,i.reason,again.unwrap_or_default())});
+        let text = format!(
+            "[coord] {title} {}#{} at {}. {}{}",
+            t.repo,
+            i.pr,
+            i.head,
+            i.reason,
+            again.unwrap_or_default()
+        );
+        let text = if i.action == "escalate" {
+            crate::redact::bound(text, unserved::ESCALATION)
+        } else {
+            text
+        };
+        let mut body = json!({"text": text});
         if let Some(words) = &i.words
             && let Value::String(text) = &mut body["text"]
         {

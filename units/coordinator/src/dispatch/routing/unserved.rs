@@ -156,8 +156,8 @@ enum Handed {
     Over(bool),
     /// It would go out, but by an old reading of what holds the task.
     Unsure,
-    /// The live service has no note for the controller yet, the settings only
-    /// follow the repository, or a question to the owner is open.
+    /// Escalations are held back, the settings only follow the repository, or a
+    /// question to the owner is open.
     Waits,
 }
 

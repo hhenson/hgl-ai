@@ -122,12 +122,8 @@ async fn the_controller_gets_what_no_worker_can_put_right() {
         }
         let ready = sent(&p, &ctx, "ready-1").await;
         let m = refused(&p, &ready, to);
-        // The live service has no note for the controller yet.
-        play(&ctx, &m).await;
-        play(&ctx, &m).await;
-        assert!(all(&p, "note.escalate").is_empty());
         for _ in 0..2 {
-            assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
+            play(&ctx, &m).await;
         }
         let (said, notes) = (handed(&p), all(&p, "note.escalate"));
         assert_eq!((said.len(), notes.len()), (1, 1), "{to}");
@@ -141,13 +137,20 @@ async fn the_controller_gets_what_no_worker_can_put_right() {
         assert!(reason.contains(line), "{reason}");
         assert_eq!(reason.contains("no worker is bound"), cleared, "{reason}");
         assert!(text(&notes[0]).contains(line));
+        assert_eq!(notes[0].env.id, format!("note-{}", said[0].env.id));
         let step = &notes[0].env.about.as_ref().unwrap().step;
         assert_eq!(step.as_ref(), Some(&said[0].env.id));
+        assert_eq!(notes[0].env.to.as_deref(), Some("controller"));
+        let calls = p.hub.sent_calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(_, id)| id == &notes[0].env.id)
+                .count(),
+            1
+        );
         assert!(all(&p, "note.sendback").is_empty());
-        // The live service sends no `note.escalate`, so unit.toml has none.
-        let mut found = p.check_published(&unit);
-        found.retain(|f| !f.contains("publishes note.escalate.v1, which unit.toml"));
-        assert_eq!(found, Vec::<String>::new());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 }
 
@@ -257,26 +260,104 @@ async fn a_restart_at_any_write_hands_it_back_once_or_not_at_all() {
     }
 }
 
-/// A lost answer to the controller's note, then a second try.
+/// A lost answer to the controller's note, then a second try; and a pending
+/// refusal across an upgrade when it stands, is overtaken, or the task ends.
 #[tokio::test]
 async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
-    let (p, _, ctx) = coding().await;
+    let (mut p, unit, ctx) = coding().await;
     let ready = sent(&p, &ctx, "ready-1").await;
     let m = refused(&p, &ready, "operator");
     let lost = played(true).handle(&ctx, &m).await;
     assert!(matches!(lost, Handled::Stuck(_)), "{lost:?}");
-    assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
-    assert_eq!((handed(&p).len(), all(&p, "note.escalate").len()), (1, 1));
+    play(&ctx, &m).await;
+    play(&ctx, &m).await;
+    let notes = all(&p, "note.escalate");
+    assert_eq!((handed(&p).len(), notes.len()), (1, 1));
+    let calls = p.hub.sent_calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(_, id)| id == &notes[0].env.id)
+            .count(),
+        1
+    );
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 
-    // The live service keeps the note back until a newer Ready.
-    let next = sent(&p, &ctx, "ready-2").await;
-    play(&ctx, &refused(&p, &next, "operator")).await;
-    assert_eq!(handed(&p).len(), 2);
-    let mut third = super::ready(0, NEXT, None);
-    third.env.id = "ready-3".into();
-    inject(&p, &mut third);
-    assert_eq!(played(false).handle(&ctx, &third).await, Handled::Done);
-    assert_eq!(all(&p, "note.escalate").len(), 1);
+    for case in ["stands", "ready", "ended-before", "ended-after"] {
+        let (mut p, unit, ctx) = coding().await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        let m = refused(&p, &ready, "operator");
+        assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(handed(&p).len(), 1, "{case}");
+        assert!(all(&p, "note.escalate").is_empty(), "{case}");
+        let mut closed = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
+        closed.env.about.as_mut().unwrap().repo = Some("demo".into());
+        closed.body["number"] = json!(12);
+        match case {
+            "stands" => {
+                // First visit after upgrade sends once; second restart sends none.
+                play(&ctx, &m).await;
+                play(&ctx, &m).await;
+                let notes = all(&p, "note.escalate");
+                assert_eq!((handed(&p).len(), notes.len()), (1, 1));
+                assert_eq!(notes[0].env.id, format!("note-{}", handed(&p)[0].env.id));
+                let calls = p.hub.sent_calls();
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|(_, id)| id == &notes[0].env.id)
+                        .count(),
+                    1
+                );
+            }
+            "ready" => {
+                let mut third = super::ready(0, NEXT, None);
+                third.env.id = "ready-3".into();
+                inject(&p, &mut third);
+                play(&ctx, &third).await;
+                play(&ctx, &m).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+            "ended-before" => {
+                inject(&p, &mut closed);
+                assert_eq!(pre_upgrade().handle(&ctx, &closed).await, Handled::Done);
+                play(&ctx, &m).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+            _ => {
+                inject(&p, &mut closed);
+                play(&ctx, &closed).await;
+                play(&ctx, &m).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+        }
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+
+    for seats in [0usize, 2] {
+        let (mut p, unit, ctx) = coding().await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let list = r["seat"].as_array_mut().unwrap();
+            list.retain(|s| s["role"] != "controller");
+            for n in 0..seats {
+                list.push(json!({
+                    "name": format!("controller-{n}"),
+                    "role": "controller",
+                    "account": "claude-a",
+                    "model": "claude-opus-5-5"
+                }));
+            }
+        })
+        .await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        play(&ctx, &refused(&p, &ready, "operator")).await;
+        let said = handed(&p);
+        assert_eq!(said.len(), 1, "seats {seats}");
+        assert_eq!(said[0].body["to"], Value::Null, "seats {seats}");
+        assert_eq!(said[0].body["state"], "not-acted", "seats {seats}");
+        assert!(all(&p, "note.escalate").is_empty(), "seats {seats}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
 }
 
 #[tokio::test]

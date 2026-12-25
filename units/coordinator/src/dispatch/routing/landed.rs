@@ -870,7 +870,7 @@ impl Handling<'_> {
         };
         let done = Box::pin(self.deliver(hub, j, &order, rev, rules, retry)).await?;
         let refused = match done {
-            // The live service has no inbox for an escalation yet.
+            // Kept pending if the inbox holds escalations back.
             Delivery::Pending => return Ok(Ok(())),
             Delivery::Sent => {
                 order.sent = true;
