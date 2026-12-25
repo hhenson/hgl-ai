@@ -837,8 +837,8 @@ mod tests {
 
     #[test]
     fn control_characters_in_git_error_are_escaped() {
-        let git_probe = |_| Err("bad git\nFAIL settings: forged\x1b[31m".into());
-        let checks = checks_with(None, |_| None, git_probe);
+        let msg = "bad git\nFAIL settings: forged\x1b[31m";
+        let checks = checks_with(None, |_| None, |_| Err(msg.into()));
         let git = &checks[0];
         assert_eq!(git.name, "git");
         assert_eq!(git.level, Level::Fail);
