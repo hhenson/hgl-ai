@@ -133,8 +133,8 @@ struct Intent {
     /// that the claim is of.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     since: BTreeMap<String, Begun>,
-    /// The Ready that takes an open pull request into a later life. It does so only if
-    /// it is published, which its receipt says.
+    /// The Ready that takes an open pull request into a later life, or its worker into the
+    /// claim's. It does so only if it is published, which its receipt says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     passing: Option<Passing>,
     /// The verified pull requests of the lives before, oldest first. Each was closed.
@@ -237,6 +237,21 @@ impl Intent {
             life: life.place,
             begun: begun.map(|b| (worker.to_owned(), b)).into_iter().collect(),
         }
+    }
+
+    /// What this Ready of the claim's own life makes of it, if it is published. None: the
+    /// claim has the worker, or does not go by its workers.
+    fn joining(&self, ready: &str, life: &Life, worker: &str) -> Option<Passing> {
+        if self.begun.is_empty() || self.begun.contains_key(worker) {
+            return None;
+        }
+        let mut begun = self.begun.clone();
+        begun.insert(worker.to_owned(), life.opening?);
+        Some(Passing {
+            ready: ready.to_owned(),
+            life: self.life,
+            begun,
+        })
     }
 
     fn pass(&mut self) {
@@ -1444,8 +1459,13 @@ async fn publish(
         .bind(hub, name, number, issue)
         .await
         .map_err(|_| hub_away())?;
-    let passing = adopted.then(|| intent.passing(&work.id, &life, &work.worker));
-    if intent.pr.is_none() || (adopted && intent.passing != passing) {
+    let passing = if adopted {
+        Some(intent.passing(&work.id, &life, &work.worker))
+    } else {
+        intent.joining(&work.id, &life, &work.worker)
+    };
+    let passes = passing.is_some();
+    if intent.pr.is_none() || (passes && intent.passing != passing) {
         intent.pr = Some(number);
         intent.tips.clear();
         intent.told = None;
@@ -1510,16 +1530,9 @@ async fn publish(
     if !finished {
         result.map_err(|e| publication_error(e, &work.branch))?;
     }
-    let role = &work.worker;
-    let joins = !adopted && !intent.begun.is_empty() && !intent.begun.contains_key(role);
-    let joins = life.opening.filter(|_| joins);
-    if let Some(opening) = joins {
-        intent.begun.insert(role.clone(), opening);
-    }
-    if adopted || joins.is_some() {
+    if passes {
         intent.pass();
-        // If this is lost, the task's next Ready finds that this one was published, or
-        // the worker joins with its own next one.
+        // If this is lost, the task's next Ready finds that this one was published.
         let _ = hub.doc_update(&key, json!(intent), revision).await;
     }
     Ok(())

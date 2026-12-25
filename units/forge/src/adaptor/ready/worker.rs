@@ -263,7 +263,7 @@ pub(super) async fn check(
 /// Each worker has its own record. Where the lives have no place, those of two workers
 /// are told apart by the decisions that opened them, by where the issue was last opened,
 /// and by whether a worker of the claim's life still has it. Where these do not say, the
-/// Ready waits.
+/// Ready waits: only a new binding of a worker that the claim has shows a later life.
 pub(super) async fn standing(
     hub: &dyn Hub,
     work: &Work,
@@ -295,8 +295,8 @@ pub(super) async fn standing(
             Standing::Same
         });
     }
-    // A worker that was bound since the issue was last opened or closed is of the life
-    // now. Before that it can be too: a read that is asked for states the issue anew.
+    // Two that were bound since the issue was last said to be open or closed are of one
+    // life. That shows no later one: a read that is asked for says it anew too.
     let stated = loop {
         match record::issue_stated(hub, &work.repo, work.issue).await {
             Ok(stated) => break stated,
@@ -316,9 +316,6 @@ pub(super) async fn standing(
             if record.is_some_and(|r| !r.cleared && r.opened().first == begun.binding) {
                 return Ok(Standing::Same);
             }
-        }
-        if since(opening.place) {
-            return Ok(Standing::Later);
         }
     }
     Err(Stop::Stuck(format!(

@@ -666,6 +666,88 @@ async fn the_lives_of_two_workers_are_told_apart_also_without_a_place() {
     assert_eq!(state.lock().unwrap().posts, 3);
 }
 
+/// The implementor has begun a life that no bind names with #41, and the pin updater is
+/// bound in it. An event between the two, which any stands for, is given too.
+async fn two_in_one_life() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>, u64) {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    bind_pin(&bus).await;
+    close(&state);
+    next_pull(&state, LATER);
+    let step = decide(&bus, 2).await;
+    record(&bus, again(2, "host-b", step)).await;
+    let step = decide(&bus, 7).await;
+    let between = ingress.hub.fetch(&step).await.unwrap().unwrap().place.seq;
+    let step = decide(&bus, 3).await;
+    pin_record(&bus, again(2, "host-a", step)).await;
+    let second = later(&ingress, "second", LATER, "host-b");
+    assert_eq!(apply(&ingress, &second).await, Handled::Done);
+    (bus, state, ingress, between)
+}
+
+/// The life has ended, and the bridge has cleared the implementor only. The forge answers
+/// for the pull request of the next one.
+async fn end_of_the_second(bus: &MemoryHub, state: &StdMutex<Forge>, branch: &'static str) {
+    record(bus, |doc| doc["cleared"] = json!(true)).await;
+    let mut f = state.lock().unwrap();
+    f.pulls.last_mut().unwrap()["state"] = json!("closed");
+    f.task = Task {
+        issue: 12,
+        branch,
+        pr: 42,
+    };
+}
+
+/// The adaptor's own cursor of the issue: this event said last that it is open.
+async fn state_issue(ingress: &Ingress, place: u64) {
+    let hub = ingress.hub.as_ref();
+    let about = (Some("demo"), Some(12), None::<u64>, "open");
+    let last = format!("doc.forge.last.{}", crate::fact::digest(&about));
+    let stated = json!({"value":"open","id":"forge-opening"});
+    hub.doc_create(&last, stated).await.unwrap();
+    let seen = "doc.forge.seen.forge-opening";
+    hub.doc_create(seen, json!(place)).await.unwrap();
+}
+
+/// The claim did not get to say that the pin updater is of its life.
+#[tokio::test(start_paused = true)]
+async fn a_worker_joins_the_claims_life_also_if_the_claim_is_not_saved() {
+    const THIRD: &str = "tasks/demo-12-third";
+    let (bus, state, ingress, _) = two_in_one_life().await;
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    // The place of its decision and the one before the publication are saved.
+    bus.cut(&key, 2);
+    let joins = by_pin(&ingress, "joins", LATER);
+    assert_eq!(apply(&ingress, &joins).await, Handled::Done);
+    let saved = claim(&ingress).await;
+    assert!(saved["begun"]["pin"].is_null());
+    assert_eq!(saved["passing"]["ready"], "joins");
+
+    end_of_the_second(&bus, &state, THIRD).await;
+    let step = decide(&bus, 4).await;
+    pin_record(&bus, again(3, "host-a", step)).await;
+    let ingress = start(&bus, &state);
+    let third = by_pin(&ingress, "third", THIRD);
+    assert_eq!(apply(&ingress, &third).await, Handled::Done);
+    let saved = claim(&ingress).await;
+    assert_eq!(saved["pr"], 42);
+    assert_eq!(saved["begun"]["pin"]["binding"], 3);
+    assert_eq!(state.lock().unwrap().posts, 3);
+}
+
+/// A read that was asked for said again that the issue is open, between the two binds.
+#[tokio::test(start_paused = true)]
+async fn an_issue_that_is_stated_again_begins_no_life() {
+    const THIRD: &str = "tasks/demo-12-third";
+    let (bus, state, ingress, between) = two_in_one_life().await;
+    state_issue(&ingress, between).await;
+    end_of_the_second(&bus, &state, THIRD).await;
+    let delayed = by_pin(&ingress, "delayed", THIRD);
+    let outcome = apply(&ingress, &delayed).await;
+    assert!(waits(&outcome), "{outcome:?}");
+    assert_eq!(claim(&ingress).await["pr"], 41);
+    assert_eq!(state.lock().unwrap().posts, 2);
+}
+
 /// The pin updater was bound first, and the implementor's Ready came first.
 #[tokio::test(start_paused = true)]
 async fn a_worker_that_was_bound_before_the_one_that_began_the_claims_life_is_of_it() {
@@ -687,12 +769,7 @@ async fn a_worker_that_was_bound_before_the_one_that_began_the_claims_life_is_of
     let pin = by_pin(&ingress, "pin", LATER);
     let outcome = apply(&ingress, &pin).await;
     assert!(waits(&outcome), "{outcome:?}");
-    let about = (Some("demo"), Some(12), None::<u64>, "open");
-    let last = format!("doc.forge.last.{}", crate::fact::digest(&about));
-    let stated = json!({"value":"open","id":"forge-opening"});
-    hub.doc_create(&last, stated).await.unwrap();
-    let seen = "doc.forge.seen.forge-opening";
-    hub.doc_create(seen, json!(opening)).await.unwrap();
+    state_issue(&ingress, opening).await;
     assert_eq!(apply(&ingress, &pin).await, Handled::Done);
     let saved = claim(&ingress).await;
     assert_eq!(saved["pr"], 41);

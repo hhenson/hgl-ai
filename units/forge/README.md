@@ -184,9 +184,9 @@ it: `skip` such a Ready, and have the coordinator start the task again. The clai
 place in `since` from the first look on. Where no bind names the life, the claim keeps its
 workers in `begun`: the one that began it, and each other once a Ready of it is published. A
 new binding of one of them begins the next life. Another worker is of the claim's life if both
-were bound since the issue was last opened, or if it was bound later and a worker of that life
-still has it. It begins the next life if it alone was bound since then. Else its Ready waits:
-its bridge clears it if its own life has ended.
+were bound since the issue was last said to be open or closed, or if it was bound later and a
+worker of that life still has it. Else its Ready waits: its bridge clears it if its own life has
+ended, and a worker that the claim has begins the next life with its new binding.
 It keeps the pull requests before in `past`, once the forge showed that they were the
 task's. They stay the task's, and a closed one of them does not count for the branch. A
 create without a known pull request can still arrive for `settle_s`, so the later life
