@@ -927,24 +927,23 @@ async fn queued_records_say_what_they_wait_for() {
     let [first, second, third] = &mut docs[..] else {
         unreachable!()
     };
-    let trees = [&*first, &*second, &*third].map(|d| worker.tree_lock(&d.value));
     let ends = [(); 3].map(|()| Cancel::default());
     let says = async |id: &str| {
         let r = get(h.as_ref(), id).await.unwrap().value;
         let reason = r["reason"].as_str().unwrap_or_default().to_owned();
         (r["queue_position"].as_u64(), reason)
     };
-    let slots = worker.slots.available_permits();
-    let busy = worker.slots.acquire_many(slots as u32).await.unwrap();
-    let mut one = Box::pin(worker.claim_tree(h.as_ref(), first, &ends[0], &trees[0]));
-    let mut two = Box::pin(worker.claim_tree(h.as_ref(), second, &ends[1], &trees[1]));
-    let mut three = Box::pin(worker.claim_tree(h.as_ref(), third, &ends[2], &trees[2]));
+    assert_eq!(worker.slots.available_permits(), 1);
+    let busy = worker.slots.acquire().await.unwrap();
+    let mut one = Box::pin(worker.claim_as(h.as_ref(), first, &ends[0], 11));
+    let mut two = Box::pin(worker.claim_as(h.as_ref(), second, &ends[1], 12));
+    let mut three = Box::pin(worker.claim_as(h.as_ref(), third, &ends[2], 13));
     assert!(one.as_mut().now_or_never().is_none());
     assert!(two.as_mut().now_or_never().is_none());
-    let tree = "waits for the checkout of demo#12, which an earlier build has: \
+    let tree = "waits for the checkout of demo#12, which another build has or gets first: \
                 `hgl-ai build list` shows it";
     assert_eq!(says(SECOND).await, (Some(2), tree.into()));
-    // THIRD came last, but has its checkout. The hub loses the reply to nothing here: it
+    // THIRD came last, but its checkout is free. The hub loses the reply to nothing here: it
     // refuses one write, which the next try makes good.
     memory.cut(&key(THIRD), 0);
     assert!(three.as_mut().now_or_never().is_none());
@@ -955,13 +954,178 @@ async fn queued_records_say_what_they_wait_for() {
     assert!(one.await.is_err());
     assert!(three.as_mut().now_or_never().is_none());
     let (position, reason) = says(THIRD).await;
-    assert_eq!(position, Some(1));
+    assert_eq!(position, Some(2));
     assert!(reason.contains("host-a"), "{reason}");
+    // The checkout of SECOND is free now, and it asked before THIRD.
+    assert!(two.as_mut().now_or_never().is_none());
+    assert_eq!(says(SECOND).await, (Some(1), reason));
     drop(busy);
+    assert!(three.as_mut().now_or_never().is_none());
+    drop(two.await.unwrap().unwrap());
     let (_tree, _slot) = three.await.unwrap().unwrap();
     assert_eq!(says(THIRD).await, (None, String::new()));
     let row = get(h.as_ref(), THIRD).await.unwrap().value;
     assert_eq!(row["status"], "running");
+}
+
+/// hgl-ai#3139
+#[tokio::test(start_paused = true)]
+async fn a_gate_gets_the_first_free_place() {
+    const LAST: &str = "20261218-163500-4c2a22";
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    // The first gate is of the task of a build that waits already.
+    let asked = [
+        (FIRST, "iterate", 1),
+        (SECOND, "iterate", 2),
+        (THIRD, "gate", 1),
+        (LAST, "gate", 3),
+    ];
+    let mut docs = Vec::new();
+    for (id, purpose, issue) in asked {
+        let mut r = record(id, "queued");
+        r["asked"] = json!({"request":{"env":{"about":{"repo":"demo","issue":issue}}}});
+        r["purpose"] = purpose.into();
+        h.doc_create(&key(id), r).await.unwrap();
+        docs.push(get(h.as_ref(), id).await.unwrap());
+    }
+    let end = Cancel::default();
+    assert_eq!(worker.slots.available_permits(), 1);
+    let busy = worker.slots.acquire().await.unwrap();
+    let mut claims = Vec::new();
+    for d in &mut docs {
+        let asked = worker.slots.number();
+        claims.push(Box::pin(worker.claim_as(h.as_ref(), d, &end, asked)));
+    }
+    // The hub held up the job of the first gate, so the second is in line before it.
+    for i in [0, 1, 3, 2] {
+        assert!(claims[i].as_mut().now_or_never().is_none());
+    }
+    // FIRST needs the checkout that goes to THIRD.
+    for (i, position) in [4, 3, 1, 2].into_iter().enumerate() {
+        assert!(claims[i].as_mut().now_or_never().is_none());
+        let r = get(h.as_ref(), asked[i].0).await.unwrap().value;
+        assert_eq!(r["queue_position"], position);
+        // No build has the checkout yet. THIRD asked later, but gets it first.
+        let reason = r["reason"].as_str().unwrap();
+        assert_eq!(reason.contains("has or gets first"), i == 0, "{reason}");
+    }
+    drop(busy);
+    let order = [2, 3, 0, 1];
+    for (n, &next) in order.iter().enumerate() {
+        for &later in &order[n + 1..] {
+            assert!(claims[later].as_mut().now_or_never().is_none());
+        }
+        let (_tree, _slot) = claims[next].as_mut().await.unwrap().unwrap();
+    }
+}
+
+/// hgl-ai#3139: a build that has started keeps its checkout, and the place that is free
+/// goes to a build that can use it.
+#[tokio::test(start_paused = true)]
+async fn a_gate_whose_checkout_is_in_use_holds_up_no_other_build() {
+    let places = queue::Places::new(2);
+    let end = Cancel::default();
+    let task = |n: u64| Some(("demo".to_owned(), n));
+    let first = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
+    let mut gate = Box::pin(places.both(2, Turn::Gate, task(1), &end));
+    assert!(gate.as_mut().now_or_never().is_none());
+    let other = places.both(3, Turn::Yields, task(2), &end).await.unwrap();
+    drop(other);
+    drop(first);
+    assert!(gate.await.is_ok());
+}
+
+/// hgl-ai#3139: a gate that cannot start changes the order of no other build.
+#[tokio::test(start_paused = true)]
+async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
+    let places = queue::Places::new(2);
+    let end = Cancel::default();
+    let task = |n: u64| Some(("demo".to_owned(), n));
+    let running = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
+    let busy = places.acquire().await.unwrap();
+    let mut iterate = Box::pin(places.both(2, Turn::Yields, task(2), &end));
+    let mut artifact = Box::pin(places.both(3, Turn::Asked, None, &end));
+    let mut gate = Box::pin(places.both(4, Turn::Gate, task(1), &end));
+    assert!(iterate.as_mut().now_or_never().is_none());
+    assert!(artifact.as_mut().now_or_never().is_none());
+    assert!(gate.as_mut().now_or_never().is_none());
+    drop(busy);
+    assert!(gate.as_mut().now_or_never().is_none());
+    assert!(artifact.as_mut().now_or_never().is_none());
+    let started = iterate.await.unwrap();
+    // The artifact build asked before the gate, which does not pass it.
+    drop(running);
+    drop(started);
+    assert!(gate.as_mut().now_or_never().is_none());
+    assert!(artifact.await.is_ok());
+    assert!(gate.await.is_ok());
+}
+
+/// hgl-ai#3139: a gate goes first only among the builds that wait for its checkout.
+#[tokio::test(start_paused = true)]
+async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = worker(root.path()).await;
+    worker.slots = queue::Places::new(3);
+    let end = Cancel::default();
+    let task = |n: u64| Some(("demo".to_owned(), n));
+    let mut running = Vec::new();
+    for (asked, tree) in [(1, task(1)), (2, None), (3, task(2))] {
+        let build = worker.slots.both(asked, Turn::Asked, tree, &end);
+        running.push(build.await.unwrap());
+    }
+    // An artifact build takes the checkout of main.
+    let asked = [
+        (FIRST, "iterate", 1),
+        (SECOND, "artifact", 9),
+        (THIRD, "gate", 2),
+        ("20261218-163500-4c2a22", "gate", 1),
+    ];
+    let mut docs = Vec::new();
+    for (id, purpose, issue) in asked {
+        let mut r = record(id, "queued");
+        r["asked"] = json!({"request":{"env":{"about":{"repo":"demo","issue":issue}}}});
+        r["purpose"] = purpose.into();
+        h.doc_create(&key(id), r).await.unwrap();
+        docs.push(get(h.as_ref(), id).await.unwrap());
+    }
+    let mut claims = Vec::new();
+    for (n, d) in (4..).zip(&mut docs) {
+        claims.push(Box::pin(worker.claim_as(h.as_ref(), d, &end, n)));
+    }
+    let mut shown = async |waiting: usize| {
+        // The first look joins the line, and the second sees all that have joined.
+        for _ in 0..2 {
+            for claim in &mut claims[..waiting] {
+                assert!(claim.as_mut().now_or_never().is_none());
+            }
+        }
+        let mut positions = Vec::new();
+        for (id, ..) in &asked[..waiting] {
+            let r = get(h.as_ref(), id).await.unwrap().value;
+            positions.push(r["queue_position"].as_u64().unwrap());
+        }
+        positions
+    };
+    assert_eq!(shown(2).await, [1, 2]);
+    assert_eq!(shown(3).await, [1, 2, 3]);
+    assert_eq!(shown(4).await, [4, 2, 3, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mains_checkout_is_lent_only_while_no_build_has_it_or_waits_for_it() {
+    let places = queue::Places::new(1);
+    let end = Cancel::default();
+    let lent = places.try_main().unwrap();
+    assert!(places.try_main().is_none());
+    let mut waits = Box::pin(places.both(4, Turn::Asked, None, &end));
+    assert!(waits.as_mut().now_or_never().is_none());
+    drop(lent);
+    assert!(places.try_main().is_none());
+    assert!(waits.await.is_ok());
 }
 
 /// hgl-ai#3877: the hub wrote what a queued build waits for and its reply was lost.
@@ -1682,7 +1846,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s","fault_known":"604800s"});
+        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.
@@ -1699,7 +1863,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s","fault_known":"604800s"});
+        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
 

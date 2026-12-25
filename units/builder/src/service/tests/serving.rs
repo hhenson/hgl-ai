@@ -125,7 +125,7 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
         .gate(&format!("get:{}", field(&old, "fingerprint").unwrap()));
     site.submit(SECOND).await;
     gate.reached().await;
-    let slot = site.worker.slots.acquire().await.unwrap();
+    // SECOND has the only place until it waits for THIRD.
     let mut fresh = site.ask(THIRD);
     fresh["replaces"] = FIRST.into();
     let first = get(site.h.as_ref(), FIRST).await.unwrap();
@@ -137,10 +137,8 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
         .await
         .unwrap();
     site.worker.submit(site.h.clone(), fresh).await.unwrap();
-    gate.open();
-
     site.worker.quiesce();
-    drop(slot);
+    gate.open();
     site.worker.drained().await;
     for id in [SECOND, THIRD] {
         let row = site.saved(id).await;
