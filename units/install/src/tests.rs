@@ -1545,7 +1545,7 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
         assert_eq!(keys.apart, [("console".to_owned(), key.clone())]);
         assert_eq!(crate::components::apart(&host), ["console"]);
         // The user manager still has the old service, which must not come back.
-        let wait = std::time::Duration::ZERO;
+        let wait = Some(std::time::Duration::ZERO);
         let start = crate::start::run(&host, &["console"], wait, |args| panic!("{args:?}"));
         let why = start.await.unwrap_err().to_string();
         assert!(why.contains("a login of its own here"), "{why}");

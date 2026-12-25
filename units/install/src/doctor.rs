@@ -778,6 +778,11 @@ fn limits(role: Role, limits: &Limits, expired: &[String]) -> Vec<Check> {
             limits.health_seconds,
             "s (limits.health_seconds)",
         ));
+        out.push(shown(
+            "start health limit",
+            limits.start_health_seconds,
+            "s (limits.start_health_seconds)",
+        ));
         out.push(Check::ok("pair limits", limits.pair.shown()));
     }
     out
@@ -862,6 +867,7 @@ mod tests {
         let own = Limits {
             command_seconds: 90,
             health_seconds: 30,
+            start_health_seconds: 120,
             ..Limits::default()
         };
         let lines = |role, expired: &[String]| -> Vec<String> {
@@ -871,6 +877,8 @@ mod tests {
         let hub = lines(Role::Hub, &[]);
         assert!(hub.contains(&"ok   command limit: 90 s (limits.command_seconds)".into()));
         assert!(hub.contains(&"ok   health limit: 30 s (limits.health_seconds)".into()));
+        let start = "ok   start health limit: 120 s (limits.start_health_seconds)";
+        assert!(hub.contains(&start.into()));
         assert!(hub.contains(&"ok   program limit: 512 MiB (limits.program_mib)".into()));
         let seat = lines(Role::Seat, &["df ran out of time after 90 s".into()]);
         assert!(!seat.iter().any(|l| l.contains("health limit")));
