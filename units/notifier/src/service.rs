@@ -181,16 +181,21 @@ async fn restore(hub: &dyn Hub, queue: &Queue, settings: &Settings) -> hub::Resu
                 let mut drop_reminder = false;
                 let mut reconciled_detail = None;
                 if let Some(s) = &item.stall {
-                    // Always verify each reminder against its OWN `StallRef` (target,
-                    // `named_ids`, and matching fields) so a newer gate report or a ledger
-                    // eviction never mixes two items' work sets or hides urgency changes.
-                    let in_active = ledger
-                        .as_ref()
-                        .is_some_and(|l| l.active.contains_key(&s.key));
+                    // Verify each reminder against its OWN `StallRef` (target, `named_ids`, and
+                    // matching fields) so a newer gate report or ledger eviction never mixes two
+                    // items' work sets; fall back to `ledger.active` only for legacy items
+                    // serialized without `target`.
+                    let active_entry = ledger.as_ref().and_then(|l| l.active.get(&s.key));
+                    let in_active = active_entry.is_some();
                     let was_evicted = ledger.as_ref().is_some_and(|l| l.was_evicted(&s.key));
-                    match stall::check_target(hub, &s.target, &s.named_ids, s.state_backed, &rules)
-                        .await?
-                    {
+                    let legacy = active_entry.filter(|_| s.target.is_none());
+                    let (target, named_ids, state_backed) = match legacy {
+                        Some(e) => (&e.target, e.named_ids.as_slice(), e.state_backed),
+                        None => (&s.target, s.named_ids.as_slice(), s.state_backed),
+                    };
+                    let checked =
+                        stall::check_target(hub, target, named_ids, state_backed, &rules).await?;
+                    match checked {
                         stall::StateCheck::Resolved => drop_reminder = true,
                         stall::StateCheck::Active {
                             detail,
@@ -334,15 +339,14 @@ impl Notify {
         Ok(())
     }
 
-    /// Reconcile every unsent stall reminder in `self.queue`: verify each item against its
-    /// OWN `StallRef` (state target, `named_ids`, and matching fields), drop those whose
-    /// stall resolved or stopped matching `urgent`, and retitle still-active reminders whose
-    /// live detail changed (from `doc.state.*` or a fresh non-gate observation).
+    /// Reconcile unsent stall reminders in `self.queue`: on a `watch` tick, verify every
+    /// item against its OWN `StallRef` (state target, `named_ids`, and matching fields);
+    /// on a single non-urgent or suppressed fresh stall event, drop or retitle only that
+    /// stall's pending reminders.
     async fn reconcile_reminders(
         &self,
         hub: &dyn Hub,
-        resolved: &BTreeSet<String>,
-        fresh_detail: Option<(&str, &str)>,
+        scope: Reconcile<'_>,
         rules: &Value,
         rows: &[Row],
         settings: &Settings,
@@ -363,34 +367,44 @@ impl Notify {
                 let Some(s) = item.stall.as_ref() else {
                     break;
                 };
-                let (drop_it, live_detail) = if resolved.contains(&s.key) {
-                    (true, None)
-                } else {
-                    match stall::check_target(hub, &s.target, &s.named_ids, s.state_backed, rules)
-                        .await?
-                    {
-                        stall::StateCheck::Resolved => (true, None),
-                        stall::StateCheck::Active {
-                            detail,
-                            live_fields,
-                        } => {
-                            if !stall::is_ref_still_urgent(hub, s, rows, &live_fields).await? {
-                                (true, None)
-                            } else {
-                                let fresh = fresh_detail
-                                    .filter(|(k, _)| *k == s.key)
-                                    .map(|(_, d)| d.to_owned());
-                                (false, fresh.or(detail))
-                            }
+                let (drop_it, live_detail) = match scope {
+                    Reconcile::DropKey(k) => {
+                        if s.key != k {
+                            break;
                         }
-                        stall::StateCheck::Unknown => {
-                            if !stall::is_ref_still_urgent(hub, s, rows, &BTreeMap::new()).await? {
-                                (true, None)
-                            } else {
-                                let fresh = fresh_detail
-                                    .filter(|(k, _)| *k == s.key)
-                                    .map(|(_, d)| d.to_owned());
-                                (false, fresh)
+                        (true, None)
+                    }
+                    Reconcile::RetitleKey { key, detail } => {
+                        if s.key != key {
+                            break;
+                        }
+                        (false, Some(detail.to_owned()))
+                    }
+                    Reconcile::Tick(resolved) if resolved.contains(&s.key) => (true, None),
+                    Reconcile::Tick(_) => {
+                        let checked = stall::check_target(
+                            hub,
+                            &s.target,
+                            &s.named_ids,
+                            s.state_backed,
+                            rules,
+                        )
+                        .await?;
+                        match checked {
+                            stall::StateCheck::Resolved => (true, None),
+                            stall::StateCheck::Active {
+                                detail,
+                                live_fields,
+                            } => {
+                                let still =
+                                    stall::is_ref_still_urgent(hub, s, rows, &live_fields).await?;
+                                (!still, still.then_some(detail).flatten())
+                            }
+                            stall::StateCheck::Unknown => {
+                                let empty = BTreeMap::new();
+                                let still =
+                                    stall::is_ref_still_urgent(hub, s, rows, &empty).await?;
+                                (!still, None)
                             }
                         }
                     }
@@ -500,7 +514,7 @@ impl Notify {
             }
         }
         if let Err(e) = self
-            .reconcile_reminders(hub, &resolved, None, &rules, &rows, &settings)
+            .reconcile_reminders(hub, Reconcile::Tick(&resolved), &rules, &rows, &settings)
             .await
         {
             return Handled::Stuck(e.to_string());
@@ -784,9 +798,9 @@ impl Unit for Notify {
             // Reconcile pending reminders BEFORE committing `seen_events` / ledger removal
             // so a failed reminder update retries cleanly instead of being skipped as Duplicate.
             if !urgent {
-                let resolved = BTreeSet::from([stall::key(&msg.body)]);
+                let k = stall::key(&msg.body);
                 if let Err(e) = self
-                    .reconcile_reminders(hub, &resolved, None, &rules, &rows, &settings)
+                    .reconcile_reminders(hub, Reconcile::DropKey(&k), &rules, &rows, &settings)
                     .await
                 {
                     return Handled::Stuck(e.to_string());
@@ -794,15 +808,12 @@ impl Unit for Notify {
             } else if !pushed && !stall::state_target(&msg.body).is_gate() {
                 let k = stall::key(&msg.body);
                 let summary = stall::summary_for(msg, settings.tuning.title_chars as usize);
+                let scope = Reconcile::RetitleKey {
+                    key: &k,
+                    detail: &summary,
+                };
                 if let Err(e) = self
-                    .reconcile_reminders(
-                        hub,
-                        &BTreeSet::new(),
-                        Some((&k, &summary)),
-                        &rules,
-                        &rows,
-                        &settings,
-                    )
+                    .reconcile_reminders(hub, scope, &rules, &rows, &settings)
                     .await
                 {
                     return Handled::Stuck(e.to_string());
@@ -827,6 +838,13 @@ impl Unit for Notify {
         }
         Handled::Done
     }
+}
+
+#[derive(Clone, Copy)]
+enum Reconcile<'a> {
+    Tick(&'a BTreeSet<String>),
+    DropKey(&'a str),
+    RetitleKey { key: &'a str, detail: &'a str },
 }
 
 fn list(mut kinds: Vec<String>) -> String {

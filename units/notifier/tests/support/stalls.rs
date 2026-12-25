@@ -1478,6 +1478,14 @@ async fn uncommitted_failed_reminder_is_dropped_after_crash_and_resolution() {
                 "key": key,
                 "event_id": "coord-ready-stalled-5d1c0a97",
                 "event_seq": place.seq,
+                "state_backed": true,
+                "target": {
+                    "type": "pr_ready",
+                    "doc_key": pr_key,
+                    "head": head,
+                    "on": "landing",
+                    "since": "20261218T203000Z"
+                }
             },
             "state": "unsent",
             "failures": [{ "kind": "ntfy", "reason": "down" }],
