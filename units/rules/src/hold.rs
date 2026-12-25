@@ -62,7 +62,7 @@ pub enum Cmd {
         #[arg(long, value_name = "HOST")]
         host: Option<String>,
         /// Only holds naming this seat (control or written worker/topic name).
-        #[arg(long, value_name = "SEAT")]
+        #[arg(long, value_name = "SEAT", value_parser = parse_seat_filter)]
         seat: Option<String>,
         /// Only holds whose `covers` scope targets this role.
         #[arg(long, value_name = "ROLE")]
@@ -73,12 +73,12 @@ pub enum Cmd {
     },
 }
 
-const TABLE_MAX_SCOPE: usize = 80;
+const TABLE_MAX_SCOPE: usize = 96;
 const TABLE_MAX_UNTIL: usize = 32;
 const TABLE_MAX_BY: usize = dispatch_hold::MAX_BY;
 const TABLE_MAX_REASON: usize = 80;
 
-/// Unicode East Asian Wide / Fullwidth and emoji presentation ranges.
+/// Unicode EastAsianWidth `W` and `F` ranges (Unicode 17.0.0).
 const WIDE_RANGES: &[(u32, u32)] = &[
     (0x1100, 0x115F),
     (0x231A, 0x231B),
@@ -88,8 +88,10 @@ const WIDE_RANGES: &[(u32, u32)] = &[
     (0x23F3, 0x23F3),
     (0x25FD, 0x25FE),
     (0x2614, 0x2615),
+    (0x2630, 0x2637),
     (0x2648, 0x2653),
     (0x267F, 0x267F),
+    (0x268A, 0x268F),
     (0x2693, 0x2693),
     (0x26A1, 0x26A1),
     (0x26AA, 0x26AB),
@@ -115,33 +117,92 @@ const WIDE_RANGES: &[(u32, u32)] = &[
     (0x2B1B, 0x2B1C),
     (0x2B50, 0x2B50),
     (0x2B55, 0x2B55),
-    (0x2E80, 0x303E),
-    (0x3041, 0x33FF),
-    (0x3400, 0x4DBF),
-    (0x4E00, 0xA4CF),
-    (0xA960, 0xA97F),
+    (0x2E80, 0x2E99),
+    (0x2E9B, 0x2EF3),
+    (0x2F00, 0x2FD5),
+    (0x2FF0, 0x303E),
+    (0x3041, 0x3096),
+    (0x3099, 0x30FF),
+    (0x3105, 0x312F),
+    (0x3131, 0x318E),
+    (0x3190, 0x31E5),
+    (0x31EF, 0x321E),
+    (0x3220, 0x3247),
+    (0x3250, 0xA48C),
+    (0xA490, 0xA4C6),
+    (0xA960, 0xA97C),
     (0xAC00, 0xD7A3),
     (0xF900, 0xFAFF),
     (0xFE10, 0xFE19),
-    (0xFE30, 0xFE6F),
+    (0xFE30, 0xFE52),
+    (0xFE54, 0xFE66),
+    (0xFE68, 0xFE6B),
     (0xFF01, 0xFF60),
     (0xFFE0, 0xFFE6),
-    (0x16FE0, 0x16FFF),
-    (0x17000, 0x187FF),
-    (0x18800, 0x18AFF),
-    (0x18B00, 0x18CFF),
-    (0x18D00, 0x18D7F),
-    (0x1AFF0, 0x1B2FF),
+    (0x16FE0, 0x16FE4),
+    (0x16FF0, 0x16FF1),
+    (0x17000, 0x187F7),
+    (0x18800, 0x18CD5),
+    (0x18CFF, 0x18D08),
+    (0x1AFF0, 0x1AFF3),
+    (0x1AFF5, 0x1AFFB),
+    (0x1AFFD, 0x1AFFE),
+    (0x1B000, 0x1B122),
+    (0x1B132, 0x1B132),
+    (0x1B150, 0x1B152),
+    (0x1B155, 0x1B155),
+    (0x1B164, 0x1B167),
+    (0x1B170, 0x1B2FB),
+    (0x1D300, 0x1D356),
+    (0x1D360, 0x1D376),
     (0x1F004, 0x1F004),
     (0x1F0CF, 0x1F0CF),
     (0x1F18E, 0x1F18E),
     (0x1F191, 0x1F19A),
-    (0x1F200, 0x1F2FF),
-    (0x1F300, 0x1F64F),
-    (0x1F680, 0x1F6FF),
-    (0x1F900, 0x1F9FF),
-    (0x1FA70, 0x1FAFF),
-    (0x20000, 0x3FFFD),
+    (0x1F200, 0x1F202),
+    (0x1F210, 0x1F23B),
+    (0x1F240, 0x1F248),
+    (0x1F250, 0x1F251),
+    (0x1F260, 0x1F265),
+    (0x1F300, 0x1F320),
+    (0x1F32D, 0x1F335),
+    (0x1F337, 0x1F37C),
+    (0x1F37E, 0x1F393),
+    (0x1F3A0, 0x1F3CA),
+    (0x1F3CF, 0x1F3D3),
+    (0x1F3E0, 0x1F3F0),
+    (0x1F3F4, 0x1F3F4),
+    (0x1F3F8, 0x1F43E),
+    (0x1F440, 0x1F440),
+    (0x1F442, 0x1F4FC),
+    (0x1F4FF, 0x1F53D),
+    (0x1F54B, 0x1F54E),
+    (0x1F550, 0x1F567),
+    (0x1F57A, 0x1F57A),
+    (0x1F595, 0x1F596),
+    (0x1F5A4, 0x1F5A4),
+    (0x1F5FB, 0x1F64F),
+    (0x1F680, 0x1F6C5),
+    (0x1F6CC, 0x1F6CC),
+    (0x1F6D0, 0x1F6D2),
+    (0x1F6D5, 0x1F6D8),
+    (0x1F6DC, 0x1F6DF),
+    (0x1F6EB, 0x1F6EC),
+    (0x1F6F4, 0x1F6FC),
+    (0x1F7E0, 0x1F7EB),
+    (0x1F7F0, 0x1F7F0),
+    (0x1F90C, 0x1F93A),
+    (0x1F93C, 0x1F945),
+    (0x1F947, 0x1F9FF),
+    (0x1FA70, 0x1FA7C),
+    (0x1FA80, 0x1FA8A),
+    (0x1FA8E, 0x1FAC6),
+    (0x1FAC8, 0x1FAC8),
+    (0x1FACD, 0x1FADC),
+    (0x1FADF, 0x1FAEA),
+    (0x1FAEF, 0x1FAF8),
+    (0x20000, 0x2FFFD),
+    (0x30000, 0x3FFFD),
 ];
 
 /// Terminal column width of one already-escaped cell character (`\p{C}`, `\p{M}`,
@@ -151,7 +212,17 @@ fn char_width(c: char) -> usize {
         return 1;
     }
     let u = c as u32;
-    let wide = WIDE_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&u));
+    let wide = WIDE_RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if u < lo {
+                std::cmp::Ordering::Greater
+            } else if u > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok();
     if wide { 2 } else { 1 }
 }
 
@@ -162,6 +233,11 @@ fn display_width(s: &str) -> usize {
 fn pad_cell(s: &str, width: usize) -> String {
     let pad = " ".repeat(width.saturating_sub(display_width(s)));
     format!("{s}{pad}")
+}
+
+fn parse_seat_filter(s: &str) -> Result<String, String> {
+    check_seat_filter(s)?;
+    Ok(s.to_owned())
 }
 
 /// A seat filter accepts a control seat name (`hub::is_seat`) or a valid written
@@ -965,8 +1041,8 @@ mod tests {
             assert!(res.is_err(), "host {bad:?}");
         }
         for bad in ["", "-w1", "Bad.Seat", long.as_str()] {
-            let res = list_cmd(&op, &["--seat", bad]).await;
-            assert!(res.is_err(), "seat {bad:?}");
+            let err = list_cmd(&op, &["--seat", bad]).await.unwrap_err();
+            assert!(err.is::<hgl_ai_kit::command::Usage>(), "{bad:?}");
         }
         for bad in [
             "impl-hgl-ai#0",
@@ -977,8 +1053,8 @@ mod tests {
             "Bad-hgl-ai#7",
             "impl-.repo#7",
         ] {
-            let res = list_cmd(&op, &["--seat", bad]).await;
-            assert!(res.is_err(), "seat {bad:?}");
+            let err = list_cmd(&op, &["--seat", bad]).await.unwrap_err();
+            assert!(err.is::<hgl_ai_kit::command::Usage>(), "{bad:?}");
         }
         for bad in ["", "-impl", "1impl", "Impl", "im_pl", long.as_str()] {
             let res = list_cmd(&op, &["--role", bad]).await;
@@ -1001,6 +1077,21 @@ mod tests {
         let rules_hub = bus.connect("rules");
         let op = bus.connect("operator");
 
+        // Independent Unicode EastAsianWidth expectations (narrow/neutral vs wide).
+        for (ch, want) in [
+            ('a', 1),
+            ('…', 1),
+            ('\u{1F321}', 1),
+            ('\u{1F336}', 1),
+            ('李', 2),
+            ('한', 2),
+            ('Ａ', 2),
+            ('\u{1F300}', 2),
+            ('\u{1F680}', 2),
+        ] {
+            assert_eq!(char_width(ch), want, "U+{:04X}", ch as u32);
+        }
+
         let mut h1 = mk_hold(Some("build-1"), &[], "maintenance");
         h1.by = "operator".into();
         let role_impl = json!({"kind": "role", "role": "impl"});
@@ -1009,10 +1100,13 @@ mod tests {
         h2.until = Some("20261218T170000Z".into());
         let mut h3 = mk_hold(None, &[], "fleet pause");
         h3.by = "李".into();
+        let mut h4 = mk_hold(None, &[], "thermal");
+        h4.by = "\u{1F321}".into();
         let mut exact = Holds::default();
         exact.add(h1).unwrap();
         exact.add(h2).unwrap();
         exact.add(h3).unwrap();
+        exact.add(h4).unwrap();
         let doc = json!({"dispatch_hold": exact});
         rules_hub.doc_create(RULES, doc).await.unwrap();
 
@@ -1023,7 +1117,8 @@ mod tests {
                 "ID  SCOPE                                                 UNTIL             BY          REASON\n",
                 "#1  every seat on build-1 (except controller and deputy)  -                 operator    maintenance\n",
                 "#2  role impl                                             20261218T170000Z  controller  cutover\n",
-                "#3  every seat (except controller and deputy)             -                 李          fleet pause"
+                "#3  every seat (except controller and deputy)             -                 李          fleet pause\n",
+                "#4  every seat (except controller and deputy)             -                 \u{1F321}           thermal"
             )
         );
         assert_eq!(done.value, json!({"holds": exact.holds}));
@@ -1031,7 +1126,7 @@ mod tests {
         let home = ["/", "home", "/alice/cred.pem"].concat();
         let pad = "x".repeat(200);
         let long_reason = format!("token=secret123 {home}\n\x1b[31m {pad}");
-        let names: Vec<String> = (1..=9).map(|i| format!("seat-{i:02}")).collect();
+        let names: Vec<String> = (1..=12).map(|i| format!("seat-{i:02}")).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut messy = mk_hold(Some("build-1"), &refs, &long_reason);
         messy.by = format!("lead-{}", "b".repeat(90));
@@ -1046,16 +1141,20 @@ mod tests {
         });
         let task = json!({"kind": "task", "task": {"repo": "hgl-ai", "issue": 5449}});
         let acct = json!({"kind": "account", "account": "claude-a"});
+        let max_host = "a".repeat(32);
         let mut wide_row = mk_hold(None, &[], "中文");
         wide_row.by = "李四".into();
+        let mut neutral_row = mk_hold(None, &[], "temp");
+        neutral_row.by = "\u{1F321}a".into();
         let cases = [
             messy,
             covers_hold(future, "unknown scope"),
-            restart_hold("build-2", "kernel update"),
+            restart_hold(&max_host, "kernel update"),
             covers_hold(task, "task pause"),
             covers_hold(acct, "account pause"),
             covers_hold(worker, "worker pause"),
             wide_row,
+            neutral_row,
         ];
         let mut rich = Holds::default();
         for h in cases {
@@ -1073,8 +1172,8 @@ mod tests {
         assert!(rows[1].ends_with('…'), "{}", rows[1]);
         assert!(rows[2].contains("[redacted]"), "{}", rows[2]);
         let r3 = rows[3];
-        let want = "every seat on build-2 (restart, including controller and deputy)";
-        assert!(r3.contains(want), "{r3}");
+        let want = format!("every seat on {max_host} (restart, including controller and deputy)");
+        assert!(r3.contains(&want), "{r3}");
         let r4 = rows[4];
         assert!(r4.contains("task hgl-ai#5449"), "{r4}");
         let r5 = rows[5];
@@ -1087,19 +1186,20 @@ mod tests {
         for row in &rows {
             assert_eq!(*row, row.trim_end(), "trailing: {row:?}");
         }
-        // Check column alignment in terminal display columns across every row.
+        // Check column alignment with independent expected widths (not `char_width`).
+        let expected_width = |c: char| match c {
+            '李' | '四' | '中' | '文' => 2,
+            _ => 1,
+        };
         let header = rows[0];
         let cols = ["ID", "SCOPE", "UNTIL", "BY", "REASON"];
-        let starts: Vec<usize> = cols
-            .iter()
-            .map(|h| display_width(&header[..header.find(h).unwrap()]))
-            .collect();
+        let starts: Vec<usize> = cols.iter().map(|h| header.find(h).unwrap()).collect();
         for row in &rows[1..] {
             let mut col_of = Vec::new();
             let mut width = 0;
             for c in row.chars() {
                 col_of.push((width, c));
-                width += char_width(c);
+                width += expected_width(c);
             }
             for &start in &starts[1..] {
                 assert!(col_of.contains(&(start - 2, ' ')), "col {start}");
@@ -1112,7 +1212,7 @@ mod tests {
 
     #[test]
     fn hold_list_json_flag_goes_through_command_entrypoint() {
-        use hgl_ai_kit::command::{Command, Ctx, EXIT_OK, run as run_cli};
+        use hgl_ai_kit::command::{Command, Ctx, EXIT_OK, EXIT_USAGE, run as run_cli};
 
         struct RulesCmd(std::sync::Arc<dyn Hub>);
         impl Command for RulesCmd {
@@ -1196,5 +1296,11 @@ mod tests {
         assert!(out.starts_with("ID  SCOPE"), "{out}");
         assert!(out.contains("#2"), "{out}");
         assert!(!out.contains("#1"), "{out}");
+
+        let args = ["hold", "list", "--seat", "Bad.Seat", "--json"];
+        let (code, out, err) = invoke(&args);
+        assert_eq!(code, EXIT_USAGE);
+        assert!(out.is_empty(), "{out}");
+        assert!(!err.is_empty());
     }
 }
