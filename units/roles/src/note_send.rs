@@ -18,7 +18,7 @@ use std::{cell::RefCell, collections::BTreeMap, ffi::OsStr, io::BufRead};
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
-    kind: String,
+    pub kind: String,
     body: String,
     headline: Option<String>,
     to: Option<String>,
