@@ -729,11 +729,12 @@ impl<'a> Draw<'a> {
         let mut least = self.base.clone();
         let raw = self.raw;
         let fields = raw.as_object().into_iter().flatten();
-        for (field, _) in fields.filter(|(f, _)| !matches!(f.as_str(), "seat" | "repo" | "issue")) {
-            self.lose(part(field));
-        }
+        let fields = fields.filter(|(f, _)| !matches!(f.as_str(), "seat" | "repo" | "issue"));
         // A field that is lost whole is named once, without its rows.
-        self.lost.retain(|part| !part.contains('['));
+        let lost = std::mem::take(&mut self.lost).into_iter();
+        let mut names: BTreeSet<_> = lost.filter(|part| !part.contains('[')).collect();
+        names.extend(fields.map(|(field, _)| part(field)));
+        self.lost = names.into_iter().collect();
         let mut room = NAMES;
         let all = self.lost.len();
         self.lost.retain(|part| {
@@ -890,10 +891,6 @@ impl Ways {
 mod tests {
     use super::*;
     use kit::hub::nats::MAX_DOC_BYTES;
-
-    fn worker() -> Seat {
-        Seat::from_key("worker.impl.demo.12").unwrap()
-    }
 
     const KEY: &str = "doc.bridge.seat.worker.impl.demo.12";
     const T1: &str = "20261219T120000Z-one-1";
