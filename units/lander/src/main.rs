@@ -1,5 +1,5 @@
 //! The landing service (`serve`), and the land pending and override commands.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail};
 use hgl_ai_kit::{Draft, Hub, UtcClock, command, hub, hub::nats::NatsHub, settings};
 use hgl_ai_lander::{
     overrides,
@@ -32,26 +32,29 @@ fn is_pending_repo(repo: &str) -> bool {
     !repo.starts_with('-') && hub::is_repo(repo)
 }
 
-fn parse_limit(value: &str) -> Result<usize> {
-    ensure!(
-        !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
-        "--limit requires a positive integer"
-    );
+fn usage(why: impl Into<String>) -> command::Usage {
+    command::Usage(why.into())
+}
+
+fn parse_limit(value: &str) -> std::result::Result<usize, command::Usage> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(usage("--limit requires a positive integer"));
+    }
     value
         .parse::<usize>()
         .ok()
         .filter(|&n| n > 0)
-        .context("--limit requires a positive integer")
+        .ok_or_else(|| usage("--limit requires a positive integer"))
 }
 
 fn take_option<'a>(
     arg: &'a str,
     flag: &str,
     it: &mut std::slice::Iter<'a, String>,
-) -> Result<Option<&'a str>> {
+) -> std::result::Result<Option<&'a str>, command::Usage> {
     if arg == flag {
         let next = it.next().map(String::as_str);
-        let value = next.with_context(|| format!("{flag} requires a value"))?;
+        let value = next.ok_or_else(|| usage(format!("{flag} requires a value")))?;
         return Ok(Some(value));
     }
     let Some(rest) = arg.strip_prefix(flag) else {
@@ -61,33 +64,46 @@ fn take_option<'a>(
 }
 
 impl PendingFilter {
-    fn parse(args: &[String]) -> Result<Self> {
+    fn parse(args: &[String]) -> std::result::Result<Self, command::Usage> {
         let mut filter = Self::default();
         let mut positional_repo = false;
         let mut flag_repo = false;
         let mut it = args.iter();
         while let Some(arg) = it.next() {
             if arg == "--overdue" {
-                ensure!(!filter.overdue, "duplicate --overdue option");
+                if filter.overdue {
+                    return Err(usage("duplicate --overdue option"));
+                }
                 filter.overdue = true;
             } else if let Some(value) = take_option(arg, "--repo", &mut it)? {
-                ensure!(!flag_repo, "duplicate --repo option");
-                ensure!(
-                    !positional_repo,
-                    "cannot specify both positional REPO and --repo"
-                );
-                ensure!(is_pending_repo(value), "invalid repository name");
+                if flag_repo {
+                    return Err(usage("duplicate --repo option"));
+                }
+                if positional_repo {
+                    return Err(usage("cannot specify both positional REPO and --repo"));
+                }
+                if !is_pending_repo(value) {
+                    return Err(usage("invalid repository name"));
+                }
                 flag_repo = true;
                 filter.repo = Some(value.to_owned());
             } else if let Some(value) = take_option(arg, "--limit", &mut it)? {
-                ensure!(filter.limit.is_none(), "duplicate --limit option");
+                if filter.limit.is_some() {
+                    return Err(usage("duplicate --limit option"));
+                }
                 filter.limit = Some(parse_limit(value)?);
             } else if arg.starts_with('-') {
-                bail!("unknown pending option");
+                return Err(usage("unknown pending option"));
             } else {
-                ensure!(!flag_repo, "cannot specify both positional REPO and --repo");
-                ensure!(!positional_repo, "expected at most one repository name");
-                ensure!(is_pending_repo(arg), "invalid repository name");
+                if flag_repo {
+                    return Err(usage("cannot specify both positional REPO and --repo"));
+                }
+                if positional_repo {
+                    return Err(usage("expected at most one repository name"));
+                }
+                if !is_pending_repo(arg) {
+                    return Err(usage("invalid repository name"));
+                }
                 positional_repo = true;
                 filter.repo = Some(arg.clone());
             }
@@ -154,8 +170,12 @@ impl command::Command for Land {
                 Action::Override(Box::new(overrides::draft(args, ctx.request.as_ref())?))
             }
             [cmd, args @ ..] if cmd == "pending" => {
-                ensure!(ctx.request.is_none(), "pending takes no request");
-                Action::Pending(PendingFilter::parse(args)?)
+                let wrap = |u| command::WithValue::new(u, serde_json::json!({}));
+                if ctx.request.is_some() {
+                    return Err(wrap(usage("pending takes no request")).into());
+                }
+                let filter = PendingFilter::parse(args).map_err(wrap)?;
+                Action::Pending(filter)
             }
             _ => bail!("expected land pending, override or serve"),
         };
@@ -369,10 +389,15 @@ mod tests {
             (&["-"], "unknown pending option"),
         ];
         for &(args, expected) in cases {
-            let err = PendingFilter::parse(&strings(args)).unwrap_err();
+            let err: command::Usage = PendingFilter::parse(&strings(args)).unwrap_err();
             assert!(err.to_string().contains(expected), "{args:?}: {err}");
             let mut argv = vec!["--json".into(), "land".into(), "pending".into()];
             argv.extend(strings(args));
+            let direct = command::parse(&argv, &mut std::io::empty())?;
+            let direct_err = command::Command::run(&Land, &direct).unwrap_err();
+            let wrapped = direct_err.downcast_ref::<command::WithValue>().unwrap();
+            assert!(wrapped.error.is::<command::Usage>(), "{args:?}");
+            assert_eq!(command::exit_code_for(&direct_err), command::EXIT_FAIL);
             let parsed = command::parse(&argv, &mut std::io::empty());
             let (mut out, mut err_out) = (Vec::new(), Vec::new());
             let code = run(&argv, parsed, &mut std::io::empty(), &mut out, &mut err_out);
@@ -384,6 +409,12 @@ mod tests {
             assert!(stderr.contains(expected), "{args:?}: {stderr}");
         }
         let argv = strings(&["--json", "pending", "--request", "-"]);
+        let mut stdin = &b"{}"[..];
+        let direct = command::parse(&argv, &mut stdin)?;
+        let direct_err = command::Command::run(&Land, &direct).unwrap_err();
+        let wrapped = direct_err.downcast_ref::<command::WithValue>().unwrap();
+        assert!(wrapped.error.is::<command::Usage>());
+        assert_eq!(command::exit_code_for(&direct_err), command::EXIT_FAIL);
         let mut stdin = &b"{}"[..];
         let parsed = command::parse(&argv, &mut stdin);
         let (mut out, mut err_out) = (Vec::new(), Vec::new());
