@@ -855,7 +855,7 @@ a bridge, is the turn `prep-failed` with no model run.
 
 Before the run, the role searches open issues in each usable layer's repository
 (`req.forge.find` with `state: "open"`, following `next` pages) for its title
-prefix and `Layer:` line, confirms the mark and standalone line in
+prefix and `Layer:` line, confirms the standalone `Layer:` line in
 `doc.state.thread`, and picks the lowest matching issue number if several are
 open. Where the search or check gives no answer, the prompt says so and the turn
 goes on.

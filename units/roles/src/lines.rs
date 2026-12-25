@@ -18,13 +18,15 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::{Reply, State, hub::key_token};
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::BTreeMap, io::Write};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+};
 
 const NOTE: &str = "note.distil";
 /// The most `distil` notes that one turn takes (hgl-ai#5110).
 pub const MAX_NOTES: usize = 50;
-/// Cap on `req.forge.find` pages followed for one layer, so a looping cursor cannot hang.
-const MAX_FIND_PAGES: usize = 20;
 pub const REPO: &str = r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$";
 const ROLE: &str = r"^[a-z][a-z-]{0,31}$";
 
@@ -399,8 +401,9 @@ async fn find_open(
 ) -> Open {
     let words = format!("\"{}\"", layer.marker_line());
     let mut after: Option<String> = None;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut candidates: BTreeMap<u64, String> = BTreeMap::new();
-    for page in 0..MAX_FIND_PAGES {
+    loop {
         if control.ended().is_some() {
             return Open::Unknown("the turn ended".into());
         }
@@ -427,13 +430,12 @@ async fn find_open(
         }
         match found.next {
             None => break,
-            Some(cursor) if after.as_deref() == Some(cursor.as_str()) => {
-                return Open::Unknown("the search repeated a page".into());
+            Some(cursor) => {
+                if !seen.insert(cursor.clone()) {
+                    return Open::Unknown("the search repeated a page".into());
+                }
+                after = Some(cursor);
             }
-            Some(_) if page + 1 == MAX_FIND_PAGES => {
-                return Open::Unknown("the search had too many pages".into());
-            }
-            Some(cursor) => after = Some(cursor),
         }
     }
     // Check candidates from lowest issue number upward against `doc.state.thread` so
@@ -510,8 +512,7 @@ fn parse_find_page(
     Ok(FindPage { issues, next })
 }
 
-/// Read `doc.state.thread.<repo>.<number>` and confirm the issue starts with the layer-change
-/// mark and has the `Layer:` line on its own line.
+/// Read `doc.state.thread.<repo>.<number>` and confirm the `Layer:` line appears on its own line.
 async fn verify_layer_issue(
     bridge: &Bridge,
     repo: &str,
@@ -557,7 +558,7 @@ fn thread_matches_layer(
         .lines()
         .any(|line| line.trim_end_matches('\r') == marker);
     if has_line {
-        return Ok(body.trim_start().starts_with(MARKER));
+        return Ok(true);
     }
     if issue.get("cut").is_some() {
         return Err(format!("the text of {repo}#{number} is cut"));
@@ -1046,9 +1047,11 @@ mod tests {
             check_body("<!-- hgl-ai:layer-change -->\n> Layer: role reviewer\n"),
             Ok(false)
         );
+        // A matching issue need not start with the HTML comment mark; the standalone Layer: line suffices.
+        assert_eq!(check_body("Layer: role reviewer"), Ok(true));
         assert_eq!(
             check_body("No marker at top.\n\nLayer: role reviewer\n"),
-            Ok(false)
+            Ok(true)
         );
         // Missing, error, wire_cut, or cut-without-marker cannot confirm -> Err (Open::Unknown).
         for unreadable in [

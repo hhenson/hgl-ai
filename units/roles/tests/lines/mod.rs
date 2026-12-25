@@ -841,6 +841,155 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
 }
 
 #[test]
+fn paginated_search_follows_advancing_cursors_and_accepts_markerless_layer_issue() {
+    let f = Fixture::for_lines();
+    let place = json!({"layers":{"reviewer":{"repo":"wrapper","path":"roles/reviewer.md"}}});
+    let req = batch(vec![
+        note_of(
+            115930,
+            "note-proj-p",
+            json!({"layer":"project","repo":"demo","lines":[{"line":"P1","rests_on":"D-1"}]}),
+        ),
+        note_of(
+            115931,
+            "note-rev-p",
+            json!({"layer":"role","role":"reviewer","lines":[{"line":"R1","rests_on":"R-1"}]}),
+        ),
+    ]);
+    let demo_p1 = issues_page(
+        json!([{
+            "repo": "demo",
+            "issue": 90,
+            "title": "Project layer of demo: First",
+            "state": "open",
+            "updated_at": "20261219T100000Z",
+            "hits": [{"hit": "Layer: project demo"}]
+        }]),
+        Some("cursor-a"),
+    );
+    let demo_p2 = issues_page(json!([]), Some("cursor-b"));
+    let demo_p3 = issues_page(json!([]), Some("cursor-a"));
+    let rev_p1 = issues_page(
+        json!([{
+            "repo": "wrapper",
+            "issue": 42,
+            "title": "Layer of the role reviewer: Existing",
+            "state": "open",
+            "updated_at": "20261219T100000Z",
+            "hits": [{"hit": "Layer: role reviewer"}]
+        }]),
+        Some("cursor-2"),
+    );
+    let r = f.distilled(
+        &req,
+        |bridge| {
+            rules(bridge, &place);
+            // Project layer search cycles cursor-a -> cursor-b -> cursor-a: treated as unknown.
+            find_reply(bridge, "demo", "Layer: project demo", &demo_p1);
+            find_page_reply(
+                bridge,
+                "demo",
+                "Layer: project demo",
+                Some("cursor-a"),
+                &demo_p2,
+            );
+            find_page_reply(
+                bridge,
+                "demo",
+                "Layer: project demo",
+                Some("cursor-b"),
+                &demo_p3,
+            );
+            // Role layer search spans 22 valid advancing pages (page 1 has #42, pages 2-22 have
+            // comment hits only) and #42's body has no HTML comment mark, only "Layer: role reviewer".
+            find_reply(bridge, "wrapper", "Layer: role reviewer", &rev_p1);
+            for page in 2..=22 {
+                let after = format!("cursor-{page}");
+                let next = (page < 22).then(|| format!("cursor-{}", page + 1));
+                let comment_hit = issues_page(
+                    json!([{
+                        "repo": "wrapper",
+                        "issue": 100 + page,
+                        "title": "Layer of the role reviewer: Discussion",
+                        "state": "open",
+                        "updated_at": "20261218T100000Z",
+                        "hits": [{"comment": page, "hit": "Layer: role reviewer"}]
+                    }]),
+                    next.as_deref(),
+                );
+                find_page_reply(
+                    bridge,
+                    "wrapper",
+                    "Layer: role reviewer",
+                    Some(&after),
+                    &comment_hit,
+                );
+            }
+            thread_reply(
+                bridge,
+                "wrapper",
+                42,
+                "Layer of the role reviewer: Existing",
+                "Layer: role reviewer",
+            );
+        },
+        |held| {
+            // project:demo had a cyclic cursor -> unknown -> opens a new issue (not a comment on #90).
+            let demo_args = [
+                "--layer",
+                "project:demo",
+                "--title",
+                TITLE,
+                "--body",
+                TEXT,
+                "--json",
+            ];
+            let command = held.issue(&demo_args);
+            let taken = held.taken();
+            let body = &taken.1["send"]["body"];
+            assert_eq!(
+                (&body["op"], &body["repo"]),
+                (&json!("create_issue"), &json!("demo"))
+            );
+            let made = json!({"op":"create_issue","key":body["key"],"number":91,"created":true});
+            taken.answer(&json!({"ok":{"id":"req-d","state":"done","value":made}}).to_string());
+            assert_eq!(ended(command, &demo_args), (0, made));
+
+            // role:reviewer followed all 22 pages and matched #42 without MARKER -> comments on #42.
+            let rev_args = [
+                "--layer",
+                "role:reviewer",
+                "--title",
+                TITLE,
+                "--body",
+                TEXT,
+                "--json",
+            ];
+            let command = held.issue(&rev_args);
+            let taken = held.taken();
+            let body = &taken.1["send"]["body"];
+            assert_eq!(
+                (&body["op"], &body["repo"], &body["number"]),
+                (&json!("post_comment"), &json!("wrapper"), &json!(42))
+            );
+            let expected = json!({"key":body["key"],"number":42,"commented":42});
+            let reply = json!({"ok":{"id":"req-r","state":"done","value":{
+                "op":"post_comment","key":body["key"],"outcome":"posted",
+                "created_at":"2026-12-19T11:10:00Z"}}});
+            taken.answer(&reply.to_string());
+            assert_eq!(ended(command, &rev_args), (0, expected));
+        },
+    );
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(
+        prompt.contains("could not be checked") && prompt.contains("repeated a page"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Open task: wrapper#42"), "{prompt}");
+}
+
+#[test]
 fn fifty_notes_run_and_fifty_one_are_refused() {
     let f = Fixture::for_lines();
     let notes: Vec<_> = (0..50)
