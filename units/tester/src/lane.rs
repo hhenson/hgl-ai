@@ -72,8 +72,7 @@ impl Settings {
 }
 pub struct Lane {
     pub cfg: Settings,
-    /// The root and the scratch directory, each as set and as the system names it, the
-    /// longest first.
+    /// The root as set and as the system names it.
     roots: Vec<PathBuf>,
     scratch: Option<scratch::Scratch>,
     pub launcher: Launcher,
@@ -372,13 +371,7 @@ impl Lane {
         if let Some(scratch) = &scratch {
             tracing::info!(check = %scratch.check().line(), "scratch of the runs");
         }
-        let mut roots = vec![cfg.root.clone(), root];
-        if let Some(dir) = &cfg.scratch {
-            roots.push(dir.clone());
-            roots.extend(scratch::named(dir));
-        }
-        roots.sort_by_key(|root| std::cmp::Reverse(root.as_os_str().len()));
-        roots.dedup();
+        let roots = vec![cfg.root.clone(), root];
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
         let admission = if cfg.resources.concurrency > 0 {
@@ -428,9 +421,14 @@ impl Lane {
             scratch.clear(id);
         }
     }
-    /// The names of this tester's directories, which no other host is told.
-    pub(crate) fn roots(&self) -> Vec<&Path> {
-        self.roots.iter().map(PathBuf::as_path).collect()
+    /// Call `then` with the names of this tester's directories, which no other host is
+    /// told, the longest first. The scratch directory can come later, under a new name.
+    pub(crate) fn with_roots<T>(&self, then: impl FnOnce(&[&Path]) -> T) -> T {
+        let mut roots = self.roots.clone();
+        roots.extend(self.scratch.iter().flat_map(scratch::Scratch::names));
+        roots.sort_by_key(|root| std::cmp::Reverse(root.as_os_str().len()));
+        roots.dedup();
+        then(&roots.iter().map(PathBuf::as_path).collect::<Vec<_>>())
     }
     /// The settings in force, read again.
     fn in_force_now(&self) -> MutexGuard<'_, InForce> {

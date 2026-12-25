@@ -11,7 +11,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
-        LazyLock,
+        LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -29,6 +29,8 @@ pub(super) struct Scratch {
     least: u64,
     /// The log has said that runs use the default.
     told: AtomicBool,
+    /// Each name that the system had for `dir` so far. A run can still have an earlier one.
+    seen: Mutex<Vec<PathBuf>>,
 }
 
 /// What is there now.
@@ -54,12 +56,6 @@ fn free(dir: &Path) -> std::io::Result<u64> {
     Ok(fs.f_bavail.saturating_mul(fs.f_frsize))
 }
 
-/// `dir` as the system names it, also while it is missing itself.
-pub(super) fn named(dir: &Path) -> Option<PathBuf> {
-    let parent = || Some(dir.parent()?.canonicalize().ok()?.join(dir.file_name()?));
-    dir.canonicalize().ok().or_else(parent)
-}
-
 impl Scratch {
     /// `root` is the tester's, as the system names it.
     pub fn new(cfg: &Settings, root: &Path) -> Option<Self> {
@@ -68,7 +64,15 @@ impl Scratch {
             own: format!("t-{:016x}", digest(root.as_os_str().as_bytes())),
             least: u64::from(cfg.scratch_free_gib) << 30,
             told: AtomicBool::new(false),
+            seen: Mutex::default(),
         })
+    }
+
+    /// The directory as set and as the system named it whenever it was there.
+    pub fn names(&self) -> Vec<PathBuf> {
+        let mut names = self.seen.lock().unwrap().clone();
+        names.push(self.dir.clone());
+        names
     }
 
     fn look(&self) -> Found {
@@ -78,16 +82,21 @@ impl Scratch {
         if !dir.is_dir() {
             return Found::Unusable("is no directory");
         }
+        {
+            let mut seen = self.seen.lock().unwrap();
+            if !seen.contains(&dir) {
+                seen.push(dir.clone());
+            }
+        }
         let Ok(free) = free(&dir) else {
             return Found::Unusable("cannot be read");
         };
-        if free < self.least {
-            return Found::Full(free);
-        }
+        // First, as one that cannot be written to is not used, however full it is.
         match tempfile::tempfile_in(&dir) {
-            Ok(_) => Found::Good { dir, free },
             Err(e) if e.kind() == ErrorKind::StorageFull => Found::Full(0),
             Err(_) => Found::Unusable("cannot be written to"),
+            Ok(_) if free < self.least => Found::Full(free),
+            Ok(_) => Found::Good { dir, free },
         }
     }
 
@@ -133,7 +142,13 @@ impl Scratch {
             tracing::info!("the scratch directory is there again");
         }
         let own = dir.join(&self.own);
-        fs::create_dir_all(&own).context("cannot make the scratch directory")?;
+        // Never the directory above it, which can go away at any time.
+        match fs::create_dir(&own) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+                return Err(e).context("cannot make the scratch directory");
+            }
+            _ => {}
+        }
         let real = own.symlink_metadata()?.is_dir();
         ensure!(real, "invalid scratch directory");
         let dir = own.join(id);
@@ -151,13 +166,12 @@ impl Scratch {
             return;
         };
         let own = dir.join(&self.own);
-        let gone = match id {
-            // The directory above it is there only once a run had its place in it.
-            Some(_) if !own.is_dir() => return,
-            Some(id) => own.join(id),
-            None => own,
+        // Neither follows a link in the place of `own`.
+        let cleared = match id {
+            Some(id) => cleanup::runs(&own, &[id.to_owned()]),
+            None => cleanup::task(&own),
         };
-        if let Err(e) = cleanup::task(&gone) {
+        if let Err(e) = cleared {
             tracing::warn!(%e, "scratch is left for the next start");
         }
     }
@@ -232,7 +246,7 @@ mod tests {
         fs::write(place.dir.join("file"), b"x").unwrap();
         // Who reads a reason elsewhere gets no path of it.
         let text = format!("{}: denied", place.dir.display());
-        let told = crate::redact::shared(&text, &first.roots(), 200);
+        let told = first.with_roots(|roots| crate::redact::shared(&text, roots, 200));
         assert!(
             told.starts_with("[path]") && !told.contains("tmp"),
             "{told}"
@@ -266,6 +280,59 @@ mod tests {
         fs::create_dir(&scratch).unwrap();
         assert!(lane.scratch_check().unwrap().line().starts_with("ok"));
         assert!(lane.place(ID).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_link_in_the_place_of_the_testers_own_directory_is_not_followed() {
+        let (root, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let other = tempfile::tempdir().unwrap();
+        let kept = other.path().join(ID).join("file");
+        fs::create_dir(kept.parent().unwrap()).unwrap();
+        fs::write(&kept, b"x").unwrap();
+        let set = json!({"scratch":scratch.path(),"scratch_free_gib":0});
+        let lane = lane(root.path(), set).unwrap();
+        let own = scratch.path().join(&lane.scratch.as_ref().unwrap().own);
+        for id in [Some(ID), None] {
+            std::os::unix::fs::symlink(other.path(), &own).unwrap();
+            assert!(lane.place(ID).is_err());
+            lane.clear_scratch(id);
+            assert!(kept.is_file() && own.symlink_metadata().is_err());
+        }
+    }
+
+    #[test]
+    fn a_directory_that_comes_later_as_a_link_is_told_by_no_name() {
+        let (root, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let real = at.path().canonicalize().unwrap().join("real");
+        let scratch = at.path().join("missing/memory");
+        let lane = lane(root.path(), json!({"scratch":scratch,"scratch_free_gib":0})).unwrap();
+        fs::create_dir(&real).unwrap();
+        fs::create_dir(scratch.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &scratch).unwrap();
+        let place = lane.place(ID).unwrap().unwrap();
+        assert!(place.dir.starts_with(&real));
+        // What a test printed keeps the paths that are not the tester's.
+        let text = format!("cannot open {}/file", place.dir.display());
+        let told = lane.with_roots(|roots| crate::redact::shared_lines(&text, roots));
+        assert!(told.starts_with("cannot open [path]/t-"), "{told}");
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_written_to_is_not_used_however_full_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mode = |mode| fs::set_permissions(scratch.path(), fs::Permissions::from_mode(mode));
+        let set = json!({"scratch":scratch.path(),"scratch_free_gib":u32::MAX});
+        let lane = lane(root.path(), set).unwrap();
+        mode(0o500).unwrap();
+        // The modes do not hold for root.
+        let holds = tempfile::tempfile_in(scratch.path()).is_err();
+        let (line, place) = (lane.scratch_check().unwrap().line(), lane.place(ID));
+        mode(0o700).unwrap();
+        if holds {
+            assert!(line.contains("cannot be written to"), "{line}");
+            assert!(place.unwrap().is_none());
+        }
     }
 
     #[test]
