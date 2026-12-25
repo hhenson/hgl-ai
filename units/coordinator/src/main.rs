@@ -125,5 +125,19 @@ async fn serve(path: PathBuf) -> Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(err) = accounts::check_raw(&args) {
+        hgl_ai_kit::log::init("warn");
+        let mut stdin = std::io::stdin().lock();
+        let code = command::run_parsed(
+            &Coordinator,
+            &args,
+            Err(err),
+            &mut stdin,
+            &mut command::stdout(),
+            &mut std::io::stderr(),
+        );
+        return std::process::ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     command::main(&Coordinator)
 }

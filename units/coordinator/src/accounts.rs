@@ -3,7 +3,7 @@
 //! the decisions, never in the path of one. It looks when something changes
 //! that a decision reads, and when time alone changes what one would say.
 use crate::{Kept, Live, Pool, again, allowance, dispatch, redact};
-use anyhow::{Context, Error, Result, anyhow};
+use anyhow::{Error, Result, anyhow, bail};
 use futures::{
     FutureExt, StreamExt,
     stream::{self, BoxStream, SelectAll},
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
+    io::Read,
     sync::Arc,
 };
 
@@ -54,6 +55,69 @@ impl Asked {
             }
         }
     }
+}
+
+/// Validate raw `accounts` arguments before `command::parse` reads any file or
+/// collapses repeated global flags (`--json`, `--host-file`, `--request`).
+/// Returns `Ok(true)` for a valid `accounts` invocation, `Ok(false)` for any
+/// other subcommand, and `Err(Usage)` for invalid `accounts` global flags.
+pub fn check_raw(args: &[String]) -> Result<bool> {
+    let mut words: Vec<&str> = Vec::new();
+    let mut json_count = 0usize;
+    let mut host_file_count = 0usize;
+    let mut missing_host_file = false;
+    let mut has_request = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--json" if inline.is_none() => json_count += 1,
+            "--host-file" => {
+                host_file_count += 1;
+                if inline.is_none() && it.next().is_none() {
+                    missing_host_file = true;
+                }
+            }
+            "--request" => {
+                has_request = true;
+                if inline.is_none() {
+                    let _ = it.next();
+                }
+            }
+            _ => words.push(arg.as_str()),
+        }
+    }
+    let is_accounts = matches!(
+        words.as_slice(),
+        ["accounts", ..] | ["coordinator", "accounts", ..]
+    );
+    if !is_accounts {
+        return Ok(false);
+    }
+    let usage = |why: &str| Error::from(Usage(format!("{why}; {USAGE}")));
+    if has_request {
+        return Err(usage("no request file is taken"));
+    }
+    if json_count > 1 {
+        return Err(usage("--json is given twice"));
+    }
+    if host_file_count > 1 {
+        return Err(usage("--host-file is given twice"));
+    }
+    if missing_host_file {
+        return Err(usage("--host-file needs a file"));
+    }
+    Ok(true)
+}
+
+/// Parse raw command arguments, validating `accounts` global flags before
+/// [`command::parse`] reads any `--request` file or collapses duplicates.
+pub fn parse_args(args: &[String], stdin: &mut dyn Read) -> Result<command::Ctx> {
+    check_raw(args)?;
+    command::parse(args, stdin)
 }
 
 /// The filter that the arguments ask for, or none where they ask something else.
@@ -340,6 +404,21 @@ fn render_table(rows: &[AccountRow]) -> String {
     out
 }
 
+fn unique_key(used: &mut BTreeSet<String>, raw: &str) -> String {
+    let base = redact::line(raw);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}#{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// Read `doc.coordinator.accounts` (and `doc.rules.rules` for model families),
 /// filter according to `filter`, and format both text and JSON output.
 pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
@@ -348,15 +427,27 @@ pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
         let text = "no account state published yet (doc.coordinator.accounts is absent)\n";
         return Ok(Done::new(value, text));
     };
-    let doc: AccountsDoc =
-        serde_json::from_value(doc.value).with_context(|| format!("invalid document {DOC}"))?;
+    let doc: AccountsDoc = serde_json::from_value(doc.value).map_err(|e| {
+        let why = redact::line(&e.to_string());
+        anyhow!("invalid document {DOC}: {why}")
+    })?;
+    let no_rules = |why: &str| -> Result<Option<Value>> {
+        if filter.family.is_some() {
+            let r = dispatch::RULES;
+            bail!("--family filtering is unavailable: {r} {why}");
+        }
+        Ok(None)
+    };
     let rules = match hub.doc_get(dispatch::RULES).await {
-        Ok(doc) => doc.map(|d| d.value),
-        Err(HubError::Denied { .. }) => None,
+        Ok(Some(doc)) if doc.value.is_object() => Some(doc.value),
+        Ok(Some(_)) => no_rules("is not readable")?,
+        Ok(None) => no_rules("is not published")?,
+        Err(HubError::Denied { .. }) => no_rules("cannot be read")?,
         Err(e) => return Err(e.into()),
     };
     let families = Families::from_rules(rules.as_ref());
     let mut rows = Vec::new();
+    let mut account_keys = BTreeSet::new();
     for (name, entry) in doc.accounts {
         match filter.availability {
             Some(Availability::Available) if !entry.open => continue,
@@ -374,31 +465,31 @@ pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
         let cause = entry.cause.as_deref().map(redact::line);
         let until = entry.until.as_deref().map(redact::line);
         let detail = entry.detail.as_deref().map(redact::line);
-        let models: BTreeMap<String, ModelRow> = entry
-            .models
-            .into_iter()
-            .map(|(model_name, model)| {
-                let model_family = families.of_model(&model_name).map(redact::line);
-                let row = ModelRow {
-                    open: model.open,
-                    family: model_family,
-                    cause: model.cause.as_deref().map(redact::line),
-                    until: model.until.as_deref().map(redact::line),
-                    detail: model.detail.as_deref().map(redact::line),
-                    workers: model.workers,
-                    limit: model.limit,
-                };
-                (redact::line(&model_name), row)
-            })
-            .collect();
+        let mut model_keys = BTreeSet::new();
+        let mut models = BTreeMap::new();
+        for (model_name, model) in entry.models {
+            let model_family = families.of_model(&model_name).map(redact::line);
+            let row = ModelRow {
+                open: model.open,
+                family: model_family,
+                cause: model.cause.as_deref().map(redact::line),
+                until: model.until.as_deref().map(redact::line),
+                detail: model.detail.as_deref().map(redact::line),
+                workers: model.workers,
+                limit: model.limit,
+            };
+            let key = unique_key(&mut model_keys, &model_name);
+            models.insert(key, row);
+        }
         let reason = if entry.open {
             partial_reason(&models)
         } else {
             let (c, d, u) = (cause.as_deref(), detail.as_deref(), until.as_deref());
             Some(blocked_reason(c, d, u))
         };
+        let account = unique_key(&mut account_keys, &name);
         rows.push(AccountRow {
-            account: redact::line(&name),
+            account,
             host: redact::line(&entry.host),
             runtime: redact::line(&entry.runtime),
             family,

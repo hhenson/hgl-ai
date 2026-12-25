@@ -468,9 +468,12 @@ reads `doc.coordinator.accounts` (and `doc.rules.rules` for each offered model's
 family) and prints a table of each account's family, host, state (`available` or
 `blocked`), seats (`used/limit` or `used`), and reason, or structured JSON under
 `--json` (#5495). It connects through the turn's relay where set, else `[coordinator.hub]`
-or `[hub]` of the host file. When `doc.coordinator.accounts` has not been published
-yet, it reports that clearly and returns `{"at": null, "accounts": []}` under
-`--json`. Untrusted text is redacted and escaped with `redact::line`.
+or `[hub]` of the host file. Duplicate flags (including `--json` and `--host-file`)
+and `--request` are rejected as usage errors before reading files, standard input, or
+the hub. When `doc.coordinator.accounts` has not been published yet, it reports that
+clearly and returns `{"at": null, "accounts": []}` under `--json`. `--family` reports
+an error when `doc.rules.rules` cannot be read. Untrusted text and decode errors are
+redacted and escaped with `redact::line`.
 
 ## Live figures
 
