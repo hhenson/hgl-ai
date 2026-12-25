@@ -258,6 +258,7 @@ async fn a_decision_is_one_comment_that_shows_whose_words_it_holds() {
     let shown = include_str!("../../../../tests/fixtures/decision.md");
     let marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"e-1"));
     assert_eq!(rig.at(12), [format!("{}\n\n{marker}", shown.trim_end())]);
+    assert_eq!(rig.ingress.find.take_heard(), [("demo".to_owned(), 12)]);
     // The same event again, here and after a stop.
     assert_eq!(rig.give(&m).await, Handled::Done);
     rig.restart().await;
@@ -648,6 +649,9 @@ async fn a_lost_answer_or_a_stop_makes_no_second_comment() {
             rig.forge(|f| f.answers = answers.clone().into());
             rig.decide("e-1", body.clone()).await;
             assert!(rig.owed().is_some());
+            // The comment can be there without an answer, so the copy of the issues looks.
+            let heard = rig.ingress.find.take_heard();
+            assert_eq!(heard, [12, 13].map(|n| ("demo".to_owned(), n)));
             if restart {
                 rig.restart().await;
             } else {

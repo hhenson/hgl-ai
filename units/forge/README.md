@@ -1067,7 +1067,7 @@ own and answers from that. The words are compared as unit **owner** compares the
 phrase; case, accents and line breaks do not count. The newest change stands first.
 
 ```
-hgl-ai issues find WORDS... [--repo R] [--open] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
+hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
 hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
 hgl-ai issues show REPO#N [--after NEXT] [--json]
 ```
@@ -1085,7 +1085,11 @@ Version 2 of the request (hgl-ai#4550) has two more forms, and gives the labels:
 
 The command sets each line of others' text in and prints nothing of it that steers a terminal.
 It connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.
-The bridge must let the role send `req.forge.find` for that.
+The bridge must let the role send `req.forge.find` for that, and gives the version. Where that
+is 1, which does not filter by labels, `find` with `--label` or `--without` is an error as soon
+as the answer has a row. An answer with none stands: with the filter there is none either.
+Outside a turn an unknown key of `[forge]` in the host file, or a wrong `[forge.find]` or
+`[forge.write]`, is an error too.
 
 - **The copy** is one file for each item, private to the adaptor's user. The folded text is
   also held in memory; a hit's sentence is read from the file. Delete the directory, and it is
@@ -1094,10 +1098,12 @@ The bridge must let the role send `req.forge.find` for that.
   that was cut short goes on where it was. It runs at each start and every `every_s`.
 - **Between full reads** each signed webhook that names an item has it read again, before the
   full read goes on, also one that gives no event.
-  What no webhook told, also an edited or deleted comment, is found by the next full read.
+  So has each item that the adaptor wrote on, once the forge shows the write, and the one that
+  `hgl-ai forge override read` names: neither waits for a webhook.
+  What nothing told, also an edited or deleted comment, is found by the next full read.
 - **It gives way:** one request at a time, `pace_ms` apart, and only while no other request of
   the adaptor is under way.
-- **`as_of`** is now, or the time of the first webhook whose item is still to be read. After a
+- **`as_of`** is now, or the time when the first item that is still to be read was heard of. After a
   start it is the last full read, until the first one of this start has ended. It cannot know of
   a webhook that the forge never sent.
 - **A copy from before version 2** has no labels, so the first start with it fills the copy
@@ -1109,7 +1115,7 @@ The bridge must let the role send `req.forge.find` for that.
   search leaves it out and names it in `withheld`, or is refused where it asks for it or where
   nothing else is left. The forge is asked for this at a start, before any full read, and every
   `visibility_s`. A failed answer counts as not known, and a good one holds for three of these
-  at most. A webhook that says "private" counts at once.
+  at most; after that the health check warns. A webhook that says "private" counts at once.
 - **Bounds:** a hit has at most 1000 characters.
 - **Not searched:** the text of reviews and their inline comments.
 
