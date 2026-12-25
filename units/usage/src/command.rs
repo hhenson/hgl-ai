@@ -1,21 +1,34 @@
-//! `hgl-ai usage show|label|forget`, moved from v2 `crates/hgl-ai/src/cmd/usage.rs`, and
-//! `override`, which is v3's.
+//! `hgl-ai usage show|seats|task|label|forget`, and `override`, which is v3's.
 //! `collect` belongs to the bridge and seat adaptors.
 
-use anyhow::{Result, anyhow};
-use hgl_ai_kit::{
-    Hub,
-    command::{Done, Usage, WithValue},
-};
-use serde_json::json;
+use anyhow::{Result, anyhow, bail};
+use hgl_ai_kit::command::{Done, Usage, WithValue};
+use hgl_ai_kit::hub::{is_host, is_repo, is_seat};
+use hgl_ai_kit::{Hub, Seat, key_token};
+use serde_json::{Value, json};
 
-use crate::display;
-use crate::record::{check_account, check_label};
+use crate::display::{self, SeatSummary, TaskStatementView};
+use crate::record::{Runtime, check_account, check_label};
+use crate::schema;
 use crate::store;
+use crate::task::{Task, TaskUsage};
 use crate::way;
 
-const USAGE_TEXT: &str =
-    "usage: hgl-ai usage <serve|show [--all]|label ACCOUNT LABEL|forget ACCOUNT|override ...>";
+const SEAT_PREFIX: &str = "doc.usage.seat.";
+const USAGE_TEXT: &str = "usage: hgl-ai usage <serve|show [--all] [--runtime RUNTIME] \
+[--host HOST]|seats [SEAT]|task REPO#N|label ACCOUNT LABEL|forget ACCOUNT|override ...>";
+
+fn usage_err(why: impl std::fmt::Display) -> anyhow::Error {
+    Usage(format!("{why}\n{USAGE_TEXT}")).into()
+}
+
+fn bad_seat(seat: &str, err: impl std::fmt::Display) -> anyhow::Error {
+    usage_err(format!("invalid seat {seat:?}: {err}"))
+}
+
+fn fail_with(why: String, value: Value, text: String) -> anyhow::Error {
+    WithValue::new(anyhow!("{why}"), value).text(text).into()
+}
 
 /// Whether `args` start the service: no words at all, or `serve`. The front passes its
 /// group word on, and that word alone is a usage error.
@@ -32,8 +45,9 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let args = args.strip_prefix(&["usage"]).unwrap_or(&args);
     match args {
-        ["show"] => show(hub, false).await,
-        ["show", "--all"] => show(hub, true).await,
+        ["show", rest @ ..] => show(hub, parse_show_filter(rest)?).await,
+        ["seats", rest @ ..] => seats(hub, parse_seat_arg(rest)?).await,
+        ["task", rest @ ..] => task(hub, parse_task_arg(rest)?).await,
         ["label", account, label] => set_label(hub, account, label).await,
         ["forget", account] => forget(hub, account).await,
         ["override"] => Ok(way::list()),
@@ -42,18 +56,128 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
     }
 }
 
-async fn show(hub: &dyn Hub, all: bool) -> Result<Done> {
-    let (mut records, unreadable) = store::read_all(hub).await?;
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShowFilter {
+    all: bool,
+    runtime: Option<Runtime>,
+    host: Option<String>,
+}
+
+fn take_option_value<'a, 'b>(
+    flag: &str,
+    inline: Option<&'b str>,
+    tail: &'a [&'b str],
+) -> Result<(&'b str, &'a [&'b str])> {
+    if let Some(value) = inline {
+        Ok((value, tail))
+    } else if let [value, next @ ..] = tail {
+        Ok((*value, next))
+    } else {
+        Err(usage_err(format!("{flag} needs a value")))
+    }
+}
+
+fn parse_show_filter(args: &[&str]) -> Result<ShowFilter> {
+    let mut filter = ShowFilter::default();
+    let mut rest = args;
+    while let [arg, tail @ ..] = rest {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (*arg, None),
+        };
+        match flag {
+            "--all" if inline.is_none() => {
+                if filter.all {
+                    return Err(usage_err("--all is given twice"));
+                }
+                filter.all = true;
+                rest = tail;
+            }
+            "--runtime" => {
+                let (value, next) = take_option_value(flag, inline, tail)?;
+                if filter.runtime.is_some() {
+                    return Err(usage_err("--runtime is given twice"));
+                }
+                filter.runtime = Some(value.parse::<Runtime>().map_err(usage_err)?);
+                rest = next;
+            }
+            "--host" => {
+                let (value, next) = take_option_value(flag, inline, tail)?;
+                if filter.host.is_some() {
+                    return Err(usage_err("--host is given twice"));
+                }
+                if !is_host(value) {
+                    return Err(usage_err(format!("invalid host {value:?}")));
+                }
+                filter.host = Some(value.to_owned());
+                rest = next;
+            }
+            _ => return Err(usage_err(format!("unexpected argument {arg:?}"))),
+        }
+    }
+    Ok(filter)
+}
+
+fn parse_seat_arg<'a>(args: &[&'a str]) -> Result<Option<&'a str>> {
+    match args {
+        [] => Ok(None),
+        [seat] if is_seat(seat) => Ok(Some(*seat)),
+        [seat] => Err(usage_err(format!("invalid seat {seat:?}"))),
+        _ => Err(usage_err("seats takes at most one SEAT")),
+    }
+}
+
+fn parse_task_arg(args: &[&str]) -> Result<Task> {
+    let [raw] = args else {
+        return Err(usage_err("task needs one issue, REPO#N"));
+    };
+    raw.split_once('#')
+        .filter(|(repo, n)| {
+            is_repo(repo)
+                && !repo.starts_with('-')
+                && !n.is_empty()
+                && !n.starts_with('0')
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+        .and_then(|(repo, n)| {
+            let issue = n.parse::<u64>().ok().filter(|&i| i > 0)?;
+            Some(Task {
+                repo: repo.to_owned(),
+                issue,
+            })
+        })
+        .ok_or_else(|| usage_err(format!("{raw:?} is not a task, expected REPO#N")))
+}
+
+async fn show(hub: &dyn Hub, filter: ShowFilter) -> Result<Done> {
+    let (mut records, mut unreadable) = store::read_all(hub).await?;
     let now = hub.clock().now();
+    let filtered = filter.runtime.is_some() || filter.host.is_some();
+    if let Some(runtime) = filter.runtime {
+        records.retain(|r| r.runtime == runtime);
+        let prefix = format!("{runtime}.");
+        unreadable.retain(|key| key.starts_with(&prefix));
+    }
+    if let Some(host) = &filter.host {
+        records.retain(|r| r.host == *host);
+    }
     let total = records.len();
-    if !all {
+    if !filter.all {
         records.retain(|r| display::stale(r, now).is_none());
     }
     let mut text = if total == 0 {
-        "no usage records\n".to_owned()
+        if filtered {
+            "no matching usage records\n".to_owned()
+        } else {
+            "no usage records\n".to_owned()
+        }
     } else if records.is_empty() {
-        "every usage record is replaced or not seen; `hgl-ai usage show --all` lists them\n"
-            .to_owned()
+        let subject = if filtered {
+            "every matching usage record"
+        } else {
+            "every usage record"
+        };
+        format!("{subject} is replaced or not seen; `hgl-ai usage show --all` lists them\n")
     } else {
         display::table(&records, now)
     };
@@ -83,6 +207,132 @@ async fn show(hub: &dyn Hub, all: bool) -> Result<Done> {
     Ok(Done::new(value, text))
 }
 
+fn seat_doc_matches(name: &str, seat: &str) -> bool {
+    let Ok(token) = key_token(seat) else {
+        return false;
+    };
+    name == format!("{SEAT_PREFIX}control.{token}") || name == format!("{SEAT_PREFIX}{token}")
+}
+
+fn parse_seat_doc(name: &str, value: Value) -> Result<(SeatSummary, Value)> {
+    if !schema::accepts("doc.usage.seat.v1", &value) {
+        bail!("{name} does not match doc.usage.seat.v1");
+    }
+    let summary: SeatSummary = serde_json::from_value(value.clone())?;
+    if !seat_doc_matches(name, &summary.seat) {
+        bail!("{name} holds the record of {}", summary.seat);
+    }
+    Ok((summary, value))
+}
+
+async fn seats(hub: &dyn Hub, named: Option<&str>) -> Result<Done> {
+    let now = hub.clock().now();
+    if let Some(seat) = named {
+        let parts = Seat::Control {
+            name: seat.to_owned(),
+        };
+        let control_key = parts.key().map_err(|e| bad_seat(seat, e))?;
+        let primary = format!("{SEAT_PREFIX}{control_key}");
+        let doc = match hub.doc_get(&primary).await? {
+            Some(doc) => Some((primary, doc)),
+            None => {
+                let token = key_token(seat).map_err(|e| bad_seat(seat, e))?;
+                let fallback = format!("{SEAT_PREFIX}{token}");
+                hub.doc_get(&fallback).await?.map(|doc| (fallback, doc))
+            }
+        };
+        let Some((name, doc)) = doc else {
+            let why = format!("no seat usage record for {seat}");
+            let text = format!("{why}\n");
+            let value = json!({ "seat": seat });
+            return Err(fail_with(why, value, text));
+        };
+        let Ok((summary, raw)) = parse_seat_doc(&name, doc.value) else {
+            let key = name.strip_prefix(SEAT_PREFIX).unwrap_or(&name);
+            let why = format!("{name} cannot be read");
+            let text = format!("{key}: its record cannot be read\n");
+            let value = json!({ "seat": seat, "unreadable": [key] });
+            return Err(fail_with(why, value, text));
+        };
+        let text = display::seats_table(std::slice::from_ref(&summary), now, true);
+        return Ok(Done::new(json!({ "seats": [raw] }), text));
+    }
+
+    let mut found = Vec::new();
+    let mut unreadable = Vec::new();
+    for name in hub.doc_keys(SEAT_PREFIX).await? {
+        let Some(doc) = hub.doc_get(&name).await? else {
+            continue;
+        };
+        match parse_seat_doc(&name, doc.value) {
+            Ok((summary, raw)) => found.push((summary, raw, name)),
+            Err(_) => {
+                let key = name.strip_prefix(SEAT_PREFIX).unwrap_or(&name);
+                unreadable.push(key.to_owned());
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.seat.cmp(&b.0.seat).then_with(|| a.2.cmp(&b.2)));
+    unreadable.sort();
+
+    let summaries: Vec<SeatSummary> = found.iter().map(|(s, _, _)| s.clone()).collect();
+    let items: Vec<Value> = found.into_iter().map(|(_, raw, _)| raw).collect();
+    let mut text = if summaries.is_empty() {
+        "no seat usage records\n".to_owned()
+    } else {
+        display::seats_table(&summaries, now, false)
+    };
+    for key in &unreadable {
+        text.push_str(&format!("{key}: its record cannot be read\n"));
+    }
+    let mut value = json!({ "seats": items });
+    if !unreadable.is_empty() {
+        value["unreadable"] = json!(unreadable);
+    }
+    Ok(Done::new(value, text))
+}
+
+async fn task(hub: &dyn Hub, task: Task) -> Result<Done> {
+    let label = format!("{}#{}", task.repo, task.issue);
+    let name = task.doc_name()?;
+    let Some(doc) = hub.doc_get(&name).await? else {
+        let why = format!("no usage record for task {label}");
+        let text = format!("{why}\n");
+        let value = json!({ "task": task });
+        return Err(fail_with(why, value, text));
+    };
+    let unreadable_err = || {
+        let why = format!("{name} cannot be read");
+        let text = format!("{name}: its record cannot be read\n");
+        let value = json!({ "task": task, "unreadable": [name] });
+        fail_with(why, value, text)
+    };
+    let has_known_shape = doc
+        .value
+        .as_object()
+        .is_some_and(|m| m.contains_key("workers") || m.contains_key("control"));
+    if !has_known_shape {
+        return Err(unreadable_err());
+    }
+    let Ok(usage) = serde_json::from_value::<TaskUsage>(doc.value) else {
+        return Err(unreadable_err());
+    };
+    let statement = match usage.statement(&task) {
+        Ok(Some(statement)) => statement,
+        Ok(None) => {
+            let text = format!("no counted usage for task {label}\n");
+            let value = json!({ "task": task, "cost": null, "workers": [] });
+            return Ok(Done::new(value, text));
+        }
+        Err(_) => return Err(unreadable_err()),
+    };
+    let Ok(view) = serde_json::from_value::<TaskStatementView>(statement.clone()) else {
+        return Err(unreadable_err());
+    };
+    let text = display::task_table(&view);
+    Ok(Done::new(statement, text))
+}
+
 async fn set_label(hub: &dyn Hub, account: &str, raw_label: &str) -> Result<Done> {
     check_account(account)?;
     let label = Some(raw_label.trim()).filter(|l| !l.is_empty());
@@ -104,13 +354,10 @@ async fn forget(hub: &dyn Hub, account: &str) -> Result<Done> {
     check_account(account)?;
     let gone = store::forget_account(hub, account).await?;
     if gone.is_empty() {
-        let text = format!("no usage record of {account}\n");
+        let why = format!("no usage record of {account}");
+        let text = format!("{why}\n");
         let value = json!({ "account": account, "forgotten": [] });
-        return Err(
-            WithValue::new(anyhow!("no usage record of {account}"), value)
-                .text(text)
-                .into(),
-        );
+        return Err(fail_with(why, value, text));
     }
     let text = format!("{account} forgotten: {}\n", gone.join(", "));
     Ok(Done::new(
