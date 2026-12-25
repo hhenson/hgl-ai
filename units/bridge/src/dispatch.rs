@@ -56,16 +56,19 @@ impl Bridge {
         if !sealed && journal.owner(&old.value, Some(old.revision)) != Some(host) {
             return Ok(());
         }
-        seat::check(bus, name, Some(old.revision), &old.value)?;
-        let path = self
-            .opts
-            .data_dir
-            .join("seats")
-            .join(format!("{name}.lock"));
-        let Some(lock) = FileLock::try_exclusive(&path)? else {
+        let locks = &self.bus.bound.locks;
+        let Some(lock) = locks.serve(&self.opts.data_dir, name)? else {
             self.state.retiring_docs.push(key.to_owned());
             return Ok(());
         };
+        // Another bridge of this host can have written it before it let the lock go.
+        let live = bus.hub.doc_get(key).await;
+        let live = live.map_err(|e| seat::Unread::undecoded(key, e))?;
+        if live.is_none_or(|live| live.revision != old.revision) {
+            self.state.retiring_docs.push(key.to_owned());
+            return Ok(());
+        }
+        seat::check(bus, name, Some(old.revision), &old.value)?;
         let prepared = match completion::prepare(bus, &old.value).await {
             Ok(plan) => plan,
             Err(error) => {
@@ -125,7 +128,7 @@ impl Bridge {
     // Keep the lock through replay without making other seats wait for
     // a remote sender. Offer a handoff only when a successor can claim it.
     // A full seat replays without renewing its existing lease.
-    pub(super) async fn retire(&mut self, record: Document, lock: FileLock) -> Result<()> {
+    pub(super) async fn retire(&mut self, record: Document, lock: Serving) -> Result<()> {
         let bus = self.bus.waiting();
         let mut doc = bus.record(&record).await?;
         let events = events::pending(&doc.value)?;
@@ -491,11 +494,7 @@ async fn turn_away(bus: &Bus, cfg: &SeatConfig, d: &Delivery) -> Result<bool> {
 
 impl SeatRt {
     pub async fn take_seat(opts: &Options, bus: &Bus, cfg: SeatConfig) -> Result<Option<Self>> {
-        let path = opts
-            .data_dir
-            .join("seats")
-            .join(format!("{}.lock", cfg.name));
-        let Some(lock) = FileLock::try_exclusive(&path)? else {
+        let Some(lock) = bus.bound.locks.serve(&opts.data_dir, &cfg.name)? else {
             return Ok(None);
         };
         let now = bus.hub.clock().now();

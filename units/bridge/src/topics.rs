@@ -508,7 +508,7 @@ impl SeatRt {
                 seat::read(bus, &mut doc).await?;
                 doc.value.clone()
             };
-            let cut = work::cut(bus, &value, &rules.value).await?;
+            let cut = work::cut(bus, &value, &rules.value, true).await?;
             let at = rules.revision.0;
             let Some(next) = follow(&value, topic, &cfg, at, life, cut.as_ref(), now)? else {
                 return Ok(());
@@ -851,7 +851,8 @@ impl SeatRt {
             return Ok(Taken::Waits);
         };
         let asked = Some((parent.name.as_str(), &parent.value));
-        let begun = work::begin(bus, &doc, &mut job, Some(&msg), state.revision, asked).await?;
+        let rules = state.revision;
+        let begun = work::begin(bus, &doc, &mut job, Some(&msg), rules, asked, &admission).await?;
         drop((held, parent));
         self.settle_claim(bus, &doc).await?;
         match begun {
@@ -939,7 +940,16 @@ impl SeatRt {
                 continue;
             };
             if matches!(
-                work::begin(bus, &doc, &mut job, None, state.revision, None).await?,
+                work::begin(
+                    bus,
+                    &doc,
+                    &mut job,
+                    None,
+                    state.revision,
+                    None,
+                    &Default::default()
+                )
+                .await?,
                 work::Begun::Started
             ) {
                 let control = self.cfg.name.clone();
