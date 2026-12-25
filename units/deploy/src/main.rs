@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use futures::FutureExt as _;
-use hgl_ai_deploy::{Boot, Deploy, Options, command, serve, upgrade};
+use hgl_ai_deploy::{Boot, Deploy, Options, command, serve, status, upgrade};
 use hgl_ai_kit::{
     UtcClock,
     clock::utc_stamp,
@@ -21,15 +21,15 @@ impl Command for Cli {
         env!("CARGO_PKG_VERSION")
     }
     fn run(&self, ctx: &Ctx) -> Result<Done> {
+        if status::is_status_args(&ctx.args) {
+            status::parse_args(&ctx.args[2..])?;
+        }
         let options = Options::load(&ctx.host_file()?)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let value = runtime.block_on(run(options, &ctx.args))?;
-        Ok(Done::new(
-            value.clone(),
-            serde_json::to_string_pretty(&value)?,
-        ))
+        status::format_done(&ctx.args, value)
     }
 }
 
