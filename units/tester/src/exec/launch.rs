@@ -140,13 +140,21 @@ struct StepLog {
     file: std::fs::File,
     remaining: u64,
     incomplete: bool,
+    last_byte: Option<u8>,
 }
 
 impl io::Write for StepLog {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let kept = buf.len().min(self.remaining as usize);
-        self.incomplete |= self.file.write_all(&buf[..kept]).is_err() || kept < buf.len();
-        self.remaining -= kept as u64;
+        if kept > 0 {
+            if self.file.write_all(&buf[..kept]).is_err() {
+                self.incomplete = true;
+            } else {
+                self.last_byte = Some(buf[kept - 1]);
+            }
+            self.remaining -= kept as u64;
+        }
+        self.incomplete |= kept < buf.len();
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -155,6 +163,21 @@ impl io::Write for StepLog {
 }
 
 impl StepLog {
+    /// Append a supervisor diagnostic line directly to the log file, starting on
+    /// a fresh line when child output did not end with one. Bypasses `remaining`
+    /// so a full log budget does not hide why a step was stopped.
+    fn append_line(&mut self, line: &str) {
+        use std::io::Write;
+        let prefix = match self.last_byte {
+            Some(b) if b != b'\n' => "\n",
+            _ => "",
+        };
+        let text = format!("{prefix}{line}\n");
+        if self.file.write_all(text.as_bytes()).is_ok() {
+            self.last_byte = Some(b'\n');
+        }
+    }
+
     fn drain(
         &mut self,
         mut reader: std::process::ChildStdout,
@@ -507,8 +530,10 @@ impl Launch {
             file,
             remaining: self.log_budget,
             incomplete: false,
+            last_byte: None,
         };
         let mut r = self.capped(cmd, spec, &mut output, cancel, r);
+        record_stop_reason(&r, &spec, &mut output);
         r.output_incomplete = output.incomplete;
         r
     }
@@ -937,6 +962,46 @@ fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> 
         None
     };
     Ok(())
+}
+
+/// Diagnostic line appended to a step's log when the tester stops it or cap
+/// cuts it short on a resource limit.
+fn stop_diagnostic(r: &StepRun, spec: &CapSpec) -> Option<String> {
+    let reason = match r.limit {
+        Some("memory") => {
+            let cap = crate::cap::format_size(spec.mem_bytes);
+            format!("reached its {cap} memory cap")
+        }
+        Some("time") => match spec.time {
+            Some(time) => {
+                let limit = crate::cap::format_duration(time);
+                format!("reached its {limit} time limit")
+            }
+            None => "reached its time limit".into(),
+        },
+        Some(other) => format!("reached its {other} limit"),
+        None if r.stopped => "cancelled".into(),
+        None => return None,
+    };
+    let mut details = Vec::new();
+    if r.limit == Some("memory") && let Some(peak) = r.peak {
+        details.push(format!("peak {}", crate::cap::format_size(peak)));
+    }
+    if let Some(exit) = r.exit {
+        details.push(format!("exit {exit}"));
+    }
+    if details.is_empty() {
+        Some(format!("hgl-ai tester: step stopped: {reason}"))
+    } else {
+        let details = details.join(", ");
+        Some(format!("hgl-ai tester: step stopped: {reason} ({details})"))
+    }
+}
+
+fn record_stop_reason(r: &StepRun, spec: &CapSpec, output: &mut StepLog) {
+    if let Some(line) = stop_diagnostic(r, spec) {
+        output.append_line(&line);
+    }
 }
 
 fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result<CapReply> {
@@ -1917,6 +1982,312 @@ mod tests {
                 .get_envs()
                 .next()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn stop_and_limit_reasons_are_appended_to_the_step_log() {
+        use std::io::{Read, Seek, Write};
+        fn run_case(
+            child_out: &[u8],
+            budget: u64,
+            spec: CapSpec,
+            status: i32,
+            cap_json: &str,
+        ) -> (StepRun, String) {
+            let mut output = StepLog {
+                file: tempfile::tempfile().unwrap(),
+                remaining: budget,
+                incomplete: false,
+                last_byte: None,
+            };
+            output.write_all(child_out).unwrap();
+            let mut run = StepRun {
+                cap: Some(spec.mem_bytes),
+                ..StepRun::default()
+            };
+            let reply = cap_output(cap_json.as_bytes(), &mut output).unwrap();
+            apply_reply(&mut run, status, reply).unwrap();
+            record_stop_reason(&run, &spec, &mut output);
+            run.output_incomplete = output.incomplete;
+            output.file.rewind().unwrap();
+            let mut text = String::new();
+            output.file.read_to_string(&mut text).unwrap();
+            (run, text)
+        }
+
+        // Time limit reached after partial output without a trailing newline.
+        let time_spec = CapSpec::new(2 << 30).with_time(Duration::from_secs(1200));
+        let time_json = "{\"cap\":\"result\",\"status\":143,\"command_status\":143,\
+            \"memory_limit\":false,\"time_limit\":true,\"stopped\":false,\"peak_bytes\":67108864}\n";
+        let (run, log) = run_case(
+            b"test suite::slow ... ",
+            PIPED_LOG_BYTES,
+            time_spec,
+            143,
+            time_json,
+        );
+        assert_eq!(run.limit, Some("time"));
+        assert!(!run.stopped);
+        assert_eq!(run.exit, Some(143));
+        assert_eq!(
+            log,
+            "test suite::slow ... \n\
+             hgl-ai tester: step stopped: reached its 20m time limit (exit 143)\n"
+        );
+
+        // Memory limit reached with peak usage recorded.
+        let mem_spec = CapSpec::new(1 << 30);
+        let mem_json = "{\"cap\":\"result\",\"status\":137,\"command_status\":137,\
+            \"memory_limit\":true,\"time_limit\":false,\"stopped\":false,\
+            \"peak_bytes\":1073741824}\n";
+        let (run, log) = run_case(
+            b"running memory test\n",
+            PIPED_LOG_BYTES,
+            mem_spec,
+            137,
+            mem_json,
+        );
+        assert_eq!(run.limit, Some("memory"));
+        assert!(!run.stopped);
+        assert_eq!(run.exit, Some(137));
+        assert_eq!(
+            log,
+            "running memory test\n\
+             hgl-ai tester: step stopped: reached its 1G memory cap (peak 1G, exit 137)\n"
+        );
+
+        // Cancelled while running (cap reports stopped).
+        let stop_json = "{\"cap\":\"result\",\"status\":143,\"command_status\":143,\
+            \"memory_limit\":false,\"time_limit\":false,\"stopped\":true}\n";
+        let (run, log) = run_case(b"running test\n", PIPED_LOG_BYTES, mem_spec, 143, stop_json);
+        assert!(run.stopped);
+        assert_eq!(run.limit, None);
+        assert_eq!(run.exit, Some(143));
+        assert_eq!(
+            log,
+            "running test\n\
+             hgl-ai tester: step stopped: cancelled (exit 143)\n"
+        );
+
+        // Cancelled before launch leaves no leading blank line.
+        let mut output = StepLog {
+            file: tempfile::tempfile().unwrap(),
+            remaining: PIPED_LOG_BYTES,
+            incomplete: false,
+            last_byte: None,
+        };
+        let pre_cancel = StepRun {
+            stopped: true,
+            ..StepRun::default()
+        };
+        record_stop_reason(&pre_cancel, &mem_spec, &mut output);
+        output.file.rewind().unwrap();
+        let mut text = String::new();
+        output.file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hgl-ai tester: step stopped: cancelled\n");
+
+        // Normal exits append nothing.
+        for status in [0, 1] {
+            let ok_json = format!(
+                "{{\"cap\":\"result\",\"status\":{status},\"command_status\":{status},\
+                 \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}}\n"
+            );
+            let (run, log) = run_case(b"done\n", PIPED_LOG_BYTES, mem_spec, status, &ok_json);
+            assert_eq!(run.exit, Some(status));
+            assert_eq!(log, "done\n");
+        }
+
+        // Exhausted log budget still retains the stop diagnostic.
+        let short_spec = CapSpec::new(1 << 30).with_time(Duration::from_secs(10));
+        let (run, log) = run_case(b"abcdef", 4, short_spec, 143, time_json);
+        assert!(run.output_incomplete);
+        assert_eq!(
+            log,
+            "abcd\n\
+             hgl-ai tester: step stopped: reached its 10s time limit (exit 143)\n"
+        );
+    }
+
+    #[test]
+    fn stop_diagnostic_preserves_output_parser_compatibility() {
+        use crate::parse::{Reports, parse};
+        use crate::recipe::ParserKind;
+        use std::io::{Read, Seek, Write};
+
+        let spec = CapSpec::new(2 << 30).with_time(Duration::from_secs(300));
+        let stopped_runs = [
+            StepRun {
+                limit: Some("time"),
+                exit: Some(143),
+                ..StepRun::default()
+            },
+            StepRun {
+                limit: Some("memory"),
+                peak: Some(2 << 30),
+                exit: Some(137),
+                ..StepRun::default()
+            },
+            StepRun {
+                stopped: true,
+                exit: Some(143),
+                ..StepRun::default()
+            },
+        ];
+        let append = |base: &[u8], run: &StepRun| -> Vec<u8> {
+            let mut output = StepLog {
+                file: tempfile::tempfile().unwrap(),
+                remaining: PIPED_LOG_BYTES,
+                incomplete: false,
+                last_byte: None,
+            };
+            output.write_all(base).unwrap();
+            record_stop_reason(run, &spec, &mut output);
+            output.file.rewind().unwrap();
+            let mut bytes = Vec::new();
+            output.file.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        let empty = Reports { files: vec![] };
+
+        for run in &stopped_runs {
+            // Cargo (both with and without a trailing newline).
+            for base in [
+                &b"test a::passes ... ok\ntest a::fails ... FAILED\n"[..],
+                &b"test a::passes ... ok\ntest a::fails ... FAILED"[..],
+            ] {
+                let with_diag = append(base, run);
+                let before = parse(ParserKind::Cargo, base, None, &empty);
+                let after = parse(ParserKind::Cargo, &with_diag, None, &empty);
+                assert_eq!(after, before);
+                assert!(after.errors.is_empty() && after.warnings.is_empty());
+            }
+
+            // CTest keeps test names, outcomes, and messages without spurious errors.
+            let ctest = b"\
+1/2 Test #1: alpha ....................   Passed    0.01 sec
+2/2 Test #2: beta .....................***Failed    0.02 sec
+";
+            let with_diag = append(ctest, run);
+            let before = parse(ParserKind::Ctest, ctest, None, &empty);
+            let after = parse(ParserKind::Ctest, &with_diag, None, &empty);
+            assert_eq!(after.tests.len(), before.tests.len());
+            for (got, want) in after.tests.iter().zip(&before.tests) {
+                assert_eq!(
+                    (&got.name, got.outcome, &got.message),
+                    (&want.name, want.outcome, &want.message)
+                );
+            }
+            assert!(after.errors.is_empty() && after.warnings.is_empty());
+
+            // JUnit and Catch2 (complete inline XML and truncated inline XML).
+            for kind in [ParserKind::Junit, ParserKind::Catch2] {
+                let complete = b"<testsuite><testcase name=\"ok\"/>\
+                    <testcase name=\"bad\"><failure message=\"boom\"/></testcase></testsuite>\n";
+                let with_diag = append(complete, run);
+                let before = parse(kind, complete, None, &empty);
+                let after = parse(kind, &with_diag, None, &empty);
+                assert!(!after.incomplete_xml);
+                assert_eq!(after, before);
+
+                let cut = b"<testsuite><testcase name=\"ok\"/><testcase name=\"cut\"";
+                let with_diag = append(cut, run);
+                let before = parse(kind, cut, None, &empty);
+                let after = parse(kind, &with_diag, None, &empty);
+                assert!(after.incomplete_xml);
+                assert_eq!(after, before);
+            }
+
+            // HglTest, pytest, Lines, Gcc, Clang, and Msvc emit no spurious diagnostics.
+            let hgl = b"passed executable a\nFAILED rejection b\n    detail\n";
+            let with_diag = append(hgl, run);
+            assert_eq!(
+                parse(ParserKind::HglTest, &with_diag, None, &empty),
+                parse(ParserKind::HglTest, hgl, None, &empty)
+            );
+            let pytest = b"=== short test summary info ===\nFAILED a.py::test_x - assert 1 == 2\n";
+            let with_diag = append(pytest, run);
+            assert_eq!(
+                crate::parse::failed_tests(&with_diag, 1),
+                crate::parse::failed_tests(pytest, 1)
+            );
+            for kind in [
+                ParserKind::Lines,
+                ParserKind::Gcc,
+                ParserKind::Clang,
+                ParserKind::Msvc,
+            ] {
+                let with_diag = append(b"step output\n", run);
+                let parsed = parse(kind, &with_diag, None, &empty);
+                assert!(parsed.errors.is_empty(), "{kind:?}: {parsed:?}");
+                assert!(parsed.warnings.is_empty(), "{kind:?}: {parsed:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn run_piped_writes_stop_reason_to_step_log_on_cancel() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        struct Line(std::fs::File);
+        impl Drop for Line {
+            fn drop(&mut self) {
+                let _ = self.0.write_all(b"\n");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let pipe = |name: &str| {
+            let path = root.join(name);
+            let raw = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path in this test's directory.
+            assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+            let mut both = std::fs::OpenOptions::new();
+            both.read(true).write(true).open(path).unwrap()
+        };
+        let (mut begun, end) = (pipe("begun"), pipe("end"));
+        let program = root.join("hold");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nprintf 'partial line'\necho >begun\nread -r line <end\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cmd = packed::command(&root, "./hold", &Default::default()).unwrap();
+        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+        let mut launch = launcher.start("step", &[root.as_path()]).unwrap();
+        launch.packed = true;
+        let log = root.join("step.log");
+        let cancel = Cancel::default();
+        let result = std::thread::scope(|s| {
+            let ended = Line(begun.try_clone().unwrap());
+            let run = s.spawn(|| {
+                let _ended = ended;
+                launch.run_piped(&cmd, CapSpec::new(1 << 30), &log, &cancel)
+            });
+            let _end = Line(end);
+            begun.read_exact(&mut [0]).unwrap();
+            cancel.cancel();
+            run.join().unwrap()
+        });
+        assert!(result.stopped, "{result:?}");
+        assert_eq!(result.exit, Some(143), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "partial line\nhgl-ai tester: step stopped: cancelled (exit 143)\n"
+        );
+
+        let pre_log = root.join("pre.log");
+        let pre_cancel = Cancel::default();
+        pre_cancel.cancel();
+        let mut launch = launcher.start("step", &[root.as_path()]).unwrap();
+        launch.packed = true;
+        let pre = launch.run_piped(&cmd, CapSpec::new(1 << 30), &pre_log, &pre_cancel);
+        assert!(pre.stopped && pre.launched.is_none(), "{pre:?}");
+        assert_eq!(
+            std::fs::read_to_string(&pre_log).unwrap(),
+            "hgl-ai tester: step stopped: cancelled\n"
         );
     }
 }
