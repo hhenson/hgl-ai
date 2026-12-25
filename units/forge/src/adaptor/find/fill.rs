@@ -120,16 +120,26 @@ impl Texts {
     }
 
     /// This label of the repository has another name now, which changes no issue's time.
+    /// What is being read meanwhile is read again by [`Self::refresh`].
     pub fn hear_label(&self, repo: &str, label: &str, now: Time) {
+        if !self.files.contains_key(repo) {
+            return;
+        }
         let on: Vec<u64> = {
-            let held = self.held();
-            let items = held.get(repo).into_iter().flat_map(|h| &h.items);
+            let mut held = self.held();
+            let held = held.entry(repo.to_owned()).or_default();
+            held.renames += 1;
             let has = |e: &Entry| e.labels.iter().any(|l| l.eq_ignore_ascii_case(label));
-            items.filter(|(_, e)| has(e)).map(|(n, _)| *n).collect()
+            let items = held.items.iter().filter(|(_, e)| has(e));
+            items.map(|(n, _)| *n).collect()
         };
         for number in on {
             self.hear(repo, number, now);
         }
+    }
+
+    fn renames(&self, repo: &str) -> u64 {
+        self.held().get(repo).map_or(0, |h| h.renames)
     }
 
     fn take(&self, now: Time) -> Option<Target> {
@@ -310,26 +320,28 @@ impl Texts {
         })
     }
 
-    /// Read an item into the copy. `row`: it is this one, from a list just read.
+    /// Read an item into the copy. `row`: it is this one, from a list just read, with the
+    /// [`Self::renames`] from before that list.
     async fn refresh(
         &self,
         clock: &dyn Clock,
         repo: &ForgejoForge,
         number: u64,
-        row: Option<&Value>,
+        row: Option<(&Value, u64)>,
     ) -> Result<()> {
         let name = &repo.repo;
         let files = self.files.get(name).ok_or_else(|| not_found(name))?;
         let path = format!("{}/issues/{number}", repo.repo_api(name)?);
         let read;
-        let row = match row {
+        let (row, renames) = match row {
             Some(row) => row,
             None => {
+                let renames = self.renames(name);
                 self.pace(clock).await;
                 match repo.get_opt("issue of the copy", &path, MAX_JSON).await? {
                     Some(row) => {
                         read = row;
-                        &read
+                        (&read, renames)
                     }
                     None => {
                         files.remove(number)?;
@@ -371,8 +383,12 @@ impl Texts {
             comments,
         };
         files.keep(&item)?;
-        if let Some(held) = self.held().get_mut(name) {
+        let renamed = self.held().get_mut(name).is_some_and(|held| {
             held.items.insert(number, Arc::new(Entry::new(&item)));
+            held.renames != renames
+        });
+        if renamed {
+            self.hear(name, number, clock.now());
         }
         Ok(())
     }
@@ -413,6 +429,7 @@ impl Texts {
             self.catch_up(clock).await;
             let path = format!("{api}/issues?state=all");
             let what = "issues of the copy";
+            let renames = self.renames(name);
             let (rows, count) = self.page(clock, repo, what, &path, page).await?;
             let fewer = total.replace(count).is_some_and(|t| count < t);
             for row in &rows {
@@ -422,7 +439,7 @@ impl Texts {
                 self.catch_up(clock).await;
                 let row = match self.lacks(name, number, row)? {
                     Lack::Nothing => continue,
-                    Lack::Row => Some(row),
+                    Lack::Row => Some((row, renames)),
                     Lack::Unsure => None,
                 };
                 if let Err(e) = self.refresh(clock, repo, number, row).await {

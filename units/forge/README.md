@@ -1081,8 +1081,10 @@ Version 2 of the request (hgl-ai#4550) has two more forms, and gives the labels:
 The command sets each line of others' text in and prints nothing of it that steers a terminal.
 It connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.
 The bridge must let the role send `req.forge.find` for that, and gives the version. Where that
-is 1, `find` with `--label` or `--without` is an error, since version 1 does not filter by labels.
-Outside a turn a wrong `[forge.find]` or `[forge.write]` of the host file is an error too.
+is 1, which does not filter by labels, `find` with `--label` or `--without` is an error as soon
+as the answer has a row. An answer with none stands: with the filter there is none either.
+Outside a turn an unknown key of `[forge]` in the host file, or a wrong `[forge.find]` or
+`[forge.write]`, is an error too.
 
 - **The copy** is one file for each item, private to the adaptor's user. The folded text is
   also held in memory; a hit's sentence is read from the file. Delete the directory, and it is

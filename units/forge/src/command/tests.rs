@@ -89,11 +89,22 @@ fn a_wrong_host_file_is_told_except_in_a_turn() {
         "[forge.find]\nanswer_wait_s = 0\n",
         "[forge.write]\nlimit_s = 0\n",
         "[forge.find]\nanswer_wait = 7\n",
+        "[forge.wirte]\nlimit_s = 7\n",
         "[forge",
     ] {
         assert!(read(wrong, false).is_err(), "{wrong}");
         assert_eq!(read(wrong, true).unwrap(), (30, 300), "{wrong}");
     }
+}
+
+#[test]
+fn the_keys_of_the_table_are_those_of_the_adaptor() {
+    let refused = toml::from_str::<crate::adaptor::Settings>("nope = 1").err();
+    let refused = refused.unwrap().message().to_owned();
+    // "unknown field `nope`, expected one of `hub`, `url`, ..."
+    let named: Vec<_> = refused.split('`').skip(1).step_by(2).collect();
+    assert_eq!(named[0], "nope", "{refused}");
+    assert_eq!(named[1..], KEYS);
 }
 
 /// What a search by a label says where the answer has this row.

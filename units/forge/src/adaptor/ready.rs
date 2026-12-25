@@ -895,6 +895,8 @@ async fn publish(
             if let Some(own) = known.or(work.pr).filter(|own| *own != pr) {
                 return Err(other_pr(pr, own));
             }
+            // The answer to its creation can have been lost.
+            ingress.changed(name, pr);
         } else if let Some(own) = known {
             return Err(retry(format_args!(
                 "the forge does not show pull request #{own} yet. If it was deleted there, make \
@@ -1065,6 +1067,10 @@ async fn publish(
                     return Err(reason);
                 }
             }
+            // Whatever becomes of this Ready, the forge has the pull request.
+            if let Some(pr) = intent.created {
+                ingress.changed(name, pr);
+            }
             let saved = hub
                 .doc_update(&key, json!(intent), claim)
                 .await
@@ -1099,7 +1105,6 @@ async fn publish(
     let pending = record::key(name, number);
     let guard = ingress.lock(&pending).await;
     ingress.pulls.due(name, number, hub.clock().now());
-    ingress.changed(name, number);
     record::resume(hub, &ingress.docs, &pending)
         .await
         .map_err(unfinished)?;

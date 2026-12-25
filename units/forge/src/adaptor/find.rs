@@ -82,6 +82,8 @@ struct Held {
     loaded: bool,
     seen: Seen,
     items: BTreeMap<u64, Arc<Entry>>,
+    /// How often a label got another name: what was read before one can have the old name.
+    renames: u64,
     mark: Option<Mark>,
     /// The start of a full read of which something is still to be copied.
     listed: Option<Time>,

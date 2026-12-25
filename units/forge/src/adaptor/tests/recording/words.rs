@@ -572,6 +572,9 @@ async fn a_lost_answer_or_a_stop_makes_no_second_comment() {
             rig.forge(|f| f.answers = answers.clone().into());
             rig.decide("e-1", body.clone()).await;
             assert!(rig.owed().is_some());
+            // The comment can be there without an answer, so the copy of the issues looks.
+            let heard = rig.ingress.find.take_heard();
+            assert_eq!(heard, [12, 13].map(|n| ("demo".to_owned(), n)));
             if restart {
                 rig.restart().await;
             } else {

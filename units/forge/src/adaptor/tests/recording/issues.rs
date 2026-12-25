@@ -724,6 +724,37 @@ async fn a_renamed_label_has_what_carries_it_read_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_label_that_is_renamed_while_an_issue_is_read_has_it_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Leaping(Lock::new("2026-12-18T00:00:00Z".parse().unwrap()));
+    let copy: Arc<std::sync::OnceLock<Arc<find::Texts>>> = Arc::default();
+    let heard = copy.clone();
+    let mut forge = Forge::default();
+    forge.item(1, "Open", "passkey", "2026-12-17T10:00:00Z");
+    forge.items.get_mut(&1).unwrap()["labels"] = json!([{"name":"codex"}]);
+    forge.comment(1, 5, "more", "2026-12-17T10:00:00Z");
+    let forge = Lock::new(forge);
+    // The issue came with the old name, and its comments are on their way.
+    let script = Arc::new(Scripted::handler(API, move |req| {
+        let mut forge = forge.lock().unwrap();
+        let page = forge.answer(req.url);
+        let labels = &mut forge.items.get_mut(&1).unwrap()["labels"];
+        if req.url.contains("/issues/1/comments") && labels[0]["name"] == "codex" {
+            *labels = json!([{"name":"Up next"}]);
+            let now = "2026-12-18T00:00:00Z".parse().unwrap();
+            heard.get().unwrap().hear_label("alpha", "codex", now);
+        }
+        Ok(page)
+    }));
+    let texts = Arc::new(texts(&script, dir.path()));
+    assert!(copy.set(texts.clone()).is_ok());
+    texts.once(&clock).await;
+    let body = json!({"words":"passkey"});
+    let found = answered_in(2, &texts, &clock, "operator", body).await;
+    assert_eq!(found.value.unwrap()["issues"][0]["labels"], json!(["Up next"]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn comments_that_arrive_between_two_pages_do_not_hold_a_full_read() {
     let rig = Rig::new();
     for id in 1000..1060 {

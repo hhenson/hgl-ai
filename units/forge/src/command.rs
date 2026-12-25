@@ -16,9 +16,10 @@ use hgl_ai_kit::{
     hub::relay::RELAY_ENV,
     settings,
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     io::{BufRead, Write},
 };
@@ -431,12 +432,42 @@ pub(crate) struct Caller {
     write: WriteFigures,
 }
 
+/// What `[forge]` can have: the fields of the adaptor's `Settings`.
+const KEYS: [&str; 21] = [
+    "hub",
+    "url",
+    "events",
+    "ready",
+    "refused",
+    "secret_file",
+    "token_file",
+    "api_base",
+    "owner",
+    "repositories",
+    "main_branch",
+    "landing_settings",
+    "review_bot",
+    "risk",
+    "read",
+    "tier",
+    "landed",
+    "decided",
+    "write",
+    "receipt",
+    "find",
+];
+
 impl Caller {
     /// In a turn there may be no host file, and nobody there can put a wrong one right: the
     /// defaults hold then. Anywhere else what is wrong with the file is an error.
     fn read(ctx: &Ctx) -> Result<Self> {
         let read = || -> Result<Self> {
-            let Self { find, write } = settings::load_from(&ctx.host_file()?, "forge")?;
+            let file = ctx.host_file()?;
+            let all: BTreeMap<String, IgnoredAny> = settings::load_from(&file, "forge")?;
+            if let Some(key) = all.keys().find(|key| !KEYS.contains(&key.as_str())) {
+                bail!("[forge] of the host file has the unknown key {key:?}");
+            }
+            let Self { find, write } = settings::load_from(&file, "forge")?;
             Ok(Self {
                 find: find.valid()?,
                 write: write.valid()?,
