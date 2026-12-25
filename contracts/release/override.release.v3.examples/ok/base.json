@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "01JFX498400000000000000014",
+    "kind": "req.release.override",
+    "v": 3,
+    "time": "20261225T070000Z",
+    "sender": "operator",
+    "until": "20261225T070500Z"
+  },
+  "body": {
+    "way": "base",
+    "item": {
+      "repo": "example-repo",
+      "head": "89abcdef0123456789abcdef0123456789abcdef",
+      "tag": "v2026.12.13"
+    },
+    "reason": "the tag is at a commit that main never had; its files are those of this landing",
+    "thread": "q-0123abcd"
+  }
+}

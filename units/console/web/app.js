@@ -515,7 +515,7 @@ const powerRow = (r) =>
     cell("last cards", null, r.cards, r.ready ? h("small", { class: "ready" }, "✓ Enough to let it do this by itself") : null));
 
 /** A day of the hub, which is one in UTC. */
-const dayName = (day) => new Date(`${day}T00:00:00Z`).toLocaleDateString([], { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" });
+const dayName = (day) => new Date(`${day}T00:00:00Z`).toLocaleDateString([], { timeZone: "UTC", weekday: "short", day: "numeric", month: "short", year: "numeric" });
 
 const dayRow = (d) =>
   h("tr", { "data-row": d.day },

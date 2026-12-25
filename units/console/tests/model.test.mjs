@@ -863,7 +863,7 @@ test("each row of what wakes the deputy is in words", () => {
   const long = model.deputy(deputyWith({ wakes: { rows: [{ ...rows[2], minutes: 2880 }], gather_minutes: 2880 } }));
   assert.equal(long.gather, 1440);
   assert.match(long.wakes[0].does, /waits up to 1440 min/);
-  assert.deepEqual(wakes.map((w) => w.when), ["", "kind is x or y, and host is h", ""]);
+  assert.deepEqual(wakes.map((w) => w.when), ["", 'kind is "x" or "y", and host is "h"', ""]);
   assert.match(wakes[0].does, /starts nothing/);
   assert.match(wakes[1].does, /Can send the deputy a note for a wake, at most 10 notes a day/);
   assert.match(wakes[2].does, /at most 1 note a day\. Where it sends the note, .*waits up to 9 min.*P1 never waits/);
@@ -886,7 +886,7 @@ test("what each row counted is by day, the newest first, and a row at another st
   assert.deepEqual(days[0].rows.map((r) => [r.event, r.stage, r.when, ...figures(r)]), [
     ["evt.a.b", "count", "", "2", "2", "0"],
     ["evt.a.b", "beside", "", "1", "4", "1"],
-    ["evt.c.d", "instead", "priority is p2 or p3, and type is question", "4", "6", "3"],
+    ["evt.c.d", "instead", 'priority is "p2" or "p3", and type is "question"', "4", "6", "3"],
   ]);
   assert.deepEqual(figures(days[1].rows[0]), ["2", "3", "0"]);
   const keys = days.flatMap((d) => d.rows.map((r) => r.key));
@@ -903,12 +903,26 @@ test("rows counted together are a sum, and a single row beside it has at least i
     ],
   });
   const [count, own, sum] = today.rows;
-  assert.deepEqual([own.sum, own.when, ...figures(own)], [false, "kind is x", "at least 1", "at least 2", "at least 1"]);
+  assert.deepEqual([own.sum, own.when, ...figures(own)], [false, 'kind is "x"', "at least 1", "at least 2", "at least 1"]);
   assert.deepEqual([sum.sum, sum.when, ...figures(sum)], [true, "", "40", "52", "10"]);
   assert.match(sum.note, /counted together.*sum/);
   // Another stage, and another day.
   assert.deepEqual(figures(count), ["3", "3", "0"]);
   assert.deepEqual(figures(before.rows[0]), ["1", "1", "1"]);
+});
+
+test("rows whose values read alike are told apart", () => {
+  const [{ rows }] = countsOf({ 20261224: [
+    wake("evt.a.b", "count", [1, 1, 0], { title: ["Build or release"] }),
+    wake("evt.a.b", "count", [2, 2, 0], { title: ["Build", "release"] }),
+  ] });
+  assert.deepEqual(rows.map((r) => [r.when, r.wakes]).sort(), [['title is "Build or release"', "1"], ['title is "Build" or "release"', "2"]].sort());
+  assert.notEqual(rows[0].key, rows[1].key);
+});
+
+test("the stage instead promises neither a note nor a wait", () => {
+  const [{ rows: [row] }] = countsOf({ 20261224: [wake("evt.a.b", "instead", [3, 3, 0])] });
+  assert.equal(row.means, "can send a note, and your event can wait for the answer");
 });
 
 test("a row kept by its digest is named so", () => {

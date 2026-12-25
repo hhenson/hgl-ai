@@ -1,13 +1,14 @@
 //! v2 hgl-ai/cmd/state.rs Get, hosts and bridge_status. Fleet and task
 //! views read the published documents, so they agree with other readers.
 use super::*;
-use crate::redact::{escape_json, redact, single_line};
+use crate::redact::{escape_json, single_line};
 use crate::tasks::HELD_ASSIGN;
 use anyhow::bail;
 use hgl_ai_kit::{
     Answer, Draft, Reply, State,
     clock::parse_stamp,
     command::{Done, Usage, WithValue},
+    redact::redact,
     way::{SKIP, UNSKIP},
 };
 

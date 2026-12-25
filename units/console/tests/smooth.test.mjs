@@ -536,7 +536,9 @@ test("without a table of powers the cards still show, and the page does not send
   const part = (name) => page.run((n) => document.querySelector(`[data-part="${n}"]`).textContent, name);
   assert.match(await part("powers"), /ask the deputy for it.*each of its last 20 cards unchanged/);
   assert.match(await part("wakes"), /within 5 min are one wake.*one note at most tells of it/);
-  assert.match(await part("counts"), /counted together.*evt\.deploy\.rolled_backcountcounts only250.*kind is stuck_bridgebeside.*at least 2at least 3at least 1.*their sum\.beside.*314410$/);
+  assert.match(await part("counts"), /counted together.*evt\.deploy\.rolled_backcountcounts only250.*kind is "stuck_bridge"beside.*at least 2at least 3at least 1.*their sum\.beside.*314410$/);
+  // The year is in the text: a phone shows no title.
+  assert.match(await part("counts"), /2026/);
   const docs = deputy();
   delete docs["doc.rules.rules"].powers;
   page.say(update(docs));

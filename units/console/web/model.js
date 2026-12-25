@@ -593,11 +593,11 @@ const WAKES = {
   instead: (r) => `${notes(r)} Where it sends the note, an event that goes to you waits up to ${Math.min(r.minutes, MOST_MINUTES)} min for the deputy's message, but one of priority P1 never waits.`,
 };
 
-/** The `when` of a row in words. */
-const where = (when) => Object.entries(when ?? {}).map(([field, values]) => `${field} is ${values.join(" or ")}`).join(", and ");
+/** The `when` of a row in words. Each value is quoted: one can have " or " in it. */
+const where = (when) => Object.entries(when ?? {}).map(([field, values]) => `${field} is ${values.map((v) => JSON.stringify(v)).join(" or ")}`).join(", and ");
 
 /** The stages of a row in words, in their order. */
-const STAGES = { count: "counts only", beside: "a note beside your event", instead: "a note first, while your event waits" };
+const STAGES = { count: "counts only", beside: "can send a note, beside your event", instead: "can send a note, and your event can wait for the answer" };
 
 /** The rows of one day as the notifier counted them. Two values of `when` are its own and no field
  *  of an event: `(rows)`, several rows counted together, and `(row)`, one too long to keep whole. */
@@ -612,7 +612,7 @@ function counted(day, rows) {
     const says = (n) => `${least ? "at least " : ""}${n}`;
     const when = sum || long ? "" : where(r.when);
     return {
-      key: `${day} ${r.event} ${r.stage} ${sum ? "(rows)" : long ? long.join(" ") : when}`,
+      key: `${day} ${r.event} ${r.stage} ${JSON.stringify(r.when ?? {})}`,
       event: r.event, when, sum, stage: r.stage,
       note: sum ? "Several rows counted together: the figures are their sum." : long ? `A row too long to keep whole: ${long.join(" ").slice(0, 19)}…` : "",
       means: STAGES[r.stage] ?? "",

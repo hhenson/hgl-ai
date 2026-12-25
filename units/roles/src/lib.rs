@@ -1,5 +1,6 @@
 //! One turn, including the work left by an interrupted turn.
 use hgl_ai_kit::clock::{Clock, UtcClock, utc_stamp};
+use hgl_ai_kit::redact;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -27,7 +28,6 @@ mod pin;
 mod prepared;
 mod prompt;
 mod record;
-mod redact;
 mod relay;
 mod replies;
 mod review;

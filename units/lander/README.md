@@ -432,8 +432,8 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   told. Then push anew, or use `merge`.
   One that only the public queue, an accepted request or the attempt names is passed over where
   its asker has heard: its landing is stated in a later second than the ask, it was dropped, or a newer ask took its place.
-- **The rest** is kept row by row. If the rows do not fit together, the queue is empty and every
-  ask is lost.
+- **The rest** is kept row by row. A gate whose base is no commit ID is dropped and asked for
+  again. If the rows do not fit together, the queue is empty and every ask is lost.
 - **The record** (`evt.lander.override`, `override.lander.v3`) names in `set_aside` what was at
   fault, what became of the attempt, each lost ask and each dropped part, in at most 64 lines of
   256 characters. The last one says how many are left out and how many are cut, and the plan has
@@ -579,13 +579,52 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   the `main` of each, saved before its request leaves, so a restart repeats none after
   `main` moved. Once that `main` no longer counts, the gate is asked for on the one of now,
   whatever the earlier one answers.
-- **They land in queue order.** An ask whose gate is under way lands before each ask after it.
+- **They land in queue order**, but for a [late one](#a-gate-on-top-of-those-ahead). An ask whose gate is under way lands before each ask after it.
   One of those with its pass waits, and line 1 names the pull request ahead. An ask that lacks
   other evidence, or whose gate the builder does not take, holds up no other. A gate runs once
   the builder has its record: a lost reply or a lower `gates_ahead` costs it no place.
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
-  place. Of two asks for one unit both have a gate, and the landing of the first asks for that
-  of the second again: no gate is on the staged merge of the asks before it yet.
+  place.
+
+### A gate on top of those ahead
+
+With `figures.stack_ahead` above 0, a change that depends on asks ahead of it is gated on the
+`main` that it is to land on (#4864, `src/stack.rs`). With 0, the default, each gate is on `main`
+alone, and of two asks for one unit the landing of the first asks for the gate of the second
+again. **Raise it only once each builder host has a `tree` with #4867**: an older one refuses
+such a base, and the gate is not run.
+
+- **One change depends on another** if the landing of that would void its gate, by the rule above
+  (`voided_by` in `src/past.rs`, the one test of it).
+- **The base** is the `main` of now with those under the ask merged in the order of landing: the
+  ones that it depends on, and the ones that these do. Only an ask that has its pass or lacks
+  its gate alone counts, and none whose request the builder does not take. The build, the `tests.toml`
+  and the platforms are those of the merge with the base. All else is judged on `main`.
+- **A gate is kept** while its base differs from the one of now in no input. So a pass counts once
+  those under it have landed, also as other merges or with other units in between. If one
+  leaves, only the gates on top of it are asked for again. A pass that counts on `main`
+  already lets the ask land. While the gate of an ask before it is under way it cannot land,
+  and is gated on top meanwhile.
+- **A result decides nothing before its base counts on `main`.** A failure can be the fault of one
+  below: the ask waits, line 5 says so, and no later ask is stacked on it. It ends the ask once
+  those below have landed. The same goes for "not run".
+- **A late ask goes on top.** If one that depends on it has an older gate that still counts, it
+  lands after that one, whatever its place in the queue. After a restart the lander reads from Git what each ask
+  changes before it orders them.
+- **A conflict with one below** ends nothing. Line 5 names that one, and the ask waits without a place.
+- **Past the figure** an ask waits without a place too, and line 5 says so. If the figure falls,
+  what is under way goes on, and nothing more is asked for past it.
+- **Not stacked** are `repository`, `kit`, `contracts` and `release`, and any ask above a change
+  of `units/checks`, as the builder judges by the landed one. They
+  are gated on `main` alone. Another ask can stand on a change of `repository`.
+- **The forge keeps the base** as `refs/landing/ahead/<commit>`, which is no branch and never moves.
+  It is pushed first, then saved in `gates`, then the request leaves. It is deleted once no gate names
+  it. A deletion that fails is tried again at the next look. No request leaves before the forge
+  has its base: one that the forge lost is pushed again first.
+- **A fence** keeps an earlier holder of the lease from deleting a base: `refs/landing/ahead-fence`
+  on the forge moves under each new lease before a base is used, and with each deletion in one
+  atomic push. A drop takes a new lease too: requests on a base then wait for the next look. The mark cannot do this, as the receiver takes no other ref with it.
+- **A limit:** `from_build` cannot replay a gate on such a base before the base is on `main`.
 
 **The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
 coordinator asks for it at this visit of the head: its newest `forward` decision with the
@@ -799,6 +838,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.retry_seconds` | 30 | wait after an error |
 | `figures.ask_seconds` | 30 | wait for the builder's reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line. The builder's own limits say what runs |
+| `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |
 | `figures.override_wait_seconds` | 5 | how long an override that merges keeps the lander from other requests and events, below 300 |
@@ -1008,7 +1048,10 @@ merged a newer main than the forge first shows, by whoever moved it.
 
 `ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, also under
 one that then fails, a restart between the gates, the order of the landings, a gate that no
-builder takes, two asks for one unit and the figure `gates_ahead`.
+builder takes, two asks for one unit and the figure `gates_ahead`. `ahead/stack.rs` has the gates
+on top of others: over a restart, a failure, a conflict, one that leaves, one that is late, a
+landing in between, a change of the checks, the figure `stack_ahead`, a base that the forge
+lost or does not let go, a fence that another holder moved, and a drop in the middle of a look.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
