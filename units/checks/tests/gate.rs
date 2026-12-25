@@ -438,6 +438,22 @@ fn a_new_sleep_in_test_code_is_rejected_by_its_rule() {
 }
 
 #[test]
+fn a_new_wall_clock_or_process_in_unit_tests_is_rejected_by_its_rule() {
+    let clock = "#[test]\nfn t() {\n    let _ = std::time::Instant::now();\n}\n";
+    let gate = Gate::new();
+    gate.change(&[(LIB, clock)]);
+    gate.rejects("test-time", LIB);
+    let marked = clock.replace("now();", "now(); // test-time: exception: a fixture");
+    let gate = Gate::new();
+    gate.change(&[(LIB, &marked)]);
+    gate.accepts();
+    let integration = format!("#[cfg(feature = \"integration\")]\n{clock}");
+    let gate = Gate::new();
+    gate.change(&[(LIB, &integration)]);
+    gate.accepts();
+}
+
+#[test]
 fn a_recipe_missing_a_unit_platform_is_rejected_by_the_gate_unless_left_out() {
     let gate = Gate::new();
     let missing = "repo = \"hgl-ai\"\nunit = \"tree\"\n\
