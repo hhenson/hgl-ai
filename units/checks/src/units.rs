@@ -267,9 +267,10 @@ fn release_list(text: &str) -> Result<ReleaseList, String> {
 }
 
 fn platform_left_out(recipe: &Recipe, os: Platform, arch: Arch) -> bool {
-    recipe.left_out.iter().any(|o| {
-        o.what == LeftWhat::Platform && o.platform == Some(os) && o.arch == Some(arch)
-    })
+    recipe
+        .left_out
+        .iter()
+        .any(|o| o.what == LeftWhat::Platform && o.platform == Some(os) && o.arch == Some(arch))
 }
 
 fn target_left_out(recipe: &Recipe, os: Platform, arch: Arch, target: &str) -> bool {
@@ -383,8 +384,10 @@ fn sets_errexit(words: &[&str]) -> bool {
 }
 
 fn is_control_word(word: &str) -> bool {
-    matches!(word, "if" | "then" | "else" | "elif" | "fi" | "for" | "while" | "until")
-        || matches!(word, "do" | "done" | "case" | "esac" | "{" | "}")
+    matches!(
+        word,
+        "if" | "then" | "else" | "elif" | "fi" | "for" | "while" | "until"
+    ) || matches!(word, "do" | "done" | "case" | "esac" | "{" | "}")
 }
 
 fn is_bad_head(word: &str) -> bool {
@@ -721,7 +724,14 @@ pub fn check(input: &Input) -> Result<Report> {
         if let Some(recipe) = recipe {
             recipes.insert(unit, recipe);
         }
-        form(&mut out, head, unit, "tests.toml", "tests", Recipe::parse_tests)?;
+        form(
+            &mut out,
+            head,
+            unit,
+            "tests.toml",
+            "tests",
+            Recipe::parse_tests,
+        )?;
     }
     let release = match head.read(RELEASE_LIST)? {
         None => None,
@@ -1289,7 +1299,10 @@ mod tests {
         assert_eq!(found[0].0, "recipe");
         assert_eq!(found[0].1, "units/tree/recipe.toml");
         let msg = &found[0].2;
-        assert!(msg.contains("linux-arm64") && msg.contains("macos-arm64"), "{found:?}");
+        assert!(
+            msg.contains("linux-arm64") && msg.contains("macos-arm64"),
+            "{found:?}"
+        );
 
         // Recording both missing platforms in `left_out` passes.
         let left_out = format!(
@@ -1482,7 +1495,10 @@ mod tests {
         assert_eq!(found[0].0, "recipe");
         assert_eq!(found[0].1, "units/release/recipe.toml");
         let msg = &found[0].2;
-        assert!(msg.contains("\"tap\"") && msg.contains("macos-arm64"), "{found:?}");
+        assert!(
+            msg.contains("\"tap\"") && msg.contains("macos-arm64"),
+            "{found:?}"
+        );
 
         // Step on the wrong platform or trigger does not cover `tap`.
         for bad in [
