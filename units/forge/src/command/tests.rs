@@ -671,14 +671,7 @@ fn show_tail_and_comments_only_reject_invalid_arguments_as_usage() {
     for args in [
         &["issues", "show", "demo#1", "--tail", "0", "--json"][..],
         &[
-            "issues",
-            "show",
-            "demo#1",
-            "--tail",
-            "1",
-            "--after",
-            "p-1",
-            "--json",
+            "issues", "show", "demo#1", "--tail", "1", "--after", "p-1", "--json",
         ],
     ] {
         let raw: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
