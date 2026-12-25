@@ -157,13 +157,13 @@ struct Open {
 #[derive(Clone, Default)]
 pub(crate) struct Reading {
     kept: Kept,
-    /// The figures in force when the message came.
-    tuning: crate::Tuning,
     state: Arc<Mutex<Current>>,
 }
 
-#[derive(Default)]
 struct Current {
+    /// Documents to ask for at once, as in force when the message came. It is
+    /// here since a reading lies on the stack of each step that holds one.
+    document_reads: usize,
     /// Counts the loads of a journal and the beginnings of a reading.
     step: u64,
     /// The step at which the reading in hand began, once it is used.
@@ -171,6 +171,18 @@ struct Current {
     /// The pool's revision, as this message read or saved it last.
     pool: Option<Revision>,
     once: Arc<Once>,
+}
+
+impl Default for Current {
+    fn default() -> Self {
+        Self {
+            document_reads: crate::Tuning::default().document_reads,
+            step: 0,
+            began: None,
+            pool: None,
+            once: Default::default(),
+        }
+    }
 }
 
 impl Current {
@@ -200,14 +212,16 @@ impl Reading {
     pub(crate) fn new(kept: &Kept, tuning: crate::Tuning) -> Self {
         Self {
             kept: kept.clone(),
-            tuning,
-            ..Self::default()
+            state: Arc::new(Mutex::new(Current {
+                document_reads: tuning.document_reads,
+                ..Current::default()
+            })),
         }
     }
 
     /// Documents to ask for at once.
     pub(super) fn document_reads(&self) -> usize {
-        self.tuning.document_reads
+        lock(&self.state).document_reads
     }
 
     /// The reading in hand, which begins with its first use.
