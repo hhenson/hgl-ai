@@ -320,6 +320,17 @@ impl std::fmt::Display for Pinned {
 
 impl std::error::Error for Pinned {}
 
+/// How a sync stands for a run that waits for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Since {
+    /// Nobody asked for one.
+    Unasked,
+    Open,
+    Passed,
+    /// It tells of its own stop.
+    Stopped,
+}
+
 pub struct Syncer {
     hub: Arc<dyn Hub>,
     list: Arc<List>,
@@ -328,6 +339,7 @@ pub struct Syncer {
     github: Arc<dyn Github>,
     stands: Mutex<BTreeMap<String, Stand>>,
     wake: Notify,
+    ended: Notify,
 }
 
 impl Syncer {
@@ -346,6 +358,7 @@ impl Syncer {
             github,
             stands: Mutex::default(),
             wake: Notify::new(),
+            ended: Notify::new(),
         }
     }
 
@@ -486,6 +499,25 @@ impl Syncer {
         self.figures().serves(repo) && !self.stands().get(repo).is_some_and(passed)
     }
 
+    /// How the sync of `repo` has gone since `since`, when it was asked for.
+    pub fn since(&self, repo: &str, since: Time) -> Since {
+        match self.stands().get(repo) {
+            None => Since::Unasked,
+            Some(Stand { due: Some(_), .. }) => Since::Open,
+            Some(Stand { end, .. }) => match end {
+                Some(End::Synced(at, _)) if *at >= since => Since::Passed,
+                Some(End::Stopped { at, .. }) if *at >= since => Since::Stopped,
+                // It is under way.
+                _ => Since::Open,
+            },
+        }
+    }
+
+    /// Wait until a sync has passed or stopped since the last time.
+    pub async fn ended(&self) {
+        self.ended.notified().await;
+    }
+
     /// Sync a repository, and note how that went.
     async fn try_one(&self, repo: &str, figures: &Figures, tried: &mut BTreeSet<String>) {
         tried.insert(repo.to_owned());
@@ -516,6 +548,7 @@ impl Syncer {
                 tracing::info!(%repo, %commit, "synced");
                 stand.end = Some(End::Synced(now, commit));
                 stand.news.push(News { way, stop: None });
+                self.ended.notify_one();
                 return;
             }
             Err(e) => e,
@@ -561,6 +594,7 @@ impl Syncer {
             reason,
             command,
         });
+        self.ended.notify_one();
     }
 
     /// GitHub's `main` up to the forge's.

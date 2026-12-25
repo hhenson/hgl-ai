@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     cut,
     list::{List, Names},
-    prepare::{IDLE, START, waits_of},
+    prepare::{IDLE, START, on_github, waits_of},
     redact::line,
     run::{self, Doc, Need, ProofState, Run, State, Step, StepState},
     sync::CHECK,
@@ -220,7 +220,7 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
             Some(Stall::new("proof", reason, command).alert(alert))
         }));
     }
-    for step in ["reviews", "blockers"] {
+    for step in ["reviews", "blockers", "rehearsal"] {
         let causes = waits.causes.iter().filter(|cause| cause.step == step);
         let (named, unnamed): (Vec<_>, Vec<_>) = causes.partition(|cause| cause.issue.is_some());
         for cause in named {
@@ -262,10 +262,12 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
         let alert = alert.map(|(cause, of)| Alert::Other { cause, of, kept });
         Stall::new(&note.step, &note.reason, None).alert(alert)
     }));
-    let steps = ["version", "needs", "proof", "reviews", "blockers"];
+    let mut steps = vec!["version", "needs", "proof", "reviews", "blockers"];
+    steps.extend(list.release(&run.repo).map(on_github).unwrap_or_default());
     let later = |step: &Step| !steps.contains(&step.name.as_str());
-    if out.is_empty() && steps.iter().all(|step| run.done(step)) && !run.steps.iter().any(later) {
-        // Until the unit rehearses and publishes, a run comes no further. Only the reviews are
+    let further = run.question.is_some() || run.steps.iter().any(later);
+    if out.is_empty() && steps.iter().all(|step| run.done(step)) && !further {
+        // Until the unit asks and publishes, a run comes no further. Only the reviews are
         // looked at again before hgl-ai#4354. The look that found the last of the three done
         // looked at all three.
         let looked = ["proof", "reviews", "blockers"].iter();
@@ -287,7 +289,7 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
         };
         let what = format!(
             "Every check held at {}, and the unit has not looked at the proofs and the blockers \
-             since. This version does not publish yet (hgl-ai#4353 to hgl-ai#4356). First see \
+             since. This version does not publish yet (hgl-ai#4354 to hgl-ai#4356). First see \
              that they hold now. No build or test run of the proofs was replaced or has failed \
              since.{statuses} No open issue of {repo} has the label `release-blocker`, or the \
              label `bug` and a title that starts with `[P1]`, or with `P1` and no letter or \
@@ -297,10 +299,10 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
         let command = format!("hgl-ai release withdraw {}", run.repo);
         let alert = Alert::Other {
             cause: "not_served".into(),
-            of: "rehearsal".into(),
+            of: "question".into(),
             kept: false,
         };
-        out.push(Stall::new("rehearsal", what, Some(command)).alert(Some(alert)));
+        out.push(Stall::new("question", what, Some(command)).alert(Some(alert)));
     }
     out
 }

@@ -154,6 +154,8 @@ pub struct State<S> {
     pub next: Option<Reply>,
     /// How often a read of this path still answers 404 once there is something.
     pub unseen: BTreeMap<String, usize>,
+    /// Its workflows: the name, the file and the state.
+    pub workflows: Vec<(&'static str, &'static str, &'static str)>,
     /// Whether a push of a commit that `main` has needs the right to workflows too.
     pub guarded: bool,
     /// A token makes a tag whatever its rights are.
@@ -241,6 +243,7 @@ impl<S: Store> GitHub<S> {
             lose: None,
             next: None,
             unseen: BTreeMap::new(),
+            workflows: vec![("Proof", "hgl-ai-proof.yml", "active")],
             guarded: true,
             loose: false,
             another_tree: false,
@@ -528,6 +531,16 @@ impl<S: Store> GitHub<S> {
                     200,
                     json!({ "total_count": runs.len(), "workflow_runs": runs }),
                 )
+            }
+            ("GET", ["actions", "workflows"]) => {
+                let all = self.state().workflows.clone().into_iter();
+                let row = |(name, file, state)| {
+                    json!({
+                        "name": name, "path": format!(".github/workflows/{file}"), "state": state,
+                    })
+                };
+                let all: Vec<_> = all.map(row).collect();
+                answer(200, json!({ "total_count": all.len(), "workflows": all }))
             }
             ("GET", ["actions", "workflows", _]) => {
                 let mut state = self.state();

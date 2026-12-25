@@ -1,11 +1,12 @@
 # Release
 
-Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350) and R5
-(hgl-ai#4352) of the design on hgl-ai#4341: the release list, `status`, `plan`, `prepare`,
-which takes a release through its proofs, reviews and blockers, the request for a review
-(hgl-ai#4639), the client of GitHub, the sync, and the ways past a stop (hgl-ai#4783,
-hgl-ai#4985). The
-service publishes and tags nothing yet, and asks the owner nothing. What it writes is its own documents, issues, and `main` by the sync.
+Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350), R5
+(hgl-ai#4352) and R6 (hgl-ai#4353) of the design on hgl-ai#4341: the release list, `status`,
+`plan`, `prepare`, which takes a release through its proofs, reviews, blockers and rehearsal, the
+request for a review (hgl-ai#4639), the client of GitHub, the sync, and the ways past a stop
+(hgl-ai#4783, hgl-ai#4985). The service publishes and tags nothing yet, and asks the owner
+nothing. What it writes is its own documents, issues, `main` by the sync, and on GitHub the branch
+of a rehearsal, whose workflows it starts.
 
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
   kit's `health` with the checks `list`, `landing` (the revoked bridges), `prepare`, `public`
@@ -215,10 +216,37 @@ Once the needs are there, all three are looked at together, at each event and ev
 - **What cannot be read is not "none".** A label that the repository does not have holds the
   run, and `status` names it.
 
+### The rehearsal on GitHub
+
+Once all three hold, the run goes to GitHub, where it publishes nothing.
+
+| Step | What is done |
+| --- | --- |
+| `sync` | The sync is asked for, unless GitHub's `main` holds the cut. One that went past the cut is as good |
+| `rehearsal` | With `rehearsal = "branch"` in the list: the branch `release/VERSION` is put at the cut, and each workflow of `trigger.workflows` is started on it. The step is done once each has passed there at the cut |
+
+- **From a branch the workflows publish nothing.** Read on 25 December 2026 at the forge's `main`
+  of each repository with `rehearsal = "branch"`, and not tried: each job that publishes, or opens
+  the tap's pull request, asks for a tag. This repository's build also makes public attestations
+  of the archives it built, on a branch too. The unit does not check this: a change to one of
+  these workflows has to keep it. A workflow that needs the tag has its dry run after it
+  (hgl-ai#4355).
+- **The newest run counts,** of that workflow, started by hand on that branch at the cut, whoever
+  started it. One that had failed before the unit first looked does not.
+- **It is started once.** That is written down before, so one whose answer was lost is waited for;
+  if GitHub shows none after `start_wait`, it is started again.
+- **One that fails gets one issue,** by the key `rehearsal:WORKFLOW:REPO:START:N`, and the run
+  waits. Where its failed jobs are run again on GitHub and it passes, the run goes on. Where the
+  issue is closed by a landing after the cut, that is a new cut, proven from the start; with no
+  change, the workflow is started again at the same commit.
+- **One that is not over** after `timeout.REPO` stops the run; `again` waits for as long once more.
+- **A sync that stops** tells of its own stop, and the run waits until one passes.
+- **The branch stays.** A new cut of the same version moves it forward, never back.
+
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
 own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
 its receipts, the issue that asks for its review, from before it is filed, the closing of that
-issue and the last request; `doc.release.asked.REPO.ISSUE`, the row of such an issue; and `doc.release.waits.REPO`, the causes of the run with their issues. The
+issue and the last request; `doc.release.asked.REPO.ISSUE`, the row of such an issue; and `doc.release.waits.REPO`, the causes of the run with their issues, and its rehearsal. The
 start of a run takes away the rows of what is out.
 
 ### Settings
@@ -238,7 +266,7 @@ says why, with every value in force.
 | --- | --- | --- |
 | `serves` | none | The repositories that are prepared: those that v3's lander serves |
 | `every_days.REPO` | the list's | Days between two releases |
-| `timeout.REPO` | the list's | The limit of its workflows. Nothing reads it before hgl-ai#4355 |
+| `timeout.REPO` | the list's | The limit of its workflows, for the rehearsal |
 | `fetch_wait` | `10m` | One Git command, or one read of the forge |
 | `ask_wait` | `1m` | The answer of the forge adaptor, the builder or the coordinator |
 | `retry_every`, `retry_for` | `1m`, `1h` | A step that failed |
@@ -251,6 +279,8 @@ says why, with every value in force.
 | `status_wait` | `3h` | How long a commit status may be missing |
 | `landed_wait` | `15m` | How long the lander has to say what a landing was, and the forge why a blocker is gone |
 | `stop_wait` | `15m` | How long a need, a missing setting or label, or an answer that cannot be read holds a run before the operator is told |
+| `watch_every` | `1m` | A workflow that is under way at GitHub is looked at |
+| `start_wait` | `10m` | How long GitHub may take to show a workflow that was started, before it is started again |
 | `max_issues` | 10 | Issues of one run for what is missing, open at once, at most 1000 |
 | `keep_receipts` | `30d` | A receipt whose pull request has not landed |
 | `max_findings` | 20000 | Characters of a review's findings on the issue, at most 60000 |
@@ -313,7 +343,7 @@ No look, tick or restart repeats it. The notifier's part is not here.
 | `need` | Repository and version or commit | After `stop_wait` | It is there |
 | `setting`, `unread` | The setting, label or read | After `stop_wait` | A look finds it there |
 | `unread` | `run`, `waits` | At once | The run is ended, or it can be read |
-| `not_served` | `rehearsal`; the reason says when every check held, and what to see to before a release by hand | After `stop_wait` | The run is ended, or a later version goes on |
+| `not_served` | `question`; the reason says when every check held, and what to see to before a release by hand | After `stop_wait` | The run is ended, or a later version goes on |
 | `foreign_commit`, `other_tree`, `no_main`, `pin`, `submodule`, `limit`, `wrong` | The commit, the repository, the path, or what was done and the status | When the sync stops | A sync passes, or comes past the check that stopped it |
 
 - **A stop that comes back is new** once the unit has found it gone, also if it looks the same.
@@ -336,8 +366,8 @@ No look, tick or restart repeats it. The notifier's part is not here.
 ## GitHub
 
 `src/github.rs`, with what is below it, alone speaks to GitHub. Whatever is done there is a step on one repository,
-with a token of its own. The service uses `read` and `sync` now; the later pieces use the
-others.
+with a token of its own. The service uses `read`, `sync`, `branch`, `start` and `watch` now; the
+later pieces use the others.
 
 | Step | Rights of its token | For |
 | --- | --- | --- |
@@ -367,7 +397,8 @@ request that `tap` then merges.
   only from the commit where it was seen; a pull request is merged only at the head that was
   checked. A release page under the tag that is a draft, or has another title or commit, is
   refused; its note is not compared. A run of a workflow counts only by the workflow's file:
-  another one at the same commit is not taken for it. So a step that was stopped anywhere can
+  another one at the same commit is not taken for it. The list names a workflow by its `name`, and
+  GitHub's own list says which file that is. So a step that was stopped anywhere can
   be done again.
 
 ### Settings
@@ -436,7 +467,7 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
 | What the run waits for cannot be read | `hgl-ai release withdraw REPO` |
 | A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository; `withdraw` where the list does not send it there |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |
-| A proof failed or its commit status is missing, a landing has no review, a blocker is open; each with its issue | `hgl-ai release override publish REPO COMMIT` |
+| A proof failed or its commit status is missing, a landing has no review, a blocker is open, the rehearsal failed; each with its issue | `hgl-ai release override publish REPO COMMIT` |
 | Every check held, which is as far as this version goes. The proofs and the blockers are not looked at again before hgl-ai#4354, so it says when that was and what to see to first | The owner's own release command (hgl-ai#4340), then `hgl-ai release withdraw REPO` |
 | The run cannot be read | `hgl-ai release withdraw REPO`, or `abandon REPO VERSION` |
 | No run could be started | `hgl-ai release prepare REPO`, once the reason is mended |
