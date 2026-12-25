@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use futures::FutureExt as _;
-use hgl_ai_deploy::{Boot, Deploy, Options, command, serve, upgrade};
+use hgl_ai_deploy::{Boot, Deploy, Options, command, override_ways, serve, status, upgrade};
 use hgl_ai_kit::{
     UtcClock,
     clock::utc_stamp,
@@ -21,15 +21,22 @@ impl Command for Cli {
         env!("CARGO_PKG_VERSION")
     }
     fn run(&self, ctx: &Ctx) -> Result<Done> {
+        let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+        let rest = args.strip_prefix(&["deploy"]).unwrap_or(&args);
+        if ctx.request.is_some() && matches!(rest, ["override", ..]) {
+            return Err(cli::Usage("override takes no --request".into()).into());
+        }
+        if let Some(done) = override_ways(&ctx.args) {
+            return Ok(done);
+        }
+        if status::is_status_args(&ctx.args) {
+            status::parse_args(&ctx.args[2..])?;
+        }
         let options = Options::load(&ctx.host_file()?)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let value = runtime.block_on(run(options, &ctx.args))?;
-        Ok(Done::new(
-            value.clone(),
-            serde_json::to_string_pretty(&value)?,
-        ))
+        runtime.block_on(run(options, &ctx.args))
     }
 }
 
@@ -39,7 +46,7 @@ fn main() -> std::process::ExitCode {
     cli::main(&Cli)
 }
 
-async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
+async fn run(options: Options, args: &[String]) -> Result<Done> {
     let hub =
         Arc::new(NatsHub::connect(&options.hub, &options.credential, Arc::new(UtcClock)).await?);
     match args
@@ -75,7 +82,8 @@ async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
                 }
             };
             if asked {
-                return Ok(serde_json::json!({"stopped": true}));
+                let value = serde_json::json!({"stopped": true});
+                return status::format_done(args, value);
             }
             std::process::exit(upgrade::EXIT_RESTART);
         }
@@ -88,9 +96,79 @@ async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
             serve(hub, &options, &boot).await?;
             std::process::exit(upgrade::EXIT_RESTART);
         }
-        ["deploy", "recover", id, "--reason", reason] => {
-            options.recover(hub.as_ref(), id, reason).await
+        ["deploy", "status", flags @ ..] => {
+            let filter = status::StatusFilter::parse(flags)?;
+            status::query_done(hub.as_ref(), &filter).await
         }
-        _ => command(hub.as_ref(), args).await,
+        ["deploy", "recover", id, "--reason", reason] => {
+            let value = options.recover(hub.as_ref(), id, reason).await?;
+            status::format_done(args, value)
+        }
+        _ => {
+            let value = command(hub.as_ref(), args).await?;
+            status::format_done(args, value)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(args: &[&str], stdin: &str) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = cli::run(&Cli, &args, &mut stdin.as_bytes(), &mut out, &mut err);
+        let out = String::from_utf8(out).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        (code, out, err)
+    }
+
+    #[test]
+    fn deploy_override_runs_offline_without_host_file_or_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        let host = missing.to_str().unwrap();
+
+        let (code, plain, err) = call(&["--host-file", host, "deploy", "override"], "");
+        assert_eq!(code, cli::EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        for way in ["roll", "end", "skip", "unskip"] {
+            assert!(plain.contains(way), "{plain}");
+        }
+
+        let (code, bare, err) = call(&["--host-file", host, "override"], "");
+        assert_eq!(code, cli::EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(bare, plain);
+
+        let expected = serde_json::json!(["roll", "end", "skip", "unskip"]);
+        let json_cases: [&[&str]; 2] = [
+            &["--host-file", host, "deploy", "override", "--json"],
+            &["--host-file", host, "override", "--json"],
+        ];
+        for args in json_cases {
+            let (code, out, err) = call(args, "");
+            assert_eq!(code, cli::EXIT_OK);
+            assert!(err.is_empty(), "{err}");
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed, expected);
+        }
+
+        let want = "override takes no --request";
+        for line in [
+            "deploy override --request -",
+            "override --request -",
+            "deploy override skip msg-1 --reason stuck --request -",
+            "deploy override unskip msg-1 --reason retry --request -",
+            "override skip msg-1 --reason stuck --request -",
+            "override unskip msg-1 --reason retry --request -",
+        ] {
+            let args: Vec<&str> = line.split(' ').collect();
+            let (code, out, err) = call(&args, "{}");
+            assert_eq!(code, cli::EXIT_USAGE, "{line}");
+            assert!(out.is_empty(), "{line}: {out}");
+            assert!(err.contains(want), "{line}: {err}");
+        }
     }
 }

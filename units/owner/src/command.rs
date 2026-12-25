@@ -28,6 +28,7 @@ use crate::{
 const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
                           [--repo REPO] [--issue REPO#N] [--decided] [--limit N]
        hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
+       hgl-ai thread show ID [--tail N | --decisions-only]
        hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
                           [--decided] [--via page|slack|terminal] [--limit N] [--after NEXT]
        hgl-ai thread since [D | --after-file FILE] [--limit N]
@@ -48,6 +49,8 @@ The operator relays the owner's words with answer, say, start, close, accept,
 decline, decide, correct and strike. `show` has the ids of decisions and proposals, and
 with --json those of messages. --shown is the value that the card of a rule showed, null for
 none; it is needed once such a card was shown again.
+`show --tail` leaves out all messages but the newest N, and says how many. --decisions-only gives
+the decisions in the thread's record and nothing else, with those struck or replaced marked.
 `list` has the most urgent first, and --limit keeps the first N of those that match. --repo and
 --issue go by the issue that a thread is linked to, and --decided by a decision in its record
 that is neither struck nor replaced.
@@ -87,7 +90,19 @@ pub enum Cmd {
     /// Words of the terminal, asked too, and kept on this machine until they are recorded.
     Record(Words),
     List(Filter),
-    Show(String),
+    Show {
+        thread: String,
+        part: Part,
+    },
+}
+
+/// How much of a thread `show` gives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Whole,
+    /// All but the messages before the newest so many.
+    Tail(usize),
+    Decisions,
 }
 
 /// Which threads `list` gives: those that match all of it, the most urgent first.
@@ -243,8 +258,7 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
         ["health"] => Ok(Cmd::Health),
         ["override"] => Ok(Cmd::Ways),
         ["override", rest @ ..] => Ok(Cmd::Order(way::parse(rest)?)),
-        ["show", thread] => Ok(Cmd::Show(id(thread)?)),
-        ["show", thread, rest @ ..] => place(id(thread)?, rest),
+        ["show", thread, rest @ ..] => show(id(thread)?, rest),
         ["find", rest @ ..] => find(rest, &Local),
         ["since", rest @ ..] => since(rest),
         ["list", rest @ ..] => list(rest),
@@ -314,14 +328,14 @@ fn list(args: &[&str]) -> Result<Cmd> {
         repo: repo.map(str::to_owned),
         issue: issue.map(str::to_owned),
         decided,
-        limit: limit(&flags)?,
+        limit: count(&flags, "--limit")?,
     }))
 }
 
-/// `--limit`, 1 or more.
-fn limit(flags: &Flags) -> Result<Option<usize>> {
-    match flags.number("--limit")? {
-        Some(0) => Err(usage("--limit 0 is no list")),
+/// The number of the flag `name`, 1 or more.
+fn count(flags: &Flags, name: &str) -> Result<Option<usize>> {
+    match flags.number(name)? {
+        Some(0) => Err(usage(format!("{name} is 1 or more"))),
         n => Ok(n.map(|n| usize::try_from(n).unwrap_or(usize::MAX))),
     }
 }
@@ -543,16 +557,42 @@ fn since(args: &[&str]) -> Result<Cmd> {
         }
         _ => return Err(usage("since takes one time, or --after-file")),
     };
-    let limit = limit(&flags)?;
+    let limit = count(&flags, "--limit")?;
     Ok(Cmd::Since { start, limit })
 }
 
-/// The messages around one of a thread.
-fn place(thread: String, args: &[&str]) -> Result<Cmd> {
-    let flags = Flags::read(args, &["--at", "--before", "--after"])?;
+/// A thread, a part of it, or the messages around one of it.
+fn show(thread: String, args: &[&str]) -> Result<Cmd> {
+    const DECISIONS: &str = "--decisions-only";
+    let (only, args): (Vec<&str>, Vec<&str>) = args.iter().copied().partition(|a| *a == DECISIONS);
+    if only.len() > 1 {
+        return Err(usage(format!("{DECISIONS} is given twice")));
+    }
+    let flags = Flags::read(&args, &["--at", "--before", "--after", "--tail"])?;
     if let [word, ..] = flags.words[..] {
         return Err(usage(format!("unexpected argument {word:?}")));
     }
+    let part = match (count(&flags, "--tail")?, only.is_empty()) {
+        (Some(_), false) => {
+            return Err(usage(format!("--tail and {DECISIONS} do not go together")));
+        }
+        (Some(n), true) => Part::Tail(n),
+        (None, false) => Part::Decisions,
+        (None, true) => Part::Whole,
+    };
+    let around = ["--at", "--before", "--after"];
+    let around = around.into_iter().find(|name| flags.get(name).is_some());
+    match (part, around) {
+        (Part::Whole, Some(_)) => place(thread, &flags),
+        (_, Some(name)) => Err(usage(format!(
+            "{name} does not go with --tail or {DECISIONS}"
+        ))),
+        (part, None) => Ok(Cmd::Show { thread, part }),
+    }
+}
+
+/// The messages around one of a thread.
+fn place(thread: String, flags: &Flags) -> Result<Cmd> {
     let message = flags.get("--at");
     let message = message.ok_or_else(|| usage("--before and --after go with --at MESSAGE"))?;
     let what = format!("show {thread} --at {message}");
@@ -639,12 +679,32 @@ pub async fn read(hub: &dyn Hub, cmd: &Cmd, forge: Option<&str>) -> Result<Done>
             let why = anyhow!("not every thread can be read: {}", bad.join("; "));
             Err(WithValue::new(why, value).text(text).into())
         }
-        Cmd::Show(id) => match store::show_full(hub, id).await? {
-            Some(t) => Ok(Done::new(serde_json::to_value(&t)?, t.render_linked(forge))),
-            None => Err(WithValue::new(anyhow!("no thread {id}"), Value::Null).into()),
+        Cmd::Show { thread, part } => match store::show_full(hub, thread).await? {
+            Some(t) => shown(t, *part, forge),
+            None => Err(WithValue::new(anyhow!("no thread {thread}"), Value::Null).into()),
         },
         _ => Err(anyhow!("not a read")),
     }
+}
+
+/// The part `part` of the thread `t`.
+fn shown(mut t: Thread, part: Part, forge: Option<&str>) -> Result<Done> {
+    let text = match part {
+        Part::Whole => t.render_linked(forge),
+        Part::Tail(n) => {
+            let left_out = t.messages.len().saturating_sub(n);
+            let text = t.render_tail(left_out, forge);
+            t.messages.drain(..left_out);
+            // As in a record without its oldest messages, so `import` refuses it as not whole.
+            t.older += left_out as u64;
+            text
+        }
+        Part::Decisions => {
+            let value = json!({ "thread": t.id, "decisions": t.decisions, "partial": t.partial() });
+            return Ok(Done::new(value, t.render_decisions(forge)));
+        }
+    };
+    Ok(Done::new(serde_json::to_value(&t)?, text))
 }
 
 #[cfg(test)]
@@ -809,6 +869,137 @@ mod tests {
         let first = json!({ "threads": [records[0]], "unreadable": [] });
         assert_eq!(one.value, first);
         assert_eq!(one.text.lines().count(), 1);
+    }
+
+    const C: &str = "c-00000004";
+
+    /// What `show C` gives with `args`, of a thread with `messages` messages and `more`.
+    async fn shown_of(messages: usize, more: Value, args: &[&str]) -> Done {
+        let (bus, _clock) = MemoryHub::scripted();
+        let hub = bus.connect("owner");
+        let messages: Vec<_> = (1..=messages)
+            .map(|n| {
+                json!({ "id": format!("m-{n}"), "sender": "seat-ctl",
+                    "at": format!("20261208T10000{n}Z"), "body": format!("Word {n}.") })
+            })
+            .collect();
+        let [.., t, _] = records();
+        let t = with(with(t, json!({ "messages": messages })), more);
+        let name = format!("{}{C}", store::THREAD);
+        hub.doc_create(&name, t).await.unwrap();
+        let cmd = parse(&[&["show", C], args].concat()).unwrap();
+        let forge = Some("https://forge.example/team");
+        read(&hub, &cmd, forge).await.unwrap()
+    }
+
+    #[test]
+    fn show_reads_which_part_is_asked_for() {
+        for (args, part) in [
+            (&["--tail", "1"][..], Part::Tail(1)),
+            (&[], Part::Whole),
+            (&["--tail", "20"], Part::Tail(20)),
+            (&["--decisions-only"], Part::Decisions),
+        ] {
+            let cmd = parse(&[&["thread", "show", C], args].concat()).unwrap();
+            let thread = C.to_owned();
+            assert_eq!(cmd, Cmd::Show { thread, part }, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn show_refuses_a_bad_part() {
+        for bad in [
+            &["--tail"][..],
+            &["--tail", "0"],
+            &["--tail", "-1"],
+            &["--tail", "1.5"],
+            &["--tail", "ten"],
+            &["--tail", ""],
+            &["--tail", "1", "--tail", "2"],
+            &["--tail", "--decisions-only"],
+            &["--tail", "1", "2"],
+            &["--decisions-only", "--decisions-only"],
+            &["--decisions-only", "yes"],
+            &["--tail", "1", "--decisions-only"],
+            &["--decisions-only", "--tail", "1"],
+            &["--at", "r-1", "--tail", "1"],
+            &["--tail", "1", "--before", "1"],
+            &["--at", "r-1", "--decisions-only"],
+            &["--decisions-only", "--after", "1"],
+        ] {
+            let why = parse(&[&["show", C], bad].concat()).unwrap_err();
+            assert!(why.downcast_ref::<Usage>().is_some(), "{bad:?}: {why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tail_has_the_newest_messages_and_all_else() {
+        let whole = shown_of(3, json!({}), &[]).await;
+        let tail = shown_of(3, json!({}), &["--tail", "2"]).await;
+        let newest = &whole.value["messages"].as_array().unwrap()[1..];
+        let sliced = json!({ "messages": newest, "older": 1 });
+        assert_eq!(tail.value, with(whole.value.clone(), sliced));
+        assert!(!tail.text.contains("Word 1."), "{}", tail.text);
+        let note = "\n(1 earlier message is not shown)\n";
+        assert!(tail.text.contains(note), "{}", tail.text);
+        for kept in [
+            "About c-00000004",
+            "Word 2.",
+            "Word 3.",
+            "Decisions:\n  d-2",
+        ] {
+            assert!(tail.text.contains(kept), "{kept}: {}", tail.text);
+        }
+        // Nothing of the thread is said to be missing or shortened.
+        assert!(!tail.text.contains("Not all of it"), "{}", tail.text);
+        let one = shown_of(3, json!({}), &["--tail", "1"]).await.text;
+        let note = "\n(2 earlier messages are not shown)\n";
+        assert!(one.contains(note), "{one}");
+    }
+
+    #[tokio::test]
+    async fn a_tail_that_leaves_nothing_out_is_the_whole_thread() {
+        for (messages, n) in [(0, "1"), (3, "3"), (3, "18446744073709551615")] {
+            let whole = shown_of(messages, json!({}), &[]).await;
+            let tail = shown_of(messages, json!({}), &["--tail", n]).await;
+            assert_eq!(tail, whole, "{messages} {n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_decisions_are_shown() {
+        let decision = |id: &str| {
+            json!({ "id": id, "at": "20261210T100000Z", "line": "As demo#7 has it.",
+                "by": "owner" })
+        };
+        let struck = with(decision("d-1"), json!({ "struck_at": "20261211T100000Z" }));
+        let decisions = json!([struck, decision("d-2")]);
+        let more = json!({ "decisions": decisions });
+        let done = shown_of(3, more, &["--decisions-only"]).await;
+        let want = json!({ "thread": C, "decisions": decisions, "partial": false });
+        assert_eq!(done.value, want);
+        let link = "[demo#7](https://forge.example/team/demo/issues/7)";
+        let line = format!("10 Dec 10:00, by owner: As {link} has it.");
+        assert_eq!(done.text, format!("d-1, {line} [struck]\nd-2, {line}\n"));
+    }
+
+    #[tokio::test]
+    async fn a_thread_with_no_decisions_says_so() {
+        let done = shown_of(3, json!({ "decisions": [] }), &["--decisions-only"]).await;
+        let want = json!({ "thread": C, "decisions": [], "partial": false });
+        assert_eq!(done.value, want);
+        assert_eq!(done.text, format!("{C} has no recorded decisions\n"));
+    }
+
+    #[tokio::test]
+    async fn a_part_of_no_thread_is_an_error() {
+        let (bus, _clock) = MemoryHub::scripted();
+        let hub = bus.connect("owner");
+        for args in [&["--tail", "1"][..], &["--decisions-only"]] {
+            let cmd = parse(&[&["show", C], args].concat()).unwrap();
+            let why = read(&hub, &cmd, None).await.unwrap_err();
+            assert!(why.to_string().contains("no thread"), "{args:?}: {why}");
+        }
     }
 
     /// A day is the owner's, not UTC's, and `--to` has it whole.

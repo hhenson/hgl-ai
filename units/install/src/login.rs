@@ -1,5 +1,5 @@
 use crate::{
-    client::{Host, Limits, Login, Settings},
+    client::{Host, Limits, Login, Role, Settings},
     files,
     sys::{Cmd, Output, RealSystem, System},
 };
@@ -168,6 +168,12 @@ pub fn install(
     let available = value["login_dir"]["available"]
         .as_bool()
         .context("missing login capability")?;
+    // Such a CLI could keep it in the person's own keychain, over their own sign-in.
+    ensure!(
+        host.role != Role::Single || available,
+        "{runtime} has no login directory of its own on this Mac, so its sign-in could replace \
+         yours. A single-user Mac takes no login of it"
+    );
     for (name, old) in &settings.logins {
         if name == account {
             ensure!(

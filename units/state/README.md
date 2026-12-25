@@ -5,7 +5,7 @@ task transitions. Run the service with `serve` and the kit's `[state.hub]`
 settings. Read the fleet with `hgl-ai status`, a timeline with
 `hgl-ai status REPO#N`, or a document with `hgl-ai state get KEY`.
 The key may omit `doc.state.`. Use `--json` for structured output.
-`hgl-ai state list KIND [--prefix PREFIX]` prints the keys of one kind, one a
+`hgl-ai state list KIND [--prefix PREFIX] [--limit N | --count]` prints the keys of one kind, one a
 line, as `state get` takes them. KIND is `host`, `seat`, `unit`, `task`, `pr`,
 `timeline`, `thread`, `usual` or `day`. PREFIX is the start of what follows the
 kind in the key: `state list pr --prefix hgl-ai.` lists the pull requests of one
@@ -13,6 +13,10 @@ repository. With `--json` it is an array of `key`, `revision` and `value`, which
 can be large for `thread` and `timeline`. Withdrawn documents and expired
 timelines are left out. A document in several parts is listed once, and `parts`
 in its value counts them.
+`--limit N` gives at most N documents of those that are listed, N being one or
+more. `--count` gives only how many there are, and with `--json` an object of
+`kind`, `prefix` (empty without `--prefix`) and `count`. The two do not go
+together.
 `hgl-ai status [--repo REPO] [--state STATE] [--for WAIT] [--limit N]` lists
 only the matching tasks, in priority order: `--repo` by repository, `--state`
 by state such as `WAITING`, `--for` by `state.for` wait cause such as `owner`,

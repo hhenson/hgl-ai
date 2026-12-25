@@ -1,5 +1,5 @@
 //! The coordinator's worker pool. Only dispatch crosses the hub boundary.
-mod accounts;
+pub mod accounts;
 mod again;
 mod allowance;
 mod cap;

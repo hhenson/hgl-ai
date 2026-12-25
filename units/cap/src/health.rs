@@ -72,7 +72,7 @@ pub enum SandboxProbe {
 
 /// Escape control characters and Unicode line separators so displayed paths or errors
 /// cannot forge check lines or inject terminal control sequences.
-fn sanitize(text: &str) -> String {
+pub(crate) fn sanitize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
@@ -419,7 +419,7 @@ fn connect_unix_nonblocking(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_method() -> MethodProbe {
+pub(crate) fn probe_method() -> MethodProbe {
     use std::os::unix::fs::FileTypeExt as _;
     use std::os::unix::net::UnixDatagram;
 
@@ -446,12 +446,12 @@ fn probe_method() -> MethodProbe {
 }
 
 #[cfg(target_os = "macos")]
-fn probe_method() -> MethodProbe {
+pub(crate) fn probe_method() -> MethodProbe {
     MethodProbe::MacOsRlimit
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn probe_method() -> MethodProbe {
+pub(crate) fn probe_method() -> MethodProbe {
     MethodProbe::OtherRlimit
 }
 

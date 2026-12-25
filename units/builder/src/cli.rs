@@ -90,6 +90,9 @@ impl Command for Build {
             }
             return display(value);
         }
+        if cmd == "list" {
+            Filter::parse(args)?;
+        }
         let own_identity = matches!(
             cmd.as_str(),
             "serve" | "shell" | "drain" | "resume" | "handover" | "retire" | "waits"
@@ -138,7 +141,8 @@ hgl-ai build COMMAND
 run --request FILE                     ask for a build
 again BUILD                            ask again for a build that did not run
 status BUILD                           its record, and the command that gets past its state
-list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]
+list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM]
+     [--host HOST] [--purpose PURPOSE] [--limit N]
                                        the builds; with --limit the N newest, newest first
 speed [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--limit N]
                                        times of passed builds; with --limit the N newest
@@ -216,6 +220,16 @@ async fn obey(worker: Worker, mut stops: impl Stream<Item = ()> + Unpin) {
         worker.end_running();
     }
 }
+/// Only the successor holding the service lock consumes a handover.
+async fn clear_handover(h: &dyn Hub, key: &str) -> Result<()> {
+    if let Some(d) = h.doc_get(key).await?
+        && d.value["state"] == "handover"
+    {
+        let active = json!({"state":"active"});
+        h.doc_update(key, active, d.revision).await?;
+    }
+    Ok(())
+}
 /// Serve until the first of `stops`, a handover or a failure, and then until the last
 /// build that runs has ended. While another builder has `builder.lock`, this one is a
 /// standby.
@@ -232,27 +246,26 @@ pub(crate) async fn serve(
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("builder.lock");
     let lock = crate::lock::FileLock::try_lock(&path)?;
+    check_identity(h.as_ref(), &cfg)?;
     let (host, waits) = (cfg.host.clone(), cfg.waits.clone());
-    let (hub, open) = if lock.is_some() {
-        (h.clone(), None)
+    // Before the service starts, which can be given a request to return at once.
+    restore_waits(h.as_ref(), &host, &waits).await?;
+    if lock.is_some() {
+        // Before `up` goes out, so a handover ordered after this start is not consumed.
+        clear_handover(h.as_ref(), &key).await?;
     } else {
-        check_identity(h.as_ref(), &cfg)?;
         tracing::info!("standby: another builder has builder.lock");
-        // Before the service starts, which can be given a request to return at once.
-        restore_waits(h.as_ref(), &host, &waits).await?;
-        let (hub, open) = standby::hub(h.clone(), waits.clone());
-        (hub, Some(open))
-    };
-    let unit = standby::Late::default();
+    }
+    let (hub, open) = standby::hub(h.clone(), waits.clone(), lock.is_some());
+    let unit = standby::Late::new(lock.is_some());
     let start = || {
         Builder::service(hub.clone())
             .boot(boot, Some(&host))
             .start(unit.clone())
     };
-    let mut running = match lock {
-        Some(_) => None,
-        None => Some(start().await?),
-    };
+    // Health is answered during startup too, before the lane reads the working copies
+    // (hgl-ai#5257). Other requests are returned and no event is taken until it finishes.
+    let mut running = Some(start().await?);
     // Nothing of the lane is touched without the lock, not even its connection.
     let clock = h.clock();
     let begun = {
@@ -262,6 +275,8 @@ pub(crate) async fn serve(
                 None => {
                     let lock = standby::lock(path).await?;
                     tracing::info!("the other builder has ended: taking work");
+                    unit.starting();
+                    clear_handover(h.as_ref(), &key).await?;
                     lock
                 }
             };
@@ -277,7 +292,7 @@ pub(crate) async fn serve(
         tokio::select! {
             begun = begin => begun.map(Some),
             () = ended => Ok(None),
-            () = follow_waits(clock.as_ref(), &waits), if open.is_some() => {
+            () = follow_waits(clock.as_ref(), &waits) => {
                 unreachable!("the waits are followed for ever")
             }
             Some(()) = stops.next() => Ok(None),
@@ -302,30 +317,33 @@ pub(crate) async fn serve(
     let (mut resources, mut owning) = (None, None);
     // A start that fails can have builds that run too, so it ends as any other failure.
     let served: Result<()> = async {
-        // Only the successor holding the service lock consumes a handover.
-        if let Some(d) = h.doc_get(&key).await?
-            && d.value["state"] == "handover"
-        {
-            h.doc_update(&key, json!({"state":"active"}), d.revision)
-                .await?;
-        }
         // First, so that no recovered build starts under the host file's figures alone. To
         // the end of the process, so that a change reaches the steps of a handover too.
         resources = Some(worker.follow_resources(h.clone()).await);
-        let ownership = owning.insert(worker.start(h.clone()).await?);
+        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
+        tokio::pin!(requests);
+        let starting = worker.start(h.clone());
+        tokio::pin!(starting);
+        let mut requests_ended = None;
+        let ownership = loop {
+            tokio::select! {
+                ownership = &mut starting => break owning.insert(ownership?),
+                ended = &mut requests, if requests_ended.is_none() => {
+                    // Keep `builder.lock` until outstanding startup work finishes.
+                    worker.close();
+                    requests_ended = Some(ended);
+                }
+            }
+        };
+        if let Some(ended) = requests_ended {
+            return ended;
+        }
         unit.begin(Builder::new(contracts, worker.clone()));
         if !worker.is_closing() {
-            match &open {
-                Some(open) => {
-                    open.send_replace(true);
-                }
-                None => running = Some(start().await?),
-            }
+            open.send_replace(true);
             worker.admit();
         }
         let mut control = h.doc_watch(&key).await?;
-        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
-        tokio::pin!(requests);
         loop {
             tokio::select! {
                 // A stop first: with no service yet, `requests` would start one.
@@ -580,7 +598,8 @@ fn untaken(id: &str, claim: &Value) -> Value {
     }
     row
 }
-const LIST: &str = "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]";
+const LIST: &str = "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] \
+    [--host HOST] [--purpose PURPOSE] [--limit N]";
 /// The builds that `list` is to show.
 #[derive(Debug, Default)]
 struct Filter {
@@ -588,6 +607,8 @@ struct Filter {
     repo: Option<String>,
     status: Option<BuildStatus>,
     platform: Option<Platform>,
+    host: Option<String>,
+    purpose: Option<String>,
     limit: Option<usize>,
 }
 impl Filter {
@@ -606,12 +627,15 @@ impl Filter {
                 continue;
             }
             let flag = arg.as_str();
-            if !matches!(flag, "--repo" | "--status" | "--platform" | "--limit") {
+            if !matches!(
+                flag,
+                "--repo" | "--status" | "--platform" | "--host" | "--purpose" | "--limit"
+            ) {
                 return Err(Usage(format!("unknown option {flag}; {LIST}")));
             }
             let value = args
                 .next()
-                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
                 .ok_or_else(|| Usage(format!("{flag} needs a value; {LIST}")))?;
             let bad = |want: &str| Usage(format!("{flag} {value}: expected {want}"));
             match flag {
@@ -629,6 +653,16 @@ impl Filter {
                         .map_err(|_| bad("linux, macos or windows"))?;
                     once(&mut filter.platform, flag, platform)?;
                 }
+                "--host" => once(&mut filter.host, flag, value.clone())?,
+                "--purpose" => {
+                    if !matches!(
+                        value.as_str(),
+                        "iterate" | "ready" | "gate" | "custom" | "release" | "artifact"
+                    ) {
+                        return Err(bad("iterate, ready, gate, custom, release or artifact"));
+                    }
+                    once(&mut filter.purpose, flag, value.clone())?;
+                }
                 _ => {
                     let limit = value.parse::<usize>().ok().filter(|n| *n > 0);
                     let limit = limit.ok_or_else(|| bad("a whole number from 1"))?;
@@ -644,6 +678,8 @@ impl Filter {
             ("repo", self.repo.as_deref()),
             ("status", self.status.map(BuildStatus::as_str)),
             ("platform", self.platform.map(Platform::as_str)),
+            ("host", self.host.as_deref()),
+            ("purpose", self.purpose.as_deref()),
         ];
         rows.retain(|r| {
             wanted
@@ -969,7 +1005,8 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             for row in rows.iter_mut().filter_map(Value::as_object_mut) {
                 row.remove("files");
             }
-            display(rows.into())
+            let text = crate::render::list(&rows);
+            Ok(Done::new(rows.into(), text))
         }
         "speed" => {
             let filter = SpeedFilter::parse(args)?;
@@ -1336,7 +1373,7 @@ mod tests {
         }
     }
 
-    /// hgl-ai#5379
+    /// hgl-ai#5379, hgl-ai#5506
     #[tokio::test]
     async fn list_shows_the_builds_that_every_filter_wants() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -1345,24 +1382,25 @@ mod tests {
         let op = hub.connect("operator");
         let id = |n: usize| format!("20261218-16000{n}-7a6b5c");
         // Not in the order of their times.
-        for (n, repo, unit, platform, status) in [
-            (3, "demo", "kit", "linux", "fail"),
-            (0, "demo", "kit", "linux", "pass"),
-            (2, "other", "kit", "macos", "not-run"),
-            (1, "demo", "app", "macos", "fail"),
+        for (n, repo, unit, platform, status, host, purpose) in [
+            (3, "demo", "kit", "linux", "fail", "host-a", "gate"),
+            (0, "demo", "kit", "linux", "pass", "host-b", "iterate"),
+            (2, "other", "kit", "macos", "not-run", "host-a", "ready"),
+            (1, "demo", "app", "macos", "fail", "host-b", "gate"),
         ] {
             let row = json!({"id":id(n),"repo":repo,"unit":unit,"platform":platform,
-                "status":status,"files":{"unit.toml":""}});
+                "status":status,"host":host,"purpose":purpose,
+                "started_at":format!("20261218T16000{n}Z"),"files":{"unit.toml":""}});
             let name = format!("doc.builder.build.{}", id(n));
             builder.doc_create(&name, row).await.unwrap();
         }
         // No builder has taken 4 and 5. The claim of 3 has its build.
-        for (n, repo, platform) in [
-            (4, "demo", "linux"),
-            (5, "other", "macos"),
-            (3, "demo", "linux"),
+        for (n, repo, platform, host) in [
+            (4, "demo", "linux", "host-a"),
+            (5, "other", "macos", "host-b"),
+            (3, "demo", "linux", "host-a"),
         ] {
-            let claim = json!({"host":"host-a","asked":{"event":{"body":{
+            let claim = json!({"host":host,"asked":{"event":{"body":{
                 "repo":repo,"unit":"release","platform":platform}}}});
             builder.doc_create(&claim_doc(&id(n)), claim).await.unwrap();
         }
@@ -1383,8 +1421,18 @@ mod tests {
             ("--status queued", &[4, 5]),
             ("--platform macos", &[1, 2, 5]),
             ("--platform windows", &[]),
+            ("--host host-a", &[2, 3, 4]),
+            ("--host host-b", &[0, 1, 5]),
+            ("--host host-c", &[]),
+            ("--purpose gate", &[1, 3]),
+            ("--purpose iterate", &[0]),
+            ("--purpose ready", &[2]),
+            ("--purpose artifact", &[4, 5]),
+            ("--purpose custom", &[]),
             ("--repo demo --status queued", &[4]),
             ("release --platform macos", &[5]),
+            ("--host host-a --purpose gate", &[3]),
+            ("--host host-b --purpose artifact", &[5]),
             ("--repo demo --status fail --platform linux kit", &[3]),
         ] {
             // Without `--limit` the order is the hub's.
@@ -1398,6 +1446,8 @@ mod tests {
             ("--limit 3", &[5, 4, 3]),
             ("--limit 99", &[5, 4, 3, 2, 1, 0]),
             ("kit --limit 2", &[3, 2]),
+            ("--host host-a --limit 2", &[4, 3]),
+            ("--purpose gate --limit 1", &[3]),
             ("--limit 2 --repo demo --platform linux", &[4, 3]),
         ] {
             let want: Vec<_> = want.iter().map(|n| id(*n)).collect();
@@ -1405,7 +1455,112 @@ mod tests {
         }
     }
 
-    /// hgl-ai#5379
+    /// hgl-ai#5506
+    #[tokio::test]
+    async fn list_renders_a_table_without_json_and_preserves_json_array() {
+        let (hub, _, relay) = turn().await;
+        let builder = hub.connect("builder");
+        let run = async |args: &[&str]| {
+            let raw: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let env = relay.env();
+            tokio::task::spawn_blocking(move || {
+                let mut stdin: &[u8] = &[];
+                let mut ctx = hgl_ai_kit::command::parse(&raw, &mut stdin).unwrap();
+                ctx.host_file = Some("no-such-host-file.toml".into());
+                ctx.env = env;
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = hgl_ai_kit::command::run_parsed(
+                    &Build,
+                    &raw,
+                    Ok(ctx),
+                    &mut stdin,
+                    &mut out,
+                    &mut err,
+                );
+                let out = String::from_utf8(out).unwrap();
+                let err = String::from_utf8(err).unwrap();
+                (code, out, err)
+            })
+            .await
+            .unwrap()
+        };
+        let (code, out, err) = run(&["build", "list"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out.trim(), "no matching builds");
+        let (code, out, err) = run(&["build", "list", "--json"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!([]));
+
+        let first = "20261218-160000-7a6b5c";
+        let second = "20261218-160001-7a6b5d";
+        let third = "20261218-160002-7a6b5e";
+        builder
+            .doc_create(
+                &format!("doc.builder.build.{first}"),
+                json!({"v":1,"id":first,"repo":"demo","unit":"builder","purpose":"ready",
+                    "host":"host-a","platform":"linux","arch":"x86_64","executor":"local",
+                    "status":"pass","started_at":"20261218T160000Z","log_dir":"","steps":[],
+                    "files":{"unit.toml":""}}),
+            )
+            .await
+            .unwrap();
+        builder
+            .doc_create(
+                &format!("doc.builder.build.{second}"),
+                json!({"v":1,"id":second,"repo":"hgl-ai","unit":"kit","purpose":"gate",
+                    "host":"host-b","platform":"macos","arch":"aarch64","executor":"local",
+                    "status":"fail","started_at":"20261218T160001Z","log_dir":"","steps":[]}),
+            )
+            .await
+            .unwrap();
+        builder
+            .doc_create(
+                &claim_doc(third),
+                json!({"host":"host-a","asked":{"event":{"body":{
+                    "repo":"demo","unit":"release","platform":"linux"}}}}),
+            )
+            .await
+            .unwrap();
+
+        let (code, out, err) = run(&["build", "list", "--limit", "3"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(!out.trim_start().starts_with('['), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4, "{out}");
+        let host_col = lines[0].find("HOST").unwrap();
+        let purpose_col = lines[0].find("PURPOSE").unwrap();
+        let started_col = lines[0].find("STARTED").unwrap();
+        assert!(lines[1].starts_with(third), "{out}");
+        assert_eq!(&lines[1][started_col..], "-", "{out}");
+        assert!(lines[2].starts_with(second), "{out}");
+        assert_eq!(lines[2].find("host-b"), Some(host_col), "{out}");
+        assert_eq!(lines[2].find("gate"), Some(purpose_col), "{out}");
+        assert!(lines[3].starts_with(first), "{out}");
+        assert_eq!(lines[3].find("ready"), Some(purpose_col), "{out}");
+        assert_eq!(
+            lines[3].find("20261218T160000Z"),
+            Some(started_col),
+            "{out}"
+        );
+
+        let (code, out, err) = run(&["build", "list", "--limit", "3", "--json"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let rows = parsed.as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, [third, second, first]);
+        assert!(rows.iter().all(|r| r["files"].is_null()));
+
+        let (code, out, err) = run(&["build", "list", "--host", "host-z"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out.trim(), "no matching builds");
+        let (code, out, err) = run(&["build", "list", "--host", "host-z", "--json"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!([]));
+    }
+
+    /// hgl-ai#5379, hgl-ai#5506
     #[tokio::test]
     async fn list_refuses_a_bad_filter_as_usage() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -1418,6 +1573,20 @@ mod tests {
             (&["--limit"], "--limit needs a value"),
             (&["--repo", "--status", "fail"], "--repo needs a value"),
             (&["--repo", ""], "--repo needs a value"),
+            (&["--host"], "--host needs a value"),
+            (&["--host", ""], "--host needs a value"),
+            (&["--host", "   "], "--host needs a value"),
+            (&["--host", "--status", "fail"], "--host needs a value"),
+            (&["--host", "a", "--host", "b"], "--host is given twice"),
+            (&["--purpose"], "--purpose needs a value"),
+            (&["--purpose", ""], "--purpose needs a value"),
+            (&["--purpose", "   "], "--purpose needs a value"),
+            (&["--purpose", "--host", "a"], "--purpose needs a value"),
+            (&["--purpose", "bogus"], "--purpose bogus: expected"),
+            (
+                &["--purpose", "gate", "--purpose", "ready"],
+                "--purpose is given twice",
+            ),
             (&["--status", "not_run"], "--status not_run: expected"),
             (&["--platform", "amiga"], "--platform amiga: expected"),
             (&["--repo", "a", "--repo", "a"], "--repo is given twice"),
@@ -1434,8 +1603,13 @@ mod tests {
             (&["--flaky"], "unknown option --flaky"),
             (&["-n", "3"], "unknown option -n"),
         ] {
-            let args: Vec<_> = args.iter().map(|a| a.to_string()).collect();
-            let why = client(&op, "list", &args, None).await.unwrap_err();
+            let owned: Vec<_> = args.iter().map(|a| a.to_string()).collect();
+            let why = client(&op, "list", &owned, None).await.unwrap_err();
+            assert!(why.is::<Usage>(), "{args:?}: {why:#}");
+            assert!(why.to_string().starts_with(want), "{args:?}: {why:#}");
+            let mut full = vec!["list"];
+            full.extend_from_slice(args);
+            let why = command(BTreeMap::new(), &full).await.unwrap_err();
             assert!(why.is::<Usage>(), "{args:?}: {why:#}");
             assert!(why.to_string().starts_with(want), "{args:?}: {why:#}");
         }
@@ -1955,7 +2129,10 @@ mod tests {
                 stored.filter(|s| s.subject == "evt.builder.up").count()
             };
             let used = async {
-                hub.until(|h| ups(h) == 1).await;
+                let sign = "doc.builder.sign.host-a";
+                let mut signs = builder.doc_watch(sign).await.unwrap();
+                signs.next().await.unwrap().unwrap();
+                assert_eq!(ups(&hub), 1);
                 hub.cut("ack:REQ/1", 0);
                 ask().await;
                 let time = async {
@@ -1976,6 +2153,238 @@ mod tests {
             };
             tokio::join!(service, used).0.unwrap();
         }
+    }
+    /// hgl-ai#5257: a tree list that takes 5 minutes on virtual time reports starting
+    /// health at once, takes no work until it ends, and does not fail the start.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_five_minute_tree_list_reports_starting_health_and_takes_work_after() {
+        use hgl_ai_kit::hub::memory::Ev;
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (hub, clock) = hub();
+        hub.only("req.builder.health", &["operator"]);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let [listed_path, release_path] = ["listed", "release"].map(|name| {
+            let path = dir.join(name);
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            assert!(made.unwrap().success());
+            path
+        });
+        // Hold both ends open so a child script never blocks on open if the test ends early.
+        let [_hold_listed, mut release] = [&listed_path, &release_path].map(|path| {
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap()
+        });
+
+        let tree = dir.join("tree");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = list ]; then\n\
+               if mkdir '{}' 2>/dev/null; then\n\
+                 printf 'listed\\n' > '{}'\n\
+                 read -r _ < '{}'\n\
+               fi\n\
+               printf '[]\\n'\n\
+               exit 0\n\
+             fi\n\
+             printf '{{\"error\":\"stub\"}}\\n'\n\
+             exit 1\n",
+            dir.join("listed-once").display(),
+            listed_path.display(),
+            release_path.display(),
+        );
+        std::fs::write(&tree, script).unwrap();
+        std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = host_a(&dir.join("service"));
+        cfg.tree = tree;
+        let builder = Arc::new(hub.connect("builder.host-a"));
+        let sign_doc = "doc.builder.sign.host-a";
+        // Pre-existing queued build on an active host must not start until `tree list` ends.
+        let queued_id = "20261218-163500-4c2a18";
+        let queued_doc = format!("doc.builder.build.{queued_id}");
+        let queued_row = json!({
+            "v": 1,
+            "id": queued_id,
+            "repo": "demo",
+            "unit": "demo",
+            "purpose": "artifact",
+            "host": "host-a",
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "executor": "local",
+            "status": "queued",
+            "head": "1".repeat(40),
+            "started_at": "20261218T163500Z",
+            "log_dir": "",
+            "steps": [],
+            "asked": {
+                "request": {
+                    "env": {"id": "ask-queued"},
+                    "body": {
+                        "id": queued_id,
+                        "repo": "demo",
+                        "unit": "demo",
+                        "purpose": "artifact",
+                        "head": "1".repeat(40),
+                    },
+                },
+            },
+        });
+        builder.doc_create(&queued_doc, queued_row).await.unwrap();
+        let operator = hub.connect("operator");
+        let (stop, stops) = futures::channel::mpsc::unbounded();
+        let mut served = std::pin::pin!(serve(builder.clone(), cfg, stops));
+
+        let listed = tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            let mut file = std::io::BufReader::new(std::fs::File::open(listed_path).unwrap());
+            file.read_line(&mut line).unwrap();
+            line
+        });
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            line = listed => assert_eq!(line.unwrap(), "listed\n"),
+        }
+
+        let health = async || {
+            let draft = Draft::new("req.builder.health", json!({})).host("host-a");
+            let guard = std::time::Duration::from_secs(10);
+            let until = operator.clock().now() + chrono::Duration::seconds(90);
+            let asked = operator.request(draft, until);
+            // test-sleeps: exception: hang guard around health reply while tree list blocks in spawn_blocking
+            let answer = tokio::time::timeout(guard, asked)
+                .await
+                .expect("builder gave no health report while tree list was blocked")
+                .unwrap();
+            let Answer::Reply(reply) = answer else {
+                panic!("builder gave no health report within 90s");
+            };
+            let (_, reply) = Reply::of(&reply.body).unwrap();
+            assert_eq!(reply.state, State::Done, "{reply:?}");
+            reply.value.unwrap()
+        };
+        let is_starting = |report: &Value| {
+            let checks = report["checks"].as_array().unwrap();
+            assert!(checks.iter().all(|c| c["level"] == "ok"), "{report}");
+            let starting =
+                |c: &Value| c["name"] == "starting" && c["detail"] == "reads the working copies";
+            checks.iter().any(starting)
+        };
+
+        // Health is reported before `tree list` ends; no sign is written and queued work waits.
+        let report = tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            report = health() => report,
+        };
+        assert!(is_starting(&report), "{report}");
+        assert!(builder.doc_get(sign_doc).await.unwrap().is_none());
+        let queued = builder.doc_get(&queued_doc).await.unwrap().unwrap();
+        assert_eq!(queued.value["status"], "queued", "{}", queued.value);
+
+        // Work sent while `tree list` runs is returned and not admitted.
+        let build_id = "20261218-163500-4c2a19";
+        let build_doc = format!("doc.builder.build.{build_id}");
+        let until = operator.clock().now() + chrono::Duration::minutes(10);
+        let ask = Draft::new(
+            "req.builder.run",
+            json!({
+                "id": build_id,
+                "repo": "demo",
+                "head": "1".repeat(40),
+                "purpose": "artifact",
+                "unit": "demo",
+                "cold": true,
+                "measurement": false,
+                "platform": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+            }),
+        )
+        .v(2)
+        .host("host-a");
+        let asker = operator.clone();
+        let asked = tokio::spawn(async move { asker.request(ask, until).await });
+        let sent = |h: &hgl_ai_kit::hub::memory::MemoryHub| {
+            let mut stored = h.stored().into_iter();
+            stored.find(|s| s.decode().is_ok_and(|m| m.env.kind == "req.builder.run"))
+        };
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            () = hub.until(|h| sent(h).is_some()) => {}
+        }
+        let place = sent(&hub).unwrap().place;
+        let wait = std::time::Duration::from_secs(2);
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            () = hub.until(|h| h.events(&place).len() == 1) => {}
+        }
+        assert_eq!(hub.events(&place), [Ev::Nak(wait)]);
+        assert!(builder.doc_get(&build_doc).await.unwrap().is_none());
+
+        // Five virtual minutes pass while `tree list` is still running: start does not fail,
+        // health still reports starting, queued work still waits, and new work is returned.
+        clock.advance(chrono::Duration::minutes(5));
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            () = hub.until(|h| h.events(&place).len() == 2) => {}
+        }
+        assert_eq!(hub.events(&place), [Ev::Nak(wait), Ev::Nak(wait)]);
+        assert!(builder.doc_get(&build_doc).await.unwrap().is_none());
+        assert!(builder.doc_get(sign_doc).await.unwrap().is_none());
+        let queued = builder.doc_get(&queued_doc).await.unwrap().unwrap();
+        assert_eq!(queued.value["status"], "queued", "{}", queued.value);
+        let report = tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            report = health() => report,
+        };
+        assert!(is_starting(&report), "{report}");
+
+        // Once `tree list` finishes, health switches to `executor`, queued work starts, and
+        // incoming work is accepted.
+        let mut signs = builder.doc_watch(sign_doc).await.unwrap();
+        let mut watch = builder.doc_watch(&queued_doc).await.unwrap();
+        release.write_all(b"go\n").unwrap();
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            sign = signs.next() => { sign.unwrap().unwrap(); }
+        }
+        let report = tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            report = health() => report,
+        };
+        assert!(!is_starting(&report), "{report}");
+        let checks = report["checks"].as_array().unwrap();
+        let is_executor =
+            |c: &Value| c["name"] == "executor" && c["level"] == "ok" && c["detail"] == "host-a";
+        assert!(checks.iter().any(is_executor), "{report}");
+        let started =
+            async { while watch.next().await.unwrap().unwrap().value["status"] == "queued" {} };
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            () = started => {}
+        }
+
+        clock.advance(chrono::Duration::seconds(2));
+        let answer = tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            answer = asked => answer.unwrap().unwrap(),
+        };
+        let Answer::Reply(reply) = answer else {
+            panic!("expected reply after startup: {answer:?}");
+        };
+        let (_, reply) = Reply::of(&reply.body).unwrap();
+        assert_eq!(reply.state, State::Accepted, "{reply:?}");
+        assert_eq!(reply.value, Some(json!({"id": build_id})));
+        assert!(builder.doc_get(&build_doc).await.unwrap().is_some());
+
+        stop.unbounded_send(()).unwrap();
+        served.await.unwrap();
     }
     #[tokio::test(start_paused = true)]
     async fn only_the_service_user_can_write_local_controls() {

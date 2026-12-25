@@ -759,6 +759,7 @@ pub(super) fn run(
         id: turn,
         job: job.id.clone(),
         delivery: None,
+        more: Vec::new(),
         topic: None,
         claims: None,
         login,

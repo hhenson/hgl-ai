@@ -40,6 +40,11 @@ impl command::Command for Usage {
             ["override", rest @ ..] => Some(way::parse(rest)?),
             _ => None,
         };
+        let parsed = if serve || order.is_some() {
+            None
+        } else {
+            Some(hgl_ai_usage::command::parse(&ctx.args)?)
+        };
         let path = ctx.host_file()?;
         // The hub takes an override from the operator alone, so it goes with the caller's
         // own `[hub]`. All else is the unit's, with `[usage.hub]`.
@@ -71,6 +76,9 @@ impl command::Command for Usage {
                         .join()
                         .await?;
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
+                }
+                if let Some(parsed) = parsed {
+                    return parsed.run(&hub).await;
                 }
                 hgl_ai_usage::command::run(&hub, &ctx.args).await
             })
