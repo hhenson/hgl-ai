@@ -445,8 +445,9 @@ task has less to find out again.
    provider's prompt cache serves them again in every session. A layer changes only by a
    new version.
 2. **A narrower layer adds to a wider one and may not contradict it.** A conflict is not
-   settled in silence. The role that meets one opens an issue against the narrower layer,
-   and until it is mended the record decides.
+   settled in silence. The role that meets one reports it, and until the narrower layer is
+   mended the record decides. A worker reports it in the `layer` lines of its handoff,
+   since it can open an issue in its task's repository only. Any other role opens an issue.
 3. **A topic has its own context.** A new topic starts from the base. A return to a
    topic continues that topic's session. So topics that are worked side by side neither
    mix nor lose state. For a worker the topic is its task. A control seat is given the
@@ -525,7 +526,7 @@ for each topic. That saves tokens and changes nothing else.
 # Core
 
 - Search the earlier rulings before you ask the owner. [WRK-1]
-- A unit test uses virtual time and starts no process. [WRK-12, hgl-ai#305]
+- A unit test uses virtual time and starts no process. [WRK-11, hgl-ai#305]
 
 ## Glossary
 

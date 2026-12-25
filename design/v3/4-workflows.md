@@ -1190,7 +1190,8 @@ sequenceDiagram
   changes only by version, so the provider's prompt cache serves it again.
 - **A layer is no record.** The decision stays in its issue or its ruling, and the line
   names it. Where a layer and the record disagree, the record decides, and the role
-  that meets the conflict opens an issue against the layer.
+  that meets the conflict reports it ([page 2](2-architecture.md#context-in-layers),
+  point 2).
 - A ruling that changes is followed by a change to the lines that name it, by the same
   road.
 
