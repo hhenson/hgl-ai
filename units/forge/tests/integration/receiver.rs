@@ -2307,9 +2307,10 @@ fn holds_database(forge: &Forge) -> Child {
     let mut writer = forge.spawn("holds_database", &mut cmd);
     let ask = writer.stdin.as_mut().unwrap();
     ask.write_all(b"BEGIN IMMEDIATE;\n.print held\n").unwrap();
+    let pid = writer.id();
     let said = read_line_guarded(
         writer.stdout.as_mut().unwrap(),
-        writer.id(),
+        pid,
         "holds_database waiting for BEGIN IMMEDIATE",
         &forge.stall(),
     );
