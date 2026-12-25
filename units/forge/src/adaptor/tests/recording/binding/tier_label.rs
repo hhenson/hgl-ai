@@ -142,6 +142,14 @@ async fn a_pull_request_without_a_tier_gets_the_computed_one_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_copy_of_the_issues_reads_the_label_too() {
+    let rig = Rig::bound().await;
+    rig.ingress.find.take_heard();
+    rig.told(5, HEAD, 2).await;
+    assert_eq!(rig.ingress.find.take_heard(), [("demo".to_owned(), 40)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_tier_as_high_or_higher_stays_and_a_lower_one_is_raised() {
     for (there, writes) in [
         (&["tier-3"][..], &[][..]),
