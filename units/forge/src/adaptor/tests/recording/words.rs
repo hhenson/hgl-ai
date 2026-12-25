@@ -1,5 +1,5 @@
 //! Each decision and each answer of the owner is on its issue (#3968).
-use super::binding::skip::fault::FailReads;
+use super::binding::skip::fault::{FailReads, Late};
 use super::*;
 use crate::http::{Method, Reply};
 use hgl_ai_kit::{About, Answer, Clock, Draft, Handled, Level, Message, Place, Running};
@@ -946,43 +946,61 @@ async fn a_skip_ends_one_whose_last_place_cannot_be_read() {
     running.stop().await.unwrap();
 }
 
+/// The decision `blocked`, of the rules' issue demo#30, is skipped. Its correction `e-2` to
+/// demo#13 found no comment of it, and then could not read its own document.
+async fn skipped_and_corrected() -> (Rig, Arc<FailReads>, Running) {
+    let mut rig = Rig::new();
+    let faults = rig.faulty();
+    rig.bus.only("req.forge.*", &["operator"]);
+    let mut running = serve(&rig.ingress).await;
+    rig.rule(30).await;
+    let first = draft(decisions::DECIDED, "blocked", decision("dec-1"), None);
+    rig.bus.connect("owner").publish(first).await.unwrap();
+    running.wait(|s| s.handled.len() == 1).await;
+    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.go();
+    rig.idle().await;
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    rig.later().await;
+    assert_eq!((rig.all(), rig.owed()), (0, None));
+    rig.stop();
+    rig.events = 900;
+    let given = json!({"what":"corrected","issue":"demo#13"});
+    let given = with(decision("dec-1"), given);
+    let given = rig.message(draft(decisions::DECIDED, "e-2", given, None));
+    let done = decisions::handle(&rig.ingress, rig.ingress.hub.as_ref(), &given).await;
+    assert_eq!(done, Handled::Done);
+    let recorded = format!("doc.forge.recorded.{}", crate::fact::digest(&"e-2"));
+    faults.reads.lock().unwrap().push_back(recorded);
+    rig.go();
+    rig.idle().await;
+    assert!(faults.reads.lock().unwrap().is_empty());
+    (rig, faults, running)
+}
+
+/// The unskip saves the place of the decision, and the adaptor does not know that.
+async fn unskip_with_a_lost_answer(rig: &Rig, faults: &FailReads) {
+    let place = place_of("dec-1");
+    faults.creations.lock().unwrap().push_back(place.clone());
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    assert!(faults.creations.lock().unwrap().is_empty());
+    assert!(rig.ingress.hub.doc_get(&place).await.unwrap().is_some());
+}
+
+/// The correction is on both issues, and before `e-3` on demo#30.
+fn in_order(rig: &Rig) {
+    let texts = rig.at(30);
+    assert_eq!((texts.len(), rig.at(13).len(), rig.owed()), (3, 1, None));
+    has(&texts[1], &["Correction", "`dec-1`"]);
+    has(&texts[2], &["`dec-3`"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unskip_holds_its_issue_for_a_correction_that_waits() {
     for lost in [false, true] {
-        let mut rig = Rig::new();
-        let faults = rig.faulty();
-        rig.bus.only("req.forge.*", &["operator"]);
-        let mut running = serve(&rig.ingress).await;
-        rig.rule(30).await;
-        let first = draft(decisions::DECIDED, "blocked", decision("dec-1"), None);
-        rig.bus.connect("owner").publish(first).await.unwrap();
-        running.wait(|s| s.handled.len() == 1).await;
-        rig.forge(|f| f.answers = [Some(503)].into());
-        rig.go();
-        rig.idle().await;
-        assert_eq!(ask(&rig.bus, "skip").await, "done");
-        rig.later().await;
-        assert_eq!((rig.all(), rig.owed()), (0, None));
-        // The correction finds no comment of its decision, and then its document fails.
-        rig.stop();
-        rig.events = 900;
-        let given = json!({"what":"corrected","issue":"demo#13"});
-        let given = with(decision("dec-1"), given);
-        let given = rig.message(draft(decisions::DECIDED, "e-2", given, None));
-        let done = decisions::handle(&rig.ingress, rig.ingress.hub.as_ref(), &given).await;
-        assert_eq!(done, Handled::Done);
-        let recorded = format!("doc.forge.recorded.{}", crate::fact::digest(&"e-2"));
-        faults.reads.lock().unwrap().push_back(recorded);
-        rig.go();
-        rig.idle().await;
-        assert!(faults.reads.lock().unwrap().is_empty());
-        // Its place is saved in both cases. In one the adaptor does not know that.
+        let (mut rig, faults, running) = skipped_and_corrected().await;
         if lost {
-            let place = place_of("dec-1");
-            faults.creations.lock().unwrap().push_back(place.clone());
-            assert_eq!(ask(&rig.bus, "unskip").await, "refused");
-            assert!(faults.creations.lock().unwrap().is_empty());
-            assert!(faults.doc_get(&place).await.unwrap().is_some());
+            unskip_with_a_lost_answer(&rig, &faults).await;
         } else {
             assert_eq!(ask(&rig.bus, "unskip").await, "done");
         }
@@ -991,16 +1009,39 @@ async fn an_unskip_holds_its_issue_for_a_correction_that_waits() {
             .await;
         assert_eq!(rig.all(), 1);
         rig.later().await;
-        let texts = rig.at(30);
-        assert_eq!((texts.len(), rig.at(13).len(), rig.owed()), (3, 1, None));
-        has(&texts[1], &["Correction", "`dec-1`"]);
-        has(&texts[2], &["`dec-3`"]);
+        in_order(&rig);
         if lost {
             assert_eq!(ask(&rig.bus, "unskip").await, "done");
             assert_eq!(rig.all(), 4);
         }
         running.stop().await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_read_of_the_place_does_not_free_the_issue_of_an_unskip() {
+    let (mut rig, faults, running) = skipped_and_corrected().await;
+    // The correction's next try reads that there is no place, and hears it only later.
+    let late = Arc::new(Late::default());
+    *faults.late.lock().unwrap() = Some((place_of("dec-1"), late.clone()));
+    let wait = DecidedFigures::default().retry_s.into();
+    rig.clock.advance(chrono::Duration::seconds(wait));
+    late.read.notified().await;
+    unskip_with_a_lost_answer(&rig, &faults).await;
+    let next = with(decision("dec-3"), json!({"issue":"demo#30"}));
+    let next = rig.message(draft(decisions::DECIDED, "e-3", next, None));
+    let done = decisions::handle(&rig.ingress, rig.ingress.hub.as_ref(), &next).await;
+    assert_eq!(done, Handled::Done);
+    // It fails before its issues are fixed.
+    rig.forge(|f| f.gone = 13);
+    late.give.notify_one();
+    rig.idle().await;
+    assert_eq!((rig.at(30).len(), rig.all()), (1, 1));
+    has(&rig.owed().unwrap(), &["event e-2", "1 more"]);
+    rig.forge(|f| f.gone = 0);
+    rig.later().await;
+    in_order(&rig);
+    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

@@ -291,6 +291,10 @@ struct Open {
     to: BTreeSet<Issue>,
     /// Those that have it.
     has: BTreeSet<Issue>,
+    /// Those that an earlier one of its decision was about to be written on. It can go there
+    /// too until its own issues are fixed. Apart from `to`, which a try can set from an old
+    /// read of the place.
+    reserved: BTreeSet<Issue>,
     /// It states no issue, and the rules' one is not fixed yet.
     unstated: bool,
     /// Where its decision has its last comment is not read yet: that issue gets one too.
@@ -345,6 +349,7 @@ impl Decisions {
             doc: doc_name(&entry.id),
             to,
             has: BTreeSet::new(),
+            reserved: BTreeSet::new(),
             unstated: entry.stated.is_none() && item.to.is_empty(),
             unplaced: entry.decision.is_some() && item.to.is_empty(),
             decision: entry.decision.clone(),
@@ -372,7 +377,10 @@ impl Decisions {
     /// no issue. One that is not known to go elsewhere only can go to any.
     fn behind(&self, key: &str, issue: &Issue, rule: Option<&Issue>) -> bool {
         self.after(key, |open| {
-            open.unplaced || open.to.contains(issue) || open.unstated && rule == Some(issue)
+            open.unplaced
+                || open.to.contains(issue)
+                || open.reserved.contains(issue)
+                || open.unstated && rule == Some(issue)
         })
     }
 
@@ -385,14 +393,14 @@ impl Decisions {
         self.wake(key, now);
     }
 
-    /// The last comment of this decision is on this issue now, or may be soon. Its events after `key` go
-    /// there too, and no other may pass them there before they are tried.
+    /// The last comment of this decision may be on this issue from now on. Its events after
+    /// `key` can go there too, and no other may pass them there before their issues are fixed.
     fn moved(&self, key: &str, decision: &str, on: &Issue) {
         let mut open = self.open.lock().unwrap();
         let later = open.iter_mut().filter(|(other, _)| other.as_str() > key);
         for (_, open) in later.filter(|(_, open)| open.decision.as_deref() == Some(decision)) {
             if !open.has.contains(on) {
-                open.to.insert(on.clone());
+                open.reserved.insert(on.clone());
             }
         }
     }
@@ -738,6 +746,9 @@ async fn record(
         decisions.change(key, |open| {
             let left = to.iter().filter(|issue| !open.has.contains(*issue));
             open.to = left.cloned().collect();
+            if fixed {
+                open.reserved.clear();
+            }
         });
         let same = |open: &Open| open.decision.is_some() && open.decision == entry.decision;
         if decisions.after(key, same) {
@@ -774,7 +785,11 @@ async fn record(
         doc.value = value;
     }
     if let Some(key) = key {
-        decisions.change(key, |open| open.unstated = false);
+        // Its issues are fixed now, so it goes to no other.
+        decisions.change(key, |open| {
+            open.unstated = false;
+            open.reserved.clear();
+        });
     }
     let thread = if entry.is_decision() {
         &entry.body["thread"]
@@ -799,8 +814,8 @@ async fn record(
     let own = item.key(&entry.id);
     for (issue, lacks) in free {
         // Before the first write: a newer one must not pass while its answer is awaited, or
-        // after it is lost. A later event of the decision reads the place anew at its next
-        // try, and holds then what it goes to.
+        // after it is lost. No event is saved while an unskip runs, and one that is saved
+        // while the worker writes is not tried before the worker is done.
         if !noted && let Some(decision) = &entry.decision {
             decisions.moved(&own, decision, issue);
         }
@@ -826,8 +841,6 @@ async fn record(
                     Some(doc) => hub.doc_update(&name, json!(now), doc.revision).await,
                     None => hub.doc_create(&name, json!(now)).await,
                 };
-                // Again, whatever the answer: a try in between can have read the old place.
-                decisions.moved(&own, decision, issue);
                 saved.map_err(away)?;
             }
             noted = true;

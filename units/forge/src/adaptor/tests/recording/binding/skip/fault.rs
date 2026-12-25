@@ -12,6 +12,13 @@ use std::{
 };
 use tokio::sync::Notify;
 
+/// A read whose answer is late: what it read is old once it is given.
+#[derive(Default)]
+pub(in super::super::super) struct Late {
+    pub read: Notify,
+    pub give: Notify,
+}
+
 pub(in super::super::super) struct FailReads {
     pub hub: Arc<dyn Hub>,
     pub invalid: Option<&'static str>,
@@ -20,6 +27,8 @@ pub(in super::super::super) struct FailReads {
     pub answers: Mutex<VecDeque<(String, bool)>>,
     /// The documents whose next creation is done, and its answer lost.
     pub creations: Mutex<VecDeque<String>>,
+    /// The document whose next read is late.
+    pub late: Mutex<Option<(String, Arc<Late>)>>,
     pub failed: Notify,
 }
 
@@ -31,6 +40,7 @@ impl FailReads {
             reads: Default::default(),
             answers: Default::default(),
             creations: Default::default(),
+            late: Default::default(),
             failed: Default::default(),
         }
     }
@@ -122,7 +132,16 @@ impl Hub for FailReads {
                 reason: "one failed document read".into(),
             });
         }
-        self.hub.doc_get(name).await
+        let doc = self.hub.doc_get(name).await;
+        let late = {
+            let mut late = self.late.lock().unwrap();
+            late.take_if(|(next, _)| next.as_str() == name)
+        };
+        if let Some((_, late)) = late {
+            late.read.notify_one();
+            late.give.notified().await;
+        }
+        doc
     }
 
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
