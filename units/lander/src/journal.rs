@@ -1171,6 +1171,31 @@ impl Journal {
         self.save(kept).await
     }
 
+    /// Like [Self::ask_gates], promoting any matching `pending` row on the same `main` to
+    /// live in place so a request claimed before a timeout keeps its original dispatch order.
+    pub async fn promote_gates(&mut self, gates: Vec<AskedOn>) -> Result<()> {
+        let mut kept = self.kept.clone();
+        for new in gates {
+            let of = |old: &AskedOn| old.is_of(&new.request, &new.unit, &new.platform);
+            if kept.gates.iter().filter(|old| of(old)).eq([&new]) {
+                continue;
+            }
+            let pos = kept
+                .gates
+                .iter()
+                .position(|old| of(old) && old.pending && old.main == new.main && !new.pending);
+            kept.gates.retain(|old| !of(old));
+            match pos {
+                Some(at) => kept.gates.insert(at.min(kept.gates.len()), new),
+                None => kept.gates.push(new),
+            }
+        }
+        if kept.gates == self.kept.gates {
+            return Ok(());
+        }
+        self.save(kept).await
+    }
+
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
         let past = self.past(msg).await?;
         let mut kept = self.kept.clone();

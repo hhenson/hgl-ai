@@ -239,6 +239,7 @@ pub fn asked_on(
         platform,
         main,
         on,
+        pending: false,
     })
 }
 
@@ -256,6 +257,9 @@ pub struct Gate<'a> {
     pub asked: &'a Asked,
     /// The gates on earlier `main`s. `None`: only one on the staged main counts.
     pub past: Option<&'a Past<'a>>,
+    /// Pre-fetched recorded build IDs for `ask`'s `asked_at` stamp (shared across targets
+    /// of a wide ask so the builder bucket is not scanned per target or for ordinary gates).
+    pub recorded: Option<&'a BTreeSet<String>>,
 }
 
 pub enum State {
@@ -514,11 +518,15 @@ impl Gate<'_> {
                 not_run.any(|b| b["id"] == id) || built.any(|b| b["id"] == id)
             };
             let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
-            if sent.is_none() && !has_event(&id) && !recorded(hub, &id).await? && !no_more_retries {
-                let recorded_ids = recorded_for(hub, self.ask).await?;
+            if let Some(recorded_ids) = self.recorded
+                && sent.is_none()
+                && !has_event(&id)
+                && !recorded(hub, &id).await?
+                && !no_more_retries
+            {
                 let found = find_recorded_retry(
                     hub,
-                    &recorded_ids,
+                    recorded_ids,
                     self.ask,
                     main,
                     (self.unit, platform),
@@ -638,8 +646,13 @@ fn request_digest(
     format!("{:x}", Sha256::digest(key))
 }
 
+/// The `YYYYMMDD-HHMMSS` prefix of build IDs for `ask`.
+pub(crate) fn ask_stamp(ask: &LandAsk) -> String {
+    ask.asked_at.format("%Y%m%d-%H%M%S").to_string()
+}
+
 fn build_id_of(ask: &LandAsk, digest: &str) -> String {
-    format!("{}-{}", ask.asked_at.format("%Y%m%d-%H%M%S"), &digest[..6])
+    format!("{}-{}", ask_stamp(ask), &digest[..6])
 }
 
 /// Stable prefix in `req.builder.run`'s envelope `id` binding every attempt and retry of
@@ -652,7 +665,7 @@ fn ask_tag(ask: &LandAsk, visit_after: u64) -> String {
 /// Build IDs recorded on the hub with `ask`'s `asked_at` timestamp prefix.
 pub(crate) async fn recorded_for(hub: &dyn Hub, ask: &LandAsk) -> Result<BTreeSet<String>> {
     let stem = format!("{BUILD}.");
-    let prefix = format!("{stem}{}-", ask.asked_at.format("%Y%m%d-%H%M%S"));
+    let prefix = format!("{stem}{}-", ask_stamp(ask));
     let keys = hub.doc_keys(&prefix).await?;
     Ok(keys
         .into_iter()
@@ -679,10 +692,13 @@ async fn is_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
     }
 }
 
+const LEGACY_RETRY_CHAIN: usize = 1024;
+
 /// Find a recorded non-replaced build of `(ask, main, unit, platform)` from a retry request
-/// whose earlier attempt was late or refused and left no build record. Matches the recorded
-/// request identity (`gate-<ask_tag>-...` in `asked.request.env.id`) directly with no retry
-/// count cap.
+/// whose earlier attempt was late or refused and left no build record. First matches the
+/// recorded request identity (`gate-<ask_tag>-...` in `asked.request.env.id`) with no retry
+/// count cap; falls back to the pre-upgrade `gate-<digest>` retry chain for in-flight
+/// builds recorded before an upgrade.
 async fn find_recorded_retry(
     hub: &dyn Hub,
     recorded_ids: &BTreeSet<String>,
@@ -691,6 +707,9 @@ async fn find_recorded_retry(
     (unit, platform): (&str, &str),
     (visit_after, skip): (u64, &BTreeSet<String>),
 ) -> Result<Option<(String, Draft)>> {
+    if recorded_ids.is_empty() {
+        return Ok(None);
+    }
     let req_prefix = format!("gate-{}-", ask_tag(ask, visit_after));
     for id in recorded_ids {
         if skip.contains(id) {
@@ -722,6 +741,53 @@ async fn find_recorded_retry(
             .id(req_id)
             .about(ask.about());
         return Ok(Some((id.clone(), draft)));
+    }
+    // Compatibility fallback for in-flight retries recorded with pre-upgrade `gate-<digest>`.
+    let mut after = String::new();
+    let mut walked = BTreeSet::new();
+    for _ in 0..LEGACY_RETRY_CHAIN {
+        let digest = request_digest(ask, main, unit, platform, &after, visit_after);
+        let id = build_id_of(ask, &digest);
+        if !walked.insert(id.clone()) {
+            break;
+        }
+        if !skip.contains(&id)
+            && recorded_ids.contains(&id)
+            && let Some(doc) = hub.doc_get(&format!("{BUILD}.{id}")).await?
+            && !doc_replaced(hub, &doc.value).await?
+        {
+            let req = &doc.value["asked"]["request"];
+            let legacy_id = format!("gate-{}", &digest[..24]);
+            let env_id = req["env"]["id"].as_str();
+            if env_id.is_none_or(|found| found == legacy_id) {
+                let body = match req["body"].is_object() {
+                    true => req["body"].clone(),
+                    false => {
+                        let (os, arch) = platform.split_once('-').context("invalid platform")?;
+                        let arch = if arch == "arm64" { "aarch64" } else { arch };
+                        json!({
+                            "id":id,
+                            "repo":ask.repo,
+                            "head":ask.head,
+                            "base":main,
+                            "issue":ask.pr,
+                            "full":unit != REPOSITORY,
+                            "requester":"lander",
+                            "purpose":"gate",
+                            "unit":unit,
+                            "platform":os,
+                            "arch":arch
+                        })
+                    }
+                };
+                let draft = Draft::new("req.builder.run", body)
+                    .v(2)
+                    .id(legacy_id)
+                    .about(ask.about());
+                return Ok(Some((id, draft)));
+            }
+        }
+        after = id;
     }
     Ok(None)
 }
@@ -1135,6 +1201,7 @@ mod tests {
                 after: visit,
                 asked: &Asked::new(),
                 past: None,
+                recorded: None,
             }
             .request(&staged(main).main, platform, after)
             .unwrap()
@@ -1195,6 +1262,7 @@ mod tests {
                 after,
                 asked: &Asked::new(),
                 past: None,
+                recorded: None,
             };
             gate.earlier(&platform)
         };
@@ -1238,6 +1306,7 @@ mod tests {
                 after: 0,
                 asked,
                 past: None,
+                recorded: None,
             };
             gate.state(&hub, "linux-x86_64").await
         };
@@ -1315,6 +1384,7 @@ mod tests {
                 after: 0,
                 asked: &asked,
                 past: None,
+                recorded: None,
             };
             let State::Open(first) = gate.state(&hub.connect("lander"), "linux-x86_64").await?
             else {

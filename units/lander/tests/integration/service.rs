@@ -170,6 +170,9 @@ pub(super) enum Work {
     LateThenLost(&'static str),
     /// Requests for this unit receive no reply and record no build; other units pass.
     SilentUnit(&'static str),
+    /// Holds this unit's requests (no reply, no record yet) until another unit's request
+    /// arrives, then finishes recording the held builds as queued after answering the other.
+    DelayedRecord(&'static str),
     /// Passes all but this target. Its build is recorded, no reply about it can be read,
     /// and it has no verdict. `true`: the build passes.
     Lost(&'static str, bool),
@@ -477,6 +480,7 @@ async fn play_gate(
 ) -> Result<()> {
     let mut requests = builder.requests("builder").await?;
     let mut waiting = Vec::new();
+    let mut delayed: Vec<Message> = Vec::new();
     while let Some(delivery) = requests.next().await {
         let delivery = delivery?;
         let m = delivery.message.clone().unwrap();
@@ -488,6 +492,18 @@ async fn play_gate(
         if matches!(work, Work::SilentUnit(unit) if m.body["unit"] == unit) {
             delivery.ack().await?;
             continue;
+        }
+        if matches!(work, Work::DelayedRecord(unit) if m.body["unit"] == unit) {
+            let id = m.body["id"].as_str().unwrap().to_owned();
+            let known = builder
+                .doc_get(&format!("doc.builder.build.{id}"))
+                .await?
+                .is_some();
+            if !known {
+                delayed.push(m);
+                delivery.ack().await?;
+                continue;
+            }
         }
         let refusal = match work {
             Work::Refused => Some("no builder of the platform"),
@@ -523,7 +539,8 @@ async fn play_gate(
             | Work::LateAndSlow(_, unit)
             | Work::Lost(unit, _)
             | Work::LateAndLost(unit)
-            | Work::LateThenLost(unit) => m.body["unit"] == unit,
+            | Work::LateThenLost(unit)
+            | Work::DelayedRecord(unit) => m.body["unit"] == unit,
             _ => false,
         };
         // As the builder does, before its answer.
@@ -537,7 +554,8 @@ async fn play_gate(
             Work::Slow(_)
             | Work::LateAndSlow(..)
             | Work::LateAndLost(_)
-            | Work::LateThenLost(_) => slow,
+            | Work::LateThenLost(_)
+            | Work::DelayedRecord(_) => slow,
             Work::Lost(_, built) => slow && !built,
             Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
             Work::LinuxAsX86 => m.body["platform"] != "linux",
@@ -567,6 +585,14 @@ async fn play_gate(
         }
         for (m, id, tree) in waiting.drain(..) {
             answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
+        }
+        for held in delayed.drain(..) {
+            let id = held.body["id"].as_str().unwrap().to_owned();
+            let key = format!("doc.builder.build.{id}");
+            if builder.doc_get(&key).await?.is_none() {
+                let queued = json!({"id":id,"status":"queued","asked":{"request":held.to_json()}});
+                builder.doc_create(&key, queued).await?;
+            }
         }
     }
     Ok(())

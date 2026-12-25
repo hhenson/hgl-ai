@@ -1280,3 +1280,203 @@ async fn silent_unrecorded_wide_gate_does_not_block_later_ordinary_ask() -> Resu
     run.running.stop().await?;
     Ok(())
 }
+
+/// Restarting across an upgrade from pre-upgrade `gate-<digest>` request IDs recovers both
+/// retried `contracts` builds awaiting tests even after `wide.hours` closes, keeping #35
+/// ahead of #34 without resending the original IDs.
+#[tokio::test]
+async fn legacy_retried_contracts_gate_recovers_after_upgrade_past_hours() -> Result<()> {
+    let files = ["units/demo/src/a", "contracts/a.json"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let late = "evt.forge.review";
+    let at = "20261218T020000Z";
+    let work = Work::LateThenBuilt("contracts");
+    let (run, facts) = start_wide(at, work, &files, wide, late).await?;
+    let lease = 3 * RETRY;
+    run.fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
+    ))?;
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    let head_35 = run.fleet.on("refs/pull/35/head").await?;
+    contract_read_for(&run.fleet, trigger, 35, 13, &head_35).await?;
+
+    let point = format!("put:{KEY}");
+    let stop_before_save = async {
+        loop {
+            let put = run.hub.gate(&point);
+            put.reached().await;
+            if stated(&run.hub, "evt.builder.built").len() >= 2 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            put.open();
+        }
+    };
+    tokio::select! {
+        biased;
+        ended = stop_before_save => ended?,
+        ended = run.until(|hub| !landings(hub).is_empty()) => ended?,
+    }
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    assert!(saved["gates"].is_null(), "{saved}");
+    assert_eq!(gates_of(&run.hub, 35), 4);
+
+    // Rewrite both recorded retry docs to the pre-upgrade `gate-<digest>` envelope ID format.
+    let builder = run.fleet.hub("builder");
+    for key in builder.doc_keys("doc.builder.build.").await? {
+        let doc = builder.doc_get(&key).await?.unwrap();
+        let mut value = doc.value;
+        let id = value["asked"]["request"]["env"]["id"].as_str().unwrap();
+        let rest = id.strip_prefix("gate-").unwrap();
+        let digest24 = rest.split_once('-').unwrap().1;
+        let legacy = json!(format!("gate-{digest24}"));
+        value["asked"]["request"]["env"]["id"] = legacy;
+        builder.doc_update(&key, value, doc.revision).await?;
+    }
+
+    let missing: Vec<_> = facts.into_iter().filter(|m| m.env.kind == late).collect();
+    run.fleet.publish(&missing).await?;
+    run.fleet.clock.set(stamp("20261218T073000Z"));
+    let run = run.restarted().await?;
+    let waiting_34 = |hub: &MemoryHub| {
+        told(hub, 34).iter().any(|m| {
+            row(m, 5).1.contains("passed on top of #35") || row(m, 1).1.contains("#35 is ahead")
+        })
+    };
+    let testing_35 = |hub: &MemoryHub| {
+        told(hub, 35)
+            .iter()
+            .any(|m| row(m, 5).1.contains("tests of "))
+    };
+    run.until(|hub| waiting_34(hub) && testing_35(hub)).await?;
+    assert!(landings(&run.hub).is_empty());
+    assert_eq!(gates_of(&run.hub, 35), 4);
+
+    let main = run.fleet.rig.staged.main.clone();
+    let built: std::collections::BTreeSet<String> = stated(&run.hub, "evt.builder.built")
+        .into_iter()
+        .filter_map(|m| m.body["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let retries: Vec<_> = stated(&run.hub, GATE)
+        .into_iter()
+        .filter(|m| seen.insert(m.env.id.clone()))
+        .filter(|m| {
+            m.body["issue"] == 35
+                && m.body["unit"] == "contracts"
+                && m.body["base"] == json!(main)
+                && m.body["id"].as_str().is_some_and(|id| built.contains(id))
+        })
+        .collect();
+    assert_eq!(retries.len(), 2);
+    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+    let (b, t) = (builder.as_ref(), tester.as_ref());
+    for m in &retries {
+        let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+        let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
+        answer_gate(b, t, Work::Pass, m, id, &tree).await?;
+    }
+    run.until(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [35, 34]);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// With `stack_ahead > 0`, #34's `contracts` requests are held in builder admission past the
+/// reply deadline (no build record yet when #35 `release` dispatches), and finish recording
+/// right after #35 is answered. #34's `pending` rows promote in place ahead of #35 and clear
+/// the stale `untaken` marker so #35 does not land first and void #34's running gate.
+#[tokio::test]
+async fn delayed_admission_for_contracts_gate_keeps_order_ahead_of_release() -> Result<()> {
+    let release_files = [
+        (
+            "units/release/unit.toml",
+            "name='release'\nplatforms=['linux-x86_64']\n",
+        ),
+        ("units/release/recipe.toml", TESTS),
+        ("units/release/tests.toml", TESTS),
+        ("units/release/release.toml", "[[release]]\nrepo='demo'\n"),
+    ];
+    let rig = rig_with(&release_files, &[("contracts/a.json", "2\n")]).await?;
+    let clock = ScriptedClock::new(stamp("20261218T020000Z"));
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let units = format!(
+        "{}[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n",
+        waived_rows()
+    );
+    let work = Work::DelayedRecord("contracts");
+    let fleet = Fleet::of(connect, clock, work, rig, &units).await?;
+    install_checks(&fleet)?;
+    fleet.wide("at_once=1\nhours='01:00-07:00'")?;
+    let lease = 3 * RETRY;
+    fleet.figures(&format!(
+        "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
+         gates_ahead=6\nstack_ahead=3"
+    ))?;
+
+    let s = &fleet.rig.staged;
+    let ws = &fleet.rig.primary;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let head_35 = with_text(ws, &s.main, "units/release/src/a", "35\n").await?;
+    ws.run_checked(&["update-ref", "refs/pull/35/head", &head_35], None, None)
+        .await?;
+    fleet
+        .publish(&for_other(&facts, &s.head, &head_35, 1))
+        .await?;
+    let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
+    ask_35.about.as_mut().unwrap().issue = Some(13);
+
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    for ask in [fleet.landing(), ask_35] {
+        let reply = fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    }
+    let run = Run {
+        fleet,
+        hub,
+        idle,
+        lander,
+        running,
+    };
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
+
+    let held_35 = |hub: &MemoryHub| {
+        told(hub, 35)
+            .iter()
+            .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
+    };
+    run.until(held_35).await?;
+    assert!(landings(&run.hub).is_empty());
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    let saved_gates = saved["gates"].as_array().unwrap();
+    let pos_34 = saved_gates
+        .iter()
+        .position(|row| row["request"] == "land-34")
+        .unwrap();
+    let pos_35 = saved_gates
+        .iter()
+        .position(|row| row["request"] == "land-35")
+        .unwrap();
+    assert!(pos_34 < pos_35, "{saved_gates:?}");
+    assert!(
+        saved_gates
+            .iter()
+            .all(|row| !row["pending"].as_bool().unwrap_or(false)),
+        "{saved_gates:?}"
+    );
+
+    finish_unit(&run, 34, "contracts").await?;
+    run.until(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}

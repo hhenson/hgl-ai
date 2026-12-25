@@ -141,6 +141,9 @@ struct Lane {
     /// Accepted fresh wide gates whose `AskedOn` rows could not yet be saved, retried before
     /// ordering on the next round.
     pending_wide: Vec<Vec<AskedOn>>,
+    /// Per-round cache of `doc.builder.build.<asked_at>-*` IDs keyed by `ask_stamp`, shared
+    /// between `reconcile_wide_gates` and `Lander::gate` for wide asks.
+    wide_recorded: Mutex<BTreeMap<String, BTreeSet<String>>>,
     /// What each open ask changes, as the last look saw it.
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
@@ -176,6 +179,7 @@ impl Lane {
             wide_begun: BTreeMap::new(),
             wide_idle: BTreeSet::new(),
             pending_wide: Vec::new(),
+            wide_recorded: Mutex::new(BTreeMap::new()),
             changes: BTreeMap::new(),
             stack: Stack::default(),
             kept: None,
@@ -419,6 +423,7 @@ impl Ahead {
             for row in &lane.gates {
                 if row.request != self_request
                     && row.main == main
+                    && !row.pending
                     && plan::is_area(&row.unit)
                     && !self.wide_seen.contains(&row.request)
                     && !lane.wide_idle.contains(&row.request)
@@ -1414,6 +1419,7 @@ impl Lander {
         let mut trouble = None;
         lane.stuck = None;
         lane.unread = false;
+        lane.wide_recorded.lock().expect("recorded").clear();
         let (asks, refusing, stated) = {
             {
                 let mut slot = r.slot.lock().await;
@@ -1757,15 +1763,28 @@ impl Lander {
     /// before `in_order` reads `lane.gates`.
     async fn flush_pending_wide(&self, lane: &mut Lane, r: &Repo, s: &Settings) -> Result<()> {
         while let Some(gates) = lane.pending_wide.first().cloned() {
-            self.record_started_wide(lane, r, s, &gates).await?;
+            self.record_started_wide(lane, r, s, &gates, false).await?;
             lane.pending_wide.remove(0);
         }
         Ok(())
     }
 
-    /// Before `stack::order`, restore `AskedOn` rows for any wide ask that already has
-    /// recorded or built work on `main` (for example after a stop between builder acceptance
-    /// and `record_started_wide`).
+    async fn recorded_for_ask(&self, lane: &Lane, ask: &LandAsk) -> Result<BTreeSet<String>> {
+        let stamp = plan::ask_stamp(ask);
+        if let Some(ids) = lane.wide_recorded.lock().expect("recorded").get(&stamp) {
+            return Ok(ids.clone());
+        }
+        let ids = plan::recorded_for(self.hub.as_ref(), ask).await?;
+        lane.wide_recorded
+            .lock()
+            .expect("recorded")
+            .insert(stamp, ids.clone());
+        Ok(ids)
+    }
+
+    /// Before `stack::order`, restore or promote `AskedOn` rows for any wide ask that already
+    /// has recorded or built work on `main` (after a stop between builder acceptance and
+    /// `record_started_wide`, or after delayed builder admission).
     async fn reconcile_wide_gates(
         &self,
         lane: &mut Lane,
@@ -1789,7 +1808,7 @@ impl Lander {
             if lane
                 .gates
                 .iter()
-                .any(|row| row.request == ask.request && row.main == main)
+                .any(|row| row.request == ask.request && row.main == main && !row.pending)
             {
                 continue;
             }
@@ -1820,7 +1839,7 @@ impl Lander {
             let visit_after = tier.after.max(seen.after(ask.pr, made).unwrap_or(0));
             let mut started = false;
             let hub = self.hub.as_ref();
-            let recorded_ids = plan::recorded_for(hub, ask).await?;
+            let recorded_ids = self.recorded_for_ask(lane, ask).await?;
             let known = (originals.as_slice(), &recorded_ids);
             for (unit, platform) in &targets {
                 let pair = (unit.as_str(), platform.as_str());
@@ -1830,6 +1849,7 @@ impl Lander {
                 }
             }
             if started {
+                lane.untaken.remove(&ask.request);
                 for (unit, platform) in targets {
                     started_rows.push(AskedOn {
                         request: ask.request.clone(),
@@ -1837,12 +1857,14 @@ impl Lander {
                         platform,
                         main: main.to_owned(),
                         on: Vec::new(),
+                        pending: false,
                     });
                 }
             }
         }
         if !started_rows.is_empty() {
-            self.record_started_wide(lane, r, s, &started_rows).await?;
+            self.record_started_wide(lane, r, s, &started_rows, true)
+                .await?;
         }
         Ok(())
     }
@@ -1888,8 +1910,15 @@ impl Lander {
         let requests: Vec<_> = asks.iter().map(|(ask, _)| ask.request.as_str()).collect();
         let mut live = BTreeSet::new();
         for request in &requests {
-            // One that no builder takes, or a wide ask that did not start, is not under way.
-            let idle = lane.untaken.contains(*request) || lane.wide_idle.contains(*request);
+            // One that no builder takes, or a wide ask that did not start (including one
+            // with only `pending` rows), is not under way.
+            let own_live = lane
+                .gates
+                .iter()
+                .any(|row| row.request == *request && !row.pending);
+            let idle = !own_live
+                || lane.untaken.contains(*request)
+                || lane.wide_idle.contains(*request);
             let mut counts = !idle;
             for row in lane.gates.iter().filter(|row| row.request == *request) {
                 // What it would be asked for on now: `main` with those under it that are
@@ -2809,6 +2838,10 @@ impl Lander {
             plan::REPOSITORY => Some(Change::read(&remotes.ws, staged).await?),
             _ => None,
         };
+        let recorded_ids = match plan::is_area(&changed.unit) {
+            true => Some(self.recorded_for_ask(lane, ask).await?),
+            false => None,
+        };
         let many = targets.len() > 1;
         let (mut waits, mut whole) = (Vec::new(), true);
         for (target, recipe) in targets.iter().zip(recipes) {
@@ -2827,6 +2860,7 @@ impl Lander {
                 after,
                 asked: &lane.asked,
                 past: Some(past),
+                recorded: recorded_ids.as_ref(),
             };
             // Such a change has one target.
             if let Some(above) = above {
@@ -3040,6 +3074,7 @@ impl Lander {
                 let fresh = !fresh_rows.is_empty();
                 let mut failed = None;
                 let mut accepted = false;
+                let mut timed_out = false;
                 let mut untaken = false;
                 for (build, answer) in answers {
                     match answer {
@@ -3066,7 +3101,10 @@ impl Lander {
                                 };
                                 match recorded {
                                     Ok(true) => accepted = true,
-                                    Ok(false) => untaken = true,
+                                    Ok(false) => {
+                                        untaken = true;
+                                        timed_out = true;
+                                    }
                                     Err(check_err) => {
                                         untaken = true;
                                         uncertain_wide = true;
@@ -3084,6 +3122,11 @@ impl Lander {
                 if accepted && fresh {
                     started_wide.extend(fresh_rows);
                     started_count += 1;
+                } else if timed_out && fresh {
+                    started_wide.extend(fresh_rows.into_iter().map(|mut row| {
+                        row.pending = true;
+                        row
+                    }));
                 }
                 match failed {
                     Some(e) => {
@@ -3103,7 +3146,8 @@ impl Lander {
                 }
             }
             if !started_wide.is_empty() {
-                if let Err(e) = self.record_started_wide(lane, r, s, &started_wide).await {
+                let save = self.record_started_wide(lane, r, s, &started_wide, false);
+                if let Err(e) = save.await {
                     lane.pending_wide.push(started_wide);
                     return Err(e);
                 }
@@ -3119,15 +3163,17 @@ impl Lander {
         }
     }
 
-    /// Persist `AskedOn` rows for fresh wide asks once a builder has accepted at least one
-    /// request, appending them after any older saved gates so `in_order` and restart recovery
-    /// preserve dispatch order.
+    /// Persist `AskedOn` rows for fresh wide asks once a builder has accepted, recorded, or
+    /// timed out on at least one request. With `promote`, flips any matching `pending` rows
+    /// on the same `main` to live in place so a request claimed before a timeout keeps its
+    /// original dispatch order.
     async fn record_started_wide(
         &self,
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
         gates: &[AskedOn],
+        promote: bool,
     ) -> Result<()> {
         let mut slot = r.slot.lock().await;
         self.journal(&mut slot, &lane.repo, &s.figures).await?;
@@ -3146,7 +3192,11 @@ impl Lander {
         if gates.is_empty() {
             return Ok(());
         }
-        if let Err(e) = journal.ask_gates(gates).await {
+        let saved = match promote {
+            true => journal.promote_gates(gates).await,
+            false => journal.ask_gates(gates).await,
+        };
+        if let Err(e) = saved {
             self.let_go(&lane.repo, &mut slot).await;
             return Err(e);
         }
@@ -3204,7 +3254,7 @@ impl Lander {
                     gates.push(plan::asked_on(ask, request, saved, base.as_ref())?);
                 }
             }
-            journal.ask_gates(gates).await
+            journal.promote_gates(gates).await
         };
         if let Err(e) = saved.await {
             self.let_go(&lane.repo, &mut slot).await;
