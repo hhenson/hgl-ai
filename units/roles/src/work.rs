@@ -1879,13 +1879,38 @@ impl Trees {
         Ok(crate::nul_paths(&out).map(<[u8]>::to_vec).collect())
     }
 
+    /// What names the sides in the markers that a merge of `heads` into `ours` writes.
+    fn labels(&self, src: &Path, ours: &str, heads: &[String]) -> Result<Labels> {
+        let mut bases = vec![];
+        for head in heads {
+            let out = self
+                .git
+                .output(src, ["merge-base", "--all", ours, head.as_str()])?;
+            // 1: they have no commit in common.
+            if !matches!(out.code, Some(0 | 1)) {
+                return Err(TreeError::Git {
+                    args: "merge-base --all".into(),
+                    code: out.code,
+                    stderr: self.diagnostic(&out.stderr),
+                });
+            }
+            bases.extend(out.stdout.lines().map(|l| l.trim().to_string()));
+        }
+        Ok(Labels {
+            heads: heads.to_vec(),
+            bases,
+        })
+    }
+
     /// Each conflict marker in the staged files at `paths` that neither side of the merge
     /// has, with its line: read from the files, whatever their patch shows.
+    #[allow(clippy::too_many_arguments)]
     fn new_markers(
         &self,
         src: &Path,
         base: &str,
         theirs: Option<&str>,
+        labels: &Labels,
         paths: &[Vec<u8>],
         env: &[(&str, &OsStr)],
     ) -> Result<Vec<(Vec<u8>, usize)>> {
@@ -1907,7 +1932,7 @@ impl Trees {
             let size = sizes.get(path).copied().unwrap_or(7);
             let mut lines: Vec<(usize, &str)> = (1..)
                 .zip(staged.lines())
-                .filter(|(_, text)| is_marker(text, size))
+                .filter(|(_, text)| is_marker(text, size) || labels.mark(text))
                 .collect();
             for side in [Some(base), theirs].into_iter().flatten() {
                 if lines.is_empty() {
@@ -1988,7 +2013,9 @@ impl Trees {
                     .is_none_or(|name| own.contains(&(name.as_slice(), *text)))
             });
         }
-        // In a merge, conflict markers of each path's own size (`conflict-marker-size`).
+        // In a merge, conflict markers of each path's own size (`conflict-marker-size`), and
+        // of any size with the merge's own labels: a file can be moved with its markers.
+        let labels = self.labels(src, base, merge)?;
         let sizes = if merging {
             let mut sections: Vec<usize> = added.iter().map(|(i, _, _)| *i).collect();
             sections.dedup();
@@ -2012,7 +2039,9 @@ impl Trees {
                 excluded.insert(path.clone());
                 hygiene.push(rule, &name, Some(*line));
             }
-            if merging && is_marker(text, sizes.get(path).copied().unwrap_or(7)) {
+            if merging
+                && (is_marker(text, sizes.get(path).copied().unwrap_or(7)) || labels.mark(text))
+            {
                 excluded.insert(path.clone());
                 markers.push(&format!("{name}:{line}"));
             }
@@ -2023,7 +2052,7 @@ impl Trees {
             // limit is refused already, and can be more than the memory holds.
             shown.append(&mut oversize);
             let hidden: Vec<_> = changed.difference(&shown).cloned().collect();
-            for (path, line) in self.new_markers(src, base, theirs, &hidden, env)? {
+            for (path, line) in self.new_markers(src, base, theirs, &labels, &hidden, env)? {
                 markers.push(&format!("{}:{line}", String::from_utf8_lossy(&path)));
                 excluded.insert(path);
             }
@@ -2482,6 +2511,11 @@ impl Trees {
         }
         let names: Vec<&[u8]> = paths.keys().copied().collect();
         let sizes = self.marker_sizes(src, &names, &[])?;
+        let heads = match self.git.checkout_git_dir(src)? {
+            Some(git_dir) => merge_heads(&git_dir)?.unwrap_or_default(),
+            None => vec![],
+        };
+        let labels = self.labels(src, "HEAD", &heads)?;
         Ok(paths
             .into_iter()
             .map(|(path, (stages, pin))| {
@@ -2491,7 +2525,7 @@ impl Trees {
                     && std::fs::read(&file).is_ok_and(|text| {
                         String::from_utf8_lossy(&text)
                             .lines()
-                            .any(|l| is_marker(l, size))
+                            .any(|l| is_marker(l, size) || labels.mark(l))
                     });
                 let kind = match stages.as_slice() {
                     b"123" => "both sides changed it",
@@ -3018,6 +3052,37 @@ fn is_marker(text: &str, size: usize) -> bool {
         let b = text.as_bytes();
         b.len() >= size && b[..size].iter().all(|&x| x == c) && (b.len() == size || b[size] == b' ')
     })
+}
+
+/// The names that Git writes behind the markers of one merge. They tell its markers at any
+/// size: a moved file keeps the size of its old path, and Git adds to the size where both
+/// sides renamed a file.
+struct Labels {
+    heads: Vec<String>,
+    bases: Vec<String>,
+}
+
+impl Labels {
+    /// `<<< HEAD`, `>>> <merged commit>` or `||| <common base>`, each also with `:<path>`.
+    fn mark(&self, text: &str) -> bool {
+        let Some(c) = text.chars().next().filter(|c| "<>|".contains(*c)) else {
+            return false;
+        };
+        let Some(label) = text.trim_start_matches(c).strip_prefix(' ') else {
+            return false;
+        };
+        let name = label.split(':').next().unwrap_or(label).trim_end();
+        match c {
+            '<' => !self.heads.is_empty() && name == "HEAD",
+            '>' => self.heads.iter().any(|h| h == name),
+            // Git shortens the one base, and has a fixed name for none or several.
+            _ => {
+                (!self.heads.is_empty()
+                    && ["merged common ancestors", "empty tree"].contains(&name))
+                    || (name.len() >= 4 && self.bases.iter().any(|b| b.starts_with(name)))
+            }
+        }
+    }
 }
 
 /// The pathspecs of everything but `paths`, for the end of a command; nothing where there

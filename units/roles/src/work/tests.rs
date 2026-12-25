@@ -921,6 +921,31 @@ fn conflict_markers_of_a_configured_size_are_refused() {
     assert!(!is_marker("<<<<<<<< x", 7) && !is_marker("<<<<<<<x", 7) && !is_marker("<<", 3));
 }
 
+/// hgl-ai#4997: the labels tell a merge's markers at any size.
+#[test]
+fn the_markers_of_a_merge_are_known_by_their_labels_at_any_size() {
+    let (main, base) = ("a1".repeat(20), "b2".repeat(20));
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![base.clone()],
+    };
+    for n in [3, 7, 8, 10] {
+        let mark = |c: &str, label: &str| labels.mark(&format!("{} {label}", c.repeat(n)));
+        assert!(mark("<", "HEAD") && mark("<", "HEAD:old name") && mark("<", "HEAD\r"));
+        assert!(mark(">", &main) && mark(">", &format!("{main}:new")));
+        assert!(mark("|", &base[..7]) && mark("|", &format!("{}:old", &base[..7])));
+        assert!(mark("|", "merged common ancestors") && mark("|", "empty tree"));
+        assert!(!mark("<", "HEADER") && !mark(">", "HEAD") && !mark(">", &base));
+        assert!(!mark("|", "cell") && !mark("|", &main[..7]) && !mark("|", ""));
+    }
+    assert!(!labels.mark("") && !labels.mark("HEAD") && !labels.mark("<<<HEAD"));
+    let none = Labels {
+        heads: vec![],
+        bases: vec![],
+    };
+    assert!(!none.mark("<<<<<<< HEAD") && !none.mark("||||||| empty tree"));
+}
+
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.
 #[cfg(feature = "integration")]
 #[test]

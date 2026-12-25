@@ -217,13 +217,29 @@ fn a_turn_that_takes_main_starts_with_the_conflict_and_settles_it() {
 
 #[test]
 fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
-    // The others have no lines in a patch, and Git merges their text all the same. The last
-    // is moved with its marks.
+    // The `-diff` ones have no lines in a patch, and Git merges their text all the same. The last
+    // four are moved with their marks, three of them to a path with another marker size
+    // (hgl-ai#4997).
     let hidden = Some("both -diff\nmoved -diff\n");
     for (attributes, moves, marked) in [
         (None, "", "both"),
         (hidden, "", "both"),
         (hidden, "mv both moved;", "moved"),
+        (
+            Some("both -diff conflict-marker-size=10\nmoved -diff\n"),
+            "mv both moved;",
+            "moved",
+        ),
+        (
+            Some("both -diff\nmoved -diff conflict-marker-size=10\n"),
+            "mv both moved;",
+            "moved",
+        ),
+        (
+            Some("both conflict-marker-size=10\n"),
+            "mv both moved;",
+            "moved",
+        ),
     ] {
         let f = Fixture::new();
         let main = if let Some(attributes) = attributes {
@@ -256,7 +272,7 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
         f.pushed(&r);
         let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
         assert_eq!(said("kept"), "fix\n");
-        assert!(said("seen").contains("\nmain\n>>>>>>> "));
+        assert!(said("seen").contains("\nmain\n>>>>>>>"));
         assert!(f.told().contains("- both: both sides changed it"));
         assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
         assert!(f.rev("HEAD^1:moved").is_none());
