@@ -31,7 +31,7 @@ impl Daemon {
     /// delivery finishes and acknowledges before the process exits (avoids stranding
     /// an unacked message for `ACK_WAIT` on restart).
     fn stop(mut self) {
-        let Some(mut child) = self.0.take() else {
+        let Some(child) = self.0.as_mut() else {
             return;
         };
         let pid = child.id().to_string();
@@ -41,6 +41,8 @@ impl Daemon {
             .unwrap();
         assert!(status.success(), "kill -TERM {pid} failed: {status}");
         let exited = child.wait().unwrap();
+        // Wait succeeded and reaped the process; disarm the guard before checking status.
+        self.0 = None;
         assert!(exited.success(), "usage daemon stopped with {exited}");
     }
 }
