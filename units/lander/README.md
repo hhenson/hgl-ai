@@ -372,7 +372,8 @@ places. No setting and no command declares it empty. A change lands past it only
    the task's workers and topics has its `started` event in the copy, after the last lost
    place. A turn that does not say that it could not write counts. If one of these documents
    cannot be read, nothing lands for the task. So too if the bridge rewrote it and a row of
-   its `renewed` does not say `turns_whole: true`.
+   its `renewed` does not say `turns_whole: true`. Both versions of these documents
+   and of the turn's event are read, v2 and v3 (#4656).
 2. The writer chain is unbroken from `main` to the head. A task that started from a
    `carried` head waits: that head can be older than the loss.
 3. The bridge's stream is the one from before the loss. The copy keeps the time when the

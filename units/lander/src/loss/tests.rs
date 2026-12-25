@@ -37,10 +37,14 @@ async fn save(hub: &MemoryHub, key: &str, value: Value) {
 }
 
 async fn started(hub: &MemoryHub, id: &str, kind: &str) -> Message {
+    started_as(hub, id, kind, 2).await
+}
+
+async fn started_as(hub: &MemoryHub, id: &str, kind: &str, v: u32) -> Message {
     let bridge = hub.connect("bridge.host-a");
     let body = json!({"phase":"started","id":id,"host":"host-a","seat":seat(kind),
         "started_at":"20261220T010000Z","notes":[],"family":"claude","can_write":true});
-    let draft = Draft::new("evt.bridge.turn", body).v(2);
+    let draft = Draft::new("evt.bridge.turn", body).v(v);
     let place = bridge.publish(draft).await.unwrap().place;
     bridge.read_at(&place).await.unwrap().unwrap()
 }
@@ -223,4 +227,33 @@ async fn a_task_that_started_from_a_carried_head_waits() {
         let why = unproved(&lost, &turns, &events).unwrap();
         assert!(why.contains(NEW) && why.contains("carried head"), "{why}");
     }
+}
+
+/// `doc.bridge.seat.v3` differs only in what its ends can say (#4960).
+#[tokio::test]
+async fn a_seat_document_with_a_refused_end_is_read_as_any_other() {
+    let ended = |ending: Value| {
+        let mut row = end(NEW, "worker", true);
+        row["body"]["phase"] = json!("failed");
+        row["body"]["outcome"] = json!("failed");
+        row["body"]["ending"] = ending;
+        doc("worker", vec![row])
+    };
+    let refused = ended(json!({"kind":"refused","why":"This content was flagged."}));
+    assert!(!schema::accepts("doc.bridge.seat.v2", &refused));
+    let hub = hub();
+    save(&hub, "worker.impl.demo.12", refused).await;
+    let lost = lost(&hub, &[(1, 1)]).await;
+    let turns = read(&hub, &lost).await;
+    let crashed = ended(json!({"kind":"crashed","why":"push refused"}));
+    let other = writing(&crashed, "worker.impl.demo.12").unwrap();
+    assert_eq!(turns.as_ref().unwrap(), &other);
+    assert!(unproved(&lost, &turns, &[]).unwrap().contains(NEW));
+    started(&hub, OLD, "worker").await;
+    let own = [started_as(&hub, NEW, "worker", 3).await];
+    assert_eq!(unproved(&lost, &turns, &own), None);
+
+    // Without the provider's message it breaks the schema.
+    let silent = ended(json!({"kind":"refused"}));
+    assert_eq!(writing(&silent, "worker.impl.demo.12"), None);
 }

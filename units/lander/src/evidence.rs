@@ -79,16 +79,18 @@ fn ordered_originals<'a>(
     for m in places.into_values() {
         if let Some(old) = ids.insert(&m.env.id, m) {
             let mut fixed = m.env.fixed();
-            // A takeover bridge can publish the previous bridge's decided
-            // end. Only the publisher can change, never a receipt's sender.
-            if bridge(old, "evt.bridge.turn")
-                && bridge(m, "evt.bridge.turn")
-                && matches!(
+            if turn(old) && turn(m) {
+                // A newer bridge can publish a turn again that an older one
+                // published as v2.
+                fixed["v"] = json!(old.env.v);
+                // A takeover bridge can publish the previous bridge's decided
+                // end. Only the publisher can change, never a receipt's sender.
+                if matches!(
                     m.body["phase"].as_str(),
                     Some("ended" | "failed" | "round-end-done")
-                )
-            {
-                fixed["sender"] = json!(old.env.sender);
+                ) {
+                    fixed["sender"] = json!(old.env.sender);
+                }
             }
             if old.env.fixed() != fixed || old.body != m.body {
                 return Err("conflicting EVT identity".into());
@@ -100,11 +102,17 @@ fn ordered_originals<'a>(
     Ok(first)
 }
 
-pub(crate) fn bridge(m: &Message, kind: &str) -> bool {
+/// A turn that a bridge told of. v3 differs from v2 only in the ending kind
+/// `refused` (#4656), which is read as any other failed end.
+pub(crate) fn turn(m: &Message) -> bool {
+    bridge(m, "evt.bridge.turn", &[2, 3])
+}
+
+fn bridge(m: &Message, kind: &str, versions: &[u32]) -> bool {
     m.place.stream == hub::EVENTS
         && m.place.seq > 0
         && m.env.kind == kind
-        && m.env.v == 2
+        && versions.contains(&m.env.v)
         && m.env
             .sender
             .strip_prefix("bridge.")
@@ -326,8 +334,8 @@ pub(crate) fn reviews<'a>(
     let mut revoked_answers = BTreeSet::new();
     let mut without_checkout = HashSet::new();
     for &m in originals {
-        let signoff = bridge(m, "evt.roles.signoff");
-        if !(signoff || bridge(m, "evt.roles.receipt")) {
+        let signoff = bridge(m, "evt.roles.signoff", &[2]);
+        if !(signoff || bridge(m, "evt.roles.receipt", &[2])) {
             continue;
         }
         let Some(a) = m.env.about.as_ref() else {
