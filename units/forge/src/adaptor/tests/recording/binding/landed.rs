@@ -332,6 +332,7 @@ async fn the_check_names_five_issues_left_open_and_only_in_repositories_of_ours(
                 [forge.landed]\nshown = 2\n";
     std::fs::write(&file, host).unwrap();
     rig.stop();
+    rig.ingress = start(&rig.bus, &rig.state);
     let landings = landings::Landings::new(custom.valid().unwrap(), Some(file));
     Arc::get_mut(&mut rig.ingress).unwrap().landings = landings;
     landings::load(&rig.ingress).await.unwrap();

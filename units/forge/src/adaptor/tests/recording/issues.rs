@@ -928,7 +928,7 @@ async fn find_settings_control_hit_cap_answer_bytes_visibility_skew_and_comment_
         .item(51, "Second", "passkey here", "2026-12-16T00:00:00Z");
     let figures = FindFigures {
         hit_chars: 40,
-        answer_bytes: 300,
+        answer_bytes: 200,
         visibility_looks: 2,
         visibility_s: 60,
         skew_s: 120,
