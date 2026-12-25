@@ -154,7 +154,9 @@ impl RawCapSettings {
                 (!d.is_zero()).then_some(d)
             }
         };
-        let socket_calls = self.socket_calls.map_or(DEFAULT_SOCKET_CALLS, NonZeroU32::get);
+        let socket_calls = self
+            .socket_calls
+            .map_or(DEFAULT_SOCKET_CALLS, NonZeroU32::get);
         Ok(CapSettings {
             total_gib: self.total_gib,
             count_percent: self.count_percent,
