@@ -976,7 +976,10 @@ mod tests {
                 ],
                 "2 to 4 options",
             ),
-            (&["--option", "a:One", "--option", "b:Two"], "give --suggest"),
+            (
+                &["--option", "a:One", "--option", "b:Two"],
+                "give --suggest",
+            ),
         ] {
             let e = asked(more).unwrap_err().to_string();
             assert!(e.contains(why), "{more:?}: {e}");
@@ -1034,7 +1037,13 @@ mod tests {
             (&["--context", "Tracked in (#77) and `_#88_`."], "#77"),
             (&["--context", "Range #10-#12."], "#10"),
             (&["--context", "Inline ```#55``` is not a fence."], "#55"),
-            (&["--context", "See [#66](https://forge.invalid/demo/issues/66)."], "#66"),
+            (
+                &[
+                    "--context",
+                    "See [#66](https://forge.invalid/demo/issues/66).",
+                ],
+                "#66",
+            ),
             (&["--context", "####### #91 is seven hashes."], "#91"),
             (&["--reason", "Matches #19."], "#19"),
             (&["--example", "See #23."], "#23"),
