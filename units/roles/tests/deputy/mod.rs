@@ -696,8 +696,10 @@ fn a_rule_is_compared_with_the_rules_of_now() {
 fn the_turn_of_another_role_proposes_no_act() {
     let f = Fixture::new();
     let act = "act priority --issue demo#12 --thread c-39470001 --sentence First. --json";
-    f.agent(&refused(act, "act"));
+    let text = refused(act, "act");
+    f.adaptor(&format!("{text}exec run/program \"$@\""));
     let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
     assert!(!kinds(&r).contains(&PROPOSED), "{r}");
     // The reason for a person comes before it.
     let said = f.text("act");

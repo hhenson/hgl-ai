@@ -6,11 +6,14 @@ test "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" = 1
 test -z "${GEMINI_API_KEY:-}${HGL_AI_HUB_CREDENTIAL:-}"
 test -z "${CARGO_HOME+x}${GIT_CONFIG_GLOBAL+x}${GH_CONFIG_DIR+x}"
 dir=$HOME/.gemini/antigravity-cli
-token=$dir/antigravity-oauth-token-unified
+session=$dir/antigravity-oauth-token-unified-session
+token=$dir/antigravity-oauth-token
 version=1.6.1
 if test -f "${0%/*}/legacy-cli"; then
-    token=$dir/antigravity-oauth-token
     version=1.5.29
+elif test -e "$session"; then
+    # As 1.6.1 and 1.6.4 do: the session file selects the unified token.
+    token=$dir/antigravity-oauth-token-unified
 fi
 # A helper that keeps our output open, in our group, until the test's FIFO closes.
 if test -p "${0%/*}/helper"; then
@@ -31,6 +34,10 @@ case "$1" in
     IFS= read -r code
     test "$code" = pasted-code-0f3a
     if ! test -f "$HOME/unchanged-login"; then
+        if test "$version" = 1.6.1 && ! test -f "$HOME/plain-login"; then
+            echo session > "$session"
+            token=$dir/antigravity-oauth-token-unified
+        fi
         echo disposable > "$token"
     fi
     if test -f "$HOME/verbose-login"; then

@@ -43,8 +43,10 @@ use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
 /// The host's settings for caps: `[cap]` of its configuration, by the same names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
-    /// Bytes all running caps may ask for together (`total_gib`).
+    /// Bytes all running caps may hold together (`total_gib`),
     pub total: u64,
+    /// each counted at this part of its size (`count_percent`): few come near their limit.
+    pub count_percent: u32,
     /// Bytes that stay available when a cap starts (`reserve_gib`), beside
     pub reserve: u64,
     /// this part of its size.
@@ -61,6 +63,20 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// What caps of `bytes` together count against [`Settings::total`].
+    fn counted(&self, bytes: u64) -> u64 {
+        let part = (u128::from(bytes) * u128::from(self.count_percent)).div_ceil(100);
+        u64::try_from(part).unwrap_or(u64::MAX)
+    }
+
+    /// The names of the settings behind a sum, for a message.
+    fn sum_of(&self) -> String {
+        match self.count_percent {
+            100 => "cap.total_gib".into(),
+            part => format!("cap.total_gib, each counted at {part}% cap.count_percent"),
+        }
+    }
+
     /// What must be available for a cap of this size to start.
     fn needs(&self, bytes: u64) -> u64 {
         let start = (u128::from(bytes) * u128::from(self.start_percent)).div_ceil(100);
@@ -446,9 +462,10 @@ impl Host {
         let mut waiting = Waiting::new(start, say);
         loop {
             let settings = self.settings.get();
-            let never = if bytes > settings.total {
+            let never = if settings.counted(bytes) > settings.total {
                 let total = format_size(settings.total);
-                Some(format!("all caps together have {total} (cap.total_gib)"))
+                let by = settings.sum_of();
+                Some(format!("all caps together have {total} ({by})"))
             } else if settings.needs(bytes) > self.ram {
                 let (needed, ram) = (settings.needed(bytes), tenths(self.ram, false));
                 Some(format!("it needs {needed} and the host has {ram}"))
@@ -515,7 +532,7 @@ impl Host {
         {
             return Ok(Err(Wait::Behind(*first)));
         }
-        if sum(&running).saturating_add(me.bytes) > settings.total {
+        if settings.counted(sum(&running).saturating_add(me.bytes)) > settings.total {
             return Ok(Err(Wait::Sum(running)));
         }
         let available = (self.available)()?;
@@ -550,10 +567,11 @@ impl Host {
                     .map(|e| format!("{} pid {}", format_size(e.bytes), e.pid))
                     .collect();
                 format!(
-                    "this cap needs {size} and {} running cap(s) have {} of {} (cap.total_gib): {}",
+                    "this cap needs {size} and {} running cap(s) have {} of {} ({}): {}",
                     running.len(),
-                    format_size(sum(running)),
+                    tenths(settings.counted(sum(running)), true),
                     format_size(settings.total),
+                    settings.sum_of(),
                     names.join(", "),
                 )
             }
@@ -725,6 +743,7 @@ mod tests {
     const SETTINGS: Settings = Settings {
         total: 70 * G,
         reserve: 20 * G,
+        count_percent: 100,
         start_percent: 25,
         block_for: Duration::from_secs(300),
         recheck: Duration::from_secs(2),
@@ -854,6 +873,32 @@ mod tests {
         let _first = lab.never().admit(40 * G, silent).unwrap();
         let _second = lab.never().admit(30 * G, silent).unwrap();
         assert_eq!(lab.never().entries().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn caps_count_at_their_share_of_the_total() {
+        let lab = Lab::new();
+        let half = Settings {
+            count_percent: 50,
+            ..SETTINGS
+        };
+        let host = || {
+            let host = lab.never();
+            host.settings.set(half);
+            host
+        };
+        // 60 + 50 + 30 of 70, each at half: exactly full. The size itself stays the limit.
+        let first = host().admit(60 * G, silent).unwrap();
+        assert_eq!(first.entry.bytes, 60 * G);
+        let _second = host().admit(50 * G, silent).unwrap();
+        let _third = host().admit(30 * G, silent).unwrap();
+        let said = host().admit_now(2 * G, silent).unwrap_err().to_string();
+        assert!(
+            said.contains("have 70G of 70G (cap.total_gib, each counted at 50% cap.count_percent)"),
+            "{said}"
+        );
+        // One that reads 100 counts the same caps whole.
+        assert!(lab.never().admit_now(G, silent).is_err());
     }
 
     #[test]

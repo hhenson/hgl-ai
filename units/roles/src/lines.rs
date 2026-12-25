@@ -96,10 +96,8 @@ pub async fn turn(
     }
     let prompt = prompt::lines(j, &Limits::read(env));
     let (mut result, run) = bare.run(env, j, prompt, idle, out, control).await;
-    if run.launched
-        && let Some(base) = j.base.get()
-    {
-        result["layers"] = base::versions(base);
+    if let Some(base) = j.base.get() {
+        base.state(env, j, &mut result, &run);
     }
     Ok(bare.finish(j, result, Some(&run)))
 }
@@ -122,28 +120,25 @@ async fn prepare(env: &Env, j: &Job, control: &mut Control<'_>) -> Result<()> {
         control.bridge.is_some(),
         "this turn has no bridge, and could open no task"
     );
-    let rules = match rules(j, control).await {
-        Ok(rules) => rules,
+    let rules = match rules(control).await {
         // The note itself places a project's layer. The rest of the base is then not at hand.
-        Err(e) if body(j)["layer"] == "project" => {
-            tracing::warn!("{e}");
-            Value::Null
-        }
-        Err(e) => return Err(e),
+        Err(e) if body(j)["layer"] != "project" => return Err(e),
+        rules => rules.map_err(|e| e.to_string()),
     };
-    let own = place(j, &rules)?;
-    let base = base::load(env, j, &rules, Some(&own), control).await;
+    let own = place(j, rules.as_ref().unwrap_or(&Value::Null))?;
+    let base = base::load(env, j, rules, Some(&own), control).await;
     // The turn runs once, so nothing was set before.
     let _ = j.layer.set(own);
     let _ = j.base.set(base);
     Ok(())
 }
 
-/// The rules document, read through the turn's relay.
-pub async fn rules(j: &Job, control: &mut Control<'_>) -> Result<Value> {
+/// The rules document, as the role itself reads it: a worker's run may not.
+pub async fn rules(control: &mut Control<'_>) -> Result<Value> {
     let bridge = control.bridge.clone();
+    let bridge = bridge.context("this turn has no bridge")?;
     let asked = json!({"doc":"doc.rules"});
-    let read = relay::pass(bridge.as_ref(), j, "read", &asked);
+    let read = relay::own(&bridge, "read", &asked);
     document(control.step(read).await.map_err(anyhow::Error::msg)?)
 }
 
@@ -366,14 +361,20 @@ mod tests {
             key,
             name: name.into(),
             place: j.layer.get().unwrap().clone(),
+            version: None,
+            placed: false,
             read: text,
         };
         let sha = "a".repeat(40);
-        let base = vec![
+        let layers = vec![
             layer(
                 Some("core"),
                 "the core layer",
-                Ok((sha.clone(), "Core line.\n".into())),
+                Ok(base::Read::Whole {
+                    commit: sha.clone(),
+                    blob: "b".repeat(40),
+                    text: "Core line.\n".into(),
+                }),
             ),
             layer(
                 None,
@@ -381,7 +382,11 @@ mod tests {
                 Err("no answer".into()),
             ),
         ];
-        assert_eq!(base::versions(&base), json!({"core":sha}));
+        let base = base::Base {
+            layers,
+            ..Default::default()
+        };
+        assert_eq!(base.versions(), json!({"core":sha}));
         assert!(j.base.set(base).is_ok());
         let s = prompt::lines(&j, &Limits::default());
         // The base comes first, so that its bytes are the same in every session.

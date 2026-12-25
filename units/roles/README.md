@@ -608,14 +608,17 @@ leaves only after a successful run and a final checkout check.
 ## Contract read
 
 A designer's turn takes one `note.assign.v1` from the coordinator, its request
-for the read of a contract change, in the designer's topic of the task
-(#2692). Its `about` has the step, the pull request and the head, and the
-note's ID is `note-` and the step. Any other note but the owner's words and the
-task's end is refused.
+for the read of a change, in the designer's topic of the task (#2692). Its
+`about` has the step, the pull request and the head, and the note's ID is
+`note-` and the step. Any other note but the owner's words and the task's end is
+refused.
 
-The checkout, the diff, the sandbox and the session are a sign-off's. A change
-that touches no file of `contracts/`, or whose `main` is not on the forge, is
-`prep-failed` before the run. The prompt has `skills/read.md`.
+The checkout, the diff, the sandbox and the session are a sign-off's. Which
+changes are read is the coordinator's to say. One that changes no file when it is
+merged onto `main`, or whose `main` is not on the forge, is `prep-failed` before
+the run. The prompt has `skills/read-contract.md` where the change touches
+`contracts/` and else `skills/read-change.md` (#5143), then `skills/read.md` on
+the answer.
 
 The turn sends one answer:
 
@@ -693,7 +696,7 @@ The prompt has, in this order:
 
 | Part | From |
 | --- | --- |
-| the core's layer and the deputy's | `context.core` and `context.layers.deputy` of `doc.rules`, at the commit in the request's `layers`, else at the tip of `main`. The result's `layers` has the commits |
+| the core's layer and the deputy's | the [context layers](#context-layers) |
 | the owner's ways of working | `ways` of the request, where it has them |
 | the standing instructions, the acts and the commands | `skills/deputy.md`, `skills/deputy-acts.md`, `skills/deputy-commands.md` |
 | the thread's record, and how many messages it leaves out | `owner_thread` of the request |
@@ -781,6 +784,49 @@ answered runs no model, and the turn ends `clean`.
 | a person ended it | the same, unless the turn has found the answer in the thread by then. The turn is `failed` |
 | it died, or the allowance is spent | nothing is said: the bridge runs the note once more, and states the end after that |
 
+## Context layers
+
+Every new session that runs a model starts with the layers, before all else of its
+prompt (#5108, `src/base.rs`): the core, the project's, the role's.
+
+| Turn | Layers |
+| --- | --- |
+| a worker's; a control seat's on a topic, its closing turn too | the three |
+| a triage pass | the three; the project's is that of the pass's repository |
+| the deputy's, and the owner's words that name no task | the core's and the role's |
+| lines for a layer | the three, then the layer that the lines are for |
+| a pin updater's, a round end alone, a Ready without a run, a worker's end of a task | none |
+
+`context.core` and `context.layers.ROLE` of `doc.rules` place the core's and the role's.
+ROLE is the `role` of the request, such as `implementor`. The project's is `AGENTS.md` in
+the task's repository. The role reads the rules itself, before `prepared`: a worker's run
+may not. `clone_url` of `[roles]` in the host file is the forge's address. The
+layers of one repository come with one fetch; a session that goes on looks at the tip first.
+
+A new session has each layer at its commit in the request's `layers`, else at the tip of
+`main`. The prompt names the blob and not the commit, so that a landing which leaves a layer
+alone changes no byte of it, and the provider's cache serves it. The commits are in the
+result's `layers`.
+
+| A session that goes on | It is told |
+| --- | --- |
+| the text on `main` is that of its version | nothing. Where the commit is the same too, nothing is fetched |
+| the text differs | the change, or the new text where that is shorter or the old one is not to be had |
+| it has no version of a layer, as that could not be read before | the whole text |
+| its version is from another place, or it is not known from which | the whole text |
+| the request has no `layers` at all, as until #5109 | nothing: what it has is not known. The result has no `layers` either |
+
+A layer without a place in the rules is left out. Rules or a layer that cannot be read stop
+no turn: the prompt has the reason, and the result leaves the layer out, so the next turn
+gives it whole, also to a session that has an earlier version. After a run that failed or spent its allowance, a new
+session's `layers` is empty, and one that goes on states none.
+
+The request has the commits alone, and the rules can move a layer without a landing. So
+`layers-DIGEST.json` in the role's state directory has the commit, the repository and the
+path of each layer that a session was given. It goes by host, account, model, seat and
+binding number, since two seats can share a session name, and is removed after 30 days
+without a turn. Where it is lost, the next turn gives each layer whole.
+
 ## Lines for a layer
 
 An architect's turn takes one `note.distil.v1` from a bridge (#3433): the lines
@@ -807,15 +853,9 @@ change to a layer, so that the last turn on that task proposes nothing more. It 
 other write. `note send` and `ask` are refused. The turn changes no file: the
 change is made under the task that it opened.
 
-The prompt starts with the base: the core, the `AGENTS.md` of the project that
-the lines are for or else of the worker that sent them, and the architect's
-layer, then the layer that the lines are for, then the seat's open `topics`.
-Each is read from the forge at its commit in the request's `layers`, else at
-the tip of `main`. The address is `clone_url` of `[roles]` in the host file.
-The result's `layers` has the commits of the base that were read. A layer that
-the rules do not place is left out. One that has a place and cannot be read is
-named in the prompt with the reason, and the run goes on, since the note does
-not come again. Only the deputy's turn loads layers too.
+The prompt starts with the [context layers](#context-layers). The project's is
+that of the project that the lines are for, or else of the worker that sent
+them. Then come the layer that the lines are for and the seat's open `topics`.
 
 ## Triage pass
 
@@ -917,7 +957,7 @@ repositories. A run that finds ten tries spent only searches.
 
 The run may read and look up only, a controller's too: no rule, hold or retry. A
 task opened this way starts with the line `<!-- hgl-ai:layer-change -->`. The
-prompt does not have the layer's text: no session loads the layers yet.
+prompt and the task say whether the session has the layer's current text.
 
 ## Source
 

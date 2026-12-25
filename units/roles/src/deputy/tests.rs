@@ -33,7 +33,7 @@ fn deputy(at: &str, messages: &[&str]) -> Value {
 
 fn told(v: &Value, news: Option<News>, relay: bool) -> String {
     let read = Read {
-        base: Ok(Vec::new()),
+        base: Default::default(),
         news,
         unsure: None,
     };
@@ -427,7 +427,10 @@ fn the_rows_fill_their_bound_with_the_ends_of_their_lines() {
 fn what_could_not_be_read_is_said_in_the_prompt() {
     let j = Job::parse(&request()).unwrap();
     let read = Read {
-        base: Err("the rules were not read: denied".into()),
+        base: base::Base {
+            unplaced: Some("the rules were not read: denied".into()),
+            ..Default::default()
+        },
         news: None,
         unsure: Some("not served".into()),
     };
