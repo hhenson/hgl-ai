@@ -512,7 +512,7 @@ impl UnixString {
 
 fn format_hex_bytes_literal(hex: &str) -> String {
     let mut out = String::from("b\"");
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         if let Ok(text) = std::str::from_utf8(pair)
             && let Ok(byte) = u8::from_str_radix(text, 16)
         {
