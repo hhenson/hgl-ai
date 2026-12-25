@@ -264,7 +264,7 @@ impl Settings {
             return console.map(|url| format!("{url}/")).unwrap_or_default();
         };
         if let (Some(url), Some(ask)) = (console, &about.ask) {
-            return format!("{url}/t/{ask}");
+            return format!("{url}/#thread/{ask}");
         }
         if let (Some(url), Some(repo), Some(n)) =
             (&self.issue_url, &about.repo, about.pr.or(about.issue))
@@ -551,7 +551,10 @@ mod tests {
             ask: Some("q-0123abcd".into()),
             ..About::default()
         };
-        assert_eq!(s.link(Some(&about)), "https://console.example/t/q-0123abcd");
+        assert_eq!(
+            s.link(Some(&about)),
+            "https://console.example/#thread/q-0123abcd"
+        );
         about.ask = None;
         assert_eq!(
             s.link(Some(&about)),
