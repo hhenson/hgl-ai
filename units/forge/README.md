@@ -481,6 +481,8 @@ the task waits for a new Ready.
   the forge's, so their clocks must agree. A document from before #3716 has no time of the
   landing: the time of its last write counts. The override `read` states the issue in any
   case.
+- An issue that is gone from the forge ends the landing as a closed one does, and is not
+  read again. A pull request that is named as the task's issue is not closed.
 - The log names an issue that the landing did not close, and the health check `landed`
   shows it until the forge shows it closed. That alone is no warning: the pull request
   may have asked for it. After a restart the check can also show one that was closed
@@ -536,7 +538,9 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
 - For each issue the comments are in the hub's order. An event that has several issues is
   written on each that can be, and stays owed for the others. It holds only the later ones
   of those issues and of its decision. So the correction of a decision whose own issue can
-  never be written waits until that decision is skipped.
+  never be written waits until that decision is skipped. While the hub does not say where
+  the last comment of its decision is, an event holds every later one, until it is skipped.
+  An `unskip` and a try of the same decision wait for each other.
 - At the start it reads the events that EVT got since the last one that it saved or the
   last start (`doc.forge.decisions`, `doc.forge.answers`), as for a landing. The first
   start reads all of EVT, so it also writes the answers of the last days that a seat has
@@ -576,8 +580,8 @@ with v2 of it) once the write was read back, or `refused`. There is no `accepted
   set or taken off.
 - What lowers a risk names the owner's `thread`: to add `risk:low`, or to take off
   `risk:sensitive`, `risk-high` or a `tier-N`. A new issue and a renaming have no field for
-  a thread, so there it is refused. The adaptor checks that a thread is named, and does
-  not read it.
+  a thread, so there it is refused. The adaptor checks that a thread is named, and not by
+  blanks alone. It does not read it.
 
 **Where.** The repository needs a `[[forge.ready]]` row, whose `writer_id` must be the
 account of the token. Without a row, or in a repository that v3 only follows, only a new
@@ -610,7 +614,8 @@ there.
 
 **A close** is two writes under one key: the reason as a comment, and once that was read back
 the close. An issue that was closed before the first attempt is `done` with `closed: false`
-and gets no comment. The number of a pull request is refused. If somebody opens the issue
+and gets no comment. So is one that somebody closes before the comment is there. The
+number of a pull request is refused. If somebody opens the issue
 again it is not closed again: a new close takes a new key. If the forge refuses the close
 after the comment, as with HTTP 412 for an issue that waits on an open one, the answer says
 so, and the same key goes on from there.

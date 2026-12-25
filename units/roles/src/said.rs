@@ -1,7 +1,8 @@
 //! A control seat's turn for the owner's words (hgl-ai#3867): the `note.answer` to its
-//! question, or a `note.said`. It runs in the seat's topic of the task that the note names,
-//! or from its inbox where the note names none. It has no checkout, and
-//! [`crate::escalate::turn`] runs it.
+//! question (or word that the operator closed it without one, hgl-ai#4731), or a
+//! `note.said`. It runs in the seat's topic of the task that the note names, or from its
+//! inbox where the note names none. It has no checkout, and [`crate::escalate::turn`] runs
+//! it.
 use crate::{
     ask,
     job::{Job, id},
@@ -13,6 +14,10 @@ use serde_json::Value;
 /// nothing from this turn.
 pub const NO_NOTE: &str = "a turn for the owner's words sends no note. Say it to the owner \
      with `hgl-ai ask reply ID --body-file -`";
+
+/// Why `note send` is refused when the operator closed the question with no answer.
+pub const NO_NOTE_CLOSED: &str = "a turn for a closed question sends no note. End with one \
+     or two sentences on what you did";
 
 /// The one note of the turn. [`Job::parse`] has checked the seat, its topic and the binding.
 pub fn check(j: &Job) -> Result<()> {
@@ -34,6 +39,10 @@ pub fn check(j: &Job) -> Result<()> {
         let is = |key: &str, of: Value| about.get(key).map_or(own, |v| *v == of);
         is("repo", j.repo().into()) && is("issue", j.issue().into())
     };
+    let body = &item.note["body"];
+    let closed_ok = !answers(j)
+        || (body.get("closed").is_none_or(Value::is_boolean)
+            && !(closed(j) && body.get("by").is_some()));
     ensure!(
         j.create.is_none()
             && j.owed.is_none()
@@ -44,9 +53,8 @@ pub fn check(j: &Job) -> Result<()> {
             && env["sender"] == "owner"
             && addressed
             && of_task
-            && item.note["body"]["text"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty()),
+            && body["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+            && closed_ok,
         "bad or foreign words of the owner"
     );
     let named = match thread(j) {
@@ -66,11 +74,19 @@ pub fn check(j: &Job) -> Result<()> {
     Ok(())
 }
 
-/// Whether the note answers a question of this seat.
+/// Whether the note answers a question of this seat (or says that the operator closed it).
 pub fn answers(j: &Job) -> bool {
     j.items()
         .first()
         .is_some_and(|i| i.note["env"]["kind"] == "note.answer")
+}
+
+/// Whether the note says that the operator closed the question with no answer (hgl-ai#4731).
+pub fn closed(j: &Job) -> bool {
+    answers(j)
+        && j.items()
+            .first()
+            .is_some_and(|i| i.note["body"]["closed"] == true)
 }
 
 /// The thread of the owner's words. A message can be in none. The question that an answer
@@ -83,8 +99,11 @@ pub fn thread(j: &Job) -> Option<&str> {
 }
 
 /// What `messages` still owe the owner: a reply to a message in its thread, or the outcome
-/// of an answer in its question's.
+/// of an answer in its question's. A question closed without an answer owes nothing.
 pub fn owes(j: &Job, messages: &[Value]) -> Option<String> {
+    if closed(j) {
+        return None;
+    }
     let id = thread(j).filter(|_| j.owners_words())?;
     let outcome = answers(j);
     if ask::replied(messages, id, outcome) {
@@ -322,5 +341,85 @@ mod tests {
             assert!(s.contains(part), "{part}: {s}");
         }
         assert!(!s.contains("Task thread"), "{s}");
+    }
+
+    /// As the bridge delivers `closed-without-an-answer.json` in the topic of demo#12.
+    fn closed_in_topic(role: &str) -> Value {
+        let mut v = in_topic("answer", role);
+        let mut note = contract("roles/note.answer.v1.examples/ok/closed-without-an-answer.json");
+        note["env"]["to"] = json!(role);
+        v["notes"][0]["note"] = note;
+        v
+    }
+
+    #[test]
+    fn a_closed_question_owes_nothing_and_names_the_operators_reason() {
+        for role in ["architect", "designer", "controller"] {
+            let v = closed_in_topic(role);
+            let j = Job::parse(&v).unwrap();
+            assert!(j.owners_words() && answers(&j) && closed(&j), "{role}");
+            assert_eq!(thread(&j), Some("q-feedf00d"));
+            assert_eq!(owes(&j, &[]), None);
+        }
+        // Closed without a task (from the inbox) works the same way.
+        let mut inbox = closed_in_topic("designer");
+        inbox["notes"][0]["note"]["env"]["about"] = json!({"ask":"q-feedf00d"});
+        for key in ["topic", "thread"] {
+            inbox.as_object_mut().unwrap().remove(key);
+        }
+        inbox["binding"].as_object_mut().unwrap().remove("number");
+        let j = Job::parse(&inbox).unwrap();
+        assert!(j.inbox() && closed(&j) && owes(&j, &[]).is_none());
+        let s = prompt::said(&j, &Limits::default(), false);
+        assert!(
+            s.contains("names no task") && !s.contains("ask the owner back"),
+            "{s}"
+        );
+
+        // `closed: false` is still the owner's answer and owes an outcome.
+        let mut open = in_topic("answer", "controller");
+        open["notes"][0]["note"]["body"]["closed"] = json!(false);
+        let j = Job::parse(&open).unwrap();
+        assert!(!closed(&j));
+        assert!(owes(&j, &[]).unwrap().contains("no outcome"));
+
+        // `closed: true` with `by` (`closed-by-the-owner.json`), or a non-boolean `closed`, is
+        // refused.
+        let mut with_by = closed_in_topic("architect");
+        let mut bad_note = contract("roles/note.answer.v1.examples/bad/closed-by-the-owner.json");
+        bad_note["env"]["to"] = json!("architect");
+        with_by["notes"][0]["note"] = bad_note;
+        assert!(Job::parse(&with_by).is_err());
+        for (key, value) in [("closed", json!("true")), ("closed", Value::Null)] {
+            let mut bad = closed_in_topic("architect");
+            bad["notes"][0]["note"]["body"][key] = value.clone();
+            assert!(Job::parse(&bad).is_err(), "{key} {value}");
+        }
+
+        let mut v = closed_in_topic("controller");
+        v["rules"] = json!({"revision":7,"text":"Prefer the smaller step."});
+        let s = prompt::said(&Job::parse(&v).unwrap(), &Limits::default(), true);
+        for part in [
+            "seat `controller-demo#12` (controller)",
+            "q-feedf00d",
+            "operator's reason",
+            "no decision of the owner",
+            "owe no outcome",
+            "asked again as q-feedf00e",
+            "Fix drain",
+            "Prefer the smaller step.",
+            "hgl-ai ask --title",
+        ] {
+            assert!(s.contains(part), "{part}: {s}");
+        }
+        for absent in [
+            "owner's words",
+            "It answers your question",
+            "ask reply q-feedf00d --outcome",
+            "Without that outcome",
+            "Without a reply",
+        ] {
+            assert!(!s.contains(absent), "{absent}: {s}");
+        }
     }
 }
