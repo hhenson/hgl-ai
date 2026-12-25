@@ -844,7 +844,10 @@ fn command_path_selects_text_or_json_and_rejects_raw_duplicates_and_request() {
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(out.starts_with("REPO"), "{out}");
     assert!(out.contains("hgl-ai") && out.contains("in-flight"), "{out}");
-    assert!(out.contains("beta") && out.contains("ended (done)"), "{out}");
+    assert!(
+        out.contains("beta") && out.contains("ended (done)"),
+        "{out}"
+    );
     assert!(serde_json::from_str::<Value>(&out).is_err());
 
     // --json mode prints valid JSON with filtered triage state.
