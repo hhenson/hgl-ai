@@ -1,0 +1,33 @@
+{
+  "args": [
+    "layers",
+    "context/core.md",
+    "context/roles/reviewer.md"
+  ],
+  "request": {
+    "tree": {
+      "context/core.md": "<!-- hgl-ai:layer core; cap 200; keeper architect -->\n# Core\n\n- Search the earlier rulings before you ask the owner. [WRK-1]\n- A unit test uses virtual time and starts no process. [WRK-12, hgl-ai#305]\n- How a batch is landed by hand. [docs/roles.md]\n\n## Glossary\n\n- Ready: the author's statement that a head passes its checks.\n",
+      "context/roles/reviewer.md": "<!-- hgl-ai:layer role reviewer; cap 100; keeper architect -->\n# Reviewer\n\n- Read the open findings first. [WRK-7]\n",
+      "docs/roles.md": "# Roles\n"
+    }
+  },
+  "exit": 0,
+  "result": {
+    "rules": [],
+    "files": [],
+    "layers": [
+      {
+        "file": "context/core.md",
+        "layer": "core",
+        "tokens": 82,
+        "cap": 200
+      },
+      {
+        "file": "context/roles/reviewer.md",
+        "layer": "role reviewer",
+        "tokens": 29,
+        "cap": 100
+      }
+    ]
+  }
+}

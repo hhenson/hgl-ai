@@ -217,7 +217,6 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
             "head",
             "base",
             "issue",
-            "life",
             "steps",
             "recipe_rev",
             "keep_going",
@@ -237,6 +236,9 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
         ]
         .iter()
         .all(|k| a["body"][k] == b["body"][k])
+        // A build of main is of no task, and nothing reads its `life`.
+        && (matches!(a["body"]["purpose"].as_str(), Some("release" | "artifact"))
+            || a["body"]["life"] == b["body"]["life"])
 }
 
 #[cfg(test)]
@@ -301,6 +303,24 @@ mod tests {
             let mut changed = next.clone();
             changed["request"][part][key] = "other".into();
             assert!(!same_ask(&first, &changed));
+        }
+        for (purpose, same) in [
+            ("ready", false),
+            ("iterate", false),
+            ("custom", false),
+            ("gate", false),
+            ("release", true),
+            ("artifact", true),
+        ] {
+            let mut none = first.clone();
+            none["request"]["body"]["purpose"] = purpose.into();
+            let mut one = none.clone();
+            one["request"]["body"]["life"] = 118204.into();
+            let mut later = none.clone();
+            later["request"]["body"]["life"] = 118205.into();
+            for (a, b) in [(&none, &one), (&one, &none), (&one, &later)] {
+                assert_eq!(same_ask(a, b), same, "{purpose}");
+            }
         }
     }
 }

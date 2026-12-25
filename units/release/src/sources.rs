@@ -49,6 +49,17 @@ impl std::fmt::Display for Answered {
 
 impl std::error::Error for Answered {}
 
+/// A write was sent and its answer was not read, so it may have been done: the context of its
+/// error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unanswered;
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitHub's answer was not read")
+    }
+}
+
 /// Where in an act on GitHub's `main` it failed, for what of that act went well before: the
 /// context of its error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,7 +183,18 @@ pub struct Tagged {
     pub at: Time,
 }
 
-/// GitHub as a preparation reads it and a sync writes it. [`crate::github::Client`] is the real one.
+/// One run of a workflow at GitHub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRun {
+    /// A later one has a higher number.
+    pub id: u64,
+    pub url: String,
+    /// `None`: it is not over. An error says how it ended, if not with success.
+    pub over: Option<Result<(), String>>,
+}
+
+/// GitHub as a preparation reads it, and a sync and a rehearsal write it.
+/// [`crate::github::Client`] is the real one.
 #[async_trait]
 pub trait Github: Send + Sync {
     /// The names of all tags.
@@ -196,6 +218,23 @@ pub trait Github: Send + Sync {
 
     /// Bring GitHub's `main` into the copy, and say where it is.
     async fn take_main(&self, repo: &str) -> Result<String>;
+
+    /// Put the branch at `commit`, which the copy has: made, or moved forward.
+    async fn branch(&self, repo: &str, branch: &str, commit: &str) -> Result<()>;
+
+    /// The newest run of the workflow with this name that was started by hand on the branch, at
+    /// `commit`.
+    async fn rehearsal(
+        &self,
+        repo: &str,
+        workflow: &str,
+        branch: &str,
+        commit: &str,
+    ) -> Result<Option<WorkflowRun>>;
+
+    /// Start the workflow with this name on the branch, also where it ran there before.
+    /// [`Unanswered`]: it may have been started. With any other error it was not.
+    async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> Result<()>;
 
     /// For `health`: whether it can be asked, without asking it.
     fn check(&self) -> Option<Check> {
@@ -250,6 +289,15 @@ impl Github for Absent {
         bail!(self.0)
     }
     async fn take_main(&self, _: &str) -> Result<String> {
+        bail!(self.0)
+    }
+    async fn branch(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        bail!(self.0)
+    }
+    async fn rehearsal(&self, _: &str, _: &str, _: &str, _: &str) -> Result<Option<WorkflowRun>> {
+        bail!(self.0)
+    }
+    async fn rehearse(&self, _: &str, _: &str, _: &str) -> Result<()> {
         bail!(self.0)
     }
 }
