@@ -384,7 +384,11 @@ impl Notify {
                         if s.key != key {
                             break;
                         }
-                        (false, Some(detail.to_owned()), Some((obs_id, obs_seq, snap)))
+                        (
+                            false,
+                            Some(detail.to_owned()),
+                            Some((obs_id, obs_seq, snap)),
+                        )
                     }
                     Reconcile::Tick(resolved) if resolved.contains(&s.key) => (true, None, None),
                     Reconcile::Tick(_) => {

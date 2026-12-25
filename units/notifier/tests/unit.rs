@@ -292,7 +292,7 @@ async fn the_rules_say_what_is_urgent() {
         .await;
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(sent.title, "p1 question: Pick");
-    assert_eq!(sent.link, "https://console.example/t/q-00000001");
+    assert_eq!(sent.link, "https://console.example/#thread/q-00000001");
     for quiet in ["route-1", "ask-3"] {
         assert_eq!(handled(&mut up, quiet).await, Handled::Done);
         assert_eq!(fleet.item(quiet).await, None);
