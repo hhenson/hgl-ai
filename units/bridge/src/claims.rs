@@ -299,8 +299,17 @@ fn carried(_: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Which user of a tree it is: its kind, and the id that one use alone has. Tree and its
+/// contract let a user have more fields, which say nothing of who it is.
+fn identity(user: &Value) -> Option<(&str, &str)> {
+    let kind = user["kind"].as_str()?;
+    Some((kind, user[kind].as_str()?))
+}
+
 /// The user that `why`, tree's `in-use` for `key`, names as the one that has the tree: a
-/// valid one, and not `asked` (tree, `User::busy`). Tree quotes the marks in its errors.
+/// valid one, and not `asked` (tree, `User::busy`). Tree prints its errors by
+/// `single_line`: the marks are quoted, and a key can look like a secret and be masked, as
+/// that of a repository `seed` is.
 fn other(bus: &Bus, key: &str, why: &str, asked: &Value) -> Option<Value> {
     let text = why.replace("\\\"", "\"");
     let mut read = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
@@ -308,8 +317,9 @@ fn other(bus: &Bus, key: &str, why: &str, asked: &Value) -> Option<Value> {
     let rest = &text[read.byte_offset()..];
     let record = json!({"args":["--request","free.json","--json"],
         "request":{"key":key,"user":owner},"exit":1,"result":{"error":why,"code":"in-use"}});
-    let named = owner != *asked
-        && rest.starts_with(&format!(" has {key}: "))
+    let has = kit::redact::single_line(&format!(" has {key}: "), 1024);
+    let named = identity(&owner) != identity(asked)
+        && rest.starts_with(&has)
         && bus.check("cmd.tree.free.v1", &record).is_ok();
     named.then_some(owner)
 }
@@ -352,6 +362,7 @@ async fn free(
                 }
                 // Another has the tree, so this turn owes no free (cmd.tree.free.v1).
                 "in-use" => {
+                    ensure!(said.exit == 1, "tree free: in-use with another exit");
                     let named = other(bus, key, why, user);
                     owner = Some(named.context("tree free: in-use, and no other user named")?);
                     continue;
@@ -369,7 +380,10 @@ async fn free(
     }
     // One of these turns, asked before it was named.
     ensure!(
-        owner.is_none_or(|owner| !claim.users.contains(&owner)),
+        owner.is_none_or(|owner| {
+            let mut users = claim.users.iter();
+            users.all(|user| identity(user) != identity(&owner))
+        }),
         "a turn cut short still has the tree"
     );
     Ok(Freed::Yes)
@@ -653,6 +667,45 @@ mod tests {
         assert_eq!(t.state(), (2, 0));
     }
 
+    /// A turn of the claim that was asked before is named with a field more.
+    #[tokio::test]
+    async fn a_turn_of_the_same_claim_is_no_other_user() {
+        let mut first = user(ALONE);
+        first["more"] = json!("x");
+        let mut t = T::new(vec![has(&user(CUT), KEY), has(&first, KEY)]);
+        t.claims.end(&t.bus, claim(&[ALONE, CUT]));
+        t.step().await;
+        assert_eq!(t.state(), (2, 1));
+    }
+
+    /// Tree masks what looks like a named secret in its errors, and some keys do.
+    #[tokio::test]
+    async fn another_user_is_known_where_tree_masks_the_key() {
+        let build = json!({"kind":"build","build":"20261219-085000-4c2a19"});
+        let printed = concat!(
+            r#"{\"build\":\"20261219-085000-4c2a19\",\"kind\":\"build\"} has host-a=[redacted] "#,
+            "`hgl-ai build override end 20261219-085000-4c2a19 --reason TEXT` ends it"
+        );
+        for (key, why) in [
+            ("host-a=seed=12", in_use(printed)),
+            ("host-a=seed=12", has(&build, "host-a=seed=12")),
+            (
+                "host-a=my-token=12=debug",
+                has(&build, "host-a=my-token=12=debug"),
+            ),
+            ("seed=demo=12", has(&build, "seed=demo=12")),
+        ] {
+            let text = why.1["error"].as_str().unwrap();
+            assert!(text.contains("[redacted] "), "{text}");
+            let mut t = T::new(vec![why]);
+            let mut claim = claim(&[CUT]);
+            claim.key = key.into();
+            t.claims.end(&t.bus, claim);
+            t.step().await;
+            assert_eq!(t.state(), (1, 0), "{key}");
+        }
+    }
+
     #[tokio::test]
     async fn an_in_use_that_names_no_other_user_keeps_the_tree() {
         let build = json!({"kind":"build","build":"20261219-085000-4c2a19"});
@@ -667,6 +720,13 @@ mod tests {
             has(&user(CUT), KEY),
             (101, has(&build, KEY).1),
         ];
+        let mut more = user(CUT);
+        more["more"] = json!("x");
+        let mut within = user(CUT);
+        within["seat"]["more"] = json!("x");
+        let same = [more, within].map(|user| has(&user, KEY));
+        let exits = [2, 3, 10].map(|exit| (exit, has(&build, KEY).1));
+        let bad: Vec<_> = bad.into_iter().chain(same).chain(exits).collect();
         let tries = bad.len();
         let mut t = T::new(bad.into_iter().chain([has(&build, KEY)]).collect());
         t.claims.end(&t.bus, claim(&[CUT]));
