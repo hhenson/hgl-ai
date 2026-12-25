@@ -6,6 +6,7 @@ use crate::{
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{REPO_ENV, TURN_ENV},
     job::Job,
+    limits::{Limits, TURN_GIB},
     note_send::TurnHandler,
     redact::{redact, single_line},
     soft_limit,
@@ -131,10 +132,11 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
     let profile = if j.control() { "seat" } else { &j.role };
+    let gib = Limits::read(env).count(&TURN_GIB);
     let mut cmd = command(env, "hgl-ai")?;
     cmd.args([
         "cap",
-        "96G",
+        &format!("{gib}G"),
         "--time",
         &soft_limit::HARD_SECS.to_string(),
         "--soft-time",
@@ -310,7 +312,7 @@ impl Run {
         if cap.is_null() {
             // Exit 1 can be a supervisor failure after the command started.
             ensure!(
-                matches!(code, 2 | 126 | 127),
+                matches!(code, 2 | 125 | 126 | 127),
                 "{}",
                 diagnostic
                     .as_deref()
@@ -734,6 +736,18 @@ mod tests {
         json!({"started":true,"status":code,"command_status":code,"method":"scope",
             "memory_limit":false,"time_limit":false,"stopped":false,
             "oom_kills":oom_kills,"local_oom":false})
+    }
+
+    #[test]
+    fn exit_125_is_a_non_start_only_without_a_result() {
+        let run = judged(125, &Value::Null, None);
+        assert_eq!(run.ending.unwrap()["kind"], "start-failed");
+        let mut run = Run::default();
+        assert_eq!(
+            run.complete_cap(Some(125), scope(125, 0), None).unwrap(),
+            125
+        );
+        assert!(run.ending.is_none());
     }
 
     #[test]

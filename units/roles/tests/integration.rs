@@ -17,6 +17,7 @@ mod ask;
 mod busy;
 mod close;
 mod conflict;
+mod deputy;
 mod distil;
 mod ended;
 mod escalate;
@@ -125,7 +126,7 @@ impl Fixture {
         let free = player("free", "cmd.tree.free.v1", "gate-builder.json");
         let remove = player("remove", "cmd.tree.remove.v2", "removed.json");
         let location = player("location", "cmd.seat.where.v1", "where.json");
-        let cap = player("cap", "cmd.cap.run.v1", "passed.json");
+        let cap = player("cap", "cmd.cap.run.v2", "passed.json");
         let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
         fs::create_dir(root.join("bin")).unwrap();
         std::os::unix::fs::symlink(program(), root.join("bin/roles")).unwrap();
@@ -1292,7 +1293,7 @@ fn hard_limits_win_over_truncated_stdout() {
 fn cap_and_pre_spawn_failures_name_the_start_error() {
     let f = Fixture::new();
     f.cap.answer("not-found.json").unwrap();
-    let why = contract("cap/cmd.cap.run.v1.examples/ok/not-found.json")["error"].clone();
+    let why = contract("cap/cmd.cap.run.v2.examples/ok/not-found.json")["error"].clone();
     fs::write(f.root.join("cap-error"), why.as_str().unwrap()).unwrap();
     let r = f.turn(&assign());
     assert_eq!(
@@ -1445,6 +1446,23 @@ fn assert_cap_crash_keeps_writer(marker: &str, why: &str) {
     assert_writer(&r, &j, &start);
     assert!(find(&r, "evt.roles.run").is_none());
     assert!(r.get("run").is_none());
+}
+
+#[test]
+fn a_cap_the_host_did_not_admit_is_a_start_failure() {
+    let f = Fixture::new();
+    f.cap.answer("not-admitted.json").unwrap();
+    let why = contract("cap/cmd.cap.run.v2.examples/ok/not-admitted.json")["error"].clone();
+    fs::write(f.root.join("cap-error"), why.as_str().unwrap()).unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"start-failed","why":why}),
+        "{r}"
+    );
+    assert_no_provider(&r);
+    f.pushed(&r);
+    assert!(f.run.runs().is_empty());
 }
 
 fn cap_without_start(code: i32, time_limit: bool) -> String {

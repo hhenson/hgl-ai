@@ -21,6 +21,16 @@ serves the repository. Legacy seat directories still list, rebind and remove.
 
 A stable lock serializes changes to the place. `make` and `copy` leave the
 tree's user in `user.json` until a matching `free`. A reviewer needs `at`.
+
+With `recover`, a turn that first does the round end an earlier turn of its seat owes
+takes the tree over that turn's claim, or takes a free one (hgl-ai#3088). Every other
+claim is still `in-use`. Tree does not check that the owed turn's processes have ended.
+Where the kept tree's branch cannot be brought to the pushed one, the turn gets the
+checkout as it is, and `refresh` in the result has the reason and a sample of the files
+in the way. Without `recover` that is the error `not-clean`. A lookup that fails, such as
+of a forge that does not answer, and a verdict on a head that a push replaced are errors
+with `recover` too, and leave the owed claim.
+
 Test and debug copies use a pushed commit or replay a gate with
 `from_build` and `merge`. Roles checks the gate result. Tree verifies both
 commits against Git and requires the replay base to be on the forge's
@@ -115,8 +125,7 @@ Git cleanup and leaves a mark for the task.
 Asked again after that, `remove KEY` answers `gone`. With `--salvage` the error also has
 the receipt of the removal that took the place, `salvage` included, for a service that
 lost the first answer (hgl-ai#4950). A task's mark keeps it, and `.main/.gone-<repo>`
-that of a main tree. Told again, `kept` has `dir` alone where its lists take more than
-64 KiB, since the bridge reads no answer over 1 MiB. Where no removal is on record, `--salvage` answers `no-place`. A
+that of a main tree. Where no removal is on record, `--salvage` answers `no-place`. A
 plain remove says `gone` there too: at a task's end no place is what the caller wants.
 Either form still marks a task whose place was never made.
 
@@ -127,7 +136,9 @@ the task's tree stands at and its local branch as merged commits. Without an ans
 has the directory `dir`, the copied `files`, and those `left`: a file over
 10 MiB or past 50 MiB for the place, a link, or one that cannot be read. Names of
 more than 4 MiB stop the removal, and `--salvage` keeps the place whole. `kept`
-is absent if there was no such file or the work landed. Everything else outside
+is absent if there was no such file or the work landed. Where it takes more than
+64 KiB each answer has its `dir` alone, since the bridge reads no answer over
+1 MiB; the task's mark has the lists. Everything else outside
 Git is lost with the place: files that are `left`, `tmp`, `build`, other
 directories and the gate tree. The removal of a legacy tree copies none.
 

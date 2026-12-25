@@ -15,7 +15,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
-| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd. |
+| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -282,6 +282,33 @@ pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
   around the kit's too. A reader in another task, as a bridge's inboxes, gives back in the
   background: keep the runtime for it.
 - A process that is killed gives nothing back.
+
+## Stopped by SIGTERM
+
+`Running::join` takes SIGTERM as `stop` (hgl-ai#4869): the running message or request is
+finished, no other starts, and `join` returns `Ok`. One that is not done within `stop_for`
+is ended where it is, and the hub has it back at once, so the next process gets it without
+`ACK_WAIT`.
+
+```toml
+[kit]
+stop_for = "60s"   # the default; from 1s to 3600s
+```
+
+- The table is read as the service starts, at each health and at the signal, so a change
+  needs no restart. A bad value keeps the last good one, and health has the warning
+  `stop_for` with the value in force. The stop logs it (`HGL_AI_LOG=info`).
+- After `stop_for` a stop still waits for its readers (above). Keep the sum under
+  `TimeoutStopSec`, 90 s by default: systemd kills what is left then.
+- What the program runs beside `join` goes on until `join` returns.
+- A program that stops its service by itself calls `stop` or `stop_unless`, which do not
+  listen. One that only awaits `Running::wait` is ended by the signal at once.
+- Where a former process still holds a message, as where it was killed, or the hub gave one
+  to its last pull after its end, the check `messages` of health warns: `waits for a message
+  that the former process holds, until TIME`. That is for what the service consumes, once a
+  pull waits behind it; a held request holds up no other. `TIME` counts from the delivery. If
+  the former process extended it, the message comes later, and health then gives a later
+  `TIME`.
 
 ## Tests from a pack
 

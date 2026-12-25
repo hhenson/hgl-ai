@@ -13,6 +13,8 @@ pub struct CapSpec {
     /// Off for sanitizer builds (ASan, TSan reserve terabytes of address space); the
     /// resident-memory watchdog still limits the tree.
     pub address_limit: bool,
+    /// Whether the pool of builds and tests holds the memory already (hgl-ai#3051).
+    pub pooled: bool,
 }
 
 impl CapSpec {
@@ -25,7 +27,12 @@ impl CapSpec {
             time: None,
             kill_after: CapSpec::DEFAULT_KILL_AFTER,
             address_limit: true,
+            pooled: false,
         }
+    }
+
+    pub fn with_pooled(self, pooled: bool) -> CapSpec {
+        CapSpec { pooled, ..self }
     }
 
     pub fn with_address_limit(self, address_limit: bool) -> CapSpec {

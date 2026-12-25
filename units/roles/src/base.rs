@@ -1,5 +1,6 @@
 //! The context layers that a session starts from (page 2, context in layers), as `main` or
-//! the request's version has them on the forge. Only [`crate::lines`]'s turn loads them yet.
+//! the request's version has them on the forge. The turns of [`crate::lines`] and
+//! [`crate::deputy`] load them.
 use crate::{
     Env, Git, Result, TreeError, Trees, check_head,
     job::{Job, matches},
@@ -32,13 +33,14 @@ impl Place {
 }
 
 /// The core, the project's and the role's, in that order, and then the layer `own` that the
-/// note is for, where it is none of them. One that cannot be read holds up nothing: a note
+/// note is for, where it is none of them. Without an `own` the turn is about no project, and
+/// has the core and the role's alone. One that cannot be read holds up nothing: a note
 /// comes once, and its lines would be lost.
 pub async fn load(
     env: &Env,
     j: &Job,
     rules: &Value,
-    own: &Place,
+    own: Option<&Place>,
     control: &mut Control<'_>,
 ) -> Vec<Layer> {
     let mut layers = wanted(j, rules, own);
@@ -65,7 +67,7 @@ pub async fn load(
     layers
 }
 
-fn wanted(j: &Job, rules: &Value, own: &Place) -> Vec<Layer> {
+fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
     let note = &j.items()[0].note;
     let context = &rules["context"];
     // Only a project's lines name it in the body. The bridge stamps the worker that sent them,
@@ -78,7 +80,7 @@ fn wanted(j: &Job, rules: &Value, own: &Place) -> Vec<Layer> {
     ];
     let repo = repo.into_iter().find_map(Value::as_str);
     let project = repo
-        .filter(|s| matches(s, crate::lines::REPO))
+        .filter(|s| own.is_some() && matches(s, crate::lines::REPO))
         .map(|repo| Place {
             repo: repo.into(),
             path: None,
@@ -108,7 +110,9 @@ fn wanted(j: &Job, rules: &Value, own: &Place) -> Vec<Layer> {
             })
         })
         .collect();
-    if layers.iter().all(|l| l.place != *own) {
+    if let Some(own) = own
+        && layers.iter().all(|l| l.place != *own)
+    {
         layers.push(Layer {
             key: None,
             name: crate::lines::layer(j),
@@ -210,7 +214,7 @@ mod tests {
         };
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let mut control = Control::new(&j, rx);
-        let layers = load(&env, &j, &Value::Null, &own, &mut control).await;
+        let layers = load(&env, &j, &Value::Null, Some(&own), &mut control).await;
         let unset = Err("[roles] clone_url is not set".to_owned());
         assert_eq!(layers[0].read, unset);
         // As the read of the rules does, a step takes the end.
@@ -219,7 +223,7 @@ mod tests {
         let stop = control.stop.clone();
         control.step(stop.asked()).await;
         assert!(control.ended().is_some());
-        let layers = load(&env, &j, &Value::Null, &own, &mut control).await;
+        let layers = load(&env, &j, &Value::Null, Some(&own), &mut control).await;
         assert_eq!(layers.len(), 1);
         assert_eq!(layers[0].read, Err("it was not read".to_owned()));
     }

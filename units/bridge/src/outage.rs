@@ -31,6 +31,8 @@ pub(super) struct Link {
     /// Why the call that waits now was not answered: of the seat loop, or in
     /// [`Link::beside`] of the service.
     fault: Arc<Mutex<Option<HubError>>>,
+    /// The service is a standby's, which takes no request but health.
+    standby: bool,
 }
 
 /// Whether the hub did not answer, so that nothing is known against the call.
@@ -88,6 +90,15 @@ impl Link {
             seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
             stopping: Default::default(),
             fault: Default::default(),
+            standby: false,
+        }
+    }
+
+    /// The link of a standby: no seat loop is behind it, so no call waits.
+    pub fn standby(self) -> Self {
+        Self {
+            standby: true,
+            ..self
         }
     }
 
@@ -284,7 +295,10 @@ impl Hub for Link {
     /// The service reads its requests here. They end with the seat loop, in
     /// its error, so that the service and the process do.
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        let requests = self.hub.requests(unit).await?;
+        let mut requests = self.hub.requests(unit).await?;
+        if self.standby {
+            requests = standby::health_alone(requests, self.shown.tuning().return_after());
+        }
         let read = (requests, self.clone());
         Ok(
             futures::stream::unfold(read, |(mut requests, link)| async move {

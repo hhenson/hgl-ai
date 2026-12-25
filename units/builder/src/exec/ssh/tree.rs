@@ -67,7 +67,8 @@ impl ShellExecutor {
 
     // Leave stderr to cap. Set recipe variables only inside its child,
     // preserving the remote owner's process marker.
-    pub(super) fn capped_step(&self, ws: &Workspace, step: &StepSpec) -> String {
+    /// `step` under cap, for at most `time`, in whole seconds rounded up.
+    pub(super) fn capped_step(&self, ws: &Workspace, step: &StepSpec, time: Duration) -> String {
         let q = |s: &str| Dialect::Posix.quote(s);
         // Read the source, the clone that tree keeps for it, the pinned mirrors, the SDKs
         // and the checks program, as a local step does.
@@ -93,7 +94,7 @@ impl ShellExecutor {
             "{grants}exec {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
             q(&self.cap),
             step.mem_bytes,
-            step.time.as_secs().max(1),
+            time.as_millis().div_ceil(1000).max(1),
             q(&ws.build),
             q(step.scratch.as_deref().unwrap_or(&ws.tmp))
         );
@@ -349,6 +350,7 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
         time: Duration::from_secs(60),
         mem_bytes: 1 << 30,
         address_limit: false,
+        pooled: false,
         macos_debug: false,
         cargo: None,
         track_profile: false,

@@ -448,7 +448,7 @@ impl Row {
         else {
             return;
         };
-        if !routing.unread(routing.review.as_ref()) {
+        if !routing.left(routing.review.as_ref()) {
             routing.quota = None;
             routing.review_short = None;
         }

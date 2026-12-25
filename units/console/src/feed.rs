@@ -69,7 +69,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 13] = [
+const SOURCES: [Source; 15] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -89,7 +89,16 @@ const SOURCES: [Source; 13] = [
             "deputy.host",
             "deputy.name",
             "deputy.limits",
+            // The menu of the chat, each row with its accounts, which say whether it is free.
+            "deputy.models",
+            "deputy.default",
         ],
+    ),
+    // The control seats. The page says of the one that answers a thread what it does now.
+    all(
+        "doc.state.seat.control.",
+        "doc.state.seat.v2",
+        &["role", "state", "turn", "held", "activity"],
     ),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
@@ -145,6 +154,9 @@ const SOURCES: [Source; 13] = [
     },
     // One document: how each act of the deputy did by its cards.
     all("doc.owner.acts", "doc.owner.acts.v1", &["rows"]),
+    // One document: how often each row of the rules' `wakes` counted, by day. The rest of it is
+    // the notifier's own.
+    all("doc.notifier.wakes", "doc.notifier.wakes.v1", &["days"]),
     // The turns of each day. The page shows the deputy's, whose name is in the rules.
     all("doc.usage.seat.", "doc.usage.seat.v1", &["days"]),
     all(
@@ -347,6 +359,7 @@ impl Feed {
                 "draw_ms": s.tuning.draw_ms,
                 "glide_ms": s.tuning.glide_ms,
                 "weekday_days": s.tuning.weekday_days,
+                "quiet_hours": s.tuning.quiet_hours,
             });
         }
         let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
