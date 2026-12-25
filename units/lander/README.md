@@ -382,7 +382,8 @@ places. No setting and no command declares it empty. A change lands past it only
    saved at the start is tried again every `recheck_seconds`. Where EVT was made again, the time
    passes to the new copy only if that stream was there before the old EVT's first event (#5259).
    That shows only while EVT still has place 1 as the time is saved, or if the stream is older
-   than EVT. A time saved before #5259 passes only in the second case, or if EVT was empty then.
+   than EVT. Equal times show nothing. A time saved before #5259 passes only in the second case,
+   or if EVT was empty then. In a copy that already followed another one then, it counts no more.
 
 Any other change waits. Line 1 is `missing` and names the loss and the oldest turn that
 is not proved. The way out is a new task and pull request, or the operator's `merge`. `evidence` is a warning that
@@ -461,7 +462,7 @@ such copy.
 | --- | --- |
 | `doc.lander.evidence`, the head | from the pages and EVT, as below. So too if it is gone, if a page that it names is unreadable or gone, if a part of its index is lost or changed, if it counts facts in an index and names no root, or if its missing ranges are not in order |
 | `doc.lander.visits.<repo>` | rows that read stay. The others are noted anew: older evidence for those pull requests no longer counts, and the visit is not taken for their first |
-| `doc.lander.byhand.<repo>` | from the start of EVT. What is stated is found under its ID. Nothing lands until the running lander has read again each `main` that Forge told of |
+| `doc.lander.byhand.<repo>` | from the start of EVT. What is stated is found under its ID. Nothing lands until the running lander has read EVT again for each `main` that Forge told of. Those that it knew stay known, also where EVT no longer has the merge |
 | `doc.lander.skipped.<repo>` | rows that read stay. For another one the health check `landing` names `skip-merge` again, once the lander stands at that event |
 
 The evidence head:

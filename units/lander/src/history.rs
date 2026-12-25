@@ -206,7 +206,8 @@ pub(crate) struct Seats {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     read: bool,
     /// That stream was there before the first event of this EVT, so its documents have
-    /// every turn that EVT tells of, also those up to `after`.
+    /// every turn that EVT tells of, also those up to `after`. A copy that follows another
+    /// has it always: without it, a lander from before hgl-ai#5259 took the time unproved.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     older: bool,
 }
@@ -283,7 +284,7 @@ impl Head {
 
     /// When the bridge's stream was made, if that was saved before every loss.
     fn seats(&self) -> Option<Time> {
-        let seats = self.seats?;
+        let seats = self.seats.filter(|s| s.older || self.before.is_none())?;
         let later = self.missing.iter().all(|(a, _)| *a > seats.after);
         (later || seats.read).then_some(seats.made)
     }
@@ -294,7 +295,7 @@ impl Head {
         // What came after `through` is lost too. So are the facts up to `after`: a turn from
         // before the bridge's stream was made is then in no document (hgl-ai#5259).
         let covers = self.seats.is_some_and(|s| {
-            self.through >= s.after && (s.after == 0 || s.older || s.made <= self.made)
+            self.through >= s.after && (s.after == 0 || s.older || s.made < self.made)
         });
         let seats = self.seats().filter(|_| covers);
         Self {
@@ -302,7 +303,7 @@ impl Head {
                 made,
                 after: 0,
                 read: false,
-                older: false,
+                older: true,
             }),
             before: Some(Before {
                 made: self.made,
@@ -373,25 +374,39 @@ pub async fn same_evt(hub: &dyn Hub, saved: Time) -> Result<()> {
     Ok(())
 }
 
+/// [seats] from these states of the bridge's stream and of EVT. `None`: EVT is not, or no
+/// longer, the one made at `made`.
+async fn seats_of(
+    hub: &dyn Hub,
+    made: Time,
+    seats: &hub::StreamState,
+    evt: &hub::StreamState,
+) -> Result<Option<Seats>, HubError> {
+    let (all, tail) = (["evt.>".to_owned()], Place::new(hub::EVENTS, evt.last));
+    let start = Place::new(hub::EVENTS, 0);
+    // Where the first event is gone, nothing shows when it came.
+    let first = match hub.event_next(&all, &start, &tail).await? {
+        EventStep::Event(m) => m.accepted_at(),
+        _ => None,
+    };
+    // Asked last: the event is then of the EVT that `evt` tells of.
+    let same = evt.created == made && evt_made(hub).await? == made;
+    Ok(same.then_some(Seats {
+        made: seats.created,
+        after: evt.last,
+        read: false,
+        // Equal times show no order.
+        older: first.is_some_and(|at| at > seats.created),
+    }))
+}
+
 /// `None`: it cannot be read now. Until it is saved, no loss is got past.
 pub(crate) async fn seats(hub: &dyn Hub, made: Time) -> Option<Seats> {
     let read = async {
         let seats = hub.stream_state(loss::SEATS).await?;
         // Read second: what comes after it was published beside that stream.
         let evt = hub.stream_state("evt.>").await?;
-        let (all, tail) = (["evt.>".to_owned()], Place::new(hub::EVENTS, evt.last));
-        let start = Place::new(hub::EVENTS, 0);
-        // Where the first event is gone, nothing shows when it came.
-        let first = match hub.event_next(&all, &start, &tail).await? {
-            EventStep::Event(m) => m.accepted_at(),
-            _ => None,
-        };
-        Ok::<_, HubError>((evt.created == made).then_some(Seats {
-            made: seats.created,
-            after: evt.last,
-            read: false,
-            older: first.is_some_and(|at| at >= seats.created),
-        }))
+        seats_of(hub, made, &seats, &evt).await
     };
     read.await.unwrap_or_else(|e| {
         let why = crate::redact::redact(&e.to_string());

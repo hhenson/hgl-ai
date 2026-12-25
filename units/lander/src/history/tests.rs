@@ -1327,17 +1327,27 @@ async fn a_head_whose_missing_places_are_not_in_order_is_made_anew() {
 }
 
 /// hgl-ai#5259. A turn of the old EVT from before the bridge's stream was made is in none of
-/// its documents, and the facts that told of it are of the old copy.
+/// its documents, and the facts that told of it are of the old copy. `early`: how many seconds
+/// before that stream it came.
 #[tokio::test]
 async fn the_time_of_the_seat_documents_passes_to_a_new_evt_only_if_they_have_every_turn() {
-    for (early, unreadable) in [(true, false), (true, true), (false, false), (false, true)] {
+    for (early, unreadable) in [
+        (Some(60), false),
+        (Some(60), true),
+        // Equal times do not show which came first.
+        (Some(0), false),
+        (Some(0), true),
+        (None, false),
+        (None, true),
+    ] {
         let (hub, clock) = MemoryHub::scripted();
         let minute = chrono::Duration::seconds(60);
-        let mut all = Vec::new();
-        if early {
-            all.push(event(&hub, "evt.bridge.turn", 1).await);
-        }
         clock.advance(minute);
+        let mut all = Vec::new();
+        if let Some(early) = early {
+            all.push(event(&hub, "evt.bridge.turn", 1).await);
+            clock.advance(chrono::Duration::seconds(early));
+        }
         // It is made after EVT, as an installation does too.
         hub.remake_stream("KV_doc_bridge");
         clock.advance(minute);
@@ -1353,12 +1363,73 @@ async fn the_time_of_the_seat_documents_passes_to_a_new_evt_only_if_they_have_ev
         if unreadable {
             spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
         }
-        let want = (!early).then_some(seats.made);
+        let want = early.is_none().then_some(seats.made);
         // The same holds for one more EVT.
         for _ in 0..2 {
             let h = load(&hub).await;
-            assert_eq!(h.lost().unwrap().seats, want, "{early} {unreadable}");
+            assert_eq!(h.lost().unwrap().seats, want, "{early:?} {unreadable}");
             hub.remake_stream("EVT");
         }
+    }
+}
+
+/// hgl-ai#5259. Both streams and the event have one time.
+#[tokio::test]
+async fn a_bridge_stream_as_old_as_evt_is_not_shown_to_be_older() {
+    let (hub, _) = MemoryHub::scripted();
+    let m = event(&hub, "evt.bridge.turn", 1).await;
+    let mut h = load(&hub).await;
+    h.take(&m, BIG).await.unwrap();
+    assert_eq!(h.head.seats.unwrap().made, h.made());
+    hub.remake_stream("EVT");
+    assert!(load(&hub).await.lost().unwrap().seats.is_none());
+}
+
+/// hgl-ai#5259. The first event read is then of another EVT than the state before it.
+#[tokio::test]
+async fn an_evt_made_again_while_the_seat_time_is_read_gives_none() {
+    let (hub, clock) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    event(&hub, "evt.bridge.turn", 1).await;
+    clock.advance(chrono::Duration::seconds(60));
+    hub.remake_stream("KV_doc_bridge");
+    clock.advance(chrono::Duration::seconds(60));
+    let bridge = own.stream_state(loss::SEATS).await.unwrap();
+    let evt = own.stream_state("evt.>").await.unwrap();
+    let read = async || seats_of(&own, evt.created, &bridge, &evt).await.unwrap();
+    assert!(!read().await.unwrap().older);
+    hub.remake_stream("EVT");
+    event(&hub, "evt.forge.pr", 1).await;
+    assert_eq!(read().await, None);
+}
+
+/// hgl-ai#5259. An earlier lander let the time pass, whatever the old EVT had held.
+#[tokio::test]
+async fn a_seat_time_that_an_earlier_lander_let_pass_counts_no_more() {
+    for (unreadable, again) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (hub, _) = MemoryHub::scripted();
+        load(&hub).await;
+        hub.remake_stream("EVT");
+        let h = load(&hub).await;
+        assert!(h.lost().unwrap().seats.is_some());
+        spoil(&hub, HEAD, |head| {
+            let seats = head["seats"].as_object_mut().unwrap();
+            assert_eq!(seats.remove("older"), Some(json!(true)));
+            assert_eq!(seats["after"], 0);
+            if unreadable {
+                head["pages"] = json!(1);
+            }
+        })
+        .await;
+        if again {
+            hub.remake_stream("EVT");
+        }
+        // A later start and a later EVT say the same.
+        for _ in 0..2 {
+            let h = load(&hub).await;
+            assert!(h.lost().unwrap().seats.is_none(), "{unreadable} {again}");
+        }
+        hub.remake_stream("EVT");
+        assert!(load(&hub).await.lost().unwrap().seats.is_none());
     }
 }

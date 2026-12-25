@@ -186,7 +186,10 @@ async fn an_edit_that_takes_the_question_out_of_the_text_starts_the_task() {
     handled(&ctx, &m).await;
     assert!(assigned(&p).is_empty());
 
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     text(&p, "Nothing to decide.").await;
     p.hub.until(|_| !wakes(&p).is_empty()).await;
     watch.abort();
@@ -205,7 +208,10 @@ async fn a_question_about_an_idle_task_offers_its_place() {
         binding.as_object_mut().unwrap().remove("worker");
         seat_doc(&p, 2385, json!([binding]), json!({})).await;
         let answering = p.answer_requests(&unit).await;
-        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            ctx.hub.clone(),
+            Default::default(),
+        ));
         if named {
             ask(&p, Q, Some("hgl-ai#2385")).await;
         } else {
@@ -246,7 +252,10 @@ async fn an_edit_names_a_question_of_a_worker_that_was_bound_after_it() {
     seat_doc(&p, 500, json!([binding]), json!({})).await;
     ask(&p, Q, None).await;
     ask(&p, OTHER, Some("hgl-ai#500")).await;
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     p.hub.until(|_| !held(&p, 500).is_empty()).await;
     seat_doc(&p, 2385, json!([binding]), json!({})).await;
     text(&p, "Waits for q-0123abcd.").await;
@@ -371,7 +380,7 @@ async fn why_names_each_question_that_holds_the_task() {
         repo: "hgl-ai".into(),
         issue: 2385,
     };
-    let (done, beside) = why::why(ctx.hub.as_ref(), &task).await.unwrap();
+    let (done, beside) = why::why(ctx.hub.as_ref(), &task, 64).await.unwrap();
     assert!(beside.is_empty(), "{beside:?}");
     let said = done.value["decisions"][0]["reason"].as_str().unwrap();
     assert!(

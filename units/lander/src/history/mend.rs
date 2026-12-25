@@ -409,7 +409,8 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
     }
 
     // It is never read anew: a new time would be a false proof.
-    let seats = part::<Seats>(&raw, "seats").filter(|_| own == before);
+    let told = own.is_some() == raw.get("before").is_some();
+    let seats = part::<Seats>(&raw, "seats").filter(|_| told && own == before);
     let through = part(&raw, "through").unwrap_or(0);
     // Ranges that are not in order do not show all that the old head missed.
     let old_missing = old_missing.filter(|ranges| in_order(ranges, through));
@@ -417,6 +418,7 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
         through,
         seats: seats.filter(|_| old_missing.is_some()),
         missing: old_missing.unwrap_or_default(),
+        before: own,
         ..Head::new(made.unwrap_or(Time::UNIX_EPOCH))
     };
     let mut head = if follows {
