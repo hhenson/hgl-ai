@@ -487,7 +487,9 @@ fn command_builds_target(raw: &[&str], target: &str, options: &[String]) -> bool
 /// that command fails.
 fn run_builds_target(run: &str, target: &str, options: &[String]) -> bool {
     const BLANK: [char; 2] = [' ', '\t'];
-    let words = |s: &str| -> Vec<&str> { s.split(BLANK).filter(|w| !w.is_empty()).collect() };
+    fn words(command: &str) -> Vec<&str> {
+        command.split(BLANK).filter(|w| !w.is_empty()).collect()
+    }
     let mut lines: Vec<&str> = run
         .split('\n')
         .map(|line| strip_comment(line).trim_matches(BLANK))
