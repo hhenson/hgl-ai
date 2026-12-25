@@ -1,0 +1,13 @@
+{
+  "args": [
+    "host-a=demo=12",
+    "--life",
+    "118204",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "host-a=demo=12 is gone",
+    "code": "gone"
+  }
+}

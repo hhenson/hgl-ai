@@ -1,0 +1,366 @@
+//! Two bridges of one host on one data directory, as in a handover (hgl-ai#4953).
+use super::*;
+use hgl_ai_kit::hub::memory::Gate;
+
+/// Start a second bridge beside the one that runs. The first one's service is kept busy
+/// until the gate opens, so the second one is given each request. Its loop has looked at
+/// every seat once this returns.
+async fn beside(h: &mut H) -> (Gate, Running) {
+    let busy = h.p.hub.gate("get:doc.bridge.seat.control.missing");
+    h.p.ask("bridge", "run", cancel("other", "missing"))
+        .unwrap();
+    busy.reached().await;
+    let mut second = h.start().await;
+    h.check_loop(&mut second).await;
+    (busy, second)
+}
+
+/// The lock file of a bridge that ends its last turns.
+fn finishing(h: &H) -> std::fs::File {
+    let file = std::fs::File::create(h.opts.data_dir.join("bridge.finishing")).unwrap();
+    file.try_lock().unwrap();
+    file
+}
+
+/// The lock of a seat, as another bridge of this host has it.
+fn has_seat(h: &H, name: &str) -> std::fs::File {
+    let seats = h.opts.data_dir.join("seats");
+    std::fs::create_dir_all(&seats).unwrap();
+    let file = std::fs::File::create(seats.join(format!("{name}.lock"))).unwrap();
+    file.try_lock().unwrap();
+    file
+}
+
+/// A worker's turn that has prepared and waits for a word: its note and its document.
+async fn running_turn(w: &W) -> (Place, Value) {
+    w.bind("impl", 1).await;
+    w.roles.hold(1);
+    w.roles.pipes_reply(1);
+    let place = w.assign("long").await;
+    w.roles.replied(1).await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    (place, w.h.doc(DOC).await)
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_second_bridge_only_reads_a_seat_and_passes_the_end_of_its_turn_on() {
+    let mut w = W::new().await;
+    let first = w.start().await;
+    let (place, doc) = running_turn(&w).await;
+    let bound = w.seats("bound").len();
+    let (busy, mut second) = beside(&mut w.h).await;
+    // The beat tries the lock again, and comes before the request that follows it.
+    w.beats(1).await;
+    w.h.check_loop(&mut second).await;
+    assert_eq!(w.h.doc(DOC).await, doc);
+    assert_eq!(w.h.events("evt.bridge.turn").len(), 1);
+    assert_eq!(w.seats("bound").len(), bound);
+    let end = json!({"turn":doc["turn"]["id"],"decision":{"action":"end"},"reason":"stop"});
+    let end = w.h.p.ask("bridge", "run", end).unwrap();
+    second.wait(|s| s.answered.contains(&end)).await;
+    assert_eq!(w.h.p.reply(&end).unwrap().body["state"], "accepted");
+    w.h.ack(&place).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    let turns = w.h.events("evt.bridge.turn");
+    assert_eq!(turns.len(), 2);
+    assert_ne!(turns[1].body["ending"]["kind"], "restart");
+    busy.open();
+    second.stop().await.unwrap();
+    first.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn the_second_bridge_recovers_the_turn_at_its_beat_once_the_first_is_gone() {
+    let mut w = W::new().await;
+    let first = w.start().await;
+    let (place, doc) = running_turn(&w).await;
+    let alone = json!({"outcome":"clean","messages":[],"owed_end":paid(H1, true)});
+    w.roles.answer(2, alone);
+    let (busy, second) = beside(&mut w.h).await;
+    busy.open();
+    first.stop().await.unwrap();
+    assert_eq!(w.h.doc(DOC).await["turn"]["id"], doc["turn"]["id"]);
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    let ended = w
+        .until(DOC, |d| d["turns"][0]["owed"]["done"]["published"] == true)
+        .await;
+    w.h.ack(&place).await;
+    let failed = &ended["turns"][0]["body"];
+    assert_eq!(failed["id"], doc["turn"]["id"]);
+    assert_eq!(failed["ending"]["kind"], "restart");
+    assert_eq!(w.roles.runs()[1]["owed"]["turn"], doc["turn"]["end_id"]);
+    second.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_ends_at_the_bridge_that_has_the_seat() {
+    let mut h = H::new(json!([])).await;
+    let ask = json!({"kind":"build","id":"old","task":{"repo":"demo","issue":12}});
+    let desk = json!({"seat":{"kind":"control","name":"desk"},"asks":[ask]});
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.doc_create(SEAT, desk).await.unwrap();
+    let first = h.start().await;
+    h.state("waiting", None).await;
+    let (busy, mut second) = beside(&mut h).await;
+    let end = h.p.ask("bridge", "run", cancel("old", "desk")).unwrap();
+    second.wait(|s| s.answered.contains(&end)).await;
+    assert_eq!(h.p.reply(&end).unwrap().body["state"], "done");
+    assert_eq!(h.record().await["asks"], json!([]));
+    let slot = format!("doc.bridge.run.{PLAYED_HOST}");
+    let asked = |w: &hgl_ai_kit::hub::memory::Write| {
+        w.name == slot && w.value["request"]["env"]["id"] == end.as_str()
+    };
+    assert!(h.p.hub.writes().iter().any(asked));
+    busy.open();
+    second.stop().await.unwrap();
+    first.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_hold_gets_no_stopped_while_a_bridge_is_finishing() {
+    let mut h = H::new(json!([restart()])).await;
+    let held = finishing(&h);
+    let mut running = h.start().await;
+    h.state("held", None).await;
+    // Each request is a step of the loop, and each step looks at the drain.
+    for _ in 0..2 {
+        h.check_loop(&mut running).await;
+    }
+    assert!(h.events("evt.bridge.drain").is_empty());
+    drop(held);
+    h.check_loop(&mut running).await;
+    h.p.hub
+        .until(|hub| !messages(hub, "evt.bridge.drain").is_empty())
+        .await;
+    assert_eq!(h.events("evt.bridge.drain")[0].body["outcome"], "stopped");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// Both write the one drain record of their host.
+#[tokio::test(start_paused = true)]
+async fn two_bridges_answer_a_restart_hold_once() {
+    let mut h = H::new(json!([])).await;
+    let first = h.start().await;
+    h.state("idle", None).await;
+    let held = finishing(&h);
+    let (busy, mut second) = beside(&mut h).await;
+    h.change(rules(json!([restart()]))).await;
+    h.state("held", None).await;
+    h.check_loop(&mut second).await;
+    assert!(h.events("evt.bridge.drain").is_empty());
+    h.change(rules(json!([]))).await;
+    h.p.hub
+        .until(|hub| !messages(hub, "evt.bridge.drain").is_empty())
+        .await;
+    h.check_loop(&mut second).await;
+    let drains = h.events("evt.bridge.drain");
+    assert_eq!(drains.len(), 1);
+    assert_eq!(drains[0].body["outcome"], "not-stopped");
+    drop(held);
+    busy.open();
+    // A loop that ended would be an error here.
+    second.stop().await.unwrap();
+    first.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_bound_at_the_other_bridge_is_served_here_once_its_lock_is_free() {
+    let mut w = W::new().await;
+    let mut running = w.start().await;
+    w.h.check_loop(&mut running).await;
+    let held = has_seat(&w.h, "worker.impl.demo.12");
+    let doc = json!({"seat":worker("impl"),"repo":"demo","issue":12,
+        "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+            "step":"dec-impl-1","request":"r"}]});
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    bridge.doc_create(DOC, doc.clone()).await.unwrap();
+    w.beats(1).await;
+    w.h.check_loop(&mut running).await;
+    assert!(w.seats("bound").is_empty());
+    assert_eq!(w.h.doc(DOC).await, doc);
+    drop(held);
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    let bound = |m: &Message| m.body["state"] == "bound" && m.body["seat"] == json!(worker("impl"));
+    w.h.p
+        .hub
+        .until(|hub| messages(hub, "evt.bridge.seat").iter().any(bound))
+        .await;
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The bind is written by the bridge that is asked. What it leaves to be said is said by
+/// the one that has the worker.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_bind_without_the_lock_publishes_nothing_of_the_turn_that_it_ends() {
+    let mut w = W::new().await;
+    let (turn, mut doc) = running_worker(&w, false).await;
+    // Its host is gone: no bind writes over a turn of the host that it binds to.
+    doc["bindings"][0]["host"] = json!("third");
+    // It prepared, so a bridge that has the worker states its start at once.
+    doc["turn"]["prepared"] = json!({});
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let at = bridge.doc_get(DOC).await.unwrap().unwrap().revision;
+    bridge.doc_update(DOC, doc, at).await.unwrap();
+    let held = has_seat(&w.h, "worker.impl.demo.12");
+    let mut running = w.start().await;
+    let mut over = here("impl", 2);
+    over["over"] = json!(true);
+    let reply = w.ask(over).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    w.h.check_loop(&mut running).await;
+    let doc = w.h.doc(DOC).await;
+    assert!(doc.get("turn").is_none());
+    assert_eq!(doc["bindings"][1]["number"], 2);
+    assert!(w.h.events("evt.bridge.turn").is_empty());
+    assert!(w.seats("bound").is_empty());
+    drop(held);
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.p
+        .hub
+        .until(|hub| messages(hub, "evt.bridge.turn").len() == 2)
+        .await;
+    let turns = w.h.events("evt.bridge.turn");
+    assert_eq!(turns[0].body["phase"], "started");
+    assert_eq!(turns[1].body["outcome"], "displaced");
+    assert!(turns.iter().all(|t| t.body["id"] == turn["id"]));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The other bridge read newer rules and wrote the hold that they have.
+#[tokio::test(start_paused = true)]
+async fn a_hold_of_newer_rules_is_not_answered_from_older_ones() {
+    let mut h = H::new(json!([])).await;
+    let now = kit::clock::utc_stamp(h.p.clock.now());
+    let row = json!({"id":"drain-seven","body":{"hold":7,"rules":999_999,"host":PLAYED_HOST,
+        "draining_since":now,"boot":now}});
+    let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.doc_create(&key, json!({"7":row})).await.unwrap();
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    assert!(h.events("evt.bridge.drain").is_empty());
+    assert!(h.doc(&key).await["7"]["body"].get("outcome").is_none());
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// Nothing here holds the desk's document, so its bridge can write a wait after the look
+/// at it, and before the turn is written.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_turn_is_taken_back_where_the_other_bridges_desk_waits_on_its_tree_meanwhile() {
+    let mut w = W::new().await;
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let desk = json!({"seat":{"kind":"control","name":"desk"},"serving":PLAYED_HOST,"asks":[]});
+    let at = bridge.doc_create(SEAT, desk.clone()).await.unwrap();
+    let _held = has_seat(&w.h, "desk");
+    let mut running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.answers(quiet());
+    let start = w.h.p.hub.gate(&format!("put:{DOC}"));
+    let place = w.assign("raced").await;
+    start.reached().await;
+    let mut waits = desk.clone();
+    waits["asks"] = json!([{"id":"req-0104-7c1e","kind":"build",
+        "task":{"repo":"demo","issue":12}}]);
+    let at = bridge.doc_update(SEAT, waits, at).await.unwrap();
+    start.open();
+    w.h.p
+        .hub
+        .until(|hub| {
+            let writes = hub.writes();
+            let mut of = writes.iter().filter(|w| w.name == DOC);
+            of.any(|w| w.value.get("turn").is_some()) && of.any(|w| w.value.get("turn").is_none())
+        })
+        .await;
+    // A beat looks at the desk again, and comes before the request that follows it.
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.check_loop(&mut running).await;
+    assert!(w.h.doc(DOC).await.get("turn").is_none());
+    assert!(w.roles.runs().is_empty());
+    assert!(w.h.events("evt.bridge.turn").is_empty());
+    let note = bridge.doc_get("doc.bridge.note.raced").await.unwrap();
+    assert!(note.is_none_or(|note| note.value.get("end").is_none()));
+    // The wait is over, and the note runs.
+    bridge.doc_update(SEAT, desk, at).await.unwrap();
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.ack(&place).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The bridge that has the worker clears it while the other one binds it again: the new
+/// life waits until the clearing is stated.
+#[tokio::test(start_paused = true)]
+async fn a_bind_again_does_not_write_over_a_clearing_that_is_not_stated() {
+    let mut w = W::new().await;
+    let _held = has_seat(&w.h, "worker.impl.demo.12");
+    let mut doc = json!({"seat":worker("impl"),"repo":"demo","issue":12,
+        "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+            "step":"dec-impl-1","request":"r"}]});
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let at = bridge.doc_create(DOC, doc.clone()).await.unwrap();
+    let running = w.start().await;
+    let save = w.h.p.hub.gate(&format!("put:{DOC}"));
+    let coordinator = w.h.p.connect("coordinator");
+    let until = w.h.p.clock.now() + chrono::Duration::seconds(600);
+    let bind = Draft::new("req.bridge.bind", again(here("impl", 2)));
+    let asked = tokio::spawn(async move { coordinator.request(bind, until).await });
+    save.reached().await;
+    doc["cleared"] = json!(true);
+    let at = bridge.doc_update(DOC, doc.clone(), at).await.unwrap();
+    save.open();
+    // The bind is asked again at a beat, and the clearing is still not stated.
+    w.beats(2).await;
+    assert_eq!(w.h.doc(DOC).await, doc);
+    doc["cleared_by"] = json!({"revision":at.0});
+    bridge.doc_update(DOC, doc, at).await.unwrap();
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    let Answer::Reply(reply) = asked.await.unwrap().unwrap() else {
+        panic!("no answer")
+    };
+    assert_eq!(reply.body["state"], "done", "{}", reply.body);
+    let doc = w.h.doc(DOC).await;
+    assert_eq!(doc["bindings"][1]["number"], 2);
+    assert!(doc.get("cleared").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The turn is written and its note is not claimed yet: a number made void at the other
+/// bridge fences no note, so the turn starts.
+#[tokio::test(start_paused = true)]
+async fn a_void_number_leaves_a_turn_that_starts_at_the_other_bridge() {
+    let mut w = W::new().await;
+    let (_, mut doc) = running_worker(&w, false).await;
+    doc["turn"]["notes"] = json!(["unclaimed"]);
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let at = bridge.doc_get(DOC).await.unwrap().unwrap().revision;
+    bridge.doc_update(DOC, doc.clone(), at).await.unwrap();
+    let _held = has_seat(&w.h, "worker.impl.demo.12");
+    let running = w.start().await;
+    let void = json!({"worker":worker("impl"),"number":2,"host":PLAYED_HOST,"step":"dec-void",
+        "void":true});
+    let reply = w.ask(void).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let note = bridge.doc_get("doc.bridge.note.unclaimed").await.unwrap();
+    assert!(note.is_none());
+    doc["voided"] = json!([2]);
+    assert_eq!(w.h.doc(DOC).await, doc);
+    running.stop().await.unwrap();
+    w.check();
+}
