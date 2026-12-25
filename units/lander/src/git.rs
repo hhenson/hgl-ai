@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::standing::fails;
 use anyhow::Result;
@@ -36,6 +36,21 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The largest file of a commit that is read whole. A change can hold one of any size.
 const MOST_BYTES: u64 = 1 << 20;
 
+/// Largest diff text of a change that the lander reads.
+pub(crate) const MOST_DIFF: usize = 4 << 20;
+
+/// Largest commit log, path list or commit list of a change that the lander reads.
+pub(crate) const MOST_LIST: usize = MOST_BYTES as usize;
+
+/// Safety limit on stdout of any other Git command.
+const MOST_STDOUT: usize = 64 << 20;
+
+/// Most bytes kept from a Git command's stderr; the rest is drained.
+const MOST_STDERR: u64 = MOST_BYTES;
+
+/// Most bytes kept from `git merge-tree` stdout; exit 0 writes one tree id.
+const MERGE_TREE_STDOUT: u64 = 4096;
+
 /// A larger file is not read. The fault is the commit's, so the error is an
 /// [Unmet](crate::standing::Unmet), which no fault of git is.
 pub(crate) fn small_enough(path: &str, size: u64) -> Result<()> {
@@ -45,6 +60,36 @@ pub(crate) fn small_enough(path: &str, size: u64) -> Result<()> {
     let why = format!("{path} has {size} bytes, and the lander reads {MOST_BYTES} at most");
     Err(fails(1, why))
 }
+
+fn too_large(what: &str, limit: usize) -> anyhow::Error {
+    fails(
+        1,
+        format!("{what} exceeds {limit} bytes, and the lander reads {limit} at most"),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum StdoutLimit {
+    /// Fail with [TooLarge] once stdout passes this many bytes.
+    Exact(usize),
+    /// Keep at most this many bytes and drain the rest.
+    Cap(u64),
+}
+
+#[derive(Debug)]
+struct TooLarge(usize);
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "git output exceeds {} bytes, and the lander reads {} at most",
+            self.0, self.0
+        )
+    }
+}
+
+impl std::error::Error for TooLarge {}
 
 /// What a push of refs that move together came to. A push that was not taken
 /// can still have moved them: only the remote's refs say.
@@ -169,7 +214,18 @@ impl GitWorkspace {
         stdin: Option<&[u8]>,
         name: &str,
     ) -> Result<Output> {
-        let done = exec_with_timeout(cmd, stdin, name, self.timeout).await;
+        self.exec_limited(cmd, stdin, name, StdoutLimit::Exact(MOST_STDOUT))
+            .await
+    }
+
+    async fn exec_limited(
+        &self,
+        cmd: tokio::process::Command,
+        stdin: Option<&[u8]>,
+        name: &str,
+        limit: StdoutLimit,
+    ) -> Result<Output> {
+        let done = exec_with_timeout(cmd, stdin, name, self.timeout, limit).await;
         if !done.as_ref().is_ok_and(|out| out.status.code().is_some()) {
             self.cut.store(true, Ordering::Relaxed);
         }
@@ -320,13 +376,11 @@ impl GitWorkspace {
     pub async fn merge_tree(&self, ours: &str, theirs: &str) -> Result<Option<String>> {
         check_head(ours)?;
         check_head(theirs)?;
-        let out = self
-            .run_raw(
-                &["merge-tree", "--write-tree", "--no-messages", ours, theirs],
-                None,
-                None,
-            )
-            .await?;
+        let mut cmd = self.base_command(None)?;
+        cmd.args(["merge-tree", "--write-tree", "--no-messages", ours, theirs]);
+        // On conflict git lists every conflicted file; exit 0 prints only the tree id.
+        let cap = StdoutLimit::Cap(MERGE_TREE_STDOUT);
+        let out = self.exec_limited(cmd, None, "merge-tree", cap).await?;
         match out.status.code() {
             Some(0) => {
                 let text = String::from_utf8(out.stdout)
@@ -493,7 +547,11 @@ impl GitWorkspace {
         check_head(head)?;
         let range = format!("{base}..{head}");
         let log = self
-            .run_raw(&["log", "-z", "--format=%H%n%B", &range], None, None)
+            .run_raw_limited(
+                &["log", "-z", "--format=%H%n%B", &range],
+                "the change's commit log",
+                MOST_LIST,
+            )
             .await?;
         if !log.status.success() {
             return Err(invalid("git log failed"));
@@ -518,7 +576,9 @@ impl GitWorkspace {
         check_head(commit)?;
         let args = ["ls-tree", "-r", "-z", "--full-tree", "--name-only"];
         let args = [&args[..], &[commit, "--", "units/"]].concat();
-        let files = self.run_checked(&args, None, None).await?;
+        let files = self
+            .run_checked_limited(&args, "the change's path list", MOST_LIST)
+            .await?;
         let unit = |file: &&str| {
             let mut parts = file.split('/').skip(2);
             parts.next() == Some("unit.toml") && parts.next().is_none()
@@ -538,11 +598,22 @@ impl GitWorkspace {
         let sizes = self
             .run_checked(&args, None, Some(asked.as_bytes()))
             .await?;
-        check_sizes(&sizes, names)?;
-        let args = ["cat-file", "--batch=%(objecttype) %(objectsize)"];
+        let batch_bytes = check_sizes(&sizes, names)?;
+        let mut cmd = self.base_command(None)?;
+        cmd.args(["cat-file", "--batch=%(objecttype) %(objectsize)"]);
         let out = self
-            .run_checked(&args, None, Some(asked.as_bytes()))
+            .exec_limited(
+                cmd,
+                Some(asked.as_bytes()),
+                "cat-file",
+                StdoutLimit::Exact(batch_bytes),
+            )
             .await?;
+        if !out.status.success() {
+            return Err(invalid("git cat-file failed"));
+        }
+        let out = String::from_utf8(out.stdout)
+            .map_err(|_| invalid("git produced non-UTF-8 output"))?;
         read_batch(&out, names)
     }
 
@@ -559,7 +630,54 @@ impl GitWorkspace {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        exec_with_timeout(cmd, Some(input), "program", self.timeout).await
+        exec_with_timeout(
+            cmd,
+            Some(input),
+            "program",
+            self.timeout,
+            StdoutLimit::Exact(MOST_STDOUT),
+        )
+        .await
+    }
+
+    /// Like [Self::run_raw], with a byte limit on stdout for output that grows with a
+    /// change. Exceeding `limit` returns an [Unmet](crate::standing::Unmet) on line 1.
+    pub(crate) async fn run_raw_limited(
+        &self,
+        args: &[&str],
+        what: &str,
+        limit: usize,
+    ) -> Result<Output> {
+        let mut cmd = self.base_command(None)?;
+        cmd.args(args);
+        let name = args.first().copied().unwrap_or("command");
+        self.exec_limited(cmd, None, name, StdoutLimit::Exact(limit))
+            .await
+            .map_err(|e| {
+                if e.is::<TooLarge>() {
+                    too_large(what, limit)
+                } else {
+                    e
+                }
+            })
+    }
+
+    /// Like [Self::run_checked], with a byte limit on stdout for output that grows with a
+    /// change. Exceeding `limit` returns an [Unmet](crate::standing::Unmet) on line 1.
+    pub(crate) async fn run_checked_limited(
+        &self,
+        args: &[&str],
+        what: &str,
+        limit: usize,
+    ) -> Result<String> {
+        let out = self.run_raw_limited(args, what, limit).await?;
+        if !out.status.success() {
+            return Err(invalid(format!(
+                "git {} failed",
+                args.first().copied().unwrap_or("command")
+            )));
+        }
+        String::from_utf8(out.stdout).map_err(|_| invalid("git produced non-UTF-8 output"))
     }
 
     pub async fn run_checked(
@@ -671,20 +789,34 @@ impl GitWorkspace {
 }
 
 /// The answer of `cat-file --batch-check` with a type and a size in each line. What is no
-/// file is held to the same size, as git would give that whole too.
-fn check_sizes(out: &str, names: &[String]) -> Result<()> {
+/// file is held to the same size, as git would give that whole too. Returns the exact byte
+/// length of the matching `cat-file --batch` output.
+fn check_sizes(out: &str, names: &[String]) -> Result<usize> {
     let lines: Vec<_> = out.split_terminator('\n').collect();
     anyhow::ensure!(lines.len() == names.len(), "incomplete Git object sizes");
+    let mut total = 0_usize;
     for (line, name) in lines.into_iter().zip(names) {
         if line.strip_prefix(name.as_str()) == Some(" missing") {
+            total = total
+                .checked_add(line.len() + 1)
+                .ok_or_else(|| invalid("Git batch too large"))?;
             continue;
         }
         let size = line.split_once(' ').and_then(|(_, n)| n.parse().ok());
         let size = size.ok_or_else(|| invalid("invalid Git object size"))?;
         let path = name.split_once(':').map_or(name.as_str(), |(_, path)| path);
         small_enough(path, size)?;
+        let entry = line
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(size as usize))
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| invalid("Git batch too large"))?;
+        total = total
+            .checked_add(entry)
+            .ok_or_else(|| invalid("Git batch too large"))?;
     }
-    Ok(())
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -692,7 +824,8 @@ fn check_sizes(out: &str, names: &[String]) -> Result<()> {
 fn a_file_that_is_too_large_is_refused_by_its_size() {
     let names = ["a:x".to_owned(), "a:gone".into(), "a:units/y".into()];
     let sizes = |last: u64| format!("blob 4\na:gone missing\nblob {last}\n");
-    check_sizes(&sizes(MOST_BYTES), &names).unwrap();
+    let total = check_sizes(&sizes(MOST_BYTES), &names).unwrap();
+    assert_eq!(total, 12 + 15 + 14 + MOST_BYTES as usize);
     let e = check_sizes(&sizes(MOST_BYTES + 1), &names).unwrap_err();
     assert!(e.is::<crate::standing::Unmet>());
     let why = "units/y has 1048577 bytes, and the lander reads 1048576 at most";
@@ -752,38 +885,157 @@ fn a_batch_has_one_whole_text_for_each_name() {
     }
 }
 
-/// Drain output while writing input. Dropping the wait future on timeout
-/// also drops the child, which is configured with kill_on_drop.
-async fn communicate<T>(
-    mut pipe: impl tokio::io::AsyncWrite + Unpin,
-    input: &[u8],
-    wait: impl Future<Output = std::io::Result<T>>,
+enum ReadError {
+    Io,
+    TooLarge(usize),
+}
+
+async fn read_capped(
+    pipe: impl tokio::io::AsyncRead + Unpin,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut taken = pipe.take(limit);
+    taken.read_to_end(&mut out).await?;
+    let mut rest = taken.into_inner();
+    tokio::io::copy(&mut rest, &mut tokio::io::sink()).await?;
+    Ok(out)
+}
+
+async fn read_stdout(
+    pipe: impl tokio::io::AsyncRead + Unpin,
+    limit: StdoutLimit,
+) -> std::result::Result<Vec<u8>, ReadError> {
+    match limit {
+        StdoutLimit::Exact(limit) => {
+            let mut out = Vec::new();
+            let cap = (limit as u64).saturating_add(1);
+            pipe.take(cap)
+                .read_to_end(&mut out)
+                .await
+                .map_err(|_| ReadError::Io)?;
+            if out.len() > limit {
+                return Err(ReadError::TooLarge(limit));
+            }
+            Ok(out)
+        }
+        StdoutLimit::Cap(limit) => read_capped(pipe, limit).await.map_err(|_| ReadError::Io),
+    }
+}
+
+/// Write stdin while draining stdout and stderr concurrently.
+async fn exchange(
+    stdin: Option<(impl tokio::io::AsyncWrite + Unpin, &[u8])>,
+    stdout: Option<impl tokio::io::AsyncRead + Unpin>,
+    stderr: Option<impl tokio::io::AsyncRead + Unpin>,
+    limit: StdoutLimit,
     subcmd: &str,
-    timeout: Duration,
-) -> Result<T> {
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let write = async move {
-        pipe.write_all(input)
-            .await
-            .map_err(|_| invalid(format!("writing stdin for git {subcmd} failed")))
+        if let Some((mut pipe, input)) = stdin {
+            pipe.write_all(input)
+                .await
+                .map_err(|_| invalid(format!("writing stdin for git {subcmd} failed")))?;
+            drop(pipe);
+        }
+        Ok::<_, anyhow::Error>(())
     };
-    let read = async {
-        wait.await
+    let read_out = async move {
+        let Some(pipe) = stdout else {
+            return Ok(Vec::new());
+        };
+        read_stdout(pipe, limit).await.map_err(|e| match e {
+            ReadError::TooLarge(n) => anyhow::Error::new(TooLarge(n)),
+            ReadError::Io => invalid(format!("git {subcmd} failed")),
+        })
+    };
+    let read_err = async move {
+        let Some(pipe) = stderr else {
+            return Ok(Vec::new());
+        };
+        read_capped(pipe, MOST_STDERR)
+            .await
             .map_err(|_| invalid(format!("git {subcmd} failed")))
     };
-    tokio::time::timeout(timeout, async { tokio::try_join!(write, read) })
+    let ((), out, err) = tokio::try_join!(write, read_out, read_err)?;
+    Ok((out, err))
+}
+
+async fn timed<T>(
+    timeout: Duration,
+    subcmd: &str,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(timeout, work)
         .await
         .map_err(|_| invalid(format!("git {subcmd} timed out")))?
-        .map(|((), output)| output)
 }
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn stalled_patch_input_is_bounded_by_the_git_deadline() {
     let (pipe, _unread) = tokio::io::duplex(1);
-    let err = communicate(pipe, b"patch", async { Ok(()) }, "patch-id", GIT_TIMEOUT)
-        .await
-        .unwrap_err();
+    let none = None::<tokio::io::DuplexStream>;
+    let work = exchange(
+        Some((pipe, b"patch".as_slice())),
+        none,
+        None::<tokio::io::DuplexStream>,
+        StdoutLimit::Exact(MOST_LIST),
+        "patch-id",
+    );
+    let err = timed(GIT_TIMEOUT, "patch-id", work).await.unwrap_err();
     assert!(err.to_string().contains("git patch-id timed out"));
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn bounded_stdout_stops_past_the_limit_and_capped_streams_drain() {
+    // At the exact limit: succeeds.
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let send = async {
+        writer.write_all(&[b'x'; 16]).await.unwrap();
+        drop(writer);
+    };
+    let recv = exchange(
+        None::<(tokio::io::DuplexStream, &[u8])>,
+        Some(reader),
+        None::<tokio::io::DuplexStream>,
+        StdoutLimit::Exact(16),
+        "diff",
+    );
+    let ((), out) = tokio::join!(send, recv);
+    assert_eq!(out.unwrap().0, [b'x'; 16]);
+
+    // Past the limit: stops without reading the rest of a larger stream.
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let producer = tokio::spawn(async move { writer.write_all(&[b'x'; 4096]).await });
+    let err = exchange(
+        None::<(tokio::io::DuplexStream, &[u8])>,
+        Some(reader),
+        None::<tokio::io::DuplexStream>,
+        StdoutLimit::Exact(16),
+        "diff",
+    )
+    .await
+    .unwrap_err();
+    assert!(err.is::<TooLarge>(), "{err}");
+    assert!(producer.await.unwrap().is_err());
+
+    // Capped stream keeps its prefix and drains the rest so the writer finishes.
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let send = async {
+        writer.write_all(&[b'y'; 4096]).await.unwrap();
+        drop(writer);
+    };
+    let recv = exchange(
+        None::<(tokio::io::DuplexStream, &[u8])>,
+        Some(reader),
+        None::<tokio::io::DuplexStream>,
+        StdoutLimit::Cap(16),
+        "merge-tree",
+    );
+    let ((), out) = tokio::join!(send, recv);
+    assert_eq!(out.unwrap().0, [b'y'; 16]);
 }
 
 /// Every workspace Git call awaits this. The boxed process future keeps its
@@ -794,8 +1046,9 @@ fn exec_with_timeout<'a>(
     stdin: Option<&'a [u8]>,
     subcmd: &'a str,
     timeout: Duration,
+    limit: StdoutLimit,
 ) -> std::pin::Pin<Box<impl Future<Output = Result<Output>> + 'a>> {
-    Box::pin(exec_unboxed(cmd, stdin, subcmd, timeout))
+    Box::pin(exec_unboxed(cmd, stdin, subcmd, timeout, limit))
 }
 
 async fn exec_unboxed(
@@ -803,21 +1056,38 @@ async fn exec_unboxed(
     stdin: Option<&[u8]>,
     subcmd: &str,
     timeout: Duration,
+    limit: StdoutLimit,
 ) -> Result<Output> {
-    if let Some(input) = stdin {
+    if stdin.is_some() {
         cmd.stdin(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| invalid(format!("could not run git {subcmd}")))?;
-        let pipe = child.stdin.take().expect("stdin configured as piped");
-        communicate(pipe, input, child.wait_with_output(), subcmd, timeout).await
     } else {
         cmd.stdin(Stdio::null());
-        tokio::time::timeout(timeout, cmd.output())
-            .await
-            .map_err(|_| invalid(format!("git {subcmd} timed out")))?
-            .map_err(|_| invalid(format!("could not run git {subcmd}")))
     }
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| invalid(format!("could not run git {subcmd}")))?;
+    let stdin = child.stdin.take().zip(stdin);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let run = async {
+        let (stdout, stderr) = match exchange(stdin, stdout, stderr, limit, subcmd).await {
+            Ok(done) => done,
+            Err(e) => {
+                let _ = child.kill().await;
+                return Err(e);
+            }
+        };
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| invalid(format!("git {subcmd} failed")))?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    timed(timeout, subcmd, run).await
 }
 
 fn http_origin(url: &str) -> Result<Option<String>> {

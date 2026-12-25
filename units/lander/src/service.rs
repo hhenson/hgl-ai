@@ -1893,8 +1893,11 @@ impl Lander {
                 return Ok(None);
             }
             let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-            if let Some(newer) = remotes.newer_main(main, &ask.head, &known).await? {
-                return Ok(Some(older_main(main, &newer)));
+            match remotes.newer_main(main, &ask.head, &known).await {
+                Ok(Some(newer)) => return Ok(Some(older_main(main, &newer))),
+                Ok(None) => {}
+                Err(e) if e.is::<Unmet>() => return Ok(Some(e.to_string())),
+                Err(e) => return Err(e),
             }
             compared = Some(known.into_iter().map(str::to_owned).collect());
         }
@@ -2158,7 +2161,15 @@ impl Lander {
             j.fetched = true;
             // Against an older `main` its own landings would count as the change's (#4815).
             let known = lane.known_mains();
-            if let Some(newer) = remotes.newer_main(&main, &ask.head, &known).await? {
+            let newer = match remotes.newer_main(&main, &ask.head, &known).await {
+                Ok(newer) => newer,
+                Err(e) if e.is::<Unmet>() => {
+                    j.standing.take::<()>(1, Err(e));
+                    return Ok(j);
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(newer) = newer {
                 let why = older_main(&main, &newer);
                 j.standing.take::<()>(1, Err(on(1, why)));
                 return Ok(j);
@@ -2186,7 +2197,14 @@ impl Lander {
         };
         // The push brings these commits to `main`, and the forge acts on their
         // closing keywords then.
-        let commits = ws.commit_messages(&main, &ask.head).await?;
+        let commits = match ws.commit_messages(&main, &ask.head).await {
+            Ok(commits) => commits,
+            Err(e) if e.is::<Unmet>() => {
+                j.standing.take::<()>(1, Err(e));
+                return Ok(j);
+            }
+            Err(e) => return Err(e),
+        };
         let closes = closing::check(&s.full(&ask.repo), ask.task(), &commits);
         if closes.is_err() {
             j.standing.take(1, closes);
@@ -2208,7 +2226,14 @@ impl Lander {
             head: &ask.head,
             main: &main,
         };
-        let paths = remotes.landing_paths(target, &staged.merge).await?;
+        let paths = match remotes.landing_paths(target, &staged.merge).await {
+            Ok(paths) => paths,
+            Err(e) if e.is::<Unmet>() => {
+                j.standing.take::<()>(1, Err(e));
+                return Ok(j);
+            }
+            Err(e) => return Err(e),
+        };
         let chosen = match landing_file(s) {
             Ok(file) => choose(ws, &ask.repo, &file, &paths, [&main, &staged.merge])
                 .await?
@@ -2950,8 +2975,11 @@ async fn choose(
     let rows = plan::rows(file, repo);
     if plan::whole(rows) {
         for commit in commits {
-            if let Some(unit) = ws.first_unit(commit).await? {
-                return Ok(Err(plan::out_of_date(repo, &unit)));
+            match ws.first_unit(commit).await {
+                Ok(Some(unit)) => return Ok(Err(plan::out_of_date(repo, &unit))),
+                Ok(None) => {}
+                Err(e) if e.is::<Unmet>() => return Ok(Err(e)),
+                Err(e) => return Err(e),
             }
         }
     }

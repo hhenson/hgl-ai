@@ -1,6 +1,10 @@
 //! What no change may bring to `main`: v2's `hygiene_files` and `hygiene_lines`
 //! with their defaults (crates/config/src/github.rs, crates/gh/src/gate.rs).
-use crate::{landing::Staged, standing::blocked};
+use crate::{
+    git::{MOST_DIFF, MOST_LIST},
+    landing::Staged,
+    standing::{Unmet, blocked},
+};
 use anyhow::{Result, ensure};
 use regex::Regex;
 use std::{collections::BTreeSet, sync::LazyLock};
@@ -82,23 +86,36 @@ fn judge(files: &BTreeSet<String>, diff: &str) -> Result<()> {
     }
 }
 
-/// The outer error is git's, the inner ends the ask. What `main` has already
-/// is not this change's.
+/// The outer error is git's, the inner is an [Unmet] for line 1. What `main` has
+/// already is not this change's.
 pub(crate) async fn check(ws: &crate::git::GitWorkspace, staged: &Staged) -> Result<Result<()>> {
-    let diff = async |args: &[&str]| {
+    let diff = async |args: &[&str], what: &str, limit: usize| {
         let fixed = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
         let ends = [staged.main.as_str(), &staged.merge, "--"];
         let args = [&fixed[..], args, &ends].concat();
-        let out = ws.run_raw(&args, None, None).await?;
+        let out = match ws.run_raw_limited(&args, what, limit).await {
+            Ok(out) => out,
+            Err(e) if e.is::<Unmet>() => return Ok(Err(e)),
+            Err(e) => return Err(e),
+        };
         ensure!(out.status.success(), "git diff failed");
-        // A name or a line that is not UTF-8 is read as far as it can be.
-        Ok::<_, anyhow::Error>(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok::<_, anyhow::Error>(Ok(out.stdout))
     };
     let names = ["--name-only", "-z", "--no-renames", "--diff-filter=AMT"];
-    let names = diff(&names).await?;
+    let names = match diff(&names, "the change's path list", MOST_LIST).await? {
+        Ok(names) => names,
+        Err(e) => return Ok(Err(e)),
+    };
     // A file that only moves adds no line.
-    let text = diff(&["--unified=0", "--find-renames", "--dst-prefix="]).await?;
+    let text = ["--unified=0", "--find-renames", "--dst-prefix="];
+    let text = match diff(&text, "the change's diff", MOST_DIFF).await? {
+        Ok(text) => text,
+        Err(e) => return Ok(Err(e)),
+    };
+    // A name or a line that is not UTF-8 is read as far as it can be.
+    let names = String::from_utf8_lossy(&names);
     let names = names.split_terminator('\0').map(String::from).collect();
+    let text = String::from_utf8_lossy(&text);
     Ok(judge(&names, &text))
 }
 
