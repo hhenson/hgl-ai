@@ -1435,6 +1435,15 @@ impl Host {
                 "{app} is not seen stopped. Before its program is replaced: {how}"
             );
         }
+        // cap alone holds what these services run, and only apply looks whether it does.
+        if self.role == Role::Single && ready.replaces_command(self, "cap") {
+            for app in single_user::SERVICES {
+                ensure!(
+                    stopped(self, app),
+                    "{app} is not seen stopped. Before cap is replaced: install stop --single-user"
+                );
+            }
+        }
         // launchd starts a job that was asked for once its program is there.
         let jobs: &[&str] = match self.role {
             // A person's own Mac has no queue: apply alone starts a service there.

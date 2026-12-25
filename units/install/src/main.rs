@@ -300,7 +300,12 @@ async fn dispatch(args: &[&str], json: bool, single: bool) -> Result<ExitCode> {
                 let mut checks = login.layout();
                 let mut unreachable = false;
                 if !hgl_ai_kit::way::any_fail(&checks) {
-                    let (more, offline) = doctor::run(&login.open()?).await?;
+                    let host = login.open()?;
+                    let unstaged = login.unstaged(&host.system(), &host);
+                    let (more, offline) = match unstaged {
+                        Some(rows) => (rows, false),
+                        None => doctor::run(&host).await?,
+                    };
                     checks.extend(more);
                     unreachable = offline;
                 }

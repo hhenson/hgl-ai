@@ -35,9 +35,10 @@ const EXIT: &str = "<key>ExitTimeOut</key><integer>";
 /// The seat and step profiles of cap that a service runs its work in.
 fn profiles(app: &str) -> &'static [&'static str] {
     match app {
-        "builder" => &["build"],
+        "builder" => &["build", "fetch", "source"],
         "tester" => &["test"],
-        _ => &["implementor", "reviewer"],
+        // A turn of a control role has the profile `seat`.
+        _ => &["implementor", "reviewer", "seat"],
     }
 }
 
@@ -49,6 +50,26 @@ code=0
 /bin/launchctl help >/dev/null 2>&1 || code=$?
 [ "$code" = 126 ]
 echo confined"#;
+
+/// launchd opens an output path itself and follows what is there, at each login anew. So
+/// the job opens its log: only a private file of its own with one name gets the output.
+/// It is compared after the open, so a swap in between is seen. A refusal ends with 0,
+/// after which launchd does not try again.
+pub(super) const LOGGED: &str = r#"umask 077
+log=$1
+shift
+[ ! -L "$log" ] || exit 0
+[ ! -e "$log" ] || [ -f "$log" ] || exit 0
+exec 3>>"$log"
+form='%d %i %l %u %Sp'
+me=$(/usr/bin/id -u)
+at=$(/usr/bin/stat -f "$form" "$log")
+[ "$at" = "$(/usr/bin/stat -f "$form" <&3)" ] || exit 0
+case $at in
+*" 1 $me -rw-------") ;;
+*) exit 0 ;;
+esac
+exec "$@" >&3 2>&3 3>&-"#;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Job {
@@ -76,8 +97,10 @@ fn said(sys: &dyn System, cmd: Cmd) -> Option<String> {
     (out.ok() && !out.stdout_invalid).then(|| out.stdout.trim().to_owned())
 }
 
+/// Zero is no time at all, so it does not count as one.
 fn exit_seconds(plist: &str) -> Option<u32> {
-    plist.split_once(EXIT)?.1.split_once('<')?.0.parse().ok()
+    let seconds = plist.split_once(EXIT)?.1.split_once('<')?.0.parse().ok();
+    seconds.filter(|seconds| *seconds > 0)
 }
 
 impl Login {
@@ -235,6 +258,11 @@ impl Login {
             "-i".into(),
             format!("HOME={root}"),
             format!("PATH={SYSTEM_PATH}"),
+            "/bin/sh".into(),
+            "-c".into(),
+            LOGGED.into(),
+            "service".into(),
+            format!("{root}/logs/{app}.log"),
             format!("{root}/bin/{app}"),
         ];
         let words: String = words
@@ -253,12 +281,34 @@ impl Login {
              \x20 <key>RunAtLoad</key><true/>\n\
              \x20 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
              {exit}\
-             \x20 <key>StandardOutPath</key><string>{root}/logs/{app}.log</string>\n\
-             \x20 <key>StandardErrorPath</key><string>{root}/logs/{app}.log</string>\n\
              </dict></plist>\n",
             label = Self::label(app),
             exit = exit.unwrap_or_default(),
         ))
+    }
+
+    /// Whether the log of `app` is one that [`LOGGED`] takes. One that is not there is, and
+    /// `create` makes it.
+    fn log(&self, app: &str, create: bool) -> Result<()> {
+        let path = self.root.join("logs").join(format!("{app}.log"));
+        let file = File::options()
+            .append(true)
+            .create(create)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path);
+        let m = match file {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
+            file => file.and_then(|file| file.metadata()),
+        };
+        ensure!(
+            m.is_ok_and(|m| m.is_file()
+                && m.uid() == self.uid
+                && m.nlink() == 1
+                && m.mode() & 0o777 == 0o600),
+            "logs/{app}.log is not a private file (0600) with one name"
+        );
+        Ok(())
     }
 
     fn managed(&self) -> Managed {
@@ -306,6 +356,35 @@ impl Login {
         }
     }
 
+    /// Whether launchd was told not to start it at a login. That outlives the job and its
+    /// definition, and a loaded job can have it.
+    fn disabled(&self, sys: &dyn System, app: &str) -> Result<bool> {
+        let domain = format!("gui/{}", self.uid);
+        let cmd = Cmd::new("/bin/launchctl").args(["print-disabled", &domain]);
+        let out = sys.run(&cmd.bounded_output(1 << 20))?;
+        let label = format!("\"{}\"", Self::label(app));
+        let unsaid = || format!("launchd does not say whether {label} is disabled");
+        ensure!(
+            out.ok() && !out.stdout_invalid && out.stdout.contains("disabled services = {"),
+            unsaid()
+        );
+        let lines = out.stdout.lines().filter_map(|line| {
+            let rest = line.trim().strip_prefix(&label)?.trim();
+            Some(rest.strip_prefix("=>").unwrap_or_default().trim())
+        });
+        match lines.collect::<Vec<_>>().as_slice() {
+            [] | ["enabled" | "false"] => Ok(false),
+            ["disabled" | "true"] => Ok(true),
+            _ => anyhow::bail!(unsaid()),
+        }
+    }
+
+    fn enable(&self, sys: &dyn System, app: &str) -> Result<()> {
+        self.control(sys, &["enable", &self.target(app)])?;
+        ensure!(!self.disabled(sys, app)?, "launchd keeps {app} disabled");
+        Ok(())
+    }
+
     fn control(&self, sys: &dyn System, args: &[&str]) -> Result<()> {
         let cmd = Cmd::new("/bin/launchctl").args(args.iter().copied());
         let out = sys.run(&cmd.bounded_output(1 << 20))?;
@@ -328,7 +407,12 @@ impl Login {
         });
         let new = self.plist(app, exit)?;
         let target = self.target(app);
+        self.log(app, true)?;
         if old.as_ref() == Some(&new) {
+            if job != Job::Absent && self.disabled(sys, app)? {
+                self.enable(sys, app)?;
+                report!("{app}: was disabled, starts at each login again");
+            }
             match job {
                 Job::Running => {
                     report!("{app}: unchanged, it runs");
@@ -354,7 +438,7 @@ impl Login {
             }
             managed.write(&file, &new, old.as_deref())?;
         }
-        self.control(sys, &["enable", &target])?;
+        self.enable(sys, app)?;
         let domain = format!("gui/{}", self.uid);
         let path = file.to_str().context("bad login path")?;
         // A lost answer can still leave it loaded.
@@ -386,9 +470,18 @@ impl Login {
         let dir = work.join(format!(".check-{}", new_id()));
         host.managed.mkdir(&dir)?;
         let run = || -> Result<bool> {
-            let cmd = cap
-                .args(["cap", "2G", "--time", &time, "--profile", profile])
-                .args(["--writable", dir.to_str().context("work path")?])
+            let mut cmd = cap.args(["cap", "2G", "--time", &time, "--profile", profile]);
+            let mut writable = dir.clone();
+            // A fetch has a checkout to read, and what it writes is outside that.
+            if profile == "fetch" {
+                let checkout = dir.join("checkout");
+                writable = dir.join("run");
+                host.managed.mkdir(&checkout)?;
+                host.managed.mkdir(&writable)?;
+                cmd = cmd.args(["--readable", checkout.to_str().context("work path")?]);
+            }
+            let cmd = cmd
+                .args(["--writable", writable.to_str().context("work path")?])
                 .args(["--", "/bin/sh", "-ceu", PROBE, "check"])
                 .arg(key.to_str().context("credential path")?)
                 .arg(self.home.to_str().context("login path")?);
@@ -433,6 +526,8 @@ impl Login {
                 .with_context(|| format!("credentials/{role}.cred"))?;
             self.agent(app)?;
             self.look(sys, app)?;
+            self.disabled(sys, app)?;
+            self.log(app, false)?;
         }
         for app in &staged {
             for profile in profiles(app) {
@@ -489,12 +584,17 @@ impl Login {
     fn row(&self, sys: &dyn System, app: &str, staged: bool) -> (Check, bool) {
         let name = format!("{app} LaunchAgent");
         let apply = "run install apply --single-user";
-        let look = || -> Result<(Option<bool>, Job)> {
+        let look = || -> Result<(Option<bool>, Job, bool)> {
             let same = match self.agent(app)? {
-                Some(text) => Some(self.plist(app, exit_seconds(&text))? == text),
+                Some(text) => {
+                    // Only the bridge has a time, and it always has one.
+                    let exit = (app == "bridge")
+                        .then(|| exit_seconds(&text).unwrap_or(BRIDGE_EXIT_SECONDS));
+                    Some(self.plist(app, exit)? == text)
+                }
                 None => None,
             };
-            Ok((same, self.look(sys, app)?))
+            Ok((same, self.look(sys, app)?, self.disabled(sys, app)?))
         };
         let state = match look() {
             Ok(state) => state,
@@ -504,29 +604,48 @@ impl Login {
             }
         };
         let row = match (staged, state) {
-            (false, (None, Job::Absent)) => Check::ok(name, "not staged and not there"),
+            (false, (None, Job::Absent, _)) => Check::ok(name, "not staged and not there"),
             (false, _) => Check::fail(
                 name,
                 "there without a staged program",
                 format!("run install stop {app} --single-user"),
             ),
-            (true, (None, Job::Absent)) => Check::warn(name, "staged, not started", apply),
-            (true, (None, _)) => Check::fail(name, "runs, but not from the next login on", apply),
-            (true, (Some(false), _)) => {
+            (true, (None, Job::Absent, _)) => Check::warn(name, "staged, not started", apply),
+            (true, (None, ..)) => Check::fail(name, "runs, but not from the next login on", apply),
+            (true, (Some(false), ..)) => {
                 Check::fail(name, "not the definition that install writes", apply)
             }
-            (true, (_, Job::Absent)) => Check::fail(name, "there, but not loaded", apply),
-            (true, (_, Job::Idle)) => Check::fail(
+            (true, (.., true)) => {
+                Check::fail(name, "disabled, so the next login does not start it", apply)
+            }
+            (true, (_, Job::Absent, _)) => Check::fail(name, "there, but not loaded", apply),
+            (true, (_, Job::Idle, _)) => Check::fail(
                 name,
                 "loaded, but not running",
                 format!("read logs/{app}.log of the stack, then {apply}"),
             ),
-            (true, (_, Job::Running)) => Check::ok(name, "running, and starts at each login"),
+            (true, (_, Job::Running, _)) => Check::ok(name, "running, and starts at each login"),
         };
         (row, staged && state.1 == Job::Running)
     }
 
-    fn rows(&self, sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
+    /// Doctor's rows of a stack that is prepared and has no stage yet, else none. What an
+    /// earlier stack left in launchd shows here too.
+    pub fn unstaged(&self, sys: &dyn System, host: &Host) -> Option<Vec<Check>> {
+        if host.tables.contains_key("install") {
+            return None;
+        }
+        let mut out = self.kind();
+        out.push(Check::warn(
+            "single-user stage",
+            "prepared, and nothing is staged",
+            "run install stage --single-user < FILE",
+        ));
+        out.extend(SERVICES.map(|app| self.row(sys, app, false).0));
+        Some(out)
+    }
+
+    fn kind(&self) -> Vec<Check> {
         let mut out = vec![Check::warn(
             "single-user Mac",
             "every service has your own UID, and Seatbelt alone holds what they run",
@@ -536,10 +655,19 @@ impl Login {
             let fix = "keep one of the two installations";
             out.push(Check::fail("other installation", e.to_string(), fix));
         }
+        out
+    }
+
+    fn rows(&self, sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
+        let mut out = self.kind();
         for app in SERVICES {
             let staged = s.program.contains_key(app);
             let (row, runs) = self.row(sys, app, staged);
             out.push(row);
+            if staged && let Err(e) = self.log(app, false) {
+                let fix = "move it away, then run install stop and install apply --single-user";
+                out.push(Check::fail(format!("{app} log"), e.to_string(), fix));
+            }
             if runs && WORKERS.contains(&app) {
                 out.extend(mac::health(sys, host, app));
             }
@@ -588,8 +716,10 @@ pub(super) mod tests {
     pub(in crate::client) struct Mac {
         home: PathBuf,
         console: Cell<u32>,
-        /// Whether cap has the single-user rules.
-        holds: Cell<bool>,
+        /// The profile for which cap lacks the single-user rules.
+        open: Cell<Option<&'static str>>,
+        /// The labels that no login starts.
+        disabled: RefCell<Vec<String>>,
         /// Whether a job ends when it is asked to.
         ends: Cell<bool>,
         /// The loaded jobs by target: their definition, and whether they run.
@@ -603,7 +733,8 @@ pub(super) mod tests {
             Self {
                 home: home.into(),
                 console: Cell::new(unsafe { libc::geteuid() }),
-                holds: Cell::new(true),
+                open: Cell::default(),
+                disabled: RefCell::default(),
                 ends: Cell::new(true),
                 jobs: RefCell::default(),
                 asked: RefCell::default(),
@@ -613,7 +744,7 @@ pub(super) mod tests {
         fn launchctl(&self, args: &[String]) -> Output {
             let mut jobs = self.jobs.borrow_mut();
             let target = &args[1];
-            if args[0] != "print" {
+            if !args[0].starts_with("print") {
                 self.asked.borrow_mut().push(args[0].clone());
             }
             match args[0].as_str() {
@@ -626,7 +757,19 @@ pub(super) mod tests {
                     }
                     None => Output::failure(113, ""),
                 },
-                "enable" => Output::success(""),
+                "print-disabled" => {
+                    let lines = self.disabled.borrow();
+                    let lines = lines.iter().map(|l| format!("\t\t\"{l}\" => disabled\n"));
+                    let lines: String = lines.collect();
+                    Output::success(format!(
+                        "\tdisabled services = {{\n\t\t\"com.example.x\" => enabled\n{lines}\t}}\n"
+                    ))
+                }
+                "enable" => {
+                    let label = target.rsplit('/').next().unwrap();
+                    self.disabled.borrow_mut().retain(|l| l != label);
+                    Output::success("")
+                }
                 "kickstart" => {
                     jobs.get_mut(target).unwrap().1 = true;
                     Output::success("")
@@ -663,10 +806,23 @@ pub(super) mod tests {
                     let key = &cmd.args[cmd.args.len() - 2];
                     assert!(Path::new(key).is_file(), "{key}");
                     assert_eq!(cmd.args.last().unwrap(), self.home.to_str().unwrap());
-                    if self.holds.get() {
-                        Output::success("confined\n")
-                    } else {
+                    let value = |name: &str| {
+                        let at = cmd.args.iter().position(|arg| arg == name)?;
+                        Some(cmd.args[at + 1].as_str())
+                    };
+                    let profile = value("--profile").unwrap();
+                    let writable = Path::new(value("--writable").unwrap());
+                    assert!(writable.is_dir());
+                    // cap takes a fetch only with a checkout, apart from what it writes.
+                    let checkout = value("--readable").map(Path::new);
+                    assert_eq!(checkout.is_some(), profile == "fetch");
+                    assert!(checkout.is_none_or(|dir| dir.is_dir()
+                        && !dir.starts_with(writable)
+                        && !writable.starts_with(dir)));
+                    if self.open.get() == Some(profile) {
                         Output::failure(1, "")
+                    } else {
+                        Output::success("confined\n")
                     }
                 }
                 "builder" | "tester" => Output::success(r#"{"version":"7","checks":[]}"#),
@@ -923,9 +1079,15 @@ pub(super) mod tests {
         let none = Settings::bootstrap("one", "one", "nats://127.0.0.1:0");
         stack.refused(&none, "no service is staged");
         let s = stack.staged(&SERVICES)?;
-        stack.mac.holds.set(false);
-        stack.refused(&s, "nothing was started");
-        stack.mac.holds.set(true);
+        for profile in SERVICES
+            .iter()
+            .flat_map(|app| profiles(app).iter().copied())
+        {
+            stack.mac.open.set(Some(profile));
+            stack.refused(&s, "nothing was started");
+            stack.refused(&s, &format!("the profile {profile} "));
+        }
+        stack.mac.open.set(None);
         assert!(stack.agents().is_empty());
         // The checks leave nothing behind.
         for dir in ["work", "build", "test"] {
@@ -967,7 +1129,14 @@ pub(super) mod tests {
         let rows = rows_at(&stack, &s)?;
         assert!(!hgl_ai_kit::way::any_fail(&rows), "{rows:?}");
         let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
-        for name in ["implementor", "reviewer", "build"] {
+        for name in [
+            "implementor",
+            "reviewer",
+            "seat",
+            "build",
+            "fetch",
+            "source",
+        ] {
             assert!(names.contains(&format!("single-user Seatbelt {name}").as_str()));
         }
         assert!(names.contains(&"builder") && !names.contains(&"single-user Seatbelt test"));
@@ -989,8 +1158,123 @@ pub(super) mod tests {
         assert_eq!(row(builder)?.level, Level::Fail);
         fs::remove_file(&file)?;
         assert!(row(builder)?.detail.contains("next login"));
-        stack.mac.holds.set(false);
-        assert_eq!(row("single-user Seatbelt build")?.level, Level::Fail);
+        stack.mac.open.set(Some("source"));
+        assert_eq!(row("single-user Seatbelt build")?.level, Level::Ok);
+        assert_eq!(row("single-user Seatbelt source")?.level, Level::Fail);
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_wants_an_end_time_for_the_bridge_alone() -> Result<()> {
+        let stack = Stack::new()?;
+        let s = stack.staged(&["bridge", "builder"])?;
+        stack.apply(&s)?;
+        let time = |seconds: u32| format!("  {EXIT}{seconds}</integer>\n");
+        let own = time(BRIDGE_EXIT_SECONDS);
+        let end = "</dict></plist>\n";
+        for (app, from, to) in [
+            ("bridge", own.as_str(), String::new()),
+            ("bridge", own.as_str(), time(0)),
+            ("builder", end, time(600) + end),
+        ] {
+            stack.mac.asked();
+            let file = stack.login.file(app);
+            let text = fs::read_to_string(&file)?;
+            assert!(text.contains(from), "{text}");
+            put(&file, &text.replace(from, &to), 0o600)?;
+            let (row, _) = stack.login.row(&stack.mac, app, true);
+            assert!(row.detail.starts_with("not the definition"), "{row:?}");
+            // Apply agrees, and mends it.
+            stack.apply(&s)?;
+            assert_eq!(stack.mac.asked(), "bootout enable bootstrap");
+            assert_eq!(fs::read_to_string(&file)?, text);
+        }
+        put(
+            &stack.login.file("bridge"),
+            &fs::read_to_string(stack.login.file("bridge"))?.replace(&own, &time(600)),
+            0o600,
+        )?;
+        let (row, _) = stack.login.row(&stack.mac, "bridge", true);
+        assert_eq!(row.level, Level::Ok);
+        Ok(())
+    }
+
+    #[test]
+    fn a_disabled_job_is_enabled_without_a_restart() -> Result<()> {
+        let stack = Stack::new()?;
+        let s = stack.staged(&["bridge"])?;
+        stack.apply(&s)?;
+        stack.mac.asked();
+        let disable = || {
+            let label = Login::label("bridge");
+            stack.mac.disabled.borrow_mut().push(label);
+        };
+        disable();
+        let (row, _) = stack.login.row(&stack.mac, "bridge", true);
+        assert!(row.level == Level::Fail && row.detail.starts_with("disabled"));
+        stack.apply(&s)?;
+        assert_eq!(stack.mac.asked(), "enable");
+        let (row, _) = stack.login.row(&stack.mac, "bridge", true);
+        assert_eq!(row.level, Level::Ok);
+
+        disable();
+        let target = stack.login.target("bridge");
+        stack.mac.jobs.borrow_mut().get_mut(&target).unwrap().1 = false;
+        stack.apply(&s)?;
+        assert_eq!(stack.mac.asked(), "enable kickstart");
+        Ok(())
+    }
+
+    #[test]
+    fn a_log_that_leads_out_of_the_stack_gets_no_output() -> Result<()> {
+        let stack = Stack::new()?;
+        let s = stack.staged(&["bridge"])?;
+        let log = stack.login.root.join("logs/bridge.log");
+        let own = stack.login.home.join("notes");
+        put(&own, "mine", 0o600)?;
+        let refused = || -> Result<()> {
+            stack.refused(&s, "logs/bridge.log is not a private file");
+            assert!(stack.agents().is_empty());
+            let rows = rows_at(&stack, &s)?;
+            let row = rows.iter().find(|row| row.name == "bridge log");
+            assert_eq!(row.context("no row")?.level, Level::Fail);
+            fs::remove_file(&log)?;
+            Ok(())
+        };
+        std::os::unix::fs::symlink(&own, &log)?;
+        refused()?;
+        fs::hard_link(&own, &log)?;
+        refused()?;
+        put(&log, "", 0o644)?;
+        refused()?;
+        assert_eq!(fs::read_to_string(&own)?, "mine");
+
+        stack.apply(&s)?;
+        assert_eq!(log.metadata()?.mode() & 0o777, 0o600);
+        // Its own job opens the log, not launchd.
+        let text = fs::read_to_string(stack.login.file("bridge"))?;
+        assert!(!text.contains("StandardOutPath") && !text.contains("StandardErrorPath"));
+        assert!(text.contains(&xml(LOGGED)));
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_reads_a_stack_without_a_stage() -> Result<()> {
+        let stack = Stack::new()?;
+        let rows = || -> Result<Vec<Check>> {
+            let rows = stack.login.unstaged(&stack.mac, &stack.login.open()?);
+            rows.context("it is staged")
+        };
+        let found = rows()?;
+        assert!(!hgl_ai_kit::way::any_fail(&found), "{found:?}");
+        assert!(found.iter().any(|row| row.name == "single-user stage"));
+        // One that an earlier stack left.
+        let job = (stack.login.file("tester").display().to_string(), true);
+        let target = stack.login.target("tester");
+        stack.mac.jobs.borrow_mut().insert(target, job);
+        let found = rows()?;
+        let row = found.iter().find(|row| row.name == "tester LaunchAgent");
+        assert_eq!(row.context("no row")?.level, Level::Fail);
         Ok(())
     }
 

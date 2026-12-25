@@ -1239,6 +1239,61 @@ echo confined
         assert_eq!(fs::read_dir(&agents)?.count(), 2);
         apply()?;
         assert_eq!(fs::read_dir(&agents)?.count(), 3);
+
+        // cap holds what all of them run, so none may be there while it is replaced.
+        let new = f.table("cap", &format!("{CAP}# new\n"), "replace=true\n")?;
+        let replace = || f.stage_by(&layout, &new, |h, app| single_user::stopped(&mac, h, app));
+        for left in single_user::SERVICES {
+            let state = f.state()?;
+            let e = replace().err().context("one runs")?.to_string();
+            assert!(e.contains(left) && e.contains("cap is replaced"), "{e}");
+            assert_eq!(f.state()?, state);
+            login.stop(&mac, &[left])?;
+        }
+        replace()?;
+        apply()?;
+        assert_eq!(fs::read_dir(&agents)?.count(), 3);
+        Ok(())
+    }
+
+    /// The shell of a LaunchAgent, with this system's `stat`.
+    #[test]
+    fn a_service_writes_to_no_log_but_a_private_file_of_its_own() -> Result<()> {
+        let script = if cfg!(target_os = "macos") {
+            single_user::LOGGED.to_owned()
+        } else {
+            let look = "look() { stat -c '%d %i %l %u %A' \"${2:--}\"; }\n";
+            look.to_owned() + &single_user::LOGGED.replace("/usr/bin/stat -f", "look")
+        };
+        let dir = Home::new(SINGLE_DIRS)?;
+        let (log, own) = (dir.path.join("logs/x.log"), dir.path.join("own"));
+        let run = || -> Result<()> {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script.as_str(), "service"]).arg(&log);
+            cmd.args(["/bin/sh", "-c", "echo out; echo err >&2"]);
+            // A refusal is no failure, or launchd would try again.
+            ensure!(cmd.run()?.success(), "it failed");
+            Ok(())
+        };
+        run()?;
+        run()?;
+        assert_eq!(fs::read_to_string(&log)?, "out\nerr\nout\nerr\n");
+        assert_eq!(log.metadata()?.mode() & 0o777, 0o600);
+        fs::remove_file(&log)?;
+
+        std::os::unix::fs::symlink(&own, &log)?;
+        run()?;
+        assert!(!own.exists());
+        put(&own, "mine", 0o600)?;
+        run()?;
+        fs::remove_file(&log)?;
+        fs::hard_link(&own, &log)?;
+        run()?;
+        assert_eq!(fs::read_to_string(&own)?, "mine");
+        fs::remove_file(&log)?;
+        put(&log, "", 0o644)?;
+        run()?;
+        assert_eq!(fs::read_to_string(&log)?, "");
         Ok(())
     }
 

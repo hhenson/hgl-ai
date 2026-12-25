@@ -348,11 +348,12 @@ session. No Mac has run this yet: its tests play launchd, the account records an
 | `install prepare` | Makes the private directories. What is there stays |
 | `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
 | `install login ACCOUNT --runtime RUNTIME [--pasted] [--reauth]` | Signs an account in. A runtime whose CLI has no login directory of its own on macOS (Claude, AGY) is refused: it could replace your own sign-in |
-| `install apply [--bridge-exit-seconds N]` | Writes and loads a LaunchAgent for each staged service, now and for each login. One that runs with the same definition is left alone, and one that ended is started again. `N` is how long the bridge may end its running turns before launchd kills it: 86400, or what an earlier run set |
-| `install stop [SERVICE...]` | Ends all or these, and removes their definitions. The stack stays. Do it before a stage that replaces a program, then `apply` |
-| `doctor` | Also has rows for the directories, for each LaunchAgent and for each profile's confinement |
+| `install apply [--bridge-exit-seconds N]` | Writes and loads a LaunchAgent for each staged service, now and for each login. One that runs with the same definition is left alone, one that ended is started again, and one that was disabled is enabled. `N` is how long the bridge may end its running turns before launchd kills it: 86400, or what an earlier run set |
+| `install stop [SERVICE...]` | Ends all or these, and removes their definitions. The stack stays. Do it before a stage that replaces a program, for all services before one that replaces `cap`, then `apply` |
+| `doctor` | Also has rows for the directories, for each LaunchAgent and for each profile's confinement. After `prepare` alone it has the first two |
 
-The services' output is in `logs/<service>.log` of the stack. A cut-off command is run again.
+The services' output is in `logs/<service>.log` of the stack. Each start opens it anew and
+runs nothing where it is a link, has a second name or is not 0600. A cut-off command is run again.
 
 From v2 at `crates/install/src/client/single_user.rs`: the session check, `env -i`, the order
 of `launchctl` calls, the ownership check of a definition and the refusal to start without

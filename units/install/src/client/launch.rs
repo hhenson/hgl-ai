@@ -769,6 +769,18 @@ impl Ready {
         self.pending.iter().any(|(path, _)| of.contains(path))
     }
 
+    /// Whether this replaces a program or a launcher of the command `name`.
+    pub(super) fn replaces_command(&self, host: &Host, name: &str) -> bool {
+        let root = host.commands();
+        let unit = root.join("units").join(name).join("bin");
+        let of = [
+            host.base.join("bin").join(name),
+            root.join("bin").join(name),
+        ];
+        let mut moved = self.moved.keys().map(|key| host.home.join(key));
+        moved.any(|path| of.contains(&path) || path.starts_with(&unit))
+    }
+
     /// The services of which this replaces the program or its launcher, and
     /// those of which it replaces the settings.
     pub(super) fn replaced(&self, host: &Host) -> [Vec<&'static str>; 2] {
