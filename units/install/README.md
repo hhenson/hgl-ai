@@ -295,10 +295,11 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
   or replaced while its queue holds a request, since launchd would start it.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
-- If the tester's settings name `scratch` under `/Volumes/<name>` and a
-  non-zero `scratch_memory_gib`, its launcher makes an APFS disk in memory of
-  that size with mode 0700 before starting the tester, when nothing is mounted
-  there. A failure warns on stderr and starts the tester anyway.
+- If the tester's settings name `scratch` and a non-zero `scratch_memory_gib`,
+  its launcher makes an APFS disk in memory of that size with mode 0700 before
+  starting the tester when `scratch` is `/Volumes/<name>` and nothing is
+  mounted there. Any other path or failure warns on stderr and starts the
+  tester anyway.
 
 **What the operator puts there** before the first gate, as the build user. Neither
 the bootstrap nor stage does it, and what is missing ends each build as not run
