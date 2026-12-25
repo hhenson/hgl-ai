@@ -227,6 +227,27 @@ async fn install(root: &Path, forge: &Forge, hub: &LaidOut) -> pipe::Sender {
         .unwrap()
 }
 
+/// The lander's second host: a bare repository. It returns where that says each commit
+/// that its `main` moves to.
+async fn second_host(root: &Path, forge: &Forge) -> pipe::Receiver {
+    let bare = forge.second();
+    ok(Command::new("git")
+        .args(["init", "-q", "--bare"])
+        .arg(&bare))
+    .await;
+    let moved = root.join("moved");
+    ok(Command::new("mkfifo").arg(&moved)).await;
+    let hook = format!(
+        "#!/bin/sh\nwhile read old new ref; do\n\
+         [ \"$ref\" != {MAIN} ] || echo \"$new\" > {}\ndone\n",
+        quoted(&moved)
+    );
+    put(&bare.join("hooks/post-receive"), &hook, 0o755);
+    // Open for writing too, so that the hook never waits for the test.
+    let mut open = pipe::OpenOptions::new();
+    open.read_write(true).open_receiver(moved).unwrap()
+}
+
 /// What a program says of itself. It logs little: its health has its troubles.
 async fn health(operator: &NatsHub, unit: &str) {
     let ask = Draft::new(format!("req.{unit}.health"), json!({}));
@@ -394,11 +415,8 @@ async fn land(root: &Path, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>
         .await;
     let mut adaptor = start(root, "adaptor", &program("hgl-ai-forge"), &[]);
 
-    // The lander. Its second host is a bare repository.
-    ok(Command::new("git")
-        .args(["init", "-q", "--bare"])
-        .arg(forge.second()))
-    .await;
+    // The lander, with its second host.
+    let second = second_host(root, forge).await;
     private(
         &root.join("lander.toml"),
         &format!(
@@ -415,6 +433,7 @@ async fn land(root: &Path, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>
     let gate = peers::gate(connect(&builder).await, connect(&tester).await, forge);
     let mut farm = Farm {
         forge,
+        second,
         events,
         state,
         bridge,

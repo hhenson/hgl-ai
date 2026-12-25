@@ -8,7 +8,7 @@ use crate::{
 use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, State, hub::nats::NatsHub};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::process::Command;
+use tokio::{io::AsyncReadExt, net::unix::pipe, process::Command};
 
 pub const REPO: &str = "repos/owner/demo";
 /// How the adaptor's comment with a review's receipt begins.
@@ -16,6 +16,8 @@ const RECEIPT: &str = "Review receipt:";
 
 pub struct Farm<'a> {
     pub forge: &'a Forge,
+    /// Each commit that the second host's `main` moves to, on a line.
+    pub second: pipe::Receiver,
     pub events: Events,
     /// It reads the documents.
     pub state: NatsHub,
@@ -176,6 +178,10 @@ impl Farm<'_> {
         let show = ["show", "--no-patch", "--format=%P %T", merge];
         let judged = format!("{} {} {}", task.main, task.head, task.tree);
         assert_eq!(git(self.forge.bare(), &show).await, judged);
+        // The second host gets it after the landing is stated (hgl-ai#4511).
+        let mut moved = [0; 41];
+        self.second.read_exact(&mut moved).await.unwrap();
+        assert_eq!(moved, *format!("{merge}\n").as_bytes());
         assert_eq!(git(self.forge.second(), &["rev-parse", MAIN]).await, merge);
         merge.to_owned()
     }

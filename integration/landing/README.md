@@ -19,8 +19,8 @@ Forgejo's repository, installed as `units/forge/README.md` says, Forgejo with
 its webhook and a protected `main`, the hub with the rights of `contracts/`.
 
 **Played:** the coordinator's ask, the pull request's tier label (`tier-2`, which the
-adaptor sets on the coordinator's decision, hgl-ai#3382), the bridge's record of each worker
-(`doc.bridge.seat`, which a bind by the coordinator causes), its Ready, turn and
+adaptor sets on the coordinator's decision, hgl-ai#3382), the bridge's record of each
+worker (`doc.bridge.seat`, which a bind by the coordinator causes), its Ready, turn and
 review, the builder, the tester and the rules. The second host is a bare repository.
 Nothing between the lander and the receiver is played.
 
@@ -29,10 +29,10 @@ The test covers, in order:
 1. The lander's fence passes the receiver.
 2. An event is stored between the lander's last read and the receiver's check.
    The receiver refuses both refs, and the lander counts the refusal by the place.
-3. The next attempt moves `main` and the mark, and `evt.lander.landed` follows. The
-   adaptor closes the issue and the pull request, which has two comments: the
-   review's receipt, there before the ask (hgl-ai#3767), and one with the landed
-   commit (hgl-ai#3695).
+3. The next attempt moves `main` and the mark, and `evt.lander.landed` follows. Then
+   the second host's `main` moves to the same merge (hgl-ai#4511). The adaptor closes
+   the issue and the pull request, which has two comments: the review's receipt, there
+   before the ask (hgl-ai#3767), and one with the landed commit (hgl-ai#3695).
 4. A second task, of the other unit, gets its issue, branch and worker only now. It
    gets its pull request, its own unit's gate and its landing too. The adaptor is
    stopped while the lander pushes. Started again, it closes both before it serves,
