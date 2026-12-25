@@ -1,0 +1,14 @@
+{
+  "env": {
+    "id": "ir-20261226-b-no-commit",
+    "kind": "req.integration.run",
+    "v": 1,
+    "time": "20261226T092955Z",
+    "sender": "operator",
+    "until": "20261226T093455Z",
+    "reply": "_INBOX.operator.ir-20261226-b-no-commit"
+  },
+  "body": {
+    "repo": "hgl-ai"
+  }
+}

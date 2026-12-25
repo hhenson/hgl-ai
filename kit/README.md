@@ -192,7 +192,16 @@ gives the files.
 
 The marks are read on connecting. After a change of the layout a unit connects anew.
 `fetch` by a unit that reads no note gives `None` for a note's id. Where the unit writes
-notes it is `Denied` for each id that is not an event's, as the id may be of its own note.
+notes it is `Denied` for each id that is not a stored event's, as the id may be of its own
+note. So a unit that writes notes and asks for an event that may not be out yet, or for a
+note that it sent, needs the read of the notes. If it consumes none, a row gives it:
+`target = { kind = "stream", stream = "NOTE" }`, `access = "r"`.
+
+The hub in memory holds a unit to the same reads once `Player::limit_reads` gives it a
+`unit.toml`. Of the rows that `MemoryHub::rights` took it counts those that give each read of
+what they name: a `stream` of `EVT` or `NOTE`, and `keys` with `>`. Any other read row, as
+`by-sequence`, gives some reads on NATS and none in memory. One of `stream-info` or `canary`
+gives the hub's right, but no mark: the kit's client still refuses it.
 
 ## The contracts in the program
 
@@ -371,9 +380,11 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 | Document | |
 | --- | --- |
 | `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. None for a request that only reads. |
-| `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request with no `until` or one that only reads. |
+| `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
-| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. |
+| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. |
+| `doc.<unit>.override-part.<request>.<side>.<n>` | One part of a rewrite's `before` or `after` (`override-part.v1`), where the event has no room for the record with it inline. A way gives the whole value; the kit writes the parts, then the record. `Record::value` reads it back. |
+| `doc.<unit>.override-plan.<id>` | Which values of that rewrite are in parts, with their digests, and the attempt that writes them. An attempt takes it by revision before it writes a part, and writes only while it holds it; once it says `written`, no attempt writes a part. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`), and `accepted_at`, when the hub took it. An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
 | `doc.<unit>.stuck.<id>` | A message that the unit could not get past, whole at its place, when the hub took it, and its delivery's state: `stuck`, `trying`, `past`, `aside`, `termed`. It names the consumer whose delivery it is; only that consumer's settlement moves it on. Each step is put-if-revision; `past` is written before the delivery is acknowledged, and `termed` after it is terminated. A `skip` is done once it is `termed`, or the hub says the delivery is settled. |
 

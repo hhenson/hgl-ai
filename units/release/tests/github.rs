@@ -18,7 +18,7 @@ use hgl_ai_release::{
     List,
     figures::Live,
     github::{Client, Put, Step, http::Reply, proof::prove},
-    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Wrong},
+    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Unanswered, Wrong},
     sync::Syncer,
 };
 use serde_json::{Value, json};
@@ -537,6 +537,91 @@ async fn a_run_of_another_workflow_at_the_commit_is_not_taken_for_it() {
     w.hub.state().ends_of.insert(FILE, None);
     let e = error(watch.finished(FILE, &main, "push", "1.0").await).to_string();
     assert!(e.contains("not over"), "{e}");
+}
+
+/// The rehearsal goes by the workflow's name in the list, on the branch and the commit alone.
+#[tokio::test]
+async fn a_rehearsal_is_the_newest_run_of_its_workflow_on_its_branch() {
+    let w = World::new();
+    let main = w.main();
+    let (name, branch) = ("Release bundles", "release/1.0");
+    let workflows = vec![("CI", "ci.yml", "active"), (name, FILE, "active")];
+    w.hub.state().workflows = workflows.clone();
+    let look = async || w.client.rehearsal(REPO, name, branch, &main).await;
+
+    for _ in 0..2 {
+        w.client.branch(REPO, branch, &main).await.unwrap();
+    }
+    assert_eq!(w.hub.at("heads/release/1.0"), Some(main.clone()));
+    assert_eq!(pushes(&w.calls()), 1);
+    // Another workflow there, and this one on another branch, are not it.
+    w.hub
+        .state()
+        .started
+        .push(("ci.yml".into(), branch.into(), main.clone()));
+    w.hub
+        .state()
+        .started
+        .push((FILE.into(), "main".into(), main.clone()));
+    assert_eq!(look().await.unwrap(), None);
+
+    w.hub.state().ends = None;
+    w.client.rehearse(REPO, name, branch).await.unwrap();
+    let first = look().await.unwrap().unwrap();
+    assert_eq!(first.over, None);
+    assert_eq!(first.url, format!("{WEB}/runs/{}", first.id));
+    // It is started again also where one was there, and the newest counts.
+    w.hub.state().ends = Some("failure");
+    w.client.rehearse(REPO, name, branch).await.unwrap();
+    let second = look().await.unwrap().unwrap();
+    assert!(second.id > first.id);
+    let why = second.over.unwrap().unwrap_err();
+    assert!(
+        why.contains("failure") && why.contains(&second.url),
+        "{why}"
+    );
+    w.hub.state().ends = Some("success");
+    assert_eq!(look().await.unwrap().unwrap().over, Some(Ok(())));
+    let started = w.hub.state().started.clone();
+    assert_eq!(started.len(), 4);
+    assert_eq!(
+        started[3],
+        (FILE.to_owned(), branch.to_owned(), main.clone())
+    );
+
+    // The branch goes forward with a new cut, and never back.
+    let next = w.hub.state().store.commit(&[&main]);
+    w.client.branch(REPO, branch, &next).await.unwrap();
+    assert_eq!(w.hub.at("heads/release/1.0"), Some(next));
+    assert!(w.client.branch(REPO, branch, &main).await.is_err());
+
+    // Only a start whose answer is lost may have been made; one that the limit of requests
+    // keeps off was not.
+    let unanswered = |e: anyhow::Error| e.is::<Unanswered>();
+    w.hub.state().lose = Some(0);
+    let e = error(w.client.rehearse(REPO, name, branch).await);
+    assert!(unanswered(e));
+    assert_eq!(w.hub.state().started.len(), 5);
+    for path in ["actions/workflows", "dispatches"] {
+        w.hub.state().limits = Some(path);
+        let e = error(w.client.rehearse(REPO, name, branch).await);
+        assert!(e.to_string().contains("limit of requests"), "{path}: {e}");
+        assert!(!unanswered(e), "{path}");
+    }
+    w.hub.state().limits = None;
+    assert_eq!(w.hub.state().started.len(), 5);
+
+    // A name that GitHub does not know yet, or that is not one workflow's.
+    w.hub.state().workflows = vec![("CI", "ci.yml", "active"), (name, FILE, "deleted")];
+    let e = error(look().await);
+    assert!(
+        e.to_string().contains("knows no workflow") && !is_wrong(&e),
+        "{e}"
+    );
+    w.hub.state().workflows = [workflows, vec![(name, "old.yml", "active")]].concat();
+    let e = error(w.client.rehearse(REPO, name, branch).await).to_string();
+    assert!(e.contains(&format!("several workflows `{name}`")), "{e}");
+    assert_eq!(w.hub.state().started.len(), 5);
 }
 
 #[tokio::test]

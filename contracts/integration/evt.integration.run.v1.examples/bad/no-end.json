@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "run-20261225-010003-1a2b3c",
+    "kind": "evt.integration.run",
+    "v": 1,
+    "time": "20261226T110001Z",
+    "sender": "integration",
+    "about": {
+      "repo": "hgl-ai"
+    }
+  },
+  "body": {
+    "run": "20261225-010003-1a2b3c",
+    "repo": "hgl-ai",
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "started_at": "20261225T010003Z",
+    "asked_by": "tick",
+    "result": "passed"
+  }
+}
