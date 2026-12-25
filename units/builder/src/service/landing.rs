@@ -470,6 +470,14 @@ impl Worker {
         }
     }
 
+    /// Resume the saved landings. A listing that fails is tried again, also at the start.
+    pub(super) async fn look_at_landings(&self, h: &dyn Hub) {
+        if let Err(error) = self.resume_landings(h).await {
+            tracing::warn!(%error, "listing the landings needs retry");
+            self.retry_landing.notify_one();
+        }
+    }
+
     pub(super) async fn resume_landings(&self, h: &dyn Hub) -> Result<()> {
         for name in h.doc_keys(&prefix(h)).await? {
             let _lock = self.cleanup.lock().await;

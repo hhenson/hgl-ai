@@ -302,12 +302,13 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
     why.delete(m.id);
   };
   /** What a refusal left beside a message that another tab had taken off just then. A mark of 0 may
-   *  be the room that a tab has just taken for a message which it writes next, so it stays. */
+   *  be the room that a tab has just taken for a message which it writes next, so it stays. Whether
+   *  the message is there is asked last: it was written before its mark became 1, and since the
+   *  names were read it can have come. */
   function sweep() {
-    const all = new Set(kept.names());
-    for (const name of all) {
+    for (const name of kept.names()) {
       const [, user, id] = /^(\S+) (?:shut|reason) (\S+)$/.exec(name) ?? [];
-      if (id && !all.has(`${user} out ${id}`) && kept.get(name) !== 0) kept.drop(name);
+      if (id && kept.get(name) !== 0 && kept.get(`${user} out ${id}`) === null) kept.drop(name);
     }
   }
 

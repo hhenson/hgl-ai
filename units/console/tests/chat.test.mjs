@@ -328,20 +328,44 @@ const watched = (store, act) => ({ ...store, get length() { return store.length;
 test("no other tab sends a message for which the browser has no room", async () => {
   for (const without of [" shut ", " out "]) {
     const store = storage();
-    const other = page(store);
-    const runs = [];
-    // The other tab looks at every step, also between the two writes.
-    const one = page(watched(store, (name) => {
+    const others = [];
+    // Another tab at every step, also between the two writes. Each is a new one: a page whose run
+    // is not over yet would not look again.
+    const look = () => {
+      const other = page(store);
       other.chat.settle();
-      runs.push(other.chat.run());
+      others.push({ other, over: other.chat.run() });
+    };
+    const one = page(watched(store, (name) => {
+      look();
       if (name.includes(without)) throw new Error("QuotaExceededError");
     }));
     one.write("Once");
     assert.equal(one.chat.say("home", null), null);
-    runs.push(other.chat.run());
-    await Promise.all(runs);
-    assert.deepEqual([other.asked, one.chat.draft("home").text, store.kept.size], [[], "Once", 0], without);
+    look();
+    await Promise.all(others.map(({ over }) => over));
+    assert.deepEqual([others.flatMap(({ other }) => other.asked), one.chat.draft("home").text, store.kept.size], [[], "Once", 0], without);
   }
+});
+
+test("a refusal stays though another tab began to clear up before the message was there", async () => {
+  const store = storage();
+  const [id, name] = ["say-1", (what) => `hgl_v3_chat console:a ${what} say-1`];
+  store.setItem(name("shut"), "0");
+  // Between its list of the names and its look at the mark, the message comes and is refused.
+  let then = () => {
+    store.setItem(name("out"), JSON.stringify({ id, to: null, where: "home", text: "Once", at: NOW, n: 1 }));
+    store.setItem(name("shut"), "1");
+    store.setItem(name("reason"), JSON.stringify("It was refused: no"));
+  };
+  const other = page({ ...store, get length() { return store.length; }, getItem(k) {
+    if (k === name("shut")) { then(); then = () => {}; }
+    return store.getItem(k);
+  } });
+  other.chat.settle();
+  await other.chat.run();
+  assert.deepEqual([other.asked, store.getItem(name("shut"))], [[], "1"]);
+  assert.deepEqual(other.chat.unsent().map((m) => [m.text, m.refused]), [["Once", "It was refused: no"]]);
 });
 
 test("the mark beside a message outlives another tab that looks before the message is there", async () => {
