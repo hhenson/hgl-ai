@@ -8,11 +8,7 @@
 use super::sendback::{Item, fit};
 use super::*;
 use crate::{dispatch::step::noted, events::Unserved, redact::quoted};
-use hgl_ai_kit::{
-    Place,
-    clock::parse_stamp,
-    hub::{EVENTS, NOTES},
-};
+use hgl_ai_kit::{Place, hub::NOTES};
 
 const RULE: &str = "ready-refused";
 /// What `note.escalate.v1` allows for its text.
@@ -216,20 +212,6 @@ impl Row {
                 && m.body["phase"] == "started"
                 && m.body["seat"] == seat
             {
-                return Ok(true);
-            }
-        }
-        if let Some(refusal) = hub.read_at(&Place::new(EVENTS, trigger)).await?
-            && let Some(doc) = closing::worker_doc(hub, &worker).await?
-        {
-            let ended = doc["turns"].as_array().into_iter().flatten();
-            let mut all = ended.map(|t| &t["body"]).chain([&doc["turn"]]);
-            if all.any(|t| {
-                t["started_at"]
-                    .as_str()
-                    .and_then(parse_stamp)
-                    .is_some_and(|start| start > refusal.env.time)
-            }) {
                 return Ok(true);
             }
         }

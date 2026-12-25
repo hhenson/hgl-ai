@@ -286,6 +286,8 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
     for case in [
         "stands",
         "same-turn-ended",
+        "withdrawn-reservation",
+        "fast-bridge-clock",
         "ready",
         "started-before",
         "started-before-and-ended",
@@ -294,6 +296,29 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         "ended-after",
     ] {
         let (mut p, unit, ctx) = coding().await;
+        if case == "fast-bridge-clock" {
+            // An earlier turn whose bridge clock is ahead of the forge's still
+            // precedes the refusal in EVT order.
+            let mut early = event("bridge/evt.bridge.turn.v2.examples/ok/started", 0);
+            early.env.id = "started-early-1".into();
+            early.env.about.as_mut().unwrap().issue = Some(12);
+            early.body["id"] = json!("20991225T120000Z-host-a-early");
+            early.body["started_at"] = json!("20991225T120000Z");
+            early.body["seat"] = writer(3).body["seat"].clone();
+            early.body["task"] = json!({"repo":"demo","issue":12});
+            early.body["family"] = json!("gpt");
+            early.body["model"] = json!("model-a");
+            early.body["start_head"] = json!(HEAD);
+            inject(&p, &mut early);
+            assert_eq!(pre_upgrade().handle(&ctx, &early).await, Handled::Done);
+            revise(&p, "bridge.host-a", IMPL, |d| {
+                d["turns"] = json!([{"body": {
+                    "id": "20991225T120000Z-host-a-early",
+                    "started_at": "20991225T120000Z"
+                }}]);
+            })
+            .await;
+        }
         let ready = sent(&p, &ctx, "ready-1").await;
         let m = refused(&p, &ready, "operator");
         assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
@@ -321,7 +346,7 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         started.body["model"] = json!("model-a");
         started.body["start_head"] = json!(HEAD);
         match case {
-            "stands" | "same-turn-ended" => {
+            "stands" | "same-turn-ended" | "withdrawn-reservation" | "fast-bridge-clock" => {
                 if case == "same-turn-ended" {
                     // The turn that sent Ready ended after the refusal; no new turn started.
                     let mut ended = writer(0);
@@ -330,8 +355,29 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
                     inject(&p, &mut ended);
                     assert_eq!(pre_upgrade().handle(&ctx, &ended).await, Handled::Done);
                 }
+                if case == "withdrawn-reservation" {
+                    // A provisional turn reservation in doc.bridge.seat that has
+                    // not started (and is later withdrawn on conflict) must not
+                    // drop the standing escalation.
+                    revise(&p, "bridge.host-a", IMPL, |d| {
+                        d["turn"] = json!({
+                            "id": "20991225T120000Z-host-a-provisional",
+                            "started_at": "20991225T120000Z",
+                            "notes": ["n"],
+                            "end_id": "e",
+                            "binding": 1
+                        });
+                    })
+                    .await;
+                }
                 // First visit after upgrade sends once; second restart sends none.
                 play(&ctx, &m).await;
+                if case == "withdrawn-reservation" {
+                    revise(&p, "bridge.host-a", IMPL, |d| {
+                        d.as_object_mut().unwrap().remove("turn");
+                    })
+                    .await;
+                }
                 play(&ctx, &m).await;
                 let notes = all(&p, "note.escalate");
                 assert_eq!((handed(&p).len(), notes.len()), (1, 1), "{case}");
