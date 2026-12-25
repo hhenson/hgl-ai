@@ -563,7 +563,11 @@ fn check_bare_refs(texts: &[&str]) -> Result<()> {
         bail!("bare issue reference {one}: qualify it as repo{one}");
     }
     let shown = found[..found.len().min(BARE_REF_SHOW)].join(", ");
-    let more = if found.len() > BARE_REF_SHOW { ", ..." } else { "" };
+    let more = if found.len() > BARE_REF_SHOW {
+        ", ..."
+    } else {
+        ""
+    };
     bail!("bare issue references {shown}{more}: qualify each as repo#N");
 }
 
