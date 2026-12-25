@@ -56,6 +56,9 @@ fn a_worker_opens_a_rule_of_another_repository_and_nothing_beyond_the_list() {
         ("rule", "rules docs/work.md --find WRK-11"),
         ("json", "rules docs/work.md --find WRK-11 --json"),
         ("long", "demo docs/long.md"),
+        ("lines", "demo docs/long.md --lines 150-152"),
+        ("lines-eof", "demo docs/long.md --lines 250-260"),
+        ("lines-both", "rules docs/work.md --find WRK-11 --lines 1-2"),
         ("large-rule", "large large.md --find WRK-11"),
         ("large-start", "large large.md"),
         ("outside", "rules ../demo/docs/long.md"),
@@ -85,6 +88,29 @@ fn a_worker_opens_a_rule_of_another_repository_and_nothing_beyond_the_list() {
     assert_eq!((exit.as_str(), lines.len()), ("0", 44), "{long}");
     assert!(lines[0].contains(&own[1]));
     assert!(lines[43].starts_with("3792 more bytes") && lines[43].contains("--find"));
+
+    let (exit, ranged) = f.opened("lines");
+    let (first, rest) = ranged.split_once('\n').unwrap();
+    assert_eq!(exit, "0", "{ranged}");
+    assert!(first.contains("docs/long.md (lines 150-152)") && first.contains(&own[1]));
+    assert_eq!(
+        rest,
+        "    150: A line of the page.\n    151: A line of the page.\n    152: A line of the \
+         page.\n"
+    );
+
+    let (exit, eof) = f.opened("lines-eof");
+    assert_eq!(exit, "0", "{eof}");
+    assert!(
+        eof.ends_with("Line 250 is past the end of the file (200 lines).\n"),
+        "{eof}"
+    );
+
+    let (exit, both) = f.opened("lines-both");
+    assert!(
+        exit == "1" && both.contains("--find") && both.contains("--lines"),
+        "{exit} {both}"
+    );
 
     let (exit, rule) = f.opened("large-rule");
     assert!(exit == "0" && rule.ends_with(text), "{exit} {rule}");

@@ -477,13 +477,16 @@ receipt, and its prompt has none of them.
 Inside a turn of any role that runs a model, also a read-only one (#5150):
 
 ```
-hgl-ai record REPO PATH [--find TEXT] [--json]
+hgl-ai record REPO PATH [--find TEXT | --lines START-END] [--json]
 ```
 
 It prints the file PATH of REPO as its `main` has it, with the commit in the first
 line. `--find` prints only the list items, paragraphs and table rows that hold TEXT,
 each whole, and a heading that holds it with its section. A number in TEXT is a whole
-one: `WRK-1` does not find `WRK-11`.
+one: `WRK-1` does not find `WRK-11`. `--lines START-END` (#5497) prints the 1-indexed
+inclusive line range (or a single line `N` as `N-N`) with line numbers, and cannot be
+combined with `--find`. When `START` is past the end of the file, it returns an empty
+body and a note with the file's line count.
 
 The role reads it from `clone_url` with its own Git login, as it reads the context
 layers. The bridge has no part in it, so it needs no relay. That login may see private
@@ -495,7 +498,8 @@ empty `record_repos` their prompt says that no record can be opened, and why.
 Each line is set in and has no control characters, so that no text of the file passes
 for the command's. What is over `record_bytes` is left out, and the last line says how
 much. Of a file over 16 MiB only the start is printed, `--find` is refused, and that
-line says so. `record_answer` holds for the whole read, and `forge_answer` not for its
+line says so; `--lines` serves lines within that prefix and refuses ranges starting
+beyond it. `record_answer` holds for the whole read, and `forge_answer` not for its
 Git commands. The end of that time, or of the command, stops the Git command that runs,
 also one that prints the file. Where the forge gives no file in that time, or refuses,
 the command exits 1 with the reason and the turn goes on. The prompt names the command
