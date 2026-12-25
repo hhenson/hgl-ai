@@ -276,7 +276,7 @@ impl Sender {
         channels: &Result<Box<dyn Deliver>, notify::Error>,
         settings: &Settings,
     ) -> Result<(), HubError> {
-        let mut took = entry.took;
+        let mut took = entry.took.clone();
         // Its time is over: from here on no message of the deputy joins it.
         self.queue.change(name, |e| e.held = None);
         loop {
