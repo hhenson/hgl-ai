@@ -50,6 +50,7 @@ struct FlightInfo {
     version: String,
     build: String,
     platform: String,
+    forced: bool,
     request: Option<String>,
 }
 
@@ -64,6 +65,7 @@ fn flight_info(flight: &Value) -> Option<FlightInfo> {
         version: order["version"].as_str().unwrap_or_default().to_owned(),
         build: order["build"].as_str().unwrap_or_default().to_owned(),
         platform: flight["platform"].as_str().unwrap_or_default().to_owned(),
+        forced: !flight["force"].is_null(),
         request: flight["request"].as_str().map(str::to_owned),
     })
 }
@@ -583,6 +585,7 @@ struct SetIndex {
     wanted: Map<String, String>,
     release_builds: Map<String, (String, Map<String, String>)>,
     id_meta: IdMeta,
+    artifact_builds: Set<String>,
     runs: Map<String, String>,
     retried: Set<String>,
     stalled: Map<String, String>,
@@ -652,9 +655,11 @@ impl SetIndex {
                 }
             }
         }
+        let mut artifact_builds = Set::new();
         for key in ["builds", "unbuilt"] {
             if let Some(builds) = set[key].as_object() {
                 for (id, artifact) in builds {
+                    artifact_builds.insert(id.clone());
                     if let Some(unit) = artifact["unit"].as_str() {
                         id_meta.unit.insert(id.clone(), unit.to_owned());
                     }
@@ -902,6 +907,7 @@ impl SetIndex {
             wanted,
             release_builds,
             id_meta,
+            artifact_builds,
             runs,
             retried,
             stalled,
@@ -1202,6 +1208,23 @@ impl SetIndex {
         true
     }
 
+    fn is_ordinary_artifact_id(
+        &self,
+        id: &str,
+        unit: &str,
+        want_ver: &str,
+        platform: &str,
+    ) -> bool {
+        let Some(bid) = self.id_meta.build.get(id) else {
+            return false;
+        };
+        self.artifact_builds.contains(bid)
+            && self.id_meta.unit.get(id).map(String::as_str) == Some(unit)
+            && self.id_meta.version.get(id).map(String::as_str) == Some(want_ver)
+            && (platform.is_empty()
+                || self.id_meta.platform.get(id).map(String::as_str) == Some(platform))
+    }
+
     fn host_has_stalled_waiting_id(
         &self,
         host: &str,
@@ -1229,6 +1252,9 @@ impl SetIndex {
             && f.host == host
             && f.unit == unit
         {
+            if f.forced {
+                return id == f.build;
+            }
             return self.waiting_id_matches_target(id, Some(&f.build), Some(&f.version));
         }
         let want_ver = self.wanted.get(unit).map(String::as_str);
@@ -1242,13 +1268,12 @@ impl SetIndex {
             want_ver,
             want_build,
         );
+        let ordinary_id = !self.is_other_host_signed_id(host, id)
+            || want_ver.is_some_and(|v| self.is_ordinary_artifact_id(id, unit, v, platform));
         if !superseded && self.host_needs_ordinary(host, platform, unit, rec) {
             let matches_ordinary = match want_build {
                 Some(b) => self.waiting_id_matches_target(id, Some(b), want_ver),
-                None => {
-                    !self.is_other_host_signed_id(host, id)
-                        && self.waiting_id_matches_target(id, None, want_ver)
-                }
+                None => ordinary_id && self.waiting_id_matches_target(id, None, want_ver),
             };
             if matches_ordinary {
                 return true;
@@ -1283,7 +1308,7 @@ impl SetIndex {
         }
         !superseded
             && want_build.is_none()
-            && !self.is_other_host_signed_id(host, id)
+            && ordinary_id
             && !self.host_ordinary_complete(host, platform, unit, rec)
             && self.waiting_id_matches_target(id, None, want_ver)
             && self.id_meta.build.get(id).map(String::as_str) != rec["build"].as_str()
@@ -1355,6 +1380,18 @@ impl SetIndex {
         why.contains(&f.host) || (!f.id.is_empty() && why.contains(&f.id))
     }
 
+    fn flight_is_for_ask(&self, ask: &AskInfo) -> bool {
+        self.flight
+            .as_ref()
+            .is_some_and(|f| f.request.as_deref() == Some(ask.id.as_str()))
+    }
+
+    fn override_any_build_held(&self, ask: &AskInfo) -> bool {
+        ask.builds
+            .values()
+            .any(|b| self.retried.contains(b) || self.waiting_for(b, false))
+    }
+
     fn override_is_stalled_on_host(
         &self,
         host: &str,
@@ -1369,7 +1406,16 @@ impl SetIndex {
         if flight_stalled && self.flight_matches_ask(host, &meta.platform, ask) {
             return true;
         }
-        if ask.put_back > 0 || self.ask_has_cancelled(host, &meta.platform, rec, ask) {
+        if !flight_stalled && self.flight_matches_ask(host, &meta.platform, ask) {
+            return false;
+        }
+        if self.override_any_build_held(ask) {
+            return true;
+        }
+        if self.ask_has_cancelled(host, &meta.platform, rec, ask) {
+            return true;
+        }
+        if ask.put_back > 0 && (flight_stalled || !self.flight_is_for_ask(ask)) {
             return true;
         }
         self.ask_selected_build(host, &meta.platform, ask)
@@ -1755,31 +1801,40 @@ impl SetIndex {
                         None => false,
                     },
                     None => {
-                        let mut any_running = false;
+                        let mut any_known_record = false;
                         for (host, meta) in hosts {
-                            if let Some(rec) = meta.units.get(&ask.unit)
-                                && !unit_rec_left(rec)
-                            {
-                                any_running = true;
-                                if host_ask_stalled(host, meta, rec) {
+                            if let Some(rec) = meta.units.get(&ask.unit) {
+                                any_known_record = true;
+                                if !unit_rec_left(rec) && host_ask_stalled(host, meta, rec) {
                                     return true;
                                 }
                             }
                         }
-                        if any_running {
+                        if any_known_record {
                             return false;
                         }
                         if ask.forced {
-                            return ask.put_back > 0
-                                || self.cancelled.contains_key(&ask.unit)
-                                || ask.builds.values().any(|b| {
-                                    self.retried.contains(b) || self.waiting_for(b, false)
+                            let cancelled_matches =
+                                self.cancelled.get(&ask.unit).is_some_and(|(c_build, _)| {
+                                    c_build.is_empty() || ask.builds.values().any(|b| b == c_build)
                                 });
+                            return (ask.put_back > 0
+                                && (flight_stalled || !self.flight_is_for_ask(ask)))
+                                || cancelled_matches
+                                || self.override_any_build_held(ask);
                         }
                         let non_signed_stall = self.stalled.contains_key(&ask.unit)
                             && !self.stalled_signed.contains_key(&ask.unit)
                             && self.wanted.get(&ask.unit).is_none_or(|w| *w == ask.version);
-                        let cancelled = self.cancelled.contains_key(&ask.unit);
+                        let cancelled =
+                            self.cancelled.get(&ask.unit).is_some_and(|(c_build, _)| {
+                                c_build.is_empty()
+                                    || self
+                                        .id_meta
+                                        .version
+                                        .get(c_build)
+                                        .is_none_or(|v| v == &ask.version)
+                            });
                         let waiting = self.waiting_ids.iter().any(|(id, _)| {
                             self.id_meta.unit.get(id).map(String::as_str) == Some(ask.unit.as_str())
                                 && self.waiting_id_matches_target(id, None, Some(&ask.version))
@@ -2292,6 +2347,29 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
                     })
             })
         };
+        let matches_held_override = |target_host: Option<&str>, id: &str| {
+            index.asks.iter().any(|ask| {
+                if !ask.forced
+                    || !matched_units.contains(&ask.unit)
+                    || (!flight_stalled && index.flight_is_for_ask(ask))
+                    || !ask.builds.values().any(|b| b == id)
+                {
+                    return false;
+                }
+                match target_host {
+                    Some(h) => known_hosts.get(h).is_some_and(|meta| {
+                        meta.units.get(&ask.unit).is_some_and(|rec| {
+                            !unit_rec_left(rec) && index.host_needs_ask(h, &meta.platform, rec, ask)
+                        })
+                    }),
+                    None => known_hosts.iter().any(|(h, meta)| {
+                        meta.units.get(&ask.unit).is_some_and(|rec| {
+                            !unit_rec_left(rec) && index.host_needs_ask(h, &meta.platform, rec, ask)
+                        })
+                    }),
+                }
+            })
+        };
         waiting.retain(|id, _| {
             let Some(unit) = index.id_meta.unit.get(id) else {
                 return keep_unmapped;
@@ -2314,7 +2392,9 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
                                 )
                         })
                     });
-                    return on_host || matches_unreported_signed(Some(want_host), id);
+                    return on_host
+                        || matches_unreported_signed(Some(want_host), id)
+                        || matches_held_override(Some(want_host), id);
                 }
                 let unit_hosted = known_hosts.values().any(|m| m.units.contains_key(unit));
                 if !unit_hosted {
@@ -2333,7 +2413,9 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
                             )
                     })
                 });
-                return on_any_host || matches_unreported_signed(None, id);
+                return on_any_host
+                    || matches_unreported_signed(None, id)
+                    || matches_held_override(None, id);
             }
             if let Some(want_host) = filter.host.as_deref()
                 && let Some(meta) = known_hosts.get(want_host)
@@ -6141,5 +6223,299 @@ mod tests {
         update_doc(&deploy, SET, only_ab, doc.revision).await;
         let a_ab = status(&client, &["--host", "host-a", "--stalled"]).await;
         assert!(a_ab["set"]["blocked"].is_null());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_handles_active_forced_flights_multiplatform_overrides_unadmitted_shared_and_left_asks()
+     {
+        let (hub, _) = MemoryHub::scripted();
+        let deploy = hub.connect("deploy");
+        let r_run = "20261225-001000-aa0001";
+
+        // Part 1: Previously deferred override (`put_back: 5`) that has started a healthy
+        // active forced flight on host-a with held release test run `r_run` (not build `B_OLD`).
+        // Both the deferred `put_back` AND the held test run must be ignored for the active
+        // healthy forced flight!
+        let set_active_ov = json!({
+            "units": {
+                "ovrun": {"version": V_1, "builds": {}, "runs": {}}
+            },
+            "wanted": {"ovrun": V_1},
+            "builds": {
+                B_OLD: {
+                    "unit": "ovrun",
+                    "version": V_2,
+                    "platform": "linux-x86_64",
+                    "without": [],
+                    "passed": true,
+                    "evidence": "doc.builder.build.ovrun",
+                    "seq": 1
+                }
+            },
+            "runs": {B_OLD: r_run},
+            "waiting": {r_run: r_run},
+            "flight": {
+                "signed": {
+                    "order": {
+                        "id": "f-ov",
+                        "unit": "ovrun",
+                        "host": "host-a",
+                        "version": V_2,
+                        "prior": V_1,
+                        "build": B_OLD
+                    },
+                    "signer": "U1",
+                    "signature": "00"
+                },
+                "prior_build": B_BLD_1,
+                "platform": "linux-x86_64",
+                "without": [],
+                "force": "ov-active",
+                "request": "ov-active"
+            },
+            "asks": {
+                "ov-active": {
+                    "unit": "ovrun",
+                    "version": V_2,
+                    "prior": null,
+                    "signed": null,
+                    "force": "ov-active",
+                    "put_back": 5,
+                    "builds": {"linux-x86_64": B_OLD},
+                    "since": "20261225T000100Z"
+                }
+            },
+            "ended": {},
+            "ends": {}
+        });
+        put_doc(&deploy, SET, set_active_ov).await;
+        let host_a = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {"f-ov": "installing"},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {
+                "ovrun": unit_rec_build(V_1, V_0, B_BLD_1, "installing", Some(V_2))
+            },
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-a", host_a).await;
+
+        let client = hub.connect("operator");
+        let active_s = status(&client, &["--stalled"]).await;
+        assert!(active_s["set"]["flight"].is_null());
+        assert!(keys(&active_s["set"]["asks"]).is_empty());
+        assert!(keys(&active_s["set"]["waiting"]).is_empty());
+        assert!(keys(&active_s["hosts"]).is_empty());
+        assert_eq!(render(&active_s), NONE_TEXT);
+
+        // Part 2:
+        // - Two-platform override `ov-multi`: Linux host-lin is settled on B_BLD_1, macOS
+        //   host-mac is lagging and its B_MAC_1 is clear, while Linux B_BLD_1 is held in
+        //   `waiting` (blocking the entire override fleet-wide!).
+        // - Unadmitted shared build `B_NEW` (NO entry in `set.units` for `shared`!):
+        //   `wanted["shared"] = V_2`, `builds[B_NEW]`, signed ask for `host-gone`, and
+        //   `waiting[B_NEW]` -> lagging `host-lin` keeps `shared` and `waiting[B_NEW]`.
+        // - Removed ("left") unit `zeta` with a queued `put_back=5` override `ov-zeta` ->
+        //   dropped completely (NOT reintroduced via no-running-host fallback).
+        // - Unhosted unit `ghost` with unrelated cancellation on `B_OLD` and fresh override
+        //   `ov-ghost` on `B_BLD_2` -> fresh override is NOT flagged stalled.
+        let set_p2 = json!({
+            "units": {
+                "multi": {"version": V_2, "builds": {"linux-x86_64": B_BLD_1}, "runs": {}}
+            },
+            "wanted": {
+                "multi": V_2,
+                "shared": V_2,
+                "zeta": V_4,
+                "ghost": V_3
+            },
+            "builds": {
+                B_BLD_1: {
+                    "unit": "multi",
+                    "version": V_2,
+                    "platform": "linux-x86_64",
+                    "without": [],
+                    "passed": true,
+                    "evidence": "doc.builder.build.mlin",
+                    "seq": 1
+                },
+                B_MAC_1: {
+                    "unit": "multi",
+                    "version": V_2,
+                    "platform": "macos-arm64",
+                    "without": [],
+                    "passed": true,
+                    "evidence": "doc.builder.build.mmac",
+                    "seq": 2
+                },
+                B_NEW: {
+                    "unit": "shared",
+                    "version": V_2,
+                    "platform": "linux-x86_64",
+                    "without": [],
+                    "passed": true,
+                    "evidence": "doc.builder.build.shared",
+                    "seq": 3
+                },
+                B_OLD: {
+                    "unit": "ghost",
+                    "version": V_2,
+                    "platform": "linux-x86_64",
+                    "without": [],
+                    "passed": true,
+                    "evidence": "doc.builder.build.ghost",
+                    "seq": 4
+                }
+            },
+            "waiting": {B_BLD_1: B_RETRY, B_NEW: B_RETRY},
+            "asks": {
+                "ov-multi": {
+                    "unit": "multi",
+                    "version": V_2,
+                    "prior": null,
+                    "signed": null,
+                    "force": "ov-multi",
+                    "builds": {"linux-x86_64": B_BLD_1, "macos-arm64": B_MAC_1},
+                    "since": "20261225T000000Z"
+                },
+                "s-shared": {
+                    "unit": "shared",
+                    "version": V_2,
+                    "prior": V_1,
+                    "signed": {
+                        "order": {
+                            "id": "ord-sh",
+                            "unit": "shared",
+                            "host": "host-gone",
+                            "version": V_2,
+                            "prior": V_1,
+                            "build": B_NEW
+                        },
+                        "signer": "U1",
+                        "signature": "00"
+                    },
+                    "force": null,
+                    "builds": {},
+                    "since": "20261225T000000Z"
+                },
+                "ov-zeta": {
+                    "unit": "zeta",
+                    "version": V_4,
+                    "prior": null,
+                    "signed": null,
+                    "force": "ov-zeta",
+                    "put_back": 5,
+                    "builds": {"linux-x86_64": B_BLD_2},
+                    "since": "20261225T000000Z"
+                },
+                "ov-ghost": {
+                    "unit": "ghost",
+                    "version": V_3,
+                    "prior": null,
+                    "signed": null,
+                    "force": "ov-ghost",
+                    "builds": {"linux-x86_64": B_BLD_2},
+                    "since": "20261225T000000Z"
+                }
+            },
+            "stalled": {
+                "multi": "missing verdict",
+                "shared": "waiting for fresh proof",
+                "zeta": "missing build"
+            },
+            "cancelled": {
+                "ghost": {"build": B_OLD, "order": 1, "reason": "interrupted"}
+            },
+            "flight": null,
+            "ended": {},
+            "ends": {}
+        });
+        let doc = get_doc(&deploy, SET).await;
+        update_doc(&deploy, SET, set_p2, doc.revision).await;
+
+        let ha_doc = get_doc(&deploy, "doc.deploy.host.host-a").await;
+        del_doc(&deploy, "doc.deploy.host.host-a", ha_doc.revision).await;
+
+        let mut zeta_left = unit_rec(V_0, V_0, "idle", None);
+        zeta_left["installed"] = Value::Null;
+        let host_lin = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {
+                "multi": unit_rec_build(V_2, V_1, B_BLD_1, "idle", None),
+                "shared": unit_rec_build(V_1, V_0, B_OLD, "idle", None),
+                "zeta": zeta_left
+            },
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-lin", host_lin).await;
+
+        let host_mac = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "macos-arm64",
+            "units": {
+                "multi": unit_rec_build(V_1, V_0, B_OLD, "idle", None)
+            },
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-mac", host_mac).await;
+
+        // Multi-platform override blocked by Linux build B_BLD_1 stays visible on lagging
+        // macOS host-mac (both fleet view and `--host host-mac --stalled`), while settled
+        // Linux host-lin drops `multi`.
+        let fleet_m = status(&client, &["--unit", "multi", "--stalled"]).await;
+        assert_eq!(keys(&fleet_m["hosts"]), vec!["doc.deploy.host.host-mac"]);
+        assert_eq!(keys(&fleet_m["set"]["asks"]), vec!["ov-multi"]);
+        assert_eq!(keys(&fleet_m["set"]["waiting"]), vec![B_BLD_1]);
+        assert_eq!(keys(&fleet_m["set"]["stalled"]), vec!["multi"]);
+
+        let mac_m = status(
+            &client,
+            &["--host", "host-mac", "--unit", "multi", "--stalled"],
+        )
+        .await;
+        assert_eq!(keys(&mac_m["hosts"]), vec!["doc.deploy.host.host-mac"]);
+        assert_eq!(keys(&mac_m["set"]["asks"]), vec!["ov-multi"]);
+        assert_eq!(keys(&mac_m["set"]["waiting"]), vec![B_BLD_1]);
+
+        let lin_m = status(
+            &client,
+            &["--host", "host-lin", "--unit", "multi", "--stalled"],
+        )
+        .await;
+        assert!(keys(&lin_m["hosts"]).is_empty());
+        assert_eq!(render(&lin_m), NONE_TEXT);
+
+        // Unadmitted shared build B_NEW (no `set.units["shared"]`) is NOT suppressed by
+        // `s-shared` on host-gone: `--host host-lin --unit shared --stalled` retains both
+        // `shared` and `waiting[B_NEW]`.
+        let lin_sh = status(
+            &client,
+            &["--host", "host-lin", "--unit", "shared", "--stalled"],
+        )
+        .await;
+        assert_eq!(keys(&lin_sh["hosts"]), vec!["doc.deploy.host.host-lin"]);
+        assert_eq!(keys(&lin_sh["set"]["stalled"]), vec!["shared"]);
+        assert_eq!(keys(&lin_sh["set"]["waiting"]), vec![B_NEW]);
+
+        // Removed ("left") `zeta` with `put_back=5` override `ov-zeta` is dropped completely.
+        let z_s = status(&client, &["--unit", "zeta", "--stalled"]).await;
+        assert!(keys(&z_s["hosts"]).is_empty());
+        assert!(keys(&z_s["set"]["asks"]).is_empty());
+        assert!(keys(&z_s["set"]["stalled"]).is_empty());
+        assert_eq!(render(&z_s), NONE_TEXT);
+
+        // Unhosted `ghost` with unrelated cancellation on `B_OLD` does NOT retain fresh
+        // override `ov-ghost` targeting `B_BLD_2`.
+        let g_s = status(&client, &["--unit", "ghost", "--stalled"]).await;
+        assert!(keys(&g_s["set"]["asks"]).is_empty());
     }
 }
