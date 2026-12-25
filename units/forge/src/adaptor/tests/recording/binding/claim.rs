@@ -502,3 +502,33 @@ async fn rejected_first_open_allows_a_later_ready_on_a_corrected_branch() {
     let expected = "the task's branch is tasks/demo-12-fixed, not tasks/demo-12-other";
     assert!(why.contains(expected), "{why}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_older_ready_without_branch_reuses_an_unsent_saved_branch() {
+    for failure in [Ok(Reply::new(422, "")), Err(crate::Error::NotSent)] {
+        let (bus, _) = MemoryHub::scripted();
+        let rejected = failure.is_ok();
+        let state = Arc::new(StdMutex::new(Forge {
+            rejected: Some(failure),
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let hub = service.hub.as_ref();
+        let first = super::taken::ready(&service, "first", 12, BRANCH, "host-a");
+        let outcome = apply(&service, &first).await;
+        if rejected {
+            let ok = matches!(outcome, Handled::Refused(_));
+            assert!(ok, "{outcome:?}");
+        } else {
+            let ok = matches!(outcome, Handled::Stuck(_));
+            assert!(ok, "{outcome:?}");
+        }
+        let saved = hub.doc_get(&binding_key()).await.unwrap().unwrap().value;
+        assert_eq!(saved["unsent"], true);
+
+        let mut second = super::taken::ready(&service, "second", 12, BRANCH, "host-a");
+        second.body = json!({"text": "Ready"});
+        assert_eq!(ready::handle(&service, hub, &second).await, Handled::Done);
+        assert_eq!(state.lock().unwrap().posts, 2);
+    }
+}

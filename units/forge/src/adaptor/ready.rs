@@ -503,7 +503,7 @@ async fn checked(
                     "the Ready names no branch, and the task has none yet: name it",
                 )
             };
-            claim.filter(|claim| !claim.unsent).ok_or_else(none)?.branch
+            claim.ok_or_else(none)?.branch
         }
     };
     if branch == ingress.main_branch {
@@ -801,6 +801,7 @@ async fn publish(
                     Refusal::new(Cause::Forge, why.into())
                 };
                 let why = intent.reasons.get(&work.id).cloned();
+                let why = why.map(Refusal::redacted);
                 return Err(Stop::Refused(why.unwrap_or_else(unknown)));
             }
             if intent.branch != work.branch {

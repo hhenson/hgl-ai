@@ -253,3 +253,74 @@ async fn refusal_lines_redact_secrets_in_kv_event_and_health() {
         assert!(!detail.contains(leaked), "{case}: {detail}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn pre_upgrade_unredacted_refusals_are_masked_on_retry() {
+    for (case, id, leaked) in [
+        ("saved refusal", "legacy-doc", "abc123"),
+        ("intent reason", "legacy-intent", "hunter2"),
+    ] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        let hub = ingress.hub.as_ref();
+        if case == "saved refusal" {
+            let doc = json!({
+                "refusal": {
+                    "cause": "no-scope",
+                    "to": "operator",
+                    "line": "no label (token=abc123)"
+                },
+                "sent": false
+            });
+            let key = format!("doc.forge.refused.{id}");
+            hub.doc_create(&key, doc).await.unwrap();
+        } else {
+            let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+            let doc = json!({
+                "repository": REPO,
+                "issue": 12,
+                "branch": BRANCH,
+                "base": "main",
+                "writer_id": 7,
+                "marker": "m1",
+                "unsent": true,
+                "refused": [id],
+                "reasons": {
+                    id: {
+                        "cause": "forge",
+                        "to": "operator",
+                        "line": "rejected with password=hunter2"
+                    }
+                },
+                "pr": null
+            });
+            hub.doc_create(&key, doc).await.unwrap();
+        }
+
+        let msg = ready(&ingress, id, 12, BRANCH, "host-a");
+        let Handled::Refused(why) = ready::handle(&ingress, hub, &msg).await else {
+            panic!("not refused: {case}");
+        };
+        assert!(why.contains("[redacted]"), "{case}: {why}");
+        assert!(!why.contains(leaked), "{case}: {why}");
+        assert_eq!(state.lock().unwrap().posts, 0, "{case}");
+
+        let key = format!("doc.forge.refused.{id}");
+        let saved = hub.doc_get(&key).await.unwrap().unwrap().value;
+        assert_eq!(saved["sent"], true, "{case}");
+        let saved_line = saved["refusal"]["line"].as_str().unwrap();
+        assert!(saved_line.contains("[redacted]"), "{case}: {saved_line}");
+        assert!(!saved_line.contains(leaked), "{case}: {saved_line}");
+
+        let published = events(&bus);
+        assert_eq!(published.len(), 1, "{case}");
+        let event_line = published[0].body["line"].as_str().unwrap();
+        assert!(event_line.contains("[redacted]"), "{case}: {event_line}");
+        assert!(!event_line.contains(leaked), "{case}: {event_line}");
+
+        let detail = &ready::checks(&ingress, hub).await.pop().unwrap().detail;
+        assert!(detail.contains("[redacted]"), "{case}: {detail}");
+        assert!(!detail.contains(leaked), "{case}: {detail}");
+    }
+}
