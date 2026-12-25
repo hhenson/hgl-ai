@@ -1849,7 +1849,6 @@ mod execution {
         old["status"] = "pass".into();
         old["published"] = true.into();
         old["version"] = version.into();
-        // Else `fresh` corrects this record after it has read it, and is refused.
         old["package_present"] = true.into();
         fs::create_dir_all(worker.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
         h.doc_create(&key(FIRST), old.clone()).await.unwrap();
@@ -2069,6 +2068,46 @@ mod execution {
         assert_eq!(row["replaced"]["by"], made["id"]);
         site.worker.quiesce();
         site.worker.drained().await;
+    }
+
+    /// hgl-ai#5053: `fresh` corrects `package_present` in the record that it replaces.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_fresh_replaces_an_artifact_whose_presence_is_wrong() {
+        for present in [false, true] {
+            let (memory, _) = fleet();
+            let site = Site::new(&memory, LINUX).await;
+            site.control("draining").await;
+            let h = site.h.as_ref();
+            let root = &site.worker.lane.cfg.root;
+            let head = "a".repeat(40);
+            let placement = root.join("placement").join(&head);
+            fs::create_dir_all(&placement).unwrap();
+            fs::write(placement.join("demo"), RECIPE).unwrap();
+            if present {
+                fs::create_dir_all(root.join("artifacts").join(FIRST)).unwrap();
+            }
+            let mut body = ready(FIRST).body;
+            body["purpose"] = "artifact".into();
+            let mut old = record(FIRST, "pass");
+            old["purpose"] = "artifact".into();
+            old["published"] = true.into();
+            old["package_present"] = (!present).into();
+            old["asked"] = json!({"event":{"body":body}});
+            h.doc_create(&key(FIRST), old.clone()).await.unwrap();
+
+            let ask = landed(&head);
+            let made = site.worker.again(site.h.clone(), &ask, &old, "fresh").await;
+            let made = made.unwrap().value.unwrap();
+            let row = get(h, FIRST).await.unwrap().value;
+            assert_eq!(row["package_present"], present);
+            assert_eq!(row["replaced"]["by"], made["id"]);
+            assert_eq!(row["replaced"]["override"], ask.env.id.as_str());
+            let new = get(h, made["id"].as_str().unwrap()).await.unwrap().value;
+            assert_eq!(new["status"], "queued");
+            assert_eq!(new["replaces"], FIRST);
+            site.worker.quiesce();
+            site.worker.drained().await;
+        }
     }
 
     /// hgl-ai#3563: the ID of a replacement is not reserved until its build is submitted.
