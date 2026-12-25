@@ -35,6 +35,7 @@ use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, closed_note_text, fold, note_text, refuse},
     gate,
     import::{answer_decision, mark_id},
+    links::Links,
     mend,
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
@@ -1351,6 +1352,9 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
     };
     if let Body::Ask(ask) = &ev.body {
         fold(None, &ev, "")?;
+        if release.is_none() {
+            ask.check_references().map_err(refuse)?;
+        }
         let how = Opened {
             by: ev.id.clone(),
             seat,
@@ -1633,23 +1637,33 @@ fn tap(i: &Input) -> Option<(&str, gate::Tap)> {
     Some((proposal, tap))
 }
 
+/// The bytes that a note with this text takes on the hub, at most.
+fn note_size(text: &str) -> usize {
+    encode(&text).to_string().len() + ENVELOPE_ROOM
+}
+
 /// The note's text, with less of the agent's text where the hub would not take it. The
-/// size of the smallest one, where that is too large too.
+/// size of the smallest one, where that is too large too. Its links to `forge` are left out
+/// where they do not fit, so they never make it too long.
 fn fitting(
     t: &Thread,
     body: &Body,
     signed: &Signed,
     at: &str,
     quote: usize,
+    forge: Option<&str>,
 ) -> std::result::Result<Option<String>, usize> {
+    let links = Links::of(forge, t);
     let mut quote = quote;
     loop {
         let Some(text) = note_text(t, body, signed, at, quote) else {
             return Ok(None);
         };
-        let size = encode(&text).to_string().len() + ENVELOPE_ROOM;
+        let size = note_size(&text);
         if size <= MAX_MESSAGE_BYTES {
-            return Ok(Some(text));
+            let linked = links.text(&text);
+            let fits = note_size(&linked) <= MAX_MESSAGE_BYTES;
+            return Ok(Some(if fits { linked } else { text }));
         }
         if quote <= 1024 {
             return Err(size);
@@ -1731,7 +1745,7 @@ async fn check(hub: &dyn Hub, i: &Input, limits: &Limits, console: Option<&str>)
     if let Some(old) = &old {
         decided(hub, &i.ev, old, &next).await?;
     }
-    if let Err(size) = fitting(&next, &i.ev.body, &i.signed, &i.ev.at, limits.quote) {
+    if let Err(size) = fitting(&next, &i.ev.body, &i.signed, &i.ev.at, limits.quote, None) {
         return Err(refuse(format!(
             "too long to deliver: its note would be {size} bytes, over the hub's limit of \
              {MAX_MESSAGE_BYTES}; shorten it by {} bytes or more",
@@ -2076,8 +2090,13 @@ fn event_body(i: &Input, t: &Thread) -> Option<(&'static str, Value)> {
 }
 
 /// Send the note that carries the unit's own event `msg` to the thread's seat. Unit release
-/// reads the event itself.
-pub async fn deliver(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()> {
+/// reads the event itself. `forge` is the forge's address, for the links in it.
+pub async fn deliver(
+    hub: &dyn Hub,
+    msg: &Message,
+    limits: &Limits,
+    forge: Option<&str>,
+) -> Result<()> {
     let invalid = |why: String| Error::Hub(HubError::Invalid(why));
     let id = msg.body["id"].as_str().unwrap_or_default();
     let (Some((t, _)), Some(how)) = (thread_doc(hub, id).await?, opened(hub, id).await?) else {
@@ -2119,7 +2138,7 @@ pub async fn deliver(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()
         });
     }
     let answer = matches!(body, Body::Answer { .. });
-    let text = match fitting(&t, &body, &signed, &at, limits.quote) {
+    let text = match fitting(&t, &body, &signed, &at, limits.quote, forge) {
         Ok(Some(text)) => text,
         Ok(None) => return Err(invalid(format!("{} makes no note", msg.env.kind))),
         Err(size) => return Err(invalid(format!("its note would be {size} bytes"))),

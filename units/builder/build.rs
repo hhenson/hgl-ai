@@ -50,6 +50,7 @@ fn main() -> io::Result<()> {
         "scheduler",
         "owner",
         "notifier",
+        "seat",
         "state",
         "watcher",
     ] {

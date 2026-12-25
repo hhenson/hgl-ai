@@ -609,12 +609,18 @@ The work key has the recipe, as ever, and the tree id of the plan's directory: a
 change to `tests.toml` or a script alone is other work. The key of a Ready pass
 has the main that it was built against.
 
-Three plans for a first unit are registered: `scheduler` (hgl-ai#5242), `slack`
-(hgl-ai#5317) and `watcher` (hgl-ai#5243, for #2399). Each unit's author copies its
-four files unchanged. The test programs that `tests.toml` names are each library's
-(`hgl_ai_scheduler`, `hgl_ai_slack`, `hgl_ai_watcher`), `contracts` and `integration`,
-with `unit` beside them for `watcher`. `watcher`'s `unit.toml` lists the documents
-that a stall comes from, with `doc.scheduler.heartbeat` for `scheduler_stale`.
+Registered plans for first units (each unit's author copies the four files unchanged):
+
+- `scheduler` (hgl-ai#5242): `tests.toml` names the library's (`hgl_ai_scheduler`),
+  `contracts` and `integration`.
+- `slack` (hgl-ai#5317): `tests.toml` names the library's (`hgl_ai_slack`),
+  `contracts` and `integration`.
+- `seat-kimi` (hgl-ai#5346): `tests.toml` names the library's (`hgl_ai_seat_kimi`)
+  and `seat`.
+- `watcher` (hgl-ai#5243, for #2399): `tests.toml` names the library's
+  (`hgl_ai_watcher`), `unit`, `contracts` and `integration`; `unit.toml` lists the
+  documents that a stall comes from, with `doc.scheduler.heartbeat` for
+  `scheduler_stale`.
 
 The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
 prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main

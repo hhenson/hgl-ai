@@ -259,3 +259,60 @@ fn the_plan_of_each_first_unit_leaves_out_no_step_and_holds_what_its_steps_name(
         assert_eq!(programs.collect::<Vec<_>>(), expected, "{unit}");
     }
 }
+
+#[test]
+fn the_plan_of_seat_kimi_leaves_out_no_step_and_holds_what_its_steps_name() {
+    let recipe = include_str!("../../../plans/hgl-ai/seat-kimi/recipe.toml");
+    let tests = include_str!("../../../plans/hgl-ai/seat-kimi/tests.toml");
+    let manifest = include_str!("../../../plans/hgl-ai/seat-kimi/unit.toml");
+    assert!(!include_str!("../../../plans/hgl-ai/seat-kimi/pack.sh").is_empty());
+    let manifest: toml::Value = toml::from_str(manifest).unwrap();
+    assert_eq!(manifest["name"].as_str(), Some("seat-kimi"));
+    let platforms = toml::Value::from(vec!["linux-x86_64", "macos-arm64"]);
+    assert_eq!(manifest["platforms"], platforms);
+    assert_eq!(manifest["provides"].as_array().unwrap().len(), 9);
+    assert!(manifest["consumes"].as_array().unwrap().is_empty());
+    assert!(manifest["commands"].as_array().unwrap().is_empty());
+    let plan = files(&["pack.sh", "recipe.toml", "tests.toml", "unit.toml"]);
+    let own = files(&[
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "build.rs",
+        "pack.sh",
+        "recipe.toml",
+        "src/lib.rs",
+        "src/main.rs",
+        "tests.toml",
+        "tests/seat.rs",
+        "tests/stand-in/kimi",
+        "unit.toml",
+    ]);
+    for text in [recipe, tests] {
+        let file = Recipe::parse(text).unwrap();
+        assert_eq!(
+            (file.repo.as_str(), file.unit.as_deref()),
+            ("hgl-ai", Some("seat-kimi"))
+        );
+        assert!(file.left_out.is_empty() && file.release.is_none());
+        for step in &file.steps {
+            assert!(step.on.is_none() && step.paths.is_none(), "{}", step.name);
+            assert!(
+                step.platforms.is_none() && step.arch.is_none(),
+                "{}",
+                step.name
+            );
+        }
+        assert_eq!(unreviewed(&file.steps, &own, &plan), None);
+    }
+    let recipe = Recipe::parse(recipe).unwrap();
+    let named = unreviewed(&recipe.steps, &own, &files(&[]));
+    assert_eq!(named, Some(("compile".into(), "pack.sh")));
+    let tests = Recipe::parse(tests).unwrap();
+    let run = |step: &Step| match &step.run {
+        Run::One(run) => run.clone(),
+        Run::PerPlatform(_) => panic!("{} differs by platform", step.name),
+    };
+    let runs: Vec<_> = tests.steps.iter().map(run).collect();
+    assert_eq!(runs, ["tests/hgl_ai_seat_kimi", "tests/seat"]);
+}
