@@ -16,6 +16,8 @@ mod cause;
 mod health_cli;
 #[path = "unit/review_failover.rs"]
 mod review_failover;
+#[path = "unit/triage_cli.rs"]
+mod triage_cli;
 
 const NOW: &str = "20261214T180000Z";
 const CLASS: Complexity = Complexity::Standard;

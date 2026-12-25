@@ -1,6 +1,6 @@
 use anyhow::Result;
 use hgl_ai_coordinator::{
-    Dispatch, Kept, Live, Settings, Tuning, accounts, blocked, health, one_more, step, why,
+    Dispatch, Kept, Live, Settings, Tuning, accounts, blocked, health, one_more, step, triage, why,
 };
 use hgl_ai_kit::{
     Check, Service, UtcClock, command,
@@ -75,6 +75,16 @@ impl command::Command for Coordinator {
                     blocked::show(hub.as_ref(), &asked).await
                 });
         }
+        if let Some(asked) = triage::asked(ctx)? {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    // A turn has its relay, and may have no host file.
+                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
+                    triage::show(hub.as_ref(), &asked).await
+                });
+        }
         if let Some(asked) = one_more::asked(ctx)? {
             return tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -147,6 +157,7 @@ fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let checked = accounts::check_raw(&args)
         .and_then(|_| blocked::check_raw(&args))
+        .and_then(|_| triage::check_raw(&args))
         .and_then(|_| health::check_raw(&args));
     if let Err(err) = checked {
         hgl_ai_kit::log::init("warn");

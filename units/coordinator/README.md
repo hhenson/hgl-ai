@@ -432,6 +432,25 @@ does not end, the way past it depends on its note (Ways out in the bridge's READ
   bridge has taken in yet, as one sent while the seat's bridge was away: start that
   bridge, or `drop` the note by the ID that `triage` shows, with `--at none`.
 
+`hgl-ai coordinator triage [--repo REPO] [--json]` inspects per-repository triage
+state from `doc.coordinator.triage.*` (also accepting `triage` without the leading
+`coordinator` group word, #5575). It reads `doc.coordinator.triage.*` via
+`doc_keys` and `doc_get`, skips deleted or absent keys, filters by `--repo REPO`
+when supplied, and sorts deterministically by repository name. Unreadable or
+invalid documents are surfaced clearly without hiding other repositories.
+
+Plain text prints a table of repository, state (`idle`, `in-flight`, or
+`ended (<how>)`), seat, trigger, last pass timestamp, end timestamp, open-issue
+count since the last pass, and note ID, sanitized via `redact::line`, or
+`no triage state` when none match. `--json` returns `{"triage": [...], "errors": [...]}`
+with each record's `revision`, `state`, `in_flight`, `opened_count`, `opened`, and
+`pass`. It connects through the turn's relay where set, else `[coordinator.hub]`
+or `[hub]` of the host file (live turn-relay reads of `doc.coordinator.triage.*`
+also require bridge relay access; tracked separately in #5587). `--request`,
+duplicate global flags (`--json`, `--host-file`), duplicate or invalid `--repo`,
+and unknown arguments fail with a usage error before reading files, standard input,
+or the hub.
+
 ## The state of each account
 
 `doc.coordinator.accounts` says for each account of the rules, and each model
