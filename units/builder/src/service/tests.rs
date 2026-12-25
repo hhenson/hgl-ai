@@ -82,6 +82,27 @@ async fn a_follower_runs_when_its_leader_did_not_judge() {
     );
     assert_eq!(h.doc_get(CLAIM).await.unwrap().unwrap().value["id"], SECOND);
 }
+/// hgl-ai#4996: a leader whose inputs changed is queued again, and leads this work no more.
+#[tokio::test(start_paused = true)]
+async fn a_follower_leads_once_its_leader_is_queued_again() {
+    let (_, h) = hub();
+    let claim = h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+    let rev = h
+        .doc_create(&key(FIRST), record(FIRST, "running"))
+        .await
+        .unwrap();
+    let follower = record(SECOND, "running");
+    let cancel = Cancel::default();
+    let waiting = admit_work(h.as_ref(), &follower, CLAIM, &cancel);
+    tokio::pin!(waiting);
+    assert!(waiting.as_mut().now_or_never().is_none());
+    h.doc_delete(CLAIM, claim).await.unwrap();
+    let mut queued = record(FIRST, "queued");
+    queued.as_object_mut().unwrap().remove("fingerprint");
+    h.doc_update(&key(FIRST), queued, rev).await.unwrap();
+    assert!(waiting.await.unwrap().is_none());
+    assert_eq!(h.doc_get(CLAIM).await.unwrap().unwrap().value["id"], SECOND);
+}
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_follower_returns_its_job() {
     let (_, h) = hub();

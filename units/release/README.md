@@ -462,7 +462,7 @@ Not here: rewriting versions (the issue asks an author), and the rest of the tab
 hgl-ai#2401. `version_only` is not carried, nor are v2's token files and signer socket.
 
 From units: the commands and environment of `git.rs` from lander, `schema.rs`, `build.rs` and
-`pack.sh` from usage, `redact.rs` with its cases from rules.
+`pack.sh` from usage. The masking rule is `kit/src/redact.rs`; `src/redact.rs` lays out a line.
 
 Run `sh ci/v3-gate.sh --hub release` on Linux, and with `--integration` for the real program
 on a live hub.
