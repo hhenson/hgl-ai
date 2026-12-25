@@ -101,9 +101,11 @@ impl Trees {
     }
 
     /// Name the files of the salvage beside the error `e` that leaves the place where it was,
-    /// with the way past it. A retired place has a journal that lists them.
+    /// with the way past it. A retired place has a journal that lists them. Only a root that
+    /// is surely gone is retired: one that cannot be looked at may still be there.
     pub(crate) fn name_written(&self, p: &Place, e: TreeError, written: &[PathBuf]) -> TreeError {
-        if written.is_empty() || p.root.symlink_metadata().is_err() {
+        let root = p.root.symlink_metadata();
+        if written.is_empty() || root.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             return e;
         }
         // From the work root: a home path is masked in an error.
@@ -113,7 +115,7 @@ impl Trees {
             .map(|path| path.display().to_string())
             .collect();
         let mut way = format!(
-            "The place still holds its work, and part of it is also in {}",
+            "The place was not removed, and part of its work is also in {}",
             names.join(" and ")
         );
         if let Some(past) = p.way(&e) {
