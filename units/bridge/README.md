@@ -371,10 +371,10 @@ without its group is one of these.
   does not take is `other_<digest>` there. Where the result still cannot be
   read, or is too large, only the seat, its binding numbers and `renewed` are written.
   - `voided` gets each number that no kept binding has, up to the greatest that the raw
-    document, `evt.coordinator.decision` or `evt.bridge.turn` shows. Each event of these kinds
-    that state's timeline of the task has after the last decision or start, and the hub shows
-    no more, counts as one number more. Without the timeline each hidden place counts. Only
-    where no document could hold the list does one void binding stand for it.
+    document, `evt.coordinator.decision` or `evt.bridge.turn` shows. Each place after the last
+    decision or start that the hub does not show can have had one more. Of what aged out only
+    the events of these kinds in state's timeline of the task count. Only where no document
+    could hold the list does one void binding stand for it.
   - Without all of `bindings`, `voided`, `ended`, `closing` and `cleared` each kept binding is
     void, and the coordinator binds the worker again. A turn of such a binding gets its end
     too, as no bridge would end it and a bind waits for it.
@@ -382,10 +382,9 @@ without its group is one of these.
     with no end. It gets the end that the hub has, else one that is `failed` by `restart`. What
     else that takes (the asks that its note ended, a closure, the deputy's words) is read from
     the hub too. A writer's then owes its round end on its host, as after a restart.
-  - It gets none where the hub can have had one that it shows no more, since a second would
-    contradict it: where the timeline has the end's id, or, without that id, an
-    `evt.bridge.turn` that is hidden after the start; for a control seat, where its next turn
-    has started. Then `turn` is lost.
+  - It gets none where the hub had one that it shows no more: the timeline has the end's id,
+    or, after a gap, the seat states that it is at rest or starts its next turn. Where there is
+    a gap and none of these, it gets one, and `turns_whole` is false.
   - The request is done once those ends are out; until then it is asked again. The row in
     `renewed` counts as its own only with the raw copy.
   - A control seat's topics are those whose documents are not cleared.

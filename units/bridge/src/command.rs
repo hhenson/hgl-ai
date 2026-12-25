@@ -262,7 +262,13 @@ impl Order {
                     let lost = bindings::list(&value["renewed"], "lost").iter();
                     let lost: Vec<_> = lost.filter_map(Value::as_str).collect();
                     if !lost.is_empty() {
-                        text += &format!("  every part: {}\n", lost.join(", "));
+                        text += &format!("  dropped parts: {}\n", lost.join(", "));
+                    }
+                    if lost.last() == Some(&"other") {
+                        text += &format!(
+                            "  not each part had room there: doc.bridge.before.{id} has the \
+                             whole old document\n"
+                        );
                     }
                 }
                 _ => text += &format!("  what it dropped could not be read: {record} has it\n"),
