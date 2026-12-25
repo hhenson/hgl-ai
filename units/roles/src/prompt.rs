@@ -484,8 +484,8 @@ pub fn start(base: &Base) -> String {
             Ok(Read::Same { .. }) => Ok(()),
             Ok(Read::Whole { blob, text, .. }) => {
                 let text = text.trim_end();
-                let instead = if had {
-                    ". It takes the place of the text that you were given"
+                let instead = if base.goes_on {
+                    ". It takes the place of any text of it that you were given"
                 } else {
                     ""
                 };
@@ -697,13 +697,13 @@ pub fn lines(j: &Job, limits: &Limits) -> String {
 }
 
 /// A control seat's last turn on a task, for the layer of its role (hgl-ai#3424). `has`:
-/// whether the session has the text of that layer.
+/// whether the session has the text of that layer as it is now.
 pub fn distil(j: &Job, place: &crate::distil::Place, has: bool, limits: &Limits) -> String {
     let b = &j.binding;
     let text = if has {
         "This session was given the text of the layer, and each change of it since. Propose nothing that it has already. If a line is to take the place of one there, give that one as it stands in `replaces`."
     } else {
-        "This session does not have the text of the layer. If a line is to take the place of one that you know to be there, give that one in `replaces`."
+        "This session does not have the current text of the layer: a copy that you were given earlier can be out of date. If a line is to take the place of one that you know to be there, give that one in `replaces`."
     };
     let mut s = format!(
         "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nTask {}#{} is over, as the note below says, and this is your last turn on it: your session on it is then forgotten. The layer of your role is `{}` in the repository `{}`. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",

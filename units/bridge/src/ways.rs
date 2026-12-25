@@ -585,7 +585,13 @@ impl Ways {
                 ),
             });
         }
-        let end = found.read().and_then(|d| d.value.get("end"));
+        let decided = found.read().map(|d| &d.value);
+        if decided.is_some_and(|value| value.get(passed::GIVEN_UP).is_some()) {
+            return Some(format!(
+                "{id} waits no longer: its seat gave it up, and no seat takes it"
+            ));
+        }
+        let end = decided.and_then(|value| value.get("end"));
         if let Some(end) = end {
             return Some(match end["turn"].as_str() {
                 Some(turn) => format!("{id} waits no longer: turn {turn} has it"),
@@ -610,14 +616,23 @@ impl Ways {
         found: &Found,
     ) -> Result<std::result::Result<Value, String>> {
         let id = &found.id;
-        if found.msg.is_none() {
+        let Some(msg) = &found.msg else {
             return Ok(Err(format!(
                 "the hub holds {id} no longer, so no turn can have it: \
                  `hgl-ai bridge override drop {id}` gives it up"
             )));
-        }
+        };
         let seat = found.seat()?;
         let to: Seat = serde_json::from_value(seat.clone())?;
+        if msg.env.kind == deputy::WAKE {
+            let rules = self.bus.hub.doc_get(RULES).await?.context("no rules")?;
+            if !deputy::woken(&rules.value, msg, &to) {
+                return Ok(Err(format!(
+                    "{id} is a wake, which only the deputy takes, from the notifier: \
+                     `hgl-ai bridge override drop {id}` gives it up"
+                )));
+            }
+        }
         let served = match &to {
             Seat::Topic { name, .. } => seat::document(name),
             _ => seat::document(&seat::key(&to)?),
@@ -699,6 +714,12 @@ impl Ways {
             return Ok(Err(format!(
                 "which seat has a step is the coordinator's decision: \
                  `hgl-ai bridge override drop {id}`, then `hgl-ai coordinator override step`"
+            )));
+        }
+        if msg.env.kind == deputy::WAKE {
+            return Ok(Err(format!(
+                "{id} wakes the deputy, and no other seat takes it: \
+                 `hgl-ai bridge override drop {id}` gives it up"
             )));
         }
         let to: Seat = serde_json::from_value(ov.value.clone().unwrap_or_default())?;
@@ -791,6 +812,9 @@ impl Ways {
                         done(changed)
                     }
                     Some(_) => refused(match doc.value.get("end") {
+                        None if doc.value.get(passed::GIVEN_UP).is_some() => {
+                            format!("{} was given up by its seat before its turn", found.id)
+                        }
                         None if list(&doc.value, "moves").is_empty() => format!(
                             "the seat's bridge answered stopped for a restart of its host, and \
                              starts no turn in this boot: restart it, then deliver {} anew",
@@ -1747,6 +1771,7 @@ mod tests {
             ready: None,
             again: false,
             rules,
+            ways: &Value::Null,
         };
         let bus = &m.ways[0].bus;
         let mut job = order.job(bus).await.unwrap().unwrap();
@@ -1816,6 +1841,7 @@ mod tests {
                 ready: None,
                 again: false,
                 rules,
+                ways: &Value::Null,
             };
             let mut job = order.job(bus).await.unwrap().unwrap();
             let begun = work::begin(bus, &doc, &mut job, Some(msg), rules, parent).await;

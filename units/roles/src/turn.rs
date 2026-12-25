@@ -1086,7 +1086,7 @@ async fn run_held(
         previous.remove("refusal");
     }
     ck.keep_given(j, &run, control, &limits);
-    base.state(&mut result, &run);
+    base.state(env, j, &mut result, &run);
     let mut events = handler.out.into_inner();
     if let Err(e) = ck.journal(|rec| ask::keep(j, &events, rec)) {
         tracing::warn!("a question for another issue will hold this task's Ready: {e}");
@@ -1349,7 +1349,7 @@ async fn review_turn(
     }
     ck.keep_given(j, &run, control, &limits);
     let mut result = json!({"outcome":"clean","messages":[]});
-    base.state(&mut result, &run);
+    base.state(env, j, &mut result, &run);
     let mut messages = handler.out.into_inner().messages;
     // An accepted draft is provisional until cap and the adaptor finish
     // successfully and the checkout is still the one reviewed.

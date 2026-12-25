@@ -384,7 +384,7 @@ pub async fn turn(
     let relay = control.bridge.is_some();
     let prompt = prompt::deputy(j, &read, &Limits::read(env), relay);
     let (mut result, run) = bare.run(env, j, prompt, idle, out, control).await;
-    read.base.state(&mut result, &run);
+    read.base.state(env, j, &mut result, &run);
     tell(j, &mut result);
     Ok(bare.finish(j, result, Some(&run)))
 }

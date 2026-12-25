@@ -97,7 +97,7 @@ pub async fn turn(
     let prompt = prompt::lines(j, &Limits::read(env));
     let (mut result, run) = bare.run(env, j, prompt, idle, out, control).await;
     if let Some(base) = j.base.get() {
-        base.state(&mut result, &run);
+        base.state(env, j, &mut result, &run);
     }
     Ok(bare.finish(j, result, Some(&run)))
 }
@@ -358,6 +358,7 @@ mod tests {
             name: name.into(),
             place: j.layer.get().unwrap().clone(),
             version: None,
+            placed: false,
             read: text,
         };
         let sha = "a".repeat(40);

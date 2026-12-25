@@ -69,7 +69,8 @@ struct Proposal {
     lines: Vec<Line>,
 }
 
-/// A close is kept on disk so long, for a bridge that did not save its end.
+/// A close is kept on disk so long, for a bridge that did not save its end. So is where a
+/// session has its layers from, from its last turn on.
 const KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// What became of a close so far.
@@ -212,7 +213,7 @@ pub async fn turn(
             let prompt = prompt::start(&base) + &task;
             let (ended, ran) = bare.run(env, j, prompt, idle, out, control).await;
             result = ended;
-            base.state(&mut result, &ran);
+            base.state(env, j, &mut result, &ran);
             let ran = run.insert(ran);
             let said = ran.capture.as_ref().and_then(|c| c.summary.as_deref());
             let said = said.or(ran.result["summary"].as_str()).unwrap_or_default();
@@ -350,15 +351,20 @@ fn keep(file: &Path, kept: &Kept) -> bool {
     written.is_ok()
 }
 
-/// Whether a file of the state directory is what is kept of a close. The directory also has the
+/// Whether a file of the state directory is what is kept of a close or of a session's layers
+/// ([`crate::base`]). The directory also has the
 /// locks of trees and topics, whose names start with that of the host.
 fn is_kept(name: &str) -> bool {
-    let note = name.strip_prefix("closing-");
-    note.and_then(|n| n.strip_suffix(".json")).is_some_and(id)
+    let Some(name) = name.strip_suffix(".json") else {
+        return false;
+    };
+    let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    name.strip_prefix("closing-").is_some_and(id)
+        || name.strip_prefix("layers-").is_some_and(digest)
 }
 
-/// Remove what is kept of old closes.
-fn prune(dir: &Path) {
+/// Remove what is kept of old closes and sessions.
+pub(crate) fn prune(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let ours = entry.file_name().to_str().is_some_and(is_kept);
         let changed = entry.metadata().and_then(|m| m.modified()).ok();
@@ -470,7 +476,7 @@ fn note_line(note: &str) -> String {
 }
 
 /// The task for the change, in the layer's repository. `has`: whether the seat had the text
-/// of the layer.
+/// of the layer as it was in this turn.
 fn write(
     j: &Job,
     (note, first): (&str, &str),
@@ -497,7 +503,7 @@ fn write(
     body += if has {
         "\nThe seat had the text of the layer, which can have changed since."
     } else {
-        "\nThe seat did not have the text of the layer: check each line against it first."
+        "\nThe seat did not have the current text of the layer: check each line against it first."
     };
     body += " Nothing is changed yet. The change is built, reviewed and landed as any other.\n";
     // Of the note and the seat alone: the forge binds a key to one text and one sender for
@@ -712,7 +718,7 @@ mod tests {
         assert!(of(&v, true).contains("was given the text of the layer"));
         let told = |v: &Value| of(v, false);
         let s = told(&v);
-        assert!(s.contains("does not have the text of the layer") && !s.contains("{text}"));
+        assert!(s.contains("does not have the current text of the layer") && !s.contains("{text}"));
         for part in [
             "architect-demo#12",
             "`skill/architect.md` in the repository `farm`",
@@ -825,14 +831,16 @@ mod tests {
     }
 
     #[test]
-    fn only_what_is_kept_of_a_close_is_removed() {
+    fn only_what_is_kept_of_a_close_or_a_session_is_removed() {
         assert!(is_kept("closing-note-landed-1.json"));
+        assert!(is_kept(&format!("layers-{}.json", "0a".repeat(32))));
         for other in [
             "closing-a=demo=12.lock",
             "closing-a=demo=12=architect.lock",
             "closing-a=demo=12.json",
             "closing-a.lock",
             "closing-.json",
+            "layers-a=demo=12.json",
             "settings.json",
         ] {
             assert!(!is_kept(other), "{other}");

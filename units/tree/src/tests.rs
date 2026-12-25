@@ -4634,3 +4634,122 @@ fn a_foreign_set_aside_record_deletes_no_branch() {
     let name = format!("refs/heads/{branch}");
     assert_eq!(e.git.run(&clone, ["rev-parse", &name]).unwrap().trim(), tip);
 }
+
+/// A place with a private commit and different edits in the index and the file. Its `Trees`
+/// run the shell text of the returned file, while that exists, just after Git has written a
+/// bundle, `$a`: the staged patch is there then, and the write of the outer patch is next.
+fn staged_work(e: &Env) -> (Trees, PathBuf, PathBuf) {
+    let make = serde_json::json!({"task":task(12),"create":{"kind":"implement","title":"Fix"},
+        "user":{"kind":"turn","seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},
+            "turn":"20261219T103000Z-impl"}});
+    let dir = PathBuf::from(e.trees.take(&make, false).unwrap()["dir"].as_str().unwrap());
+    std::fs::remove_file(dir.join("user.json")).unwrap();
+    let src = dir.join("src");
+    commit(&e.git, &src, "mine", "mine\n", "mine");
+    std::fs::write(src.join("mine"), "staged only\n").unwrap();
+    e.git.run(&src, ["add", "mine"]).unwrap();
+    std::fs::write(src.join("mine"), "unstaged instead\n").unwrap();
+    let (trees, hook) = faulty_trees(e);
+    let script = r#"#!/bin/sh
+git "$@" || exit
+[ -e "$HGL_TEST_FAIL_ARG" ] || exit 0
+for a in "$@"; do
+    case "$a" in *.bundle) . "$HGL_TEST_FAIL_ARG" ;; esac
+done
+"#;
+    // Written by another process, as in `faulty_trees`.
+    let written = std::process::Command::new("sh")
+        .args(["-c", r#"printf %s "$1" >"$2""#, "sh", script])
+        .arg(e.root.join("git-faulty"))
+        .status()
+        .unwrap();
+    assert!(written.success());
+    (trees, hook, dir)
+}
+
+/// The names in `salvage/` that end in `kind`, sorted.
+fn salvage_names(e: &Env, kind: &str) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(e.root.join("work/salvage"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(kind))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The way that a failed removal of [`staged_work`] names.
+fn failed_salvage(trees: &Trees) -> String {
+    let result = trees.remove_place("build-1=demo=12", true);
+    let Err(TreeError::Stalled(_, way)) = result else {
+        panic!("{result:?}")
+    };
+    way
+}
+
+/// hgl-ai#5097: the staged changes are saved first. Where the write of the outer patch fails,
+/// the error or the record of the kept place names their patch, and a retry writes no other.
+#[test]
+fn a_staged_patch_of_a_salvage_that_fails_is_named() {
+    let e = env();
+    let (trees, hook, dir) = staged_work(&e);
+    // The outer patch's name leads nowhere, so its write fails. A directory in the place of
+    // the journal stops the removal that keeps the place whole too.
+    std::fs::write(&hook, r#"ln -s missing/x "${a%.bundle}.patch""#).unwrap();
+    let journal = dir.parent().unwrap().join(".removal.json");
+    std::fs::create_dir(&journal).unwrap();
+    let way = failed_salvage(&trees);
+    let patches = salvage_names(&e, ".patch");
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    let staged = e.root.join("work/salvage").join(&patches[0]);
+    let text = std::fs::read_to_string(&staged).unwrap();
+    assert!(text.contains("+staged only"), "{text}");
+    for way in [way, failed_salvage(&trees)] {
+        assert!(way.contains(&format!("salvage/{}", patches[0])), "{way}");
+        assert!(way.contains("tree-remove"), "{way}");
+        assert!(dir.join("src/mine").is_file());
+        assert_eq!(salvage_names(&e, ".patch"), patches);
+        assert!(salvage_names(&e, ".bundle").is_empty());
+    }
+
+    std::fs::remove_dir(&journal).unwrap();
+    let done = trees.remove_place("build-1=demo=12", true).unwrap();
+    let kept = done["salvage"].as_str().unwrap();
+    let note = std::fs::read(format!("{kept}.json")).unwrap();
+    let note: serde_json::Value = serde_json::from_slice(&note).unwrap();
+    let files = note["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{note}");
+    assert_eq!(files[0]["path"], serde_json::json!(staged));
+    assert_eq!(salvage_names(&e, ".patch"), patches);
+    assert!(Path::new(kept).join("demo#12/src/mine").is_file());
+}
+
+/// Review of #5104: the directory can turn read-only between the bundle and the outer patch,
+/// and the place can be out of sight when the journal fails. The error names each file.
+#[test]
+fn a_failed_salvage_names_what_it_cannot_delete_or_see() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for (at, mode, patches) in [("salvage", "500", 1), (".tasks", "000", 2)] {
+        let e = env();
+        let (trees, hook, dir) = staged_work(&e);
+        let shut = e.root.join("work").join(at);
+        assert!(at == "salvage" || dir.starts_with(&shut));
+        // From the bundle's path: the shell reads no name as text of its own.
+        let text = format!(r#"chmod {mode} "${{a%/*}}/../{at}""#);
+        std::fs::write(&hook, text).unwrap();
+        let way = failed_salvage(&trees);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(dir.join("src/mine").is_file());
+        let saved = salvage_names(&e, ".patch");
+        assert_eq!(saved.len(), patches, "{at}: {saved:?}");
+        let bundles = salvage_names(&e, ".bundle");
+        assert_eq!(bundles.len(), 1, "{at}: {bundles:?}");
+        for name in saved.iter().chain(&bundles) {
+            assert!(way.contains(&format!("salvage/{name}")), "{at}: {way}");
+        }
+        // The retry takes the same staged patch again.
+        std::fs::remove_file(&hook).unwrap();
+        trees.remove_place("build-1=demo=12", true).unwrap();
+        assert_eq!(salvage_names(&e, ".patch").len(), 2, "{at}");
+    }
+}

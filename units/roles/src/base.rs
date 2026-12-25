@@ -10,8 +10,11 @@ use crate::{
     lines::Place,
     redact::single_line,
     soft_limit::Control,
+    turn::state_dir,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 
 /// Where a project's layer starts. No row of the rules places it.
 const PROJECT: &str = "AGENTS.md";
@@ -39,6 +42,9 @@ pub struct Layer {
     pub place: Place,
     /// The commit in the request: the one that the session has, or that a new one is to read.
     pub version: Option<String>,
+    /// Whether the session's version is known to be of this place. The rules can have moved
+    /// the layer since, and the request has the commit alone.
+    pub placed: bool,
     /// What the prompt says of it, or why it is not at hand.
     pub read: std::result::Result<Read, String>,
 }
@@ -84,39 +90,86 @@ impl Base {
         self.goes_on && !self.had.is_object()
     }
 
-    /// The versions that the session has once it was given the prompt. One that goes on
-    /// keeps the version of a layer that cannot be read now.
+    /// The layers that the session has as they are now, once it was given the prompt. One that
+    /// cannot be read is left out, so the next turn gives it whole.
+    fn current(&self) -> impl Iterator<Item = (&'static str, &str, &Place)> {
+        self.layers.iter().filter_map(|layer| {
+            let read = layer.read.as_ref().ok()?;
+            Some((layer.key?, read.commit(), &layer.place))
+        })
+    }
+
+    /// Their versions, for the result.
     pub fn versions(&self) -> Value {
         let mut versions = json!({});
-        if self.unplaced.is_some() {
-            for key in ["core", "role"] {
-                if let Some(had) = self.had.get(key) {
-                    versions[key] = had.clone();
-                }
-            }
-        }
-        for layer in &self.layers {
-            let had = layer.version.as_deref().filter(|_| self.goes_on);
-            let commit = layer.read.as_ref().map_or(had, |read| Some(read.commit()));
-            if let (Some(key), Some(commit)) = (layer.key, commit) {
-                versions[key] = json!(commit);
-            }
+        for (key, commit, _) in self.current() {
+            versions[key] = json!(commit);
         }
         versions
     }
 
+    /// Keep where the session has its layers from. A turn without a task has a new session
+    /// each time, so nothing is kept of it.
+    fn keep(&self, env: &Env, j: &Job) {
+        if j.taskless() {
+            return;
+        }
+        let mut places = json!({});
+        for (key, commit, place) in self.current() {
+            places[key] = origin(commit, place);
+        }
+        let write = || -> anyhow::Result<()> {
+            let dir = state_dir(env)?;
+            crate::distil::prune(&dir);
+            let file = kept_file(env, j)?;
+            // Where the write fails, no older one may stand for this session.
+            let _ = std::fs::remove_file(&file);
+            let mut new = tempfile::NamedTempFile::new_in(&dir)?;
+            serde_json::to_writer(&mut new, &places)?;
+            new.persist(file)?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            tracing::warn!(
+                "the next turn gives the layers whole, as their places are not kept: {e:#}"
+            );
+        }
+    }
+
     /// State them in the turn's result. A run that did not end well may not have taken its
     /// prompt, so a new session then has none, and one that goes on has those of before.
-    pub fn state(&self, result: &mut Value, run: &Run) {
+    pub fn state(&self, env: &Env, j: &Job, result: &mut Value, run: &Run) {
         if !run.launched || self.unknown() {
             return;
         }
         if run.error.is_none() && !run.quota {
             result["layers"] = self.versions();
+            self.keep(env, j);
         } else if !self.goes_on {
             result["layers"] = json!({});
         }
     }
+}
+
+/// A layer's text as a session was given it.
+fn origin(commit: &str, place: &Place) -> Value {
+    json!({"commit":commit,"repo":place.repo,"path":place.file()})
+}
+
+/// What this host keeps of the session's layers. Its name has 64 hex digits.
+fn kept_file(env: &Env, j: &Job) -> anyhow::Result<PathBuf> {
+    let session = json!([j.binding.host, j.binding.account, j.session_name()]);
+    let digest = Sha256::digest(session.to_string());
+    Ok(state_dir(env)?.join(format!("layers-{digest:x}.json")))
+}
+
+/// Null where nothing is kept: the session then has each layer from a place not known.
+fn kept(env: &Env, j: &Job) -> Value {
+    let read = || -> anyhow::Result<Value> {
+        let text = crate::read_regular(&kept_file(env, j)?)?;
+        Ok(serde_json::from_str(&text)?)
+    };
+    read().unwrap_or_default()
 }
 
 /// The base of a turn that has not read the rules yet.
@@ -166,6 +219,14 @@ pub async fn load(
         Value::Null
     });
     base.layers = wanted(j, &rules, own);
+    if base.goes_on {
+        let kept = kept(env, j);
+        for layer in &mut base.layers {
+            if let (Some(key), Some(version)) = (layer.key, &layer.version) {
+                layer.placed = kept[key] == origin(version, &layer.place);
+            }
+        }
+    }
     let limits = Limits::read(env);
     let mut repos: Vec<String> = Vec::new();
     for layer in &base.layers {
@@ -251,6 +312,7 @@ fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
                 name,
                 place: place?,
                 version: version(key),
+                placed: false,
                 read: unread(),
             })
         })
@@ -263,6 +325,7 @@ fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
             name: crate::lines::layer(j),
             place: own.clone(),
             version: None,
+            placed: false,
             read: unread(),
         });
     }
@@ -271,13 +334,17 @@ fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
 
 /// Read `layers`, all of the repository at `url`. A new session takes each at its version,
 /// else at the tip of `main`, with one fetch. One that goes on takes the tip, and fetches
-/// nothing where it has that commit.
+/// nothing where it has that commit. A version from another place, or from one not known, is
+/// compared with nothing: the text is given whole.
 async fn read(url: &str, layers: &mut [&mut Layer], goes_on: bool, stop: Stop) -> Result<()> {
     let scratch = Scratch::new(stop)?;
     let mut tip: Option<String> = None;
     if goes_on {
         let commit = scratch.tip(url).await?;
-        if layers.iter().all(|l| l.version.as_ref() == Some(&commit)) {
+        if layers
+            .iter()
+            .all(|l| l.placed && l.version.as_ref() == Some(&commit))
+        {
             for layer in layers.iter_mut() {
                 let commit = commit.clone();
                 layer.read = Ok(Read::Same { commit });
@@ -293,7 +360,8 @@ async fn read(url: &str, layers: &mut [&mut Layer], goes_on: bool, stop: Stop) -
     };
     let mut wants: Vec<String> = Vec::new();
     for layer in layers.iter() {
-        for want in [Some(from(&layer.version)), layer.version.clone()] {
+        let had = layer.version.clone().filter(|_| !goes_on || layer.placed);
+        for want in [Some(from(&layer.version)), had] {
             if let Some(want) = want.filter(|want| !wants.contains(want)) {
                 wants.push(want);
             }
@@ -306,7 +374,7 @@ async fn read(url: &str, layers: &mut [&mut Layer], goes_on: bool, stop: Stop) -
             Err(why.clone())
         } else {
             let rev = if want == main { TIP } else { want.as_str() };
-            let had = layer.version.as_deref().filter(|_| goes_on);
+            let had = layer.version.as_deref().filter(|_| goes_on && layer.placed);
             let text = scratch.text(rev, layer.place.file(), had);
             text.map_err(|e| e.to_string())
         };
@@ -444,36 +512,32 @@ mod tests {
     }
 
     #[test]
-    fn a_session_keeps_the_version_of_what_cannot_be_read_now() {
+    fn a_layer_that_cannot_be_read_now_has_no_version() {
         let mut v = example("assign");
         v["binding"]["session"] = json!("continued");
         v["layers"] = json!({"core":OLD,"project":OLD});
         let j = Job::parse(&v).unwrap();
         let mut base = begin(&j);
         base.layers = wanted(&j, &rules(), None);
-        assert_eq!(base.versions(), v["layers"]);
+        assert_eq!(base.versions(), json!({}));
         base.layers[0].read = Ok(Read::Same { commit: NEW.into() });
-        assert_eq!(base.versions(), json!({"core":NEW,"project":OLD}));
+        assert_eq!(base.versions(), json!({"core":NEW}));
         // Without the rules the core's place is not known.
         base.layers = wanted(&j, &Value::Null, None);
         base.unplaced = Some("denied".into());
-        assert_eq!(base.versions(), v["layers"]);
-        // A new session has none of them.
-        v["binding"].as_object_mut().unwrap().remove("session");
-        let j = Job::parse(&v).unwrap();
-        let mut base = begin(&j);
-        base.unplaced = Some("denied".into());
-        base.layers = wanted(&j, &Value::Null, None);
         assert_eq!(base.versions(), json!({}));
     }
 
     #[test]
     fn only_a_run_that_ended_well_gives_the_session_its_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let env: Env = [("XDG_STATE_HOME".into(), dir.path().into())].into();
+        let j = Job::parse(&example("assign")).unwrap();
         let stated = |base: &Base, launched: bool, error: Option<&str>| {
             let mut run = Run::default();
             (run.launched, run.error) = (launched, error.map(str::to_owned));
             let mut result = json!({});
-            base.state(&mut result, &run);
+            base.state(&env, &j, &mut result, &run);
             result.get("layers").cloned()
         };
         let mut v = example("assign");
@@ -489,9 +553,17 @@ mod tests {
         assert_eq!(stated(&unknown, true, None), None);
         v["layers"] = json!({"core":OLD});
         let mut known = begin(&Job::parse(&v).unwrap());
-        known.unplaced = Some("denied".into());
-        assert_eq!(stated(&known, true, None), Some(json!({"core":OLD})));
+        known.layers = wanted(&j, &rules(), None);
+        known.layers[0].read = Ok(Read::Same { commit: OLD.into() });
         assert_eq!(stated(&known, true, Some("died")), None);
+        assert_eq!(kept(&env, &j), json!({}));
+        assert_eq!(stated(&known, true, None), Some(json!({"core":OLD})));
+        let place = json!({"commit":OLD,"repo":"wrapper","path":"core.md"});
+        assert_eq!(kept(&env, &j), json!({"core":place}));
+        // One of another binding's session is not this one's.
+        let mut other = example("assign");
+        other["binding"]["account"] = json!("another-account");
+        assert_eq!(kept(&env, &Job::parse(&other).unwrap()), Value::Null);
     }
 
     #[tokio::test]

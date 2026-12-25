@@ -80,7 +80,7 @@ pub async fn turn(
     };
     let prompt = prompt::start(&base) + &task;
     let (mut result, run) = bare.run(env, j, prompt, idle, out, control).await;
-    base.state(&mut result, &run);
+    base.state(env, j, &mut result, &run);
     if result["outcome"] == "clean" {
         let messages = result["messages"].as_array().map_or(&[][..], Vec::as_slice);
         if let Some(why) = crate::said::owes(j, messages) {

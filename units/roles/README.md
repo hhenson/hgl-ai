@@ -750,13 +750,18 @@ result's `layers`.
 | the text on `main` is that of its version | nothing. Where the commit is the same too, nothing is fetched |
 | the text differs | the change, or the new text where that is shorter or the old one is not to be had |
 | it has no version of a layer, as that could not be read before | the whole text |
+| its version is from another place, or it is not known from which | the whole text |
 | the request has no `layers` at all, as until #5109 | nothing: what it has is not known. The result has no `layers` either |
 
 A layer without a place in the rules is left out. Rules or a layer that cannot be read stop
 no turn: the prompt has the reason, and the result leaves the layer out, so the next turn
-gives it. A session that has an earlier version keeps that one in the result, and is told of
-the change once the layer can be read. After a run that failed or spent its allowance, a new
+gives it whole, also to a session that has an earlier version. After a run that failed or spent its allowance, a new
 session's `layers` is empty, and one that goes on states none.
+
+The request has the commits alone, and the rules can move a layer without a landing. So
+`layers-DIGEST.json` in the role's state directory has the commit, the repository and the
+path of each layer that a session was given. It goes by host, account and session name, and
+is removed after 30 days without a turn. Where it is lost, the next turn gives each layer whole.
 
 ## Lines for a layer
 
@@ -888,7 +893,7 @@ repositories. A run that finds ten tries spent only searches.
 
 The run may read and look up only, a controller's too: no rule, hold or retry. A
 task opened this way starts with the line `<!-- hgl-ai:layer-change -->`. The
-prompt and the task say whether the session was given the layer's text.
+prompt and the task say whether the session has the layer's current text.
 
 ## Source
 

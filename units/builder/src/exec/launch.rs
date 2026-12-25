@@ -19,19 +19,8 @@ impl Method {
         {
             static METHOD: std::sync::OnceLock<Method> = std::sync::OnceLock::new();
             *METHOD.get_or_init(|| {
-                let out =
-                    Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()))
-                        .args([
-                            "1G",
-                            "--time",
-                            "10s",
-                            "--profile",
-                            Profile::Build.name(),
-                            "--",
-                            "/usr/bin/true",
-                        ])
-                        .stdin(Stdio::null())
-                        .output();
+                let cap = std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into());
+                let out = probe(cap).output();
                 if let Ok(out) = out
                     && out.status.success()
                     && let Ok(CapReply::Result(r)) =
@@ -51,9 +40,21 @@ impl Method {
     }
 }
 
-/// How long a recorded command's leftovers have between TERM and KILL.
+/// The cap command that [`Method::detect`] runs. It takes no share of the host's memory:
+/// on a full host cap would hold it back or refuse it, and the answer is kept (hgl-ai#5076).
+#[cfg(any(target_os = "linux", test))]
+fn probe(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cap = Command::new(program);
+    cap.args(["1G", "--time", "10s", "--profile", Profile::Build.name()])
+        .args(["--", "/usr/bin/true"])
+        .stdin(Stdio::null());
+    mark_pooled(&mut cap, true);
+    cap
+}
+
 /// Tells cap that the pool holds the memory of this step (units/cap, `POOLED_ENV`).
 const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
+/// How long a recorded command's leftovers have between TERM and KILL.
 const GRACE: Duration = Duration::from_secs(5);
 
 /// The most bytes of a piped child's output kept in its log.
@@ -1766,6 +1767,14 @@ mod tests {
             let found = gated.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
             assert_eq!(found.1.and_then(|v| v.to_str()), value);
         }
+    }
+
+    /// hgl-ai#5076: a full host neither holds back nor refuses the probe.
+    #[test]
+    fn the_probe_asks_the_host_for_no_memory() {
+        let cap = probe("cap");
+        let marked = cap.get_envs().find(|(k, _)| *k == POOLED_ENV);
+        assert_eq!(marked.and_then(|(_, v)| v?.to_str()), Some("1"));
     }
 
     #[cfg(feature = "integration")]
