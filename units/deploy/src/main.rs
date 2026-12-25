@@ -28,8 +28,7 @@ impl Command for Cli {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let value = runtime.block_on(run(options, &ctx.args))?;
-        status::format_done(&ctx.args, value)
+        runtime.block_on(run(options, &ctx.args))
     }
 }
 
@@ -39,7 +38,7 @@ fn main() -> std::process::ExitCode {
     cli::main(&Cli)
 }
 
-async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
+async fn run(options: Options, args: &[String]) -> Result<Done> {
     let hub =
         Arc::new(NatsHub::connect(&options.hub, &options.credential, Arc::new(UtcClock)).await?);
     match args
@@ -75,7 +74,8 @@ async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
                 }
             };
             if asked {
-                return Ok(serde_json::json!({"stopped": true}));
+                let value = serde_json::json!({"stopped": true});
+                return status::format_done(args, value);
             }
             std::process::exit(upgrade::EXIT_RESTART);
         }
@@ -88,9 +88,17 @@ async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
             serve(hub, &options, &boot).await?;
             std::process::exit(upgrade::EXIT_RESTART);
         }
-        ["deploy", "recover", id, "--reason", reason] => {
-            options.recover(hub.as_ref(), id, reason).await
+        ["deploy", "status", flags @ ..] => {
+            let filter = status::StatusFilter::parse(flags)?;
+            status::query_done(hub.as_ref(), &filter).await
         }
-        _ => command(hub.as_ref(), args).await,
+        ["deploy", "recover", id, "--reason", reason] => {
+            let value = options.recover(hub.as_ref(), id, reason).await?;
+            status::format_done(args, value)
+        }
+        _ => {
+            let value = command(hub.as_ref(), args).await?;
+            status::format_done(args, value)
+        }
     }
 }

@@ -168,42 +168,40 @@ enum SignedStall {
     Ambiguous(Set<String>),
 }
 
-fn signed_ask_eligible(set: &Value, build: &str) -> bool {
-    if set["retried"].get(build).is_some() || set["waiting"].get(build).is_some() {
-        return false;
+type KnownHosts = Map<String, (String, Map<String, Value>)>;
+
+fn collect_known_hosts(hosts_val: &Value) -> KnownHosts {
+    let mut known = Map::new();
+    if let Some(hosts) = hosts_val.as_object() {
+        for (doc_key, host_val) in hosts {
+            let name = host_name(doc_key).to_owned();
+            let plat = host_val["platform"].as_str().unwrap_or_default().to_owned();
+            let mut units = Map::new();
+            if let Some(map) = host_val["units"].as_object() {
+                for (u, rec) in map {
+                    units.insert(u.clone(), rec.clone());
+                }
+            }
+            known.insert(name, (plat, units));
+        }
     }
-    let run = set["runs"].get(build).and_then(Value::as_str);
-    run.is_none_or(|r| set["waiting"].get(r).is_none())
+    known
 }
 
-fn resolve_signed_stall(
-    asks: &[AskInfo],
-    set: &Value,
-    unit: &str,
-    ver: &str,
-) -> Option<SignedStall> {
-    let mut eligible = Set::new();
-    let mut all = Set::new();
+fn resolve_signed_stall(asks: &[AskInfo], unit: &str, ver: &str) -> Option<SignedStall> {
+    let mut hosts = Set::new();
     for ask in asks {
         if let Some(host) = &ask.signed_host
             && ask.unit == unit
             && ask.version == ver
         {
-            all.insert(host.clone());
-            let is_eligible = ask
-                .signed_build
-                .as_deref()
-                .is_none_or(|b| signed_ask_eligible(set, b));
-            if is_eligible {
-                eligible.insert(host.clone());
-            }
+            hosts.insert(host.clone());
         }
     }
-    let chosen = if !eligible.is_empty() { eligible } else { all };
-    match chosen.len() {
+    match hosts.len() {
         0 => None,
-        1 => Some(SignedStall::Host(chosen.into_iter().next().unwrap())),
-        _ => Some(SignedStall::Ambiguous(chosen)),
+        1 => Some(SignedStall::Host(hosts.into_iter().next().unwrap())),
+        _ => Some(SignedStall::Ambiguous(hosts)),
     }
 }
 
@@ -296,30 +294,33 @@ pub fn parse_args(args: &[String]) -> Result<StatusFilter, Usage> {
     StatusFilter::parse(&flags)
 }
 
-pub async fn query(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
+async fn fetch_raw(h: &dyn Hub) -> Result<Value> {
     let mut hosts = Map::new();
-    match &filter.host {
-        Some(host) => {
-            let key = host_key(host);
-            if let Some(doc) = h.doc_get(&key).await? {
-                hosts.insert(key, doc.value);
-            }
-        }
-        None => {
-            for name in h.doc_keys("doc.deploy.host.").await? {
-                let doc = h.doc_get(&name).await?.context("host missing")?;
-                hosts.insert(name, doc.value);
-            }
-        }
+    for name in h.doc_keys("doc.deploy.host.").await? {
+        let doc = h.doc_get(&name).await?.context("host missing")?;
+        hosts.insert(name, doc.value);
     }
     // Not every reader of the status can read the rules.
     let rules_doc = h.doc_get(RULES).await.ok().flatten();
     let rules = rules_doc.map(|d| d.value).unwrap_or_default();
     let restarts = ways::restarts(&rules, &hosts);
     let set = h.doc_get(SET).await?.map(|d| d.value);
-    let mut value = json!({"set": set, "hosts": hosts, "restarts": restarts});
+    Ok(json!({"set": set, "hosts": hosts, "restarts": restarts}))
+}
+
+pub async fn query(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
+    let mut value = fetch_raw(h).await?;
     apply_filter(&mut value, filter);
     Ok(value)
+}
+
+pub async fn query_done(h: &dyn Hub, filter: &StatusFilter) -> Result<Done> {
+    let mut value = fetch_raw(h).await?;
+    let raw_hosts = collect_known_hosts(&value["hosts"]);
+    let raw_index = SetIndex::from_set(&value["set"], &raw_hosts);
+    apply_filter(&mut value, filter);
+    let text = render_with_context(&value, Some(&raw_index));
+    Ok(Done::new(value, text))
 }
 
 struct SetIndex {
@@ -330,6 +331,7 @@ struct SetIndex {
     stalled: Map<String, String>,
     stalled_orders: Map<String, String>,
     stalled_signed: Map<String, SignedStall>,
+    signed_release_hosts: Map<String, Set<String>>,
     cancelled: Map<String, (String, String)>,
     waiting_ids: Vec<(String, String)>,
     flight: Option<FlightInfo>,
@@ -340,7 +342,7 @@ struct SetIndex {
 }
 
 impl SetIndex {
-    fn from_set(set: &Value) -> Self {
+    fn from_set(set: &Value, known_hosts: &KnownHosts) -> Self {
         let mut wanted = Map::new();
         let mut release_builds = Map::new();
         let mut id_unit = Map::new();
@@ -470,9 +472,42 @@ impl SetIndex {
             for (unit, ver) in orders {
                 let ver = ver.as_str().unwrap_or_default();
                 stalled_orders.insert(unit.clone(), ver.to_owned());
-                if let Some(target) = resolve_signed_stall(&asks, set, unit, ver) {
+                if let Some(target) = resolve_signed_stall(&asks, unit, ver) {
                     stalled_signed.insert(unit.clone(), target);
                 }
+            }
+        }
+
+        // A release entry was populated for a signed order (`service.rs:602-603, 687-720`)
+        // only when `set.units` holds that single unit and single platform build, the round
+        // did not exit early before line 720 (setting `blocked` without `flight` or `stalled`),
+        // and the target host had a report running the unit (`service.rs:634-638`).
+        let mut signed_release_hosts = Map::new();
+        let blocked = set["blocked"].as_str().is_some_and(|s| !s.is_empty());
+        if release_builds.len() == 1
+            && let Some((unit, (ver, builds))) = release_builds.iter().next()
+            && stalled_orders.get(unit) == Some(ver)
+            && builds.len() == 1
+            && !(blocked && flight.is_none() && !stalled.contains_key(unit))
+            && let Some(build) = builds.values().next()
+        {
+            let mut target_hosts = Set::new();
+            for ask in &asks {
+                if ask.unit != *unit || ask.version != *ver {
+                    continue;
+                }
+                if let Some(sh) = &ask.signed_host
+                    && ask.signed_build.as_deref() == Some(build.as_str())
+                {
+                    let has_unit = |(_, u): &(String, Map<String, Value>)| u.contains_key(unit);
+                    let found = known_hosts.get(sh).is_some_and(has_unit);
+                    if known_hosts.is_empty() || found {
+                        target_hosts.insert(sh.clone());
+                    }
+                }
+            }
+            if !target_hosts.is_empty() {
+                signed_release_hosts.insert(unit.clone(), target_hosts);
             }
         }
 
@@ -533,6 +568,7 @@ impl SetIndex {
             stalled,
             stalled_orders,
             stalled_signed,
+            signed_release_hosts,
             cancelled,
             waiting_ids,
             flight,
@@ -543,34 +579,13 @@ impl SetIndex {
         }
     }
 
-    /// True if `set.units[unit]` was populated for a signed-order round (`service.rs:602-603`)
-    /// targeting a different host than `host`.
+    /// True if `set.units[unit]` was populated for a signed-order round targeting
+    /// another host than `host`.
     fn is_other_host_signed_release(&self, host: &str, unit: &str) -> bool {
-        let Some((ver, builds)) = self.release_builds.get(unit) else {
+        let Some(targets) = self.signed_release_hosts.get(unit) else {
             return false;
         };
-        if self.stalled_orders.get(unit) != Some(ver) || builds.len() != 1 {
-            return false;
-        }
-        let Some(build) = builds.values().next() else {
-            return false;
-        };
-        let mut any_signed = false;
-        let mut for_host = false;
-        for ask in &self.asks {
-            if ask.unit != unit || ask.version != *ver {
-                continue;
-            }
-            if let Some(sh) = &ask.signed_host
-                && ask.signed_build.as_deref() == Some(build.as_str())
-            {
-                any_signed = true;
-                if sh == host {
-                    for_host = true;
-                }
-            }
-        }
-        any_signed && !for_host
+        !targets.contains(host)
     }
 
     fn is_other_host_signed_id(&self, host: &str, id: &str) -> bool {
@@ -860,21 +875,8 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
     if filter.is_empty() {
         return;
     }
-    let index = SetIndex::from_set(&value["set"]);
-    let mut known_hosts: Map<String, (String, Map<String, Value>)> = Map::new();
-    if let Some(hosts) = value["hosts"].as_object() {
-        for (doc_key, host_val) in hosts {
-            let name = host_name(doc_key).to_owned();
-            let plat = host_val["platform"].as_str().unwrap_or_default().to_owned();
-            let mut units = Map::new();
-            if let Some(map) = host_val["units"].as_object() {
-                for (u, rec) in map {
-                    units.insert(u.clone(), rec.clone());
-                }
-            }
-            known_hosts.insert(name, (plat, units));
-        }
-    }
+    let known_hosts = collect_known_hosts(&value["hosts"]);
+    let index = SetIndex::from_set(&value["set"], &known_hosts);
     let restart_hosts = object_keys(&value["restarts"]);
 
     // Original host membership for `--unit`, before `--waiting` drops settled units.
@@ -1288,8 +1290,16 @@ fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     out
 }
 
-fn ask_detail(set: &Value, unit: &str, roll: &Value) -> String {
-    if let Some(why) = set["stalled"][unit].as_str().filter(|s| !s.is_empty()) {
+fn ask_detail(set: &Value, index: &SetIndex, unit: &str, roll: &Value) -> String {
+    let signed_host = roll["signed"]["order"]["host"].as_str();
+    let show_stall = match index.stalled_signed.get(unit) {
+        Some(SignedStall::Host(h)) => signed_host == Some(h.as_str()),
+        Some(SignedStall::Ambiguous(_)) => false,
+        None => signed_host.is_none(),
+    };
+    if let Some(why) = set["stalled"][unit].as_str().filter(|s| !s.is_empty())
+        && show_stall
+    {
         return why.to_owned();
     }
     if let Some(awaits) = roll["awaits"].as_str().filter(|s| !s.is_empty()) {
@@ -1351,7 +1361,7 @@ fn flight_rows(set: &Value, index: &SetIndex) -> Vec<Vec<String>> {
             let host = roll["signed"]["order"]["host"].as_str().unwrap_or("*");
             let unit = roll["unit"].as_str().unwrap_or("-");
             let ver = short_ver(roll["version"].as_str());
-            let detail = ask_detail(set, unit, roll);
+            let detail = ask_detail(set, index, unit, roll);
             rows.push(row6(kind, id, host, unit, &ver, &detail));
         }
     }
@@ -1522,9 +1532,17 @@ fn restart_rows(value: &Value) -> Vec<Vec<String>> {
     rows
 }
 
-pub fn render(value: &Value) -> String {
+fn render_with_context(value: &Value, raw: Option<&SetIndex>) -> String {
     let set = &value["set"];
-    let index = SetIndex::from_set(set);
+    let known_hosts = collect_known_hosts(&value["hosts"]);
+    let mut index = SetIndex::from_set(set, &known_hosts);
+    if let Some(raw) = raw {
+        for (unit, signed) in &raw.stalled_signed {
+            if matches!(signed, SignedStall::Ambiguous(_)) && index.stalled.contains_key(unit) {
+                index.stalled_signed.insert(unit.clone(), signed.clone());
+            }
+        }
+    }
     let mut sections = Vec::new();
 
     let mut alerts = Vec::new();
@@ -1590,6 +1608,10 @@ pub fn render(value: &Value) -> String {
         "\n"
     };
     format!("{}\n", sections.join(sep))
+}
+
+pub fn render(value: &Value) -> String {
+    render_with_context(value, None)
 }
 
 pub fn format_done(args: &[String], value: Value) -> Result<Done> {
@@ -1661,6 +1683,14 @@ mod tests {
 
     fn find_line<'a>(text: &'a str, prefix: &str) -> &'a str {
         text.lines().find(|l| l.starts_with(prefix)).unwrap()
+    }
+
+    async fn get_doc(client: &MemoryClient, key: &str) -> hgl_ai_kit::Doc {
+        client.doc_get(key).await.unwrap().unwrap()
+    }
+
+    async fn del_doc(client: &MemoryClient, key: &str, rev: Revision) {
+        client.doc_delete(key, rev).await.unwrap();
     }
 
     async fn put_doc(client: &MemoryClient, key: &str, val: Value) {
@@ -2556,6 +2586,22 @@ mod tests {
         assert_eq!(keys(&b_ord["hosts"]), vec!["doc.deploy.host.host-b"]);
         let b_ord_text = render(&b_ord);
         assert!(b_ord_text.contains(&want_b2), "{b_ord_text}");
+
+        // Early-return state (`service.rs:603, 634-638`): `stalled_orders` was written, then
+        // the round exited with `blocked` because host-a had no report, leaving the prior
+        // ordinary release in `set.units`. host-b's ordinary rollout stays visible.
+        let a_doc = get_doc(&deploy, "doc.deploy.host.host-a").await;
+        del_doc(&deploy, "doc.deploy.host.host-a", a_doc.revision).await;
+        let doc = get_doc(&deploy, SET).await;
+        let mut early_set = doc.value;
+        early_set["stalled_orders"] = json!({"builder": V_A});
+        early_set["blocked"] = json!("unknown signed host or unit");
+        update_doc(&deploy, SET, early_set, doc.revision).await;
+        let b_early = status(&client, &["--host", "host-b", "--waiting"]).await;
+        assert_eq!(keys(&b_early["hosts"]), vec!["doc.deploy.host.host-b"]);
+        assert_eq!(keys(&b_early["set"]["units"]), vec!["builder"]);
+        let b_early_text = render(&b_early);
+        assert!(b_early_text.contains(&want_b2), "{b_early_text}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2786,12 +2832,17 @@ mod tests {
 
         let client = hub.connect("operator");
 
-        // Both signed asks eligible -> truly ambiguous: shown as ambiguous in unfiltered
-        // output and not attributed to a single host under `--host`.
+        // Both signed asks match `(builder, V_B)` -> ambiguous in both Flights and Units
+        // tables, and not attributed to a single host under `--host`.
         let full = status(&client, &[]).await;
         let full_text = render(&full);
         let amb = "ambiguous (host-a, host-b): signed wait";
         assert!(full_text.contains(amb), "{full_text}");
+        let s1_flight = find_line(&full_text, "signed");
+        assert!(!s1_flight.contains("signed wait"), "{s1_flight}");
+        for line in full_text.lines().filter(|l| l.starts_with("signed")) {
+            assert!(!line.contains("signed wait"), "{line}");
+        }
         let a_full = find_line(&full_text, "host-a  builder");
         assert!(!a_full.contains("signed wait"), "{a_full}");
         let b_full = find_line(&full_text, "host-b  builder");
@@ -2822,18 +2873,34 @@ mod tests {
         let want_b2 = format!("wanted build {B_BLD_2}");
         assert!(t_line.contains(&want_b2), "{t_line}");
 
-        // Now mark host-a's signed build held in `waiting`: scheduler skips A and selects B,
-        // so B alone receives the stall and recovery command.
+        // Holding host-a's build in `waiting` cannot distinguish a pre-existing hold from a
+        // hold created during A's selected attempt (`service.rs:1056-1062`), so ambiguity stays.
         let doc = deploy.doc_get(SET).await.unwrap().unwrap();
         let mut held_set = doc.value;
         held_set["waiting"] = json!({B_BLD_2: B_NEW});
         update_doc(&deploy, SET, held_set, doc.revision).await;
-        let b_only = status(&client, &["--host", "host-b"]).await;
-        assert_eq!(keys(&b_only["set"]["stalled"]), vec!["builder"]);
-        assert_eq!(keys(&b_only["set"]["ways"]), vec!["builder"]);
-        let a_skip = status(&client, &["--host", "host-a"]).await;
-        assert_eq!(keys(&a_skip["set"]["stalled"]), vec!["deploy"]);
-        assert!(keys(&a_skip["set"]["ways"]).is_empty());
+        let b_held = status(&client, &["--host", "host-b"]).await;
+        assert!(keys(&b_held["set"]["stalled"]).is_empty());
+        assert!(keys(&b_held["set"]["ways"]).is_empty());
+        let a_held = status(&client, &["--host", "host-a"]).await;
+        assert_eq!(keys(&a_held["set"]["stalled"]), vec!["deploy"]);
+        assert!(keys(&a_held["set"]["ways"]).is_empty());
+
+        // Settling host-a removes `s1` under `--waiting`, yet `query_done` preserves ambiguity
+        // in both Flights and Units tables rather than reassigning the stall to host-b.
+        let a_doc = get_doc(&deploy, "doc.deploy.host.host-a").await;
+        let mut a_val = a_doc.value;
+        a_val["units"]["builder"] = unit_rec_build(V_B, V_A, B_BLD_2, "idle", None);
+        update_doc(&deploy, "doc.deploy.host.host-a", a_val, a_doc.revision).await;
+        let filter = StatusFilter::parse(&["--waiting"]).unwrap();
+        let done = query_done(&client, &filter).await.unwrap();
+        assert_eq!(keys(&done.value["set"]["asks"]), vec!["ord-t", "s2"]);
+        assert!(done.text.contains(amb), "{}", done.text);
+        for line in done.text.lines().filter(|l| l.starts_with("signed")) {
+            assert!(!line.contains("signed wait"), "{line}");
+        }
+        let b_row = find_line(&done.text, "host-b  builder");
+        assert!(!b_row.contains("signed wait"), "{b_row}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2968,7 +3035,9 @@ mod tests {
         }
         fn run(&self, ctx: &Ctx) -> Result<Done> {
             if is_status_args(&ctx.args) {
-                parse_args(&ctx.args[2..])?;
+                let filter = parse_args(&ctx.args[2..])?;
+                let fut = query_done(&self.client, &filter);
+                return self.runtime.block_on(fut);
             }
             let value = self.runtime.block_on(command(&self.client, &ctx.args))?;
             format_done(&ctx.args, value)
