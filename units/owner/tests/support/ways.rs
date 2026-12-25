@@ -1050,6 +1050,76 @@ async fn a_dropped_decision_keeps_the_answer_that_it_rests_on() {
     }
 }
 
+/// A message of the record has the id of one that the record dropped. The owner's words that a
+/// decision rests on keep it, and a seat's give way to the owner's. Both stay, also where the hub goes
+/// away before the record is written.
+#[tokio::test]
+async fn a_dropped_message_and_one_of_the_record_both_stay() {
+    for seats in [false, true] {
+        let fleet = Fleet::new().await;
+        let one = Tuning {
+            messages_kept: 1,
+            ..Tuning::default()
+        };
+        let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
+        let mut up = started.unwrap();
+        fleet.question(&mut up).await;
+        fleet.said("r-1", say(Q, "First.")).await;
+        let mut rests = decide(Q, "Do it.");
+        rests["message"] = json!("r-1");
+        let decision = fleet.decides("r-2", rests).await;
+        fleet.said("r-3", say(Q, "Other.")).await;
+        let t = fleet.thread(Q).await;
+        assert_eq!(
+            (&t["older"], &t["messages"][0]["id"]),
+            (&json!(2), &json!("r-3"))
+        );
+        let hub = fleet.owner();
+        let kept = format!("doc.owner.whole.{Q}.r-1");
+        if seats {
+            let old = json!({ "id": "r-1", "sender": "impl-demo#12", "body": "First.",
+                "at": t["messages"][0]["at"] });
+            fleet.breaks(&kept, json!({ "message": old })).await;
+        }
+        let dropped = hub.doc_get(&kept).await.unwrap().unwrap().value;
+        assert_eq!(dropped["n"], 0);
+        let mut same = t["messages"][0].clone();
+        same["id"] = json!("r-1");
+        let name = format!("doc.owner.thread.{Q}");
+        fleet.breaks(&name, json!({ "messages": [same] })).await;
+
+        fleet.bus.cut(&name, 0);
+        let back = async {
+            up.wait(|s| s.deferred.iter().any(|id| id == "o-1")).await;
+            fleet.clock.advance(Duration::seconds(30));
+        };
+        let (done, ()) = tokio::join!(fleet.closes("o-1", Q), back);
+        assert_eq!(done.state, State::Done, "{seats}: {done:?}");
+        let shown = fleet.show(&["show", Q]).await.unwrap().value;
+        let all = shown["messages"].as_array().unwrap();
+        let new = hgl_ai_owner::model::derived("message-again", &format!("{Q}.r-1.0"));
+        let (first, other) = match seats {
+            true => (new.as_str(), "r-1"),
+            false => ("r-1", new.as_str()),
+        };
+        let ids: Vec<_> = all.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, [first, "r-2", other, "o-1"], "{seats}");
+        assert_eq!(
+            (&all[0]["body"], &all[2]["body"]),
+            (&json!("First."), &json!("Other."))
+        );
+        assert_eq!(all[0]["sender"], dropped["message"]["sender"]);
+        if !seats {
+            assert_eq!(hub.doc_get(&kept).await.unwrap().unwrap().value, dropped);
+            fleet.decides("r-4", strike(Q, &decision)).await;
+            let told = fleet.decided().pop().unwrap().1;
+            assert_eq!(told["what"], "struck");
+            assert_eq!(told["message"]["id"], "r-1");
+            assert_eq!(told["message"]["text"], "First.");
+        }
+    }
+}
+
 /// The hub goes away before the other message is kept under its new id, when nothing is kept by the
 /// old one any more, or right after that, when the owner's is. The same close still has all of its
 /// words.

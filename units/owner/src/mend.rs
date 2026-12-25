@@ -3,7 +3,7 @@
 //! still be read; the override's record has the one before. It does the same for what is kept
 //! beside a record, as one that cannot be read there stops each write that has to use it.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use hgl_ai_kit::{Hub, HubError, hub::nats::MAX_MESSAGE_BYTES};
 use serde::de::DeserializeOwned;
@@ -80,68 +80,128 @@ pub(crate) fn mended(id: &str, raw: &Value, opened: Option<&Opened>, at: &str) -
         .ok_or_else(|| HubError::Invalid(format!("the record of {id} cannot be mended")).into())
 }
 
+/// What [`one_each`] did.
+#[derive(Default)]
+pub(crate) struct Renamed {
+    /// Several messages had one id.
+    pub any: bool,
+    /// Those of them that the record had dropped, as they are to be kept now, by the document's name.
+    pub moved: Vec<(String, Whole)>,
+}
+
 /// Give each message of `t` an id of its own, for the operator's close `request`. Where several have
-/// one id, [`twins`] says which keeps it. Another keeps its words under a new id, and the same one
-/// again goes. Whether there was such an id.
-pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Result<bool> {
-    let (mut seen, mut twice) = (BTreeSet::new(), BTreeSet::new());
+/// one id, also one that the record dropped before, [`twins`] says which keeps it. Another keeps its
+/// words under a new id, and the same one again goes.
+pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Result<Renamed> {
+    let mut count = BTreeMap::new();
     for id in t.messages.iter().flat_map(|m| m.id.clone()) {
-        if !seen.insert(id.clone()) {
-            twice.insert(id);
+        *count.entry(id).or_insert(0) += 1;
+    }
+    let mut done = Renamed::default();
+    let mut decisions = None;
+    for (id, count) in count {
+        if count == 1 && t.older == 0 {
+            continue;
         }
-    }
-    if twice.is_empty() {
-        return Ok(false);
-    }
-    let mut decisions = t.decisions.clone();
-    decisions.extend(dropped(hub, t).await?);
-    for id in &twice {
         let name = format!("{WHOLE}{}.{id}", t.id);
         // As it was before this close, which can have mended it before it was stopped.
         let key = name.strip_prefix(OWN).unwrap_or(&name);
-        let was = beside_as(hub, &format!("{UNREAD}{request}.{key}")).await?;
-        let kept = match was {
+        let kept = match beside_as(hub, &format!("{UNREAD}{request}.{key}")).await? {
             Some(was) => was,
             None => beside_as(hub, &name).await?.flatten(),
         };
+        // Where the record dropped it, and has none that is the same.
+        let place = kept.as_ref().and_then(|(message, n)| {
+            let n = n.as_u64().filter(|n| *n < t.older)?;
+            let whole = Whole {
+                message: message.clone(),
+                n: Some(n),
+            };
+            let mut there = t.messages.iter().filter(|m| m.id.as_ref() == Some(&id));
+            // One with no id can be kept by its number, and gets another key.
+            let gone = message.id.is_some()
+                && is_its_own(&name, &whole, &[], t.older)
+                && !there.any(|m| m.is_of(message));
+            gone.then_some(n)
+        });
+        if count == 1 && place.is_none() {
+            continue;
+        }
+        done.any = true;
+        if decisions.is_none() {
+            let mut all = t.decisions.clone();
+            all.extend(dropped(hub, t).await?);
+            decisions = Some(all);
+        }
         let kept = kept.map(|(kept, _)| kept);
-        let (others, again) = twins(t, &decisions, id, kept.as_ref());
-        let mut n = 0u64;
+        let all = decisions.as_deref().unwrap_or_default();
+        let (others, again) = twins(t, all, &id, kept.as_ref(), place.is_some());
+        let mut tries = 0;
         for i in others {
+            let Some(m) = t.messages.get(i) else {
+                // The dropped one, whose place stays.
+                if let Some(kept) = &kept {
+                    let message = renamed(hub, t, kept, request, &mut tries, place).await?;
+                    let new = message.id.as_deref().unwrap_or_default();
+                    let name = format!("{WHOLE}{}.{new}", t.id);
+                    done.moved.push((name, Whole { message, n: place }));
+                }
+                continue;
+            };
+            let mut m = m.clone();
             // Its whole words go with it, out of the document that the holder of the id gets.
-            if let Some(kept) = kept.as_ref().filter(|kept| t.messages[i].is_of(kept)) {
-                t.messages[i].body.clone_from(&kept.body);
-                t.messages[i].links.clone_from(&kept.links);
+            if let Some(kept) = kept.as_ref().filter(|kept| m.is_of(kept)) {
+                m.body.clone_from(&kept.body);
+                m.links.clone_from(&kept.links);
             }
-            loop {
-                let new = derived("message-again", &format!("{}.{id}.{n}", t.id));
-                n += 1;
-                // The close's own message has the request's id.
-                if new == request || t.has(&new) {
-                    continue;
-                }
-                let named = Message {
-                    id: Some(new.clone()),
-                    ..t.messages[i].clone()
-                };
-                // One of another message is taken, also of one with the same words that the record
-                // dropped before. This one can be there from a try before.
-                let here = |n: &Value| n.is_null() || n.as_u64().is_some_and(|n| n >= t.older);
-                let free = match beside_as(hub, &format!("{WHOLE}{}.{new}", t.id)).await? {
-                    None => true,
-                    Some(there) => there.is_some_and(|(there, n)| named.is_of(&there) && here(&n)),
-                };
-                if free {
-                    t.messages[i] = named;
-                    break;
-                }
-            }
+            t.messages[i] = renamed(hub, t, &m, request, &mut tries, None).await?;
         }
         for i in again.into_iter().rev() {
             t.messages.remove(i);
         }
     }
-    Ok(true)
+    Ok(done)
+}
+
+/// The message `m` of `t` under a new id, which neither the close `request` has nor anything else.
+/// `tries` is how many were tried. `place` is its number where the record has dropped it.
+async fn renamed(
+    hub: &dyn Hub,
+    t: &Thread,
+    m: &Message,
+    request: &str,
+    tries: &mut u64,
+    place: Option<u64>,
+) -> Result<Message> {
+    let id = m.id.as_deref().unwrap_or_default();
+    loop {
+        let new = derived("message-again", &format!("{}.{id}.{tries}", t.id));
+        *tries += 1;
+        // The close's own message has the request's id.
+        if new == request || t.has(&new) {
+            continue;
+        }
+        let mut named = Message {
+            id: Some(new.clone()),
+            ..m.clone()
+        };
+        // The links of an imported decision go by its id.
+        if !named.may_link() {
+            named.links.clear();
+        }
+        let Some(there) = beside_as(hub, &format!("{WHOLE}{}.{new}", t.id)).await? else {
+            return Ok(named);
+        };
+        // One of another message is taken, also of one with the same words that the record dropped
+        // before. This one can be there from a try before.
+        let here = |n: &Value| match place {
+            Some(_) => n.as_u64() == place,
+            None => n.is_null() || n.as_u64().is_some_and(|n| n >= t.older),
+        };
+        if there.is_some_and(|(there, n)| named.is_of(&there) && here(&n)) {
+            return Ok(named);
+        }
+    }
 }
 
 /// The decisions that the record `t` has dropped, without those that cannot be read: the close
@@ -182,12 +242,14 @@ async fn beside_as(hub: &dyn Hub, name: &str) -> Result<Option<Option<(Message, 
 /// seat's, as a decision, the answer's note and the owner's words that a note carries go by it. Of
 /// several it is the answer itself, where the answer's decision names it, as both have one time. Then
 /// the one that is `kept` whole by it, then one from before each decision that rests on it, then the
-/// answer where no decision does, and then the first.
+/// answer where no decision does, and then the first. With `gone` the record has dropped the one that
+/// is `kept`, which is one of them then, and has the number after the last message.
 fn twins(
     t: &Thread,
     decisions: &[Decision],
     id: &str,
     kept: Option<&Message>,
+    gone: bool,
 ) -> (Vec<usize>, Vec<usize>) {
     // Any other decision has its own time, and its message was said before.
     let answers = [decision_id(id), answer_decision(&t.id)];
@@ -200,6 +262,10 @@ fn twins(
     let answer = t.answer.as_ref().filter(|_| none);
     let mut all: Vec<_> = t.messages.iter().enumerate().collect();
     all.retain(|(_, m)| m.id.as_deref() == Some(id));
+    let end = t.messages.len();
+    if let Some(kept) = kept.filter(|_| gone) {
+        all.insert(0, (end, kept));
+    }
     // The first of those with the least.
     let own = all.iter().min_by_key(|(_, m)| {
         (
@@ -223,6 +289,7 @@ fn twins(
             others.push(i);
         }
     }
+    again.retain(|i| *i < end);
     (others, again)
 }
 
@@ -552,7 +619,7 @@ mod tests {
             assert_eq!(t.messages.len(), all.len());
             let kept: Option<Message> = kept.map(|m| serde_json::from_value(m.clone()).unwrap());
             assert_eq!(
-                twins(&t, &t.decisions, "m-1", kept.as_ref()),
+                twins(&t, &t.decisions, "m-1", kept.as_ref(), false),
                 (others, again),
                 "{raw}"
             );

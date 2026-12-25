@@ -561,6 +561,8 @@ struct Raw {
     value: Value,
     /// It cannot be read, so it was mended.
     broken: bool,
+    /// Dropped messages that get a new id ([`mend::one_each`]).
+    moved: Vec<(String, Whole)>,
 }
 
 /// The record that `ev` is folded into. For the operator's close one that cannot be read is
@@ -582,9 +584,14 @@ async fn at_hand(
         None => (mend::mended(&ev.thread, &doc.value, opened, &ev.at)?, true),
     };
     // Two under one id cannot both be kept beside the record, which would stop this close too.
-    broken |= mend::one_each(hub, &mut t, &ev.id).await?;
-    let value = doc.value;
-    Ok(Some((t, doc.revision, Some(Raw { value, broken }))))
+    let renamed = mend::one_each(hub, &mut t, &ev.id).await?;
+    broken |= renamed.any;
+    let raw = Raw {
+        value: doc.value,
+        broken,
+        moved: renamed.moved,
+    };
+    Ok(Some((t, doc.revision, Some(raw))))
 }
 
 /// `<request>`: what the operator's close `request` writes ([`Closing`]).
@@ -773,7 +780,7 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             Some((t, revision)) => (Some(t), Some(revision)),
             None => (None, None),
         };
-        let before = raw.map(|raw| raw.value);
+        let (before, moved) = raw.map(|raw| (raw.value, raw.moved)).unzip();
         let before = before.or_else(|| base.as_ref().map(encode));
         let before = before.unwrap_or(Value::Null);
         let base = match base {
@@ -792,6 +799,10 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             plan(hub, &ev.id, &event, of).await?;
         }
         // Before `keep`, which reads what is there. The close has a record to end by now.
+        for (name, whole) in moved.iter().flatten() {
+            // It is there where this close comes again.
+            create(hub, name, whole).await?;
+        }
         if let Some(base) = &base {
             mend::anew(hub, &ev.id, base, &unread).await?;
         }
