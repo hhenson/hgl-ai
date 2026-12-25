@@ -503,7 +503,11 @@ mod tests {
         let mut ctx = Ctx::default();
         ctx.env.insert("HOME".into(), home.into());
         let defaults = Config::load(&host, &ctx).unwrap();
-        assert_eq!(defaults.program, PathBuf::from("agy"), "no host file: the defaults");
+        assert_eq!(
+            defaults.program,
+            PathBuf::from("agy"),
+            "no host file: the defaults"
+        );
         assert_eq!(defaults.usage_timeout(), Duration::from_secs(120));
         assert_eq!(defaults.login_timeout(), Duration::from_secs(900));
         std::fs::write(
@@ -618,7 +622,10 @@ mod tests {
         assert_eq!(load(""), (120, 900, 0));
         assert!(!root.exists(), "the defaults need no file");
 
-        assert_eq!(load("usage_timeout = \"45s\"\nlogin_timeout = \"10m\""), (45, 600, 0));
+        assert_eq!(
+            load("usage_timeout = \"45s\"\nlogin_timeout = \"10m\""),
+            (45, 600, 0)
+        );
         let endless = format!("\"{}s\"", u64::MAX);
         for bad in [
             "\"soon\"",
@@ -647,17 +654,29 @@ mod tests {
             );
         }
         // A good value beside a bad one is kept too.
-        assert_eq!(load("usage_timeout = \"0s\"\nlogin_timeout = 300"), (45, 300, 1));
-        assert_eq!(load("usage_timeout = \"bad\"\nlogin_timeout = \"0m\""), (45, 300, 2));
+        assert_eq!(
+            load("usage_timeout = \"0s\"\nlogin_timeout = 300"),
+            (45, 300, 1)
+        );
+        assert_eq!(
+            load("usage_timeout = \"bad\"\nlogin_timeout = \"0m\""),
+            (45, 300, 2)
+        );
         // Removing the settings restores the defaults as the good values.
         assert_eq!(load(""), (120, 900, 0));
-        assert_eq!(load("usage_timeout = \"0s\"\nlogin_timeout = \"0s\""), (120, 900, 2));
+        assert_eq!(
+            load("usage_timeout = \"0s\"\nlogin_timeout = \"0s\""),
+            (120, 900, 2)
+        );
         // Even a zero duration written into `.hgl-settings.json` is never adopted.
         let mut zero = kept::Good::new();
         zero.insert(USAGE.into(), Duration::ZERO);
         zero.insert(LOGIN.into(), Duration::ZERO);
         std::fs::write(root.join(kept::FILE), serde_json::to_vec(&zero).unwrap()).unwrap();
-        assert_eq!(load("usage_timeout = \"soon\"\nlogin_timeout = \"soon\""), (120, 900, 2));
+        assert_eq!(
+            load("usage_timeout = \"soon\"\nlogin_timeout = \"soon\""),
+            (120, 900, 2)
+        );
     }
 
     #[tokio::test(start_paused = true)]

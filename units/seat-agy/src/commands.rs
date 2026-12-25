@@ -1261,7 +1261,11 @@ mod tests {
         std::fs::write(ctx.host_file.as_ref().unwrap(), bad_host).unwrap();
         let settings = health("settings").unwrap();
         assert_eq!(settings.level, CheckLevel::Warn);
-        assert!(settings.detail.contains("usage_timeout: not a positive duration"));
+        assert!(
+            settings
+                .detail
+                .contains("usage_timeout: not a positive duration")
+        );
         assert!(settings.detail.contains("login_timeout: not a duration"));
         assert!(settings.detail.contains("usage_timeout 120s"));
         assert!(settings.detail.contains("login_timeout 900s"));
