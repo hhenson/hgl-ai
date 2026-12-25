@@ -757,9 +757,9 @@ need of the landed commit, by path and with the whole text (#4085): the unit's
 `unit.toml`, each `contracts/<owner>/hub.toml` and, for the unit `release`, its
 `release.toml`. The builder reads them by Git object in the verified checkout of
 main, also where a gate's work answers the build. A link in place of one, or a
-text that is not UTF-8, ends the build as not run. No event has `files`, and
-`build list` leaves it out: `build status ID` shows it. Records from before this
-have none, and the builder does not add it to them.
+text that is not UTF-8, ends the build as not run. No event has `files`, and `build list`
+leaves it out: `build status ID --json` shows it (human-readable `build status ID` shows
+the count). Records from before this have none, and the builder does not add it to them.
 
 ## Compiler cache
 
@@ -806,10 +806,13 @@ a repeated flag or an unknown option is a usage error.
 `macos`, `windows`, or `<os>-<arch>`) and `--limit N` (#5451). It summarizes matching
 passed builds that were neither reused, replaced nor run with `without`, taking the N
 newest by the time in the ID when `--limit` is given; a bad value, a repeated flag or
-unit, or an unknown option is a usage error. Without `--json`, `speed` prints a table
-of group (`repo/unit/platform-arch`), count, p50, p90, max duration and hosts, and
-`resources [HOST]` prints a table of each host's pool, reserve, parallel steps, job
-and artifact limits, rules revision and status; `--json` keeps their JSON shapes.
+unit, or an unknown option is a usage error. Without `--json`, `speed` prints a table of
+group (`repo/unit/platform-arch`), count, p50, p90, max duration and hosts, and
+`resources [HOST]` prints a table of each host's pool, reserve, parallel steps, job and
+artifact limits, rules revision and status; `--json` keeps their JSON shapes.
+`status BUILD` prints a human-readable summary of the build (identity, commits, step
+outcomes and any `way_out` command hint) without `--json`, and the full build record
+(including `way_out` and any artifact `files`) with `--json`.
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,
