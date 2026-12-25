@@ -272,12 +272,10 @@ impl Handling<'_> {
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
+        now: Time,
     ) -> Result<()> {
         let unread = j.row.routing.quota.as_mut();
-        let Some(pause) = unread.and_then(|q| {
-            let now = hub.clock().now();
-            q.pause.take_if(|p| p.due <= now)
-        }) else {
+        let Some(pause) = unread.and_then(|q| q.pause.take_if(|p| p.due <= now)) else {
             return Ok(());
         };
         if !self.has_try(hub, &pause).await? {

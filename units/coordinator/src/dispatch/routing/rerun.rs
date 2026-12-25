@@ -247,8 +247,10 @@ impl Handling<'_> {
             }
         }
         // The request of a turn that ended busy waits here too (failed.rs).
-        self.end_review_pause(hub, j, rev).await?;
-        for pause in j.row.pauses(hub.clock().now()) {
+        // One time for both: a pause that is not over by it has to be listed.
+        let now = hub.clock().now();
+        self.end_review_pause(hub, j, rev, now).await?;
+        for pause in j.row.pauses(now) {
             crate::wake::not_run(hub, &task, pause.at, pause.why).await?;
             if next.is_none_or(|n| pause.due < n.at()) {
                 next = Some(Later::NotRun(pause.due));

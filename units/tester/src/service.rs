@@ -419,6 +419,7 @@ mod publish;
 mod recovery_tests;
 mod replaced;
 mod request;
+pub(crate) mod resources;
 mod standby;
 
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
@@ -535,7 +536,7 @@ impl KeyLocks {
 
 #[derive(Clone)]
 pub struct Worker {
-    lane: Arc<Lane>,
+    pub(crate) lane: Arc<Lane>,
     active: Active,
     slots: Arc<tokio::sync::Semaphore>,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
@@ -554,6 +555,8 @@ pub struct Worker {
     stop: tokio::sync::watch::Sender<bool>,
     // Set by a stop: no run begins, and those that have begun go on.
     quiet: tokio::sync::watch::Sender<bool>,
+    // Follows the step figures of the rules document.
+    figures: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     // Only the worker's startup connection may outlive a delivery. The kit
     // fences the hub passed to an unskip handler as soon as it returns.
     serving: Arc<Mutex<Option<Bus>>>,
@@ -595,6 +598,7 @@ impl Worker {
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
             binding_retries: Default::default(),
+            figures: Default::default(),
             serving: Default::default(),
             stop: tokio::sync::watch::channel(false).0,
             quiet: tokio::sync::watch::channel(false).0,
@@ -781,6 +785,10 @@ impl Worker {
             }
         }
         self.drained().await;
+        // To the end of the last run, whose steps may wait for a figure.
+        if let Some(following) = self.figures.lock().unwrap().take() {
+            following.abort();
+        }
         if self.takeover.try_lock().is_err() {
             tracing::info!("the exit waits for the cap of a former tester to end");
             drop(self.takeover.lock().await);
