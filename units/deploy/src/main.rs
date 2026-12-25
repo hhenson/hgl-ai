@@ -61,7 +61,7 @@ async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
             let asked = tokio::select! {
                 biased;
                 _ = term.recv() => {
-                    running.stop_in_time().await?;
+                    running.stop().await?;
                     true
                 }
                 _ = upgrade::fired(&mut watch) => {

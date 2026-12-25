@@ -11,7 +11,8 @@ Run `hgl-ai-deploy serve` once and `hgl-ai-deploy agent` per host.
 The kit host file's `[deploy]` section supplies `host`, `repo`, `hub`,
 `credential` and `keys.install` (public NKeys). Only the service needs
 a separate signing credential at `signer`. At SIGTERM the service finishes the
-message in hand within `[kit] stop_for`, else gives it back, and exits 0.
+message in hand and exits 0. `[kit] stop_for` does not limit that: the service
+manager's stop timeout does, and a message cut off by it waits out the ack wait.
 The contracts are those that the program was built with. A `contracts` setting
 has no effect.
 
