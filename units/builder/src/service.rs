@@ -25,6 +25,7 @@ use std::{
 mod admin;
 mod alive;
 pub use admin::Admin;
+mod beside;
 pub(crate) use alive::stand_in;
 mod fault;
 mod gone;
@@ -106,9 +107,10 @@ fn work(r: &Value) -> &str {
 #[derive(Debug, thiserror::Error)]
 #[error("build id is already taken")]
 struct IdTaken;
-/// A release that had left the queue is in it again.
+/// A build that had left the queue is in it again: a release whose input was replaced, or
+/// one that waited for a place when the last was given.
 #[derive(Debug, thiserror::Error)]
-#[error("a release input was replaced")]
+#[error("the build is queued again")]
 struct QueuedAgain;
 /// Whether `old` on `host` is the build that `r` asks for.
 fn same_build(old: &Value, r: &Value, host: &str) -> bool {
@@ -359,6 +361,9 @@ pub struct Worker {
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
+    /// The builds that this process runs, for the others of this host.
+    live: Arc<crate::live::Live>,
+    beside: Arc<beside::Known>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
     signs: Arc<tokio::sync::Mutex<alive::Signs>>,
     /// A stop has come: no queued build starts any more. Requests are still answered.
@@ -384,6 +389,8 @@ impl Worker {
         let slots = lane.cfg.resources.concurrency.max(1) as usize;
         let lane = Arc::new(lane);
         Self {
+            live: Arc::new(crate::live::Live::new(&lane.cfg.root)),
+            beside: Default::default(),
             finished: Default::default(),
             shows: Default::default(),
             admin: lane.clone(),
@@ -474,6 +481,10 @@ impl Worker {
     /// Run the queued build `id` on the worker's own connection. `h` is the caller's, and
     /// serves only a worker that was never started.
     fn dispatch(&self, h: Bus, id: String) {
+        // Looked at again once that process has let it go.
+        if self.held_beside(&id) {
+            return;
+        }
         let h = self.own.lock().unwrap().clone().unwrap_or(h);
         let cancel = Cancel::default();
         let mut active = self.active.lock().unwrap();
@@ -509,7 +520,15 @@ impl Worker {
                 tracing::warn!(%id, "build left to the successor");
                 worker.leave(h.as_ref(), &id).await;
             }
-            worker.active.lock().unwrap().remove(&id);
+            {
+                let mut active = worker.active.lock().unwrap();
+                active.remove(&id);
+                // Under the lock, so that no new job for it has the file by now. A checkout
+                // that is not free keeps it: see `free_kept`.
+                if !worker.kept.has(&id) && !worker.lane.holds(&id) {
+                    worker.live.release(&id);
+                }
+            }
             worker.finished.send_replace(());
         });
     }
@@ -737,11 +756,25 @@ impl Worker {
         }
         Ok(replaced && self.replaced_among(h, r, &rows).await?.is_some())
     }
-    /// Free the checkout of the release `d` and queue it again as `waiting`, its record from
-    /// the claim of its place: its packages are then chosen anew. `claim` is the document of
+    /// Free the checkout of the build `d` and queue it again as `waiting`, its record from
+    /// the claim of its place: the packages of a release are then chosen anew. `claim` is the document of
     /// the inputs that it leads, which are no longer its own. Gives the error that ends this
     /// attempt.
     async fn queue_again(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        waiting: Value,
+        claim: Option<&str>,
+    ) -> Result<anyhow::Error> {
+        ensure!(
+            self.free_owned(field(&d.value, "id")?).await?,
+            "an earlier command may still run in the checkout"
+        );
+        self.put_back(h, d, waiting, claim).await
+    }
+    /// [`Self::queue_again`] for a build that has no checkout any more. It asks tree nothing.
+    async fn put_back(
         &self,
         h: &dyn Hub,
         d: &mut Doc,
@@ -749,10 +782,6 @@ impl Worker {
         claim: Option<&str>,
     ) -> Result<anyhow::Error> {
         let id = field(&d.value, "id")?;
-        ensure!(
-            self.free_owned(id).await?,
-            "an earlier command may still run in the checkout"
-        );
         // Before the record: a follower reads the claim again once the record changes.
         if let Some(name) = claim {
             while let Some(led) = h.doc_get(name).await?
@@ -945,7 +974,31 @@ impl Worker {
             // the inputs again before acting on its vacated claim.
             let _held = match slot.take() {
                 Some(slot) => (None, slot),
-                None => self.slots.both(asked, turn, tree, cancel).await?,
+                None => {
+                    let both = self.slots.both(asked, turn, tree, cancel);
+                    let both = tokio::select! {
+                        biased;
+                        both = both => Some(both?),
+                        () = self.slots.closed() => None,
+                    };
+                    let Some(both) = both else {
+                        // No place is given here any more. The next start takes it from the
+                        // queue. What closed the places can be a hub that is away. The
+                        // checkout went with the place, so a fault of tree must not end it.
+                        // This job ends with it: here it would never start.
+                        let again = self.insist(h.as_ref(), id, || async {
+                            if get(h.as_ref(), id).await?.value["status"] == "queued" {
+                                // An earlier try took effect, and its answer was lost.
+                                return anyhow::Ok(());
+                            }
+                            let (mut d, claim) = (d.clone(), Some(name.as_str()));
+                            let again = self.put_back(h.as_ref(), &mut d, waiting.clone(), claim);
+                            again.await.map(drop)
+                        });
+                        return again.await;
+                    };
+                    both
+                }
             };
             if released {
                 // The files of a program can have gone in the meantime. Then another one
@@ -1101,26 +1154,15 @@ impl Worker {
             let Some(d) = h.doc_get(&name).await? else {
                 continue;
             };
-            if d.value["host"] != self.lane.cfg.host {
+            let id = name.strip_prefix(PREFIX).unwrap_or(&name);
+            if d.value["host"] != self.lane.cfg.host || self.held_beside(id) {
                 continue;
             }
             if let Err(error) = self.reconcile_run(&h, d, &mut later).await {
-                let id = name.strip_prefix(PREFIX).unwrap_or(&name);
                 self.pass_over(h.as_ref(), id, error).await?;
             }
         }
-        // A release packs the others' new work.
-        later
-            .replacements
-            .sort_by_key(|(_, r)| r["unit"] == "release");
-        for (old, r) in later.replacements {
-            if let Err(error) = self.submit_replacement(&h, &old, r).await {
-                self.pass_over(h.as_ref(), &old, error).await?;
-            }
-        }
-        for id in later.releases {
-            self.dispatch(h.clone(), id);
-        }
+        self.submit_later(&h, later).await?;
         self.free_kept(h.as_ref(), None).await;
         if h.host().is_some() {
             self.resume_artifacts(h.clone(), true).await?;
@@ -1128,6 +1170,21 @@ impl Worker {
             owner::replace(h.as_ref(), landing::WAKE, json!({})).await?;
         }
         self.look_at_landings(h.as_ref()).await;
+        Ok(())
+    }
+    async fn submit_later(&self, h: &Bus, mut later: Later) -> Result<()> {
+        // A release packs the others' new work.
+        later
+            .replacements
+            .sort_by_key(|(_, r)| r["unit"] == "release");
+        for (old, r) in later.replacements {
+            if let Err(error) = self.submit_replacement(h, &old, r).await {
+                self.pass_over(h.as_ref(), &old, error).await?;
+            }
+        }
+        for id in later.releases {
+            self.dispatch(h.clone(), id);
+        }
         Ok(())
     }
     /// One record that cannot be settled must not keep the others waiting.
@@ -1313,7 +1370,16 @@ impl Worker {
             // Maybe the end of an earlier delivery, by any builder that stopped after it.
             self.publish_ended(h, id).await?
         } else if d.value["host"] == self.lane.cfg.host {
-            self.stop(h, id).await?
+            let (d, lost) = self.stop(h, id).await?;
+            if lost {
+                // No job tells the landing. Not in `end_lost`: `remove` gets there too, with
+                // `cleanup` held, which this takes.
+                let told = self.insist(h, id, || self.artifact_ended(h, id));
+                if let Err(e) = told.await {
+                    tracing::error!(%id,%e,"landing needs recovery");
+                }
+            }
+            d
         } else {
             self.end_of_gone(h, id).await?
         };
@@ -1321,7 +1387,8 @@ impl Worker {
         Ok(d)
     }
     // Cleanup needs a terminal record even if the build won the race with cancellation.
-    async fn stop(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    /// The record, and whether this wrote its end because no job here had the build.
+    async fn stop(&self, h: &dyn Hub, id: &str) -> Result<(Doc, bool)> {
         let mut updates = h.doc_watch(&key(id)).await?;
         let mut finished = self.finished.subscribe();
         loop {
@@ -1332,13 +1399,13 @@ impl Worker {
             let d = get(h, id).await?;
             ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
             if !pending(&d.value) {
-                return Ok(d);
+                return Ok((d, false));
             }
             ensure!(!self.fenced.is_cancelled(), "successor took over");
             if cancel.is_none() {
                 // Nothing here writes its end: its last write has failed, or no job had it.
                 match self.end_lost(h, id).await? {
-                    Some(ended) => return Ok(ended),
+                    Some(ended) => return Ok((ended, true)),
                     // A job may have started since.
                     None => continue,
                 }
@@ -1347,7 +1414,7 @@ impl Worker {
                 doc = updates.next() => {
                     let doc = doc.context("builder unavailable")??;
                     if !pending(&doc.value) {
-                        return Ok(doc);
+                        return Ok((doc, false));
                     }
                 }
                 _ = finished.changed() => {}

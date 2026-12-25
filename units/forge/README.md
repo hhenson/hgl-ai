@@ -609,7 +609,7 @@ retry_s = 30        # the wait after a comment that could not be written
 quoted = 4000       # the most characters of one text; at most most_quoted
 most_quoted = 20000 # upper ceiling on quoted
 short = 400         # the most characters of a title, an option line or a sanitized name
-console_url = "https://console.example"  # no default; the link is <console_url>/t/<thread>
+console_url = "https://console.example"  # no default; the link is <console_url>/#thread/<thread>
 ```
 
 It works like `[forge.risk]` below. Without `console_url` a comment names the thread and

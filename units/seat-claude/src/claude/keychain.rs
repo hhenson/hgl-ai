@@ -23,6 +23,8 @@ use hgl_ai_kit::adaptor::unattended;
 pub const PREFERRED: bool = cfg!(target_os = "macos");
 
 const EXEC: &str = "/usr/bin/sandbox-exec";
+/// A parameter of the profile, as cap gives it.
+const LIBRARY: &str = "SYSTEM_LIBRARY=/Library";
 
 /// The file rules and services are those of cap's `deny-last.sb`, for a home directory at
 /// any place. The system's own keychains hold the root certificates and stay readable.
@@ -33,9 +35,10 @@ const PROFILE: &str = r#"(version 1)
   (global-name "com.apple.secd")
   (global-name "com.apple.security.agent")
   (global-name "com.apple.security.authhost"))
-(deny file-write* (subpath "/Library/Keychains"))
-(deny file-read* file-write* (regex #"^/.+/Library/Keychains(/|$)"))
-(allow file-read* (subpath "/System/Library/Keychains"))
+(deny file-write* (subpath (string-append (param "SYSTEM_LIBRARY") "/Keychains")))
+(deny file-read* file-write*
+  (regex (string-append "^/.+" (param "SYSTEM_LIBRARY") "/Keychains(/|$)")))
+(allow file-read* (subpath (string-append "/System" (param "SYSTEM_LIBRARY") "/Keychains")))
 "#;
 
 /// Whether this process is in a sandbox already, as `seat-agy` asks it.
@@ -69,7 +72,13 @@ pub(super) fn keep_out(spec: &mut CmdSpec) {
 
 fn wrap(spec: &mut CmdSpec) {
     let program = std::mem::replace(&mut spec.program, EXEC.into());
-    let before: [OsString; 3] = ["-p".into(), PROFILE.into(), program.into()];
+    let before: [OsString; 5] = [
+        "-D".into(),
+        LIBRARY.into(),
+        "-p".into(),
+        PROFILE.into(),
+        program.into(),
+    ];
     spec.args.splice(0..0, before);
 }
 
@@ -103,7 +112,10 @@ mod tests {
         };
         wrap(&mut spec);
         assert_eq!(spec.program, Path::new(EXEC));
-        assert_eq!(spec.args, ["-p", PROFILE, "claude", "auth", "login"]);
+        assert_eq!(
+            spec.args,
+            ["-D", LIBRARY, "-p", PROFILE, "claude", "auth", "login"]
+        );
     }
 
     #[test]
