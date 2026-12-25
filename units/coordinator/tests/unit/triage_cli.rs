@@ -251,15 +251,15 @@ async fn multiple_repos_deterministic_order_repo_filtering_and_revisions() {
     assert_eq!(list[1]["pass"]["cause"], "new-issues");
     assert_eq!(list[1]["pass"]["ended"]["how"], "done");
 
-    // gamma: ended (withdrawn), optional `to` omitted, rev 5.
+    // gamma: ended, optional `to` omitted, unfamiliar cause/how normalized to "other", rev 5.
     assert_eq!(list[2]["revision"], 5);
     assert_eq!(list[2]["state"], "ended");
     assert_eq!(list[2]["in_flight"], false);
     assert_eq!(list[2]["opened_count"], 0);
     assert_eq!(list[2]["opened"], json!([]));
     assert!(list[2]["pass"].get("to").is_none());
-    assert_eq!(list[2]["pass"]["cause"], "after-release");
-    assert_eq!(list[2]["pass"]["ended"]["how"], "withdrawn");
+    assert_eq!(list[2]["pass"]["cause"], "other");
+    assert_eq!(list[2]["pass"]["ended"]["how"], "other");
 
     // hgl-ai: in-flight, rev 3, opened deduplicated and sorted.
     assert_eq!(list[3]["revision"], 3);
@@ -296,9 +296,11 @@ async fn multiple_repos_deterministic_order_repo_filtering_and_revisions() {
     );
     assert!(
         lines[3].starts_with("gamma")
-            && lines[3].contains("ended (withdrawn)")
-            && lines[3].contains("after-release")
-            && lines[3].contains("triage-gamma-1"),
+            && lines[3].contains("ended (other)")
+            && lines[3].contains(" other ")
+            && lines[3].contains("triage-gamma-1")
+            && !lines[3].contains("after-release")
+            && !lines[3].contains("withdrawn"),
         "{}",
         lines[3]
     );
@@ -431,6 +433,23 @@ async fn skips_deleted_docs_and_surfaces_invalid_docs_without_hiding_others() {
     let bad_seat = in_flight_doc("bad-seat", "triage-4", "BAD SEAT!", "daily", &[]);
     coord.doc_create(&key, bad_seat).await.unwrap();
 
+    let key = triage_key("bad-note");
+    let bad_note = in_flight_doc("bad-note", "bad id", "triage", "daily", &[]);
+    coord.doc_create(&key, bad_note).await.unwrap();
+
+    let key = triage_key("bad-note-len");
+    let long_note = "a".repeat(161);
+    let bad_note_len = in_flight_doc("bad-note-len", &long_note, "triage", "daily", &[]);
+    coord.doc_create(&key, bad_note_len).await.unwrap();
+
+    let key = triage_key("bad-cause");
+    let bad_cause = in_flight_doc("bad-cause", "triage-5", "triage", "Daily", &[]);
+    coord.doc_create(&key, bad_cause).await.unwrap();
+
+    let key = triage_key("bad-how");
+    let bad_how = ended_doc("bad-how", "triage-6", "daily", "bad_outcome", &[]);
+    coord.doc_create(&key, bad_how).await.unwrap();
+
     let key = triage_key("bad-null-pass");
     let null_pass = json!({ "repo": "bad-null-pass", "pass": null, "opened": [] });
     coord.doc_create(&key, null_pass).await.unwrap();
@@ -452,7 +471,11 @@ async fn skips_deleted_docs_and_surfaces_invalid_docs_without_hiding_others() {
     assert_eq!(
         err_keys,
         [
+            "doc.coordinator.triage.bad-cause",
+            "doc.coordinator.triage.bad-how",
             "doc.coordinator.triage.bad-mismatch",
+            "doc.coordinator.triage.bad-note",
+            "doc.coordinator.triage.bad-note-len",
             "doc.coordinator.triage.bad-null-pass",
             "doc.coordinator.triage.bad-place",
             "doc.coordinator.triage.bad-seat",
@@ -725,14 +748,18 @@ async fn untrusted_text_is_redacted_and_escaped_in_text_and_json() {
     let secret = ["sk-", "ant-secret0123456789abcdef"].concat();
     let home = ["/", "home", "/alice/keys/id"].concat();
 
-    let dirty_note = format!("note\n\x1b[31m {secret} {home}");
-    let dirty_cause = format!("cause\r\n{secret}");
-    let dirty_how = format!("done\x1b[0m {home}");
-    let doc = ended_doc("hgl-ai", &dirty_note, &dirty_cause, &dirty_how, &[1]);
+    // Schema-valid token-shaped note ID is redacted in rendered output.
     let key = triage_key("hgl-ai");
+    let doc = ended_doc("hgl-ai", &secret, "daily", "done", &[1]);
     coord.doc_create(&key, doc).await.unwrap();
 
-    // Also verify invalid doc diagnostics redact untrusted values and escape controls.
+    // Dirty note/cause/how with control chars are rejected by schema validation.
+    let dirty_note = format!("note\n\x1b[31m {secret} {home}");
+    let key = triage_key("dirty-note");
+    let dirty_doc = ended_doc("dirty-note", &dirty_note, "daily", "done", &[1]);
+    coord.doc_create(&key, dirty_doc).await.unwrap();
+
+    // Invalid doc diagnostics redact untrusted values and escape controls.
     let bad_opened = format!("bad\n\x1b[31m {secret} {home}");
     let bad_doc = json!({
         "repo": "broken",
@@ -742,13 +769,20 @@ async fn untrusted_text_is_redacted_and_escaped_in_text_and_json() {
     coord.doc_create(&key, bad_doc).await.unwrap();
 
     let done = triage::show(&reader, &Asked::default()).await.unwrap();
+    let rows = done.value["triage"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["repo"], "hgl-ai");
+    assert_eq!(rows[0]["pass"]["note"], "[redacted]");
+    let errs = done.value["errors"].as_array().unwrap();
+    assert_eq!(errs.len(), 2);
+
     let text = &done.text;
     assert!(!text.contains(&secret), "{text}");
     assert!(!text.contains(&home), "{text}");
     assert!(!text.contains('\x1b'), "{text}");
     assert!(text.contains("[redacted]"), "{text}");
-    // Exactly 3 lines: header, hgl-ai row, and warning for broken.
-    assert_eq!(text.lines().count(), 3, "{text}");
+    // Exactly 4 lines: header, hgl-ai row, and warnings for broken and dirty-note.
+    assert_eq!(text.lines().count(), 4, "{text}");
 
     let json_text = done.value.to_string();
     assert!(!json_text.contains(&secret), "{json_text}");

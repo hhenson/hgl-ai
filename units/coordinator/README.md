@@ -442,14 +442,15 @@ invalid documents are surfaced clearly without hiding other repositories.
 Plain text prints a table of repository, state (`idle`, `in-flight`, or
 `ended (<how>)`), seat, trigger, last pass timestamp, end timestamp, open-issue
 count since the last pass, and note ID, sanitized via `redact::line`, or
-`no triage state` when none match. `--json` returns `{"triage": [...], "errors": [...]}`
-with each record's `revision`, `state`, `in_flight`, `opened_count`, `opened`, and
-`pass`. It connects through the turn's relay where set, else `[coordinator.hub]`
-or `[hub]` of the host file (live turn-relay reads of `doc.coordinator.triage.*`
-also require bridge relay access; tracked separately in #5587). `--request`,
-duplicate global flags (`--json`, `--host-file`), duplicate or invalid `--repo`,
-and unknown arguments fail with a usage error before reading files, standard input,
-or the hub.
+`no triage state` when none match. Unfamiliar `cause` and `ended.how` labels are
+normalized to `other` per `doc.coordinator.triage.v1`. `--json` returns
+`{"triage": [...], "errors": [...]}` with each record's `revision`, `state`,
+`in_flight`, `opened_count`, `opened`, and `pass`. It connects through the turn's
+relay where set, else `[coordinator.hub]` or `[hub]` of the host file (live
+turn-relay reads of `doc.coordinator.triage.*` also require bridge relay access;
+tracked separately in #5587). `--request`, duplicate global flags (`--json`,
+`--host-file`), duplicate or invalid `--repo`, and unknown arguments fail with a
+usage error before reading files, standard input, or the hub.
 
 ## The state of each account
 

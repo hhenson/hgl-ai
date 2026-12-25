@@ -176,7 +176,7 @@ struct RawEnded {
 #[derive(Serialize)]
 struct EndedRow {
     at: String,
-    how: String,
+    how: &'static str,
 }
 
 #[derive(Serialize)]
@@ -184,7 +184,7 @@ struct PassRow {
     note: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     to: Option<String>,
-    cause: String,
+    cause: &'static str,
     at: String,
     place: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,6 +247,35 @@ fn is_compact_stamp(s: &str) -> bool {
         && b[15] == b'Z'
 }
 
+fn is_note_id(s: &str) -> bool {
+    let ok = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-';
+    let b = s.as_bytes();
+    !b.is_empty() && b.len() <= 160 && b.iter().all(ok)
+}
+
+fn is_label(s: &str) -> bool {
+    let ok = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-';
+    let b = s.as_bytes();
+    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_lowercase() && b[1..].iter().all(ok)
+}
+
+fn normalize_cause(cause: &str) -> &'static str {
+    match cause {
+        "daily" => "daily",
+        "new-issues" => "new-issues",
+        _ => "other",
+    }
+}
+
+fn normalize_how(how: &str) -> &'static str {
+    match how {
+        "done" => "done",
+        "failed" => "failed",
+        "dropped" => "dropped",
+        _ => "other",
+    }
+}
+
 fn decode(key_repo: Option<String>, doc: Doc) -> Result<TriageRow, String> {
     let Some(expected) = key_repo else {
         return Err("invalid triage document key".into());
@@ -266,11 +295,11 @@ fn decode(key_repo: Option<String>, doc: Doc) -> Result<TriageRow, String> {
     opened.dedup();
     let pass = match raw.pass {
         Some(p) => {
-            if p.note.trim().is_empty() {
-                return Err("empty pass note".into());
+            if !is_note_id(&p.note) {
+                return Err("invalid pass note".into());
             }
-            if p.cause.trim().is_empty() {
-                return Err("empty pass cause".into());
+            if !is_label(&p.cause) {
+                return Err("invalid pass cause".into());
             }
             if p.place == 0 {
                 return Err("invalid pass place".into());
@@ -293,12 +322,12 @@ fn decode(key_repo: Option<String>, doc: Doc) -> Result<TriageRow, String> {
                     if !is_compact_stamp(&e.at) {
                         return Err("invalid pass ended timestamp".into());
                     }
-                    if e.how.trim().is_empty() {
-                        return Err("empty pass ended outcome".into());
+                    if !is_label(&e.how) {
+                        return Err("invalid pass ended outcome".into());
                     }
                     Some(EndedRow {
                         at: redact::line(&e.at),
-                        how: redact::line(&e.how),
+                        how: normalize_how(&e.how),
                     })
                 }
                 None => None,
@@ -306,7 +335,7 @@ fn decode(key_repo: Option<String>, doc: Doc) -> Result<TriageRow, String> {
             Some(PassRow {
                 note: redact::line(&p.note),
                 to: p.to.as_deref().map(redact::line),
-                cause: redact::line(&p.cause),
+                cause: normalize_cause(&p.cause),
                 at: redact::line(&p.at),
                 place: p.place,
                 since: p.since.as_deref().map(redact::line),
@@ -363,7 +392,7 @@ fn render_table(rows: &[TriageRow]) -> String {
                 (
                     state,
                     seat,
-                    pass.cause.clone(),
+                    pass.cause.to_owned(),
                     pass.at.clone(),
                     ended,
                     pass.note.clone(),
