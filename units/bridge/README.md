@@ -282,7 +282,9 @@ No host file can set `played`, which answers a test's readings of a login in pla
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
-`late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
+`late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30),
+`seat_lease_s` (120, at least that: how long another host's control seat is left alone after
+its last write), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
@@ -732,6 +734,12 @@ its issue was opened again. It stays in the binding, and each turn under that bi
 gives it to roles, so that tree makes the task's place again. Absent: the first life.
 The same step with another `life` is refused.
 
+The bridge also sets `life` in each `req.builder.run` of a seat (#5193), so that a build
+makes the place again: a worker's from its own binding, a topic's or a control seat's from
+the binding of the task's implementor. What the seat gives there is dropped. While the
+implementor's document cannot be read, a build request of a topic or a control seat is
+refused.
+
 No bind writes a topic, so its `life` is the one that the binding of the task's
 implementor names, read at each note but a closure (#4612). It stays in the topic's
 document and goes with each of its turns. A cleared topic is opened again, under a new
@@ -845,12 +853,16 @@ uncertain outcome leaves the draft for recovery.
 - `version()` says which role may send which kind. `req.coordinator.again` is the
   controller's alone.
 - The deputy has a list of its own, and sends less than the others (see "The deputy").
-- Every role may send `req.forge.find`. A worker's `req.forge.write` is a new issue
-  only (`create_issue`), in its task's repository and with `unit:*` labels alone.
-  The bridge puts a first line in its text that names the role, task and seat
-  (#4455). A control seat's writes go as they are, and the forge unit checks them.
-- The role `triage` sends `req.forge.find` at v2 and `req.forge.write` at v3; every
-  other role sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
+- Every role may send `req.forge.find`, at v2: it searches by words, lists issues and
+  gives one whole (#5149). It only reads, and what the forge adaptor refuses stays
+  refused, such as a private repository. A forge adaptor from before #4550 does not
+  know v2, so it no longer answers these roles.
+- A worker's `req.forge.write` is a new issue only (`create_issue`), in its task's
+  repository and with `unit:*` labels alone. The bridge puts a first line in its
+  text that names the role, task and seat (#4455). A control seat's writes go as they
+  are, and the forge unit checks them.
+- The role `triage` sends `req.forge.write` at v3; every other role that may send it
+  sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
 - A refusal gives the bridge's own reason in one line, masked and cut. An error of
   the hub or of a library gives no detail.
 - A request that no unit takes says so, and the turn goes on.
@@ -986,6 +998,9 @@ whether a helper is bound to the task. It ends the wait and starts the asker's t
 An ask that is still a draft, or whose report is already queued here, is left alone.
 A report that comes later starts a turn as any other note does.
 The coordinator's `note.report.v3`, its refusal of the ask, ends the wait at once.
+Either word may state no work. A build or a run that it does state has to be the one
+that was asked about, as roles checks too: by the ask's row, or for an older row by the
+event that asked. Otherwise the word is held as a report that is not proven (#5190).
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).

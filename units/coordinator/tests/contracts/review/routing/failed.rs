@@ -152,6 +152,307 @@ async fn a_reviewers_refused_turn_repeats_its_request_on_the_same_binding() {
     assert!(answering.findings().is_empty());
 }
 
+const PTY: &str = "failed to create PTY: open /dev/ptmx: permission denied";
+
+fn reviewer_error(p: &Player, id: &str, ask: &Message, error: &str) -> Message {
+    reviewer_turn(p, "failed", id, ask, |m| {
+        m.body["error"] = json!(error);
+        m.body["ending"] = json!({"kind":"crashed","exit":1,"why":error});
+    })
+}
+
+/// #5302: a review that fails for the same reason twice stops and is shown.
+#[tokio::test]
+async fn a_review_that_fails_for_the_same_reason_twice_stops_and_is_told() {
+    let (mut p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    let one = reviewer_error(&p, "pty-1", &first, PTY);
+    for _ in 0..2 {
+        play(&ctx, &one).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+    }
+    let next = asks(&p).pop().unwrap();
+    let two = reviewer_error(&p, "pty-2", &next, PTY);
+    for m in [&two, &two, &one] {
+        play(&ctx, m).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 1));
+    }
+    let said = told(&p).remove(0);
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    assert_eq!(said.body["trigger"], two.place.seq);
+    let step = format!("override step demo#12 review --pr 40 --head {HEAD}");
+    for part in [
+        "pty-2",
+        "failed for the same reason (2 times)",
+        "it is not run again",
+        step.as_str(),
+        PTY,
+    ] {
+        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+    }
+    // A further failure with the same reason stays stopped until a clean turn.
+    let three = reviewer_error(&p, "pty-3", &next, PTY);
+    play(&ctx, &three).await;
+    assert_eq!((asks(&p).len(), told(&p).len()), (2, 2));
+    assert!(
+        reason(&told(&p)[1]).contains("failed for the same reason (3 times)"),
+        "{}",
+        reason(&told(&p)[1])
+    );
+    let text = why(&p, &ctx, &said).await;
+    for part in ["failed for the same reason (2 times)", PTY, step.as_str()] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_review_that_fails_for_different_reasons_retries_until_one_repeats_or_tries_run_out() {
+    // A reason that repeats after a different failure stops on its second turn.
+    {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &reviewer_error(&p, "err-1", &first, "first failure")).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let second = asks(&p).pop().unwrap();
+        play(
+            &ctx,
+            &reviewer_error(&p, "err-2", &second, "second failure"),
+        )
+        .await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+        let third = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_error(&p, "err-3", &third, "first failure")).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
+        let said = told(&p).remove(0);
+        assert!(
+            reason(&said).contains("failed for the same reason (2 times)"),
+            "{}",
+            reason(&said)
+        );
+        assert!(reason(&said).contains("first failure"), "{}", reason(&said));
+        assert!(answering.findings().is_empty());
+    }
+
+    // Distinct reasons still retry up to `failed_turn_tries`.
+    {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        let mut ask = first;
+        for n in 1..=3 {
+            let err = format!("distinct failure {n}");
+            play(&ctx, &reviewer_error(&p, &format!("d-{n}"), &ask, &err)).await;
+            assert_eq!((asks(&p).len(), told(&p).len()), (n + 1, 0));
+            ask = asks(&p).pop().unwrap();
+        }
+        play(&ctx, &reviewer_error(&p, "d-4", &ask, "distinct failure 4")).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (4, 1));
+        let said = told(&p).remove(0);
+        assert!(
+            reason(&said).contains("after 3 new tries in a row"),
+            "{}",
+            reason(&said)
+        );
+        assert!(!reason(&said).contains("same reason"), "{}", reason(&said));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_review_that_is_refused_or_hits_the_same_limit_twice_stops() {
+    // Provider refusal (`ending.why` with no `error` field), despite differing progress.
+    {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        let one = reviewer_turn(&p, "failed", "refused-1", &first, |m| {
+            refused(m);
+            m.body["progress"] = json!("reading diff");
+        });
+        play(&ctx, &one).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let next = asks(&p).pop().unwrap();
+        let two = reviewer_turn(&p, "failed", "refused-2", &next, |m| {
+            refused(m);
+            m.body["progress"] = json!("checking tests");
+        });
+        play(&ctx, &two).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 1));
+        let said = told(&p).remove(0);
+        assert!(
+            reason(&said).contains("failed for the same reason (2 times)"),
+            "{}",
+            reason(&said)
+        );
+        assert!(reason(&said).contains(REFUSED), "{}", reason(&said));
+        assert!(answering.findings().is_empty());
+    }
+
+    // Limit endings compare by limit kind: `time` then `memory` retries; a second `time` stops.
+    {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        let limit = |id: &str, ask: &Message, kind: &str| {
+            reviewer_turn(&p, "failed", id, ask, |m| {
+                m.body["ending"] = json!({"kind":"limit","limit":kind});
+            })
+        };
+        play(&ctx, &limit("lim-1", &first, "time")).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let second = asks(&p).pop().unwrap();
+        play(&ctx, &limit("lim-2", &second, "memory")).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+        let third = asks(&p).pop().unwrap();
+        play(&ctx, &limit("lim-3", &third, "time")).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
+        let said = told(&p).remove(0);
+        assert!(
+            reason(&said).contains("failed for the same reason (2 times)"),
+            "{}",
+            reason(&said)
+        );
+        assert!(answering.findings().is_empty());
+    }
+
+    // A structured limit ending and a free-text error `"limit:time"` do not collide.
+    {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        let time_limit = reviewer_turn(&p, "failed", "lim-time", &first, |m| {
+            m.body["ending"] = json!({"kind":"limit","limit":"time"});
+        });
+        play(&ctx, &time_limit).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let second = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_error(&p, "txt-1", &second, "limit:time")).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+        let third = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_error(&p, "txt-2", &third, "limit:time")).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
+        assert!(
+            reason(&told(&p)[0]).contains("failed for the same reason (2 times)"),
+            "{}",
+            reason(&told(&p)[0])
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_review_prep_failure_across_an_intervening_busy_turn_stops_on_same_reason() {
+    // Same `prep-failed` error across an intervening `busy` turn stops on the second one.
+    {
+        let (mut p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        play(
+            &ctx,
+            &reviewer_turn(&p, "ended", "prep-1", &first, not_prepared),
+        )
+        .await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let second = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_turn(&p, "ended", "busy-1", &second, in_use)).await;
+        rerun::after(&p, &ctx, 60, true).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+        let third = asks(&p).pop().unwrap();
+        play(
+            &ctx,
+            &reviewer_turn(&p, "ended", "prep-2", &third, not_prepared),
+        )
+        .await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
+        let said = told(&p).remove(0);
+        assert_eq!(said.body["rule"], "turn-failed");
+        let step = format!("override step demo#12 review --pr 40 --head {HEAD}");
+        for part in [
+            "prep-2",
+            "failed for the same reason (2 times), outcome prep-failed: it is not run again",
+            step.as_str(),
+            NO_CHECKOUT,
+        ] {
+            assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+        }
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+
+    // Distinct `prep-failed` errors separated by `busy` still retry.
+    {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        play(
+            &ctx,
+            &reviewer_turn(&p, "ended", "prep-1", &first, |m| {
+                not_prepared(m);
+                m.body["error"] = json!("prep error one");
+            }),
+        )
+        .await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let second = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_turn(&p, "ended", "busy-1", &second, in_use)).await;
+        rerun::after(&p, &ctx, 60, true).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+        let third = asks(&p).pop().unwrap();
+        play(
+            &ctx,
+            &reviewer_turn(&p, "ended", "prep-2", &third, |m| {
+                not_prepared(m);
+                m.body["error"] = json!("prep error two");
+            }),
+        )
+        .await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (4, 0));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_clean_review_turn_resets_same_reason_counts_and_busy_does_not() {
+    // A `busy` turn in between does not reset the recorded failure reason.
+    {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &reviewer_error(&p, "pty-1", &first, PTY)).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let second = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_turn(&p, "ended", "busy-1", &second, in_use)).await;
+        rerun::after(&p, &ctx, 60, true).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+        let third = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_error(&p, "pty-2", &third, PTY)).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
+        assert!(
+            reason(&told(&p)[0]).contains("failed for the same reason (2 times)"),
+            "{}",
+            reason(&told(&p)[0])
+        );
+        assert!(answering.findings().is_empty());
+    }
+
+    // A clean turn resets the failure reason counts.
+    {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &reviewer_error(&p, "pty-1", &first, PTY)).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+        let second = asks(&p).pop().unwrap();
+        play(
+            &ctx,
+            &reviewer_turn(&p, "ended", "clean-1", &second, |_| ()),
+        )
+        .await;
+        play(&ctx, &reviewer_error(&p, "pty-2", &second, PTY)).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 0));
+        let third = asks(&p).pop().unwrap();
+        play(&ctx, &reviewer_error(&p, "pty-3", &third, PTY)).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (3, 1));
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn an_idle_end_is_told_from_v3_as_from_v2() {
     for v in [2, 3] {
@@ -249,7 +550,7 @@ async fn why(p: &Player, ctx: &Ctx, said: &Message) -> String {
     let key = "doc.state.timeline.demo.12";
     state.doc_create(key, doc).await.unwrap();
     let task = serde_json::from_value(json!({"repo":"demo","issue":12})).unwrap();
-    let (done, _) = hgl_ai_coordinator::why::why(ctx.hub.as_ref(), &task)
+    let (done, _) = hgl_ai_coordinator::why::why(ctx.hub.as_ref(), &task, 64)
         .await
         .unwrap();
     done.text

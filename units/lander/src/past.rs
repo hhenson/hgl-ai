@@ -7,6 +7,7 @@ use crate::{
     git::{GitWorkspace, full_head},
     landing::Staged,
     plan,
+    standing::Unmet,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,8 @@ impl AskedOn {
 fn reads(unit: &str) -> &'static [&'static str] {
     match unit {
         "install" => &["rules", "release", "deploy", "seat-agy"],
+        // Its engine tests have the recipes of the areas and of the builder compiled in.
+        "tester" => &["builder"],
         _ => &[],
     }
 }
@@ -179,14 +182,20 @@ impl<'a> Past<'a> {
         }
         let spared = |paths: &BTreeSet<String>| !voided_by(self.unit, paths);
         // The recipe is read from main, all else from the merge.
-        if !spared(&files(ws, main, &staged.main, false).await?) {
-            return Ok(None);
+        match files(ws, main, &staged.main, false).await {
+            Ok(paths) if spared(&paths) => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.is::<Unmet>() => return Ok(None),
+            Err(e) => return Err(e),
         }
         let Some(tree) = ws.merge_tree(main, &staged.head).await? else {
             return Ok(None);
         };
-        if !spared(&files(ws, &tree, &staged.tree, false).await?) {
-            return Ok(None);
+        match files(ws, &tree, &staged.tree, false).await {
+            Ok(paths) if spared(&paths) => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.is::<Unmet>() => return Ok(None),
+            Err(e) => return Err(e),
         }
         Ok(Some(Base {
             main: main.to_owned(),
@@ -226,6 +235,15 @@ mod tests {
             ("install", "units/deploy/unit.toml", false),
             ("install", "units/seat-agy/unit.toml", false),
             ("install", "units/tree/unit.toml", true),
+            ("tester", "units/builder/tests.toml", false),
+            ("tester", "units/builder/plans/hgl-ai/kit/tests.toml", false),
+            (
+                "tester",
+                "units/builder/plans/hgl-ai/contracts/tests.toml",
+                false,
+            ),
+            ("tester", "units/tree/unit.toml", true),
+            ("builder", "units/tester/tests.toml", true),
             ("tree", "units/README.md", false),
             ("tree", "units", false),
             ("tree", "docs", false),

@@ -1,12 +1,13 @@
 //! The context layers that a session starts from (page 2, context in layers), as `main` or
 //! the request's version has them on the forge. Every turn that runs a model loads them. A
 //! session that goes on is told what changed since the versions in its request.
+//! [`crate::open`] fetches a record with the same Git.
 use crate::{
     Env, Git, Result, TreeError, Trees, check_head,
     child::Stop,
     job::{Job, matches},
     launch::Run,
-    limits::Limits,
+    limits::{Limits, Wait},
     lines::Place,
     redact::single_line,
     soft_limit::Control,
@@ -181,7 +182,7 @@ pub async fn start(env: &Env, j: &Job, control: &mut Control<'_>) -> Base {
         return base;
     }
     let rules = crate::lines::rules(control).await;
-    load(env, j, rules.map_err(|e| e.to_string()), None, control).await
+    load(env, j, rules.map_err(|e| e.to_string()), &[], control).await
 }
 
 fn begin(j: &Job) -> Base {
@@ -197,14 +198,15 @@ fn begin(j: &Job) -> Base {
     }
 }
 
-/// The core, the project's and the role's, in that order, and then the layer `own` that a
-/// distil note is for, where it is none of them. A turn that is about no repository has no
-/// project's. One that cannot be read holds up nothing.
+/// The core, the project's and the role's, in that order, and then any `extra` layers
+/// (for a `note.distil` turn, the layers named by its notes) not already among them. A
+/// turn that is about no repository, or a `note.distil` turn, has no base project layer.
+/// One that cannot be read holds up nothing.
 pub async fn load(
     env: &Env,
     j: &Job,
     rules: std::result::Result<Value, String>,
-    own: Option<&Place>,
+    extra: &[(String, Place)],
     control: &mut Control<'_>,
 ) -> Base {
     let mut base = begin(j);
@@ -220,7 +222,7 @@ pub async fn load(
         base.unplaced = Some(single_line(&why, 300));
         Value::Null
     });
-    base.layers = wanted(j, &rules, own);
+    base.layers = wanted(j, &rules, extra);
     if base.goes_on {
         let kept = kept(env, j);
         for layer in &mut base.layers {
@@ -263,23 +265,10 @@ pub async fn load(
     base
 }
 
-fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
+fn wanted(j: &Job, rules: &Value, extra: &[(String, Place)]) -> Vec<Layer> {
     let context = &rules["context"];
-    let repo = if own.is_some() {
-        let note = &j.items()[0].note;
-        // Only a project's lines name it in the body. The bridge stamps the worker that sent
-        // them, and leaves `about` empty.
-        let env = &note["env"];
-        let repo = [
-            &note["body"]["repo"],
-            &env["seat_parts"]["repo"],
-            &env["about"]["repo"],
-        ];
-        repo.into_iter().find_map(Value::as_str)
-    } else {
-        Some(j.repo())
-    };
-    let project = repo
+    let project = (!j.has_lines())
+        .then(|| j.repo())
         .filter(|s| matches(s, crate::lines::REPO))
         .map(|repo| Place {
             repo: repo.into(),
@@ -319,17 +308,17 @@ fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
             })
         })
         .collect();
-    if let Some(own) = own
-        && layers.iter().all(|l| l.place != *own)
-    {
-        layers.push(Layer {
-            key: None,
-            name: crate::lines::layer(j),
-            place: own.clone(),
-            version: None,
-            placed: false,
-            read: unread(),
-        });
+    for (name, place) in extra {
+        if layers.iter().all(|l| l.place != *place) {
+            layers.push(Layer {
+                key: None,
+                name: name.clone(),
+                place: place.clone(),
+                version: None,
+                placed: false,
+                read: unread(),
+            });
+        }
     }
     layers
 }
@@ -397,11 +386,34 @@ impl Fetched {
         let (git, dir) = (&self.scratch.trees.git, self.scratch.dir.path());
         Ok(git.output(dir, ["cat-file", "-e", &object])?.ok)
     }
+
+    /// The first `most` bytes of the file `path` as text, and how many more it has. The
+    /// `stop` of the fetch ends this too.
+    pub async fn start(&self, path: &str, most: u64) -> Result<(String, u64)> {
+        let blob = format!("{}:{path}", self.commit);
+        let (git, at) = (&self.scratch.trees.git, self.scratch.dir.path());
+        let size = git.stoppable_bytes(at, ["cat-file", "-s", &blob]).await?;
+        let size = String::from_utf8_lossy(&size);
+        let size: u64 = size
+            .trim()
+            .parse()
+            .map_err(|_| TreeError::Invalid(format!("{path} has no size: {size}")))?;
+        let text = git.stoppable_first(at, ["cat-file", "blob", &blob], Some(most));
+        let text = String::from_utf8_lossy(&text.await?).into_owned();
+        Ok((text, size.saturating_sub(most)))
+    }
 }
 
-/// Fetch `version` of the repository at `url`, else the tip of its `main`.
-pub async fn fetch(url: &str, version: Option<&str>, stop: Stop) -> Result<Fetched> {
-    let scratch = Scratch::new(stop)?;
+/// Fetch `version` of the repository at `url`, else the tip of its `main`. Each Git command has
+/// `answer` for the forge. Without it only `stop` ends one.
+pub async fn fetch(
+    url: &str,
+    version: Option<&str>,
+    stop: Stop,
+    answer: Option<&'static Wait>,
+) -> Result<Fetched> {
+    let mut scratch = Scratch::new(stop)?;
+    scratch.trees.git.answer = answer;
     let commit = match version {
         Some(version) => version.to_owned(),
         None => scratch.tip(url).await?,
@@ -527,7 +539,7 @@ mod tests {
     }
 
     fn names(v: &Value) -> Vec<&'static str> {
-        let layers = wanted(&Job::parse(v).unwrap(), &rules(), None);
+        let layers = wanted(&Job::parse(v).unwrap(), &rules(), &[]);
         layers.iter().filter_map(|l| l.key).collect()
     }
 
@@ -537,7 +549,7 @@ mod tests {
         assert_eq!(names(&example("deputy-answers")), ["core", "role"]);
         // One without a place in the rules is left out.
         let j = Job::parse(&example("assign")).unwrap();
-        let layers = wanted(&j, &json!({}), None);
+        let layers = wanted(&j, &json!({}), &[]);
         assert!(layers.len() == 1 && layers[0].place.repo == j.repo());
     }
 
@@ -548,12 +560,12 @@ mod tests {
         v["layers"] = json!({"core":OLD,"project":OLD});
         let j = Job::parse(&v).unwrap();
         let mut base = begin(&j);
-        base.layers = wanted(&j, &rules(), None);
+        base.layers = wanted(&j, &rules(), &[]);
         assert_eq!(base.versions(), json!({}));
         base.layers[0].read = Ok(Read::Same { commit: NEW.into() });
         assert_eq!(base.versions(), json!({"core":NEW}));
         // Without the rules the core's place is not known.
-        base.layers = wanted(&j, &Value::Null, None);
+        base.layers = wanted(&j, &Value::Null, &[]);
         base.unplaced = Some("denied".into());
         assert_eq!(base.versions(), json!({}));
     }
@@ -583,7 +595,7 @@ mod tests {
         assert_eq!(stated(&unknown, true, None), None);
         v["layers"] = json!({"core":OLD});
         let mut known = begin(&Job::parse(&v).unwrap());
-        known.layers = wanted(&j, &rules(), None);
+        known.layers = wanted(&j, &rules(), &[]);
         known.layers[0].read = Ok(Read::Same { commit: OLD.into() });
         assert_eq!(stated(&known, true, Some("died")), None);
         assert_eq!(kept(&env, &j), json!({}));
@@ -644,10 +656,11 @@ mod tests {
             repo: "demo".into(),
             path: None,
         };
+        let extra = [("the project layer of demo".to_owned(), own)];
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let mut control = Control::new(&j, rx);
         let no_places = || Ok(json!({}));
-        let base = load(&env, &j, no_places(), Some(&own), &mut control).await;
+        let base = load(&env, &j, no_places(), &extra, &mut control).await;
         let unset = Err("[roles] clone_url is not set".to_owned());
         assert_eq!(base.layers[0].read, unset);
         // As the read of the rules does, a step takes the end.
@@ -656,7 +669,7 @@ mod tests {
         let stop = control.stop.clone();
         control.step(stop.asked()).await;
         assert!(control.ended().is_some());
-        let base = load(&env, &j, no_places(), Some(&own), &mut control).await;
+        let base = load(&env, &j, no_places(), &extra, &mut control).await;
         assert_eq!(base.layers.len(), 1);
         assert_eq!(base.layers[0].read, Err("it was not read".to_owned()));
     }

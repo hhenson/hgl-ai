@@ -50,7 +50,7 @@ impl Default for Figures {
 }
 
 impl Figures {
-    pub(super) fn valid(self) -> crate::Result<Self> {
+    pub(crate) fn valid(self) -> crate::Result<Self> {
         if self.retry_s == 0 || self.limit_s == 0 {
             return Err(crate::invalid("a figure of [forge.write] is 0"));
         }
@@ -89,10 +89,21 @@ struct Record {
     settled: Option<Settled>,
 }
 
+impl Record {
+    /// Whether the write that is looked for was sent for this request, also before a stop.
+    fn wrote(&self, asked: &Asked) -> bool {
+        let sent = self.sent.as_ref();
+        sent.is_some_and(|sent| sent.request.as_ref() == Some(&asked.request))
+    }
+}
+
 /// The write went out, or was about to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sent {
     at: Time,
+    /// The request that it was sent for. None: the document is from before #5280.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
     /// The last record of the issue's timeline before it, or 0 where none was recent.
     after: u64,
     /// The label that it renames.
@@ -109,10 +120,23 @@ struct Sent {
 struct Settled {
     /// The request that it was settled for.
     request: String,
+    /// The request whose write made the issue or closed it. It can come again after another
+    /// one was answered. None: no request did, or the document is from before #5280.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
     value: Value,
     /// It is on the forge, and not as asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<String>,
+}
+
+/// What the result says of the request's own part.
+fn own_part(op: &Op) -> Option<&'static str> {
+    match op {
+        Op::Issue { .. } => Some("created"),
+        Op::Close { .. } => Some("closed"),
+        _ => None,
+    }
 }
 
 type Turn = BoxFuture<'static, OwnedMutexGuard<()>>;
@@ -306,9 +330,8 @@ impl Waiting {
                 ));
             }
         };
-        let mut wrote = false;
         let reply = loop {
-            let why = match attempt(ingress, hub, &asked, &mut wrote, end).await {
+            let why = match attempt(ingress, hub, &asked, end).await {
                 Ok(reply) => break reply,
                 Err(Stop::Refused(why)) => break Reply::refused(redact(&why)),
                 Err(Stop::Again(why)) => redact(&why),
@@ -342,10 +365,18 @@ impl Saved<'_> {
         Ok(())
     }
 
-    async fn settle(&mut self, asked: &Asked, value: Value) -> Result<Reply, Stop> {
+    async fn settle(&mut self, asked: &Asked, mut value: Value) -> Result<Reply, Stop> {
+        let mut by = None;
+        if let Some(part) = own_part(&asked.op) {
+            if value[part] == true {
+                by = self.record.sent.as_ref().and_then(|s| s.request.clone());
+            }
+            value[part] = json!(by.as_ref() == Some(&asked.request));
+        }
         let reply = Reply::value(asked.value(&value));
         self.record.settled = Some(Settled {
             request: asked.request.clone(),
+            by,
             value,
             refused: None,
         });
@@ -355,11 +386,21 @@ impl Saved<'_> {
     }
 }
 
+/// The forge shows this write, so the copy of the issues has to read it. `made`: a new issue.
+fn copy(ingress: &Ingress, asked: &Asked, made: Option<u64>) {
+    if let Op::Rename { from, .. } = &asked.op {
+        let now = ingress.hub.clock().now();
+        ingress.find.hear_label(&asked.repo, from, now);
+    }
+    if let Some(number) = asked.number().or(made) {
+        ingress.changed(&asked.repo, number);
+    }
+}
+
 async fn attempt(
     ingress: &Ingress,
     hub: &dyn Hub,
     asked: &Asked,
-    wrote: &mut bool,
     end: Time,
 ) -> Result<Reply, Stop> {
     let refused = |why: &str| Stop::Refused(why.into());
@@ -401,26 +442,32 @@ async fn attempt(
     }
     let clock = hub.clock();
     loop {
-        let plan = match target.look(&saved.record, *wrote).await? {
-            Look::There(value) => return saved.settle(asked, value).await,
+        let plan = match target.look(&saved.record).await? {
+            Look::There(value) => {
+                copy(ingress, asked, value["number"].as_u64());
+                return saved.settle(asked, value).await;
+            }
             Look::Unlabelled(number, labels) => {
+                copy(ingress, asked, Some(number));
                 let why = format!(
                     "issue #{number} was made without {}: the forge token may not set labels",
                     labels.join(", ")
                 );
+                let wrote = saved.record.wrote(asked);
                 saved.record.settled = Some(Settled {
                     request: asked.request.clone(),
-                    value: json!({"number":number,"created":*wrote}),
+                    by: None,
+                    value: json!({"number":number,"created":wrote}),
                     refused: Some(why.clone()),
                 });
                 saved.save().await?;
                 return Err(Stop::Refused(why));
             }
             Look::Commented => {
+                copy(ingress, asked, None);
                 saved.record.commented = true;
                 saved.record.sent = None;
                 saved.save().await?;
-                *wrote = false;
                 continue;
             }
             Look::Absent(plan) => plan,
@@ -441,8 +488,10 @@ async fn attempt(
                 "the time of the request is over, and the forge does not show the write",
             ));
         }
+        let earlier = saved.record.sent.take();
         saved.record.sent = Some(Sent {
             at: clock.now(),
+            request: Some(asked.request.clone()),
             after: plan.after,
             label: plan.label,
             answered: false,
@@ -454,18 +503,15 @@ async fn attempt(
             Ok(Sending::Declined) => {
                 return saved.settle(asked, json!({"outcome":"declined"})).await;
             }
-            Ok(Sending::Lost) => {
-                *wrote = true;
-                return Err(again("the forge gave no answer to the write"));
-            }
+            Ok(Sending::Lost) => return Err(again("the forge gave no answer to the write")),
             Err(stop) => {
+                // An earlier one can still be found. It is old enough to hold back no try.
                 // Where this is not saved, the next try only waits longer.
-                saved.record.sent = None;
+                saved.record.sent = earlier;
                 let _ = saved.save().await;
                 return Err(stop);
             }
         };
-        *wrote = true;
         let made = target.made(&plan, &answer);
         if let Some(sent) = &mut saved.record.sent {
             sent.answered = true;
@@ -484,11 +530,14 @@ async fn repeat(target: &Target<'_>, settled: &Settled) -> Result<Reply, Stop> {
     let asked = target.asked;
     let first = settled.request == asked.request;
     let mut value = settled.value.clone();
-    match asked.op {
-        Op::Wait { .. } => value = json!({"present":target.waits().await?}),
-        Op::Issue { .. } if !first => value["created"] = json!(false),
-        Op::Close { .. } if !first => value["closed"] = json!(false),
-        _ => (),
+    if matches!(asked.op, Op::Wait { .. }) {
+        value = json!({"present":target.waits().await?});
+    } else if let Some(part) = own_part(&asked.op) {
+        match &settled.by {
+            Some(by) => value[part] = json!(*by == asked.request),
+            None if !first => value[part] = json!(false),
+            None => (),
+        }
     }
     let reply = Reply::value(asked.value(&value));
     Ok(if first { reply.repeated() } else { reply })

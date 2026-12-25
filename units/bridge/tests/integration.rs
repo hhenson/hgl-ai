@@ -125,8 +125,11 @@ esac
 /// has the user of the tree. The pipe `freed` is given what `tree free` is asked.
 const FRONT: &str = r#"#!/usr/bin/env bash
 if [ "$1 $2 $3" = "tree free --request" ]; then
-  if [ -p "DIR/freed" ]; then cat "$4" > "DIR/freed"; fi
-  echo '{"key":"HOST=demo=12","freed":true}'
+  request=$(cat "$4")
+  if [ -p "DIR/freed" ]; then printf '%s' "$request" > "DIR/freed"; fi
+  key="HOST=demo=12"
+  [[ $request =~ '"key":"'([^'"']*) ]] && key=${BASH_REMATCH[1]}
+  printf '{"key":"%s","freed":true}\n' "$key"
   exit
 fi
 [ "$*" = "tree list --local --json" ] || exit 2

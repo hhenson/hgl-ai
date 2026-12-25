@@ -71,10 +71,19 @@ async fn task_life(bus: &Bus, topic: &Seat) -> Result<Option<(u64, bool)>> {
     let Seat::Topic { repo, issue, .. } = topic else {
         return Ok(None);
     };
+    implementors_life(bus, repo, *issue).await
+}
+
+/// The same for the task `repo`#`issue`, whichever seat names it.
+pub(super) async fn implementors_life(
+    bus: &Bus,
+    repo: &str,
+    issue: u64,
+) -> Result<Option<(u64, bool)>> {
     let worker = Seat::Worker {
         role: "impl".into(),
-        repo: repo.clone(),
-        issue: *issue,
+        repo: repo.into(),
+        issue,
     };
     let Some(doc) = bound::readable(bus, &seat::key(&worker)?).await? else {
         return Ok(None);

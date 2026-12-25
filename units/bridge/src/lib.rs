@@ -184,7 +184,7 @@ impl Bus {
             let about = stored.env.about.as_ref().and_then(|a| a.ask.as_deref());
             ensure!(
                 stored.env.kind == kind
-                    && stored.env.v == v
+                    && same_version(kind, stored.env.v, v)
                     && stored.body == *body
                     && about == ask,
                 "event id already used"
@@ -226,6 +226,10 @@ impl Bus {
             Some(r) => self.hub.doc_update(name, value, r).await,
         }
     }
+}
+
+fn same_version(kind: &str, stored: u32, v: u32) -> bool {
+    stored == v || (kind == "evt.bridge.turn" && v == 3 && stored == 2)
 }
 
 // Each mutation keeps the revision that authorized it. A lost comparison
@@ -371,7 +375,7 @@ impl Record {
     }
 
     async fn save(&mut self, bus: &Bus, next: Value) -> Result<()> {
-        bus.check("doc.bridge.seat.v2", &next)?;
+        bus.check("doc.bridge.seat.v3", &next)?;
         ensure!(self.writing.is_none(), "unresolved seat write");
         // Set this before yielding. Both a transport error and a dropped
         // future can lose the reply after a successful compare-and-set.

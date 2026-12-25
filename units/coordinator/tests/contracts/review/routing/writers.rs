@@ -811,7 +811,10 @@ async fn the_watcher_wakes_a_parked_row_once_its_timeline_catches_up() {
         .await;
     assert_eq!(waits.unwrap().unwrap().value["waits"][0]["issue"], 12);
     // Started after the wait was saved, as after a restart.
-    let watcher = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watcher = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     caught_up(&p, 30).await;
     p.hub
         .until(|hub| {
@@ -859,7 +862,10 @@ async fn the_watcher_keeps_a_first_wait_written_while_it_starts() {
         race: std::sync::Mutex::new(Some(race)),
         ..Altered::new(&ctx)
     };
-    let watcher = tokio::spawn(hgl_ai_coordinator::watch(Arc::new(late)));
+    let watcher = tokio::spawn(hgl_ai_coordinator::watch(
+        Arc::new(late),
+        Default::default(),
+    ));
     waited.await.unwrap();
     assert!(asks(&p).is_empty());
     caught_up(&p, 30).await;

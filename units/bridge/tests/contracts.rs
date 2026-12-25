@@ -3139,3 +3139,90 @@ async fn replay_after_cut(sent: bool, moved: bool) {
     running.stop().await.unwrap();
     h.check();
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_end_decided_or_published_as_v2_is_not_published_again_as_v3_after_a_restart() {
+    for prior in [None, Some(2), Some(3)] {
+        let mut h = H::new(json!([])).await;
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        let seat = json!({"kind":"control","name":"desk"});
+        let id = format!("20261219T120000Z-{PLAYED_HOST}-desk-1");
+        let end = json!({"phase":"ended","id":id,"host":PLAYED_HOST,"seat":seat,"role":"designer",
+            "family":"gpt","can_write":false,"notes":[{"id":"old"}],
+            "started_at":"20261219T120000Z","ended_at":"20261219T120100Z","duration_ms":60000,
+            "outcome":"clean"});
+        let row = json!({"id":"evt-end","body":end,"model_ran":false,"published":false});
+        let doc = json!({"seat":seat,"serving":PLAYED_HOST,"turns":[row]});
+        bridge.doc_create(SEAT, doc).await.unwrap();
+        if let Some(v) = prior {
+            let draft = Draft::new("evt.bridge.turn", end.clone())
+                .v(v)
+                .id("evt-end");
+            bridge.publish(draft).await.unwrap();
+        }
+        let mut running = h.start().await;
+        h.p.hub
+            .until(|hub| {
+                hub.writes()
+                    .iter()
+                    .rev()
+                    .find(|w| w.name == SEAT)
+                    .is_some_and(|w| w.value["turns"][0]["published"] == true)
+            })
+            .await;
+        h.check_loop(&mut running).await;
+        running.stop().await.unwrap();
+
+        let mut running = h.start().await;
+        h.check_loop(&mut running).await;
+        let turns = h.events("evt.bridge.turn");
+        assert_eq!(turns.len(), 1, "{prior:?}");
+        assert_eq!(turns[0].env.id, "evt-end");
+        assert_eq!(turns[0].env.v, prior.unwrap_or(3));
+        assert_eq!(turns[0].body, end);
+        assert_eq!(h.record().await["turns"][0]["published"], true);
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_end_in_a_seat_record_is_published_once_as_v3() {
+    let mut h = H::new(json!([])).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let seat = json!({"kind":"control","name":"desk"});
+    let id = format!("20261219T120000Z-{PLAYED_HOST}-desk-1");
+    let why = "provider refused: safety";
+    let ending = json!({"kind":"refused","why":why});
+    let end = json!({"phase":"failed","id":id,"host":PLAYED_HOST,"seat":seat,"role":"designer",
+        "family":"gpt","can_write":false,"notes":[{"id":"old"}],
+        "started_at":"20261219T120000Z","ended_at":"20261219T120100Z","duration_ms":60000,
+        "outcome":"failed","ending":ending,"error":why});
+    let row = json!({"id":"evt-refused","body":end,"model_ran":false,"published":false});
+    let doc = json!({"seat":seat,"serving":PLAYED_HOST,"turns":[row]});
+    bridge.doc_create(SEAT, doc).await.unwrap();
+    let mut running = h.start().await;
+    h.p.hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rev()
+                .find(|w| w.name == SEAT)
+                .is_some_and(|w| w.value["turns"][0]["published"] == true)
+        })
+        .await;
+    h.check_loop(&mut running).await;
+    running.stop().await.unwrap();
+
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    let turns = h.events("evt.bridge.turn");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].env.id, "evt-refused");
+    assert_eq!(turns[0].env.v, 3);
+    assert_eq!(turns[0].body["ending"], ending);
+    assert_eq!(turns[0].body["error"], why);
+    assert_eq!(h.record().await["turns"][0]["published"], true);
+    running.stop().await.unwrap();
+    h.check();
+}

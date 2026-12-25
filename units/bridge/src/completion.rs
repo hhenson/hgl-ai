@@ -224,13 +224,13 @@ pub(super) fn dated(turn: &Value) -> bool {
 pub(super) fn startable(bus: &Bus, turn: &Value) -> bool {
     noticed(bus, turn)
         && own_start(turn).is_ok()
-        && bus.check("evt.bridge.turn.v2", &turn["start"]).is_ok()
+        && bus.check("evt.bridge.turn.v3", &turn["start"]).is_ok()
 }
 
 pub(super) async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
     let id = own_start(turn)?;
     publish_notice(bus, turn).await?;
-    bus.publish_once("evt.bridge.turn", 2, id, &turn["start"])
+    bus.publish_once("evt.bridge.turn", 3, id, &turn["start"])
         .await
 }
 
@@ -479,7 +479,7 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> 
         .remove("turn")
         .context("no turn")?;
     let event = out.end_event(&turn, bus.hub.clock().now())?;
-    bus.check("evt.bridge.turn.v2", &event)?;
+    bus.check("evt.bridge.turn.v3", &event)?;
     let mut end =
         json!({"id":turn["end_id"],"body":event,"model_ran":out.model_ran,"published":false});
     match deputy::died(&next, &turn, out)? {
@@ -526,7 +526,7 @@ pub(super) fn unstated(end: &Value) -> bool {
 pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
     let turns = list(value, "turns").iter();
     let mut owed = turns.filter(|end| unstated(end));
-    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
+    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v3", body).is_ok();
     let told = |end: &Value| {
         let notice = end.get("died");
         notice.is_none_or(|notice| bus.check("evt.bridge.note.v1", notice).is_ok())
@@ -552,7 +552,7 @@ pub(super) async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
         ensure!(own(&doc.value, &end["body"]), "foreign turn");
         // One that the hub confirmed can have left it since, and is not stated twice.
         if end["published"] == false {
-            bus.publish_once("evt.bridge.turn", 2, id, &end["body"])
+            bus.publish_once("evt.bridge.turn", 3, id, &end["body"])
                 .await?;
         }
         if let Some(notice) = end.get("died") {

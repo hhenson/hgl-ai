@@ -215,6 +215,11 @@ mod tests {
         // It reads `rules`.
         assert_eq!(under(3, &ahead, "install"), [1, 4]);
         assert!(under(3, &ahead, "cap").is_empty());
+        // It reads `builder`, which does not read it.
+        let builder = [("builder", "units/builder/tests.toml")];
+        assert_eq!(under(3, &builder, "tester"), [1]);
+        let tester = [("tester", "units/tester/a")];
+        assert!(under(3, &tester, "builder").is_empty());
         for exact in ["repository", "kit", "contracts", "release"] {
             assert!(under(3, &ahead, exact).is_empty(), "{exact}");
         }
@@ -241,8 +246,10 @@ mod tests {
         let install = ("install", "units/install/a");
         let (rules, tree) = (("rules", "units/rules/a"), ("tree", "units/tree/a"));
         let checks = ("checks", "units/checks/a");
+        let builder = ("builder", "units/builder/tests.toml");
+        let tester = ("tester", "units/tester/a");
         type Row<'a> = (&'a [(&'a str, &'a str)], (&'a str, &'a str), Option<u64>);
-        let rows: [Row; 11] = [
+        let rows: [Row; 13] = [
             (&[], tree, None),
             // The measured case.
             (&[install], ("usage", "units/usage/a"), None),
@@ -253,6 +260,8 @@ mod tests {
             // One reads the other, in either order.
             (&[install], rules, Some(1)),
             (&[rules], install, Some(1)),
+            (&[tester], builder, Some(1)),
+            (&[builder], tester, Some(1)),
             (&[checks], tree, Some(1)),
             // Each one that waits counts, not the first alone.
             (&[rules, tree], ("tree", "units/tree/b"), Some(2)),

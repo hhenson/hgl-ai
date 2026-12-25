@@ -392,6 +392,37 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
     text(&command(&close).output().unwrap());
     let refused = command(&["thread", "close", &c]).output().unwrap();
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+
+    // Closing an open question without an answer sends its seat note.answer with `closed` true.
+    let closed_q = "q-47310001";
+    let mut asked_close = question("ask", "ask-close");
+    asked_close.about.as_mut().unwrap().ask = Some(closed_q.into());
+    let mut closed_rec = operator
+        .doc_watch(&format!("doc.owner.thread.{closed_q}"))
+        .await
+        .unwrap();
+    bridge.publish(asked_close).await.unwrap();
+    until(&mut closed_rec, |t| t["state"] == "open").await;
+    let close_q = [
+        "thread",
+        "override",
+        "close",
+        closed_q,
+        "--reason",
+        "asked again as q-47310002.",
+    ];
+    text(&command(&close_q).output().unwrap());
+    let closed_note = note(&mut seat).await;
+    assert_eq!(closed_note.env.kind, "note.answer");
+    assert_eq!(closed_note.env.sender, "owner");
+    let closed_about = closed_note.env.about.unwrap();
+    assert_eq!(closed_about.ask.as_deref(), Some(closed_q));
+    assert_eq!(closed_note.body["closed"], true);
+    assert!(closed_note.body["by"].is_null());
+    assert_eq!(
+        closed_note.body["text"],
+        "[operator] Question q-47310001 was closed with no answer: asked again as q-47310002.\n"
+    );
     let health = text(&command(&["thread", "health"]).output().unwrap());
     assert!(health.contains("settings"), "{health}");
     let health = ask(&operator, Draft::new("req.owner.health", json!({}))).await;
