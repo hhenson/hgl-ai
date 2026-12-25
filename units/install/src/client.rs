@@ -194,7 +194,9 @@ impl Figures {
             adaptor_seconds: self.adaptor_seconds.unwrap_or(now.adaptor_seconds),
             command_seconds: self.command_seconds.unwrap_or(now.command_seconds),
             health_seconds: self.health_seconds.unwrap_or(now.health_seconds),
-            start_health_seconds: self.start_health_seconds.unwrap_or(now.start_health_seconds),
+            start_health_seconds: self
+                .start_health_seconds
+                .unwrap_or(now.start_health_seconds),
             usage_age_seconds: self.usage_age_seconds.unwrap_or(now.usage_age_seconds),
             program_mib: self.program_mib.unwrap_or(now.program_mib),
             store_warn_percent: self.store_warn_percent.unwrap_or(now.store_warn_percent),
