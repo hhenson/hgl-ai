@@ -10,6 +10,7 @@ mod fact;
 pub mod http;
 mod merge_event;
 mod private_text;
+pub mod program;
 pub mod receiver;
 mod schema;
 mod text;

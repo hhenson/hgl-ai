@@ -332,3 +332,18 @@ async fn a_release_withdraws_no_other_question() {
     assert!(why(gone).contains("no question of unit release"));
     assert_eq!(fleet.thread(Q).await["state"], "open");
 }
+
+/// Closing a question of unit release sends no note and no `evt.owner.answer`.
+#[tokio::test]
+async fn a_closed_release_question_sends_no_note() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.release_asked().await;
+    let close = json!({ "way": "close", "item": { "id": Q }, "reason": "superseded" });
+    let reply = fleet
+        .request("operator", "req.owner.override", "o-1", close)
+        .await;
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    assert_eq!(fleet.thread(Q).await["state"], "closed");
+    assert!(fleet.sent("note.").is_empty());
+    assert!(fleet.events().is_empty());
+}

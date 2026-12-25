@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.integration.run: run the integration tier on one commit (hgl-ai#5152, the design on hgl-ai#3932). New: v2 has no such request. The unit checks what the schema cannot say. The commit is on the forge's protected `main`, by the unit's own fetch; any other is refused, since these tests run outside a sandbox (hgl-ai#3921), and no field asks for an exception. The reply: where the last run of that commit passed, `done`, and nothing runs. Where it failed or was not run, or there is none, `accepted`, and a run starts, after the one under way. A request for a commit whose run is under way or waits joins that run: `accepted` too. The `value` of both is `{\"run\"}`, the run's id. The end is told by `evt.integration.run`, and `doc.integration.run` keeps it.",
+  "type": "object",
+  "required": [
+    "repo",
+    "commit"
+  ],
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+    },
+    "commit": {
+      "description": "The full commit.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    }
+  }
+}

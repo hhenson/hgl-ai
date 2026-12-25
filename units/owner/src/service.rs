@@ -388,7 +388,7 @@ impl Unit for Owner {
                     ..Changed::default()
                 })
             }
-            Err(Error::Hub(e @ HubError::Unreachable { .. })) => {
+            Err(Error::Hub(e @ (HubError::Unreachable { .. } | HubError::Denied { .. }))) => {
                 tracing::warn!(thread = ev.thread, "a close is not finished: {e}");
                 return None;
             }

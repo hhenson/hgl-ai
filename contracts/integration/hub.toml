@@ -1,0 +1,11 @@
+# The rights of the unit integration on the hub (contracts/README.md, "Rights follow the
+# names"), read as file.hub.v1. It publishes evt.integration.> and writes
+# doc.integration.>. contracts/common/hub.toml names the senders of req.integration.health
+# and .override. contracts/forge/hub.toml lets it ask for a new issue without a label.
+unit = "integration"
+identity = "integration"
+
+[[request]]
+name = "req.integration.run"
+senders = ["release", "operator"]
+note = "release for the cut that it proves. The unit runs only a commit that the forge's protected `main` holds, whoever asks."

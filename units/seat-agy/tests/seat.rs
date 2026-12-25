@@ -181,9 +181,10 @@ impl Host {
         assert_eq!(account, "agy-a");
         let dir = self.root.join(NATIVE);
         private_dir(&dir.join("log")).unwrap();
-        let token = dir.join(AGY_TOKEN_FILES[0]);
-        fs::write(&token, "disposable").unwrap();
-        fs::set_permissions(token, fs::Permissions::from_mode(0o600)).unwrap();
+        for (name, text) in [(UNIFIED, "disposable"), (SIDECAR, "session")] {
+            fs::write(dir.join(name), text).unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
         fs::write(
             dir.join("log/cli-20261127_214126.log"),
             include_bytes!("../fixtures/agy-cli.log"),
@@ -1300,8 +1301,6 @@ fn stale_sibling_credentials_cannot_replace_a_missing_or_blank_active_token() {
 fn where_and_run_select_the_same_layout_as_the_installed_cli() {
     let h = Host::new();
     let native = h.signed_in("agy-a");
-    fs::write(native.join(SIDECAR), "session").unwrap();
-    fs::set_permissions(native.join(SIDECAR), fs::Permissions::from_mode(0o600)).unwrap();
     let marker = h.root.join("legacy-cli");
     for (selected, stale) in [(UNIFIED, LEGACY), (LEGACY, UNIFIED), (UNIFIED, LEGACY)] {
         if selected == LEGACY {
@@ -1353,7 +1352,7 @@ fn where_and_run_recover_a_login_the_cli_rewrote_in_the_binding() {
         assert_eq!(out.code, 0, "{}", out.stdout);
     }
     assert_eq!(dir.join(UNIFIED).read_link().unwrap(), native.join(UNIFIED));
-    assert!(!dir.join(SIDECAR).exists());
+    assert_eq!(dir.join(SIDECAR).read_link().unwrap(), native.join(SIDECAR));
     h.where_("agy-a", 1);
     assert_eq!(dir.join(UNIFIED).read_link().unwrap(), native.join(UNIFIED));
 
@@ -1385,8 +1384,49 @@ fn the_migration_alias_uses_only_the_checked_unified_file() {
         assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
         assert_eq!(dir.join(LEGACY).read_link().unwrap(), Path::new(UNIFIED));
         fs::remove_file(marker).unwrap();
+        // So does a later CLI without its session file.
+        fs::remove_file(native.join(SIDECAR)).unwrap();
+        h.where_("agy-a", 1);
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+        assert_eq!(dir.join(LEGACY).read_link().unwrap(), Path::new(UNIFIED));
+        h.signed_in("agy-a");
         fs::remove_file(native.join(LEGACY)).unwrap();
     }
+}
+
+/// The CLI is 1.6 here, and its session file alone says which token it reads.
+#[test]
+fn a_sign_in_works_in_the_layout_that_the_cli_wrote() {
+    let h = Host::new();
+    let plain = h.root.join("plain-login");
+    fs::write(&plain, "").unwrap();
+    let login = h.pasted_login();
+    assert_eq!(login.code, 0, "{}", login.stdout);
+    let native = h.root.join(NATIVE);
+    assert!(native.join(LEGACY).is_file() && !native.join(UNIFIED).exists());
+    let turn = |selected: &str, others: [&str; 2]| {
+        let dir = h.where_("agy-a", 1).join(NATIVE);
+        assert_eq!(
+            dir.join(selected).read_link().unwrap(),
+            native.join(selected)
+        );
+        let out = h.run("agy-a", 1, NEON, None, "go");
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        others.map(|name| dir.join(name).is_symlink())
+    };
+    assert_eq!(turn(LEGACY, [UNIFIED, SIDECAR]), [false, false]);
+
+    // Between that sign-in and the next turn the CLI goes over to the other layout.
+    fs::remove_file(plain).unwrap();
+    fs::write(native.join(LEGACY), "stale").unwrap();
+    h.signed_in("agy-a");
+    assert_eq!(turn(UNIFIED, [LEGACY, SIDECAR]), [false, true]);
+    assert_eq!(h.pasted_login().code, 0);
+
+    // The unified file without the session file is no login of this CLI.
+    fs::remove_file(native.join(SIDECAR)).unwrap();
+    let usage = h.call(&["usage", "--account", "agy-a"], b"");
+    assert_eq!(usage.result()["code"], "not-signed-in");
 }
 
 #[test]

@@ -319,7 +319,7 @@
             ],
             "description": "v2 Job.notes with optional matched. A valid terminal pass or failure retires only the matched id. A mismatch leaves the wait outstanding. Automatic Ready requires a matched build for purpose ready with the requested full head and build ref. Apply the release pass checks in note.test.v1."
           },
-          "description": "The notes the turn delivers."
+          "description": "The notes the turn delivers. The architect's turn for layer lines has one or more, all `distil` (note.distil); the most that it may have is a setting, which this contract does not fix."
         },
         "set_trees": {
           "type": "array",
@@ -670,7 +670,7 @@
               "pattern": "^[0-9a-f]{40}$"
             }
           },
-          "description": "Added (#2445): the versions (commits) of the three base layers that the turn's prompt is built on; a new session starts with them in their order (page 2, context in layers)."
+          "description": "Added (#2445): the versions (commits) of the three base layers that the turn's prompt is built on; a new session starts with them in their order (page 2, context in layers). Where the session goes on, the versions that it has, from its binding (doc.bridge.seat `layers`)."
         },
         "owner_thread": {
           "type": "object",

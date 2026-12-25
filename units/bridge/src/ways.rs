@@ -957,10 +957,11 @@ impl Ways {
         // The bridge that holds the lease is the one writer. It ends the wait as
         // it finds the note moved ([`SeatRt::released`]).
         let now = self.bus.hub.clock().now();
-        if doc.value.get("serving").is_some() && now - doc.created < activity::GAP {
+        let lease = self.shown.tuning().seat_lease();
+        if doc.value.get("serving").is_some() && now - doc.created < lease {
             return Ok(false);
         }
-        self.bus.check("doc.bridge.seat.v2", &next)?;
+        self.bus.check("doc.bridge.seat.v3", &next)?;
         if !replies::stands(&self.bus, (&key, &doc.value), None, msg, &found).await? {
             return Ok(false);
         }
@@ -1238,7 +1239,7 @@ impl Ways {
                 continue;
             };
             if doc.value["seat"] != json!(seat)
-                || self.bus.check("doc.bridge.seat.v2", &doc.value).is_err()
+                || self.bus.check("doc.bridge.seat.v3", &doc.value).is_err()
             {
                 left_out.push(name);
                 continue;
@@ -1280,7 +1281,7 @@ impl Ways {
         found.sort_by(|a, b| a.0.cmp(&b.0));
         let mut ids = Vec::new();
         for (_, id, body) in found {
-            let draft = Draft::new("evt.bridge.turn", body).v(2).id(&id);
+            let draft = Draft::new("evt.bridge.turn", body).v(3).id(&id);
             self.bus.hub.publish(draft).await?;
             ids.push(id);
         }
@@ -1862,6 +1863,39 @@ mod tests {
         let turn = m.seat().await.value["turn"].clone();
         assert_eq!(turn["first"]["id"], json!(job.id));
         assert_eq!(m.since().await, 0);
+    }
+
+    /// The stop comes after the request of a run alone is made, or as its write loses to a
+    /// move: neither leaves a run in the document.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_alone_does_not_start_after_a_stop() {
+        for retried in [false, true] {
+            let m = Moves::new(3).await;
+            runs(&m).await;
+            m.bind(|seat| seat["turn"]["round"] = json!(true)).await;
+            let rules = m.rules().await;
+            let (cfg, doc) = (config(NAME, "implementor"), m.document());
+            let free = Default::default();
+            let mut bus = m.ways[0].bus.clone();
+            let link = outage::Link::new(bus.hub.clone(), Default::default());
+            bus.link = Some(link.clone());
+            let save = m.hub.gate(&format!("put:{}", seat::document(NAME)));
+            if !retried {
+                link.stop();
+            }
+            let mut starting = std::pin::pin!(work::first(&bus, &doc, &cfg, rules, &free));
+            if retried {
+                tokio::select! {
+                    () = save.reached() => {}
+                    _ = &mut starting => panic!("the run alone saves nothing"),
+                }
+                assert!(m.moves(0).await);
+                link.stop();
+                save.open();
+            }
+            assert!(starting.await.unwrap().is_none(), "{retried}");
+            assert!(m.seat().await.value["turn"].get("first").is_none());
+        }
     }
 
     /// Replies to two older asks of the control seat take turns to start its topic's turn,

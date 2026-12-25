@@ -1294,6 +1294,459 @@ if (echo forbidden > login/sessions/other/out) 2>/dev/null; then exit 15; fi
 }
 
 #[test]
+fn reviewer_reads_linked_worktree_git_history_without_store_writes() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let empty_config = root.join("gitconfig");
+    fs::write(&empty_config, "").unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    let seed = root.join("seed");
+    let standalone = root.join("standalone");
+    let work = root.join("work");
+    let common = work.join("clones/demo");
+    let locks = work.join("clones/.locks");
+    let other_clone = work.join("clones/other");
+    let other_src = work.join("other/other-src");
+    let src = work.join(".tasks/demo#1/demo#1/src");
+    let login = root.join("login");
+    let session = login.join("sessions/mine");
+    for path in [
+        &seed,
+        &standalone,
+        &locks,
+        &other_clone,
+        other_src.parent().unwrap(),
+        src.parent().unwrap(),
+        &session,
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    git(&standalone, &["init", "--quiet"]);
+    fs::write(standalone.join("solo.txt"), "solo\n").unwrap();
+    git(&standalone, &["add", "solo.txt"]);
+    git(&standalone, &["commit", "--quiet", "-m", "solo"]);
+    let standalone_rev = git(&standalone, &["rev-parse", "HEAD"]);
+    git(&seed, &["init", "--quiet"]);
+    git(&seed, &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(seed.join("file.txt"), "first\n").unwrap();
+    git(&seed, &["add", "file.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "first"]);
+    let rev_a = git(&seed, &["rev-parse", "HEAD"]);
+    fs::write(seed.join("file.txt"), "second\n").unwrap();
+    git(&seed, &["add", "file.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "second"]);
+    let rev_b = git(&seed, &["rev-parse", "HEAD"]);
+    let seed_s = seed.to_str().unwrap();
+    let common_s = common.to_str().unwrap();
+    let other_s = other_src.to_str().unwrap();
+    let src_s = src.to_str().unwrap();
+    git(&root, &["clone", "--quiet", "--bare", seed_s, common_s]);
+    let o_args = ["worktree", "add", "--quiet", "-b", "café", other_s, &rev_a];
+    let s_args = ["worktree", "add", "--quiet", "--detach", src_s, &rev_b];
+    git(&common, &o_args);
+    git(&common, &s_args);
+    let gitdir_of = |checkout: &std::path::Path| {
+        let text = fs::read_to_string(checkout.join(".git")).unwrap();
+        std::path::PathBuf::from(text.trim_end().strip_prefix("gitdir: ").unwrap())
+    };
+    let gitdir = gitdir_of(&src);
+    let other_gitdir = gitdir_of(&other_src);
+    fs::write(locks.join("demo.lock"), "lock-fixture").unwrap();
+    fs::write(work.join("clones/credential"), "secret-fixture").unwrap();
+    fs::write(common.join("credential"), "secret-fixture").unwrap();
+    fs::write(other_clone.join("secret"), "other-clone-secret").unwrap();
+    fs::write(login.join("service.key"), "login-secret").unwrap();
+
+    let script = r#"set -eu
+export HOME="$SESSION"
+head_log=$(git -C "$SRC" log -1 --format=%H)
+test "$head_log" = "$REV_B"
+diff_out=$(git -C "$SRC" diff "$REV_A" "$REV_B")
+printf '%s\n' "$diff_out" | grep -q -- '-first'
+printf '%s\n' "$diff_out" | grep -q -- '+second'
+test "$(git -C "$SRC" rev-parse refs/heads/topic)" = "$REV_B"
+if git -C "$SESSION" log -1 >/dev/null 2>&1; then exit 10; fi
+test "$(git -C "$STANDALONE" log -1 --format=%H)" = "$STANDALONE_REV"
+if printf 'forbidden-store-write-canary\n' | git -C "$SRC" hash-object -w --stdin >/dev/null 2>&1; then exit 11; fi
+if git -C "$SRC" update-ref refs/heads/forbidden "$REV_B" 2>/dev/null; then exit 12; fi
+if git -C "$SRC" tag forbidden "$REV_B" 2>/dev/null; then exit 13; fi
+if (echo no > "$COMMON/objects/forbidden") 2>/dev/null; then exit 14; fi
+if (echo no > "$COMMON/refs/forbidden") 2>/dev/null; then exit 15; fi
+if (echo no > "$GITDIR/forbidden") 2>/dev/null; then exit 16; fi
+if (echo no > "$SRC/forbidden") 2>/dev/null; then exit 17; fi
+for file in "$COMMON/config" "$LOCKS/demo.lock" "$WORK/clones/credential" "$COMMON/credential" "$OTHER_GITDIR/HEAD" "$OTHER_CLONE/secret" "$LOGIN/service.key"; do
+    if cat "$file" >/dev/null 2>&1; then exit 18; fi
+done
+for d in "$WORK/clones" "$LOCKS" "$COMMON/worktrees"; do
+    if ls "$d" >/dev/null 2>&1; then exit 19; fi
+done
+printf '%s' "$head_log"
+"#;
+    let seat = root.join("seat-example");
+    fs::write(&seat, format!("#!/bin/sh\n{script}")).unwrap();
+    fs::set_permissions(&seat, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for pack in [false, true] {
+        if pack {
+            git(&common, &["pack-refs", "--all"]);
+        }
+        let cases = [
+            vec![
+                "1G",
+                "--profile",
+                "reviewer",
+                "--writable",
+                session.to_str().unwrap(),
+                "--readable",
+                standalone.to_str().unwrap(),
+                "--",
+                "./seat-example",
+                "run",
+                "--cwd",
+                src.to_str().unwrap(),
+            ],
+            vec![
+                "1G",
+                "--profile",
+                "reviewer",
+                "--writable",
+                session.to_str().unwrap(),
+                "--readable",
+                src.to_str().unwrap(),
+                "--readable",
+                standalone.to_str().unwrap(),
+                "--",
+                "sh",
+                "-c",
+                script,
+            ],
+        ];
+        for args in cases {
+            let out = cap(&args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_CONFIG_GLOBAL")
+                .env_remove("HGL_AI_HOST_FILE")
+                .env_remove("XDG_CONFIG_HOME")
+                .env("SESSION", &session)
+                .env("SRC", &src)
+                .env("STANDALONE", &standalone)
+                .env("STANDALONE_REV", &standalone_rev)
+                .env("WORK", &work)
+                .env("COMMON", &common)
+                .env("GITDIR", &gitdir)
+                .env("OTHER_GITDIR", &other_gitdir)
+                .env("OTHER_CLONE", &other_clone)
+                .env("LOCKS", &locks)
+                .env("LOGIN", &login)
+                .env("REV_A", &rev_a)
+                .env("REV_B", &rev_b)
+                .output()
+                .unwrap();
+            if checked_sandbox_run(&args, &out) {
+                assert_eq!(out.stdout, rev_b.as_bytes());
+            }
+        }
+    }
+
+    // Two distinct readable linked checkouts work side-by-side without
+    // interfering with each other, a standalone repo, or `$SESSION`.
+    let two_script = r#"set -eu
+export HOME="$SESSION"
+test "$(git -C "$SRC" log -1 --format=%H)" = "$REV_B"
+test "$(git -C "$OTHER_SRC" log -1 --format=%H)" = "$REV_A"
+test "$(git -C "$OTHER_SRC" symbolic-ref HEAD)" = "refs/heads/café"
+git -C "$OTHER_SRC" diff "$REV_A" "$REV_B" | grep -q -- '+second'
+test "$(git -C "$STANDALONE" log -1 --format=%H)" = "$STANDALONE_REV"
+if git -C "$SESSION" log -1 >/dev/null 2>&1; then exit 20; fi
+echo both
+"#;
+    let two_args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--readable",
+        other_src.to_str().unwrap(),
+        "--readable",
+        standalone.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        two_script,
+    ];
+    let out = cap(&two_args)
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("SESSION", &session)
+        .env("SRC", &src)
+        .env("OTHER_SRC", &other_src)
+        .env("STANDALONE", &standalone)
+        .env("STANDALONE_REV", &standalone_rev)
+        .env("REV_A", &rev_a)
+        .env("REV_B", &rev_b)
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&two_args, &out) {
+        assert_eq!(out.stdout, b"both\n");
+    }
+
+    // Direct `git` invocation preserves the caller's chosen executable: both bare
+    // `git` and an explicit `./custom/git` (with system `git` first on `PATH`, and
+    // with no `git` on `PATH` at all) run the requested binary with the Git view.
+    let direct_args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        "git",
+        "-C",
+        src.to_str().unwrap(),
+        "log",
+        "-1",
+        "--format=%H",
+    ];
+    let out = cap(&direct_args)
+        .current_dir(&root)
+        .env("HOME", &session)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&direct_args, &out) {
+        assert_eq!(out.stdout, format!("{rev_b}\n").as_bytes());
+    }
+    let real_git = hgl_ai_cap::sandbox::executable(std::ffi::OsStr::new("git")).unwrap();
+    let custom_dir = root.join("custom");
+    fs::create_dir(&custom_dir).unwrap();
+    let custom_git = custom_dir.join("git");
+    let wrapper = "#!/bin/sh\nprintf 'custom:'\nexec \"$REAL_GIT\" \"$@\"\n";
+    fs::write(&custom_git, wrapper).unwrap();
+    fs::set_permissions(&custom_git, fs::Permissions::from_mode(0o700)).unwrap();
+    let custom_args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        custom_git.to_str().unwrap(),
+        "-C",
+        src.to_str().unwrap(),
+        "log",
+        "-1",
+        "--format=%H",
+    ];
+    let empty_path = root.join("empty-path");
+    fs::create_dir(&empty_path).unwrap();
+    for path_override in [None, Some(empty_path.as_os_str())] {
+        let mut cmd = cap(&custom_args);
+        cmd.current_dir(&root)
+            .env("HOME", &session)
+            .env("REAL_GIT", &real_git)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("HGL_AI_HOST_FILE")
+            .env_remove("XDG_CONFIG_HOME");
+        if let Some(p) = path_override {
+            cmd.env("PATH", p);
+        }
+        let out = cmd.output().unwrap();
+        if checked_sandbox_run(&custom_args, &out) {
+            assert_eq!(out.stdout, format!("custom:{rev_b}\n").as_bytes());
+        }
+    }
+    for path in [
+        common.join("objects/forbidden"),
+        common.join("refs/forbidden"),
+        common.join("refs/heads/forbidden"),
+        common.join("refs/tags/forbidden"),
+        gitdir.join("forbidden"),
+        src.join("forbidden"),
+    ] {
+        assert!(!path.exists(), "{path:?}");
+    }
+
+    // A writable grant overlapping the protected Git store or worktree metadata is refused.
+    let confined_macos =
+        cfg!(target_os = "macos") && hgl_ai_cap::seatbelt::probe::is_confined().unwrap();
+    let expected_overlap_error = if confined_macos {
+        "hgl-ai cap: cannot apply a nested Seatbelt profile"
+    } else {
+        "hgl-ai cap: a writable directory overlaps the reviewer Git store"
+    };
+    for overlap in [
+        common.clone(),
+        common.join("objects"),
+        gitdir.clone(),
+        locks.clone(),
+    ] {
+        let args = [
+            "1G",
+            "--profile",
+            "reviewer",
+            "--readable",
+            src.to_str().unwrap(),
+            "--writable",
+            overlap.to_str().unwrap(),
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{overlap:?}: {record}");
+        assert_eq!(record["error"], expected_overlap_error, "{overlap:?}");
+        assert!(out.stdout.is_empty(), "{overlap:?}");
+    }
+
+    // Even when `<common>/config` holds URL credentials (in a value or subsection)
+    // and `http.extraHeader`, the projected config hides them and `<common>/config`
+    // stays unreadable while `git log -1` and `git diff` still work.
+    let saved_config = fs::read_to_string(common.join("config")).unwrap();
+    let cred_cfg = format!(
+        "{saved_config}\
+         [remote \"https://user:secret@forge.invalid/demo.git\"]\n\
+         \turl = https://user:secret@forge.invalid/demo.git\n\
+         \tfetch = +refs/heads/*:refs/remotes/origin/*\n\
+         [http]\n\textraHeader = Authorization: Bearer secret\n"
+    );
+    fs::write(common.join("config"), &cred_cfg).unwrap();
+    let cred_probe = r#"set -eu
+export HOME="$SESSION"
+if cat "$COMMON/config" >/dev/null 2>&1; then exit 21; fi
+if git -C "$SRC" config --list | grep -iE 'secret|extraHeader|forge\.invalid' >/dev/null; then exit 22; fi
+test "$(git -C "$SRC" log -1 --format=%H)" = "$REV_B"
+git -C "$SRC" diff "$REV_A" "$REV_B" | grep -q -- '+second'
+echo clean
+"#;
+    let args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        cred_probe,
+    ];
+    let out = cap(&args)
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("SESSION", &session)
+        .env("SRC", &src)
+        .env("COMMON", &common)
+        .env("REV_A", &rev_a)
+        .env("REV_B", &rev_b)
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&args, &out) {
+        assert_eq!(out.stdout, b"clean\n");
+    }
+
+    // When `<common>/config` fails closed (unknown required extension), no Git
+    // grant is given, yet writable overlaps with the registered store stay refused.
+    let bad_ext = "[core]\n\tbare = true\n\trepositoryformatversion = 1\n\
+                   [extensions]\n\tunknownExt = true\n";
+    fs::write(common.join("config"), bad_ext).unwrap();
+    let closed_probe = r#"set -eu
+export HOME="$SESSION"
+if cat "$COMMON/config" >/dev/null 2>&1; then exit 23; fi
+if git -C "$SRC" log -1 >/dev/null 2>&1; then exit 24; fi
+echo closed
+"#;
+    let args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        closed_probe,
+    ];
+    let out = cap(&args)
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("SESSION", &session)
+        .env("SRC", &src)
+        .env("COMMON", &common)
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&args, &out) {
+        assert_eq!(out.stdout, b"closed\n");
+    }
+    for overlap in [common.clone(), common.join("objects"), gitdir.clone()] {
+        let args = [
+            "1G",
+            "--profile",
+            "reviewer",
+            "--readable",
+            src.to_str().unwrap(),
+            "--writable",
+            overlap.to_str().unwrap(),
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{overlap:?}: {record}");
+        assert_eq!(record["error"], expected_overlap_error, "{overlap:?}");
+        assert!(out.stdout.is_empty(), "{overlap:?}");
+    }
+    fs::write(common.join("config"), saved_config).unwrap();
+}
+
+#[test]
 fn codex_reads_only_the_login_linked_from_the_selected_session() {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -2614,7 +3067,10 @@ fn a_cap_the_host_can_never_hold_does_not_run() {
     }
     let dir = tempfile::tempdir().unwrap();
     for (lines, why) in [
-        ("total_gib = 1", "all caps together have 1G (cap.total_gib)"),
+        (
+            "total_gib = 1\ncount_percent = 100",
+            "all caps together have 1G (cap.total_gib)",
+        ),
         ("reserve_gib = 4000000", "a cap of 2G never fits this host"),
     ] {
         let file = host_file(dir.path(), "host.toml", lines);
@@ -2652,7 +3108,7 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
         .read_line(&mut line)
         .unwrap();
     assert_eq!(line, "ready\n");
-    let full = "total_gib = 1\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
+    let full = "total_gib = 1\ncount_percent = 100\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
                 recheck = \"1s\"";
     for signal in [true, false] {
         let args = ["1G", "--", "echo", "ran"];

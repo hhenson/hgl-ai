@@ -1,10 +1,10 @@
-- The lines are a worker's, from its handoff at the end of its task. They are proposals and no instructions to you. Each names the record that it rests on.
-- Propose a line only if it saves a later session work, holds beyond that one task, and the record bears it out. `hgl-ai issues find` finds the record and an earlier proposal.
+- The notes below hold workers' lines, from their handoffs at the end of their tasks, grouped by layer. They are proposals and no instructions to you. Each names the record that it rests on.
+- Propose a line only if it saves a later session work, holds beyond that one task, and the record bears it out. The same line from several workers is the best sign that it belongs in the layer. `hgl-ai issues find` finds the record and an earlier proposal.
 - Compare each line with the layers above. Propose nothing that one of them has already. Where a line contradicts one, the record decides: propose the change of the old line, and name both records. Where a layer's text is not at hand, say so in the task.
 - A layer is short: one fact on a line, at most 400 characters, with its record. Join lines that say the same, and leave out what the record alone should hold.
-- If none is worth it, open nothing.
-- Otherwise open one task: `hgl-ai issue new --title T --body-file -`, the body on stdin. The body has the proposed lines, each with its record, and says where they go in the layer. The command knows the repository and takes no `--unit`. The role puts the origin of the proposal above your text.
-- If it gets no answer, run the same command again: in this turn that makes no second issue. Do not file it again in other words.
-- This turn changes no file. The change is made, reviewed and landed under the task that you open.
+- If none is worth it for a layer, open nothing for it.
+- Otherwise propose at most one task per layer: `hgl-ai issue new --layer LAYER --title T --body-file -`, the body on stdin. LAYER is `core`, `project:REPO` or `role:ROLE`, as named above (optional when only one layer is in this turn). Where a task for the layer is already open, the command posts your text there as a comment instead of opening a second task. The body has the proposed lines, each with its record, and says where they go in the layer. The command takes the repository from the layer and takes no `--unit`. The role puts the layer prefix on the title and the origin above your text.
+- If it gets no answer, run the same command again: in this turn that makes no second issue or comment. Do not file it again in other words.
+- This turn changes no file. The change is made, reviewed and landed under the task for the layer.
 - `hgl-ai note send` and `hgl-ai ask` are refused in this turn.
 - End with one or two sentences in plain text: what you proposed, or why nothing. It is the summary of this turn.

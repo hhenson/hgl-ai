@@ -18,7 +18,7 @@ pub(super) async fn spoil(fleet: &Fleet, name: &str, value: &Value) -> Result<()
 }
 
 /// The old value is kept whole, and the health check names the document.
-async fn rebuilt(fleet: &Fleet, name: &str, old: &Value) -> Result<()> {
+pub(super) async fn rebuilt(fleet: &Fleet, name: &str, old: &Value) -> Result<()> {
     let own = fleet.hub("lander");
     let of = name.strip_prefix("doc.lander.").unwrap();
     let prefix = format!("doc.lander.unread.{of}.");

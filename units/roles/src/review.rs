@@ -1,5 +1,5 @@
 //! One coordinator request, one worker and one receipt, or one control seat and its one
-//! answer: an architect's sign-off, or a designer's read of a contract change
+//! answer: an architect's sign-off, or a designer's read of a change
 //! (hgl-ai#2692). Neither the checkout's
 //! old sessions nor the agent's headers select the worker or the pull request.
 use crate::{
@@ -19,8 +19,8 @@ pub enum Kind {
     Review,
     /// The architect's `note.signoff`, answered by a sign-off or a blocked note.
     Signoff,
-    /// The designer's `note.assign` for the read of a contract change, answered by a done
-    /// or a blocked note.
+    /// The designer's `note.assign` for the read of a change, answered by a done or a
+    /// blocked note.
     Read,
 }
 
@@ -237,6 +237,8 @@ pub struct Scope {
     pub earlier_fetched: bool,
     /// None where the reviewer has to read the whole assigned diff.
     pub delta: Option<Delta>,
+    /// Whether a designer's read is of a change to `contracts/`. False in any other turn.
+    pub contract: bool,
     branch: Option<String>,
 }
 
@@ -344,18 +346,43 @@ impl Scope {
             main,
             earlier_fetched,
             delta: None,
+            contract: false,
             branch: file.local().map(str::to_owned),
         };
         scope.check(trees, review)?;
         scope.delta = scope.since(trees, review)?;
         if review.kind == Kind::Read {
-            scope.has_contract(trees, review)?;
+            scope.has_change(trees, review)?;
+            scope.contract = scope.touches_contract(trees, review)?;
         }
         Ok(scope)
     }
 
-    /// Refuse the read of a change that has no contract: there is nothing to agree to.
-    fn has_contract(&self, trees: &Trees, review: &Review) -> Result<()> {
+    /// Refuse the read of a change that is on main already: there is nothing to agree to.
+    /// Which changes are read is the coordinator's to say (hgl-ai#5143).
+    fn has_change(&self, trees: &Trees, review: &Review) -> Result<()> {
+        // The diff from the merge base still shows a change that landed as another commit.
+        let (tree, conflicts) = self.merge(trees, &review.head)?;
+        let args = [
+            "--no-replace-objects",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            &self.main,
+            &tree,
+            "--",
+        ];
+        // A conflict can leave main's own files in the tree, and is a change all the same.
+        ensure!(
+            conflicts.is_some() || !trees.git.run(&trees.checkout, args)?.is_empty(),
+            "the change is on main already: merged onto it, it changes no file"
+        );
+        Ok(())
+    }
+
+    /// Whether the assigned diff has a file of `contracts/`.
+    fn touches_contract(&self, trees: &Trees, review: &Review) -> Result<bool> {
         let merged = self.merged_tree(trees, review)?;
         let mut args = vec![
             "--no-replace-objects",
@@ -371,11 +398,7 @@ impl Scope {
             }
         };
         args.extend([self.main.as_str(), to, "--", "contracts"]);
-        ensure!(
-            !trees.git.run(&trees.checkout, args)?.is_empty(),
-            "the change touches no file of contracts/"
-        );
-        Ok(())
+        Ok(!trees.git.run(&trees.checkout, args)?.is_empty())
     }
 
     /// The delta since the round before. None for another stack predecessor, for a commit
@@ -656,8 +679,9 @@ impl Scope {
                 "an agreement has no findings and no disputes. Send them with --kind blocked instead"
             );
             // evt.roles.done has text alone. Its `about` names the request.
+            let what = if self.contract { "contract" } else { "change" };
             let mut text = format!(
-                "[{}] (designer) The contract is right: {}#{} at {}, read against main {}.\n\n{}",
+                "[{}] (designer) The {what} is right: {}#{} at {}, read against main {}.\n\n{}",
                 j.binding.runtime,
                 j.repo(),
                 review.pr,
@@ -987,7 +1011,8 @@ mod tests {
     fn only_an_explicit_agreement_at_the_asked_head_is_a_done() {
         let j = Job::parse(&contract_read()).unwrap();
         let review = j.review.as_ref().unwrap();
-        let scope = scope();
+        let mut scope = scope();
+        scope.contract = true;
         let valid = json!({"kind":"contract-read","repo":"demo","pr":40,"head":review.head,
             "main":scope.main,"reviewer":{"kind":"control","name":"designer"},
             "family":j.binding.family,"model":j.binding.model,"verdict":"clean",
@@ -1034,6 +1059,11 @@ mod tests {
             assert_eq!(check(&other).unwrap(), body, "{key}");
         }
         assert!(scope.receipt(&j, review, "Done, it is all right.").is_err());
+        // The same JSON agrees to a change without a contract.
+        scope.contract = false;
+        let other = scope.receipt(&j, review, &valid.to_string()).unwrap();
+        let text = text.replace("The contract is right", "The change is right");
+        assert_eq!(other, json!({"text":text}));
     }
 
     #[test]
@@ -1101,6 +1131,7 @@ mod tests {
             main: "b".repeat(40),
             earlier_fetched: true,
             delta: None,
+            contract: false,
             branch: None,
         }
     }

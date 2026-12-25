@@ -10,7 +10,11 @@ use std::{
     io,
     process::{Output, Stdio},
 };
-use tokio::{process::Command, sync::watch};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+    sync::watch,
+};
 
 /// Set by a controller's end: the child that runs, or the next one, stops.
 #[derive(Clone)]
@@ -48,6 +52,44 @@ pub async fn output(
     stop: &Stop,
     limit: Option<&Wait>,
 ) -> io::Result<Result<Output, String>> {
+    run(cmd, stop, limit, Child::wait_with_output).await
+}
+
+/// [`output`] with at most the first `most` bytes that the child prints. Then its output is
+/// closed, which ends a child that still prints: its status says nothing.
+pub async fn first(
+    cmd: &mut Command,
+    stop: &Stop,
+    limit: Option<&Wait>,
+    most: u64,
+) -> io::Result<Result<Output, String>> {
+    run(cmd, stop, limit, |child| start_of(child, most)).await
+}
+
+async fn start_of(mut child: Child, most: u64) -> io::Result<Output> {
+    let stdout = child.stdout.take().expect("piped by `run`");
+    let mut stderr = child.stderr.take().expect("piped by `run`");
+    let start = async move {
+        let mut start = vec![];
+        stdout.take(most).read_to_end(&mut start).await?;
+        Ok::<_, io::Error>(start)
+    };
+    let mut told = vec![];
+    // Both at once: a child that fills the one waits, and does not end the other.
+    let (start, _) = tokio::try_join!(start, stderr.read_to_end(&mut told))?;
+    Ok(Output {
+        status: child.wait().await?,
+        stdout: start,
+        stderr: told,
+    })
+}
+
+async fn run<F: Future<Output = io::Result<Output>>>(
+    cmd: &mut Command,
+    stop: &Stop,
+    limit: Option<&Wait>,
+    read: impl FnOnce(Child) -> F,
+) -> io::Result<Result<Output, String>> {
     let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -60,7 +102,7 @@ pub async fn output(
         pgid: child.id().map(|pid| pid as i32),
     };
     // Unpolled during the reap: the leader stays unwaited, so its group id stays its own.
-    let done = child.wait_with_output();
+    let done = read(child);
     tokio::pin!(done);
     let limits = Limits::read(&stop.env);
     let longest = limit.map(|wait| limits.get(wait)).unwrap_or_default();
