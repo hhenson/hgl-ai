@@ -188,7 +188,14 @@ pub const RECORD_BYTES: Count = Count {
     least: 1 << 10,
     most: 1 << 20,
 };
-const COUNTS: [&Count; 9] = [
+/// The words that a question to the owner (`hgl-ai ask`) has at most (hgl-ai#5351).
+pub const ASK_WORDS: Count = Count {
+    name: "ask_words",
+    default: 150,
+    least: 10,
+    most: 2000,
+};
+const COUNTS: [&Count; 10] = [
     &BUNDLE_LEAST,
     &BUNDLE_MOST,
     &COMMENT_BYTES,
@@ -198,6 +205,7 @@ const COUNTS: [&Count; 9] = [
     &DIAGNOSTIC_BYTES,
     &TURN_GIB,
     &RECORD_BYTES,
+    &ASK_WORDS,
 ];
 
 /// Counts that a kept file of an earlier version may have. The coordinator acts on them now
@@ -706,6 +714,7 @@ mod tests {
             (&DIAGNOSTIC_BYTES, 300, 1000, 4096),
             (&TURN_GIB, 16, 96, 1),
             (&RECORD_BYTES, 24576, 2048, 1023),
+            (&ASK_WORDS, 150, 80, 9),
         ] {
             let name = count.name;
             for (set, held) in [
@@ -717,5 +726,7 @@ mod tests {
                 assert_eq!(Limits::read(&env).count(count), held, "{set}");
             }
         }
+        now("ask_words = 2001");
+        assert_eq!(Limits::read(&env).count(&ASK_WORDS), 80);
     }
 }
