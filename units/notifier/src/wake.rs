@@ -10,11 +10,11 @@ use std::{
     sync::Arc,
 };
 
-use chrono::{Duration, SubsecRound};
+use chrono::{Duration, NaiveDate, SubsecRound};
 use hgl_ai_kit::{
     Check, Draft, Hub, HubError, Message, Revision, Seat, Time,
     clock::{compact, utc_stamp},
-    command::Done,
+    command::{Done, Usage},
     hub::{self, nats::MAX_MESSAGE_BYTES, new_id},
 };
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,25 @@ pub enum Stage {
     Beside,
     /// The owner's item waits for the deputy's message, up to `minutes`.
     Instead,
+}
+
+impl Stage {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "count" => Some(Self::Count),
+            "beside" => Some(Self::Beside),
+            "instead" => Some(Self::Instead),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Count => "count",
+            Self::Beside => "beside",
+            Self::Instead => "instead",
+        }
+    }
 }
 
 /// A row of the rules' `wakes`.
@@ -200,6 +219,17 @@ enum Post {
     /// What it says is fixed, and it may be out.
     Sending,
     Sent,
+}
+
+impl Post {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Waits => "waits",
+            Self::Sending => "sending",
+            Self::Sent => "sent",
+        }
+    }
 }
 
 /// One wake: the first event of a subject, and those that came within the time.
@@ -986,22 +1016,188 @@ async fn mark(hub: &dyn Hub, id: &str, note: &str) -> hub::Result<bool> {
 
 /// `evt.deploy.rolled_back host=host-a|host-b (count)`.
 fn label(row: &Row, stage: Stage) -> String {
-    let stage = match stage {
-        Stage::Count => "count",
-        Stage::Beside => "beside",
-        Stage::Instead => "instead",
-    };
-    format!("{row} ({stage})")
+    format!("{row} ({})", stage.as_str())
 }
 
-/// `hgl-ai notifier wakes`: each day's wakes by row, the latest day first.
-pub async fn show(hub: &dyn Hub) -> hub::Result<Done> {
-    let (record, _) = load(hub).await?;
+const USAGE: &str = "usage: hgl-ai notifier wakes [--open] [--day YYYYMMDD | --days N] \
+[--event PREFIX] [--stage count|beside|instead]";
+
+fn usage(why: impl std::fmt::Display) -> anyhow::Error {
+    Usage(format!("{why}\n{USAGE}")).into()
+}
+
+/// Options for `hgl-ai notifier wakes`, checked before reaching the hub.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query {
+    pub open: bool,
+    pub day: Option<String>,
+    pub days: Option<usize>,
+    pub event: Option<String>,
+    pub stage: Option<Stage>,
+}
+
+impl Query {
+    fn matches(&self, event: &str, stage: Stage) -> bool {
+        let by_event = self.event.as_deref().is_none_or(|p| event.starts_with(p));
+        let by_stage = self.stage.is_none_or(|wanted| stage == wanted);
+        by_event && by_stage
+    }
+
+    fn has_filters(&self) -> bool {
+        let by_day = self.day.is_some() || self.days.is_some();
+        by_day || self.event.is_some() || self.stage.is_some()
+    }
+}
+
+fn valid_day(s: &str) -> bool {
+    let digits = s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit());
+    digits && NaiveDate::parse_from_str(s, "%Y%m%d").is_ok()
+}
+
+fn parse_days(s: &str) -> Option<usize> {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+/// Read the arguments after `wakes`.
+pub fn parse(args: &[&str]) -> anyhow::Result<Query> {
+    const KNOWN: [&str; 5] = ["--open", "--day", "--days", "--event", "--stage"];
+    let mut given = BTreeMap::new();
+    let mut rest = args;
+    while let [flag, tail @ ..] = rest {
+        if !KNOWN.contains(flag) {
+            return Err(usage(format!("unexpected argument {flag:?}")));
+        }
+        let (value, tail) = match tail {
+            _ if *flag == "--open" => ("", tail),
+            [value, tail @ ..] => (*value, tail),
+            [] => return Err(usage(format!("{flag} needs a value"))),
+        };
+        if given.insert(*flag, value).is_some() {
+            return Err(usage(format!("{flag} is given twice")));
+        }
+        rest = tail;
+    }
+    if given.contains_key("--day") && given.contains_key("--days") {
+        return Err(usage("--day and --days cannot be used together"));
+    }
+    let mut day = None;
+    if let Some(value) = given.get("--day") {
+        if !valid_day(value) {
+            return Err(usage(format!("--day {value:?}: use YYYYMMDD")));
+        }
+        day = Some((*value).to_owned());
+    }
+    let mut days = None;
+    if let Some(value) = given.get("--days") {
+        let Some(n) = parse_days(value) else {
+            return Err(usage(format!("--days {value:?}: use a positive integer")));
+        };
+        days = Some(n);
+    }
+    let mut event = None;
+    if let Some(value) = given.get("--event") {
+        if value.trim().is_empty() {
+            return Err(usage("--event needs a non-empty prefix"));
+        }
+        event = Some((*value).to_owned());
+    }
+    let mut stage = None;
+    if let Some(value) = given.get("--stage") {
+        let Some(parsed) = Stage::parse(value) else {
+            let why = format!("--stage {value:?}: use count, beside or instead");
+            return Err(usage(why));
+        };
+        stage = Some(parsed);
+    }
+    Ok(Query {
+        open: given.contains_key("--open"),
+        day,
+        days,
+        event,
+        stage,
+    })
+}
+
+#[derive(Serialize)]
+struct OpenEntry<'a> {
+    subject: &'a str,
+    #[serde(flatten)]
+    row: &'a Row,
+    stage: Stage,
+    events: u64,
+    post: Post,
+    at: String,
+    until: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hold: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held: Option<usize>,
+    note: &'a str,
+}
+
+fn open_entry(g: &Gathering) -> OpenEntry<'_> {
+    let due = (g.post == Post::Waits).then(|| utc_stamp(g.due()));
+    let held = (!g.held.is_empty()).then_some(g.held.len());
+    OpenEntry {
+        subject: &g.subject,
+        row: &g.row,
+        stage: g.stage,
+        events: g.more.saturating_add(1),
+        post: g.post,
+        at: utc_stamp(g.at),
+        until: utc_stamp(g.until),
+        due,
+        hold: g.hold.map(utc_stamp),
+        held,
+        note: &g.note,
+    }
+}
+
+fn format_open(g: &Gathering) -> String {
+    let events = g.more.saturating_add(1);
+    let noun = if events == 1 { "event" } else { "events" };
+    let subject = &g.subject;
+    let row = label(&g.row, g.stage);
+    let post = g.post.as_str();
+    let at = utc_stamp(g.at);
+    let until = utc_stamp(g.until);
+    let mut line = format!("  {subject}: {row}, {events} {noun}");
+    line += &format!(", post {post}, since {at}");
+    if g.post == Post::Waits && g.due() < g.until {
+        line += &format!(", due {}", utc_stamp(g.due()));
+    }
+    line += &format!(", until {until}");
+    if let Some(hold) = g.hold {
+        line += &format!(", hold until {}", utc_stamp(hold));
+        if !g.held.is_empty() {
+            line += &format!(" ({} held)", g.held.len());
+        }
+    }
+    line.push('\n');
+    line
+}
+
+fn render(record: &Record, query: &Query) -> Done {
     let mut text = String::new();
     let mut days = Vec::new();
     for (day, rows) in record.days.iter().rev() {
+        if query.day.as_deref().is_some_and(|d| day.as_str() != d) {
+            continue;
+        }
+        let matched: Vec<&Counted> = rows
+            .iter()
+            .filter(|c| query.matches(&c.row.event, c.stage))
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
         text += &format!("{day}\n");
-        for c in rows {
+        for c in &matched {
             text += &format!(
                 "  {}: {} wakes of {} events, {} notes sent\n",
                 label(&c.row, c.stage),
@@ -1010,12 +1206,44 @@ pub async fn show(hub: &dyn Hub) -> hub::Result<Done> {
                 c.notes
             );
         }
-        days.push(json!({ "day": day, "rows": rows }));
+        days.push(json!({ "day": day, "rows": matched }));
+        if query.days.is_some_and(|limit| days.len() >= limit) {
+            break;
+        }
     }
     if days.is_empty() {
-        text = "no wake is counted yet\n".into();
+        text = if query.has_filters() {
+            "no matching wakes\n".into()
+        } else {
+            "no wake is counted yet\n".into()
+        };
     }
-    Ok(Done::new(json!({ "days": days }), text))
+    let mut value = json!({ "days": days });
+    if query.open {
+        let open: Vec<&Gathering> = record
+            .open
+            .iter()
+            .filter(|g| query.matches(&g.row.event, g.stage))
+            .collect();
+        text += "open\n";
+        if open.is_empty() {
+            text += "  none\n";
+        } else {
+            for g in &open {
+                text += &format_open(g);
+            }
+        }
+        let entries: Vec<OpenEntry<'_>> = open.into_iter().map(open_entry).collect();
+        value["open"] = json!(entries);
+    }
+    Done::new(value, text)
+}
+
+/// `hgl-ai notifier wakes`: each day's wakes by row, the latest day first,
+/// optionally filtered and with currently open wake groups (`--open`).
+pub async fn show(hub: &dyn Hub, query: &Query) -> hub::Result<Done> {
+    let (record, _) = load(hub).await?;
+    Ok(render(&record, query))
 }
 
 #[cfg(test)]
@@ -1264,5 +1492,382 @@ mod tests {
         assert!((1..10).contains(&record.days.len()));
         assert_eq!(record.days.last_key_value().unwrap().1, &today);
         assert!(!record.days.contains_key("20261201"));
+    }
+
+    #[test]
+    fn wakes_parse_accepts_valid_flags_and_rejects_invalid() {
+        assert_eq!(parse(&[]).unwrap(), Query::default());
+        assert_eq!(
+            parse(&["--open"]).unwrap(),
+            Query {
+                open: true,
+                ..Query::default()
+            }
+        );
+        assert_eq!(
+            parse(&["--day", "20240229", "--open"]).unwrap(),
+            Query {
+                open: true,
+                day: Some("20240229".into()),
+                ..Query::default()
+            }
+        );
+        let raw = "--open --days 3 --event evt.deploy. --stage instead";
+        let args: Vec<&str> = raw.split_whitespace().collect();
+        assert_eq!(
+            parse(&args).unwrap(),
+            Query {
+                open: true,
+                day: None,
+                days: Some(3),
+                event: Some("evt.deploy.".into()),
+                stage: Some(Stage::Instead),
+            }
+        );
+        let count = parse(&["--stage", "count"]).unwrap();
+        assert_eq!(count.stage, Some(Stage::Count));
+        let beside = parse(&["--stage", "beside"]).unwrap();
+        assert_eq!(beside.stage, Some(Stage::Beside));
+        for bad in [
+            &["--unknown"][..],
+            &["extra"],
+            &["--day=20261218"],
+            &["--day"],
+            &["--days"],
+            &["--event"],
+            &["--stage"],
+            &["--open", "--open"],
+            &["--day", "20261218", "--day", "20261219"],
+            &["--days", "1", "--days", "2"],
+            &["--event", "evt.a", "--event", "evt.b"],
+            &["--stage", "count", "--stage", "beside"],
+            &["--day", "20261218", "--days", "1"],
+            &["--day", "2026-12-18"],
+            &["--day", "2026121"],
+            &["--day", "202612180"],
+            &["--day", "20261301"],
+            &["--day", "20260229"],
+            &["--day", "20260010"],
+            &["--day", "abcdefgh"],
+            &["--days", "0"],
+            &["--days", "-1"],
+            &["--days", "+1"],
+            &["--days", "abc"],
+            &["--days", ""],
+            &["--event", ""],
+            &["--event", "   "],
+            &["--stage", "later"],
+            &["--stage", "COUNT"],
+            &["--stage", ""],
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert!(err.is::<Usage>(), "{bad:?}: {err}");
+        }
+    }
+
+    fn sample_record() -> Record {
+        serde_json::from_value(json!({
+            "days": {
+                "20261216": [
+                    { "event": "evt.builder.fault", "stage": "count",
+                      "wakes": 1, "events": 2, "notes": 0 }
+                ],
+                "20261217": [
+                    { "event": "evt.deploy.rolled_back", "stage": "beside",
+                      "wakes": 2, "events": 3, "notes": 2 },
+                    { "event": "evt.builder.fault", "stage": "instead",
+                      "wakes": 1, "events": 1, "notes": 1 }
+                ],
+                "20261218": [
+                    { "event": "evt.deploy.rolled_back", "stage": "instead",
+                      "wakes": 1, "events": 2, "notes": 1 },
+                    { "event": "evt.deploy.failed", "stage": "count",
+                      "wakes": 3, "events": 4, "notes": 0 }
+                ]
+            },
+            "open": [
+                {
+                    "row": { "event": "evt.deploy.failed" },
+                    "stage": "count",
+                    "subject": "unit-a",
+                    "first": { "kind": "evt.deploy.failed", "id": "e0",
+                               "title": "t", "link": "l" },
+                    "more": 0,
+                    "at": "20261218T000000Z",
+                    "until": "20261218T000500Z",
+                    "note": "n-a",
+                    "post": "none"
+                },
+                {
+                    "row": { "event": "evt.deploy.rolled_back" },
+                    "stage": "beside",
+                    "subject": "unit-b",
+                    "first": { "kind": "evt.deploy.rolled_back", "id": "e1",
+                               "title": "t", "link": "l" },
+                    "more": 2,
+                    "at": "20261218T000100Z",
+                    "until": "20261218T000600Z",
+                    "note": "n-b",
+                    "post": "waits"
+                },
+                {
+                    "row": { "event": "evt.deploy.rolled_back" },
+                    "stage": "instead",
+                    "subject": "unit-c",
+                    "first": { "kind": "evt.deploy.rolled_back", "id": "e2",
+                               "title": "t", "link": "l" },
+                    "more": 1,
+                    "at": "20261218T000200Z",
+                    "until": "20261218T001200Z",
+                    "due": "20261218T000500Z",
+                    "note": "wake-instead-c",
+                    "post": "waits",
+                    "hold": "20261218T000800Z",
+                    "held": ["e2", "e3"]
+                },
+                {
+                    "row": { "event": "evt.builder.fault" },
+                    "stage": "instead",
+                    "subject": "step-d",
+                    "first": { "kind": "evt.builder.fault", "id": "e4",
+                               "title": "t", "link": "l" },
+                    "more": 0,
+                    "at": "20261218T000300Z",
+                    "until": "20261218T000800Z",
+                    "due": "20261218T000800Z",
+                    "note": "wake-instead-d",
+                    "post": "sent",
+                    "hold": "20261218T001300Z",
+                    "held": ["e4"]
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn wakes_show_filters_counted_days_and_open_groups() {
+        let (bus, _clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = bus.connect("notifier");
+
+        let empty = show(&hub, &Query::default()).await.unwrap();
+        assert_eq!(empty.text, "no wake is counted yet\n");
+        assert_eq!(empty.value, json!({ "days": [] }));
+        assert_eq!(empty.value.get("open"), None);
+
+        let query = parse(&["--open"]).unwrap();
+        let empty_open = show(&hub, &query).await.unwrap();
+        assert_eq!(empty_open.text, "no wake is counted yet\nopen\n  none\n");
+        assert_eq!(empty_open.value, json!({ "days": [], "open": [] }));
+
+        let record = to_value(sample_record()).unwrap();
+        hub.doc_create(RECORD, record).await.unwrap();
+
+        let day_list = |done: &Done| -> Vec<&str> {
+            done.value["days"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["day"].as_str().unwrap())
+                .collect()
+        };
+        let row_count = |done: &Done, i: usize| -> usize {
+            done.value["days"][i]["rows"].as_array().unwrap().len()
+        };
+
+        let all = show(&hub, &Query::default()).await.unwrap();
+        assert_eq!(day_list(&all), ["20261218", "20261217", "20261216"]);
+        assert_eq!(all.value.get("open"), None);
+        assert!(all.text.starts_with("20261218\n"));
+        assert!(!all.text.contains("open\n"));
+
+        let query = parse(&["--day", "20261217"]).unwrap();
+        let one = show(&hub, &query).await.unwrap();
+        assert_eq!(day_list(&one), ["20261217"]);
+        assert_eq!(row_count(&one, 0), 2);
+
+        let query = parse(&["--day", "20261201"]).unwrap();
+        let miss = show(&hub, &query).await.unwrap();
+        assert_eq!(miss.text, "no matching wakes\n");
+        assert_eq!(miss.value, json!({ "days": [] }));
+
+        let query = parse(&["--days", "2"]).unwrap();
+        let recent = show(&hub, &query).await.unwrap();
+        assert_eq!(day_list(&recent), ["20261218", "20261217"]);
+
+        let query = parse(&["--days", "1", "--event", "evt.builder."]).unwrap();
+        let builder_one = show(&hub, &query).await.unwrap();
+        assert_eq!(day_list(&builder_one), ["20261217"]);
+        let event = &builder_one.value["days"][0]["rows"][0]["event"];
+        assert_eq!(event, "evt.builder.fault");
+
+        let query = parse(&["--event", "evt.deploy."]).unwrap();
+        let deploy = show(&hub, &query).await.unwrap();
+        assert_eq!(day_list(&deploy), ["20261218", "20261217"]);
+        assert_eq!(row_count(&deploy, 0), 2);
+        assert_eq!(row_count(&deploy, 1), 1);
+
+        let query = parse(&["--stage", "instead"]).unwrap();
+        let instead = show(&hub, &query).await.unwrap();
+        assert_eq!(day_list(&instead), ["20261218", "20261217"]);
+        for day in instead.value["days"].as_array().unwrap() {
+            for row in day["rows"].as_array().unwrap() {
+                assert_eq!(row["stage"], "instead");
+            }
+        }
+
+        let query = parse(&["--open"]).unwrap();
+        let with_open = show(&hub, &query).await.unwrap();
+        let open = with_open.value["open"].as_array().unwrap();
+        assert_eq!(open.len(), 4);
+        assert_eq!(
+            open[0],
+            json!({
+                "subject": "unit-a",
+                "event": "evt.deploy.failed",
+                "stage": "count",
+                "events": 1,
+                "post": "none",
+                "at": "20261218T000000Z",
+                "until": "20261218T000500Z",
+                "note": "n-a"
+            })
+        );
+        assert_eq!(
+            open[1],
+            json!({
+                "subject": "unit-b",
+                "event": "evt.deploy.rolled_back",
+                "stage": "beside",
+                "events": 3,
+                "post": "waits",
+                "at": "20261218T000100Z",
+                "until": "20261218T000600Z",
+                "due": "20261218T000600Z",
+                "note": "n-b"
+            })
+        );
+        assert_eq!(
+            open[2],
+            json!({
+                "subject": "unit-c",
+                "event": "evt.deploy.rolled_back",
+                "stage": "instead",
+                "events": 2,
+                "post": "waits",
+                "at": "20261218T000200Z",
+                "until": "20261218T001200Z",
+                "due": "20261218T000500Z",
+                "hold": "20261218T000800Z",
+                "held": 2,
+                "note": "wake-instead-c"
+            })
+        );
+        assert_eq!(
+            open[3],
+            json!({
+                "subject": "step-d",
+                "event": "evt.builder.fault",
+                "stage": "instead",
+                "events": 1,
+                "post": "sent",
+                "at": "20261218T000300Z",
+                "until": "20261218T000800Z",
+                "hold": "20261218T001300Z",
+                "held": 1,
+                "note": "wake-instead-d"
+            })
+        );
+        let expected_open = [
+            "open",
+            "  unit-a: evt.deploy.failed (count), 1 event, post none, \
+             since 20261218T000000Z, until 20261218T000500Z",
+            "  unit-b: evt.deploy.rolled_back (beside), 3 events, post waits, \
+             since 20261218T000100Z, until 20261218T000600Z",
+            "  unit-c: evt.deploy.rolled_back (instead), 2 events, post waits, \
+             since 20261218T000200Z, due 20261218T000500Z, until 20261218T001200Z, \
+             hold until 20261218T000800Z (2 held)",
+            "  step-d: evt.builder.fault (instead), 1 event, post sent, \
+             since 20261218T000300Z, until 20261218T000800Z, \
+             hold until 20261218T001300Z (1 held)",
+            "",
+        ]
+        .join("\n");
+        let text = &with_open.text;
+        assert!(text.ends_with(&expected_open), "{text}");
+
+        let raw = "--open --event evt.deploy. --stage instead";
+        let args: Vec<&str> = raw.split_whitespace().collect();
+        let query = parse(&args).unwrap();
+        let filtered = show(&hub, &query).await.unwrap();
+        assert_eq!(day_list(&filtered), ["20261218"]);
+        assert_eq!(row_count(&filtered, 0), 1);
+        let open = filtered.value["open"].as_array().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0]["subject"], "unit-c");
+
+        let query = parse(&["--open", "--event", "evt.none"]).unwrap();
+        let none = show(&hub, &query).await.unwrap();
+        assert_eq!(none.text, "no matching wakes\nopen\n  none\n");
+        assert_eq!(none.value, json!({ "days": [], "open": [] }));
+    }
+
+    #[test]
+    fn wakes_command_prints_json_and_rejects_bad_flags() {
+        use hgl_ai_kit::command::{Command, Ctx, EXIT_OK, EXIT_USAGE, run};
+
+        struct WakesCmd(Record);
+
+        impl Command for WakesCmd {
+            fn unit(&self) -> &str {
+                "notifier"
+            }
+
+            fn version(&self) -> &str {
+                "0.1.0"
+            }
+
+            fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
+                if ctx.request.is_some() {
+                    return Err(Usage("wakes takes no --request".into()).into());
+                }
+                let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+                let args = args.strip_prefix(&["wakes"]).unwrap_or(&args);
+                let query = parse(args)?;
+                Ok(render(&self.0, &query))
+            }
+        }
+
+        let cmd = WakesCmd(sample_record());
+        let call = |args: &[&str], stdin: &str| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(&cmd, &args, &mut stdin.as_bytes(), &mut out, &mut err);
+            let out = String::from_utf8(out).unwrap();
+            let err = String::from_utf8(err).unwrap();
+            (code, out, err)
+        };
+
+        let (code, out, err) = call(&["wakes", "--json", "--day", "20261218"], "");
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["days"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["days"][0]["day"], "20261218");
+        assert_eq!(parsed.get("open"), None);
+
+        let args = ["wakes", "--json", "--open", "--stage", "instead"];
+        let (code, out, err) = call(&args, "");
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["days"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["open"].as_array().unwrap().len(), 2);
+
+        let (code, out, err) = call(&["wakes", "--request", "-"], "{}");
+        assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
+        assert!(err.contains("wakes takes no --request"), "{err}");
+
+        let (code, out, err) = call(&["wakes", "--json", "--day", "bad"], "");
+        assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
+        assert!(err.contains("--day \"bad\""), "{err}");
     }
 }

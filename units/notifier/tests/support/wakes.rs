@@ -97,7 +97,8 @@ async fn the_stage_count_starts_nothing() {
     assert_eq!(fleet.counted("20261218", 0).await, [3, 5, 0]);
     let line = "evt.deploy.rolled_back (count): 3 today, 3 in 7 days";
     assert_eq!(fleet.check("wakes").await, (Level::Ok, line.into()));
-    let done = wake::show(&fleet.notifier()).await.unwrap();
+    let query = wake::Query::default();
+    let done = wake::show(&fleet.notifier(), &query).await.unwrap();
     assert_eq!(
         done.text,
         "20261218\n  evt.deploy.rolled_back (count): 3 wakes of 5 events, 0 notes sent\n"
@@ -544,4 +545,37 @@ async fn without_a_deputy_or_with_a_bad_row_the_owner_has_the_event_as_ever() {
         assert!(detail.starts_with(why), "{detail}");
         assert!(notes_of(&fleet.bus).is_empty());
     }
+}
+
+#[tokio::test]
+async fn wakes_show_reads_open_and_filtered_groups_from_hub() {
+    let rows = json!([
+        { "event": BACK, "stage": "beside", "per_day": 10 },
+        { "event": "evt.coordinator.decision", "stage": "count" },
+    ]);
+    let mut fleet = Fleet::waking(rows, 5).await;
+    let mut up = fleet.start().await;
+    fleet.rolled_back("e1", "bridge").await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "e1").await, Handled::Done);
+    fleet.rolled_back("e2", "bridge").await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "e2").await, Handled::Done);
+    fleet.decision("d1", "alert", "queue").await;
+    assert_eq!(handled(&mut up, "d1").await, Handled::Done);
+
+    let raw = "--open --event evt.deploy. --stage beside";
+    let args: Vec<&str> = raw.split_whitespace().collect();
+    let query = wake::parse(&args).unwrap();
+    let done = wake::show(&fleet.notifier(), &query).await.unwrap();
+    assert_eq!(done.value["days"][0]["day"], "20261218");
+    let rows = done.value["days"][0]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let open = done.value["open"].as_array().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0]["subject"], "unit bridge");
+    assert_eq!(open[0]["events"], 2);
+    assert_eq!(open[0]["post"], "waits");
+    let text = &done.text;
+    assert!(text.contains("open\n  unit bridge: "), "{text}");
 }

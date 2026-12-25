@@ -110,18 +110,24 @@ impl command::Command for Notifier {
             }
             ["override"] => return Ok(way::list()),
             ["override", rest @ ..] => Some(way::parse(rest)?),
-            ["wakes"] => {
+            ["wakes", ..] if ctx.request.is_some() => {
+                return Err(command::Usage("wakes takes no --request".into()).into());
+            }
+            ["wakes", rest @ ..] => {
+                let query = wake::parse(rest)?;
                 return tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
                     .block_on(async {
                         let hub = command::hub(ctx, || reader(ctx)).await?;
-                        Ok(wake::show(hub.as_ref()).await?)
+                        Ok(wake::show(hub.as_ref(), &query).await?)
                     });
             }
             [] | ["serve"] => None,
             _ => {
-                let text = "usage: hgl-ai notifier serve | health | wakes | override";
+                let text = "usage: hgl-ai notifier serve | health | wakes [OPTIONS] | override\n\
+                            wakes options: [--open] [--day YYYYMMDD | --days N] [--event PREFIX] \
+                            [--stage count|beside|instead]";
                 return Err(command::Usage(text.into()).into());
             }
         };
@@ -155,4 +161,38 @@ impl command::Command for Notifier {
 
 fn main() -> std::process::ExitCode {
     command::main(&Notifier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(args: &[&str], stdin: &str) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let mut input = stdin.as_bytes();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = command::run(&Notifier, &args, &mut input, &mut out, &mut err);
+        let out = String::from_utf8(out).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        (code, out, err)
+    }
+
+    #[test]
+    fn wakes_rejects_request_and_bad_flags_before_hub() {
+        let usage = command::EXIT_USAGE;
+        let (code, out, err) = call(&["wakes", "--request", "-"], "{}");
+        assert_eq!((code, out.as_str()), (usage, ""));
+        assert!(err.contains("wakes takes no --request"), "{err}");
+
+        for bad in [
+            &["wakes", "--unknown"][..],
+            &["wakes", "--day", "20261218", "--days", "2"],
+            &["notifier", "wakes", "--stage", "bad"],
+            &["wakes", "--json", "--day", "bad"],
+        ] {
+            let (code, out, err) = call(bad, "");
+            assert_eq!((code, out.as_str()), (usage, ""), "{bad:?}");
+            assert!(err.contains("usage: hgl-ai notifier wakes"), "{err}");
+        }
+    }
 }

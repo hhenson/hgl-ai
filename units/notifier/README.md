@@ -126,10 +126,12 @@ line of its message as the title.
      oldest day first. The limit of a day then counts the notes of all of them.
   3. The oldest days are dropped.
   4. Last, gatherings end whose note is out and whose events wait for its answer.
-- `hgl-ai notifier wakes` shows each day by row, for `keep_days`. The health check `wakes`
-  shows today and seven days. A row at another stage is counted as another row. Where rows
-  were counted together, health warns and shows their sum on a line of its own, a row's own
-  counts as "at least", and its notes as the limit counts them.
+- `hgl-ai notifier wakes [--open] [--day YYYYMMDD | --days N] [--event PREFIX] [--stage count|beside|instead]`
+  shows each day by row, for `keep_days`, filtered by day, count of recent days, event prefix or
+  stage, and with `--open` includes currently open wake groups from `doc.notifier.wakes`. The
+  health check `wakes` shows today and seven days. A row at another stage is counted as another
+  row. Where rows were counted together, health warns and shows their sum on a line of its own,
+  a row's own counts as "at least", and its notes as the limit counts them.
 
 ### An event that waits
 
