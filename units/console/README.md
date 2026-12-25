@@ -30,8 +30,10 @@ a search of the threads, which changes nothing.
     against the usual one where that is stated. Then those that wait, with the reason.
   - The queue in its order, and what landed that day by project.
   - Each account in short: its longest window, with a mark at the use that lasts until the
-    reset at an even pace, the other windows, how many workers of open tasks are bound to
-    it, and whether it is spent or is forecast to be.
+    reset at an even pace, the other windows, whether the coordinator gives it work now and
+    why not (`doc.coordinator.accounts`, with its end time and reason where stated), whether
+    it is spent or is forecast to be, and how many workers count against its limit (or, without
+    `doc.coordinator.accounts`, how many workers of open tasks are bound to it).
   - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use, with a bar for
     each volume that the bridge names (`now.volumes`), else one for the work root's. The hub's
     machine has the hub's store too (`hub_store`): used, limit, and the level as the bridge
@@ -79,8 +81,10 @@ a search of the threads, which changes nothing.
   record that would say so. A machine that states no `hub_store` has none shown.
 - **How you work**, `#ways`: the owner's ways of working (below).
 - **The deputy**, `#deputy`: what it may do and what it costs (below).
-- **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
-  and when it is forecast to be spent.
+- **Accounts**, `#accounts`: for each account (including one in `doc.coordinator.accounts`
+  with no usage reading yet), whether the coordinator gives it work now, why not and until
+  when, its workers against any limit, each window with how much is used, when it resets and
+  when it is forecast to be spent, and each offered model's eligibility and rules stop limits.
 
 It derives nothing. A row is put in a group by its own fields and in the queue in the order
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
@@ -109,9 +113,6 @@ Missing in the documents, asked for on hgl-ai#3825:
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.
-
-Not shown yet: whether the coordinator gives an account work now, and why not (hgl-ai#3904).
-`doc.coordinator.accounts` has it, and the page takes only the lost sign-ins from it.
 
 ## The threads
 
