@@ -34,7 +34,7 @@ impl Fixture {
     }
 
     /// Run `req`, where `first` answers what the turn asks before its run.
-    fn told(
+    fn run_told(
         &self,
         req: &Value,
         args: &[&str],
@@ -50,7 +50,7 @@ impl Fixture {
 
     /// The same for a bound turn, with the rules' `context`.
     fn placed(&self, req: &Value, context: &Value) -> (Value, String) {
-        self.told(req, &ARGS, |bridge| {
+        self.run_told(req, &ARGS, |bridge| {
             rules(bridge, context);
             assert!(serve(bridge, accept).is_some());
         })
@@ -70,7 +70,7 @@ impl Fixture {
     }
 
     /// How often `verb` asked the forge for `repo` since [`Fixture::watch_git`].
-    fn asks(&self, verb: &str, repo: &str) -> usize {
+    fn lookups(&self, verb: &str, repo: &str) -> usize {
         let at = format!("/layers/{repo} ");
         let text = self.text("gits");
         let asked = |l: &&str| l.starts_with(verb) && l.contains(&at);
@@ -96,7 +96,7 @@ fn starts(f: &Fixture, role: &str, mut req: Value) {
     req.as_object_mut().unwrap().remove("layers");
     let context = places(role);
     let (r, prompt) = if role == "triage" {
-        f.told(&req, &PLAIN, |bridge| rules(bridge, &context))
+        f.run_told(&req, &PLAIN, |bridge| rules(bridge, &context))
     } else {
         f.placed(&req, &context)
     };
@@ -146,7 +146,7 @@ fn a_closing_turn_has_the_layer_that_it_proposes_a_change_to() {
     let [wrapper, project] = f.layered();
     let mut req = distil::landed();
     req.as_object_mut().unwrap().remove("layers");
-    let (r, prompt) = f.told(&req, &ARGS, |bridge| {
+    let (r, prompt) = f.run_told(&req, &ARGS, |bridge| {
         let context = places("architect");
         for (doc, value) in [
             ("doc.rules.rules", json!({ "context": context })),
@@ -189,7 +189,10 @@ fn a_landing_that_leaves_the_layers_alone_changes_no_byte_of_them() {
     let (first, before) = f.placed(&req, &context);
     // One look at each repository, though the wrapper has two of the layers.
     for repo in ["wrapper", "demo"] {
-        assert_eq!((f.asks("fetch", repo), f.asks("ls-remote", repo)), (1, 0));
+        assert_eq!(
+            (f.lookups("fetch", repo), f.lookups("ls-remote", repo)),
+            (1, 0)
+        );
     }
     for repo in ["wrapper", "demo"] {
         f.lands(repo, "other", "Not a layer.");
@@ -239,7 +242,10 @@ fn a_session_that_goes_on_is_told_what_changed_and_nothing_else() {
     assert!(prompt.starts_with("You are seat"), "{prompt}");
     assert_eq!(r["layers"], req["layers"]);
     for repo in ["wrapper", "demo"] {
-        assert_eq!((f.asks("fetch", repo), f.asks("ls-remote", repo)), (0, 1));
+        assert_eq!(
+            (f.lookups("fetch", repo), f.lookups("ls-remote", repo)),
+            (0, 1)
+        );
     }
 
     // The new text is shorter than its change. The project's repository is away.
@@ -287,7 +293,7 @@ fn a_session_whose_versions_the_request_does_not_give_is_told_nothing() {
     let mut req = assign();
     req["binding"]["session"] = json!("continued");
     req.as_object_mut().unwrap().remove("layers");
-    let (r, prompt) = f.told(&req, &ARGS, |bridge| {
+    let (r, prompt) = f.run_told(&req, &ARGS, |bridge| {
         assert!(serve(bridge, accept).is_some());
     });
     assert!(prompt.starts_with("You are seat"), "{prompt}");
@@ -300,7 +306,7 @@ fn a_worker_whose_rules_cannot_be_read_still_runs() {
     let [_, project] = f.layered();
     let mut req = assign();
     req.as_object_mut().unwrap().remove("layers");
-    let (r, prompt) = f.told(&req, &ARGS, |bridge| {
+    let (r, prompt) = f.run_told(&req, &ARGS, |bridge| {
         Taken::next(bridge).answer(&json!({"error":"denied"}).to_string());
         assert!(serve(bridge, accept).is_some());
     });
