@@ -37,6 +37,13 @@ impl Console {
     }
 }
 
+/// What the program does with the hub.
+enum Task {
+    Serve,
+    Override(way::Order),
+    Sessions(signin::sessions::Ask),
+}
+
 /// `passkeys` lists the devices that can sign in, `passkeys remove ID` takes one off. It
 /// needs no hub, and the service that runs no restart. It runs as the service's login, or
 /// as root, with the service's host file.
@@ -83,27 +90,31 @@ impl command::Command for Console {
         let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
         let args = args.strip_prefix(&["console"]).unwrap_or(&args);
         // A way out is read whole before the hub is reached, and its list needs no hub.
-        let order = match args {
-            [word @ ("override" | "passkeys"), ..] if ctx.request.is_some() => {
+        let task = match args {
+            [word @ ("override" | "passkeys" | "sessions"), ..] if ctx.request.is_some() => {
                 return Err(command::Usage(format!("{word} takes no --request")).into());
             }
             ["passkeys", rest @ ..] => {
                 return passkeys(&Live::below(&self.top, ctx.host_file()?), rest);
             }
             ["override"] => return Ok(way::list()),
-            ["override", rest @ ..] => Some(way::parse(rest)?),
-            [] | ["serve"] => None,
+            ["override", rest @ ..] => Task::Override(way::parse(rest)?),
+            ["sessions", rest @ ..] => Task::Sessions(signin::sessions::parse(rest)?),
+            [] | ["serve"] => Task::Serve,
             _ => {
-                let text = "usage: hgl-ai console serve | health | passkeys | override";
+                let text = "usage: hgl-ai console serve | health | passkeys [remove ID] \
+                    | sessions [--all] | sessions revoke ID | override";
                 return Err(command::Usage(text.into()).into());
             }
         };
         let path = ctx.host_file()?;
         // The hub takes an override from the operator alone, so it goes with the caller's
-        // own `[hub]`; the service has `[console.hub]`.
-        let cfg: settings::HubSettings = match order {
-            Some(_) => settings::load_from(&path, "hub")?,
-            None => settings::load_from::<Settings>(&path, "console")?.hub,
+        // own `[hub]`. The service has `[console.hub]`, and the sessions are its documents.
+        let cfg: settings::HubSettings = match task {
+            Task::Override(_) => settings::load_from(&path, "hub")?,
+            Task::Serve | Task::Sessions(_) => {
+                settings::load_from::<Settings>(&path, "console")?.hub
+            }
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -111,10 +122,12 @@ impl command::Command for Console {
             .block_on(async {
                 let hub =
                     NatsHub::connect(&cfg.url, &cfg.credential_path()?, Arc::new(UtcClock)).await?;
-                if let Some(order) = order {
-                    return order.send(&hub).await;
-                }
                 let live = Arc::new(Live::below(&self.top, path));
+                match task {
+                    Task::Override(order) => return order.send(&hub).await,
+                    Task::Sessions(ask) => return ask.run(&hub, &live).await,
+                    Task::Serve => {}
+                }
                 let port = (live.now().port).context("set port in [console] of the host file")?;
                 let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
                 let listener = tokio::net::TcpListener::bind(listen)
@@ -132,5 +145,31 @@ impl command::Command for Console {
                 }
                 Ok(command::Done::new(serde_json::Value::Null, ""))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::command::{Command as _, Ctx, Usage};
+
+    #[test]
+    fn sessions_are_refused_before_the_host_file_is_read() {
+        let refused = |args: &[&str], request| {
+            let ctx = Ctx {
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+                request,
+                ..Ctx::default()
+            };
+            let e = Console::from_root().run(&ctx).unwrap_err();
+            assert!(e.is::<Usage>(), "{args:?}: {e}");
+            e.to_string()
+        };
+        let id = "a".repeat(64);
+        let request = Some(serde_json::json!({}));
+        let said = refused(&["sessions", "revoke", &id], request);
+        assert_eq!(said, "sessions takes no --request");
+        refused(&["console", "sessions", "revoke", ""], None);
+        assert!(refused(&["unknown"], None).contains("sessions revoke ID"));
     }
 }

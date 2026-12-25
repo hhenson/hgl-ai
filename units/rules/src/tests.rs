@@ -5,6 +5,7 @@ mod fault;
 #[path = "../tests/support/inputs.rs"]
 mod inputs;
 mod lifecycle;
+mod log;
 mod relay;
 mod repos;
 mod review;
