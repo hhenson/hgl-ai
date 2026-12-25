@@ -18,7 +18,7 @@ fn asked(args: &[&str]) -> Result<Asked> {
 
 fn body(args: &[&str]) -> Result<Value> {
     let asked = asked(&[&["find"], args].concat())?;
-    assert_eq!((asked.kind, asked.v), (FIND, 1));
+    assert_eq!((asked.kind, asked.v), (FIND, 2));
     Ok(asked.body)
 }
 
@@ -48,6 +48,94 @@ fn the_arguments_become_the_request() {
     assert_eq!(body(&args).unwrap(), expected);
     let stamp = body(&["x", "--from", "20261222T090000Z"]).unwrap();
     assert_eq!(stamp["from"], "20261222T090000Z");
+    let labels = [
+        "x",
+        "--closed",
+        "--label",
+        "a",
+        "--label",
+        "b",
+        "--without",
+        "c",
+    ];
+    assert_eq!(
+        body(&labels).unwrap(),
+        json!({"words":"x","state":"closed","labels":["a","b"],"without_labels":["c"]})
+    );
+}
+
+#[test]
+fn a_wrong_host_file_is_told_except_in_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let read = |text: &str, turn: bool| {
+        std::fs::write(&file, text).unwrap();
+        let mut ctx = Ctx {
+            host_file: Some(file.clone()),
+            ..Ctx::default()
+        };
+        if turn {
+            ctx.env.insert(RELAY_ENV.into(), "127.0.0.1:1".into());
+        }
+        Caller::read(&ctx).map(|c| (c.find.answer_wait_s, c.write.limit_s))
+    };
+    // The file of a machine without the adaptor, and one of the adaptor's own.
+    assert_eq!(read("", false).unwrap(), (30, 300));
+    let own = "[forge]\nurl = \"x\"\n[forge.find]\nanswer_wait_s = 7\n[forge.write]\nlimit_s = 8\n";
+    for turn in [false, true] {
+        assert_eq!(read(own, turn).unwrap(), (7, 8));
+    }
+    for wrong in [
+        "[forge.find]\nanswer_wait_s = 0\n",
+        "[forge.write]\nlimit_s = 0\n",
+        "[forge.find]\nanswer_wait = 7\n",
+        "[forge.wirte]\nlimit_s = 7\n",
+        "[forge",
+    ] {
+        assert!(read(wrong, false).is_err(), "{wrong}");
+        assert_eq!(read(wrong, true).unwrap(), (30, 300), "{wrong}");
+    }
+}
+
+#[test]
+fn the_keys_of_the_table_are_those_of_the_adaptor() {
+    let refused = toml::from_str::<crate::adaptor::Settings>("nope = 1").err();
+    let refused = refused.unwrap().message().to_owned();
+    // "unknown field `nope`, expected one of `hub`, `url`, ..."
+    let named: Vec<_> = refused.split('`').skip(1).step_by(2).collect();
+    assert_eq!(named[0], "nope", "{refused}");
+    assert_eq!(named[1..], KEYS);
+}
+
+/// What a search by a label says where the answer has this row.
+async fn searched(row: Value) -> Result<Done> {
+    let (bus, _) = MemoryHub::scripted();
+    bus.only(FIND, &["operator"]);
+    let forge = bus.connect("forge");
+    let mut requests = forge.requests("forge").await.unwrap();
+    let operator = bus.connect("operator");
+    let asked = asked(&["find", "x", "--label", "a"]).unwrap();
+    let caller = Caller::default();
+    let mut err = std::io::sink();
+    let served = async {
+        let given = requests.next().await.unwrap().unwrap();
+        let msg = given.message.clone().unwrap();
+        let reply = Reply::value(json!({"issues":[row],"as_of":"20261223T165900Z"}));
+        forge.answer(&msg, reply.body(&msg.env.id)).await.unwrap();
+    };
+    let (done, ()) = tokio::join!(ask(&operator, asked, &caller, &mut err), served);
+    done
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_was_not_filtered_by_label_is_not_shown_as_one() {
+    let mut row = json!({"repo":"demo","issue":12,"title":"T","state":"open",
+        "updated_at":"20261223T160500Z"});
+    let error = searched(row.clone()).await.unwrap_err().to_string();
+    assert!(error.contains("not filtered"), "{error}");
+    row["labels"] = json!(["a"]);
+    let done = searched(row).await.unwrap();
+    assert!(done.text.contains("demo#12  open  T  [a]"), "{}", done.text);
 }
 
 #[test]
@@ -61,7 +149,8 @@ fn wrong_arguments_are_a_usage_error() {
         &["x", "--limit", "many"],
         &["x", "--open", "--open"],
         &["x", "--repo", "owner/demo"],
-        &["x", "--closed"],
+        &["x", "--open", "--closed"],
+        &["x", "--label", ""],
     ] {
         assert!(body(args).unwrap_err().is::<Usage>(), "{args:?}");
     }

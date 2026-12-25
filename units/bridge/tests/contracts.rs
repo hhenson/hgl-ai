@@ -331,13 +331,49 @@ fn demo() -> kit::About {
 /// What the end of a turn says where the host could not start its command.
 const NOT_STARTED: &str = "the turn's command did not start";
 
+/// The failure reason where a turn ended because the host could not start its command.
+fn not_started(hub: &MemoryHub) -> Option<String> {
+    let stored = hub.stored().into_iter();
+    for turn in stored.filter(|s| s.subject == "evt.bridge.turn") {
+        let Ok(turn) = turn.decode() else {
+            continue;
+        };
+        if turn.body["phase"] == "failed"
+            && turn.body["ending"]["kind"] == "crashed"
+            && let Some(error) = turn.body["error"].as_str()
+            && error.starts_with(NOT_STARTED)
+        {
+            return Some(format!("turn {} did not start: {error}", turn.body["id"]));
+        }
+    }
+    None
+}
+
+/// The failure reason where a turn crashed with no command result (either the command did
+/// not start or it exited without giving a result).
+fn turn_crashed(hub: &MemoryHub) -> Option<String> {
+    not_started(hub).or_else(|| {
+        let stored = hub.stored().into_iter();
+        for turn in stored.filter(|s| s.subject == "evt.bridge.turn") {
+            let Ok(turn) = turn.decode() else {
+                continue;
+            };
+            if turn.body["phase"] == "failed"
+                && turn.body["ending"] == json!({"kind": "crashed"})
+                && turn.body.get("error").is_none()
+            {
+                return Some(format!("turn {} crashed with no result", turn.body["id"]));
+            }
+        }
+        None
+    })
+}
+
 /// Fail with the reason where a turn's command did not start: what a test waits for
 /// then does not come (hgl-ai#5183).
 fn all_started(hub: &MemoryHub) {
-    let stored = hub.stored().into_iter();
-    for turn in stored.filter(|s| s.subject == "evt.bridge.turn") {
-        let turn = String::from_utf8_lossy(&turn.bytes);
-        assert!(!turn.contains(NOT_STARTED), "{turn}");
+    if let Some(why) = not_started(hub) {
+        panic!("{why}");
     }
 }
 
@@ -470,14 +506,29 @@ impl H {
             .unwrap()
             .place
     }
-    async fn ack(&self, place: &Place) {
+    async fn until(&self, ready: impl Fn(&MemoryHub) -> bool) {
         self.p
             .hub
-            .until(|h| {
-                all_started(h);
-                h.events(place).contains(&Ev::Ack)
+            .until(|hub| {
+                all_started(hub);
+                ready(hub)
             })
             .await;
+    }
+    /// Take the next delivery from `stream`, failing at once if a turn crashes without a
+    /// result (such as when its command did not start).
+    async fn next_delivery(&self, stream: &mut kit::Deliveries) -> kit::Delivery {
+        use futures::StreamExt;
+        tokio::select! {
+            biased;
+            next = stream.next() => next.unwrap().unwrap(),
+            () = self.p.hub.until(|hub| turn_crashed(hub).is_some()) => {
+                panic!("{}", turn_crashed(&self.p.hub).unwrap());
+            }
+        }
+    }
+    async fn ack(&self, place: &Place) {
+        self.until(|h| h.events(place).contains(&Ev::Ack)).await;
     }
     async fn check_loop(&mut self, running: &mut Running) {
         let id = self
@@ -492,15 +543,12 @@ impl H {
         assert_eq!(self.p.reply(&id).unwrap().body["state"], "done");
     }
     async fn state(&self, state: &str, queued: Option<u64>) {
-        self.p
-            .hub
-            .until(|h| {
-                all_started(h);
-                messages(h, "evt.bridge.seat").last().is_some_and(|m| {
-                    m.body["state"] == state && queued.is_none_or(|q| m.body["held"]["queued"] == q)
-                })
+        self.until(|h| {
+            messages(h, "evt.bridge.seat").last().is_some_and(|m| {
+                m.body["state"] == state && queued.is_none_or(|q| m.body["held"]["queued"] == q)
             })
-            .await;
+        })
+        .await;
     }
     async fn record(&self) -> Value {
         self.p
@@ -591,7 +639,7 @@ async fn a_parts_addressed_note_needs_no_legacy_to() {
         "note.control.desk",
         serde_json::to_vec(&json!({"env":env,"body":body})).unwrap(),
     );
-    h.p.hub.until(|hub| !hub.events(&place).is_empty()).await;
+    h.until(|hub| !hub.events(&place).is_empty()).await;
     assert!(h.p.hub.events(&place).contains(&Ev::Ack));
     let runs = h.roles.runs();
     assert_eq!(runs.len(), 1);
@@ -1124,8 +1172,7 @@ async fn restart_fails_an_admitted_turn_once_without_another_command() {
     h.roles.answer("assign.json").unwrap();
     let running = h.start().await;
     let place = h.send("admitted").await;
-    h.p.hub
-        .until(|hub| !messages(hub, "req.builder.run").is_empty())
+    h.until(|hub| !messages(hub, "req.builder.run").is_empty())
         .await;
     let end_id = h.record().await["turn"]["end_id"].clone();
     assert!(h.p.hub.events(&place).is_empty());
@@ -1246,6 +1293,77 @@ async fn a_wait_for_a_turn_whose_command_does_not_start_fails_with_the_reason() 
     h.ack(&place).await;
 }
 
+/// `all_started` checks the decoded failed phase, crashed ending and error prefix,
+/// so a summary or unrelated failure quoting the phrase does not trip it.
+#[tokio::test(start_paused = true)]
+async fn all_started_ignores_a_quoted_phrase_and_other_endings() {
+    let h = H::new(json!([])).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let seat = json!({"kind":"control","name":"desk"});
+    let base = |phase: &str, outcome: &str| {
+        json!({"phase":phase,"id":"20261219T120000Z-host-a-desk-1","host":PLAYED_HOST,
+            "seat":seat,"started_at":"20261219T120000Z","ended_at":"20261219T120000Z",
+            "duration_ms":0,"notes":[{"id":"one"}],"family":"gpt","can_write":false,
+            "outcome":outcome})
+    };
+    let mut clean = base("ended", "clean");
+    clean["summary"] = json!(format!("explained `{NOT_STARTED}` in docs"));
+    bridge
+        .publish(Draft::new("evt.bridge.turn", clean).v(3).id("t-clean"))
+        .await
+        .unwrap();
+    let mut refused = base("failed", "failed");
+    refused["ending"] = json!({"kind":"refused","why":NOT_STARTED});
+    refused["error"] = json!(NOT_STARTED);
+    bridge
+        .publish(Draft::new("evt.bridge.turn", refused).v(3).id("t-refused"))
+        .await
+        .unwrap();
+    let mut unrelated = base("failed", "failed");
+    unrelated["ending"] = json!({"kind":"crashed"});
+    unrelated["error"] = json!(format!("unrelated: {NOT_STARTED}"));
+    bridge
+        .publish(Draft::new("evt.bridge.turn", unrelated).v(3).id("t-other"))
+        .await
+        .unwrap();
+    all_started(&h.p.hub);
+    let mut crashed = base("failed", "failed");
+    crashed["ending"] = json!({"kind":"crashed"});
+    crashed["error"] = json!(format!("{NOT_STARTED} (spawn): permission denied"));
+    bridge
+        .publish(Draft::new("evt.bridge.turn", crashed).v(3).id("t-spawn"))
+        .await
+        .unwrap();
+    assert!(not_started(&h.p.hub).is_some());
+}
+
+/// Waiting for a turn's request on the hub fails at once when its command cannot start.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn waiting_for_a_turns_request_fails_when_the_command_does_not_start() {
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("absent");
+    let _running = h.start().await;
+    h.send("first").await;
+    h.until(|hub| !messages(hub, "req.builder.run").is_empty())
+        .await;
+}
+
+/// Waiting on a service's request stream fails at once when the turn's command cannot start.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn a_request_wait_fails_when_a_turns_command_does_not_start() {
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("absent");
+    let builder = h.p.connect(&h.p.identity("builder"));
+    let mut requests = builder.requests("builder").await.unwrap();
+    let _running = h.start().await;
+    h.send("first").await;
+    h.next_delivery(&mut requests).await;
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_failed_command_and_a_forbidden_ready_each_end_and_ack_once() {
@@ -1275,14 +1393,13 @@ async fn a_failed_command_and_a_forbidden_ready_each_end_and_ack_once() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_first() {
-    use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     h.roles.answer("assign.json").unwrap();
     let builder = h.p.connect(&h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
     let running = h.start().await;
     let first = h.send_task("asking").await;
-    let d = requests.next().await.unwrap().unwrap();
+    let d = h.next_delivery(&mut requests).await;
     let request = d.message.as_ref().unwrap();
     let id = &request.env.id;
     assert_eq!(request.env.sender, h.p.identity("bridge"));
@@ -1619,14 +1736,13 @@ async fn a_seat_reload_takes_only_local_control_rows_and_the_current_rules_text(
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_held_running_turn_finishes_before_the_drain_answer() {
-    use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     h.roles.answer("assign.json").unwrap();
     let builder = h.p.connect(&h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
     let running = h.start().await;
     let first = h.send("before").await;
-    let d = requests.next().await.unwrap().unwrap();
+    let d = h.next_delivery(&mut requests).await;
     let request = d.message.as_ref().unwrap();
     h.change(rules(json!([restart()]))).await;
     let next = h.send("after").await;
@@ -1884,7 +2000,6 @@ async fn a_mixed_go_on_and_wait_never_cancels_an_ask() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
-    use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     h.roles.answer("assign.json").unwrap();
     let builder = h.p.connect(&h.p.identity("builder"));
@@ -1932,7 +2047,7 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     admitted.open();
     second.wait(|s| s.answered.contains(&end)).await;
     assert_eq!(h.p.reply(&end).unwrap().body["state"], "accepted");
-    let d = builds.next().await.unwrap().unwrap();
+    let d = h.next_delivery(&mut builds).await;
     let build = d.message.as_ref().unwrap();
     let wait =
         h.p.ask("bridge", "run", cancel(&build.env.id, "desk"))
@@ -1971,7 +2086,6 @@ async fn a_moved_seat_replays_unsent_and_unconfirmed_asks_through_the_original_s
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
-    use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     let sender = h.p.identity("bridge");
     let row = |id: &str, kind: &str, issue: u64, body: Value| {
@@ -2025,9 +2139,9 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
         .unwrap();
 
     // Neither service replies until both drafts arrive on the same clock tick.
-    let silent = builds.next().await.unwrap().unwrap();
+    let silent = h.next_delivery(&mut builds).await;
     assert_eq!(silent.message.as_ref().unwrap().env.id, "build-x");
-    let delivery = tests.next().await.unwrap().unwrap();
+    let delivery = h.next_delivery(&mut tests).await;
     let m = delivery.message.as_ref().unwrap();
     assert_eq!(m.env.sender, sender);
     assert_eq!(m.env.id, "test-y");
@@ -3091,7 +3205,6 @@ async fn recover_event(kind: &str, sent: bool, moved: bool) {
 }
 
 async fn replay_after_cut(sent: bool, moved: bool) {
-    use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     h.roles.answer("assign.json").unwrap();
     let builder = h.p.connect(&h.p.identity("builder"));
@@ -3108,7 +3221,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
     assert!(h.events("req.builder.run").is_empty());
     if sent {
         journaled.open();
-        let first = requests.next().await.unwrap().unwrap();
+        let first = h.next_delivery(&mut requests).await;
         assert_eq!(first.message.as_ref().unwrap().env.id, ask["id"]);
         // Taken and acted on, but the reply never reached the bridge.
         first.ack().await.unwrap();
@@ -3151,7 +3264,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
         assert!(h.record().await.get("serving").is_none());
         replacement = Some(start_replacement(&h).await.unwrap());
     }
-    let retried = requests.next().await.unwrap().unwrap();
+    let retried = h.next_delivery(&mut requests).await;
     let m = retried.message.as_ref().unwrap();
     assert_eq!(m.env.v, 2);
     assert_eq!(m.env.id, ask["id"]);
@@ -3210,6 +3323,93 @@ async fn replay_after_cut(sent: bool, moved: bool) {
         assert_eq!(h.record().await["serving"], "second");
         second.stop().await.unwrap();
     }
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_decided_or_published_as_v2_is_not_published_again_as_v3_after_a_restart() {
+    for prior in [None, Some(2), Some(3)] {
+        let mut h = H::new(json!([])).await;
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        let seat = json!({"kind":"control","name":"desk"});
+        let id = format!("20261219T120000Z-{PLAYED_HOST}-desk-1");
+        let end = json!({"phase":"ended","id":id,"host":PLAYED_HOST,"seat":seat,"role":"designer",
+            "family":"gpt","can_write":false,"notes":[{"id":"old"}],
+            "started_at":"20261219T120000Z","ended_at":"20261219T120100Z","duration_ms":60000,
+            "outcome":"clean"});
+        let row = json!({"id":"evt-end","body":end,"model_ran":false,"published":false});
+        let doc = json!({"seat":seat,"serving":PLAYED_HOST,"turns":[row]});
+        bridge.doc_create(SEAT, doc).await.unwrap();
+        if let Some(v) = prior {
+            let draft = Draft::new("evt.bridge.turn", end.clone())
+                .v(v)
+                .id("evt-end");
+            bridge.publish(draft).await.unwrap();
+        }
+        let mut running = h.start().await;
+        h.p.hub
+            .until(|hub| {
+                hub.writes()
+                    .iter()
+                    .rev()
+                    .find(|w| w.name == SEAT)
+                    .is_some_and(|w| w.value["turns"][0]["published"] == true)
+            })
+            .await;
+        h.check_loop(&mut running).await;
+        running.stop().await.unwrap();
+
+        let mut running = h.start().await;
+        h.check_loop(&mut running).await;
+        let turns = h.events("evt.bridge.turn");
+        assert_eq!(turns.len(), 1, "{prior:?}");
+        assert_eq!(turns[0].env.id, "evt-end");
+        assert_eq!(turns[0].env.v, prior.unwrap_or(3));
+        assert_eq!(turns[0].body, end);
+        assert_eq!(h.record().await["turns"][0]["published"], true);
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_end_in_a_seat_record_is_published_once_as_v3() {
+    let mut h = H::new(json!([])).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let seat = json!({"kind":"control","name":"desk"});
+    let id = format!("20261219T120000Z-{PLAYED_HOST}-desk-1");
+    let why = "provider refused: safety";
+    let ending = json!({"kind":"refused","why":why});
+    let end = json!({"phase":"failed","id":id,"host":PLAYED_HOST,"seat":seat,"role":"designer",
+        "family":"gpt","can_write":false,"notes":[{"id":"old"}],
+        "started_at":"20261219T120000Z","ended_at":"20261219T120100Z","duration_ms":60000,
+        "outcome":"failed","ending":ending,"error":why});
+    let row = json!({"id":"evt-refused","body":end,"model_ran":false,"published":false});
+    let doc = json!({"seat":seat,"serving":PLAYED_HOST,"turns":[row]});
+    bridge.doc_create(SEAT, doc).await.unwrap();
+    let mut running = h.start().await;
+    h.p.hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rev()
+                .find(|w| w.name == SEAT)
+                .is_some_and(|w| w.value["turns"][0]["published"] == true)
+        })
+        .await;
+    h.check_loop(&mut running).await;
+    running.stop().await.unwrap();
+
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    let turns = h.events("evt.bridge.turn");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].env.id, "evt-refused");
+    assert_eq!(turns[0].env.v, 3);
+    assert_eq!(turns[0].body["ending"], ending);
+    assert_eq!(turns[0].body["error"], why);
+    assert_eq!(h.record().await["turns"][0]["published"], true);
     running.stop().await.unwrap();
     h.check();
 }

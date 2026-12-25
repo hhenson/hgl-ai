@@ -212,11 +212,28 @@ impl Script {
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     }
     /// The reply to what run N prepared, while that run still goes on: this waits until the
-    /// run has written it. Opening the pipe waits for the run, so another thread does it.
-    async fn replied(&self, run: usize) -> Value {
-        let script = Self(self.0.clone());
-        let read = tokio::task::spawn_blocking(move || script.reply(run));
-        read.await.unwrap()
+    /// run has written it, and fails at once if a turn crashes without a result.
+    async fn replied(&self, hub: &MemoryHub, run: usize) -> Value {
+        use tokio::{
+            io::{AsyncBufReadExt, BufReader},
+            net::unix::pipe,
+        };
+        let path = self.0.join(format!("reply.{run}"));
+        let rx = pipe::OpenOptions::new().open_receiver(&path).unwrap();
+        // Keep a write handle open so reading waits instead of seeing EOF before the run opens it.
+        let _keep = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut reader = BufReader::new(rx);
+        let mut line = String::new();
+        tokio::select! {
+            biased;
+            read = reader.read_line(&mut line) => {
+                read.unwrap();
+                serde_json::from_str(&line).unwrap()
+            }
+            () = hub.until(|h| turn_crashed(h).is_some()) => {
+                panic!("{}", turn_crashed(hub).unwrap());
+            }
+        }
     }
     fn hold(&self, run: usize) {
         std::fs::write(self.0.join(format!("hold.{run}")), "").unwrap();
@@ -1817,7 +1834,6 @@ async fn a_clearing_names_the_copy_that_another_host_still_has() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
-    use futures::StreamExt;
     let mut w = W::new().await;
     let builder = w.h.p.connect(&w.h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
@@ -1830,7 +1846,7 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
         "test":{"release":true}}}]);
     w.roles.answer(1, asks);
     w.assign("asks").await;
-    let lost = requests.next().await.unwrap().unwrap();
+    let lost = w.h.next_delivery(&mut requests).await;
     let sent = lost.message.clone().unwrap();
     assert_eq!(sent.env.from_seat(), Some(worker("impl")));
     assert!(sent.env.seat.is_none() && sent.body.get("notify").is_none());
@@ -1849,7 +1865,7 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
     w.roles.answer(2, alone);
     w.roles.answers(quiet());
     let running = w.start().await;
-    let again = requests.next().await.unwrap().unwrap();
+    let again = w.h.next_delivery(&mut requests).await;
     let m = again.message.as_ref().unwrap();
     assert_eq!(m.env.fixed(), sent.env.fixed());
     assert_eq!(m.body, sent.body);
@@ -1919,7 +1935,6 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn the_handoff_names_every_ask_that_the_seat_still_waits_on() {
-    use futures::StreamExt;
     let mut w = W::new().await;
     let builder = w.h.p.connect(&w.h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
@@ -1932,7 +1947,7 @@ async fn the_handoff_names_every_ask_that_the_seat_still_waits_on() {
         "test":{"release":true}}}]);
     w.roles.answer(1, asks);
     w.assign("asks").await;
-    let taken = requests.next().await.unwrap().unwrap();
+    let taken = w.h.next_delivery(&mut requests).await;
     let m = taken.message.as_ref().unwrap();
     let reply = json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}});
     builder.answer(m, reply).await.unwrap();
@@ -2300,7 +2315,6 @@ fn with_usage(head: &str) -> Value {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
-    use futures::StreamExt;
     let mut w = W::new().await;
     let builder = w.h.p.connect(&w.h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
@@ -2308,7 +2322,7 @@ async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
     w.bind("impl", 1).await;
     w.roles.answers(with_usage(H1));
     w.assign("work").await;
-    let asked = requests.next().await.unwrap().unwrap();
+    let asked = w.h.next_delivery(&mut requests).await;
     let m = asked.message.clone().unwrap();
     let reply = json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}});
     builder.answer(&m, reply).await.unwrap();
@@ -5096,7 +5110,7 @@ async fn a_close_run_again_that_a_restart_cuts_ends_and_runs_once_more() {
     };
     w.until(DOC, |d| d["closing"].is_object()).await;
     w.h.p.clock.advance(chrono::Duration::seconds(31));
-    w.h.p.hub.until(|hub| again(hub).is_some()).await;
+    w.h.until(|hub| again(hub).is_some()).await;
     let start = again(&w.h.p.hub).unwrap();
     assert_eq!(start["notes"], json!([]));
     assert_eq!(start["can_write"], false);
@@ -5150,12 +5164,12 @@ async fn notes_given_before_a_restart_keep_their_order_and_a_reply_passes_them()
             noted.filter(|t| t.body["phase"] != "started").count() == n
         }
     };
-    w.h.p.hub.until(ended(1)).await;
+    w.h.until(ended(1)).await;
     assert_eq!(notes_of(&w.roles.runs()), [json!("built")]);
     w.h.p
         .clock
         .advance(chrono::Duration::from_std(later).unwrap());
-    w.h.p.hub.until(ended(3)).await;
+    w.h.until(ended(3)).await;
     assert_eq!(
         notes_of(&w.roles.runs()),
         ["built", "old", "new"].map(|id| json!(id))
@@ -5236,4 +5250,116 @@ async fn a_stop_returns_every_held_note() {
         assert!(!events.contains(&Ev::Ack), "{place}: {events:?}");
     }
     assert!(w.roles.runs().is_empty());
+}
+
+/// A worker's unpublished end and round-end-done that an earlier bridge already published
+/// as v2 are not published a second time as v3 after a restart.
+#[tokio::test(start_paused = true)]
+async fn a_workers_v2_end_and_round_end_done_are_not_published_again_as_v3() {
+    for prior in [None, Some(2), Some(3)] {
+        let mut w = W::new().await;
+        let hub = w.h.p.connect(&w.h.p.identity("bridge"));
+        let id = format!("20261219T120000Z-{PLAYED_HOST}-impl-demo-12-1-1");
+        let seat = json!(worker("impl"));
+        let task = json!({"repo":"demo","issue":12});
+        let end = json!({"phase":"failed","id":id,"host":PLAYED_HOST,"seat":seat,
+            "role":"implementor","task":task,"binding":1,"family":"gpt","model":"model-a",
+            "runtime":"codex","account":"login","can_write":true,"start_head":H0,"end_head":H1,
+            "forge_has":false,"owed_host":PLAYED_HOST,"notes":[{"id":"work"}],
+            "started_at":"20261219T120000Z","ended_at":"20261219T120100Z","duration_ms":60000,
+            "outcome":"failed","ending":{"kind":"crashed","why":"push refused"}});
+        let done = json!({"phase":"round-end-done","id":id,"host":PLAYED_HOST,"seat":seat,
+            "task":task,"binding":1,"family":"gpt","end_head":H1,"forge_has":true,
+            "from_turn":"evt-end"});
+        let doc = json!({"seat":seat,"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+                "level":"task-only","proven":true,"step":"seeded"}],
+            "turns":[{"id":"evt-end","body":end,"model_ran":true,"published":false,
+                "owed":{"host":PLAYED_HOST,"committed":H1,
+                    "done":{"id":"evt-done","body":done,"published":false}}}]});
+        hub.doc_create(DOC, doc).await.unwrap();
+        if let Some(v) = prior {
+            for (event_id, body) in [("evt-end", &end), ("evt-done", &done)] {
+                let draft = Draft::new("evt.bridge.turn", body.clone())
+                    .v(v)
+                    .id(event_id);
+                hub.publish(draft).await.unwrap();
+            }
+        }
+        let running = w.start().await;
+        let published = |d: &Value| {
+            let t = &d["turns"][0];
+            t["published"] == true && t["owed"]["done"]["published"] == true
+        };
+        w.until(DOC, published).await;
+        running.stop().await.unwrap();
+
+        let running = w.start().await;
+        w.beats(1).await;
+        let events = w.h.events("evt.bridge.turn");
+        assert_eq!(events.len(), 2, "{prior:?}");
+        for event in &events {
+            assert_eq!(event.env.v, prior.unwrap_or(3), "{prior:?}");
+        }
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
+/// A `refused` ending from `roles` is published once as a v3 end with the provider's
+/// message and kept in the seat's record, including across a restart between deciding and
+/// publishing.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_refused_ending_is_published_once_as_v3_and_kept_in_the_seat_record() {
+    let why = "provider refused: content policy";
+    let ending = json!({"kind":"refused","why":why});
+    let mut w = W::new().await;
+    let failure = json!({"turn_id":"TURN_ID","why":why,"ending":ending});
+    let answer = json!({"outcome":"failed","messages":[],"failure":failure,
+        "round_end":{"head":"START_HEAD","branch":"task","pushed":true,"commits":[]}});
+    w.roles.answers(answer);
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    // The start goes out; the first publish of the end fails before the bridge stops.
+    w.h.p.hub.cut("evt.bridge.turn", 1);
+    let place = w.assign("refused").await;
+    let decided = |d: &Value| d.get("turn").is_none() && d["turns"][0]["published"] == false;
+    let doc = w.until(DOC, decided).await;
+    let row = doc["turns"][0].clone();
+    assert_eq!(row["body"]["ending"], ending);
+    assert_eq!(row["body"]["error"], why);
+    running.stop().await.unwrap();
+    assert!(w.turns("failed").is_empty());
+
+    let running = w.start().await;
+    w.h.ack(&place).await;
+    let doc = w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+    assert_eq!(doc["turns"][0]["body"]["ending"], ending);
+    assert_eq!(w.roles.runs().len(), 1);
+    let starts = w.turns("started");
+    let failed = w.turns("failed");
+    assert_eq!((starts.len(), failed.len()), (1, 1));
+    assert_eq!((starts[0].env.v, failed[0].env.v), (3, 3));
+    assert_eq!(failed[0].env.id, row["id"]);
+    assert_eq!(failed[0].body["ending"], ending);
+    assert_eq!(failed[0].body["error"], why);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Waiting on a turn's reply pipe fails at once when the turn's command cannot start,
+/// instead of blocking on a FIFO with no writer (hgl-ai#5183).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn waiting_on_a_reply_pipe_fails_when_the_command_does_not_start() {
+    let mut w = W::new().await;
+    w.h.opts.roles = w.h.opts.data_dir.join("absent");
+    let _running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.hold(1);
+    w.roles.pipes_reply(1);
+    w.assign("long").await;
+    w.roles.replied(&w.h.p.hub, 1).await;
 }

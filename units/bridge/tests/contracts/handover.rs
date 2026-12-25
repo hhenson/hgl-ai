@@ -39,10 +39,8 @@ async fn running_turn(w: &W) -> (Place, Value) {
     w.roles.hold(1);
     w.roles.pipes_reply(1);
     let place = w.assign("long").await;
-    w.roles.replied(1).await;
-    w.h.p
-        .hub
-        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+    w.roles.replied(&w.h.p.hub, 1).await;
+    w.h.until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
         .await;
     (place, w.h.doc(DOC).await)
 }
@@ -271,7 +269,8 @@ async fn a_turn_is_taken_back_where_the_other_bridges_desk_waits_on_its_tree_mea
     let _held = has_seat(&w.h, "desk");
     let mut running = w.start().await;
     w.bind("impl", 1).await;
-    w.roles.answers(quiet());
+    // A writer's turn with no round end would owe one, which runs alone after it.
+    w.roles.answers(wrote(H1));
     let start = w.h.p.hub.gate(&format!("put:{DOC}"));
     let place = w.assign("raced").await;
     start.reached().await;

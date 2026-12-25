@@ -248,7 +248,8 @@ async fn a_worker_runs_only_once_every_build_it_awaits_is_answered() {
 async fn an_ask_ends_with_its_admitted_answer_though_the_note_is_gone() {
     for displaced in [false, true] {
         let mut w = W::new().await;
-        w.roles.answers(quiet());
+        // A writer's turn with no round end would owe one, which runs alone after it.
+        w.roles.answers(wrote(H1));
         let running = w.start().await;
         w.bind("impl", 1).await;
         w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([build(ASK)]))
@@ -327,15 +328,13 @@ async fn a_repair_of_refused_paths_alone_starts_at_the_head_before_them() {
     assert_eq!(doc["turn"]["start"]["start_head"], H1);
     assert!(w.turns("round-end-done").is_empty());
     let turn = doc["turn"]["id"].clone();
-    w.h.p
-        .hub
-        .until(|hub| {
-            messages(hub, "evt.bridge.turn")
-                .iter()
-                .any(|t| t.body["id"] == turn)
-        })
-        .await;
-    assert!(w.roles.replied(4).await["accepted"].is_object());
+    w.h.until(|hub| {
+        messages(hub, "evt.bridge.turn")
+            .iter()
+            .any(|t| t.body["id"] == turn)
+    })
+    .await;
+    assert!(w.roles.replied(&w.h.p.hub, 4).await["accepted"].is_object());
     w.end_turn(&turn).await;
     w.h.ack(&next).await;
     let done = w.turns("round-end-done");

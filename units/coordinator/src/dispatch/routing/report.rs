@@ -24,7 +24,7 @@ pub(in crate::dispatch) struct Report {
     to: Option<Seat>,
     reason: String,
     text: String,
-    /// Its decision is out. The live service has no note for it yet.
+    /// Its decision is out; its note was held before #3677.
     decided: bool,
     /// The worker had its one more turn at this head, so the owner decides and
     /// nobody is sent a note.
@@ -68,6 +68,14 @@ enum Halt {
     Failed {
         /// How often its request went out again before this turn.
         tries: usize,
+    },
+    /// A reviewer's turn failed for the same reason again, and does not go out
+    /// again (#5302).
+    Repeated {
+        /// How many failed turns had this reason since the last clean turn.
+        times: usize,
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
     },
     /// Its turn ended `prep-failed` or `busy`, and does not go out again.
     Unprepared {
@@ -316,6 +324,22 @@ impl Halted {
                 }
                 ("turn-failed", what, failure(b))
             }
+            Halt::Repeated { times, next } => {
+                let end = b["ending"]["kind"].as_str().filter(|s| !s.is_empty());
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!(
+                    "turn {turn} of {name} failed for the same reason ({times} times), \
+                     outcome {outcome}"
+                );
+                if let Some(end) = end {
+                    what += &format!(", ending {end}");
+                }
+                what += ": it is not run again";
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
+                }
+                ("turn-failed", what, failure(b))
+            }
             Halt::Failed { tries } => {
                 let end = b["ending"]["kind"].as_str().unwrap_or_default();
                 let outcome = b["outcome"].as_str().unwrap_or_default();
@@ -493,6 +517,8 @@ impl Handling<'_> {
             row.reports.retain(|r| {
                 !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
             });
+            row.drop_unserved_escalations(hub, trigger, &m.body["seat"])
+                .await?;
         }
         row.one_more.observe(&row.task, m);
         if !started {
@@ -528,7 +554,12 @@ impl Handling<'_> {
             }
             let last = row.failures.get(&worker.role);
             *tries = last.map_or(0, |f| f.tries);
-            if failed::not_run(&m.body) {
+            let repeated = last.and_then(|f| failed::repeated(f, &m.body));
+            let prep_again = failed::prep_failed(&m.body)
+                && last.is_some_and(|f| f.unprepared >= failed::UNPREPARED);
+            if failed::not_run(&m.body)
+                && (failed::busy(&m.body) || prep_again || repeated.is_none())
+            {
                 let times = last.map_or(0, |f| {
                     if failed::busy(&m.body) {
                         f.busy
@@ -541,6 +572,9 @@ impl Handling<'_> {
             } else if failed::ended_on_purpose(&m.body) {
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Settled { next };
+            } else if let Some(times) = repeated {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Repeated { times, next };
             }
         }
         if let Halt::Idle { owed, .. } = &mut halt
@@ -613,7 +647,7 @@ impl Handling<'_> {
         while at < j.row.reports.len() {
             let report = &j.row.reports[at];
             let over = j.row.work.ended;
-            if report.held.is_some() && !over {
+            if (report.held.is_some() || (report.decided && !j.row.unjudged.is_empty())) && !over {
                 at += 1;
                 continue;
             }
@@ -625,7 +659,9 @@ impl Handling<'_> {
             }
             let body = json!({"text":report.text});
             let to = report.to.as_ref().filter(|_| !over);
-            if let Some(to) = to {
+            if let Some(to) = to
+                && control(&rules(hub).await?, "controller").as_ref() == Some(to)
+            {
                 match self.notes.escalation(body) {
                     Some(note) => {
                         let id = report.id();

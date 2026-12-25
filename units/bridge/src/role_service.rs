@@ -61,11 +61,55 @@ impl TurnOut {
 /// This host could not start the command of a turn: it has no process, descriptor or
 /// room left for it, or the program is not there.
 #[derive(Debug)]
-struct NotStarted(std::io::Error);
+struct NotStarted {
+    step: &'static str,
+    error: std::io::Error,
+}
+
+impl NotStarted {
+    fn new(step: &'static str, error: std::io::Error) -> Self {
+        Self { step, error }
+    }
+}
+
+/// The OS error code of `error`, following wrapped I/O errors such as `tempfile`'s path
+/// wrapper, so no local directory path enters the published event.
+fn os_error_code(error: &std::io::Error) -> Option<i32> {
+    if let Some(code) = error.raw_os_error() {
+        return Some(code);
+    }
+    let Some(first) = error.get_ref() else {
+        return None;
+    };
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(first);
+    while let Some(inner) = current {
+        if let Some(io) = inner.downcast_ref::<std::io::Error>()
+            && let Some(code) = os_error_code(io)
+        {
+            return Some(code);
+        }
+        current = inner.source();
+    }
+    None
+}
 
 impl std::fmt::Display for NotStarted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the turn's command did not start: {}", self.0)
+        if let Some(code) = os_error_code(&self.error) {
+            let plain = std::io::Error::from_raw_os_error(code);
+            write!(
+                f,
+                "the turn's command did not start ({}): {plain}",
+                self.step
+            )
+        } else {
+            write!(
+                f,
+                "the turn's command did not start ({}): {}",
+                self.step,
+                self.error.kind()
+            )
+        }
     }
 }
 
@@ -77,7 +121,9 @@ pub(super) async fn turn(
     handler: Handler,
     rx: mpsc::Receiver<Value>,
 ) -> Result<TurnOut> {
-    let endpoint = Endpoint::bind().await.map_err(NotStarted)?;
+    let endpoint = Endpoint::bind()
+        .await
+        .map_err(|e| NotStarted::new("endpoint", e))?;
     let (stop, stopped) = watch::channel(false);
     let run = async {
         let result = run_command(program, &job, &endpoint, &handler, rx).await;
@@ -248,7 +294,7 @@ impl Job {
             );
         }
         bus.check(
-            "evt.bridge.turn.v2",
+            "evt.bridge.turn.v3",
             &out.end_event(&self.turn, bus.hub.clock().now())?,
         )?;
         Ok(out)
@@ -284,8 +330,9 @@ async fn run_command(
     } else {
         &["--json"]
     };
-    let file = tempfile::NamedTempFile::new().map_err(NotStarted)?;
-    serde_json::to_writer(file.as_file(), &job.request).map_err(|e| NotStarted(e.into()))?;
+    let file = tempfile::NamedTempFile::new().map_err(|e| NotStarted::new("request file", e))?;
+    serde_json::to_writer(file.as_file(), &job.request)
+        .map_err(|e| NotStarted::new("write request", e.into()))?;
     let mut child = Command::new(program)
         .args(["turn", "--request"])
         .arg(file.path())
@@ -297,7 +344,7 @@ async fn run_command(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(NotStarted)?;
+        .map_err(|e| NotStarted::new("spawn", e))?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap().take(4 * 1024 * 1024 + 1));
     let mut line = Vec::new();
@@ -326,7 +373,7 @@ async fn run_command(
     let result = result.context("no result")?;
     let args = [&["--request", "turn.json"], flags].concat();
     handler.bus.check(
-        "cmd.roles.turn.v2",
+        "cmd.roles.turn.v3",
         &json!({"args":args,"request":job.request,"exit":0,"result":result}),
     )?;
     Ok(result)
@@ -419,6 +466,65 @@ mod tests {
         assert!(job.outcome(&bus, &blocked).is_err());
     }
 
+    #[test]
+    fn a_refused_ending_is_checked_and_carries_its_message() {
+        let paths = [PathBuf::from("../../contracts")];
+        let p = kit::testing::player::Player::new(&paths).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let cfg = SeatConfig {
+            name: "desk".into(),
+            role: "designer".into(),
+            binding: json!({
+                "host":"host-a","runtime":"codex","family":"gpt","account":"login","model":"model-a"
+            }),
+            text: String::new(),
+        };
+        let clock = bus.hub.clock();
+        let (env, body) = Draft::new("note.assign", json!({})).stamp("coordinator", clock.as_ref());
+        let msg = Message {
+            env,
+            body,
+            place: kit::Place::new("notes", 1),
+        };
+        let job = Job::new(&cfg, &Value::Null, 1, &msg, 1, clock.now());
+        let why = "provider refused: content policy";
+        let ending = json!({"kind":"refused","why":why});
+        let record = json!({"phase":"failed","id":job.id,"host":"host-a","seat":cfg.seat(),
+            "started_at":job.turn["started_at"],"ended_at":utc_stamp(clock.now()),"notes":[],
+            "family":"gpt","can_write":false,"outcome":"failed","ending":ending});
+        let mut result = json!({"outcome":"failed","messages":[],"record":record,
+            "failure":{"turn_id":job.id,"why":why,"ending":ending}});
+        let args = ["--request", "turn.json", "--json"];
+        bus.check(
+            "cmd.roles.turn.v3",
+            &json!({"args":args,"request":job.request,"exit":0,"result":result}),
+        )
+        .unwrap();
+        let end = job
+            .outcome(&bus, &result)
+            .unwrap()
+            .end_event(&job.turn, clock.now())
+            .unwrap();
+        assert_eq!(end["phase"], "failed");
+        assert_eq!(end["outcome"], "failed");
+        assert_eq!(end["ending"], ending);
+        assert_eq!(end["error"], why);
+        for bad in [
+            json!({"kind":"refused"}),
+            json!({"kind":"refused","why":""}),
+        ] {
+            result["failure"]["ending"] = bad;
+            assert!(job.outcome(&bus, &result).is_err());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_control_decision_can_race_the_turn_closing_stdin() {
         let (mut input, reader) = tokio::io::duplex(128);
@@ -426,5 +532,61 @@ mod tests {
         write_control(&mut input, &json!({"decision":{"action":"end"}}))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn a_start_failure_keeps_the_step_and_os_error_without_local_paths() {
+        #[derive(Debug)]
+        struct WithPath {
+            path: String,
+            inner: std::io::Error,
+        }
+        impl std::fmt::Display for WithPath {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{} at path {}", self.inner, self.path)
+            }
+        }
+        impl std::error::Error for WithPath {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.inner)
+            }
+        }
+        let secret = ["/", "var", "/host-secret/req.tmp"].concat();
+        let wrapped = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            WithPath {
+                path: secret.clone(),
+                inner: std::io::Error::from_raw_os_error(libc::EACCES),
+            },
+        );
+        let err: anyhow::Error = NotStarted::new("request file", wrapped).into();
+        let out = TurnOut::crashed(&err);
+        let text = out.diagnostics["error"].as_str().unwrap();
+        assert!(
+            text.starts_with("the turn's command did not start"),
+            "{text}"
+        );
+        assert!(text.contains("request file"), "{text}");
+        assert!(
+            text.contains(&format!("os error {}", libc::EACCES)),
+            "{text}"
+        );
+        assert!(!text.contains(&secret), "{text}");
+
+        // Without an OS error code, the step and error kind stay and the path does not.
+        let plain = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("cannot create {secret}"),
+        );
+        let err: anyhow::Error = NotStarted::new("request file", plain).into();
+        let out = TurnOut::crashed(&err);
+        let text = out.diagnostics["error"].as_str().unwrap();
+        assert!(
+            text.starts_with("the turn's command did not start"),
+            "{text}"
+        );
+        assert!(text.contains("request file"), "{text}");
+        assert!(text.contains("permission denied"), "{text}");
+        assert!(!text.contains(&secret), "{text}");
     }
 }

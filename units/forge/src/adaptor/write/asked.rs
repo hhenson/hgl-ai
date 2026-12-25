@@ -48,7 +48,7 @@ pub(super) struct Asked {
     pub key: String,
     /// Where it is written.
     pub repo: String,
-    /// The owner's thread is named.
+    /// The owner's thread is named, and not by blanks alone, which the schema takes.
     thread: bool,
     /// The sender, the op and the whole body.
     pub bound: String,
@@ -150,7 +150,7 @@ impl Asked {
             op,
             key: text(&body["key"]),
             repo,
-            thread: body["thread"].is_string(),
+            thread: !text(&body["thread"]).trim().is_empty(),
             bound: digest(&(&env.sender, &body["op"], body)),
             body: body.clone(),
         })
@@ -230,15 +230,21 @@ impl Asked {
     /// The writes that wait for one another: those on one issue, or on the labels of one
     /// repository. A new issue waits for none but its own key's.
     pub fn lane(&self) -> String {
+        match (self.number(), &self.op) {
+            (Some(number), _) => format!("{}#{number}", self.repo),
+            (None, Op::Rename { .. }) => format!("{} labels", self.repo),
+            (None, _) => format!("{} {}", self.repo, self.document()),
+        }
+    }
+
+    /// The issue that it is on. None: a new one, or the labels of the repository.
+    pub fn number(&self) -> Option<u64> {
         match &self.op {
-            Op::Issue { .. } => format!("{} {}", self.repo, self.document()),
-            Op::Rename { .. } => format!("{} labels", self.repo),
+            Op::Issue { .. } | Op::Rename { .. } => None,
             Op::Comment { number, .. }
             | Op::Label { number, .. }
             | Op::Wait { number, .. }
-            | Op::Close { number, .. } => {
-                format!("{}#{number}", self.repo)
-            }
+            | Op::Close { number, .. } => Some(*number),
         }
     }
 

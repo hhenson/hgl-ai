@@ -65,10 +65,6 @@ impl HeldCopy {
         }
     }
 
-    pub(super) fn docs(&self) -> &BTreeMap<String, Arc<Doc>> {
-        &self.docs
-    }
-
     /// The documents, or why one of them is missing.
     fn whole(&self) -> Result<HeldDocs> {
         match self.unread.values().next() {

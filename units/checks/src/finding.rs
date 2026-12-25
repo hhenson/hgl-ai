@@ -62,6 +62,7 @@ impl Finding {
 /// What one command found, and the fields it adds to its result.
 pub struct Report {
     label: &'static str,
+    notes: Vec<String>,
     findings: Vec<Finding>,
     extra: Map<String, Value>,
 }
@@ -70,9 +71,16 @@ impl Report {
     pub fn new(label: &'static str) -> Self {
         Self {
             label,
+            notes: Vec::new(),
             findings: Vec::new(),
             extra: Map::new(),
         }
+    }
+
+    /// A line printed before the findings, also where the run passes (such as each layer's
+    /// token count and cap).
+    pub fn note(&mut self, line: impl Into<String>) {
+        self.notes.push(line.into());
     }
 
     pub fn push(&mut self, finding: Finding) {
@@ -113,19 +121,19 @@ impl Report {
         value.extend(self.extra);
         let value = Value::Object(value);
         let failing = self.findings.iter().filter(|f| !f.advisory).count();
-        let mut lines: Vec<String> = self.findings.iter().map(Finding::line_text).collect();
+        let mut lines = self.notes;
+        lines.extend(self.findings.iter().map(Finding::line_text));
         if failing == 0 {
-            let text = if lines.is_empty() {
-                format!("{}: pass", self.label)
+            if self.findings.is_empty() {
+                lines.push(format!("{}: pass", self.label));
             } else {
                 lines.push(format!(
                     "{}: pass, with {} advisory finding(s)",
                     self.label,
                     self.findings.len()
                 ));
-                lines.join("\n")
-            };
-            return Ok(Done::new(value, text));
+            }
+            return Ok(Done::new(value, lines.join("\n")));
         }
         lines.push(format!("{}: {failing} finding(s)", self.label));
         let n = failing;

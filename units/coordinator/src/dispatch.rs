@@ -7,7 +7,6 @@ use crate::{
     again::{self, BIND},
     allowance::{self, Short},
     events::{Bind, Fact, Step, fact},
-    question::AHEAD,
     wake::On,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -78,10 +77,10 @@ pub struct Settings {
 
 #[async_trait]
 pub trait Notes: Send + Sync {
-    // Only the played controller has a non-assigning inbox until #2947
-    // and its readers land. Keep the order pending in the live service.
-    fn escalation(&self, _body: Value) -> Option<hgl_ai_kit::Draft> {
-        None
+    /// Draft `note.escalate.v1` for an `escalate` decision. Overridden only in
+    /// tests that replay pending orders from before it was sent.
+    fn escalation(&self, body: Value) -> Option<hgl_ai_kit::Draft> {
+        Some(hgl_ai_kit::Draft::new("note.escalate", body))
     }
 
     async fn send(
@@ -123,7 +122,7 @@ impl<'a> Handling<'a> {
     fn new(dispatch: &'a Dispatch) -> Self {
         Self {
             dispatch,
-            reading: Reading::new(&dispatch.kept),
+            reading: Reading::new(&dispatch.kept, dispatch.tuning.get()),
         }
     }
 }
@@ -625,7 +624,7 @@ impl Journal {
                 let held = row.asks_of(hub, reading, open).await?;
                 anyhow::Ok((!held.is_empty()).then_some(task))
             })
-            .buffered(AHEAD);
+            .buffered(reading.document_reads());
         while let Some(held) = others.next().await {
             s.asked.extend(held?);
         }
@@ -708,12 +707,12 @@ async fn unread_by(hub: &dyn Hub, m: &Message) -> Result<Option<Unreadable>> {
     }
 }
 
-async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Value>> {
-    let docs = keyed(hub, prefix).await?;
+async fn documents(hub: &dyn Hub, prefix: &str, reads: usize) -> Result<Vec<Value>> {
+    let docs = keyed(hub, prefix, reads).await?;
     Ok(docs.into_iter().map(|(_, value)| value).collect())
 }
 
-async fn keyed(hub: &dyn Hub, prefix: &str) -> Result<Vec<(String, Value)>> {
+async fn keyed(hub: &dyn Hub, prefix: &str, reads: usize) -> Result<Vec<(String, Value)>> {
     // One after the other, each would cost a round trip to the hub (#4679).
     futures::stream::iter(hub.doc_keys(prefix).await?)
         .map(|name| async move {
@@ -721,7 +720,7 @@ async fn keyed(hub: &dyn Hub, prefix: &str) -> Result<Vec<(String, Value)>> {
             let value = doc.context("document moved during admission")?.value;
             anyhow::Ok((name, value))
         })
-        .buffered(AHEAD)
+        .buffered(reads)
         .try_collect()
         .await
 }
@@ -804,11 +803,13 @@ async fn reconcile(
 
 /// The places taken now, as a decision counts them. This only reads: the
 /// records are written and tidied by the steps that run beside it.
-pub(crate) async fn places(hub: &dyn Hub) -> Result<Snapshot> {
+pub(crate) async fn places(hub: &dyn Hub, tuning: crate::Tuning) -> Result<Snapshot> {
+    let reading = Reading::new(&Kept::default(), tuning);
     let Some(doc) = hub.doc_get(KEY).await? else {
-        return Reading::default().seats(hub).await;
+        return reading.seats(hub).await;
     };
     let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
+    journal.reading = reading;
     let mut s = journal.bound(hub).await?;
     let own = &journal.row.task;
     let bound = s.workers.iter().filter(|(_, h)| !h.cleared);
@@ -858,13 +859,14 @@ pub(crate) async fn holding(
     hub: &dyn Hub,
     open: &[Value],
     tasks: BTreeSet<Task>,
+    tuning: crate::Tuning,
 ) -> Result<Vec<(Task, Vec<crate::question::Question>)>> {
     let mut found = Vec::new();
     if tasks.is_empty() {
         return Ok(found);
     }
     let pool = beside::<Journal>(hub, KEY).await?.map(|j| j.row);
-    let reading = Reading::default();
+    let reading = Reading::new(&Kept::default(), tuning);
     for task in tasks {
         let questions = match &pool {
             Some(row) if row.task == task => row.asks_of(hub, &reading, open).await?,

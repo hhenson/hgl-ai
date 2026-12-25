@@ -48,6 +48,13 @@ parser = "cargo"
 needs = ["tool:git", "step:contracts"]
 time = "20m"
 
+[[step]]
+name = "git_layers"
+run = "tests/git_layers"
+parser = "cargo"
+needs = ["tool:git", "step:contracts"]
+time = "20m"
+
 # ci/v3-gate.sh with sh, git and a stub cargo that runs the program.
 [[step]]
 name = "gate"
