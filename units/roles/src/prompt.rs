@@ -140,7 +140,8 @@ fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
             "Read the log of a build or a test run\n",
             include_str!("../skills/logs.md"),
             "Look up and propose issues\n",
-            include_str!("../skills/issues.md")
+            include_str!("../skills/issues.md"),
+            include_str!("../skills/issue-show.md")
         )
     } else {
         ""
@@ -189,7 +190,8 @@ pub fn tests(j: &Job, open: &Open, limits: &Limits, relay: bool) -> String {
             "Read the log of a build or a test run\n",
             include_str!("../skills/logs.md"),
             "Look up and propose issues\n",
-            include_str!("../skills/issues.md")
+            include_str!("../skills/issues.md"),
+            include_str!("../skills/issue-show.md")
         ));
     }
     s.push_str(&crate::open::told(j, limits));
@@ -247,6 +249,7 @@ pub fn review(
     scope: &Scope,
     given: Option<&Given>,
     limits: &Limits,
+    relay: bool,
 ) -> String {
     let b = &j.binding;
     let mut s = format!(
@@ -275,6 +278,12 @@ pub fn review(
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
     );
     s.push_str(&crate::open::told(j, limits));
+    if relay {
+        s.push_str(concat!(
+            "Read an issue\n",
+            include_str!("../skills/issue-show.md")
+        ));
+    }
     if r.stamp.round > 1 && j.resume().is_some() {
         new_comments(j, given, limits, &mut s);
     }
@@ -376,7 +385,7 @@ fn comments(which: &str, said: Vec<&Value>, limits: &Limits, s: &mut String) {
     }
     let _ = writeln!(
         s,
-        "{} of {} comments are left out, as they do not fit ({}): {named}. No command of this turn reads them.",
+        "{} of {} comments are left out, as they do not fit ({}): {named}.",
         left_out.len(),
         all,
         limits.shown_counts(&[&COMMENT_BYTES])
@@ -465,10 +474,11 @@ pub fn debug(
     }
     let _ = write!(
         s,
-        "{}Read the log of a build or a test run\n{}Look up and propose issues\n{}",
+        "{}Read the log of a build or a test run\n{}Look up and propose issues\n{}{}",
         include_str!("../skills/debugger.md"),
         include_str!("../skills/logs.md"),
-        include_str!("../skills/issues.md")
+        include_str!("../skills/issues.md"),
+        include_str!("../skills/issue-show.md")
     );
     s.push_str(&crate::open::told(j, limits));
     if j.resume().is_none() && j.thread.is_none() {
@@ -702,7 +712,8 @@ pub fn deputy(j: &Job, read: &deputy::Read, limits: &Limits, relay: bool) -> Str
     if relay {
         let _ = write!(
             s,
-            "Commands that read from this turn\n{}",
+            "Commands that read from this turn\n{}{}",
+            include_str!("../skills/issue-show.md"),
             include_str!("../skills/deputy-commands.md")
         );
     } else if crate::open::readable(j, limits).is_empty() {
@@ -1286,7 +1297,6 @@ mod tests {
             "1 of 2 comments are left out",
             "seat-0 at 2026-12-19T10:00:00Z (",
             "[roles] comment_bytes is 1024",
-            "No command of this turn reads them",
         ] {
             assert!(s.contains(part), "{part}: {s}");
         }
@@ -1378,6 +1388,7 @@ mod tests {
             "hgl-ai build log BUILD",
             "hgl-ai test log RUN",
             "hgl-ai issues find WORDS",
+            "hgl-ai issues show REPO#N",
             "hgl-ai issue new --title",
         ] {
             assert!(with.contains(command) && !without.contains(command));

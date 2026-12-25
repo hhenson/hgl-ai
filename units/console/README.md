@@ -274,6 +274,8 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   as `passkeys` above; they reach the hub by `[console.hub]`. The ID is the document's hash,
   which opens nothing. Without a `dir` only the document is deleted, and the answer says so
   (`signed_out` is false). `--json` gives the same fields.
+- **While `passkeys.json` or `signed-out.json` in `dir` cannot be read,** nobody is let in and no
+  session ends. The health check `sign-in` names the file.
 - **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's
   `passkeys.json` into `dir`, mode 0600, before the first sign-in. Tried with a file that
   v2's own code wrote and a passkey in software; not with the owner's.

@@ -316,9 +316,14 @@ impl Files {
             kept: Mutex::default(),
             signed_out: Mutex::default(),
         };
-        files.store()?;
-        drop(files.signed_out()?);
+        files.readable()?;
         Ok(files)
+    }
+
+    /// Whether both lists can be read now. While one cannot, no session holds.
+    pub fn readable(&self) -> Result<(), AuthError> {
+        drop(self.kept()?);
+        self.signed_out().map(drop)
     }
 
     /// The passkeys as the file has them now. One that cannot be read lets nobody in.
@@ -384,6 +389,7 @@ impl Files {
     fn signed_out(&self) -> Result<MutexGuard<'_, (String, SignedOut)>, AuthError> {
         let path = self.dir.join(SIGNED_OUT);
         let mut out = self.signed_out.lock().expect("sign-outs");
+        private(&self.dir)?;
         let text = text_of(&path)?;
         if text != out.0 {
             let read = signed_out(&path, &text)?;

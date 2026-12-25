@@ -278,7 +278,7 @@ impl Auth {
 
     /// Whether somebody can sign in, or what is missing for it.
     pub fn ready(&self) -> Result<(), AuthError> {
-        self.files()?.store()?;
+        self.files()?.readable()?;
         self.webauthn().map(drop)
     }
 
@@ -978,6 +978,7 @@ impl Auth {
         let user = self
             .enrolling(ticket)
             .ok_or_else(|| bad("this enrolment expired; sign in again"))?;
+        self.ready()?;
         let (uuid, exclude) = {
             let st = self.files()?.store()?;
             match st.users.iter().find(|u| u.user == user) {
@@ -1133,6 +1134,7 @@ impl Auth {
         id: String,
         of: impl Fn(&str) -> bool,
     ) -> Result<(RequestChallengeResponse, Login), AuthError> {
+        self.ready()?;
         self.sweep();
         let set = self.set();
         let keys: Vec<Passkey> = {
@@ -1604,6 +1606,53 @@ mod tests {
         assert!(a.enrolling(&ticket).is_some());
         revoke(&kept).await;
         assert_eq!(a.enrolling(&ticket), None);
+    }
+
+    #[test]
+    fn sign_outs_that_cannot_be_read_let_nobody_in_and_are_named() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, a) = console(d.path());
+        let (mut own, s) = device(&a);
+        let other = sign_in(&a, &mut own).unwrap();
+        a.sign_out(&other).unwrap();
+        let file = d.path().join("own/signed-out.json");
+        let refused = || {
+            assert_eq!(session(&a, &s), None);
+            let check = a.check();
+            assert!(check.detail.contains("signed-out.json"), "{check:?}");
+            // No way in gives a session that would open nothing.
+            let ticket = a.enrol_ticket(OWNER.into(), &github());
+            for e in [
+                a.oauth_start(Provider::Github).err(),
+                a.login_start().err(),
+                a.register_start(&ticket).err(),
+            ] {
+                let e = e.expect("refused").to_string();
+                assert!(e.contains("signed-out.json"), "{e}");
+            }
+        };
+        let text = std::fs::read(&file).unwrap();
+        for broken in ["", "{"] {
+            std::fs::write(&file, broken).unwrap();
+            refused();
+        }
+        std::fs::write(&file, &text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let chmod = |mode| {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&file, mode).unwrap();
+            };
+            chmod(0o644);
+            refused();
+            chmod(0o600);
+        }
+        // That alone ends no session, and brings none back.
+        assert!(a.ready().is_ok());
+        assert!(session(&a, &s).is_some());
+        assert_eq!(session(&a, &other), None);
+        assert!(sign_in(&a, &mut own).is_ok());
     }
 
     #[test]
