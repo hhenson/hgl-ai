@@ -88,6 +88,9 @@ struct Record {
     op: String,
     /// When the key was bound: no write under it is older.
     at: Time,
+    /// Lookback window in force when bound. None: from before #5278 (default 600 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skew_s: Option<u32>,
     /// None: nothing is on the forge by this document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent: Option<Sent>,
@@ -98,10 +101,24 @@ struct Record {
     settled: Option<Settled>,
 }
 
+impl Record {
+    /// Whether the write that is looked for was sent for this request, also before a stop.
+    fn wrote(&self, asked: &Asked) -> bool {
+        let sent = self.sent.as_ref();
+        sent.is_some_and(|sent| sent.request.as_ref() == Some(&asked.request))
+    }
+}
+
 /// The write went out, or was about to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sent {
     at: Time,
+    /// `at` was updated to the time of HTTP dispatch after the pre-send hub save.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dispatched: bool,
+    /// The request that it was sent for. None: the document is from before #5280.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
     /// The last record of the issue's timeline before it, or 0 where none was recent.
     after: u64,
     /// The label that it renames.
@@ -118,10 +135,23 @@ struct Sent {
 struct Settled {
     /// The request that it was settled for.
     request: String,
+    /// The request whose write made the issue or closed it. It can come again after another
+    /// one was answered. None: no request did, or the document is from before #5280.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
     value: Value,
     /// It is on the forge, and not as asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<String>,
+}
+
+/// What the result says of the request's own part.
+fn own_part(op: &Op) -> Option<&'static str> {
+    match op {
+        Op::Issue { .. } => Some("created"),
+        Op::Close { .. } => Some("closed"),
+        _ => None,
+    }
 }
 
 type Turn = BoxFuture<'static, OwnedMutexGuard<()>>;
@@ -231,10 +261,10 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<Waiting
     asked.allowed()?;
     served(ingress, &asked)?;
     let now = hub.clock().now();
-    let limit = ingress.writes.figures.now().0.limit_s;
-    let limit = now + chrono::Duration::seconds(limit.into());
+    let figures = ingress.writes.figures.now().0;
+    let limit = now + chrono::Duration::seconds(figures.limit_s.into());
     let end = msg.env.until.unwrap_or(limit);
-    bind(hub, &asked, now < end).await?;
+    bind(hub, &asked, now < end, figures.skew_s).await?;
     let turn = ingress.writes.turn(asked.lane());
     Ok(Waiting { asked, turn, end })
 }
@@ -262,7 +292,7 @@ fn served(ingress: &Ingress, asked: &Asked) -> Result<(), String> {
     Ok(())
 }
 
-async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool) -> Result<(), String> {
+async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool, skew_s: u32) -> Result<(), String> {
     const OTHER: &str =
         "the key names another write, or another sender's: a new write takes a new key";
     let name = asked.document();
@@ -281,6 +311,7 @@ async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool) -> Result<(), String>
                     sender: asked.sender.clone(),
                     op: asked.op_name().to_owned(),
                     at: hub.clock().now(),
+                    skew_s: Some(skew_s),
                     sent: None,
                     commented: false,
                     settled: None,
@@ -315,9 +346,9 @@ impl Waiting {
                 ));
             }
         };
-        let mut wrote = false;
+        let mut dispatched = None;
         let reply = loop {
-            let why = match attempt(ingress, hub, &asked, &mut wrote, end).await {
+            let why = match attempt(ingress, hub, &asked, end, &mut dispatched).await {
                 Ok(reply) => break reply,
                 Err(Stop::Refused(why)) => break Reply::refused(redact(&why)),
                 Err(Stop::Again(why)) => redact(&why),
@@ -351,10 +382,18 @@ impl Saved<'_> {
         Ok(())
     }
 
-    async fn settle(&mut self, asked: &Asked, value: Value) -> Result<Reply, Stop> {
+    async fn settle(&mut self, asked: &Asked, mut value: Value) -> Result<Reply, Stop> {
+        let mut by = None;
+        if let Some(part) = own_part(&asked.op) {
+            if value[part] == true {
+                by = self.record.sent.as_ref().and_then(|s| s.request.clone());
+            }
+            value[part] = json!(by.as_ref() == Some(&asked.request));
+        }
         let reply = Reply::value(asked.value(&value));
         self.record.settled = Some(Settled {
             request: asked.request.clone(),
+            by,
             value,
             refused: None,
         });
@@ -379,14 +418,15 @@ async fn attempt(
     ingress: &Ingress,
     hub: &dyn Hub,
     asked: &Asked,
-    wrote: &mut bool,
     end: Time,
+    dispatched: &mut Option<Time>,
 ) -> Result<Reply, Stop> {
     let refused = |why: &str| Stop::Refused(why.into());
     let again = |why: &str| Stop::Again(why.into());
     let name = asked.document();
     let doc = hub.doc_get(&name).await.map_err(|_| again(HUB))?;
     let doc = doc.ok_or_else(|| refused("the document of the key is gone"))?;
+    let doc_created = doc.created;
     let record = serde_json::from_value::<Record>(doc.value).ok();
     let record = record
         .filter(|record| record.bound == asked.bound)
@@ -401,7 +441,8 @@ async fn attempt(
     served(ingress, asked).map_err(Stop::Refused)?;
     let repo = ingress.repos.values().find(|r| r.repo == asked.repo);
     let repo = repo.ok_or_else(|| refused("not a repository of this adaptor"))?;
-    let skew_s = ingress.writes.figures.now().0.skew_s;
+    let bound_skew = saved.record.skew_s.unwrap_or(Figures::default().skew_s);
+    let skew_s = bound_skew.max(ingress.writes.figures.now().0.skew_s);
     let mut target = Target {
         repo,
         asked,
@@ -423,7 +464,7 @@ async fn attempt(
     }
     let clock = hub.clock();
     loop {
-        let plan = match target.look(&saved.record, *wrote).await? {
+        let plan = match target.look(&saved.record).await? {
             Look::There(value) => {
                 copy(ingress, asked, value["number"].as_u64());
                 return saved.settle(asked, value).await;
@@ -434,9 +475,11 @@ async fn attempt(
                     "issue #{number} was made without {}: the forge token may not set labels",
                     labels.join(", ")
                 );
+                let wrote = saved.record.wrote(asked);
                 saved.record.settled = Some(Settled {
                     request: asked.request.clone(),
-                    value: json!({"number":number,"created":*wrote}),
+                    by: None,
+                    value: json!({"number":number,"created":wrote}),
                     refused: Some(why.clone()),
                 });
                 saved.save().await?;
@@ -446,8 +489,8 @@ async fn attempt(
                 copy(ingress, asked, None);
                 saved.record.commented = true;
                 saved.record.sent = None;
+                *dispatched = None;
                 saved.save().await?;
-                *wrote = false;
                 continue;
             }
             Look::Absent(plan) => plan,
@@ -457,7 +500,13 @@ async fn attempt(
                 return Err(again("the forge took the write and does not show it"));
             }
             let settle = ingress.writes.figures.now().0.settle_s;
-            if clock.now() < sent.at + chrono::Duration::seconds(settle.into()) {
+            let recorded = if sent.dispatched {
+                sent.at
+            } else {
+                sent.at.max(doc_created)
+            };
+            let since = recorded.max(dispatched.unwrap_or(recorded));
+            if clock.now() < since + chrono::Duration::seconds(settle.into()) {
                 return Err(again(
                     "the forge gave no answer to the write and does not show it",
                 ));
@@ -468,31 +517,46 @@ async fn attempt(
                 "the time of the request is over, and the forge does not show the write",
             ));
         }
+        let earlier = saved.record.sent.take();
+        *dispatched = None;
         saved.record.sent = Some(Sent {
             at: clock.now(),
+            dispatched: false,
+            request: Some(asked.request.clone()),
             after: plan.after,
             label: plan.label,
             answered: false,
             made: None,
         });
         saved.save().await?;
+        let sent_at = clock.now();
         let answer = match target.send(&plan).await {
             Ok(Sending::Made(answer)) => answer,
             Ok(Sending::Declined) => {
                 return saved.settle(asked, json!({"outcome":"declined"})).await;
             }
             Ok(Sending::Lost) => {
-                *wrote = true;
+                *dispatched = Some(sent_at);
+                if let Some(sent) = &mut saved.record.sent
+                    && sent_at > sent.at
+                {
+                    sent.at = sent_at;
+                    sent.dispatched = true;
+                    let _ = saved.save().await;
+                }
                 return Err(again("the forge gave no answer to the write"));
             }
             Err(stop) => {
+                // An earlier one can still be found. It is old enough to hold back no try.
                 // Where this is not saved, the next try only waits longer.
-                saved.record.sent = None;
+                saved.record.sent = earlier.map(|mut sent| {
+                    sent.dispatched = true;
+                    sent
+                });
                 let _ = saved.save().await;
                 return Err(stop);
             }
         };
-        *wrote = true;
         let made = target.made(&plan, &answer);
         if let Some(sent) = &mut saved.record.sent {
             sent.answered = true;
@@ -511,11 +575,14 @@ async fn repeat(target: &Target<'_>, settled: &Settled) -> Result<Reply, Stop> {
     let asked = target.asked;
     let first = settled.request == asked.request;
     let mut value = settled.value.clone();
-    match asked.op {
-        Op::Wait { .. } => value = json!({"present":target.waits().await?}),
-        Op::Issue { .. } if !first => value["created"] = json!(false),
-        Op::Close { .. } if !first => value["closed"] = json!(false),
-        _ => (),
+    if matches!(asked.op, Op::Wait { .. }) {
+        value = json!({"present":target.waits().await?});
+    } else if let Some(part) = own_part(&asked.op) {
+        match &settled.by {
+            Some(by) => value[part] = json!(*by == asked.request),
+            None if !first => value[part] = json!(false),
+            None => (),
+        }
     }
     let reply = Reply::value(asked.value(&value));
     Ok(if first { reply.repeated() } else { reply })

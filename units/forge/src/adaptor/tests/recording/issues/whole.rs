@@ -31,12 +31,17 @@ impl Rig {
 
     /// The issue in all its parts, each text put together, and how many parts there were.
     async fn whole(&self, number: u64) -> (Vec<Value>, usize) {
+        self.whole_within(number, 256 << 10).await
+    }
+
+    async fn whole_within(&self, number: u64, limit: usize) -> (Vec<Value>, usize) {
         let (mut texts, mut parts) = (Vec::<Value>::new(), 0);
         let mut body = json!({"issue":{"repo":"alpha","number":number}});
         let mut goes_on = false;
         loop {
             let part = self.v2(body.clone()).await;
-            assert!(part.to_string().len() <= (256 << 10) + 200);
+            let len = part.to_string().len();
+            assert!(len <= limit, "{len} > {limit}: {part}");
             parts += 1;
             for mut text in part["issue"]["texts"].as_array().unwrap().clone() {
                 let more = text.as_object_mut().unwrap().remove("goes_on").is_some();
@@ -271,17 +276,29 @@ async fn whole_issue_parts_follow_configured_answer_bytes() {
     let body = "abcdefghij".repeat(20);
     rig.forge().item(50, "Short", &body, "2026-12-17T00:00:00Z");
     let figures = FindFigures {
-        answer_bytes: 160,
+        answer_bytes: 340,
         ..FindFigures::default()
     };
     let repo = provider(rig.script.clone());
     let dir = Some(rig.dir.path().to_owned());
     rig.texts = find::Texts::new(vec![repo], dir, figures, None);
     rig.once().await;
-    let (texts, parts) = rig.whole(50).await;
+    let (texts, parts) = rig.whole_within(50, 340).await;
     assert!(parts > 1, "{parts}");
     assert_eq!(texts.len(), 1);
     assert_eq!(texts[0]["text"], body);
+
+    // A page budget that cannot fit the envelope, metadata, and minimum content is refused.
+    let small = FindFigures {
+        answer_bytes: 160,
+        ..FindFigures::default()
+    };
+    let repo = provider(rig.script.clone());
+    let dir = Some(rig.dir.path().to_owned());
+    rig.texts = find::Texts::new(vec![repo], dir, small, None);
+    rig.once().await;
+    let why = rig.why(json!({"issue":{"repo":"alpha","number":50}})).await;
+    assert!(why.contains("answer_bytes"), "{why}");
 }
 
 #[tokio::test(start_paused = true)]
