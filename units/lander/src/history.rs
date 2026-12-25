@@ -12,6 +12,7 @@ use crate::{
     loss::{self, Lost, Turns},
     queue::NotNow,
     risk::{Issues, short},
+    settings::Figures,
     unread,
     visits::{Name, Pull},
 };
@@ -27,7 +28,7 @@ use tokio::sync::Mutex;
 
 mod index;
 mod mend;
-use index::{Changes, Index, Lately, Old, Ref, WIDE};
+use index::{Changes, Index, Lately, Old, Ref};
 
 /// Every document of the lander.
 const OWN: &str = "doc.lander.";
@@ -35,12 +36,6 @@ const HEAD: &str = "doc.lander.evidence";
 const PAGES: &str = "doc.lander.evidence.page.";
 /// The head of a copy whose EVT is gone, by the time when that was made.
 const ENDED: &str = "doc.lander.evidence.before.";
-
-/// The head names this many pages itself, and their facts are in memory. The
-/// next page moves them into the index.
-const LISTED: usize = 16;
-/// Pages kept in memory after a read, for the next look at the same asks.
-const KEPT: usize = 32;
 
 /// The kinds of keys in the index: a fact under a subject, what Forge told of
 /// a pull request, and each pull request that is open by that.
@@ -64,8 +59,8 @@ const FACTS: [&str; 11] = [
     "evt.tester.verdict",
 ];
 const NOT_RUN: &str = "evt.tester.not_run";
-/// The designer's word on a contract, and the requests for it and for the
-/// reviews. Only a change of the contracts rests on them.
+/// The designer's word on a change, and the requests for it and for the
+/// reviews. Only a change that needs the designer's read rests on them.
 const READS: [&str; 3] = ["evt.roles.done", "evt.roles.blocked", DECISION];
 const DECISION: &str = "evt.coordinator.decision";
 /// The rule of the request for the designer's read. That and each request for a
@@ -73,10 +68,10 @@ const DECISION: &str = "evt.coordinator.decision";
 /// says, and would wake it for nothing.
 pub(crate) const READ_RULE: &str = "contract-read";
 
-/// The kinds that a landing rests on, each a subject of EVT. `contracts`: it
-/// changes them.
-pub(crate) fn kinds(contracts: bool) -> impl Iterator<Item = &'static str> {
-    let reads = READS.into_iter().filter(move |_| contracts);
+/// The kinds that a landing rests on, each a subject of EVT. `read`: it
+/// needs the designer's read.
+pub(crate) fn kinds(read: bool) -> impl Iterator<Item = &'static str> {
+    let reads = READS.into_iter().filter(move |_| read);
     FACTS.into_iter().chain([NOT_RUN]).chain(reads)
 }
 
@@ -528,6 +523,8 @@ pub struct History {
     head: Head,
     head_revision: Revision,
     index: Index,
+    /// How many pages the head names itself before they move into the index.
+    listed: usize,
     /// The facts of the pages that the head names, each with its page.
     recent: BTreeMap<u64, (String, Message)>,
     /// The last page: its revision and its rows.
@@ -596,15 +593,23 @@ fn pull_rows(changes: &mut Changes, (repo, pr): &Name, pull: &Pull) {
 }
 
 impl History {
+    /// Apply live figure updates for inline head pages, index fanout and caches.
+    pub fn configure(&mut self, figures: &Figures) {
+        self.listed = figures.evidence_head_pages.max(1);
+        self.index
+            .configure(figures.evidence_index_rows, figures.evidence_index_cache);
+        self.read.resize(figures.evidence_page_cache);
+    }
+
     /// [Self::load] at the start of the lander. It begins the copy, also where
     /// EVT was made again: the old one is kept beside it, and none of its
     /// facts and places is in the new one. A copy that cannot be read is made anew.
-    pub async fn open(hub: Arc<dyn Hub>) -> Result<Self> {
+    pub async fn open(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let written = match hub.doc_get(HEAD).await? {
             None => {
                 if begun(hub.as_ref()).await? {
                     // The head is lost, and what was acknowledged does not come again.
-                    return Self::reload(hub).await;
+                    return Self::reload(hub, figures).await;
                 }
                 let made = evt_made(hub.as_ref()).await?;
                 let mut head = Head::new(made);
@@ -613,7 +618,7 @@ impl History {
             }
             Some(saved) => {
                 let Ok(old) = Head::read(saved.value.clone()) else {
-                    return Self::reload(hub).await;
+                    return Self::reload(hub, figures).await;
                 };
                 let next = match evt_made(hub.as_ref()).await {
                     Ok(made) if made != old.made => {
@@ -638,16 +643,16 @@ impl History {
         };
         match written {
             // Another instance was first.
-            Ok(_) | Err(HubError::Conflict { .. }) => Self::reload(hub).await,
+            Ok(_) | Err(HubError::Conflict { .. }) => Self::reload(hub, figures).await,
             Err(e) => Err(e.into()),
         }
     }
 
     /// [Self::load], where each part of the index is there and unchanged too. Without one,
     /// no later page can be put away.
-    async fn whole(hub: Arc<dyn Hub>) -> Result<Self> {
+    async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         loop {
-            let mut history = Self::load(hub.clone()).await?;
+            let mut history = Self::load(hub.clone(), figures).await?;
             let root = history.head.root.clone();
             let Err(e) = history.index.check(root.as_ref()).await else {
                 return Ok(history);
@@ -668,18 +673,18 @@ impl History {
 
     /// [Self::load], where a head that cannot be read, or a page or a part of the index
     /// that it rests on, is made anew first.
-    pub async fn reload(hub: Arc<dyn Hub>) -> Result<Self> {
-        let why = match Self::whole(hub.clone()).await {
+    pub async fn reload(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        let why = match Self::whole(hub.clone(), figures).await {
             Err(why) if unread::is_unreadable(&why) => why,
             loaded => return loaded,
         };
-        let mended = match Box::pin(mend::mend(&hub, &why, mend::RANGES)).await {
+        let mended = match Box::pin(mend::mend(&hub, &why, figures)).await {
             Ok(how) => Some(how),
             // Another instance was first.
             Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => None,
             Err(e) => return Err(e.context(format!("{why:#}, and it is not rebuilt"))),
         };
-        let mut history = Self::load(hub).await?;
+        let mut history = Self::load(hub, figures).await?;
         history.mended = mended;
         Ok(history)
     }
@@ -692,7 +697,7 @@ impl History {
     /// A page is written before the head that counts it. A row the head does
     /// not count yet is delivered again. A counted one that is gone is an
     /// error: its place would read as passed.
-    pub async fn load(hub: Arc<dyn Hub>) -> Result<Self> {
+    pub async fn load(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let saved = hub.doc_get(HEAD).await?.context("lost evidence head")?;
         let head = Head::read(saved.value)?;
         // Without the root no fact in the index is found, and its place would read as passed.
@@ -728,14 +733,19 @@ impl History {
             head.facts
         );
         Ok(Self {
-            index: Index::new(hub.clone(), WIDE),
+            index: Index::new(
+                hub.clone(),
+                figures.evidence_index_rows,
+                figures.evidence_index_cache,
+            ),
+            listed: figures.evidence_head_pages.max(1),
             hub,
             head,
             head_revision: saved.revision,
             recent,
             page_revision,
             page,
-            read: Lately::new(KEPT),
+            read: Lately::new(figures.evidence_page_cache),
             mended: None,
         })
     }
@@ -895,7 +905,8 @@ impl History {
     /// Save one delivery at its place. `true`: a new fact. A copy delivered
     /// again changes nothing. A revision another instance wrote is a
     /// [HubError::Conflict]: load again, then take the message again.
-    pub async fn take(&mut self, m: &Message, page_bytes: usize) -> Result<bool> {
+    pub async fn take(&mut self, m: &Message, figures: &Figures) -> Result<bool> {
+        self.configure(figures);
         ensure!(
             m.place.stream == hub::EVENTS && m.place.seq > 0,
             "not an EVT delivery"
@@ -921,12 +932,12 @@ impl History {
             rows.retain(|r| r["seq"] != seq);
             rows.push(row(m));
             let mut value = page_of(head.made, &rows);
-            let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= page_bytes;
+            let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= figures.page_bytes;
             let mut revision = self.page_revision;
             let mut away = BTreeSet::new();
             let mut old = Old::new();
             if head.pages.is_empty() || !fits {
-                if head.pages.len() >= LISTED {
+                if head.pages.len() >= self.listed {
                     (away, old) = self.put_away(&mut head).await?;
                 }
                 // Under a new id, so that two readers never write one page
@@ -955,7 +966,8 @@ impl History {
     /// Move the first pages that this next head names into its index. A head
     /// from before there was one can name many: some go each time.
     async fn put_away(&mut self, head: &mut Head) -> Result<(BTreeSet<String>, Old)> {
-        let away: BTreeSet<String> = head.pages.drain(..LISTED).collect();
+        let count = self.listed.min(head.pages.len());
+        let away: BTreeSet<String> = head.pages.drain(..count).collect();
         let of = |(page, _): &&(String, Message)| away.contains(page);
         let facts = self.recent.values().filter(of);
         head.indexed += facts.clone().count() as u64;

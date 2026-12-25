@@ -3,7 +3,7 @@
 //! what was wrong is put right meanwhile, and no other event is made for it.
 use super::{Attempt, Hub, Result, Stop, digest, hub_away, read_doc};
 use crate::adaptor::read::{backoff, transient_lookup};
-use hgl_ai_kit::{About, Draft};
+use hgl_ai_kit::{About, Draft, redact::redact};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -44,6 +44,10 @@ pub(in crate::adaptor) struct Refusal {
     paths: Vec<String>,
 }
 
+fn clean(line: &str) -> String {
+    redact(line).replace(char::is_control, " ")
+}
+
 impl Refusal {
     pub(super) fn new(cause: Cause, line: String) -> Self {
         let to = match cause {
@@ -53,9 +57,21 @@ impl Refusal {
         Self {
             cause,
             to,
-            line: line.replace(char::is_control, " "),
+            line: clean(&line),
             paths: Vec::new(),
         }
+    }
+
+    /// Mask a refusal loaded from an earlier record before returning,
+    /// persisting or publishing it.
+    pub(super) fn redacted(mut self) -> Self {
+        self.mask();
+        self
+    }
+
+    /// Mask this refusal in place.
+    pub(super) fn mask(&mut self) {
+        self.line = clean(&self.line);
     }
 
     pub(super) fn to(mut self, to: To) -> Self {
@@ -106,7 +122,7 @@ pub(super) async fn earlier(hub: &dyn Hub, id: &str, attempt: Attempt) -> Result
     if attempt == Attempt::Unskip && !saved.sent && !is_told(hub, id).await? {
         return Ok(());
     }
-    Err(Stop::Refused(saved.refusal))
+    Err(Stop::Refused(saved.refusal.redacted()))
 }
 
 /// The refusal that holds, once the hub has its event.
@@ -121,12 +137,13 @@ pub(super) async fn publish(
     let event = event_id(id);
     let (mut saved, revision, new) = match hub.doc_get(&key).await.map_err(untold)? {
         Some(doc) => {
-            let saved = serde_json::from_value::<Saved>(doc.value).map_err(|_| hub_away())?;
+            let mut saved = serde_json::from_value::<Saved>(doc.value).map_err(|_| hub_away())?;
+            saved.refusal = saved.refusal.redacted();
             (saved, doc.revision, false)
         }
         None => {
             let saved = Saved {
-                refusal,
+                refusal: refusal.redacted(),
                 sent: false,
             };
             let made = hub.doc_create(&key, json!(saved)).await;
