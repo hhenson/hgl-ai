@@ -148,7 +148,12 @@ async fn restore(hub: &dyn Hub, queue: &Queue, from: Time, settings: &Settings) 
             }
         };
         match item.state {
-            ItemState::Unsent => queue.add(&item, now, holds.get(&item.id)),
+            ItemState::Unsent => {
+                if item.digest.is_some() && !digest::recover_unsent(hub, &item).await? {
+                    continue;
+                }
+                queue.add(&item, now, holds.get(&item.id));
+            }
             ItemState::Sent | ItemState::Dropped if item.created_at.is_some_and(|t| t < old) => {
                 match hub.doc_delete(&name, doc.revision).await {
                     Ok(()) | Err(HubError::Conflict { .. }) => {}
@@ -284,23 +289,57 @@ impl Notify {
     }
 
     async fn on_digest_tick(&self, hub: &dyn Hub, msg: &Message) -> Handled {
-        let s = self.live.refresh();
-        let q = &self.queue;
-        let has_item = match digest::on_tick(hub, msg, self.from, &s, q).await {
-            Ok(has_item) => has_item,
+        let rules = match hub.doc_get(RULES).await {
+            Ok(doc) => doc.map(|d| d.value),
             Err(e) => return Handled::Stuck(e.to_string()),
         };
-        let rules = match hub.doc_get(RULES).await {
-            Ok(Some(doc)) => doc.value,
-            Ok(None) => return Handled::Done,
-            Err(e) => {
-                tracing::warn!("a digest tick is not counted as a wake: {e}");
-                return Handled::Done;
-            }
+        let s = self.live.refresh();
+        let q = &self.queue;
+        let plan = match digest::prepare_tick(hub, msg, self.from, &s, q).await {
+            Ok(plan) => plan,
+            Err(e) => return Handled::Stuck(e.to_string()),
         };
-        match self.waker.take(&rules, msg, has_item, false).await {
-            Ok(_) => Handled::Done,
-            Err(e) => Handled::Stuck(e.to_string()),
+        match plan {
+            digest::TickPlan::Done { has_item } => {
+                let Some(rules) = rules else {
+                    return Handled::Done;
+                };
+                match self.waker.take(&rules, msg, has_item, false).await {
+                    Ok(_) => Handled::Done,
+                    Err(e) => Handled::Stuck(e.to_string()),
+                }
+            }
+            digest::TickPlan::Create { after, summary } => {
+                let waits = rules.as_ref().is_some_and(|r| wake::may_wait(r, msg));
+                if waits {
+                    let rules = rules.as_ref().expect("waits needs rules");
+                    let taken = self.waker.take(rules, msg, true, true).await;
+                    let hold = taken.as_ref().ok().cloned().flatten();
+                    let h = hold.as_ref();
+                    let created = digest::create_tick(hub, msg, after, summary, &s, q, h).await;
+                    if let Err(e) = created {
+                        return Handled::Stuck(e.to_string());
+                    }
+                    self.waker.stir.notify_one();
+                    match taken {
+                        Ok(_) => Handled::Done,
+                        Err(e) => Handled::Stuck(e.to_string()),
+                    }
+                } else {
+                    let created = digest::create_tick(hub, msg, after, summary, &s, q, None).await;
+                    let has_item = match created {
+                        Ok(has_item) => has_item,
+                        Err(e) => return Handled::Stuck(e.to_string()),
+                    };
+                    let Some(rules) = rules else {
+                        return Handled::Done;
+                    };
+                    match self.waker.take(&rules, msg, has_item, false).await {
+                        Ok(_) => Handled::Done,
+                        Err(e) => Handled::Stuck(e.to_string()),
+                    }
+                }
+            }
         }
     }
 }

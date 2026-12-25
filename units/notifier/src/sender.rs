@@ -15,7 +15,7 @@ use serde_json::to_value;
 use crate::{
     digest::{self, DigestSend},
     item::{Failed, Item, ItemState, QUESTION, Said, asked_at, question_resolved},
-    notify::{self, Notification, Notifier},
+    notify::{self, Notification, Notifier, Priority},
     settings::{Live, Settings},
     wake::{Hold, Waker},
 };
@@ -42,11 +42,14 @@ impl Entry {
     }
 }
 
-/// What a channel took: when, and the deputy's message where it went with it.
+/// What a channel took: when, what it sent, and the deputy's message where it went with it.
 #[derive(Clone, Debug)]
 struct Took {
     channel: &'static str,
     at: Time,
+    title: String,
+    priority: Priority,
+    link: String,
     said: Option<Said>,
 }
 
@@ -235,9 +238,10 @@ impl Sender {
     }
 
     async fn settle_digest(&self, item: &Item, settings: &Settings) -> Result<(), HubError> {
-        if let Some(source) = item.source.as_ref().filter(|s| s.kind == digest::TICK) {
-            let (hub, id, seq, q) = (self.hub.as_ref(), &item.id, source.seq, &self.queue);
-            digest::settle(hub, id, seq, self.from, settings, q).await?;
+        if let Some(meta) = item.digest.as_ref() {
+            let (hub, id, q) = (self.hub.as_ref(), &item.id, &self.queue);
+            let (after, seq, from) = (meta.after, meta.through, self.from);
+            digest::settle(hub, id, after, seq, from, settings, q).await?;
         }
         Ok(())
     }
@@ -294,18 +298,15 @@ impl Sender {
                         }
                     }
                 }
-                if item.source.as_ref().is_some_and(|s| s.kind == digest::TICK) {
+                if item.digest.is_some() {
                     let hub = self.hub.as_ref();
-                    match digest::prepare_send(hub, &mut item, settings).await? {
+                    let prep = digest::prepare_send(hub, &mut item, self.from, settings).await?;
+                    match prep {
                         DigestSend::Send => {}
-                        DigestSend::Updated(summary) => {
+                        DigestSend::Updated => {
                             let value = to_value(&item).expect("an item is JSON");
                             match self.hub.doc_update(name, value, doc.revision).await {
-                                Ok(rev) => {
-                                    doc.revision = rev;
-                                    let id = &item.id;
-                                    digest::update_pending_summary(hub, id, summary).await?;
-                                }
+                                Ok(rev) => doc.revision = rev,
                                 Err(HubError::Conflict { .. }) => continue,
                                 Err(e) => return Err(e),
                             }
@@ -337,6 +338,9 @@ impl Sender {
                         took = Some(Took {
                             channel: kind,
                             at: now,
+                            title: item.title.clone(),
+                            priority: item.priority,
+                            link: item.link.clone(),
                             said: item.said.clone(),
                         });
                         // Kept: where the write below fails, it is not sent once more.
@@ -381,7 +385,10 @@ impl Sender {
             item.state = ItemState::Sent;
             item.channel = Some(sent.channel.into());
             item.sent_at = Some(sent.at);
-            // As it went: a message written meanwhile did not go with it.
+            // As it went: a message or prune written meanwhile did not go with it.
+            item.title = sent.title.clone();
+            item.priority = sent.priority;
+            item.link = sent.link.clone();
             item.said = sent.said.clone();
             item.next_at = None;
             item.failures.clear();

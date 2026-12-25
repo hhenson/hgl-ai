@@ -104,6 +104,10 @@ pub struct Item {
     pub wake: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<Said>,
+    /// Window and bounded summary of a scheduled digest item (distinguishes it from an
+    /// ordinary urgent `evt.scheduler.tick` and keeps retry pruning atomic with the item).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<crate::digest::DigestItem>,
 }
 
 use hgl_ai_kit::clock::compact::option as stamp;
@@ -141,18 +145,20 @@ impl Item {
             next_at: Some(now),
             wake: None,
             said: None,
+            digest: None,
         }
     }
 
     /// The item of a scheduled digest tick, to be sent now.
     pub fn digest_at(
         id: &str,
-        seq: u64,
+        digest: crate::digest::DigestItem,
         title: String,
         priority: Priority,
         link: String,
         now: Time,
     ) -> Self {
+        let seq = digest.through;
         Self {
             id: id.to_owned(),
             title,
@@ -172,6 +178,7 @@ impl Item {
             next_at: Some(now),
             wake: None,
             said: None,
+            digest: Some(digest),
         }
     }
 

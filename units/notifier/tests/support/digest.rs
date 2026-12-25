@@ -782,3 +782,300 @@ async fn a_wakes_row_for_scheduler_tick_counts_and_wakes_the_deputy() {
     let notes = fleet.noted(2).await;
     assert_eq!(notes.len(), 2);
 }
+
+/// Crash between creating `doc.notifier.item.<tick>` and recording `pending` in
+/// `doc.notifier.digest`: an answer during downtime still drops the digest before send.
+#[tokio::test]
+async fn a_crash_before_pending_record_still_prunes_answered_p2_on_restart() {
+    let mut fleet = Fleet::new(&[]).await;
+    let up = fleet.start().await;
+
+    let q = ask("p2", "Answered while pending unwritten");
+    fleet.question("ask-1", "q-00000201", q).await;
+    let gate = fleet.bus.gate("create:doc.notifier.digest");
+    let seq1 = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    gate.reached().await;
+    up.stop().await;
+    gate.open();
+
+    assert_eq!(fleet.cursor().await, None);
+    let item = fleet.item("tick-digest-1").await.unwrap();
+    assert_eq!(item["state"], "unsent");
+    assert!(fleet.attempts.try_recv().is_err());
+
+    // Answered during downtime with no `doc.owner.thread` document.
+    fleet.answer("ans-1", "q-00000201").await;
+    let _up = fleet.start().await;
+    fleet.settled("tick-digest-1", "dropped", "").await;
+    fleet
+        .once(digest::RECORD, |v| {
+            v["through"] == seq1 && v.get("pending").is_none()
+        })
+        .await;
+    assert!(fleet.attempts.try_recv().is_err(), "never sent");
+}
+
+/// A later tick that reads an active `pending` right as the sender settles it is not stranded
+/// in `deferred`; it loops and delivers its window immediately.
+#[tokio::test]
+async fn a_tick_arriving_as_pending_settles_is_not_stranded_in_deferred() {
+    let mut fleet = Fleet::new(&[Some("HTTP 500")]).await;
+    let mut up = fleet.start().await;
+
+    let q = ask("p2", "First pending");
+    fleet.question("ask-1", "q-00000211", q).await;
+    let seq1 = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-digest-1", "unsent", "HTTP 500").await;
+
+    fleet
+        .landed("land-1", "demo", 60, "notifier", "rules")
+        .await;
+    // Pause tick-2 inside `reconcile` after it reads `tick-digest-1` as still `unsent`.
+    let gate = fleet.bus.gate("get:doc.notifier.item.tick-digest-1");
+    let seq2 = fleet.tick("tick-digest-2", "digest", 2, 300).await;
+    gate.reached().await;
+
+    // Let tick-1 retry, settle, and drain an empty `deferred` slot while tick-2 is paused.
+    fleet.after(30);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-digest-1", "sent", "").await;
+    fleet
+        .once(digest::RECORD, |v| {
+            v["through"] == seq1 && v.get("pending").is_none()
+        })
+        .await;
+
+    // Resume tick-2: `record_deferred` sees no pending and tick-2 delivers immediately.
+    gate.open();
+    assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
+    let second = fleet.attempts.recv().await.unwrap();
+    let expected = "Digest: 1 landed\nLanded:\n- demo#60 (notifier)";
+    assert_eq!(second.title, expected);
+    fleet.settled("tick-digest-2", "sent", "").await;
+    fleet
+        .once(digest::RECORD, |v| {
+            v["through"] == seq2 && v.get("pending").is_none() && v.get("deferred").is_none()
+        })
+        .await;
+}
+
+/// Concurrent drain of an empty deferred tick B by both sender and handler cannot clear a
+/// newer pending tick C materialized by the handler.
+#[tokio::test]
+async fn a_stale_empty_deferred_drain_does_not_clear_a_newer_pending_digest() {
+    let mut fleet = Fleet::new(&[Some("HTTP 500")]).await;
+    let mut up = fleet.start().await;
+
+    let q = ask("p2", "Pending A");
+    fleet.question("ask-1", "q-00000251", q).await;
+    fleet.tick("tick-a", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-a").await, Handled::Done);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-a", "unsent", "HTTP 500").await;
+
+    // Empty deferred tick B arrives while A is pending.
+    let seq_b = fleet.tick("tick-b", "digest", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-b").await, Handled::Done);
+
+    // Gate A's settle write and the sender's subsequent empty-B advance write.
+    let point = format!("put:{}", digest::RECORD);
+    let (settle_a, sender_b) = (fleet.bus.gate(&point), fleet.bus.gate(&point));
+    fleet.after(30);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-a", "sent", "").await;
+    settle_a.reached().await;
+    settle_a.open();
+    sender_b.reached().await;
+
+    // While sender's empty-B advance is paused, handler drains B and materializes C.
+    fleet
+        .landed("land-c", "demo", 99, "notifier", "rules")
+        .await;
+    let seq_c = fleet.tick("tick-c", "digest", 3, 300).await;
+    assert_eq!(handled(&mut up, "tick-c").await, Handled::Done);
+    let cur = fleet.cursor().await.unwrap();
+    assert_eq!(cur["through"], seq_b);
+    assert_eq!(cur["pending"]["item"], "tick-c");
+
+    // Resume stale sender write for B: pending C stays intact and delivers cleanly.
+    sender_b.open();
+    let third = fleet.attempts.recv().await.unwrap();
+    let expected = "Digest: 1 landed\nLanded:\n- demo#99 (notifier)";
+    assert_eq!(third.title, expected);
+    fleet.settled("tick-c", "sent", "").await;
+    fleet
+        .once(digest::RECORD, |v| {
+            v["through"] == seq_c && v.get("pending").is_none()
+        })
+        .await;
+}
+
+/// If settling the cursor fails after pruning the last p2 question of a pending digest,
+/// replaying the answer still settles the cursor and drains any deferred tick.
+#[tokio::test]
+async fn a_failed_settlement_during_answer_prune_retries_and_drains_deferred_tick() {
+    let mut fleet = Fleet::new(&[Some("HTTP 500")]).await;
+    let mut up = fleet.start().await;
+
+    let q = ask("p2", "Pruned before cut");
+    fleet.question("ask-1", "q-00000221", q).await;
+    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-digest-1", "unsent", "HTTP 500").await;
+
+    fleet
+        .landed("land-1", "demo", 70, "notifier", "rules")
+        .await;
+    let seq2 = fleet.tick("tick-digest-2", "digest", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
+
+    // Cut the next write to `doc.notifier.digest` so settlement fails after dropping item 1.
+    fleet.bus.cut(digest::RECORD, 0);
+    fleet.answer("ans-1", "q-00000221").await;
+    stuck(&mut up, "ans-1").await;
+    let item1 = fleet.item("tick-digest-1").await.unwrap();
+    assert_eq!(item1["state"], "dropped");
+
+    // On retry after backoff, settlement succeeds and drains deferred tick-digest-2.
+    fleet.after(30);
+    assert_eq!(handled(&mut up, "ans-1").await, Handled::Done);
+    let second = fleet.attempts.recv().await.unwrap();
+    let expected = "Digest: 1 landed\nLanded:\n- demo#70 (notifier)";
+    assert_eq!(second.title, expected);
+    fleet.settled("tick-digest-2", "sent", "").await;
+    fleet
+        .once(digest::RECORD, |v| {
+            v["through"] == seq2 && v.get("pending").is_none() && v.get("deferred").is_none()
+        })
+        .await;
+}
+
+/// Races between the sender and answer pruning on a mixed digest neither send a stale
+/// unpruned title nor record a pruned title when the channel already took the original one.
+#[tokio::test]
+async fn a_mixed_digest_race_between_sender_and_answer_prune_is_consistent() {
+    // 1. Sender reads old mixed item, paused while answer handler writes pruned item.
+    let mut fleet = Fleet::new(&[Some("HTTP 500")]).await;
+    let mut up = fleet.start().await;
+    let q1 = ask("p2", "Race prune");
+    fleet.question("ask-1", "q-00000231", q1).await;
+    fleet
+        .landed("land-1", "demo", 80, "notifier", "rules")
+        .await;
+    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-digest-1", "unsent", "HTTP 500").await;
+
+    let gate = fleet.bus.gate("get:doc.notifier.item.tick-digest-1");
+    fleet.after(30);
+    gate.reached().await;
+    fleet.answer("ans-1", "q-00000231").await;
+    assert_eq!(handled(&mut up, "ans-1").await, Handled::Done);
+    gate.open();
+
+    let retry = fleet.attempts.recv().await.unwrap();
+    let expected = "Digest: 1 landed\nLanded:\n- demo#80 (notifier)";
+    assert_eq!(retry.title, expected);
+    assert_eq!(retry.priority, Priority::Normal);
+    let item = fleet.settled("tick-digest-1", "sent", "").await;
+    assert_eq!(item["title"], expected);
+
+    // 2. Channel takes original mixed digest while answer handler prunes before `sent` write.
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let q2 = ask("p2", "In flight mix");
+    fleet.question("ask-2", "q-00000232", q2).await;
+    fleet
+        .landed("land-2", "demo", 81, "notifier", "rules")
+        .await;
+    let gate = fleet.bus.gate("put:doc.notifier.item.tick-digest-1");
+    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert!(sent.title.contains("In flight mix"), "{}", sent.title);
+    gate.reached().await;
+    fleet.answer("ans-2", "q-00000232").await;
+    assert_eq!(handled(&mut up, "ans-2").await, Handled::Done);
+    gate.open();
+    let item = fleet.settled("tick-digest-1", "sent", "").await;
+    assert_eq!(item["title"], sent.title);
+    assert_eq!(item["priority"], "high");
+}
+
+/// An urgent non-digest `evt.scheduler.tick` does not advance `doc.notifier.digest` or skip
+/// preceding undigested events.
+#[tokio::test]
+async fn an_urgent_non_digest_tick_does_not_advance_the_digest_cursor() {
+    let mut fleet = Fleet::new(&[]).await;
+    let rules = fleet.bus.connect("rules");
+    let now = rules.doc_get(RULES).await.unwrap().unwrap();
+    let urgent = json!({ "urgent": [{ "event": "evt.scheduler.tick" }] });
+    rules.doc_update(RULES, urgent, now.revision).await.unwrap();
+    let mut up = fleet.start().await;
+
+    fleet
+        .landed("land-1", "demo", 90, "notifier", "rules")
+        .await;
+    let q = ask("p2", "Not skipped by watch");
+    fleet.question("ask-1", "q-00000241", q).await;
+    fleet.tick("tick-watch-1", "watch", 1, 300).await;
+    let watch = fleet.attempts.recv().await.unwrap();
+    assert_eq!(watch.title, "tick watch #1");
+    fleet.settled("tick-watch-1", "sent", "").await;
+    assert_eq!(fleet.cursor().await, None);
+
+    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "Digest: 1 p2 question, 1 landed\n\
+         Questions (p2):\n\
+         - Not skipped by watch\n\
+         Landed:\n\
+         - demo#90 (notifier)"
+    );
+    fleet.settled("tick-digest-1", "sent", "").await;
+}
+
+/// A `wakes` row at stage `instead` holds a digest for the deputy and sends the deputy's
+/// message above it.
+#[tokio::test]
+async fn a_digest_tick_honors_instead_wakes_for_the_deputy() {
+    let rows = json!([{
+        "event": "evt.scheduler.tick",
+        "stage": "instead",
+        "per_day": 10,
+        "minutes": 10,
+    }]);
+    let mut fleet = Fleet::waking(rows, 0).await;
+    let mut up = fleet.start().await;
+
+    fleet
+        .landed("land-1", "demo", 95, "notifier", "rules")
+        .await;
+    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err(), "held for deputy");
+
+    let note = fleet.noted(1).await[0].env.id.clone();
+    let body = json!({ "type": "message", "note": note, "text": "All clear." });
+    let about = About {
+        ask: Some("c-00000095".into()),
+        ..About::default()
+    };
+    let draft = Draft::new("evt.roles.question", body).id("dep-1");
+    let draft = draft.about(about).from_seat("deputy", "deputy");
+    let bridge = fleet.bus.connect("bridge.host-a");
+    bridge.publish(draft).await.unwrap();
+    assert_eq!(handled(&mut up, "dep-1").await, Handled::Done);
+
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(sent.said.as_deref(), Some("All clear."));
+    let expected = "Digest: 1 landed\nLanded:\n- demo#95 (notifier)";
+    assert_eq!(sent.title, expected);
+    fleet.settled("tick-digest-1", "sent", "").await;
+}

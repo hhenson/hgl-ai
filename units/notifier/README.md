@@ -93,13 +93,15 @@ a channel takes it, that question is pruned before retry (dropping the digest an
 the cursor if nothing else remains, or re-rendering the remaining entries).
 
 `doc.notifier.digest`, private to this unit, holds the settled sequence `through`, any
-`pending` digest item (with its structured summary), and any `deferred` later tick that
-arrived while `pending` was still unsent. `through` advances only once the digest item
-settles as `sent` (or `dropped`), and any `deferred` tick is materialized immediately upon
-settlement (and on restart reconciliation). A restart before delivery keeps `through`
-unadvanced and retries; a restart after `sent` is recorded reconciles the cursor without
-sending again. As for any item ("Delivery", 4), a process killed between a channel accepting
-the message and recording `sent` sends it once more after restart.
+`pending` digest item, and any `deferred` later tick that arrived while `pending` was still
+unsent (the bounded digest window and summary live on `doc.notifier.item.<tick id>` so
+pruning stays atomic with the item and `doc.notifier.digest` stays small). `through`
+advances only once the digest item settles as `sent` (or `dropped`), and any `deferred` tick
+is materialized immediately upon settlement (and on restart reconciliation). A restart before
+delivery keeps `through` unadvanced and retries; a restart after `sent` is recorded
+reconciles the cursor without sending again. As for any item ("Delivery", 4), a process
+killed between a channel accepting the message and recording `sent` sends it once more after
+restart.
 
 ## Delivery
 
