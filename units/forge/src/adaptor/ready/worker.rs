@@ -5,9 +5,9 @@ use super::{Attempt, Cause, EVENTS, Hub, Intent, Result, Seat, Stop, Work};
 use super::{hub_away, read_doc, refuse};
 use crate::adaptor::{
     read::{backoff, transient_lookup},
-    tiers,
+    record, tiers,
 };
-use hgl_ai_kit::Place;
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -148,14 +148,10 @@ async fn read(
     record.map(Some).ok_or_else(unreadable)
 }
 
-/// The place in EVT of the decision for this binding of `name`, which opened that life.
-async fn decided(
-    hub: &dyn Hub,
-    binding: &Binding,
-    opened: &Opened,
-    name: &str,
-    attempt: Attempt,
-) -> Result<u64> {
+/// The place in EVT of the decision for this binding of `name`. The place of the opening
+/// does not stand in for it, also once EVT has dropped both: a queued Ready is kept for
+/// longer, and can be from between the two.
+async fn decided(hub: &dyn Hub, binding: &Binding, name: &str, attempt: Attempt) -> Result<u64> {
     let mut decision = None;
     if let Some(step) = binding.step.as_deref() {
         decision = loop {
@@ -169,21 +165,6 @@ async fn decided(
     let decision = decision.filter(|m| m.env.kind == tiers::SUBJECT && m.place.stream == EVENTS);
     if let Some(decision) = decision {
         return Ok(decision.place.seq);
-    }
-    // EVT drops its oldest events first. Once it has dropped the opening too, the
-    // decision is not one that has yet to come.
-    if opened.place > 0 && !opened.unnamed {
-        let place = Place::new(EVENTS, opened.place);
-        let event = loop {
-            match hub.read_at(&place).await {
-                Ok(event) => break event,
-                Err(e) if attempt == Attempt::Unskip && transient_lookup(&e) => backoff(hub).await,
-                Err(_) => return Err(hub_away()),
-            }
-        };
-        if event.is_none() {
-            return Ok(opened.place);
-        }
     }
     // Without it an old Ready is like a new one, so none is taken.
     Err(Stop::Stuck(format!(
@@ -249,7 +230,7 @@ pub(super) async fn check(
             (Some(known), _) => Some(*known),
             (None, Some(binding)) => Some(Begun {
                 binding: opened.first,
-                place: decided(hub, binding, &opened, &name, attempt).await?,
+                place: decided(hub, binding, &name, attempt).await?,
             }),
             (None, None) => None,
         };
@@ -280,8 +261,9 @@ pub(super) async fn check(
 }
 
 /// Each worker has its own record. Where the lives have no place, those of two workers
-/// are told apart by the decisions that opened them, and by whether the worker that
-/// began the claim's life still has it.
+/// are told apart by the decisions that opened them, by where the issue was last opened,
+/// and by whether a worker of the claim's life still has it. Where these do not say, the
+/// Ready waits.
 pub(super) async fn standing(
     hub: &dyn Hub,
     work: &Work,
@@ -313,14 +295,35 @@ pub(super) async fn standing(
             Standing::Same
         });
     }
-    if opening.place < start {
-        return Ok(Standing::Ended);
+    // A worker that was bound since the issue was last opened or closed is of the life
+    // now. Before that it can be too: a read that is asked for states the issue anew.
+    let stated = loop {
+        match record::issue_stated(hub, &work.repo, work.issue).await {
+            Ok(stated) => break stated,
+            Err(StatusCode::SERVICE_UNAVAILABLE) if attempt == Attempt::Unskip => {
+                backoff(hub).await;
+            }
+            Err(_) => return Err(hub_away()),
+        }
+    };
+    let since = |place: u64| stated.is_some_and(|stated| place > stated);
+    if since(opening.place) && since(start) {
+        return Ok(Standing::Same);
     }
-    for (role, begun) in &claim.begun {
-        let record = read(hub, &seat(role, work), work, attempt).await?;
-        if record.is_some_and(|r| !r.cleared && r.opened().first == begun.binding) {
-            return Ok(Standing::Same);
+    if opening.place > start {
+        for (role, begun) in &claim.begun {
+            let record = read(hub, &seat(role, work), work, attempt).await?;
+            if record.is_some_and(|r| !r.cleared && r.opened().first == begun.binding) {
+                return Ok(Standing::Same);
+            }
+        }
+        if since(opening.place) {
+            return Ok(Standing::Later);
         }
     }
-    Ok(Standing::Later)
+    Err(Stop::Stuck(format!(
+        "nothing says whether {} was bound in the life of {} that has its pull request: its bridge clears it if its own has ended",
+        seat(&work.worker, work).written(),
+        work.task()
+    )))
 }

@@ -24,6 +24,7 @@ impl Ready<'_> {
             confirmed_head: None,
             empty_opening: None,
             tips: Vec::new(),
+            told: None,
             starts: Vec::new(),
             sent: None,
             rejected: None,
@@ -79,6 +80,7 @@ impl Ready<'_> {
                 intent.created = Some(pr);
                 intent.confirmed_head = None;
                 intent.empty_opening = None;
+                intent.forget_told();
             }
             return Ok((intent, revision, false));
         }

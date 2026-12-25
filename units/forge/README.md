@@ -179,11 +179,14 @@ life, on a new branch or the same one, with a new marker. The claim goes by the 
 the bindings and, where the bind that began the life named none, by that binding's number.
 A turn of the life before can still run after the opening. So a Ready is of this life only
 if it came after the coordinator's decision for the worker's first binding of it that is not
-void (`step`). It waits while the hub does not have that decision, but if the hub has dropped
-the event of the opening too, the place of the opening (`life`) counts. The claim keeps the
-place in `since`. Where no bind names the life, a worker whose decision is from before the
-claim's life is of an ended one and is refused. One with a later decision is of the claim's
-life as long as the worker that began it still has it, and else begins the next.
+void (`step`). It waits while the hub does not have that decision, also if the hub has dropped
+it: `skip` such a Ready, and have the coordinator start the task again. The claim keeps the
+place in `since` from the first look on. Where no bind names the life, the claim keeps its
+workers in `begun`: the one that began it, and each other once a Ready of it is published. A
+new binding of one of them begins the next life. Another worker is of the claim's life if both
+were bound since the issue was last opened, or if it was bound later and a worker of that life
+still has it. It begins the next life if it alone was bound since then. Else its Ready waits:
+its bridge clears it if its own life has ended.
 It keeps the pull requests before in `past`, once the forge showed that they were the
 task's. They stay the task's, and a closed one of them does not count for the branch. A
 create without a known pull request can still arrive for `settle_s`, so the later life

@@ -468,6 +468,7 @@ impl Ready<'_> {
             } else {
                 // A different reported tip can be the opening or a later
                 // update. Reconcile it with the feed on the next attempt.
+                intent.told = Some(intent.tips.len());
                 intent.tips.push(head.to_owned());
             }
         }

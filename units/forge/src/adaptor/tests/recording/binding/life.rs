@@ -15,9 +15,10 @@ pub(super) fn later(ingress: &Ingress, id: &str, branch: &str, host: &str) -> Me
 
 /// The bridge binds the worker again, here on this host.
 pub(super) async fn reopen(bus: &MemoryHub, host: &str) {
+    let step = decide(bus, 2).await;
     record(bus, |doc| {
         let bindings = doc["bindings"].as_array_mut().unwrap();
-        bindings.push(json!({"number":2,"host":host,"again":true,"life":LIFE}));
+        bindings.push(json!({"number":2,"host":host,"again":true,"life":LIFE,"step":step}));
     })
     .await;
 }
@@ -263,9 +264,10 @@ async fn a_lost_save_is_made_up_for_also_with_a_pull_request_of_an_ended_life() 
     next_pull(&state, LATER);
     let second = later(&ingress, "second", LATER, "host-b");
     assert_eq!(apply(&ingress, &second).await, Handled::Done);
+    let step = decide(&bus, 3).await;
     record(&bus, |doc| {
         let bindings = doc["bindings"].as_array_mut().unwrap();
-        bindings.push(json!({"number":3,"host":"host-b","again":true,"life":THIRD}));
+        bindings.push(json!({"number":3,"host":"host-b","again":true,"life":THIRD,"step":step}));
     })
     .await;
     let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
@@ -570,6 +572,19 @@ async fn pin_record(bus: &MemoryHub, change: impl FnOnce(&mut Value)) {
     written.unwrap();
 }
 
+/// The bridge binds a worker again, with no place of the opening.
+fn again(number: u64, host: &str, step: String) -> impl FnOnce(&mut Value) + use<> {
+    let binding = json!({"number":number,"host":host,"again":true,"step":step});
+    move |doc| {
+        doc["cleared"] = json!(false);
+        doc["bindings"].as_array_mut().unwrap().push(binding);
+    }
+}
+
+fn waits(outcome: &Handled) -> bool {
+    matches!(outcome, Handled::Stuck(why) if why.contains("nothing says whether"))
+}
+
 fn by_pin(ingress: &Ingress, id: &str, branch: &str) -> Message {
     let mut msg = sent_by(ingress, id, "pin-updater", "pin");
     msg.body["branch"] = json!(branch);
@@ -604,13 +619,6 @@ async fn the_lives_of_two_workers_are_told_apart_also_without_a_place() {
     bind_pin(&bus).await;
     let step = decide(&bus, 1).await;
     pin_record(&bus, |doc| doc["bindings"][0]["step"] = json!(step)).await;
-    let again = |number: u64, host: &str, step: String| {
-        let binding = json!({"number":number,"host":host,"again":true,"step":step});
-        move |doc: &mut Value| {
-            doc["cleared"] = json!(false);
-            doc["bindings"].as_array_mut().unwrap().push(binding);
-        }
-    };
     close(&state);
     next_pull(&state, LATER);
     let step = decide(&bus, 2).await;
@@ -621,8 +629,8 @@ async fn the_lives_of_two_workers_are_told_apart_also_without_a_place() {
     let marker = claim(&ingress).await["marker"].clone();
 
     // The bridge has not cleared the pin updater of the first life yet.
-    let why = refusal(apply(&ingress, &by_pin(&ingress, "old", LATER)).await);
-    assert!(why.contains("is of an ended life of demo#12"), "{why}");
+    let outcome = apply(&ingress, &by_pin(&ingress, "old", LATER)).await;
+    assert!(waits(&outcome), "{outcome:?}");
 
     // It is bound again in the implementor's life, and goes on with its pull request.
     let step = decide(&bus, 3).await;
@@ -636,20 +644,90 @@ async fn the_lives_of_two_workers_are_told_apart_also_without_a_place() {
     assert_eq!((&saved["pr"], &saved["marker"]), (&json!(41), &marker));
     assert_eq!(state.lock().unwrap().posts, 2);
 
-    // The implementor's life has ended, and the pin updater begins the next one.
+    // The life has ended, and the bridge has cleared the implementor only.
     record(&bus, |doc| doc["cleared"] = json!(true)).await;
-    let step = decide(&bus, 4).await;
-    pin_record(&bus, again(3, "host-a", step)).await;
     state.lock().unwrap().task = Task {
         issue: 12,
         branch: THIRD,
         pr: 42,
     };
     let ingress = start(&bus, &state);
+    let delayed = by_pin(&ingress, "delayed", THIRD);
+    assert_ne!(apply(&ingress, &delayed).await, Handled::Done);
+    assert_eq!(claim(&ingress).await["pr"], 41);
+    assert_eq!(state.lock().unwrap().posts, 2);
+
+    // Bound again, it begins the next one.
+    let step = decide(&bus, 4).await;
+    pin_record(&bus, again(3, "host-a", step)).await;
     let third = by_pin(&ingress, "third", THIRD);
     assert_eq!(apply(&ingress, &third).await, Handled::Done);
     assert_eq!(claim(&ingress).await["pr"], 42);
     assert_eq!(state.lock().unwrap().posts, 3);
+}
+
+/// The pin updater was bound first, and the implementor's Ready came first.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_was_bound_before_the_one_that_began_the_claims_life_is_of_it() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    bind_pin(&bus).await;
+    close(&state);
+    next_pull(&state, LATER);
+    let hub = ingress.hub.as_ref();
+    // Any event stands for the opening.
+    let step = decide(&bus, 7).await;
+    let opening = hub.fetch(&step).await.unwrap().unwrap().place.seq;
+    let step = decide(&bus, 3).await;
+    pin_record(&bus, again(2, "host-a", step)).await;
+    let step = decide(&bus, 2).await;
+    record(&bus, again(2, "host-b", step)).await;
+    let second = later(&ingress, "second", LATER, "host-b");
+    assert_eq!(apply(&ingress, &second).await, Handled::Done);
+
+    let pin = by_pin(&ingress, "pin", LATER);
+    let outcome = apply(&ingress, &pin).await;
+    assert!(waits(&outcome), "{outcome:?}");
+    let about = (Some("demo"), Some(12), None::<u64>, "open");
+    let last = format!("doc.forge.last.{}", crate::fact::digest(&about));
+    let stated = json!({"value":"open","id":"forge-opening"});
+    hub.doc_create(&last, stated).await.unwrap();
+    let seen = "doc.forge.seen.forge-opening";
+    hub.doc_create(seen, json!(opening)).await.unwrap();
+    assert_eq!(apply(&ingress, &pin).await, Handled::Done);
+    let saved = claim(&ingress).await;
+    assert_eq!(saved["pr"], 41);
+    assert_eq!(saved["begun"]["pin"]["binding"], 2);
+    assert_eq!(state.lock().unwrap().posts, 2);
+}
+
+/// The queue keeps a Ready for longer than the hub keeps its events.
+#[tokio::test(start_paused = true)]
+async fn a_ready_waits_if_the_hub_has_dropped_the_opening_and_the_decision() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    close(&state);
+    next_pull(&state, LATER);
+    let hub = ingress.hub.as_ref();
+    let mut places = Vec::new();
+    for number in [8, 9, 2] {
+        let step = decide(&bus, number).await;
+        places.push(hub.fetch(&step).await.unwrap().unwrap().place);
+    }
+    let opening = places[0].seq;
+    record(&bus, |doc| {
+        let binding =
+            json!({"number":2,"host":"host-a","again":true,"life":opening,"step":"step-2"});
+        doc["bindings"].as_array_mut().unwrap().push(binding);
+    })
+    .await;
+    let mut late = ready(&ingress, "late", 12, LATER, "host-a");
+    late.place = places[1].clone();
+    for place in &places {
+        bus.remove(place);
+    }
+    let outcome = apply(&ingress, &late).await;
+    assert!(waits(&outcome), "{outcome:?}");
+    assert_eq!(state.lock().unwrap().posts, 1);
+    assert_eq!(claim(&ingress).await["pr"], 40);
 }
 
 /// Only the kit's handler of that unskip may finish its batch, under its lease.
@@ -684,20 +762,24 @@ async fn an_ordinary_delivery_leaves_the_batch_of_an_unskip() {
 /// The answer to the create names #39, which is another's, and #40 is still open.
 #[tokio::test(start_paused = true)]
 async fn an_open_pull_request_goes_on_also_if_the_answer_named_another() {
-    let (bus, _) = MemoryHub::scripted();
-    let answer = json!({"number":39}).to_string();
-    let state = Arc::new(StdMutex::new(Forge {
-        after_create: Some(Reply::new(201, answer)),
-        ..Default::default()
-    }));
-    let ingress = start(&bus, &state);
-    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
-    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
-    assert_eq!(claim(&ingress).await["created"], 39);
-    reopen(&bus, "host-b").await;
-    let msg = later(&ingress, "second", BRANCH, "host-b");
-    assert_eq!(apply(&ingress, &msg).await, Handled::Done);
-    let saved = claim(&ingress).await;
-    assert_eq!((&saved["pr"], &saved["life"]), (&json!(40), &json!(LIFE)));
-    assert_eq!(state.lock().unwrap().posts, 1);
+    // The other one can also be at another head, where this branch never was.
+    let head = json!({"number":39,"head":{"sha":NEXT},"base":{"sha":BASE}});
+    for (answer, tips) in [(json!({"number":39}), Value::Null), (head, json!([NEXT]))] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            after_create: Some(Reply::new(201, answer.to_string())),
+            ..Default::default()
+        }));
+        let ingress = start(&bus, &state);
+        let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+        assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+        assert_eq!(claim(&ingress).await["created"], 39);
+        assert_eq!(claim(&ingress).await["tips"], tips);
+        reopen(&bus, "host-b").await;
+        let msg = later(&ingress, "second", BRANCH, "host-b");
+        assert_eq!(apply(&ingress, &msg).await, Handled::Done);
+        let saved = claim(&ingress).await;
+        assert_eq!((&saved["pr"], &saved["life"]), (&json!(40), &json!(LIFE)));
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
 }

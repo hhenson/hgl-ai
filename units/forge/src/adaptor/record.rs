@@ -345,6 +345,24 @@ fn state_key(about: &About, field: &str) -> String {
     )
 }
 
+/// The place in EVT of the last event that said that the issue is open or closed. None:
+/// there was none.
+pub(super) async fn issue_stated(hub: &dyn Hub, repo: &str, issue: u64) -> Outcome<Option<u64>> {
+    let about = About {
+        repo: Some(repo.to_owned()),
+        issue: Some(issue),
+        ..Default::default()
+    };
+    let last = hub.doc_get(&state_key(&about, "open")).await;
+    let Some(last) = last.map_err(lookup_error)? else {
+        return Ok(None);
+    };
+    let id = last.value["id"].as_str().ok_or(BAD)?;
+    let seen = hub.doc_get(&format!("doc.forge.seen.{id}")).await;
+    let seen = seen.map_err(lookup_error)?.map(|doc| doc.value);
+    Ok(seen.and_then(|seen| seen.as_u64().or_else(|| seen["seq"].as_u64())))
+}
+
 // Provider comment IDs are permanent. The delete receipt is a tombstone,
 // and an edit supersedes a late creation, including across restarts.
 pub(super) async fn superseded(

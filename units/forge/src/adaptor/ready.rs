@@ -108,6 +108,9 @@ struct Intent {
     // Exact refs seen before an uncertain POST could be reconciled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tips: Vec<String>,
+    /// Which of `tips` only the answer to the create gave: it is of the number there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told: Option<usize>,
     /// For each time that the create was sent again: how many of `tips` were seen
     /// before. The pull request's marker says which create made it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -122,8 +125,8 @@ struct Intent {
     /// The task's life that it is of, as the bridge's record has it; 0 for the first.
     #[serde(default, skip_serializing_if = "is_first")]
     life: u64,
-    /// By its role, the worker that began the life that it is of, where the bind named
-    /// no place of it.
+    /// By role, the workers of the life that it is of, where the bind that began it named
+    /// no place: the one that began it, and each other once a Ready of it is published.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     begun: BTreeMap<String, Begun>,
     /// By the worker's role, [`Life::opening`] as last read. It says nothing of the life
@@ -272,6 +275,26 @@ impl Intent {
             return Some(0);
         }
         (0..=self.starts.len()).find(|&n| *body == self.text("Closes", n))
+    }
+
+    /// Adds the branch's tip, as the forge has it now. False if the claim has it already.
+    fn see(&mut self, tip: String) -> bool {
+        if self.tips_since(self.starts.len()).last() != Some(&tip) {
+            self.tips.push(tip);
+            return true;
+        }
+        let told = self.told.is_some_and(|told| told + 1 == self.tips.len());
+        if told {
+            self.told = None;
+        }
+        told
+    }
+
+    /// The answer to the create was of another pull request.
+    fn forget_told(&mut self) {
+        if let Some(told) = self.told.take().filter(|told| *told < self.tips.len()) {
+            self.tips.remove(told);
+        }
     }
 
     /// The tips seen since that create was sent.
@@ -1035,6 +1058,7 @@ async fn publish(
                 if intent.unsent && intent.pr.is_none() && intent.created.is_none() {
                     intent.branch = work.branch.clone();
                     intent.tips.clear();
+                    intent.told = None;
                 } else {
                     let closed = match intent.pr.or(intent.created) {
                         Some(pr) => record::closed(hub, name, pr)
@@ -1098,8 +1122,7 @@ async fn publish(
     let mut again = false;
     let tracking = if !intent.unsent && intent.pr.is_none() {
         let tip = provider::tip(repo, &work.branch, Cause::Moved).await?;
-        if intent.tips_since(intent.starts.len()).last() != Some(&tip) {
-            intent.tips.push(tip);
+        if intent.see(tip) {
             let prior = revision.ok_or_else(hub_away)?;
             revision = Some(
                 hub.doc_update(&key, json!(intent), prior)
@@ -1425,6 +1448,7 @@ async fn publish(
     if intent.pr.is_none() || (adopted && intent.passing != passing) {
         intent.pr = Some(number);
         intent.tips.clear();
+        intent.told = None;
         intent.starts.clear();
         intent.rejected = None;
         intent.passing = passing;
@@ -1486,9 +1510,16 @@ async fn publish(
     if !finished {
         result.map_err(|e| publication_error(e, &work.branch))?;
     }
-    if adopted {
+    let role = &work.worker;
+    let joins = !adopted && !intent.begun.is_empty() && !intent.begun.contains_key(role);
+    let joins = life.opening.filter(|_| joins);
+    if let Some(opening) = joins {
+        intent.begun.insert(role.clone(), opening);
+    }
+    if adopted || joins.is_some() {
         intent.pass();
-        // If this is lost, the task's next Ready finds that this one was published.
+        // If this is lost, the task's next Ready finds that this one was published, or
+        // the worker joins with its own next one.
         let _ = hub.doc_update(&key, json!(intent), revision).await;
     }
     Ok(())
