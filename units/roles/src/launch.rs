@@ -6,6 +6,7 @@ use crate::{
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{REPO_ENV, TURN_ENV},
     job::Job,
+    limits::{Limits, TURN_GIB},
     note_send::TurnHandler,
     redact::{redact, single_line},
     soft_limit,
@@ -131,10 +132,11 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
     let profile = if j.control() { "seat" } else { &j.role };
+    let gib = Limits::read(env).count(&TURN_GIB);
     let mut cmd = command(env, "hgl-ai")?;
     cmd.args([
         "cap",
-        "96G",
+        &format!("{gib}G"),
         "--time",
         &soft_limit::HARD_SECS.to_string(),
         "--soft-time",
@@ -350,10 +352,17 @@ impl Run {
         self.ending = Some(json!({"kind":"start-failed","why":why}));
         bail!("{why}");
     }
-    /// Cap ran no adaptor, or the adaptor no model: no model read the prompt.
+    /// The run is reported as one that did not start.
     fn not_started(&self) -> bool {
         let ending = self.ending.as_ref();
         ending.is_some_and(|ending| ending["kind"] == "start-failed")
+    }
+    /// Cap says that it ran no adaptor, or the adaptor that it ran no model, whatever else
+    /// ended the run: no model read the prompt.
+    fn unread(&self, cap: &Value) -> bool {
+        let ended = self.result["ended"]["kind"].as_str();
+        (cap["started"] == false && !self.adaptor_output)
+            || matches!(ended, Some("cannot-start" | "spawn-failed"))
     }
     fn validate_adaptor(&mut self, code: i32) -> Result<()> {
         let r = &self.result;
@@ -624,22 +633,21 @@ pub async fn launch(
         done=control.beside(turn,limits,out,stop)=>done,
         err=endpoint.serve(handler,bridge.as_ref())=>{stop();child.wait().await?;err?;bail!("listener stopped");}
     };
-    if let Some(reason) = end {
-        run.ending = Some(json!({"kind":"controller-ended","reason":reason}));
-        bail!("controller ended: {reason}");
-    }
-    // Reject duplicate cap results before interpreting a single one.
-    cap?;
-    // A hard limit can truncate the adaptor stream.
-    let status = status?.code();
-    let ended = run
-        .complete_cap(status, cap_result, diagnostic)
-        .and_then(|code| {
-            seat?;
-            run.validate_adaptor(code)?;
-            Ok(code)
-        });
-    if let (true, Some(before)) = (run.not_started(), marked.get()) {
+    let unread = cap.is_ok() && run.unread(&cap_result);
+    let ended = (|| -> Result<i32> {
+        if let Some(reason) = end {
+            run.ending = Some(json!({"kind":"controller-ended","reason":reason}));
+            bail!("controller ended: {reason}");
+        }
+        // Reject duplicate cap results before interpreting a single one.
+        cap?;
+        // A hard limit can truncate the adaptor stream.
+        let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
+        seat?;
+        run.validate_adaptor(code)?;
+        Ok(code)
+    })();
+    if let (true, Some(before)) = (unread || run.not_started(), marked.get()) {
         handler.trees.mark_merge(dir, before)?;
     }
     let code = ended?;
@@ -704,6 +712,7 @@ mod tests {
             let mut run = Run::default();
             let cap = json!({"started":false,"status":code,"command_status":code,
                 "memory_limit":limit=="memory","time_limit":limit=="time","stopped":false});
+            assert!(run.unread(&cap));
             run.complete_cap(Some(code), cap, None).unwrap_err();
             assert_eq!(run.ending.unwrap(), json!({"kind":"limit","limit":limit}));
         }

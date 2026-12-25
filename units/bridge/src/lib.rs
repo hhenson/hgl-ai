@@ -9,6 +9,7 @@ mod bound;
 mod chores;
 mod command;
 mod completion;
+mod deputy;
 mod dispatch;
 mod dispatch_hold;
 mod ending;
@@ -411,6 +412,8 @@ struct SeatRt {
     owed: held::Owed,
     pending: VecDeque<Delivery>,
     known: passed::Known,
+    /// The deputy's alone ([`deputy`]).
+    desk: deputy::Desk,
     running: Option<RunningTurn>,
     /// The result of the running turn, whose end is still to be written.
     done: Option<TurnOut>,
@@ -431,6 +434,8 @@ struct RunState {
     logins: accounts::Shown,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
+    /// The documents of seats that are not served here and left sessions here ([`deputy`]).
+    left_behind: std::collections::BTreeSet<String>,
     /// The seats that are held as their documents cannot be read. A worker followed
     /// here and a served seat's topics keep their own.
     unread: BTreeMap<String, seat::Unread>,
@@ -697,7 +702,10 @@ impl Bridge {
             .bound
             .get(name)
             .and_then(|b| bindings::in_force(&b.seen));
-        let binding = bound.or_else(|| self.seats.get(name).map(|s| &s.cfg.binding));
+        let binding = bound.or_else(|| {
+            let seat = self.seats.get(name)?;
+            Some(seat.desk.running.as_ref().unwrap_or(&seat.cfg.binding))
+        });
         binding.map_or(Value::Null, |b| b["account"].clone())
     }
 

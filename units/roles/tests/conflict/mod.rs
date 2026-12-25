@@ -348,27 +348,36 @@ fn a_role_killed_with_an_untouched_merge_commits_it_only_after_a_run_that_ended_
 }
 
 /// hgl-ai#4879: a start that failed, in cap or in the adaptor, shows nobody the merge,
-/// whatever else changed.
+/// whatever else changed or ended the run.
 #[test]
 fn a_run_that_never_started_was_not_shown_the_merge() {
-    for cap in [false, true] {
+    for (cap, ending) in [
+        (None, "start-failed"),
+        (Some("not-found"), "start-failed"),
+        (Some("time"), "limit"),
+    ] {
         let f = Fixture::new();
         let main = f.conflicting();
         f.only_gone();
-        if cap {
+        if let Some(cap) = cap {
             let own = f.src.join("own");
             let own = own.display();
             script(
                 &f.root.join("bin/seat-claude"),
                 &format!("echo own >'{own}'\nexec location/program \"$@\""),
             );
-            f.cap.answer("not-found.json").unwrap();
+            if cap == "time" {
+                let limit = r#"s/"time_limit":false/"time_limit":true/"#;
+                fs::write(f.root.join("not-started"), format!("{limit}\n")).unwrap();
+            } else {
+                f.cap.answer("not-found.json").unwrap();
+            }
         } else {
             f.model("echo own >own");
             f.run.answer("cannot-start.json").unwrap();
         }
         let r = f.turn(&f.sent_back(&main));
-        assert_eq!(r["failure"]["ending"]["kind"], "start-failed", "{r}");
+        assert_eq!(r["failure"]["ending"]["kind"], ending, "{r}");
         f.pushed(&r);
         assert_eq!(f.rev("HEAD^2"), None);
         assert_eq!(f.show("HEAD:own"), "own\n");

@@ -930,6 +930,26 @@ fn pooled_build(
 }
 
 #[test]
+fn only_a_step_that_the_pool_admitted_is_marked_so() {
+    let host = super::admission::Host::new(8 << 30, 8, true);
+    for pooled in [true, false] {
+        let mut build = pooled_build(&host, &[("a", 1, None)]);
+        if !pooled {
+            build.opts.admission = None;
+        }
+        // The recipe's own word for it counts for nothing.
+        let forged = ("HGL_AI_STEP_POOLED".to_owned(), "1".to_owned());
+        build.recipe.env.extend([forged]);
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            assert_eq!(step.pooled, pooled);
+            pass()
+        });
+        let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        assert_eq!(statuses(&done.summary), [StepStatus::Pass]);
+    }
+}
+
+#[test]
 fn only_dispatchable_waiters_can_hold_up_other_builds() {
     for (group, busy, peer_can_start) in [
         ("default", 0, true), // the backfill takes the waiter's group

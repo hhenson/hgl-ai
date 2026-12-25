@@ -2005,9 +2005,11 @@ impl Trees {
             }
         }
         // In a merge, conflict markers of the path's own size (`conflict-marker-size`) and of
-        // those that Git wrote in the file, also in one that Git shows as binary (`-diff`): a
-        // text merge writes them there too, and a worker can move the file. One over the size
-        // limit is refused already, and can be more than the memory holds.
+        // each size that Git wrote in it, for a worker can move the file to a name of another
+        // size. Also in one that Git shows as binary (`-diff`): a text merge writes them there
+        // too. One over the size limit is refused already, and can be more than the memory
+        // holds.
+        let wrote: BTreeSet<_> = written.values().flatten().copied().collect();
         let mut markers = Named::default();
         let paths = changed.difference(&oversize).filter(|_| merging);
         let paths: Vec<_> = paths.cloned().collect();
@@ -2016,8 +2018,7 @@ impl Trees {
             let sizes = self.marker_sizes(src, &names, env)?;
             for (path, line, text) in self.own_lines(src, base, theirs, Some(chunk), env)? {
                 let own = sizes.get(&path).copied().unwrap_or(7);
-                let wrote = written.get(&path_key(&path)).into_iter().flatten();
-                if wrote.chain([&own]).any(|size| is_marker(&text, *size)) {
+                if wrote.iter().chain([&own]).any(|n| is_marker(&text, *n)) {
                     markers.push(&format!("{}:{line}", String::from_utf8_lossy(&path)));
                     excluded.insert(path);
                 }

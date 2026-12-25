@@ -219,7 +219,7 @@ impl View {
                         found.push(Answer {
                             note: note.note.id.clone(),
                             at: note.at(),
-                            by: note.by()?,
+                            by: note.by(&self.rules)?,
                             task: dispatch::task(msg),
                             means,
                             after: None,
@@ -289,7 +289,12 @@ impl View {
                 let account = dispatch_hold::login_of(row.unwrap_or(&Value::Null), name);
                 let host = bindings::holder(self.value(name))?;
                 let role = bound::control_role(&self.rules, name);
-                (name.as_str(), role, json!({"host":host,"account":account}))
+                let mut binding = json!({"host":host});
+                // The deputy has a login for each turn: its document says why none is free.
+                if role != deputy::ROLE {
+                    binding["account"] = json!(account);
+                }
+                (name.as_str(), role, binding)
             }
         };
         let config = |name: &str| SeatConfig {
@@ -298,6 +303,9 @@ impl View {
             binding: binding.clone(),
             text: String::new(),
         };
+        // The deputy's note is no work on the task that it names.
+        let none = Value::Null;
+        let task = if role == deputy::ROLE { &none } else { task };
         let seats = [config(desk), config(by)];
         let covers = |hold: &Hold| seats.iter().any(|seat| hold.covers(seat, task));
         Some(holds.into_iter().filter(covers).collect())
@@ -551,7 +559,7 @@ impl View {
             let text = format!("its document cannot be read, and only a drop gets past it: {drop}");
             return Ok(Why::new("held", text));
         }
-        let by = open.by()?;
+        let by = open.by(&self.rules)?;
         let docs = BTreeSet::from([by.as_str(), served.as_str()]);
         for name in &docs {
             if let Some(turn) = self.turn(name)["id"].as_str() {
@@ -575,6 +583,7 @@ impl View {
         };
         let holds = self.holds(&by, &task);
         let reason = said["held"]["reason"].as_str();
+        let recorded = deputy::recorded(self.value(&served), id);
         match said["state"].as_str() {
             // No turn starts without them, for a `deliver` neither.
             Some("held") if reason == Some(passed::UNREAD) => {
@@ -590,6 +599,12 @@ impl View {
                 let clear = clear(&holds);
                 let text = format!("{by} is held by {by_hold}: {clear}, or {deliver}");
                 return Ok(Why::new("held", text));
+            }
+            _ if recorded.is_some() => {
+                let (why, spent) = recorded.unwrap_or_default();
+                let waits = if spent { "limited" } else { "held" };
+                let text = format!("{id} waits at {served}: {why}. End that, or {deliver}");
+                return Ok(Why::new(waits, text));
             }
             // Its login: a hold has an id.
             Some("held") if said["held"]["id"].is_null() => {
@@ -797,8 +812,13 @@ impl Open {
     }
 
     /// The seat whose turn takes it: a control seat's note that names a task is for the
-    /// topic of that task.
-    fn by(&self) -> Result<String> {
+    /// topic of that task. The deputy opens none.
+    fn by(&self, rules: &Value) -> Result<String> {
+        if let Seat::Control { name } = &self.seat
+            && bound::control_role(rules, name) == deputy::ROLE
+        {
+            return seat::key(&self.seat);
+        }
         if let (Seat::Control { name } | Seat::Topic { name, .. }, Some(msg)) =
             (&self.seat, &self.msg)
             && let Some(topic) = topics::name(name, msg)?
@@ -1470,6 +1490,85 @@ mod tests {
             assert!(text.contains(hold), "{text}");
             assert_eq!(text.matches("hold clear").count(), 1, "{text}");
         }
+    }
+
+    /// The deputy has a section in place of a row. Neither a hold of the fleet nor one of the
+    /// task that its note names keeps the note, nor one of a login that has its name. Its
+    /// document says for what each note waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_of_the_deputy_waits_for_what_its_seat_states() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let hub = rig.p.connect("rules");
+        let live = hub.doc_get(RULES).await.unwrap().unwrap();
+        let mut rules = live.value;
+        rules["deputy"] = json!({"host":"one","default":"quick",
+            "models":{"quick":{"model":"model-a","accounts":["login"]}}});
+        hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        let seat = json!({"kind":"control","name":"deputy"});
+        let waits = json!([{"model":"quick","notes":["said"],"for":"login login: not signed in"},
+            {"model":"deep","notes":["next"],"for":"login x: spent","until":"20261225T000000Z",
+                "spent":true}]);
+        let doc = json!({"seat":seat,"serving":"one","asks":[],"waits":waits});
+        rig.doc("doc.bridge.seat.control.deputy", doc).await;
+        let said = Draft::new("note.said", json!({"text":"Go on?"}));
+        for id in ["said", "next"] {
+            rig.sent("owner", seat.clone(), id, task(31), said.clone())
+                .await;
+        }
+        let stated = json!({"reason":"login login: not signed in","queued":2});
+        rig.held(seat, stated).await;
+        rig.holds(json!([
+            {"id":7,"reason":"fleet","covers":{"kind":"fleet"}},
+            {"id":8,"reason":"task","covers":{"kind":"task","task":task(31)}},
+            {"id":9,"reason":"login","covers":{"kind":"account","account":"deputy"}}]))
+            .await;
+
+        let done = rig.look().await;
+        for (id, waits, why) in [
+            (
+                "said",
+                "held",
+                "waits at deputy: login login: not signed in.",
+            ),
+            ("next", "limited", "login x: spent, until 20261225T000000Z."),
+        ] {
+            assert_eq!(note(&done, id)["waits"], waits);
+            let text = text_of(&done, id);
+            assert!(text.contains(why), "{text}");
+            assert!(!text.contains("hold clear"), "{text}");
+        }
+    }
+
+    /// Every login of the one note is spent, so its seat states `limited`, and so is the note.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_of_the_deputy_whose_logins_are_spent_is_limited() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let hub = rig.p.connect("rules");
+        let live = hub.doc_get(RULES).await.unwrap().unwrap();
+        let mut rules = live.value;
+        rules["deputy"] = json!({"host":"one","default":"quick",
+            "models":{"quick":{"model":"model-a","accounts":["login"]}}});
+        hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        let seat = json!({"kind":"control","name":"deputy"});
+        let waits = json!([{"model":"quick","notes":["said"],"for":"login login: spent",
+            "until":"20261225T000000Z","spent":true}]);
+        let doc = json!({"seat":seat,"serving":"one","asks":[],"waits":waits});
+        rig.doc("doc.bridge.seat.control.deputy", doc).await;
+        let said = Draft::new("note.said", json!({"text":"Go on?"}));
+        rig.sent("owner", seat.clone(), "said", task(31), said)
+            .await;
+        let body = json!({"host":"one","seat":seat,"role":deputy::ROLE,"state":"limited"});
+        let event = Draft::new("evt.bridge.seat", body);
+        rig.bridge.publish(event).await.unwrap();
+
+        let done = rig.look().await;
+        assert_eq!(note(&done, "said")["waits"], "limited");
+        let text = text_of(&done, "said");
+        let why = "login login: spent, until 20261225T000000Z.";
+        assert!(text.contains(why), "{text}");
+        assert_eq!(done.value["hosts"][0]["seats"][0]["state"], "limited");
     }
 
     /// The fleet table places the desk, so its row names no account: a hold of its profile's

@@ -22,10 +22,13 @@ fn roots(staged: &Staged) -> Vec<PathBuf> {
 // original turn at a time so each gets its own stream and binding history.
 #[tokio::test]
 async fn service() {
-    let turns = "bridge/evt.bridge.turn.v2.examples/ok/";
-    let staged = Staged::new(|name| !name.starts_with(turns));
+    let turns = ["v2", "v3"].map(|v| format!("bridge/evt.bridge.turn.{v}.examples/ok/"));
+    let of = |name: &str| turns.iter().position(|dir| name.starts_with(dir));
+    let staged = Staged::new(|name| of(name).is_none());
     let roots = [staged.contracts()];
-    fs::create_dir_all(roots[0].join(turns)).unwrap();
+    for dir in &turns {
+        fs::create_dir_all(roots[0].join(dir)).unwrap();
+    }
     // The requests to rebuild a thread and a timeline name a task that no
     // example event is about. Open it.
     let events = "forge/evt.forge.issue.v1.examples/ok";
@@ -39,20 +42,20 @@ async fn service() {
         opened.to_string(),
     )
     .unwrap();
-    let mut count = 0;
-    for (name, text) in inputs::CONTRACTS
-        .iter()
-        .filter(|(name, _)| name.starts_with(turns) && name.ends_with(".json"))
-    {
+    let mut counts = [0; 2];
+    for (name, text) in inputs::CONTRACTS.iter() {
+        let Some(version) = of(name).filter(|_| name.ends_with(".json")) else {
+            continue;
+        };
         let target = roots[0].join(name);
         fs::write(&target, text).unwrap();
         contract::service(&roots, &staged.unit(), hgl_ai_state::start)
             .await
             .assert_clean();
         fs::remove_file(target).unwrap();
-        count += 1;
+        counts[version] += 1;
     }
-    assert!(count > 0);
+    assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
 }
 
 #[tokio::test]
