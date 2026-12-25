@@ -585,7 +585,7 @@ struct SetIndex {
     wanted: Map<String, String>,
     release_builds: Map<String, (String, Map<String, String>)>,
     id_meta: IdMeta,
-    artifact_builds: Set<String>,
+    ordinary_latest: Map<(String, String, String), String>,
     runs: Map<String, String>,
     retried: Set<String>,
     stalled: Map<String, String>,
@@ -655,11 +655,12 @@ impl SetIndex {
                 }
             }
         }
-        let mut artifact_builds = Set::new();
+        // Mirror `Plan::latest_attempt` (`proof.rs:1110-1127`) for ordinary targets:
+        // only `set["builds"]`, only complete builds (`without` empty), newest by `(seq, id)`.
+        let mut ordinary_latest_rank: Map<(String, String, String), (u64, String)> = Map::new();
         for key in ["builds", "unbuilt"] {
             if let Some(builds) = set[key].as_object() {
                 for (id, artifact) in builds {
-                    artifact_builds.insert(id.clone());
                     if let Some(unit) = artifact["unit"].as_str() {
                         id_meta.unit.insert(id.clone(), unit.to_owned());
                     }
@@ -670,9 +671,29 @@ impl SetIndex {
                     if let Some(ver) = artifact["version"].as_str().filter(|s| !s.is_empty()) {
                         id_meta.version.insert(id.clone(), ver.to_owned());
                     }
+                    if key == "builds"
+                        && artifact["without"].as_array().is_none_or(Vec::is_empty)
+                        && let Some(unit) = artifact["unit"].as_str().filter(|s| !s.is_empty())
+                        && let Some(ver) = artifact["version"].as_str().filter(|s| !s.is_empty())
+                        && let Some(plat) = artifact["platform"].as_str().filter(|s| !s.is_empty())
+                    {
+                        let seq = artifact["seq"].as_u64().unwrap_or(0);
+                        let map_key = (unit.to_owned(), ver.to_owned(), plat.to_owned());
+                        let cand = (seq, id.clone());
+                        match ordinary_latest_rank.get(&map_key) {
+                            Some(prev) if *prev >= cand => {}
+                            _ => {
+                                ordinary_latest_rank.insert(map_key, cand);
+                            }
+                        }
+                    }
                 }
             }
         }
+        let ordinary_latest: Map<(String, String, String), String> = ordinary_latest_rank
+            .into_iter()
+            .map(|(k, (_, id))| (k, id))
+            .collect();
 
         let flight = flight_info(&set["flight"]);
         if let Some(f) = &flight
@@ -907,7 +928,7 @@ impl SetIndex {
             wanted,
             release_builds,
             id_meta,
-            artifact_builds,
+            ordinary_latest,
             runs,
             retried,
             stalled,
@@ -1208,21 +1229,13 @@ impl SetIndex {
         true
     }
 
-    fn is_ordinary_artifact_id(
-        &self,
-        id: &str,
-        unit: &str,
-        want_ver: &str,
-        platform: &str,
-    ) -> bool {
-        let Some(bid) = self.id_meta.build.get(id) else {
-            return false;
-        };
-        self.artifact_builds.contains(bid)
-            && self.id_meta.unit.get(id).map(String::as_str) == Some(unit)
-            && self.id_meta.version.get(id).map(String::as_str) == Some(want_ver)
-            && (platform.is_empty()
-                || self.id_meta.platform.get(id).map(String::as_str) == Some(platform))
+    fn latest_ordinary_build(&self, unit: &str, ver: &str, platform: &str) -> Option<&str> {
+        if platform.is_empty() {
+            return None;
+        }
+        self.ordinary_latest
+            .get(&(unit.to_owned(), ver.to_owned(), platform.to_owned()))
+            .map(String::as_str)
     }
 
     fn host_has_stalled_waiting_id(
@@ -1259,6 +1272,8 @@ impl SetIndex {
         }
         let want_ver = self.wanted.get(unit).map(String::as_str);
         let want_build = self.expected_build_for(host, unit, platform);
+        let latest_ord = want_ver.and_then(|v| self.latest_ordinary_build(unit, v, platform));
+        let eff_want_build = want_build.or(latest_ord);
         let superseded = self.host_has_healthy_forced_override(
             host,
             meta,
@@ -1268,12 +1283,13 @@ impl SetIndex {
             want_ver,
             want_build,
         );
-        let ordinary_id = !self.is_other_host_signed_id(host, id)
-            || want_ver.is_some_and(|v| self.is_ordinary_artifact_id(id, unit, v, platform));
         if !superseded && self.host_needs_ordinary(host, platform, unit, rec) {
-            let matches_ordinary = match want_build {
+            let matches_ordinary = match eff_want_build {
                 Some(b) => self.waiting_id_matches_target(id, Some(b), want_ver),
-                None => ordinary_id && self.waiting_id_matches_target(id, None, want_ver),
+                None => {
+                    !self.is_other_host_signed_id(host, id)
+                        && self.waiting_id_matches_target(id, None, want_ver)
+                }
             };
             if matches_ordinary {
                 return true;
@@ -1306,12 +1322,20 @@ impl SetIndex {
                 return true;
             }
         }
+        let ord_settled = want_ver.is_some_and(|v| rec["installed"].as_str() == Some(v))
+            && eff_want_build.is_some_and(|b| rec["build"].as_str() == Some(b));
         !superseded
             && want_build.is_none()
-            && ordinary_id
+            && !ord_settled
             && !self.host_ordinary_complete(host, platform, unit, rec)
-            && self.waiting_id_matches_target(id, None, want_ver)
-            && self.id_meta.build.get(id).map(String::as_str) != rec["build"].as_str()
+            && match eff_want_build {
+                Some(b) => self.waiting_id_matches_target(id, Some(b), want_ver),
+                None => {
+                    !self.is_other_host_signed_id(host, id)
+                        && self.waiting_id_matches_target(id, None, want_ver)
+                        && self.id_meta.build.get(id).map(String::as_str) != rec["build"].as_str()
+                }
+            }
     }
 
     fn has_flight(&self, host: &str, unit: &str) -> bool {
@@ -1328,8 +1352,8 @@ impl SetIndex {
         if f.host != host || f.unit != ask.unit {
             return false;
         }
-        if f.request.as_deref() == Some(ask.id.as_str()) {
-            return true;
+        if let Some(req) = f.request.as_deref() {
+            return req == ask.id;
         }
         if f.version != ask.version {
             return false;
@@ -1406,7 +1430,7 @@ impl SetIndex {
         if flight_stalled && self.flight_matches_ask(host, &meta.platform, ask) {
             return true;
         }
-        if !flight_stalled && self.flight_matches_ask(host, &meta.platform, ask) {
+        if !flight_stalled && self.flight_is_for_ask(ask) && self.has_flight(host, &ask.unit) {
             return false;
         }
         if self.override_any_build_held(ask) {
@@ -1505,7 +1529,7 @@ impl SetIndex {
         false
     }
 
-    fn flight_is_stalled(&self, hosts: &KnownHosts) -> bool {
+    fn flight_is_stalled(&self, hosts: &KnownHosts, filter_host: Option<&str>) -> bool {
         let Some(f) = &self.flight else {
             return false;
         };
@@ -1521,7 +1545,7 @@ impl SetIndex {
             return true;
         }
         let Some(meta) = hosts.get(&f.host) else {
-            return true;
+            return filter_host.is_none_or(|w| w == f.host);
         };
         if meta.blocked {
             return true;
@@ -1907,7 +1931,7 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
     let restart_hosts = object_keys(&value["restarts"]);
     let index = SetIndex::from_set(&value["set"]);
     let known_hosts = collect_known_hosts(&value["hosts"], &value["restarts"], &index);
-    let flight_stalled = index.flight_is_stalled(&known_hosts);
+    let flight_stalled = index.flight_is_stalled(&known_hosts, filter.host.as_deref());
 
     // Original host membership for `--unit`, before `--waiting`/`--stalled` drop settled units.
     let mut unit_member_hosts = Set::new();
@@ -6517,5 +6541,171 @@ mod tests {
         // override `ov-ghost` targeting `B_BLD_2`.
         let g_s = status(&client, &["--unit", "ghost", "--stalled"]).await;
         assert!(keys(&g_s["set"]["asks"]).is_empty());
+
+        // Part 3 (newer complete build supersedes held older build for `shared`):
+        // Add newer complete Linux build `B_BLD_2` (`seq: 4`, `without: []`) and install it
+        // on `host-lin`, remove `stalled.shared`, and keep `B_NEW` (`seq: 3`) held for
+        // `host-gone`. `--host host-lin --unit shared --stalled` drops the settled unit and B_NEW!
+        let doc = get_doc(&deploy, SET).await;
+        let mut newer_set = doc.value;
+        newer_set["builds"][B_BLD_2] = json!({
+            "unit": "shared",
+            "version": V_2,
+            "platform": "linux-x86_64",
+            "without": [],
+            "passed": true,
+            "evidence": "doc.builder.build.shared2",
+            "seq": 4
+        });
+        newer_set["stalled"]
+            .as_object_mut()
+            .unwrap()
+            .remove("shared");
+        update_doc(&deploy, SET, newer_set, doc.revision).await;
+
+        let hl_doc = get_doc(&deploy, "doc.deploy.host.host-lin").await;
+        let mut hl_val = hl_doc.value;
+        hl_val["units"]["shared"] = unit_rec_build(V_2, V_1, B_BLD_2, "idle", None);
+        update_doc(&deploy, "doc.deploy.host.host-lin", hl_val, hl_doc.revision).await;
+
+        let lin_settled = status(
+            &client,
+            &["--host", "host-lin", "--unit", "shared", "--stalled"],
+        )
+        .await;
+        assert!(keys(&lin_settled["hosts"]).is_empty());
+        assert!(keys(&lin_settled["set"]["waiting"]).is_empty());
+        assert_eq!(render(&lin_settled), NONE_TEXT);
+
+        // Part 4 (cross-host `--host B --stalled` with active `put_back` override on host A,
+        // plus two overrides sharing Linux build/version where the second pins a held macOS build):
+        let set_p4 = json!({
+            "units": {
+                "ovrun": {"version": V_1, "builds": {}, "runs": {}}
+            },
+            "wanted": {"ovrun": V_1},
+            "builds": {
+                B_OLD: {
+                    "unit": "ovrun",
+                    "version": V_2,
+                    "platform": "linux-x86_64",
+                    "without": [],
+                    "passed": true,
+                    "evidence": "doc.builder.build.ovlin",
+                    "seq": 1
+                },
+                B_MAC_1: {
+                    "unit": "ovrun",
+                    "version": V_2,
+                    "platform": "macos-arm64",
+                    "without": [],
+                    "passed": true,
+                    "evidence": "doc.builder.build.ovmac1",
+                    "seq": 2
+                },
+                B_BLD_2: {
+                    "unit": "ovrun",
+                    "version": V_2,
+                    "platform": "macos-arm64",
+                    "without": [],
+                    "passed": true,
+                    "evidence": "doc.builder.build.ovmac2",
+                    "seq": 3
+                }
+            },
+            "waiting": {},
+            "flight": {
+                "signed": {
+                    "order": {
+                        "id": "f-ov1",
+                        "unit": "ovrun",
+                        "host": "host-a",
+                        "version": V_2,
+                        "prior": V_1,
+                        "build": B_OLD
+                    },
+                    "signer": "U1",
+                    "signature": "00"
+                },
+                "prior_build": B_BLD_1,
+                "platform": "linux-x86_64",
+                "without": [],
+                "force": "ov-1",
+                "request": "ov-1"
+            },
+            "asks": {
+                "ov-1": {
+                    "unit": "ovrun",
+                    "version": V_2,
+                    "prior": null,
+                    "signed": null,
+                    "force": "ov-1",
+                    "put_back": 5,
+                    "builds": {"linux-x86_64": B_OLD, "macos-arm64": B_MAC_1},
+                    "since": "20261225T000100Z"
+                }
+            },
+            "ended": {},
+            "ends": {}
+        });
+        let doc = get_doc(&deploy, SET).await;
+        update_doc(&deploy, SET, set_p4, doc.revision).await;
+
+        let ha_p4 = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {"f-ov1": "installing"},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {
+                "ovrun": unit_rec_build(V_1, V_0, B_BLD_1, "installing", Some(V_2))
+            },
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-a", ha_p4).await;
+        let hb_p4 = json!({
+            "running_version": "0.1.0",
+            "updated_at": "20261225T000000Z",
+            "active": {},
+            "blocked": null,
+            "platform": "macos-arm64",
+            "units": {
+                "ovrun": unit_rec_build(V_1, V_0, B_BLD_1, "idle", None)
+            },
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-b", hb_p4).await;
+
+        // Under `--host host-b --stalled`, unqueried `host-a`'s healthy active flight `f-ov1`
+        // must NOT look missing or re-expose historical `put_back=5` on `ov-1`.
+        let b_p4 = status(&client, &["--host", "host-b", "--stalled"]).await;
+        assert!(keys(&b_p4["hosts"]).is_empty());
+        assert!(keys(&b_p4["set"]["asks"]).is_empty());
+        assert_eq!(render(&b_p4), NONE_TEXT);
+
+        // Add second override `ov-2` sharing Linux build `B_OLD` and `V_2` with `ov-1` but
+        // pinning a held macOS build `B_BLD_2`: `--host host-a --stalled` drops active `ov-1`
+        // while keeping blocked `ov-2`, `host-a`'s `ovrun`, and `waiting[B_BLD_2]`.
+        let doc = get_doc(&deploy, SET).await;
+        let mut two_ov = doc.value;
+        two_ov["waiting"] = json!({B_BLD_2: B_RETRY});
+        two_ov["asks"]["ov-2"] = json!({
+            "unit": "ovrun",
+            "version": V_2,
+            "prior": null,
+            "signed": null,
+            "force": "ov-2",
+            "builds": {"linux-x86_64": B_OLD, "macos-arm64": B_BLD_2},
+            "since": "20261225T000200Z"
+        });
+        update_doc(&deploy, SET, two_ov, doc.revision).await;
+
+        let a_two = status(&client, &["--host", "host-a", "--stalled"]).await;
+        assert_eq!(keys(&a_two["set"]["asks"]), vec!["ov-2"]);
+        assert_eq!(keys(&a_two["set"]["waiting"]), vec![B_BLD_2]);
+        assert_eq!(
+            keys(&a_two["hosts"]["doc.deploy.host.host-a"]["units"]),
+            vec!["ovrun"]
+        );
     }
 }
