@@ -380,30 +380,45 @@ async fn a_saved_drop_that_does_not_read_is_no_drop_of_an_ask() -> Result<()> {
 }
 
 /// The attempt of 34 landed, and an operator set it aside. Only a miss that the saved words
-/// show keeps that landing from being stated.
+/// show, of this merge and under the override's own name, keeps that landing from being stated.
 #[tokio::test]
 async fn an_outcome_that_does_not_read_hides_no_landing() -> Result<()> {
-    for (outcome, state, landings) in [
-        (json!(7), "Dispatched", 1),
-        (Value::Null, "Dispatched", 1),
-        (json!("landed"), "Dispatched", 1),
-        (json!("missed"), "Dispatched", 0),
-        (Value::Null, "Missed", 0),
+    for (outcome, state, other, landings) in [
+        (json!(7), "Dispatched", "", 1),
+        (Value::Null, "Dispatched", "", 1),
+        (json!("landed"), "Dispatched", "", 1),
+        (json!("missed"), "Dispatched", "", 0),
+        (Value::Null, "Missed", "", 0),
+        (json!("missed"), "Dispatched", "merge", 1),
+        (json!("missed"), "Dispatched", "by", 1),
     ] {
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         left_open(&fleet, &hub, true).await?;
+        let mut archived = None;
         let (at, _) = edit(&fleet, |value| {
             let nonce = value["attempt"]["nonce"].clone();
-            let aside = json!({"attempt":nonce,"state":state,"outcome":outcome});
+            let mut aside = json!({"attempt":nonce,"state":state,"outcome":outcome});
+            if other == "merge" {
+                aside["merge"] = json!("d".repeat(40));
+            }
             let ask = value["asks"][0].clone();
-            value["drops"] = json!([{"by":"aside","ask":ask,"aside":aside}]);
             value["attempt"]["mark"] = json!(7);
+            if other == "by" {
+                archived = Some(json!({"by":"another","ask":ask,"aside":aside}));
+            } else {
+                value["drops"] = json!([{"by":"aside","ask":ask,"aside":aside}]);
+            }
         })
         .await?;
+        if let Some(archived) = archived {
+            let own = fleet.hub("lander");
+            own.doc_create("doc.lander.dropped.demo.aside", archived)
+                .await?;
+        }
         let (_lander, running) = fleet.start(fleet.site()).await?;
         done(renewal(&fleet, at).await?);
         let said = stated(&hub, LANDED).len();
-        assert_eq!(said, landings, "{outcome} {state}");
+        assert_eq!(said, landings, "{outcome} {state} {other}");
         running.stop().await?;
     }
     Ok(())

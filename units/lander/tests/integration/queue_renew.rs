@@ -912,10 +912,14 @@ async fn a_saved_drop_is_not_refused_while_the_queue_cannot_be_read() -> Result<
 
 /// An operator set the landing of 34 aside as missed, so nothing states it. Then the attempt
 /// of 35 is lost, which did not land. What tells the two apart is the attempt, or any one part
-/// of it, or where none of it reads the record of the `set-aside`.
+/// of it, or where none of it reads the record of the `set-aside`, also where the ask in that
+/// is damaged: in its own document, or in its row in dispatch.
 #[tokio::test]
 async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> Result<()> {
-    for left in ["attempt", "stale", "ask", "staged", "aside"] {
+    for left in [
+        "attempt", "stale", "ask", "staged", "aside", "revision", "row",
+    ] {
+        let by_record = ["aside", "revision", "row"].contains(&left);
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         left_open(&fleet, &hub, true).await?;
         let main = fleet.on(MAIN).await?;
@@ -927,9 +931,22 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         running.stop().await?;
         drop(lander);
         fleet.clock.advance(seconds(600));
+        let own = fleet.hub("lander");
+        let archive = "doc.lander.dropped.demo.aside";
+        let saved = own.doc_get(archive).await?.unwrap();
+        let mut damaged = saved.value.clone();
+        assert_eq!(damaged["aside"]["outcome"], "missed");
+        damaged["ask"]["revision"] = json!("text");
+        if left == "revision" {
+            own.doc_update(archive, damaged.clone(), saved.revision)
+                .await?;
+        }
         let (at, _) = edit(&fleet, |value| {
-            if left == "aside" {
+            if by_record {
                 value["attempt"] = json!(7);
+                if left == "row" {
+                    value["drops"] = json!([damaged]);
+                }
                 return;
             }
             value.as_object_mut().unwrap().remove("drops");
@@ -954,9 +971,9 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
             value["attempt"] = attempt;
         })
         .await?;
-        if left != "aside" {
-            // As where the landing was stated once, and its event is gone.
-            let own = fleet.hub("lander");
+        if !by_record || left == "row" {
+            // As where the landing was stated once, and its event is gone. Or the row in
+            // dispatch is all there is.
             for key in own.doc_keys("doc.lander.dropped.demo.").await? {
                 let revision = own.doc_get(&key).await?.unwrap().revision;
                 own.doc_delete(&key, revision).await?;

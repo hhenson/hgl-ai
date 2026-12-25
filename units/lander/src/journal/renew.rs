@@ -884,7 +884,7 @@ impl Sorter<'_> {
             sound.then_some(decided)
         });
         // An operator's drop is saved here in the same write as `dropping`.
-        let drops = self.drops(&kept, &mut parts).await?;
+        let (drops, asides) = self.drops(raw, &kept, &mut parts).await?;
         // It is of the same change too, as far as that is known.
         let recorded = |id: &str| {
             let k = known.get(id);
@@ -926,7 +926,7 @@ impl Sorter<'_> {
         let settled = record.is_some() || none || is_over(raw);
         let landed = match settled {
             true => None,
-            false => self.landed_last(raw, known, &drops).await?,
+            false => self.landed_last(raw, known, &asides).await?,
         };
         let mut lines = vec![match Journal::restore(repo, raw) {
             Ok(_) => LEASE.into(),
@@ -1282,24 +1282,43 @@ impl Sorter<'_> {
         Ok(told.collect())
     }
 
-    /// What operators dropped or set aside. A document that does not read shows no drop: it
-    /// stays, and `unread` names it.
-    async fn drops(&self, kept: &Kept, unread: &mut Vec<String>) -> Result<Vec<Dropped>> {
+    /// What operators dropped, and what each `set-aside` answered. A document that does not
+    /// read shows no drop: it stays, and `unread` names it. Its answer counts all the same, as
+    /// that names the attempt and needs nothing of the ask.
+    async fn drops(
+        &self,
+        raw: &Value,
+        kept: &Kept,
+        unread: &mut Vec<String>,
+    ) -> Result<(Vec<Dropped>, Vec<Value>)> {
         let mut drops = kept.drops.clone();
+        let rows = raw["drops"].as_array().into_iter().flatten();
+        let rows = rows.chain([&raw["dropped"]]);
+        let mut asides: Vec<_> = rows.map(|row| row["aside"].clone()).collect();
         let under = format!("doc.lander.dropped.{}.", queue::token(self.repo)?);
         for key in self.hub.doc_keys(&under).await? {
             let by = key.strip_prefix(&under).unwrap_or_default();
-            match Dropped::archived(self.hub.as_ref(), self.repo, by).await {
-                Ok(drop) => drops.extend(drop),
-                Err(e) if !lost_hub(&e) => {
-                    let why = redact(&format!("{e:#}"));
+            let read = match self.hub.doc_get(&key).await {
+                Ok(None) => continue,
+                Ok(Some(doc)) => {
+                    // One that names another override is not known to be of this key.
+                    let own = doc.value["by"].as_str().is_none_or(|own| own == by);
+                    asides.extend(own.then(|| doc.value["aside"].clone()));
+                    Dropped::read(&doc.value, self.repo, by)
+                }
+                Err(HubError::Invalid(why)) => Err(why),
+                Err(e) => return Err(e.into()),
+            };
+            match read {
+                Ok(drop) => drops.push(drop),
+                Err(why) => {
+                    let why = redact(&why);
                     tracing::warn!(repo = self.repo, document = key, %why, "saved drop not read");
                     unread.push(format!("{key}, which shows no drop: {why}"));
                 }
-                Err(e) => return Err(e),
             }
         }
-        Ok(drops)
+        Ok((drops, asides))
     }
 
     /// Whether an ask that the old queue does not show as open had ended before: by a newer
@@ -1356,7 +1375,7 @@ impl Sorter<'_> {
         &self,
         raw: &Value,
         known: &BTreeMap<String, Known>,
-        drops: &[Dropped],
+        asides: &[Value],
     ) -> Result<Option<Landed>> {
         let r = self.r;
         let Some((made, merge)) = r.remotes.last_landing().await? else {
@@ -1366,13 +1385,17 @@ impl Sorter<'_> {
             return Ok(None);
         };
         // An operator set it aside as missed, or it was known to have missed: its landing is not
-        // to be stated. An outcome that does not read says neither.
+        // to be stated. An outcome that does not read says neither. Nor does an answer that
+        // names another merge.
         let missed = |aside: &Value| {
+            let named = aside["merge"].as_str();
+            let named = named.filter(|named| crate::git::full_head(named));
             aside["attempt"] == made.nonce
+                && named.is_none_or(|named| named == merge)
                 && (aside["outcome"] == Said::Missed.word()
                     || aside["outcome"].is_null() && aside["state"] == json!(State::Missed))
         };
-        if drops.iter().filter_map(|d| d.aside.as_ref()).any(missed) {
+        if asides.iter().any(missed) {
             return Ok(None);
         }
         let repo = self.repo;

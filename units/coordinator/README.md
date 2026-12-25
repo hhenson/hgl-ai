@@ -1384,8 +1384,8 @@ settled first: written or void. Its note then never goes out.
 | refused, with no value | the request cannot be read, or its outcome is not known: it can come again under its ID |
 
 The row keeps the first answer to each ID, through every life of U. A bind with
-no answer is not yet for its request. It is tried again by itself, and the next
-request then gets the review.
+no answer is not yet for its request: its open bind is settled without sending a
+note, and the next request asks anew.
 
 ## Ways out
 

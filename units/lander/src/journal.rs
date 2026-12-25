@@ -235,10 +235,18 @@ impl Dropped {
             Err(HubError::Invalid(why)) => return Err(UnreadDrop(why).into()),
             Err(e) => return Err(e.into()),
         };
-        match serde_json::from_value::<Self>(doc.value) {
-            Ok(done) if done.is_of(repo, by) => Ok(Some(done)),
-            Ok(_) => Err(UnreadDrop(format!("{key} names no ask that {by} dropped")).into()),
-            Err(e) => Err(UnreadDrop(format!("{key} cannot be read: {e}")).into()),
+        let read = Self::read(&doc.value, repo, by);
+        Ok(Some(
+            read.map_err(|why| UnreadDrop(format!("{key} {why}")))?,
+        ))
+    }
+
+    /// What the document of the override `by` holds, or why that is no drop.
+    fn read(value: &Value, repo: &str, by: &str) -> Result<Self, String> {
+        match Self::deserialize(value) {
+            Ok(done) if done.is_of(repo, by) => Ok(done),
+            Ok(_) => Err(format!("names no ask that {by} dropped")),
+            Err(e) => Err(format!("cannot be read: {e}")),
         }
     }
 
