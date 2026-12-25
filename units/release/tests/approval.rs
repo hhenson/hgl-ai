@@ -2291,7 +2291,8 @@ async fn blocker_lookup_failure_on_bug_label_preserves_issue_until_close() {
     // Simulate the forge read failing when `issue-labelled` (`bug`) arrives for #752.
     let newer = case.fix(4, None).await;
     case.bench.board.lock().unwrap().no_label = vec!["bug".into()];
-    case.issue_event("issue-labelled", 752, None, &["bug"]).await;
+    case.issue_event("issue-labelled", 752, None, &["bug"])
+        .await;
     case.bench.board.lock().unwrap().no_label.clear();
     case.issue_event("issue-closed", 752, None, &[]).await;
 
