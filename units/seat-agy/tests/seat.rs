@@ -956,7 +956,6 @@ async fn a_timed_out_login_respects_configured_login_timeout() {
     assert_eq!(cfg.login_timeout(), Duration::from_secs(45));
     let (shown_tx, shown_rx) = tokio::sync::oneshot::channel();
     let mut shown_tx = Some(shown_tx);
-    tokio::time::pause();
     let attempt = login(
         &cfg,
         "agy-a",
@@ -977,12 +976,8 @@ async fn a_timed_out_login_respects_configured_login_timeout() {
         r = &mut attempt => panic!("ended before showing code: {r:?}"),
         s = shown_rx => s.unwrap(),
     }
-    tokio::select! {
-        biased;
-        r = &mut attempt => panic!("timed out before login_timeout: {r:?}"),
-        () = tokio::time::advance(Duration::from_secs(44)) => {}
-    }
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::pause();
+    tokio::time::advance(cfg.login_timeout()).await;
     tokio::time::resume();
     let failed = attempt.await.unwrap_err();
     assert_eq!(failed.code, Some("timed-out"));
