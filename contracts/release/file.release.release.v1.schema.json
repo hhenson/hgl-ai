@@ -215,9 +215,13 @@
                   "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
                 },
                 "status": {
-                  "description": "The commit status on the forge that is the proof, by its context. Absent: a release build and its whole release tests.",
+                  "description": "The commit status on the forge that is the proof, by its context. Absent, with no `integration`: a release build and its whole release tests.",
                   "type": "string",
                   "minLength": 1
+                },
+                "integration": {
+                  "description": "Added (hgl-ai#5152, the design on hgl-ai#3932): the proof is a passed run of the unit `integration` at the cut (`doc.integration.run`), on this row's platform, in the place of a build and its tests. `true` or absent. A platform may have one row with it and one without. What the schema does not hold: a row with it and `status` is refused, and so are two rows of one kind for a platform.",
+                  "const": true
                 }
               }
             }
