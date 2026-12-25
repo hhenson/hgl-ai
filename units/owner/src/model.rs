@@ -433,6 +433,11 @@ pub struct Decision {
 }
 
 impl Decision {
+    /// Neither struck nor replaced.
+    pub fn holds(&self) -> bool {
+        self.struck_at.is_none() && self.replaced_by.is_none()
+    }
+
     /// `d-0123456789ab, 27 Nov 14:05, by owner (demo#12): <line> [struck]`
     pub fn shown(&self) -> String {
         let mut s = format!("{}, {}, by {}", self.id, short(&self.at), self.by);
