@@ -31,7 +31,24 @@ const STATES: [&str; 10] = [
     "WAITING",
     "DONE",
 ];
-const USAGE: &str = "status [--repo REPO] [--state STATE] | status REPO#N | state get KEY | \
+/// The names of a task's wait cause in `doc.state.task.v1`.
+const WAITS: [&str; 13] = [
+    "review",
+    "signoff",
+    "build",
+    "test",
+    "queue",
+    "owner",
+    "hold",
+    "room",
+    "allowance",
+    "family",
+    "push",
+    "change",
+    "turn",
+];
+const USAGE: &str = "status [--repo REPO] [--state STATE] [--for WAIT] [--limit N] | \
+    status REPO#N | status day [YYYY-MM-DD] | status usual [REPO] | state get KEY | \
     state list KIND [--prefix PREFIX] | \
     state override [WAY ITEM --reason REASON [--thread ID] [--id ID]]";
 
@@ -426,6 +443,8 @@ async fn send_override(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
 struct Filter {
     repo: Option<String>,
     state: Option<String>,
+    wait: Option<String>,
+    limit: Option<usize>,
 }
 
 impl Filter {
@@ -456,6 +475,31 @@ impl Filter {
                     }
                     filter.state = Some(name);
                 }
+                "--for" if filter.wait.is_none() => {
+                    let name = value.to_ascii_lowercase();
+                    if !WAITS.contains(&name.as_str()) {
+                        let waits = WAITS.join(", ");
+                        let shown = single_line(value, 128);
+                        return Err(Usage(format!(
+                            "\"{shown}\" is no wait cause; the wait causes: {waits}"
+                        )));
+                    }
+                    filter.wait = Some(name);
+                }
+                "--limit" if filter.limit.is_none() => {
+                    let n = value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                        .then(|| value.parse::<usize>().ok())
+                        .flatten()
+                        .filter(|&n| n > 0);
+                    let Some(n) = n else {
+                        let shown = single_line(value, 128);
+                        let msg = format!("\"{shown}\" is no positive integer; {USAGE}");
+                        return Err(Usage(msg));
+                    };
+                    filter.limit = Some(n);
+                }
                 _ => return Err(Usage(USAGE.into())),
             }
         }
@@ -466,7 +510,138 @@ impl Filter {
         let is = |wanted: &Option<String>, found: &Value| {
             wanted.as_deref().is_none_or(|w| found.as_str() == Some(w))
         };
-        is(&self.repo, &task["repo"]) && is(&self.state, &task["state"]["name"])
+        is(&self.repo, &task["repo"])
+            && is(&self.state, &task["state"]["name"])
+            && is(&self.wait, &task["state"]["for"])
+    }
+}
+
+/// Whether `s` is a valid `YYYY-MM-DD` calendar date.
+fn is_day(s: &str) -> bool {
+    schema::field("doc.state.day.v1", "day", &json!(s))
+        && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+}
+
+/// Read `doc.state.day.<date>` and render its summary lines.
+async fn status_day(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
+    let date = match args {
+        [] => hub.clock().now().format("%Y-%m-%d").to_string(),
+        [date] if is_day(date) => (*date).to_owned(),
+        [date] => {
+            let shown = single_line(date, 128);
+            let msg = format!("\"{shown}\" is no YYYY-MM-DD date; {USAGE}");
+            return Err(Usage(msg).into());
+        }
+        _ => return Err(Usage(USAGE.into()).into()),
+    };
+    let mut doc = read(hub, &format!("day.{date}")).await?.0.value;
+    mask(&mut doc);
+    let shown_day = if text(&doc["day"]).is_empty() {
+        date.as_str()
+    } else {
+        text(&doc["day"])
+    };
+    let shown_day = single_line(shown_day, 32);
+    let items = rows(&doc["lines"]);
+    let count = items.len();
+    let word = if count == 1 { "line" } else { "lines" };
+    let mut lines = String::new();
+    match doc["cut"].as_u64() {
+        Some(n) => writeln!(lines, "{shown_day} ({count} {word}, {n} cut)")?,
+        None => writeln!(lines, "{shown_day} ({count} {word})")?,
+    }
+    for r in items {
+        let mut detail = single_line(text(&r["text"]), 512);
+        if r["kind"] == "landing"
+            && let Some(repo) = r["repo"].as_str()
+        {
+            let target = if let Some(issue) = r["issue"].as_u64() {
+                format!("{}#{issue}", single_line(repo, 128))
+            } else if let Some(pr) = r["pr"].as_u64() {
+                format!("{} PR #{pr}", single_line(repo, 128))
+            } else {
+                String::new()
+            };
+            if !target.is_empty() && !detail.starts_with(&target) {
+                detail = format!("{target}: {detail}");
+            }
+        }
+        writeln!(
+            lines,
+            "{} {} {}",
+            single_line(text(&r["at"]), 32),
+            single_line(text(&r["kind"]), 32),
+            detail
+        )?;
+    }
+    Ok(Done::new(doc, lines))
+}
+
+/// Format a whole-second duration cleanly for a person.
+fn format_duration(mut seconds: u64) -> String {
+    if seconds == 0 {
+        return "0s".into();
+    }
+    let mut out = String::new();
+    for (unit, size) in [('d', 86_400), ('h', 3_600), ('m', 60), ('s', 1)] {
+        let n = seconds / size;
+        if n > 0 {
+            write!(out, "{n}{unit}").unwrap();
+            seconds %= size;
+        }
+    }
+    out
+}
+
+/// Render one or more `doc.state.usual.<repo>` documents as a table.
+fn render_usual(docs: &[Value]) -> Result<String> {
+    let mut lines = String::from("REPO STEP UNIT USUAL COUNT\n");
+    for doc in docs {
+        let repo = single_line(text(&doc["repo"]), 128);
+        for r in rows(&doc["rows"]) {
+            let state = single_line(text(&r["state"]), 32);
+            let step = match r["for"].as_str() {
+                Some(on) if !on.is_empty() => format!("{state}:{}", single_line(on, 32)),
+                _ => state,
+            };
+            let unit = match r["unit"].as_str() {
+                Some(u) if !u.is_empty() => single_line(u, 64),
+                _ => "(all)".into(),
+            };
+            let usual = format_duration(r["usual_s"].as_u64().unwrap_or(0));
+            let count = r["count"].as_u64().unwrap_or(0);
+            writeln!(lines, "{repo} {step} {unit} {usual} {count}")?;
+        }
+    }
+    Ok(lines)
+}
+
+/// Read `doc.state.usual.<repo>`, or every `doc.state.usual.*` when `REPO` is omitted.
+async fn status_usual(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
+    match args {
+        [] => {
+            let mut docs = all(hub, "usual").await?;
+            docs.sort_by(|a, b| text(&a["repo"]).cmp(text(&b["repo"])));
+            for doc in &mut docs {
+                mask(doc);
+            }
+            let lines = render_usual(&docs)?;
+            Ok(Done::new(Value::Array(docs), lines))
+        }
+        [repo] => {
+            if repo.starts_with("--") || !schema::field("doc.state.usual.v1", "repo", &json!(repo))
+            {
+                let shown = single_line(repo, 128);
+                let msg = format!("\"{shown}\" is no repository name; {USAGE}");
+                return Err(Usage(msg).into());
+            }
+            let key = format!("usual.{}", token(repo));
+            let mut doc = read(hub, &key).await?.0.value;
+            mask(&mut doc);
+            let lines = render_usual(std::slice::from_ref(&doc))?;
+            Ok(Done::new(doc, lines))
+        }
+        _ => Err(Usage(USAGE.into()).into()),
     }
 }
 
@@ -525,6 +700,8 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
         ["state", "override", rest @ ..] | ["override", rest @ ..] => {
             send_override(hub, rest).await
         }
+        ["status", "day", rest @ ..] => status_day(hub, rest).await,
+        ["status", "usual", rest @ ..] => status_usual(hub, rest).await,
         ["status", task] if !task.starts_with("--") => {
             let (repo, issue) = task.rsplit_once('#').context("expected REPO#N")?;
             let key = format!("timeline.{}.{}", token(repo), issue.parse::<u64>()?);
@@ -579,6 +756,9 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                 .map(|d| rows(&d.value["queue_priority"]))
                 .unwrap_or_default();
             prioritise(&mut tasks, first);
+            if let Some(limit) = filter.limit {
+                tasks.truncate(limit);
+            }
             let hosts = all(hub, "host").await?;
             let seats = all(hub, "seat").await?;
             let mut lines = String::from("TASK STATE SINCE WAIT WORKERS\n");
@@ -816,6 +996,34 @@ mod tests {
             schema["properties"]["state"]["properties"]["name"]["enum"],
             json!(STATES)
         );
+        assert_eq!(
+            schema["properties"]["state"]["properties"]["for"]["enum"],
+            json!(WAITS)
+        );
+    }
+    #[test]
+    fn duration_and_day_helpers_validate_and_format() {
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(45), "45s");
+        assert_eq!(format_duration(60), "1m");
+        assert_eq!(format_duration(90), "1m30s");
+        assert_eq!(format_duration(2_400), "40m");
+        assert_eq!(format_duration(3_600), "1h");
+        assert_eq!(format_duration(3_665), "1h1m5s");
+        assert_eq!(format_duration(86_400), "1d");
+        assert_eq!(format_duration(90_061), "1d1h1m1s");
+        assert!(is_day("2026-12-22"));
+        assert!(is_day("2024-02-29"));
+        for bad in [
+            "2026-2-5",
+            "2026-13-01",
+            "2026-02-30",
+            "20261222",
+            "",
+            "--json",
+        ] {
+            assert!(!is_day(bad), "{bad}");
+        }
     }
     #[test]
     fn a_task_line_has_the_cost_that_usage_stated() {
