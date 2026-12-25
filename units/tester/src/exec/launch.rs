@@ -2227,7 +2227,9 @@ mod tests {
             incomplete: false,
             last_byte: None,
         };
-        output.write_all(b"test a ... FAILED\nmore output that fails").unwrap();
+        output
+            .write_all(b"test a ... FAILED\nmore output that fails")
+            .unwrap();
         assert!(output.incomplete);
         assert_eq!(output.written, failure_line.len() as u64);
         assert_eq!(output.last_byte, Some(b'\n'));
