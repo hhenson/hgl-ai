@@ -112,6 +112,13 @@ pub struct Session {
     pub passkey: String,
     pub began_at: i64,
     pub expires_at: i64,
+    /// Bulk revocation generation at sign-in; compared against `all` and `user:<email>` cutoffs.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rev_gen: i64,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 /// `doc.console.session.<sha256 of the id>`: a session's document on the hub.
@@ -460,7 +467,13 @@ impl Auth {
 
     // ---- sessions ----
 
-    fn new_session(&self, user: String, via: String, passkey: String) -> Session {
+    fn new_session(
+        &self,
+        user: String,
+        via: String,
+        passkey: String,
+    ) -> Result<Session, AuthError> {
+        let rev_gen = self.files()?.revocation_gen()?;
         let now = self.clock.now();
         let s = Session {
             id: random_hex(),
@@ -469,6 +482,7 @@ impl Auth {
             passkey,
             began_at: now.timestamp(),
             expires_at: (now + self.set().figures.session()).timestamp(),
+            rev_gen,
         };
         let key = session_key(&s.id);
         self.sessions
@@ -476,17 +490,17 @@ impl Auth {
             .expect("sessions")
             .insert(key.clone(), s.clone());
         self.persist(Persist::Put(key, s.clone()));
-        s
+        Ok(s)
     }
 
     /// Whether a session still lets its user in: neither over nor signed out, and both the
     /// user and the passkey are still known. An error: the files do not say.
-    fn holds(&self, key: &str, s: &Session) -> Result<bool, AuthError> {
+    pub(super) fn holds(&self, key: &str, s: &Session) -> Result<bool, AuthError> {
         if s.expires_at <= self.clock.now().timestamp() || self.member(&s.user).is_none() {
             return Ok(false);
         }
         let files = self.files()?;
-        Ok(!files.is_signed_out(key)? && files.store()?.has(&s.user, &s.passkey))
+        Ok(!files.is_signed_out(key, s)? && files.store()?.has(&s.user, &s.passkey))
     }
 
     /// Queue a write to the hub; nothing while the hub is not connected yet.
@@ -1048,7 +1062,7 @@ impl Auth {
             Ok(())
         })?;
         tracing::info!(%user, %via, "registered a passkey");
-        Ok(self.new_session(user, via, id))
+        self.new_session(user, via, id)
     }
 
     /// The passkeys of the user of `s`.
@@ -1184,7 +1198,7 @@ impl Auth {
         cred: &PublicKeyCredential,
     ) -> Result<Session, AuthError> {
         let (user, passkey) = self.proved(login, cred)?;
-        Ok(self.new_session(user, PASSKEY.into(), passkey))
+        self.new_session(user, PASSKEY.into(), passkey)
     }
 
     /// Whose passkey answered the challenge `login`, once, and its short name.
@@ -1514,7 +1528,9 @@ mod tests {
         let mut other = settings(d.path());
         other.sign_in.users[0].email = "other@example.com".into();
         let (_, b) = with(other);
-        let s = b.new_session(OWNER.into(), PASSKEY.into(), s.passkey);
+        let s = b
+            .new_session(OWNER.into(), PASSKEY.into(), s.passkey)
+            .unwrap();
         assert!(session(&b, &s).is_none(), "removed from users");
     }
 
@@ -1600,12 +1616,182 @@ mod tests {
         let (_, b) = console(d.path());
         let files = b.files().unwrap();
         for s in [&lost, &other] {
-            assert!(files.is_signed_out(&session_key(&s.id)).unwrap());
+            assert!(files.is_signed_out(&session_key(&s.id), s).unwrap());
         }
         // What the session had asked for ends with it.
         assert!(a.enrolling(&ticket).is_some());
         revoke(&kept).await;
         assert_eq!(a.enrolling(&ticket), None);
+    }
+
+    #[tokio::test]
+    async fn bulk_revoke_rejects_pending_unpersisted_sessions_and_blocks_late_puts() {
+        use crate::signin::{keep, sessions};
+        use hgl_ai_kit::{Hub as _, hub::memory::MemoryHub};
+
+        let d = tempfile::tempdir().unwrap();
+        let other_email = "other@example.com";
+        let mut cfg = settings(d.path());
+        cfg.sign_in.users.push(Person {
+            email: other_email.into(),
+            handle: Some("Other".into()),
+            github: None,
+            apple: None,
+            google: None,
+        });
+        let (clock, a) = with(cfg.clone());
+        let memory = MemoryHub::new(Arc::new(clock.clone()));
+        let hub = memory.connect("console");
+        let live = Live::fixed(cfg.clone());
+
+        // Both sign-ins exist in memory with pending Persist::Put writes not yet on the hub.
+        let (mut owner_dev, owner_pending) = device(&a);
+        let other_ticket = a.enrol_ticket(other_email.into(), &github());
+        let (_, other_pending) = enrol(&a, &other_ticket);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        a.attach(Vec::new(), tx);
+        assert!(hub.doc_keys(SESSIONS).await.unwrap().is_empty());
+        assert!(session(&a, &owner_pending).is_some());
+        assert!(session(&a, &other_pending).is_some());
+
+        let owner_key = session_key(&owner_pending.id);
+        let other_key = session_key(&other_pending.id);
+        let mut owner_put = None;
+        let mut other_put = None;
+        while let Ok(p) = rx.try_recv() {
+            match &p {
+                Persist::Put(k, _) if k == &owner_key => owner_put = Some(p),
+                Persist::Put(k, _) if k == &other_key => other_put = Some(p),
+                _ => {}
+            }
+        }
+        let owner_put = owner_put.expect("owner put");
+        let other_put = other_put.expect("other put");
+
+        // Hold Owner's in-flight put at `create:<key>` (after `holds` and empty `get`), run
+        // `--user` revocation to completion, then release the gate. `keep::write` must
+        // reconcile by deleting the newly created document immediately.
+        let create_gate = memory.gate(&format!("create:{owner_key}"));
+        let revoke_owner = async {
+            create_gate.reached().await;
+            let ask = sessions::parse(&["revoke", "--user", OWNER]).unwrap();
+            let done = ask.run(&hub, &live).await.unwrap();
+            create_gate.open();
+            done
+        };
+        let (wrote, done) = tokio::join!(keep::write(&a, &hub, owner_put), revoke_owner);
+        wrote.unwrap();
+        assert_eq!(done.value["revoked"], 0);
+        assert_eq!(done.value["signed_out"], true);
+        assert!(done.text.contains("revoked 0 stored sessions\n"));
+        assert!(done.text.contains("sign-out cutoff recorded in dir"));
+        assert_eq!(session(&a, &owner_pending), None);
+        assert_eq!(hub.doc_get(&owner_key).await.unwrap(), None);
+        let list = sessions::parse(&[]).unwrap();
+        let listed = list.run(&hub, &live).await.unwrap();
+        assert!(listed.value.as_array().unwrap().is_empty());
+
+        // Other's queued put is unaffected and still reaches the hub.
+        assert!(session(&a, &other_pending).is_some());
+        keep::write(&a, &hub, other_put).await.unwrap();
+        assert!(hub.doc_get(&other_key).await.unwrap().is_some());
+
+        // A fresh passkey login in the SAME UTC second (no clock advance) is immediately
+        // accepted and survives a console restart.
+        let fresh = sign_in(&a, &mut owner_dev).unwrap();
+        assert_eq!(fresh.began_at, owner_pending.began_at);
+        assert!(session(&a, &fresh).is_some());
+        let (_, restarted) = with(cfg);
+        let fresh_key = session_key(&fresh.id);
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        restarted.attach(vec![(fresh_key.clone(), fresh.clone())], tx2);
+        assert!(session(&restarted, &fresh).is_some());
+
+        // `--all` in the SAME UTC second revokes both the hub-stored session and Owner's
+        // pending put, and a subsequent login in the same second still works.
+        let all = sessions::parse(&["revoke", "--all"]).unwrap();
+        let done = all.run(&hub, &live).await.unwrap();
+        assert_eq!(done.value["revoked"], 1);
+        assert_eq!(done.value["signed_out"], true);
+        assert!(done.text.contains("revoked 1 stored session\n"));
+        assert_eq!(session(&a, &fresh), None);
+        assert_eq!(session(&a, &other_pending), None);
+        while let Ok(p) = rx.try_recv() {
+            keep::write(&a, &hub, p).await.unwrap();
+        }
+        assert_eq!(hub.doc_get(&fresh_key).await.unwrap(), None);
+        assert_eq!(hub.doc_get(&other_key).await.unwrap(), None);
+
+        let after_all = sign_in(&a, &mut owner_dev).unwrap();
+        assert_eq!(after_all.began_at, owner_pending.began_at);
+        assert!(session(&a, &after_all).is_some());
+    }
+
+    #[tokio::test]
+    async fn post_write_compensation_preserves_a_changed_owner_after_conflict() {
+        use crate::signin::{keep, sessions};
+        use hgl_ai_kit::{Hub as _, hub::memory::MemoryHub};
+
+        let d = tempfile::tempdir().unwrap();
+        let alice = "alice@example.com";
+        let bob = "bob@example.com";
+        let mut cfg = settings(d.path());
+        cfg.sign_in.users = vec![
+            Person {
+                email: alice.into(),
+                handle: Some("Alice".into()),
+                github: None,
+                apple: None,
+                google: None,
+            },
+            Person {
+                email: bob.into(),
+                handle: Some("Bob".into()),
+                github: None,
+                apple: None,
+                google: None,
+            },
+        ];
+        let (clock, a) = with(cfg.clone());
+        let memory = MemoryHub::new(Arc::new(clock.clone()));
+        let hub = memory.connect("console");
+        let peer = memory.connect("console");
+        let live = Live::fixed(cfg);
+
+        let bob_ticket = a.enrol_ticket(bob.into(), &github());
+        let (_, bob_session) = enrol(&a, &bob_ticket);
+        let key = session_key(&bob_session.id);
+
+        // Seed an earlier version of the document so `keep::write` takes `doc_update` and hits
+        // `wrote:<key>` after committing Bob's revision.
+        let mut seed = bob_session.clone();
+        seed.via = "passkey".into();
+        let seed_val = serde_json::to_value(&seed).unwrap();
+        hub.doc_create(&key, seed_val).await.unwrap();
+
+        let mut alice_doc = bob_session.clone();
+        alice_doc.user = alice.into();
+        let alice_val = serde_json::to_value(&alice_doc).unwrap();
+
+        let wrote_gate = memory.gate(&format!("wrote:{key}"));
+        let race = async {
+            wrote_gate.reached().await;
+            let current = peer.doc_get(&key).await.unwrap().unwrap();
+            peer.doc_update(&key, alice_val, current.revision)
+                .await
+                .unwrap();
+            let ask = sessions::parse(&["revoke", "--user", bob]).unwrap();
+            let done = ask.run(&hub, &live).await.unwrap();
+            wrote_gate.open();
+            done
+        };
+        let put = Persist::Put(key.clone(), bob_session.clone());
+        let (wrote, done) = tokio::join!(keep::write(&a, &hub, put), race);
+        wrote.unwrap();
+        assert_eq!(done.value["revoked"], 0);
+        assert_eq!(session(&a, &bob_session), None);
+        let kept = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(kept.value["user"], alice);
     }
 
     #[test]
