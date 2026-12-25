@@ -497,6 +497,14 @@ async fn each_write_is_made_once_for_its_key_and_read_back() {
         is_result(&value);
         assert_eq!((&value["op"], &value["key"]), (&body["op"], &json!("k")));
         assert_eq!(rig.writes(), [write]);
+        // The copy of the issues reads what was written on, whether a webhook comes or not.
+        let on = match body["op"].as_str().unwrap() {
+            "create_issue" => value["number"].as_u64(),
+            "rename_label" => None,
+            _ => Some(12),
+        };
+        let on: Vec<_> = on.into_iter().map(|n| ("demo".to_owned(), n)).collect();
+        assert_eq!(rig.ingress.find.take_heard(), on, "{body}");
         // The same request again, also after a restart.
         rig.restart();
         let again = rig.ask("a", "operator", &body);

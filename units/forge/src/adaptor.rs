@@ -474,6 +474,14 @@ async fn receive(State(ingress): State<Arc<Ingress>>, request: Request) -> Statu
     }
 }
 
+impl Ingress {
+    /// The copy of the issues reads this item again: the adaptor wrote on it, or the operator
+    /// asks for it. The webhook of it can be lost, or never come.
+    fn changed(&self, repo: &str, number: u64) {
+        self.find.hear(repo, number, self.hub.clock().now());
+    }
+}
+
 /// Tell the copy of the issues what a signed delivery is about, also one that has no event.
 fn hear(ingress: &Ingress, payload: &Value) {
     let repository = &payload["repository"];

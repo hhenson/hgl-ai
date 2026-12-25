@@ -352,7 +352,9 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         };
         landed.issue = issue;
     }
-    match close(repo, writer, &ingress.main_branch, &landed, None).await {
+    let closed = close(repo, writer, &ingress.main_branch, &landed, None).await;
+    copy(ingress, &landed);
+    match closed {
         Ok(closed) => landed.left_open = !closed,
         Err(why) => return Handled::Stuck(why),
     }
@@ -366,6 +368,13 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
     }
     settled(ingress, &key, &landed, written);
     Handled::Done
+}
+
+/// The copy of the issues reads both again, also after an error: a part can be written.
+fn copy(ingress: &Ingress, landed: &Landed) {
+    for number in [Some(landed.pr), landed.issue].into_iter().flatten() {
+        ingress.changed(&landed.repo, number);
+    }
 }
 
 fn ours<'a>(ingress: &'a Ingress, landed: &Landed) -> Option<(&'a ForgejoForge, u64)> {
@@ -514,7 +523,9 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
             landed.left_open = true;
         } else {
             let main = &ingress.main_branch;
-            match close(repo, writer, main, &landed, held.as_mut()).await {
+            let closed = close(repo, writer, main, &landed, held.as_mut()).await;
+            copy(ingress, &landed);
+            match closed {
                 Ok(closed) => landed.left_open = !closed,
                 Err(mut why) => {
                     if let Some(given) = &landed.given {

@@ -2,6 +2,7 @@
 //! (design/v3/3-contracts.md, "One command shape"): the operator's side of
 //! `req.forge.override`. After the notifier's `way.rs`. The arguments are checked before
 //! the hub is reached.
+use crate::text::plain;
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::Duration;
 use hgl_ai_kit::{
@@ -169,6 +170,7 @@ impl Order {
         let (id, reply) = match hub.request(draft, until).await? {
             Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
             Answer::NoAnswer { id } => {
+                let id = plain(&id, false);
                 let wrong = wait.1.as_ref().map(|why| format!(", the default: {why}"));
                 bail!(
                     "no answer to {id} in {} s ([forge.override] answer_wait_s{}), so its \
@@ -179,10 +181,13 @@ impl Order {
             }
         };
         let value = reply.body(&id);
+        // What the hub gave is another's text.
+        let id = plain(&id, false);
         let what = &self.what;
         let state = match reply.state {
             State::Refused => {
                 let reason = reply.with_reason().reason.unwrap_or_default();
+                let reason = plain(&reason, false);
                 let why = anyhow!("{what} refused: {reason} ({id})");
                 return Err(WithValue::new(why, value).into());
             }
@@ -241,6 +246,8 @@ pub fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt as _;
+    use hgl_ai_kit::hub::memory::MemoryHub;
 
     #[test]
     fn the_arguments_become_the_request() {
@@ -261,6 +268,28 @@ mod tests {
             assert_eq!(order.id.as_deref(), Some("o-1"));
         }
         assert_eq!(list().text, "read\nskip\nunskip\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_is_printed_without_what_steers_a_terminal() {
+        let (bus, _) = MemoryHub::scripted();
+        bus.only("req.forge.override", &["operator"]);
+        let forge = bus.connect("forge");
+        let mut requests = forge.requests("forge").await.unwrap();
+        let operator = bus.connect("operator");
+        let order = parse(&["read", "demo", "12", "--reason", "x", "--id", "o-1"]).unwrap();
+        let served = async {
+            let given = requests.next().await.unwrap().unwrap();
+            let msg = given.message.clone().unwrap();
+            let reply = Reply::refused("not \u{1b}[2J\u{202e}now\nread demo#12 done");
+            forge.answer(&msg, reply.body(&msg.env.id)).await.unwrap();
+        };
+        let wait = (Figures::default(), None);
+        let (sent, ()) = tokio::join!(order.send(&operator, &wait), served);
+        assert_eq!(
+            sent.unwrap_err().to_string(),
+            "read demo#12 refused: not  [2J now read demo#12 done (o-1)"
+        );
     }
 
     #[test]
@@ -311,7 +340,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_answer_that_does_not_come_waits_as_the_setting_says() {
-        let (bus, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let (bus, clock) = MemoryHub::scripted();
         bus.only("req.forge.override", &["operator"]);
         let order = parse(&["skip", "m-1", "--reason", "r", "--id", "o-1"]).unwrap();
         let operator = bus.connect("operator");
