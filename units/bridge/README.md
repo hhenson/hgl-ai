@@ -225,10 +225,11 @@ read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
 and why the file's are not taken.
-A worker or a topic that is bound here states what it does now at once when that
-changes, and again after `state_beats` beats without a change (hgl-ai#4679). No reader
-takes the repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A
-control seat states its own at each beat.
+A worker that is served here states what it does now at once when that changes, and
+again after `state_beats` beats without a change (hgl-ai#4679). No reader takes the
+repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A control seat
+states its own at each beat, with the turn that it runs in a topic. A topic does not
+state what it does now, neither at a change nor again.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
