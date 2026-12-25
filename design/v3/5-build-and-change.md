@@ -135,7 +135,9 @@ current `main` has the record too.
 the platforms it publishes for, with the target and the build options of each, the units
 it carries on each, and its own packages, each with the platform it is made on. Today the
 release publishes for x86_64 Linux, arm64 Linux and arm64 macOS, and its packages are an
-archive for each platform and a Homebrew formula.
+archive for each platform and a Homebrew formula. That is hgl-ai's own release. The list
+also names the other repositories that the unit releases or syncs
+([release](3-contracts.md#release)).
 The gate of a unit asks for every platform that the list carries the unit on as well, as
 requirement 6 has it. The list only adds platforms: it takes none away from what the
 settings ask. A platform that it adds is dropped only by leaving it out, in the way that

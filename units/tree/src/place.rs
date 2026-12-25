@@ -172,7 +172,8 @@ pub(crate) fn user_at(dir: &Path) -> Result<Option<User>> {
         return Ok(None);
     }
     let file = dir.join("user.json");
-    match read_regular(&file) {
+    // Whole: the start of a longer file is no claim.
+    match read_record(&file) {
         Ok(s) => Ok(Some(User::read(
             &serde_json::from_str(&s).map_err(|_| invalid("invalid user record"))?,
         )?)),
@@ -295,18 +296,18 @@ impl Place {
     /// A missing task record can also leave a previous free's proof behind.
     /// Any nonempty src still needs Git inspection.
     pub fn partial_has_source(&self) -> Result<bool> {
-        clean::only_bridge_entries(
-            &self.dir,
-            &[
-                ("tmp", true),
-                ("build", true),
-                ("src", true),
-                (PUSHED_HEAD, false),
-                // Of a main tree, whose directory is the place.
-                (crate::release::RELEASED, true),
-            ],
-        )
-        .map_err(|why| TreeError::Invalid(format!("{}: partial tree holds {why}", self.key)))?;
+        let mut own = vec![
+            ("tmp", true),
+            ("build", true),
+            ("src", true),
+            (PUSHED_HEAD, false),
+        ];
+        if self.task.is_none() {
+            // Its directory is the place, which has the records of releases.
+            own.push((crate::release::RELEASED, true));
+        }
+        clean::only_bridge_entries(&self.dir, &own)
+            .map_err(|why| TreeError::Invalid(format!("{}: partial tree holds {why}", self.key)))?;
         let src = self.dir.join("src");
         Ok(real_dir(&src)?
             && std::fs::read_dir(&src)
@@ -369,7 +370,10 @@ impl Place {
         })
     }
 
+    /// Whether the `expected` user has the tree. An error if another one has. Requires the
+    /// place lock: what a release that stopped left is settled first.
     pub fn check_user(&self, expected: Option<&User>) -> Result<bool> {
+        self.settle_releases()?;
         if let Some(owner) = self.owner()? {
             if Some(&owner) != expected {
                 return Err(owner.busy(&self.key));

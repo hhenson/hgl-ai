@@ -447,6 +447,7 @@ impl Trees {
                     tips: &[own_ref],
                     diff: None,
                 },
+                &mut Vec::new(),
             )?;
         }
         let track = if on_remote && !matches!(source, ImplementBranch::PullRequest { .. }) {
@@ -1076,9 +1077,8 @@ impl Trees {
                         })?;
                 }
                 let made = file.as_ref().map(|f| f.start.as_str());
-                salvage = self
-                    .salvage_tree(&src, seat, task, &dir, &tips, SalvageOrigin::Legacy(made))?
-                    .map(|(patch, _)| patch);
+                let origin = SalvageOrigin::Legacy(made);
+                salvage = self.salvage_tree(seat, task, &dir, &tips, origin, &mut Vec::new())?;
             } else if let Some(c) = &clone {
                 if checkout {
                     tracing::warn!(src = %src.display(), "worktree metadata unavailable; its uncommitted changes are not salvaged");
@@ -1092,7 +1092,7 @@ impl Trees {
                     tips: &tips,
                     diff: None,
                 };
-                salvage = self.save(c, seat, task, s)?;
+                salvage = self.save(c, seat, task, s, &mut Vec::new())?;
             }
         }
         // Once salvaged, and before anything removes the checkout, the record leaves
@@ -1174,18 +1174,19 @@ impl Trees {
 
     /// Salvage a tree being removed: its uncommitted changes (untracked files included),
     /// and every commit of its `HEAD` and of `tips` (the branch the removal deletes) that
-    /// origin lacks ([`Trees::save`]). `None` when there is nothing. The second path is the
-    /// separate patch of its staged changes.
+    /// origin lacks ([`Trees::save`]). `None` when there is nothing. `written` gets each patch
+    /// once it is there, the separate one of its staged changes too, also where a later step
+    /// fails.
     fn salvage_tree(
         &self,
-        src: &Path,
         seat: &Seat,
         task: &TaskKey,
         dir: &Path,
         tips: &[String],
         origin: SalvageOrigin<'_>,
-    ) -> Result<Option<(PathBuf, Option<PathBuf>)>> {
-        let mut beside = None;
+        written: &mut Vec<PathBuf>,
+    ) -> Result<Option<PathBuf>> {
+        let src = &dir.join("src");
         let checkout = self.checkout_head(src)?;
         // Read-only on the tree's own index: no optional locks, and the untracked files are
         // added to a copy of it, so a held or stale `index.lock` cannot stop the salvage.
@@ -1249,11 +1250,11 @@ impl Trees {
                     let now = crate::utc_now_stamp();
                     let mut patch = format!("# hgl-ai salvage of {seat} {}#{} at {now}\n# staged changes against {base}\n", task.repo, task.issue).into_bytes();
                     patch.extend(staged);
-                    let path = self.write_salvage(seat, task, &now, patch, None)?;
+                    let path = self.write_salvage(seat, task, &now, patch, None, written)?;
                     let mut both = format!("{STAGED_PATCH}{}\n", path.display()).into_bytes();
                     both.extend(diff);
                     diff = both;
-                    beside = Some(path);
+                    written.push(path);
                 }
                 if diff.is_empty() {
                     return Err(TreeError::Invalid(
@@ -1271,7 +1272,9 @@ impl Trees {
             tips,
             diff,
         };
-        Ok(self.save(src, seat, task, s)?.map(|patch| (patch, beside)))
+        let patch = self.save(src, seat, task, s, written)?;
+        written.extend(patch.clone());
+        Ok(patch)
     }
 
     /// The one salvage (PROTO-14, hgl-ai#89), before anything deletes or resets a ref: every
@@ -1279,13 +1282,15 @@ impl Trees {
     /// `refs/heads/<name>`) that origin lacks (and that is not `made`), and `diff`, the
     /// uncommitted changes ([`Saved`]). The commits are kept whole, merges included, in a git bundle beside the patch (same name, `.bundle`); the patch shows
     /// them (`format-patch`, which leaves merges out) and the diff. Keyed by content: a try
-    /// that finds the same writes nothing new. `None` when there is nothing.
+    /// that finds the same writes nothing new. `None` when there is nothing. `written` is as
+    /// in [`Trees::write_salvage`].
     fn save(
         &self,
         cwd: &Path,
         seat: &Seat,
         task: &TaskKey,
         saved: Saved<'_>,
+        written: &mut Vec<PathBuf>,
     ) -> Result<Option<PathBuf>> {
         let Saved {
             what,
@@ -1399,7 +1404,8 @@ impl Trees {
             args.extend(range.iter().map(std::ffi::OsString::from));
             self.git.run(cwd, &args).map(|_| ())
         };
-        let path = self.write_salvage(seat, task, &now, patch, (commits > 0).then_some(&bundle))?;
+        let bundle: Option<BundleTo<'_>> = if commits > 0 { Some(&bundle) } else { None };
+        let path = self.write_salvage(seat, task, &now, patch, bundle, written)?;
         tracing::info!(%what, salvage = %path.display(), "salvaged");
         Ok(Some(path))
     }
@@ -1407,6 +1413,7 @@ impl Trees {
     /// Write `patch` (its first line names the seat, task and `now`) under
     /// `<work_root>/salvage/`, with the bundle `bundle` writes beside it, unless a patch of
     /// this seat and task already says the same (its bundle was written with it).
+    /// After a failure `written` gets each file of this call that could not be deleted again.
     fn write_salvage(
         &self,
         seat: &Seat,
@@ -1414,6 +1421,7 @@ impl Trees {
         now: &str,
         patch: Vec<u8>,
         bundle: Option<BundleTo<'_>>,
+        written: &mut Vec<PathBuf>,
     ) -> Result<PathBuf> {
         let dir = self.layout.salvage_dir();
         place::real_dir(&dir)?;
@@ -1453,7 +1461,17 @@ impl Trees {
         if let Some(b) = bundle {
             b(&path.with_extension("bundle"))?;
         }
-        std::fs::write(&path, patch).map_err(|e| TreeError::io(&path, e))?;
+        std::fs::write(&path, patch).map_err(|e| {
+            // A retry takes new names. What stays, as on a disk that is read-only now, is told.
+            for left in [path.clone(), path.with_extension("bundle")] {
+                if std::fs::remove_file(&left)
+                    .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                {
+                    written.push(left);
+                }
+            }
+            TreeError::io(&path, e)
+        })?;
         Ok(path)
     }
 

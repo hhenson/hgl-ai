@@ -99,16 +99,20 @@ impl Trees {
         let clone = self.layout.clone_dir(&p.repo)?;
         let mut written = Vec::new();
         let surveyed = self.survey(p, &clone, salvage, &mut written);
+        // Until the place is renamed no record lists what is written: the error does.
+        let unlisted = |e| self.name_written(p, e, &written);
         if salvage {
             // Whatever the survey needed: without the forge the caller asks again.
-            self.forge_answers(p)?;
+            self.forge_answers(p).map_err(unlisted)?;
         }
         let journal = match surveyed {
             Ok(journal) => journal,
-            Err(why) if salvage => return self.keep_place(p, &clone, &why, &written),
+            Err(why) if salvage => {
+                return self.keep_place(p, &clone, &why, &written).map_err(unlisted);
+            }
             Err(why) => return Err(why),
         };
-        self.commit_removal(p, &journal)?;
+        self.commit_removal(p, &journal).map_err(unlisted)?;
         if salvage {
             return self.finish_or_keep(p, false);
         }
@@ -338,19 +342,11 @@ impl Trees {
                     loose = Some(self.loose_files(p, &kept_of, clone, &work)?);
                 }
                 let who = Seat::new(tree.suffix.unwrap_or("task"))?;
-                let (patch, staged) = self
-                    .salvage_tree(
-                        &src,
-                        &who,
-                        task,
-                        &tree.dir,
-                        &refs,
-                        SalvageOrigin::Advertised(tips),
-                    )?
+                let origin = SalvageOrigin::Advertised(tips);
+                let patch = self
+                    .salvage_tree(&who, task, &tree.dir, &refs, origin, files)?
                     .ok_or_else(|| invalid("could not save unpublished work"))?;
                 let bundle = patch.with_extension("bundle");
-                files.push(patch.clone());
-                files.extend(staged);
                 files.extend(bundle.symlink_metadata().is_ok().then_some(bundle));
                 patches.insert(tree.key, patch);
             }

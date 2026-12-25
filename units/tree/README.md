@@ -185,6 +185,8 @@ from its branch, so Git reads it, its index and its submodules there, and the ta
 can have the branch again. A patch that was written before the salvage stopped holds
 part of the same work: `files` in that JSON file lists it, and `reopen` waits for it
 too. Delete all of them once the work is dealt with.
+Where the removal fails and the place stays, the error names each such file. Asked
+again with the same work, tree uses the patches that are there.
 
 Build output and the gate tree go. What cannot be deleted of them, or of a place
 whose work is saved, moves to `.left-<place>-*` beside the places, and the receipt
@@ -212,13 +214,18 @@ or as `mark` where it belongs to a removal that was being finished.
 that of a turn that its bridge has lost. First see that the turn, build or run has ended.
 `ID` is its id, as `list` shows it, or `unreadable` where `user.json` cannot be read, which
 may be the claim of a running build. Another claim than that stays. Only the claim goes. An
-unreadable one moves to `salvage/user-<tree>-*/`. The record, `released/<n>.json` in the
-place, is written first, and goes with the place.
+unreadable one moves to `salvage/user-<tree>-*/`. The record in the place is written first,
+as `released/<n>.pending`, and is `<n>.json` once the claim has ended. The next command that
+asks for the claim settles one that a stop left pending: it is finished, or dropped where the
+claim still stands. The records go with the place.
 
 It is refused as `running` while a process has its working directory or an open file below
 the tree, and as `not-known` where tree cannot look: on Linux in a PID namespace of its own,
-on macOS without a whole answer of `lsof`. A process of another account, or one that hides
-its files from its own, is not seen.
+on macOS where `lsof` fails or reports anything. So is it on Linux while a process of the
+account hides its files, such as a key agent, or each one outside the sandbox that the
+command runs in: the error names one. The service manager's helper and the SSH server's
+process of a session are passed over. A process of another account that hides its files is
+not seen.
 
 `remove SEAT REPO ISSUE` does the same for a tree that v2 made. A move that was cut
 short goes on to the same directory.

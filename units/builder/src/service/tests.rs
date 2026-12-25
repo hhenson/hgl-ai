@@ -986,6 +986,29 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     );
 }
 
+/// hgl-ai#4090: the stop comes while the hub writes that the build runs.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_the_running_claim_keeps_the_job_queued() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let r = record(FIRST, "queued");
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let write = memory.gate(&format!("put:{}", key(FIRST)));
+    let end = Cancel::default();
+    let stop = async {
+        write.reached().await;
+        worker.close();
+        write.open();
+    };
+    let (claimed, ()) = tokio::join!(worker.claim(h.as_ref(), &mut d, &end), stop);
+    assert!(claimed.unwrap().is_none());
+    let left = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(left["status"], "queued", "{left}");
+    assert_eq!(worker.slots.available_permits(), 1);
+}
+
 /// hgl-ai#3877: position and words, as the builds before it leave the line.
 #[tokio::test(start_paused = true)]
 async fn queued_records_say_what_they_wait_for() {
@@ -1921,7 +1944,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s","fault_known":"604800s"});
+        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.
@@ -1938,7 +1961,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s","fault_known":"604800s"});
+        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
 

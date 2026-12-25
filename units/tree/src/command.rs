@@ -163,7 +163,7 @@ impl Trees {
         Ok(out)
     }
 
-    fn free(&self, request: &Value) -> Result<Value> {
+    pub(crate) fn free(&self, request: &Value) -> Result<Value> {
         let key = request["key"]
             .as_str()
             .ok_or_else(|| TreeError::Invalid("missing key".into()))?;
