@@ -494,3 +494,138 @@ async fn a_place_that_another_instance_gave_is_not_given_twice() {
     assert_eq!(outcome, Handled::Done);
     assert_eq!(assigned(&p), [FIRST, 88]);
 }
+
+fn by_rule(p: &Player, rule: &str) -> Vec<Message> {
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    sent.filter(|m| m.body["rule"] == rule).collect()
+}
+
+/// The question watcher reads threads and seats through `Kept`, never by
+/// listing or reading every document of either prefix (#5386).
+#[tokio::test]
+async fn the_question_watcher_takes_threads_and_seats_from_kept() {
+    for shared in [true, false] {
+        let (mut p, unit, ctx, m) = setup().await;
+        roomy(&p, 1).await;
+        for n in 0..5 {
+            let id = format!("q-{n:08x}");
+            question::ask(&p, &id, Some("hgl-ai#9999")).await;
+            question::answer(&p, &id, "answered").await;
+        }
+        let bridge = p.connect("bridge.host-a");
+        for issue in 9000..9005 {
+            let seat = json!({"kind":"worker","role":"impl","repo":"hgl-ai","issue":issue});
+            let doc = json!({"seat":seat,"repo":"hgl-ai","issue":issue,"cleared":true,
+                "bindings":[{"number":1,"host":"host-a","account":"claude-a",
+                    "model":"claude-opus-5-5"}]});
+            let key = format!("doc.bridge.seat.worker.impl.hgl-ai.{issue}");
+            bridge.doc_create(&key, doc).await.unwrap();
+        }
+        let answering = p.answer_requests(&unit).await;
+        let d = dispatch();
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        written(&p, 0).await;
+
+        let (counting, calls) = counted(&ctx);
+        let kept = if shared {
+            d.kept.clone()
+        } else {
+            Default::default()
+        };
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            counting.hub.clone(),
+            Default::default(),
+            kept,
+        ));
+        question::ask(&p, "q-0123abcd", Some("hgl-ai#2385")).await;
+        p.hub
+            .until(|_| !by_rule(&p, "owner-question-asked").is_empty())
+            .await;
+        let asked = by_rule(&p, "owner-question-asked").remove(0);
+        assert_eq!(d.handle(&ctx, &asked).await, Handled::Done);
+        question::answer(&p, "q-0123abcd", "answered").await;
+        p.hub
+            .until(|_| !by_rule(&p, "owner-question-over").is_empty())
+            .await;
+        watch.abort();
+        let _ = watch.await;
+
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        let holds = |prefix: &str| {
+            let hold = format!("doc_hold {prefix}");
+            calls.iter().filter(|c| **c == hold).count()
+        };
+        let want_holds = usize::from(!shared);
+        for prefix in ["doc.owner.thread.", "doc.bridge.seat."] {
+            assert_eq!(holds(prefix), want_holds, "{shared} {prefix}: {calls:?}");
+            for call in &calls {
+                assert!(
+                    !call.starts_with(&format!("doc_keys {prefix}"))
+                        && !call.starts_with(&format!("doc_get {prefix}")),
+                    "{shared} {call}"
+                );
+            }
+        }
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// The allowance watcher reads usage documents through `Kept`, never by listing
+/// or reading `doc.usage.account.` directly (#5386).
+#[tokio::test]
+async fn the_allowance_watcher_takes_usage_from_kept() {
+    for shared in [true, false] {
+        let (mut p, unit, ctx, m) = setup().await;
+        roomy(&p, 1).await;
+        let usage = p.connect("usage");
+        for key in usage.doc_keys("doc.usage.account.").await.unwrap() {
+            revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
+        }
+        let answering = p.answer_requests(&unit).await;
+        let d = dispatch();
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        assert!(assigned(&p).is_empty());
+
+        let (counting, calls) = counted(&ctx);
+        let kept = if shared {
+            d.kept.clone()
+        } else {
+            Default::default()
+        };
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            counting.hub.clone(),
+            Default::default(),
+            kept,
+        ));
+        for key in usage.doc_keys("doc.usage.account.").await.unwrap() {
+            revise(&p, "usage", &key, |r| {
+                r.as_object_mut().unwrap().remove("limit_reached");
+            })
+            .await;
+        }
+        p.hub
+            .until(|_| !by_rule(&p, "allowance-reset").is_empty())
+            .await;
+        watch.abort();
+        let _ = watch.await;
+
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        let prefix = "doc.usage.account.";
+        let hold = format!("doc_hold {prefix}");
+        let holds = calls.iter().filter(|c| **c == hold).count();
+        assert_eq!(holds, usize::from(!shared), "{shared}: {calls:?}");
+        for call in &calls {
+            assert!(
+                !call.starts_with(&format!("doc_keys {prefix}"))
+                    && !call.starts_with(&format!("doc_get {prefix}")),
+                "{shared} {call}"
+            );
+        }
+        let wake = by_rule(&p, "allowance-reset").remove(0);
+        assert_eq!(d.handle(&ctx, &wake).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST]);
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}

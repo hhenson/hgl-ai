@@ -9399,6 +9399,17 @@ async fn status_filters_by_wait_cause_and_caps_rows_after_priority_order() {
         let why = status(&c, options).await.unwrap_err();
         assert_eq!(exit_code_for(&why), EXIT_USAGE, "{options:?}: {why}");
     }
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let home = ["/", "home", "/alice/creds"].concat();
+    for flag in ["--for", "--limit"] {
+        for sensitive in [secret.as_str(), home.as_str()] {
+            let why = status(&c, &[flag, sensitive]).await.unwrap_err();
+            let msg = why.to_string();
+            assert_eq!(exit_code_for(&why), EXIT_USAGE, "{flag}: {msg}");
+            assert!(!msg.contains(sensitive), "{flag}: {msg}");
+            assert!(msg.contains("[redacted]"), "{flag}: {msg}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -9480,6 +9491,13 @@ async fn status_day_reads_today_and_named_dates_masks_secrets_and_rejects_bad_in
         let why = status(&c, opts).await.unwrap_err();
         assert_eq!(exit_code_for(&why), EXIT_USAGE, "{opts:?}: {why}");
     }
+    for sensitive in [secret.as_str(), home.as_str()] {
+        let why = status(&c, &["day", sensitive]).await.unwrap_err();
+        let msg = why.to_string();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{msg}");
+        assert!(!msg.contains(sensitive), "{msg}");
+        assert!(msg.contains("[redacted]"), "{msg}");
+    }
 }
 
 #[tokio::test]
@@ -9559,5 +9577,13 @@ async fn status_usual_reads_one_or_all_repos_masks_secrets_and_rejects_bad_input
     for opts in bad {
         let why = status(&c, opts).await.unwrap_err();
         assert_eq!(exit_code_for(&why), EXIT_USAGE, "{opts:?}: {why}");
+    }
+    let bad_secret = format!("bad#{secret}");
+    for sensitive in [bad_secret.as_str(), home.as_str()] {
+        let why = status(&c, &["usual", sensitive]).await.unwrap_err();
+        let msg = why.to_string();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{msg}");
+        assert!(!msg.contains(&secret) && !msg.contains(&home), "{msg}");
+        assert!(msg.contains("[redacted]"), "{msg}");
     }
 }

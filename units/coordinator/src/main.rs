@@ -105,8 +105,8 @@ async fn serve(path: PathBuf) -> Result<()> {
     // Parked rows wake when their task timeline catches up (wake.rs).
     tokio::select! {
         done = running.join() => done?,
-        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept) => match never {},
-        watched = hgl_ai_coordinator::watch(hub, Live::at(path)) => {
+        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        watched = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => {
             watched?;
             anyhow::bail!("the wait watch ended");
         }

@@ -479,8 +479,9 @@ impl Filter {
                     let name = value.to_ascii_lowercase();
                     if !WAITS.contains(&name.as_str()) {
                         let waits = WAITS.join(", ");
+                        let shown = single_line(value, 128);
                         return Err(Usage(format!(
-                            "{value:?} is no wait cause; the wait causes: {waits}"
+                            "\"{shown}\" is no wait cause; the wait causes: {waits}"
                         )));
                     }
                     filter.wait = Some(name);
@@ -493,7 +494,8 @@ impl Filter {
                         .flatten()
                         .filter(|&n| n > 0);
                     let Some(n) = n else {
-                        let msg = format!("{value:?} is no positive integer; {USAGE}");
+                        let shown = single_line(value, 128);
+                        let msg = format!("\"{shown}\" is no positive integer; {USAGE}");
                         return Err(Usage(msg));
                     };
                     filter.limit = Some(n);
@@ -526,7 +528,8 @@ async fn status_day(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
         [] => hub.clock().now().format("%Y-%m-%d").to_string(),
         [date] if is_day(date) => (*date).to_owned(),
         [date] => {
-            let msg = format!("{date:?} is no YYYY-MM-DD date; {USAGE}");
+            let shown = single_line(date, 128);
+            let msg = format!("\"{shown}\" is no YYYY-MM-DD date; {USAGE}");
             return Err(Usage(msg).into());
         }
         _ => return Err(Usage(USAGE.into()).into()),
@@ -628,7 +631,8 @@ async fn status_usual(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
         [repo] => {
             if repo.starts_with("--") || !schema::field("doc.state.usual.v1", "repo", &json!(repo))
             {
-                let msg = format!("{repo:?} is no repository name; {USAGE}");
+                let shown = single_line(repo, 128);
+                let msg = format!("\"{shown}\" is no repository name; {USAGE}");
                 return Err(Usage(msg).into());
             }
             let key = format!("usual.{}", token(repo));
