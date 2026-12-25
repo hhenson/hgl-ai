@@ -547,13 +547,16 @@ fn an_unreadable_main_receipt_fails_closed() {
     let gone = f.root.join("work/.main/.gone-demo");
     let saved = fs::read(&gone).unwrap();
 
-    // Corrupted JSON, incomplete objects, bad history and a directory all refuse removal.
+    // Corrupted JSON, incomplete receipts, bad history and a directory all refuse removal.
     for bad in [
         "{",
         "{}",
-        r#"{"result":{"key":"host-a=other","salvage":null}}"#,
-        r#"{"result":{"key":"host-a=demo","salvage":null},"earlier":[{}]}"#,
-        r#"{"result":{"key":"host-a=demo","salvage":null},"ids":["bad id"]}"#,
+        r#"{"result":{"key":"host-a=other","dir":"work/.main/demo","freed_bytes":0,"deregistered":false,"salvage":null}}"#,
+        r#"{"result":{"key":"host-a=demo","salvage":null}}"#,
+        r#"{"result":{"key":"host-a=demo","dir":"work/.main/demo","freed_bytes":0,"deregistered":false,"salvage":123}}"#,
+        r#"{"result":{"key":"host-a=demo","dir":"work/.main/demo","freed_bytes":0,"deregistered":false,"salvage":null},"earlier":[{}]}"#,
+        r#"{"result":{"key":"host-a=demo","dir":"work/.main/demo","freed_bytes":0,"deregistered":false,"salvage":null},"earlier":[{"key":"host-a=demo","salvage":null,"id":"main-a"}]}"#,
+        r#"{"result":{"key":"host-a=demo","dir":"work/.main/demo","freed_bytes":0,"deregistered":false,"salvage":null},"ids":["bad id"]}"#,
     ] {
         fs::write(&gone, bad).unwrap();
         for args in [

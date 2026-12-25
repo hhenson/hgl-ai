@@ -532,25 +532,44 @@ impl Trees {
             return Ok(None);
         };
         let valid_receipt = |r: &Value, need_id: bool| {
+            let salvage_ok = match r.get("salvage") {
+                Some(Value::Null) => true,
+                Some(Value::String(s)) => !s.is_empty(),
+                _ => false,
+            };
+            let id_ok = match r.get("id") {
+                None => !need_id,
+                Some(Value::String(id)) => removal_id(id),
+                Some(_) => false,
+            };
+            let opt_str = |k: &str| matches!(r.get(k), None | Some(Value::Null | Value::String(_)));
+            let trees_ok = match r.get("trees") {
+                None => true,
+                Some(Value::Array(list)) => list.iter().all(Value::is_string),
+                Some(_) => false,
+            };
             r.is_object()
                 && r["key"] == p.key
-                && r.get("salvage").is_some()
-                && match r.get("id") {
-                    None | Some(Value::Null) => !need_id,
-                    Some(Value::String(id)) => removal_id(id),
-                    Some(_) => false,
-                }
+                && r["dir"].as_str().is_some_and(|s| !s.is_empty())
+                && r["freed_bytes"].is_u64()
+                && r["deregistered"].is_boolean()
+                && salvage_ok
+                && id_ok
+                && opt_str("branch")
+                && opt_str("local_branch")
+                && matches!(r.get("marked"), None | Some(Value::Bool(_)))
+                && trees_ok
         };
         if !record.is_object() || !valid_receipt(&record["result"], false) {
             return Err(invalid("invalid main removal record"));
         }
         let valid_ids = match record.get("ids") {
-            None | Some(Value::Null) => true,
+            None => true,
             Some(Value::Array(list)) => list.iter().all(|v| v.as_str().is_some_and(removal_id)),
             Some(_) => false,
         };
         let valid_earlier = match record.get("earlier") {
-            None | Some(Value::Null) => true,
+            None => true,
             Some(Value::Array(list)) => list.iter().all(|r| valid_receipt(r, true)),
             Some(_) => false,
         };
