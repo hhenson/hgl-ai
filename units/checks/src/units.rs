@@ -2486,15 +2486,15 @@ impl ReadHits<'_> {
 
 /// Forward lexical-scope and control-flow scanner for unit-anchored path expressions,
 /// `fs::*`/`File::open`, `OpenOptions`, and `Command` builders.
-struct FlowScanner<'a> {
+struct FlowScanner<'a, 'b, 'c> {
     env: &'a ScanEnv<'a>,
     mods: &'a [(usize, usize, String)],
     imported_fs: &'a [(String, String, usize, usize)],
     is_build_rs: bool,
-    hits: &'a mut ReadHits<'a>,
+    hits: &'b mut ReadHits<'c>,
 }
 
-impl FlowScanner<'_> {
+impl FlowScanner<'_, '_, '_> {
     fn unit_vec(&self) -> Vec<String> {
         self.env.unit_dir.iter().map(|&s| s.to_owned()).collect()
     }
