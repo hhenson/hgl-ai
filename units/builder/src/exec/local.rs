@@ -1767,6 +1767,7 @@ cargo fetch --offline --locked --target "$host""#;
             mem_bytes: 1 << 30,
             time: Duration::from_secs(120),
             address_limit: false,
+            pooled: false,
             macos_debug: false,
         };
         let cap = CapSpec::new(step.mem_bytes)
@@ -1851,7 +1852,8 @@ cargo fetch --offline --locked --target "$host""#;
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
-            .with_address_limit(step.address_limit);
+            .with_address_limit(step.address_limit)
+            .with_pooled(step.pooled);
         // A lane that owns its rustup home names it to every step (BUILD-19).
         let rustup = self.toolchain_dir();
         let direct = |launch: &mut super::launch::Launch| {
@@ -3033,6 +3035,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
             cargo: None,
         };
@@ -3091,6 +3094,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
             limit_slice: false,
             track_profile: false,
@@ -3168,6 +3172,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
         };
         for mode in [
@@ -3241,6 +3246,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
         };
         let mut cmd = Command::new("/usr/bin/env");

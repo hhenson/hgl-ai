@@ -1,0 +1,86 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261219T120000Z-host-a-impl-demo-23-1-1",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 23
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 23
+    },
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 2,
+        "note": {
+          "env": {
+            "id": "note-2301-7c1e",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261219T115900Z",
+            "sender": "coordinator",
+            "to": "seat-a",
+            "about": {
+              "repo": "demo",
+              "issue": 23
+            }
+          },
+          "body": {
+            "text": "Read the issue body in full.\n",
+            "class": "complex"
+          }
+        }
+      }
+    ]
+  },
+  "control": {
+    "out": [],
+    "in": [
+      {
+        "v": 1,
+        "turn": "20261219T120000Z-host-a-impl-demo-23-1-1",
+        "by": "coordinator",
+        "decision": {
+          "action": "end"
+        },
+        "reason": "the task was released to another seat"
+      }
+    ]
+  },
+  "result": {
+    "outcome": "failed",
+    "messages": [],
+    "failure": {
+      "why": "controller ended: the task was released to another seat",
+      "ending": {
+        "kind": "controller-ended",
+        "reason": "the task was released to another seat"
+      },
+      "turn_id": "20261219T120000Z-host-a-impl-demo-23-1-1",
+      "task": {
+        "repo": "demo",
+        "issue": 23
+      }
+    }
+  }
+}

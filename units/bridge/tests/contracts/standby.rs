@@ -25,7 +25,8 @@ impl H {
     fn serve_on(&self, hub: Arc<dyn Hub>) -> (oneshot::Sender<()>, Served) {
         let (stop, stopped) = oneshot::channel::<()>();
         let stop_ = async { stopped.await.unwrap() };
-        let bridge = Bridge::serve(hub, self.opts.clone(), self.p.clock.now(), stop_);
+        let (boot, id) = (self.p.clock.now(), Some(BOOT_ID.into()));
+        let bridge = Bridge::serve(hub, self.opts.clone(), boot, id, stop_);
         (stop, tokio::spawn(bridge))
     }
     fn serve(&self) -> (oneshot::Sender<()>, Served) {
@@ -97,7 +98,10 @@ async fn a_standby_answers_health_alone_until_it_has_the_lock() {
     h.state("held", Some(1)).await;
     assert_eq!(h.reply(&run).await["state"], "done");
     assert_eq!(h.reply(&bind).await["state"], "refused");
-    assert_eq!(h.events("evt.bridge.up").len(), 2);
+    // Both name the boot by its id.
+    let ups = h.events("evt.bridge.up");
+    assert_eq!(ups.len(), 2);
+    assert!(ups.iter().all(|up| up.body["boot_id"] == BOOT_ID));
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
 }

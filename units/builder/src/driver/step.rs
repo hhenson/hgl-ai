@@ -286,6 +286,7 @@ impl StepContext<'_> {
             mem_bytes: step.memcap_bytes(),
             time: step.time_limit(),
             address_limit: step.address_limit.unwrap_or(true),
+            pooled: self.opts.admission.is_some(),
             macos_debug: step.macos_debug.unwrap_or(false),
         })
     }

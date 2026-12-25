@@ -73,6 +73,17 @@ impl Bridge {
     /// A failure of the chore, or of what follows it, is this seat's alone and
     /// does not end the loop of them all. The chore comes again after a beat.
     pub(super) async fn finish_chore(&mut self, name: &str, done: Result<()>) {
+        if name.starts_with(dispatch::CONTROL) {
+            if let Err(error) = done {
+                tracing::warn!("a session of {name} is still to be forgotten: {error:#}");
+                self.state.left_behind.insert(name.into());
+            }
+            return;
+        }
+        if let Some(seat) = self.seats.get_mut(name) {
+            seat.desk.forgot(name, done);
+            return;
+        }
         let Some(bound) = self.bound.get_mut(name) else {
             return;
         };
@@ -95,6 +106,37 @@ impl Bridge {
             }
         };
     }
+}
+
+/// Have the adaptor of `runtime` forget the session that `request` names.
+pub(super) async fn forget(
+    bus: &Bus,
+    adaptors: &BTreeMap<String, PathBuf>,
+    runtime: &str,
+    request: &Value,
+) -> Result<()> {
+    let program = adaptors
+        .get(runtime)
+        .cloned()
+        .unwrap_or_else(|| format!("seat-{runtime}").into());
+    let file = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(file.as_file(), request)?;
+    let out = Command::new(program)
+        .args(["forget", "--request"])
+        .arg(file.path())
+        .arg("--json")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    ensure!(out.status.success(), "seat-{runtime} forget failed");
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    bus.check(
+        "cmd.seat.forget.v1",
+        &json!({"args":["--request","request.json","--json"],"exit":0,
+            "request":request,"result":result}),
+    )
 }
 
 struct Task {
@@ -167,31 +209,9 @@ impl Task {
             .find_map(|t| t["body"]["runtime"].as_str())
             .or_else(|| self.rules["accounts"][account]["runtime"].as_str())
             .with_context(|| format!("the runtime of {account} is not known"))?;
-        let program = self
-            .adaptors
-            .get(runtime)
-            .cloned()
-            .unwrap_or_else(|| format!("seat-{runtime}").into());
         let request = json!({"account":account,
             "binding":{"seat":value["seat"],"number":binding["number"]}});
-        let file = tempfile::NamedTempFile::new()?;
-        serde_json::to_writer(file.as_file(), &request)?;
-        let out = Command::new(program)
-            .args(["forget", "--request"])
-            .arg(file.path())
-            .arg("--json")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await?;
-        ensure!(out.status.success(), "seat-{runtime} forget failed");
-        let result: Value = serde_json::from_slice(&out.stdout)?;
-        self.bus.check(
-            "cmd.seat.forget.v1",
-            &json!({"args":["--request","request.json","--json"],"exit":0,
-                "request":request,"result":result}),
-        )
+        forget(&self.bus, &self.adaptors, runtime, &request).await
     }
 
     async fn clear(&self) -> Result<()> {

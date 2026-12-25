@@ -77,6 +77,8 @@ impl command::Command for Program {
         let (url, credential) = credential(&opts)?;
         // Kept across restarts of this process: a stopped drain is of a boot.
         let boot = kit::way::boot().context("cannot read when this host last started")?;
+        let boot_id = kit::way::boot_id();
+        let boot = service::Boot::new(boot, boot_id);
         // Dropped after the runtime, which ends the turns that a stop cut short.
         let mut lock = None;
         tokio::runtime::Builder::new_current_thread()

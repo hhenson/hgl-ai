@@ -32,6 +32,7 @@ mod triage;
 #[path = "contracts/workers.rs"]
 mod workers;
 
+const BOOT_ID: &str = "played-boot";
 const RULES: &str = "doc.rules.rules";
 const SEAT: &str = "doc.bridge.seat.control.desk";
 const TOPIC: &str = "doc.bridge.seat.topic.desk.demo.12";
@@ -263,16 +264,45 @@ fn example_rules() -> Value {
     rules
 }
 
+/// The contracts, at `to`, with the ok overrides of a tree about one of the played host:
+/// a bridge refuses a tree of another host.
+fn with_trees_here(to: PathBuf) -> PathBuf {
+    scope::copy(&std::fs::canonicalize(contracts()).unwrap(), &to);
+    let of = "bridge/override.bridge.v1.examples";
+    std::fs::remove_file(to.join(of)).unwrap();
+    copy_fixtures(&contracts().join(of), &to.join(of));
+    for way in ["tree-remove", "tree-set-branch"] {
+        let file = to.join(of).join(format!("ok/{way}.json"));
+        let mut asked: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        asked["body"]["item"] = json!({"id":format!("{PLAYED_HOST}=demo=12"),"host":PLAYED_HOST});
+        std::fs::write(&file, asked.to_string()).unwrap();
+    }
+    to
+}
+
+/// State's row of the pull request that the ok `ready` names, open at its head.
+fn ready_pull() -> Value {
+    let asked = example("override.bridge.v1.examples/ok/ready.json");
+    let item = &asked["item"];
+    json!({"repo":item["repo"],"number":item["pr"],"head":item["head"],
+        "task":{"repo":item["repo"],"issue":item["issue"]},"folded":{"place":1,"id":"pr-44"}})
+}
+
 #[tokio::test(start_paused = true)]
 async fn service() {
     let dir = tempfile::tempdir().unwrap();
-    let opts = options(dir.path(), "roles".into());
+    let mut opts = options(dir.path(), "roles".into());
+    let tree: hgl_ai_bridge::PlayedTree =
+        std::sync::Arc::new(|words| (0, json!({"tree":words[1]})));
+    opts.played_tree = Some(tree);
     let sender = std::sync::OnceLock::new();
     let report = contract::service_with(
-        &[contracts()],
+        &[with_trees_here(dir.path().join("contracts"))],
         Path::new("unit.toml"),
         |p| {
-            p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", example_rules());
+            p.fixtures = Fixtures::new()
+                .doc("doc.rules.v2", "rules", example_rules())
+                .doc("doc.state.pr.v1", "demo.44", ready_pull());
             sender.set(p.connect(&p.identity("builder"))).ok().unwrap();
         },
         |hub| async {
@@ -281,26 +311,11 @@ async fn service() {
                 hub.doc_create(name, value).await?;
             }
             let boot = hub.clock().now();
-            Bridge::start(hub, opts, boot).await
+            Bridge::start(hub, opts, boot, Some(BOOT_ID.into())).await
         },
     )
     .await;
-    // The examples of a tree are of another host, and the hub has no such pull request.
-    let refused = [
-        ("ready", "44 is no open pull request of demo#24"),
-        ("tree-remove", "the tree is on host-a"),
-        ("tree-set-branch", "the tree is on host-a"),
-    ];
-    assert_eq!(
-        report.findings.len(),
-        refused.len(),
-        "{:#?}",
-        report.findings
-    );
-    for (found, (way, why)) in report.findings.iter().zip(refused) {
-        let of = format!("override.bridge.v1.examples/ok/{way}.json");
-        assert!(found.contains(&of) && found.contains(why), "{found}");
-    }
+    report.assert_clean();
     assert!(report.played.iter().any(|f| f.ends_with("end-wait.json")));
 }
 
@@ -359,10 +374,14 @@ impl H {
         }
     }
     async fn start(&self) -> Running {
+        self.start_in(self.p.clock.now(), None).await
+    }
+    async fn start_in(&self, boot: kit::Time, boot_id: Option<&str>) -> Running {
         Bridge::start(
             self.p.connect(&self.p.identity("bridge")),
             self.opts.clone(),
-            self.p.clock.now(),
+            boot,
+            boot_id.map(str::to_owned),
         )
         .await
         .unwrap()
@@ -700,7 +719,13 @@ async fn a_served_bridge_ends_with_an_error_when_its_seat_loop_stops() {
     let serve = |stopped: tokio::sync::oneshot::Receiver<()>| {
         let hub = h.p.connect(&h.p.identity("bridge"));
         let stop = async { stopped.await.unwrap() };
-        tokio::spawn(Bridge::serve(hub, h.opts.clone(), h.p.clock.now(), stop))
+        tokio::spawn(Bridge::serve(
+            hub,
+            h.opts.clone(),
+            h.p.clock.now(),
+            None,
+            stop,
+        ))
     };
     let served = serve(stopped);
     h.state("idle", None).await;
@@ -746,6 +771,93 @@ async fn an_unfinished_drain_protects_the_boot_that_stops() {
     );
     running.stop().await.unwrap();
     h.check();
+}
+
+/// The clock is set, the hold is cleared and a note waits. The bridge that comes back in
+/// the same boot is still stopped.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_answer_holds_in_its_boot_after_the_clock_was_set() {
+    let mut h = H::new(json!([restart()])).await;
+    let boot = h.p.clock.now();
+    let running = h.start_in(boot, Some(BOOT_ID)).await;
+    h.state("stopped", None).await;
+    running.stop().await.unwrap();
+    let drains = h.events("evt.bridge.drain");
+    assert_eq!(drains.len(), 1);
+    assert_eq!(drains[0].body["boot_id"], BOOT_ID);
+    let up = h.events("evt.bridge.up").pop().unwrap();
+    assert_eq!(up.body["boot_id"], BOOT_ID);
+    h.change(rules(json!([]))).await;
+    let place = h.send("later").await;
+    let seen = h.events("evt.bridge.seat").len();
+    let set = boot + chrono::Duration::hours(1);
+    let mut running = h.start_in(set, Some(BOOT_ID)).await;
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.seat").len() > seen)
+        .await;
+    h.check_loop(&mut running).await;
+    let seats = h.events("evt.bridge.seat");
+    assert!(seats[seen..].iter().all(|m| m.body["state"] == "stopped"));
+    assert!(h.p.hub.events(&place).is_empty());
+    assert!(h.events("evt.bridge.turn").is_empty());
+    assert_eq!(h.events("evt.bridge.drain").len(), 1);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The id tells the boot. Where the stored answer or the host has none, the time does.
+#[tokio::test(start_paused = true)]
+async fn a_stored_answer_is_matched_by_id_and_without_one_by_time() {
+    for (stored, own, same_time, state) in [
+        (Some(BOOT_ID), Some(BOOT_ID), false, "stopped"),
+        (Some("boot-before"), Some(BOOT_ID), true, "idle"),
+        (None, Some(BOOT_ID), true, "stopped"),
+        (None, Some(BOOT_ID), false, "idle"),
+        (Some(BOOT_ID), None, true, "stopped"),
+        (Some(BOOT_ID), None, false, "idle"),
+    ] {
+        let mut h = H::new(json!([])).await;
+        let boot = match same_time {
+            true => kit::clock::utc_stamp(h.p.clock.now()),
+            false => "20250101T000000Z".into(),
+        };
+        let mut body = json!({"hold":7,"host":PLAYED_HOST,"boot":boot,"outcome":"stopped"});
+        if let Some(id) = stored {
+            body["boot_id"] = json!(id);
+        }
+        let row = json!({"7":{"id":"drain-seven","body":body,"published":true}});
+        let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        bridge.doc_create(&key, row).await.unwrap();
+        let running = h.start_in(h.p.clock.now(), own).await;
+        h.state(state, None).await;
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// A row that the boot before left undecided is answered for this boot, and does not keep
+/// that boot's id.
+#[tokio::test(start_paused = true)]
+async fn an_answer_does_not_keep_the_id_of_the_boot_before() {
+    for own in [Some(BOOT_ID), None] {
+        let mut h = H::new(json!([restart()])).await;
+        let body = json!({"hold":7,"host":PLAYED_HOST,"boot":"20250101T000000Z",
+            "boot_id":"boot-before"});
+        let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        let row = json!({"7":{"id":"drain-seven","body":body}});
+        bridge.doc_create(&key, row).await.unwrap();
+        let running = h.start_in(h.p.clock.now(), own).await;
+        h.state("stopped", None).await;
+        running.stop().await.unwrap();
+        let drains = h.events("evt.bridge.drain");
+        assert_eq!(drains.len(), 1);
+        let now = kit::clock::utc_stamp(h.p.clock.now());
+        assert_eq!(drains[0].body["boot"], now);
+        assert_eq!(drains[0].body["boot_id"], json!(own));
+        h.check();
+    }
 }
 
 /// The host's answer to a restart hold, as its bridge published it.
@@ -832,9 +944,11 @@ async fn a_gap_in_the_events_since_the_boot_counts_as_a_stopped_answer() {
     let key = format!("doc.bridge.drains.{PLAYED_HOST}");
     let bridge = h.p.connect(&h.p.identity("bridge"));
     bridge.doc_create(&key, json!("broken")).await.unwrap();
-    for _ in 0..2 {
+    // The clock is set between the two starts.
+    for set in [0, 1] {
         let seen = h.events("evt.bridge.seat").len();
-        let running = h.start().await;
+        let boot = h.p.clock.now() + chrono::Duration::hours(set);
+        let running = h.start_in(boot, Some(BOOT_ID)).await;
         h.p.hub
             .until(|hub| messages(hub, "evt.bridge.seat").len() > seen)
             .await;
@@ -1709,7 +1823,7 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     admitted.reached().await;
     let turn = h.record().await["turn"]["id"].clone();
     let opts = on(&h.opts, "second");
-    let mut second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+    let mut second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now(), None)
         .await
         .unwrap();
     let end =
@@ -1818,7 +1932,7 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     let mut tests = tester.requests("tester").await.unwrap();
     let mut opts = on(&h.opts, "second");
     opts.data_dir.push("second");
-    let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+    let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now(), None)
         .await
         .unwrap();
 
@@ -2046,6 +2160,7 @@ async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
             h.p.connect(&format!("bridge.{host}")),
             opts,
             h.p.clock.now(),
+            None,
         )
     };
     let third = start("third").await.unwrap();
@@ -2099,8 +2214,14 @@ async fn retire_a_helped_claim(restart_successor: bool) {
     h.change(json!({})).await;
     let mut opts = on(&h.opts, "second");
     opts.data_dir.push("second");
-    let start_second =
-        || Bridge::start(h.p.connect("bridge.second"), opts.clone(), h.p.clock.now());
+    let start_second = || {
+        Bridge::start(
+            h.p.connect("bridge.second"),
+            opts.clone(),
+            h.p.clock.now(),
+            None,
+        )
+    };
     let mut second = start_second().await.unwrap();
 
     // The successor has already scanned the seat keys at startup.
@@ -2307,7 +2428,7 @@ async fn retire_without_saved_start(helped: bool) {
     assert!(h.events("evt.bridge.drain").is_empty());
     let mut opts = on(&h.opts, "first");
     opts.data_dir.push("first");
-    let sender = Bridge::start(first.clone(), opts, h.p.clock.now())
+    let sender = Bridge::start(first.clone(), opts, h.p.clock.now(), None)
         .await
         .unwrap();
     h.p.hub
@@ -2791,7 +2912,7 @@ async fn recover_event(kind: &str, sent: bool, moved: bool) {
         h.p.clock.advance(chrono::Duration::minutes(3));
         let mut opts = on(&h.opts, "second");
         opts.data_dir.push("second");
-        let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+        let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now(), None)
             .await
             .unwrap();
         if !sent {
@@ -2908,7 +3029,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
     let start_replacement = |h: &H| {
         let mut opts = on(&h.opts, "second");
         opts.data_dir.push("second");
-        Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+        Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now(), None)
     };
     if moved {
         let mut config = rules(json!([]));

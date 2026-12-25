@@ -122,7 +122,7 @@ pub(super) async fn bind_written(bus: &Bus, msg: &Message) -> Result<bool> {
 pub(super) async fn serve(
     hub: Arc<dyn Hub>,
     opts: Options,
-    boot: Time,
+    boot: Boot,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     tokio::pin!(stop);
@@ -165,18 +165,23 @@ pub(super) fn check_identity(hub: &dyn Hub, host: &str) -> kit::hub::Result<()> 
 }
 
 /// The kit's service of a bridge that starts now.
-pub(super) fn of_kit(hub: Arc<dyn Hub>, boot: Time, host: &str) -> Service {
+pub(super) fn of_kit(hub: Arc<dyn Hub>, boot: &Boot, host: &str) -> Service {
     let now = hub.clock().now();
-    Service::new("bridge", env!("CARGO_PKG_VERSION"), hub)
-        .boot(boot, Some(host))
-        .started(now)
+    let service = Service::new("bridge", env!("CARGO_PKG_VERSION"), hub)
+        .boot(boot.at, Some(host))
+        .started(now);
+    // The kit reads no id itself where it is given the boot.
+    match &boot.id {
+        Some(id) => service.boot_id(id),
+        None => service,
+    }
 }
 
 /// The service, and the link that tells when and why its seat loop ended.
 pub(super) async fn start(
     hub: Arc<dyn Hub>,
     opts: Options,
-    boot: Time,
+    boot: Boot,
 ) -> kit::hub::Result<(
     kit::Running,
     outage::Link,
@@ -205,8 +210,7 @@ pub(super) async fn start(
     };
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
-    let drain = Drain::load(&bus, &host, boot).await?;
-    let boot_stamp = utc_stamp(boot);
+    let drain = Drain::load(&bus, &host, &boot).await?;
     let mut state = RunState {
         retiring_docs: hub.doc_keys(dispatch::CONTROL).await?,
         stopped: drain.stopped,
@@ -226,7 +230,7 @@ pub(super) async fn start(
     let bridge = Bridge {
         opts,
         bus: bus.clone(),
-        boot: boot_stamp,
+        boot: boot.clone(),
         seats: BTreeMap::new(),
         bound: BTreeMap::new(),
         astray: Default::default(),
@@ -254,7 +258,7 @@ pub(super) async fn start(
         }
     });
     // The service ends with the seat loop, in its error: joining it joins both.
-    let running = of_kit(Arc::new(link.beside()), boot, &host)
+    let running = of_kit(Arc::new(link.beside()), &boot, &host)
         .ways(&ways::WAYS)
         .start(Inbox {
             requests,
@@ -271,6 +275,43 @@ pub(super) async fn start(
         })
         .await?;
     Ok((running, link, stops))
+}
+
+/// The boot of this host that the bridge runs in.
+#[derive(Clone)]
+pub(super) struct Boot {
+    at: Time,
+    /// Setting the clock changes `at` within one boot, and not this (hgl-ai#2983).
+    id: Option<String>,
+}
+
+impl Boot {
+    pub(super) fn new(at: Time, id: Option<String>) -> Self {
+        Self { at, id }
+    }
+
+    /// Name this boot in `body`, and no other.
+    fn name_in(&self, body: &mut Value) {
+        body["boot"] = json!(utc_stamp(self.at));
+        if let Some(id) = &self.id {
+            body["boot_id"] = json!(id);
+        } else if let Some(body) = body.as_object_mut() {
+            body.remove("boot_id");
+        }
+    }
+
+    /// Whether `body` names this boot: by the id, and by the time only where the body
+    /// or the host has none.
+    fn is_in(&self, body: &Value) -> bool {
+        match (&self.id, body["boot_id"].as_str()) {
+            (Some(own), Some(id)) => own == id,
+            _ => body["boot"] == utc_stamp(self.at),
+        }
+    }
+
+    fn stopped_in(&self, body: &Value) -> bool {
+        body["outcome"] == "stopped" && self.is_in(body)
+    }
 }
 
 // Private outbox, keyed by host. A hold id is never reused. A stopped
@@ -314,21 +355,16 @@ fn drain_rows(bus: &Bus, host: &str, value: &Value) -> Option<BTreeMap<u64, Valu
     rows.iter().all(whole).then_some(rows)
 }
 
-fn stopped_in(body: &Value, boot: &str) -> bool {
-    body["outcome"] == "stopped" && body["boot"] == boot
-}
-
 impl Drain {
-    pub(super) async fn load(bus: &Bus, host: &str, boot: Time) -> kit::hub::Result<Self> {
+    pub(super) async fn load(bus: &Bus, host: &str, boot: &Boot) -> kit::hub::Result<Self> {
         let name = format!("doc.bridge.drains.{host}");
         let doc = bus.hub.doc_get(&name).await?;
         let mark = bus.hub.doc_get(&unsure_mark(host)).await?;
-        let stamp = utc_stamp(boot);
         let mut drain = Self {
             name,
             revision: doc.as_ref().map(|d| d.revision),
             rows: BTreeMap::new(),
-            stopped: mark.is_some_and(|mark| mark.value["boot"] == stamp),
+            stopped: mark.is_some_and(|mark| boot.is_in(&mark.value)),
             rebuilt: None,
         };
         if let Some(doc) = doc {
@@ -338,7 +374,7 @@ impl Drain {
             }
         }
         let mut rows = drain.rows.values();
-        drain.stopped |= rows.any(|row| stopped_in(&row["body"], &stamp));
+        drain.stopped |= rows.any(|row| boot.stopped_in(&row["body"]));
         Ok(drain)
     }
 
@@ -350,7 +386,7 @@ impl Drain {
         &mut self,
         bus: &Bus,
         host: &str,
-        boot: Time,
+        boot: &Boot,
         old: Doc,
     ) -> kit::hub::Result<()> {
         let kept = format!("doc.bridge.drains-kept.{host}.{}", old.revision);
@@ -360,7 +396,6 @@ impl Drain {
         }
         // Every bridge's events: each tells when the hub had come to its place.
         let feed = feed::read(&*bus.hub, &["evt.bridge.>".into()]).await?;
-        let stamp = utc_stamp(boot);
         let own = |m: &&Message| {
             m.env.kind == "evt.bridge.drain"
                 && m.env.sender == bus.hub.identity()
@@ -369,7 +404,7 @@ impl Drain {
         for answer in feed.events.iter().filter(own) {
             if let Some(hold) = answer.body["hold"].as_u64() {
                 // A later answer to the same hold takes its row.
-                self.stopped |= stopped_in(&answer.body, &stamp);
+                self.stopped |= boot.stopped_in(&answer.body);
                 let row = json!({"id":answer.env.id,"body":answer.body,"published":true});
                 self.rows.insert(hold, row);
             }
@@ -377,14 +412,16 @@ impl Drain {
         // A gap before an event that is older than the boot is older than it too.
         let since = |(_, last): &(u64, u64)| {
             let next = feed.after(*last).and_then(Message::accepted_at);
-            next.is_none_or(|at| at >= boot)
+            next.is_none_or(|at| at >= boot.at)
         };
         let unsure = feed.gaps.iter().any(since);
         if unsure {
             // The rows cannot say it, and a restart of the bridge alone has to know it.
             let name = unsure_mark(host);
             let at = bus.hub.doc_get(&name).await?.map(|d| d.revision);
-            bus.put(&name, json!({ "boot": stamp }), at).await?;
+            let mut mark = json!({});
+            boot.name_in(&mut mark);
+            bus.put(&name, mark, at).await?;
             self.stopped = true;
         }
         let gap = if unsure {
@@ -419,8 +456,10 @@ impl Bridge {
         for hold in self.state.holds.iter().filter(|h| h.restart_for(host)) {
             self.drain.rows.entry(hold.id).or_insert_with(|| {
                 changed = true;
-                json!({"id":new_id(),"body":{"hold":hold.id,"rules":self.state.revision,"host":host,
-                    "draining_since":utc_stamp(bus.hub.clock().now()),"boot":self.boot}})
+                let mut body = json!({"hold":hold.id,"rules":self.state.revision,"host":host,
+                    "draining_since":utc_stamp(bus.hub.clock().now())});
+                self.boot.name_in(&mut body);
+                json!({"id":new_id(),"body":body})
             });
         }
         if changed {
@@ -472,7 +511,7 @@ impl Bridge {
                         .all(|s| s.done.is_none() && s.ends.is_empty())
                     && self.state.retirements.is_empty()
                 {
-                    row["body"]["boot"] = json!(self.boot);
+                    self.boot.name_in(&mut row["body"]);
                     row["body"]["outcome"] = json!("stopped");
                     self.state.stopped = true;
                     let workers = self
@@ -521,6 +560,7 @@ impl Bridge {
         let bus = self.bus.waiting();
         self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
+        self.forget_sessions().await;
         let retiring: Vec<_> = self
             .seats
             .values()
@@ -605,6 +645,9 @@ impl Bridge {
         };
         if live.value["serving"] != self.opts.host {
             return Ok(());
+        }
+        if !deputy::sessions_on(&live.value, &self.opts.host).is_empty() {
+            self.state.left_behind.insert(doc.name.clone());
         }
         let name = &seat.cfg.name;
         if let Err(error) = seat::check(&bus, name, Some(live.revision), &live.value) {
@@ -1006,12 +1049,12 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
+            drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
             opts,
             bus,
-            boot: utc_stamp(hub.clock().now()),
+            boot: Boot::new(hub.clock().now(), None),
             seats: BTreeMap::new(),
             state: RunState::default(),
             bound: BTreeMap::new(),
@@ -1115,11 +1158,11 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
+            drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
             opts: opts.clone(),
-            boot: utc_stamp(bus.hub.clock().now()),
+            boot: Boot::new(bus.hub.clock().now(), None),
             seats: BTreeMap::new(),
             state: RunState {
                 retiring_docs: vec![key.into()],
@@ -1310,11 +1353,11 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, host, bus.hub.clock().now())
+            drain: Drain::load(&bus, host, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
             opts,
-            boot: utc_stamp(bus.hub.clock().now()),
+            boot: Boot::new(bus.hub.clock().now(), None),
             seats: BTreeMap::new(),
             state: RunState::default(),
             bound: BTreeMap::new(),
@@ -1567,12 +1610,12 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
+            drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
             opts,
             bus,
-            boot: utc_stamp(hub.clock().now()),
+            boot: Boot::new(hub.clock().now(), None),
             seats: BTreeMap::new(),
             state: RunState::default(),
             bound: BTreeMap::new(),

@@ -25,7 +25,7 @@ impl Unit for Standby {
 pub(super) async fn lock(
     hub: &Arc<dyn Hub>,
     opts: &Options,
-    boot: Time,
+    boot: &service::Boot,
     mut stop: impl Future<Output = ()> + Unpin,
 ) -> Result<Option<FileLock>> {
     let path = opts.data_dir.join("bridge.lock");
