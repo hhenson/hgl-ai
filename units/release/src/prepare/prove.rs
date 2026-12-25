@@ -494,7 +494,7 @@ impl Preparer {
                 }
             }
         }
-        if let Some(Open { holding, other }) = &mut found {
+        if let Some(Open { holding, other, .. }) = &mut found {
             other.retain(|number| !holding.contains_key(number));
         }
         Ok(found)
