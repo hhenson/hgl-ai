@@ -36,7 +36,12 @@ Each command reads the file afresh. `renew_before` is at least `usage_every`,
 `usage_timeout` and 5 minutes together (22m), or no reading of the bridge comes before a
 worker's CLI renews by itself. A bad value stops no worker: the default is in force, or
 that least where it is more. `health` shows the value in force, the least, and what is
-wrong with the ones written.
+wrong with the ones written. When `<logins>` exists, `health` also enumerates per-account
+directories, reports the count of healthy accounts, fails on symlinked or non-directory
+login entries and (on Unix) symlinked or group/world-accessible (`mode & 0o077 != 0`)
+login directories or credential/config files without reading their contents, and warns on
+leftover `sessions/.ending/` entries or stale temporary renewal, sign-in, or import
+directories.
 
 Ask `where` for a binding's directory rather than building the path by hand. It lives at
 `<login>/sessions/<key>`, where `<key>` is the kit's binding key (`Binding::key`):
