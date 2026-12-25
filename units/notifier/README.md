@@ -16,7 +16,7 @@ report ("The report") and times the gates ("Gate speed"). The digest and stalls 
   `doc.state.task.v1`, `doc.state.host.v1` and `doc.state.day.v1`, and for the
   gate speed `evt.scheduler.tick.v1`, `doc.builder.build.v2` and `doc.tester.run.v2`.
 - Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
-  `hgl-ai report post`, `report list`.
+  `hgl-ai report post`, `report list`, `report show`.
 
 ## What is sent
 
@@ -183,9 +183,11 @@ A report covers the time since the one before it, or since the service's first s
 - `train` and `conflicts` are not written. A `review_checkpoint` that is there stays.
 
 The events are read by their places on the hub, so a restart loses and repeats nothing. `read`,
-and the `seat` of a question, are the notifier's own parts of the document.
+the `seat` of a question and the `sender` of each of `reports` are the notifier's own parts of the
+document. Of the reports posted before each had its `sender`, only the newest has one, from the
+document's own.
 
-`hgl-ai report list [--days N] [--max N]` shows the reports of 7 days, at most 20, the newest
+`hgl-ai report list [--days N] [--max N] [--from SEAT]` shows the reports of 7 days, at most 20, the newest
 first, and what the newest covers. In its text view it appends the task table from
 `doc.state.task.*` (one row per task, deriving nothing of its own), paused hosts and active
 dispatch holds from `doc.state.host.*` and `doc.rules.rules`, and yesterday's landings from
@@ -193,6 +195,15 @@ dispatch holds from `doc.state.host.*` and `doc.rules.rules`, and yesterday's la
 own section, and secrets and home paths are masked. `--periodic YYYYMMDDTHHMMSSZ` looks for the
 report whose first line is `Periodic status for` that time. It says `absent` only where the
 document still holds each report since then, and fails otherwise.
+
+`--from SEAT` lists only that seat's reports, chosen before `--max` cuts them. It does not go with
+`--periodic` or `--gate-speed`. The rest of the document stays that of the newest report, whoever
+posted it. A report without a `sender` is no seat's.
+
+`hgl-ai report show [N] [--from SEAT]` prints one report whole, with its time, sender and `seq`, and
+with `--json` as one object. `N` counts from the newest, which is 1 and the default, over all the
+reports held or over those of `SEAT`. Where there is no such report it fails and says how many are
+held. In both commands `HGL_AI_SEAT` does not stand in for `--from`.
 
 ## Gate speed
 
