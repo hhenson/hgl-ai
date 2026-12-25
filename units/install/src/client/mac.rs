@@ -2178,13 +2178,7 @@ chmod 755 bin/df bin/hdiutil bin/diskutil bin/chmod bin/rmdir
         let made = Command::new("/bin/sh")
             .args(["-euc", setup, "setup"])
             .arg(&root)
-            .args([
-                df_stub,
-                hdiutil_stub,
-                diskutil_stub,
-                chmod_stub,
-                rmdir_stub,
-            ])
+            .args([df_stub, hdiutil_stub, diskutil_stub, chmod_stub, rmdir_stub])
             .run()?;
         assert!(made.success());
 
