@@ -9,7 +9,7 @@ a search of the threads, which changes nothing.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
   only the fields that it shows (`SOURCES` in `src/feed.rs`).
 - Commands: `hgl-ai console serve`, `health [--json]`, `passkeys [remove ID]`, `sessions [--all]`,
-  `sessions revoke ID`, `override skip|unskip MESSAGE --reason ...`.
+  `sessions revoke <ID | --user USER | --all>`, `override skip|unskip MESSAGE --reason ...`.
 
 ## The page
 
@@ -266,14 +266,16 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 
   Without a device that can sign in: `hgl-ai console passkeys`, then `passkeys remove ID`, as
   the console's login or root, with its host file in `HGL_AI_HOST_FILE`.
-- **One sign-in alone:** `hgl-ai console sessions` lists those that the hub has, each with its
+- **Sign-ins:** `hgl-ai console sessions` lists those that the hub has, each with its
   ID, user, `via`, passkey, begin, end and state, and `--all` those too whose time is over.
-  The state is by the time alone. `sessions revoke ID` ends one: it is written to `dir` as a
-  sign-out, so a console that runs refuses its cookie from the next request on, and its document
-  is deleted. The passkey stays and can sign in again: for a lost device remove that. Run both
-  as `passkeys` above; they reach the hub by `[console.hub]`. The ID is the document's hash,
-  which opens nothing. Without a `dir` only the document is deleted, and the answer says so
-  (`signed_out` is false). `--json` gives the same fields.
+  The state is by the time alone. `sessions revoke ID` ends one, `sessions revoke --user USER`
+  ends every stored sign-in of `USER`, and `sessions revoke --all` ends every stored sign-in:
+  each is written to `dir` as a sign-out, so a console that runs refuses its cookie from the
+  next request on, and its document is deleted. The passkey stays and can sign in again: for a
+  lost device remove that. Run both as `passkeys` above; they reach the hub by `[console.hub]`.
+  The ID is the document's hash, which opens nothing. Without a `dir` only the document is
+  deleted, and the answer says so (`signed_out` is false). `--json` gives the same fields
+  (`revoked`, `signed_out` and `sessions` for `--user` and `--all`).
 - **While `passkeys.json` or `signed-out.json` in `dir` cannot be read,** nobody is let in and no
   session ends. The health check `sign-in` names the file.
 - **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's

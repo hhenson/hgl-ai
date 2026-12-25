@@ -1,11 +1,14 @@
-//! `hgl-ai console sessions [--all]` and `hgl-ai console sessions revoke ID`: the sign-ins
-//! that the hub has, and the end of one. An ID is the last part of the document's name
+//! `hgl-ai console sessions [--all]` and
+//! `hgl-ai console sessions revoke <ID | --user USER | --all>`: the sign-ins that the hub has,
+//! and the end of one or more. An ID is the last part of the document's name
 //! ([`Session::name`]), which opens nothing. What was typed as an ID is never repeated, since
 //! it can be a cookie by mistake.
 
+use std::{fmt::Write as _, path::Path};
+
 use anyhow::{Context as _, Result, anyhow};
 use hgl_ai_kit::{
-    Hub, HubError, Time,
+    Doc, Hub, HubError, Time,
     clock::utc_stamp,
     command::{Done, Usage},
     redact::single_line,
@@ -18,7 +21,8 @@ use super::{
 };
 use crate::settings::Live;
 
-const TEXT: &str = "usage: hgl-ai console sessions [--all] | sessions revoke ID";
+const TEXT: &str =
+    "usage: hgl-ai console sessions [--all] | sessions revoke <ID | --user USER | --all>";
 /// The most bytes of a document's text that are shown.
 const SHOWN: usize = 200;
 
@@ -30,6 +34,8 @@ pub enum Ask {
         all: bool,
     },
     Revoke(String),
+    RevokeUser(String),
+    RevokeAll,
 }
 
 /// A session as the command shows it.
@@ -42,6 +48,14 @@ struct Row {
     began_at: String,
     expires_at: String,
     state: &'static str,
+}
+
+/// The JSON result of a bulk revocation (`--user` or `--all`).
+#[derive(Debug, Serialize)]
+struct BulkRevoked {
+    revoked: usize,
+    signed_out: bool,
+    sessions: Vec<Row>,
 }
 
 fn usage(why: &str) -> anyhow::Error {
@@ -58,10 +72,61 @@ pub fn parse(args: &[&str]) -> Result<Ask> {
     match args {
         [] => Ok(Ask::List { all: false }),
         ["--all"] => Ok(Ask::List { all: true }),
-        ["revoke", id] if is_session(id) => Ok(Ask::Revoke((*id).to_owned())),
-        ["revoke", _] => Err(usage("that is not the ID of a session")),
-        ["revoke"] => Err(usage("revoke needs the ID of a session")),
+        ["revoke", rest @ ..] => parse_revoke(rest),
         _ => Err(usage("unexpected arguments")),
+    }
+}
+
+fn parse_revoke(args: &[&str]) -> Result<Ask> {
+    let mut id: Option<&str> = None;
+    let mut user: Option<&str> = None;
+    let mut all = false;
+    let mut rest = args;
+    while let [arg, tail @ ..] = rest {
+        if *arg == "--all" {
+            if all {
+                return Err(usage("--all is given twice"));
+            }
+            all = true;
+            rest = tail;
+        } else if *arg == "--user" {
+            if user.is_some() {
+                return Err(usage("--user is given twice"));
+            }
+            let [value, tail @ ..] = tail else {
+                return Err(usage("--user needs a user"));
+            };
+            if value.trim().is_empty() || value.starts_with("--") {
+                return Err(usage("--user needs a user"));
+            }
+            user = Some(*value);
+            rest = tail;
+        } else if let Some(value) = arg.strip_prefix("--user=") {
+            if user.is_some() {
+                return Err(usage("--user is given twice"));
+            }
+            if value.trim().is_empty() {
+                return Err(usage("--user needs a user"));
+            }
+            user = Some(value);
+            rest = tail;
+        } else if arg.starts_with("--") {
+            return Err(usage("unexpected arguments"));
+        } else {
+            if id.is_some() {
+                return Err(usage("unexpected arguments"));
+            }
+            id = Some(*arg);
+            rest = tail;
+        }
+    }
+    match (id, user, all) {
+        (Some(id), None, false) if is_session(id) => Ok(Ask::Revoke(id.to_owned())),
+        (Some(_), None, false) => Err(usage("that is not the ID of a session")),
+        (None, Some(user), false) => Ok(Ask::RevokeUser(user.trim().to_owned())),
+        (None, None, true) => Ok(Ask::RevokeAll),
+        (None, None, false) => Err(usage("revoke needs an ID, --user USER, or --all")),
+        _ => Err(usage("revoke takes one of ID, --user USER, or --all")),
     }
 }
 
@@ -125,6 +190,8 @@ impl Ask {
         match self {
             Self::List { all } => list(hub, *all).await,
             Self::Revoke(id) => revoke(hub, live, id).await,
+            Self::RevokeUser(user) => revoke_many(hub, live, Some(user)).await,
+            Self::RevokeAll => revoke_many(hub, live, None).await,
         }
     }
 }
@@ -157,25 +224,24 @@ async fn list(hub: &dyn Hub, all: bool) -> Result<Done> {
     Ok(Done::new(serde_json::to_value(&rows)?, text))
 }
 
-async fn revoke(hub: &dyn Hub, live: &Live, id: &str) -> Result<Done> {
-    let name = format!("{SESSIONS}{id}");
-    let mut found = hub.doc_get(&name).await?;
-    let value = (found.as_ref().map(|doc| doc.value.clone()))
-        .context("no such session; `hgl-ai console sessions --all` lists them")?;
-    let session: Session =
-        serde_json::from_value(value).map_err(|_| anyhow!("the document is not a session"))?;
-    let dir = live.now().sign_in.dir;
+/// Record the sign-out in `dir` (when set) and delete `doc` from `hub`, retrying on a
+/// concurrent update and stopping cleanly if the document is already gone.
+async fn revoke_doc(
+    hub: &dyn Hub,
+    dir: Option<&Path>,
+    id: &str,
+    doc: Doc,
+    session: &Session,
+) -> Result<Row> {
+    let name = doc.name.clone();
     // First, as in `Auth::sign_out`: a console that runs has the session in memory, and one
     // that failed here is still on the hub to be revoked again.
-    match &dir {
-        Some(dir) => {
-            let now = hub.clock().now().timestamp();
-            store::sign_out(dir, &name, session.expires_at, now)?;
-        }
-        // Where others can change the file its `dir` was not taken: that is no success.
-        None => live.guarded()?,
+    if let Some(dir) = dir {
+        let now = hub.clock().now().timestamp();
+        store::sign_out(dir, &name, session.expires_at, now)?;
     }
     // The console may delete it at the same moment, once it sees the sign-out.
+    let mut found = Some(doc);
     while let Some(doc) = found {
         found = match hub.doc_delete(&name, doc.revision).await {
             Ok(()) => None,
@@ -183,13 +249,76 @@ async fn revoke(hub: &dyn Hub, live: &Live, id: &str) -> Result<Done> {
             Err(e) => return Err(e.into()),
         };
     }
-    let row = row(id, &session, "revoked");
+    Ok(row(id, session, "revoked"))
+}
+
+async fn revoke(hub: &dyn Hub, live: &Live, id: &str) -> Result<Done> {
+    let name = format!("{SESSIONS}{id}");
+    let doc = hub
+        .doc_get(&name)
+        .await?
+        .context("no such session; `hgl-ai console sessions --all` lists them")?;
+    let value = doc.value.clone();
+    let session: Session =
+        serde_json::from_value(value).map_err(|_| anyhow!("the document is not a session"))?;
+    let dir = live.now().sign_in.dir;
+    // Where others can change the file its `dir` was not taken: that is no success.
+    if dir.is_none() {
+        live.guarded()?;
+    }
+    let row = revoke_doc(hub, dir.as_deref(), id, doc, &session).await?;
     let mut text = format!("revoked {}  {}  {}\n", row.id, row.user, row.via);
     if dir.is_none() {
         text += "only on the hub: [console.sign_in] has no dir to keep the sign-out in\n";
     }
     let mut value = serde_json::to_value(&row)?;
     value["signed_out"] = dir.is_some().into();
+    Ok(Done::new(value, text))
+}
+
+async fn revoke_many(hub: &dyn Hub, live: &Live, user: Option<&str>) -> Result<Done> {
+    let dir = live.now().sign_in.dir;
+    // Where others can change the file its `dir` was not taken: that is no success.
+    if dir.is_none() {
+        live.guarded()?;
+    }
+    let target = user.map(str::to_lowercase);
+    let mut keys = hub.doc_keys(SESSIONS).await?;
+    keys.sort();
+    let mut rows = Vec::new();
+    for name in keys {
+        let id = name.strip_prefix(SESSIONS).unwrap_or_default();
+        let Some(doc) = hub.doc_get(&name).await? else {
+            continue;
+        };
+        // The parser's error can quote the document, so it is not shown.
+        let session = serde_json::from_value::<Session>(doc.value.clone()).ok();
+        let Some(session) = session.filter(|_| is_session(id)) else {
+            tracing::warn!("{name} is not a session");
+            continue;
+        };
+        if let Some(target) = &target
+            && session.user.to_lowercase() != *target
+        {
+            continue;
+        }
+        rows.push(revoke_doc(hub, dir.as_deref(), id, doc, &session).await?);
+    }
+    let mut text = String::new();
+    for r in &rows {
+        let _ = writeln!(text, "revoked {}  {}  {}", r.id, r.user, r.via);
+    }
+    let count = rows.len();
+    let unit = if count == 1 { "session" } else { "sessions" };
+    let _ = writeln!(text, "revoked {count} {unit}");
+    if !rows.is_empty() && dir.is_none() {
+        text += "only on the hub: [console.sign_in] has no dir to keep the sign-out in\n";
+    }
+    let value = serde_json::to_value(BulkRevoked {
+        revoked: count,
+        signed_out: dir.is_some(),
+        sessions: rows,
+    })?;
     Ok(Done::new(value, text))
 }
 
@@ -201,7 +330,10 @@ mod tests {
         signin::{auth::session_key, settings::SignIn},
     };
     use chrono::Duration;
-    use hgl_ai_kit::hub::memory::MemoryHub;
+    use hgl_ai_kit::{
+        command::{EXIT_USAGE, exit_code_for},
+        hub::memory::MemoryHub,
+    };
 
     fn session(id: &str, user: &str, now: Time) -> Session {
         Session {
@@ -219,12 +351,38 @@ mod tests {
         hub.doc_create(&session_key(&s.id), doc).await.unwrap();
     }
 
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(dir.path(), mode).unwrap();
+        }
+        dir
+    }
+
+    fn signed_out_keys(dir: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(dir.join("signed-out.json")).unwrap();
+        let map: std::collections::BTreeMap<String, i64> = serde_json::from_str(&text).unwrap();
+        map.into_keys().collect()
+    }
+
     #[test]
     fn arguments_are_checked_and_an_id_is_not_repeated() {
         let id = "0a".repeat(32);
         assert_eq!(parse(&[]).unwrap(), Ask::List { all: false });
         assert_eq!(parse(&["--all"]).unwrap(), Ask::List { all: true });
         assert_eq!(parse(&["revoke", &id]).unwrap(), Ask::Revoke(id.clone()));
+        assert_eq!(parse(&["revoke", "--all"]).unwrap(), Ask::RevokeAll);
+        assert_eq!(
+            parse(&["revoke", "--user", "owner@example.com"]).unwrap(),
+            Ask::RevokeUser("owner@example.com".into())
+        );
+        assert_eq!(
+            parse(&["revoke", "--user=owner@example.com"]).unwrap(),
+            Ask::RevokeUser("owner@example.com".into())
+        );
         let cookie = format!("{id}.{}", "0b".repeat(16));
         for args in [
             &["revoke"][..],
@@ -234,10 +392,30 @@ mod tests {
             &["revoke", &id.to_uppercase()],
             &["revoke", &cookie],
             &["revoke", &id, "--all"],
+            &["revoke", "--all", &id],
+            &["revoke", &id, "--user", "owner@example.com"],
+            &["revoke", "--user", "owner@example.com", &id],
+            &["revoke", &id, "--user=owner@example.com"],
+            &["revoke", "--all", "--user", "owner@example.com"],
+            &["revoke", "--user", "owner@example.com", "--all"],
+            &["revoke", "--all", "--all"],
+            &["revoke", "--user", "a@example.com", "--user", "b@example.com"],
+            &["revoke", "--user=a@example.com", "--user=b@example.com"],
+            &["revoke", "--user", "a@example.com", "--user=b@example.com"],
+            &["revoke", "--user"],
+            &["revoke", "--user", ""],
+            &["revoke", "--user", "   "],
+            &["revoke", "--user="],
+            &["revoke", "--user=   "],
+            &["revoke", "--user", "--all"],
+            &["revoke", "--all=true"],
+            &["revoke", "--unknown"],
+            &["revoke", &id, &id],
             &["remove", &id],
         ] {
             let e = parse(args).unwrap_err();
             assert!(e.is::<Usage>(), "{args:?}");
+            assert_eq!(exit_code_for(&e), EXIT_USAGE, "{args:?}");
             assert!(!e.to_string().contains(&id), "{e}");
         }
     }
@@ -309,5 +487,167 @@ mod tests {
 
         let e = ask.run(&hub, &live).await.unwrap_err().to_string();
         assert!(e.contains("no such session"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn revoke_by_user_only_revokes_matching_sessions() {
+        let (memory, clock) = MemoryHub::scripted();
+        let hub = memory.connect("console");
+        let dir = private_dir();
+        let live = Live::fixed(Settings {
+            sign_in: SignIn {
+                dir: Some(dir.path().to_owned()),
+                ..SignIn::default()
+            },
+            ..Settings::default()
+        });
+
+        let alice_old = session("alice-old", "alice@example.com", hub.clock().now());
+        keep(&hub, &alice_old).await;
+        clock.advance(Duration::days(1));
+        let alice_a = session("alice-a", "alice@example.com", hub.clock().now());
+        let alice_b = session("alice-b", "alice@example.com", hub.clock().now());
+        let bob = session("bob-1", "bob@example.com", hub.clock().now());
+        for s in [&alice_a, &alice_b, &bob] {
+            keep(&hub, s).await;
+        }
+        let odd = format!("{SESSIONS}odd");
+        hub.doc_create(&odd, serde_json::json!({})).await.unwrap();
+
+        let ask = parse(&["revoke", "--user", "Alice@Example.com"]).unwrap();
+        let done = ask.run(&hub, &live).await.unwrap();
+        assert_eq!(done.value["revoked"], 3);
+        assert_eq!(done.value["signed_out"], true);
+        let rows = done.value["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows.iter().all(|r| r["state"] == "revoked"));
+        assert!(rows.iter().all(|r| r["user"] == "alice@example.com"));
+        assert!(done.text.contains("revoked 3 sessions\n"), "{}", done.text);
+        assert!(!done.text.contains("only on the hub"), "{}", done.text);
+        assert!(!done.text.contains(&bob.name()), "{}", done.text);
+
+        for s in [&alice_old, &alice_a, &alice_b] {
+            assert_eq!(hub.doc_get(&session_key(&s.id)).await.unwrap(), None);
+        }
+        assert!(hub.doc_get(&session_key(&bob.id)).await.unwrap().is_some());
+        assert!(hub.doc_get(&odd).await.unwrap().is_some());
+
+        let out = signed_out_keys(dir.path());
+        assert!(out.contains(&session_key(&alice_a.id)), "{out:?}");
+        assert!(out.contains(&session_key(&alice_b.id)), "{out:?}");
+        assert!(!out.contains(&session_key(&bob.id)), "{out:?}");
+
+        // Zero-match succeeds with count 0 and empty rows.
+        let ask = parse(&["revoke", "--user", "nobody@example.com"]).unwrap();
+        let empty = ask.run(&hub, &live).await.unwrap();
+        assert_eq!(
+            empty.value,
+            serde_json::json!({"revoked": 0, "signed_out": true, "sessions": []})
+        );
+        assert_eq!(empty.text, "revoked 0 sessions\n");
+    }
+
+    #[tokio::test]
+    async fn revoke_all_revokes_every_stored_session_and_handles_zero_match() {
+        let (memory, clock) = MemoryHub::scripted();
+        let hub = memory.connect("console");
+        let no_dir = Live::fixed(Settings::default());
+
+        let empty = Ask::RevokeAll.run(&hub, &no_dir).await.unwrap();
+        assert_eq!(
+            empty.value,
+            serde_json::json!({"revoked": 0, "signed_out": false, "sessions": []})
+        );
+        assert_eq!(empty.text, "revoked 0 sessions\n");
+
+        let old = session("old", "alice@example.com", hub.clock().now());
+        keep(&hub, &old).await;
+        clock.advance(Duration::days(1));
+        let active = session("active", "bob@example.com", hub.clock().now());
+        keep(&hub, &active).await;
+        let odd = format!("{SESSIONS}odd");
+        hub.doc_create(&odd, serde_json::json!({})).await.unwrap();
+
+        // A missing dir fails before deleting sessions on the hub.
+        let missing = tempfile::tempdir().unwrap().path().join("none");
+        let broken = Live::fixed(Settings {
+            sign_in: SignIn {
+                dir: Some(missing.clone()),
+                ..SignIn::default()
+            },
+            ..Settings::default()
+        });
+        assert!(Ask::RevokeAll.run(&hub, &broken).await.is_err());
+        assert!(!missing.exists());
+        assert!(hub.doc_get(&session_key(&old.id)).await.unwrap().is_some());
+        assert!(hub.doc_get(&session_key(&active.id)).await.unwrap().is_some());
+
+        let done = Ask::RevokeAll.run(&hub, &no_dir).await.unwrap();
+        assert_eq!(done.value["revoked"], 2);
+        assert_eq!(done.value["signed_out"], false);
+        assert_eq!(done.value["sessions"].as_array().unwrap().len(), 2);
+        assert!(done.text.contains(&old.name()), "{}", done.text);
+        assert!(done.text.contains(&active.name()), "{}", done.text);
+        assert!(done.text.contains("revoked 2 sessions\n"), "{}", done.text);
+        assert!(done.text.contains("only on the hub"), "{}", done.text);
+        assert_eq!(hub.doc_get(&session_key(&old.id)).await.unwrap(), None);
+        assert_eq!(hub.doc_get(&session_key(&active.id)).await.unwrap(), None);
+        assert!(hub.doc_get(&odd).await.unwrap().is_some());
+
+        // Single-session bulk output uses singular phrasing and writes sign-outs with a dir.
+        let dir = private_dir();
+        let with_dir = Live::fixed(Settings {
+            sign_in: SignIn {
+                dir: Some(dir.path().to_owned()),
+                ..SignIn::default()
+            },
+            ..Settings::default()
+        });
+        let single = session("solo", "carol@example.com", hub.clock().now());
+        keep(&hub, &single).await;
+        let one = Ask::RevokeAll.run(&hub, &with_dir).await.unwrap();
+        assert_eq!(one.value["revoked"], 1);
+        assert_eq!(one.value["signed_out"], true);
+        assert!(one.text.contains("revoked 1 session\n"), "{}", one.text);
+        assert!(!one.text.contains("only on the hub"), "{}", one.text);
+        assert_eq!(signed_out_keys(dir.path()), vec![session_key(&single.id)]);
+    }
+
+    #[tokio::test]
+    async fn bulk_revoke_handles_concurrent_delete_and_update_races() {
+        let memory = MemoryHub::scripted().0;
+        let hub = memory.connect("console");
+        let peer = memory.connect("console");
+        let live = Live::fixed(Settings::default());
+
+        let raced_del = session("raced-del", "alice@example.com", hub.clock().now());
+        let raced_upd = session("raced-upd", "bob@example.com", hub.clock().now());
+        keep(&hub, &raced_del).await;
+        keep(&hub, &raced_upd).await;
+        let del_key = session_key(&raced_del.id);
+        let upd_key = session_key(&raced_upd.id);
+        let del_rev = hub.doc_get(&del_key).await.unwrap().unwrap().revision;
+        let upd_doc = hub.doc_get(&upd_key).await.unwrap().unwrap();
+
+        let del_gate = memory.gate(&format!("get:{del_key}"));
+        let upd_gate = memory.gate(&format!("get:{upd_key}"));
+
+        let delete = async {
+            del_gate.reached().await;
+            peer.doc_delete(&del_key, del_rev).await.unwrap();
+            del_gate.open();
+        };
+        let update = async {
+            upd_gate.reached().await;
+            let value = upd_doc.value.clone();
+            peer.doc_update(&upd_key, value, upd_doc.revision).await.unwrap();
+            upd_gate.open();
+        };
+        let (done, (), ()) = tokio::join!(Ask::RevokeAll.run(&hub, &live), delete, update);
+
+        let done = done.unwrap();
+        assert_eq!(done.value["revoked"], 2);
+        assert_eq!(hub.doc_get(&del_key).await.unwrap(), None);
+        assert_eq!(hub.doc_get(&upd_key).await.unwrap(), None);
     }
 }
