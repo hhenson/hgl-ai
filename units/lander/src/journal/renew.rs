@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     follow,
-    history::History,
+    history::{self, History},
     queue::Readable,
     redact::redact,
     schema,
@@ -15,7 +15,6 @@ use crate::{
 use hgl_ai_kit::{
     Changed, EventStep, Override, Place, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES, way,
 };
-use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -175,6 +174,9 @@ struct Plan {
     lost: Vec<String>,
     /// The fences that the landing ends, each at its revision: a later one stays.
     fences: BTreeMap<String, Revision>,
+    /// The old document's own fences that the landing ends ([Journal::end_fences]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ended: Vec<Fence>,
     /// The pages of all that was set aside, of which the answer has as much as it can.
     listed: Vec<String>,
 }
@@ -182,6 +184,8 @@ struct Plan {
 struct Sorted {
     kept: Kept,
     landed: Option<Landed>,
+    /// The old document's fences that the landing ends.
+    ended: Vec<Fence>,
     lost: Vec<LandAsk>,
     /// The fault, the attempt and the asks.
     first: Vec<String>,
@@ -338,6 +342,27 @@ fn rows<T: DeserializeOwned>(
         }
     }
     read
+}
+
+/// One row of each gate, the last one: they are in the order asked for.
+fn last_of_each(gates: Vec<AskedOn>, dropped: &mut Vec<String>) -> Vec<AskedOn> {
+    let mut kept = Vec::<AskedOn>::new();
+    for gate in gates {
+        let AskedOn {
+            request,
+            unit,
+            platform,
+            ..
+        } = &gate;
+        let known = kept.len();
+        kept.retain(|old| !old.is_of(request, unit, platform));
+        if kept.len() < known {
+            let why = "a later row is of the same gate";
+            dropped.push(format!("gates {request} {unit} {platform}: {why}"));
+        }
+        kept.push(gate);
+    }
+    kept
 }
 
 /// [rows] of an object whose keys are the IDs of requests.
@@ -578,6 +603,7 @@ impl Journal {
             sent: Sent::Lost,
             count_first: r.figures.attempts_counted,
             reason_chars: r.figures.attempts_reason_chars,
+            mended: Default::default(),
         };
         let done = journal.rewrite(raw, &held, r, key).await;
         if let Err(e) = journal.release().await {
@@ -667,6 +693,7 @@ impl Sorter<'_> {
         let Sorted {
             mut kept,
             landed,
+            ended,
             lost,
             first,
             mut parts,
@@ -699,6 +726,7 @@ impl Sorter<'_> {
             landed: landed.map(|landed| landed.settled),
             lost,
             fences,
+            ended,
             listed,
         })
     }
@@ -714,9 +742,29 @@ impl Sorter<'_> {
             let event = Draft::new("evt.lander.landed", body.clone());
             state_once(hub, event.id(id).about(landed.ask.about())).await?;
         }
+        for fence in &plan.ended {
+            let key = fence.key(self.repo)?;
+            match hub.doc_create(&key, json!(fence.over())).await {
+                // It is among those below, or done, or a later drop made it.
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         for (key, revision) in &plan.fences {
-            match hub.doc_delete(key, *revision).await {
-                // It is gone, or a later drop made it.
+            let doc = hub.doc_get(key).await?;
+            let Some(doc) = doc.filter(|doc| doc.revision == *revision) else {
+                continue;
+            };
+            let done = match Fence::deserialize(&doc.value) {
+                Ok(fence) if fence.ended => continue,
+                Ok(fence) => {
+                    let over = json!(fence.over());
+                    hub.doc_update(key, over, *revision).await.map(drop)
+                }
+                Err(_) => hub.doc_delete(key, *revision).await,
+            };
+            match done {
+                // A later drop made it.
                 Ok(()) | Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -811,9 +859,11 @@ impl Sorter<'_> {
             _ if is_over(raw) => Some("the attempt was over, and its record is dropped".into()),
             _ => Some("the attempt did not land, and its record is dropped".into()),
         });
+        let mut ended = Vec::new();
         if let Some(landed) = &landed {
             kept.counted.add(&landed.nonce, Fate::Landed, first);
-            kept.fences.retain(|f| f.pr != landed.settled.ask.pr);
+            let of = |f: &mut Fence| f.pr == landed.settled.ask.pr;
+            ended.extend(kept.fences.extract_if(.., of));
             kept.ends.extend(landed.ended.clone());
         } else if !settled && let Some(nonce) = attempt["nonce"].as_str().filter(|n| hub::is_id(n))
         {
@@ -935,6 +985,7 @@ impl Sorter<'_> {
         Ok(Sorted {
             kept,
             landed,
+            ended,
             lost,
             first: lines,
             parts,
@@ -972,7 +1023,7 @@ impl Sorter<'_> {
         kept.counted = Counted::of(rows(raw, "counted", |_| true, dropped));
         // Without its row the gate is asked for again.
         let sound = |gate: &AskedOn| crate::git::full_head(&gate.main);
-        kept.gates = rows(raw, "gates", sound, dropped);
+        kept.gates = last_of_each(rows(raw, "gates", sound, dropped), dropped);
         Ok(kept)
     }
 
@@ -1203,8 +1254,11 @@ impl Sorter<'_> {
             Some(ask) => Some(ask),
             None if named => LandAsk::named(repo, &id, &attempt["ask"]),
             None => {
-                let task = r.history.lock().await.task_of(repo, land.pr).await;
-                let task = match task {
+                // The copy can be behind, and the event is stated for good.
+                let made = r.history.lock().await.made();
+                history::same_evt(self.hub.as_ref(), made).await?;
+                let task = history::task_now(self.hub.as_ref(), r.history, repo, land.pr);
+                let task = match task.await {
                     Err(e) if !e.is::<HubError>() => {
                         let why = redact(&format!("{e:#}"));
                         tracing::warn!(repo, pr = land.pr, %why, "task not known");
@@ -1312,6 +1366,23 @@ mod tests {
         // However many parts there are, the plan has room for them.
         let many = inventory(lines, vec!["x".repeat(LISTED_LINE); LISTED / 256]);
         assert!(many.iter().map(String::len).sum::<usize>() < 2 * LISTED);
+    }
+
+    #[test]
+    fn a_gate_with_two_rows_keeps_the_later_one() {
+        let gate = |unit: &str, main: &str| AskedOn {
+            request: "ask-1".into(),
+            unit: unit.into(),
+            platform: "linux-x86_64".into(),
+            main: main.repeat(40),
+            on: Vec::new(),
+        };
+        let mut dropped = Vec::new();
+        let rows = vec![gate("a", "1"), gate("b", "1"), gate("a", "2")];
+        let kept = last_of_each(rows, &mut dropped);
+        assert_eq!(kept, [gate("b", "1"), gate("a", "2")]);
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].starts_with("gates ask-1 a linux-x86_64: "));
     }
 
     /// To the byte, by the event as the kit sends it.

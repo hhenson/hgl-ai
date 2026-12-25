@@ -514,7 +514,9 @@ async fn a_renewal_goes_on_in_the_next_lander_wherever_the_last_one_was() -> Res
         assert_eq!(landed[0].body["merge"]["merge_commit"], main);
         assert_eq!(fleet.on(MAIN).await?, main);
         assert_eq!(fleet.asks().await?, json!([]), "{n}");
-        assert_eq!(own.doc_get(&fence_key).await?.is_some(), later, "{n}");
+        // One that the landing ended stays, and says so.
+        let fence = own.doc_get(&fence_key).await?.unwrap();
+        assert_eq!(fence.value["ended"] != true, later, "{n}");
         running.stop().await?;
     }
     Ok(())
@@ -815,5 +817,27 @@ async fn a_lost_attempt_of_an_override_is_stated_with_what_was_saved_of_it() -> 
         }
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// The copy of the events is of an EVT that is gone, so nothing is decided by it.
+#[tokio::test]
+async fn a_renewal_waits_for_the_next_start_once_evt_was_made_again() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    left_queued(&fleet).await?;
+    let (at, raw) = edit(&fleet, |value| add_bad_row(&fleet, value)).await?;
+    let (_lander, mut running) = fleet.start(fleet.site()).await?;
+    hub.remake_stream("EVT");
+    let ask = renewal(&fleet, at);
+    tokio::pin!(ask);
+    tokio::select! {
+        biased;
+        reply = ask.as_mut() => panic!("{reply:?}"),
+        _ = running.wait(|s| s.deferred.len() == 1) => {}
+    }
+    assert_eq!(writes_of(&hub, COPY), 0);
+    let own = fleet.hub("lander");
+    assert_eq!(own.doc_get(KEY).await?.unwrap().value, raw);
+    running.stop().await?;
     Ok(())
 }

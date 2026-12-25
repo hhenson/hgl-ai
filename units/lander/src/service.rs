@@ -9,7 +9,7 @@ use crate::{
     evidence::{Target, complete_originals},
     follow,
     git::{GitWorkspace, full_head},
-    history::{History, Remade, View, is_fact, is_news},
+    history::{self, History, Remade, View, is_fact, is_news},
     hygiene,
     journal::{
         Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, Stuck, Unread, Works,
@@ -28,14 +28,14 @@ use crate::{
     stack::{self, Change as Changes, Stack},
     standing::{End, LINE, Standing, Unmet, blocked, gone, of_target, on, refused, way_past},
     unread::Mended,
-    visits::{self, Pull, Visits},
+    visits::{self, Visits},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use futures::{StreamExt, future::LocalBoxFuture, future::join_all, stream::FuturesUnordered};
 use hgl_ai_kit::{
-    Answer, Changed, Ctx, Draft, EventStep, Handled, Hub, HubError, LeaseError, Message, Override,
-    Place, Reply, Revision, Running, Service, State as Said, Time, Unit, WayOutcome, hub,
+    Answer, Changed, Ctx, Draft, Handled, Hub, HubError, LeaseError, Message, Override, Place,
+    Reply, Revision, Running, Service, State as Said, Time, Unit, WayOutcome, hub,
     way::{At, Check},
 };
 use serde_json::{Value, json};
@@ -373,7 +373,7 @@ pub struct Lander {
     repos: std::sync::Mutex<BTreeMap<String, Arc<Repo>>>,
     trouble: std::sync::Mutex<BTreeMap<String, String>>,
     /// The saved documents that this run could not read and rebuilt.
-    mended: Mended,
+    mended: Arc<Mended>,
     /// The leases held, each with its length in seconds.
     leases: std::sync::Mutex<BTreeMap<String, u32>>,
     /// The newest EVT place that this run knows of: of an own event, or of the
@@ -555,7 +555,7 @@ impl Lander {
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
         let history = History::open(hub.clone()).await?;
-        let mended = Mended::default();
+        let mended = Arc::new(Mended::default());
         if let Some((name, how)) = history.mended() {
             mended.add(name, how);
         }
@@ -656,18 +656,24 @@ impl Lander {
         repo: &str,
         figures: &Figures,
     ) -> Result<MutexGuard<'a, Slot>> {
-        let mut slot = r.slot.lock().await;
-        let taken = self.journal(&mut slot, repo, figures).await.map(|_| ());
-        match taken {
-            Ok(()) => return Ok(slot),
+        match self.free_slot(r, repo, figures).await {
             Err(e) if matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => {}
-            Err(e) => return Err(e),
+            done => return done,
         }
-        drop(slot);
         if let Some(until) = Journal::held_until(self.hub.as_ref(), repo).await? {
             tracing::info!(repo, "waiting for the previous lease");
             self.hub.clock().until(until).await;
         }
+        self.free_slot(r, repo, figures).await
+    }
+
+    /// The slot with its journal, if no other holder has the lease.
+    async fn free_slot<'a>(
+        &self,
+        r: &'a Repo,
+        repo: &str,
+        figures: &Figures,
+    ) -> Result<MutexGuard<'a, Slot>> {
         let mut slot = r.slot.lock().await;
         self.journal(&mut slot, repo, figures).await?;
         Ok(slot)
@@ -683,7 +689,8 @@ impl Lander {
         if slot.journal.is_none() {
             (slot.fenced, slot.fence) = (false, None);
             let ttl = seconds(figures.lease_seconds);
-            let taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl).await?;
+            let mut taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl).await?;
+            taken.mended_to(self.mended.clone());
             self.show_count(repo, &taken);
             slot.journal = Some(taken);
             slot.lease_seconds = figures.lease_seconds;
@@ -785,7 +792,17 @@ impl Lander {
         // The last failed try, and the revision that its save was sent at.
         let mut failed: Option<(Revision, anyhow::Error)> = None;
         loop {
-            let mut slot = match self.open_slot(&r, repo, &s.figures).await {
+            // It can be saved all the same, and that is read without a lease.
+            if let Some((sent, _)) = &failed
+                && let Ok(Saved::Taken(queue, entry)) =
+                    Journal::saved(self.hub.as_ref(), repo, *sent, msg).await
+            {
+                r.news.send_modify(|n| *n += 1);
+                return Ok(taken(&queue, &entry));
+            }
+            // Every other request waits behind this one, so the lease of another holder is
+            // not waited for: the asker asks again.
+            let mut slot = match self.free_slot(&r, repo, &s.figures).await {
                 Ok(slot) => slot,
                 Err(e) => {
                     let e = e.context(NotNow("the lander cannot open its queue"));
@@ -873,46 +890,15 @@ impl Lander {
     async fn task_now(&self, repo: &str, pr: u64) -> Result<Option<u64>> {
         let same = self.same_evt().await;
         same.context(NotNow("the evidence is not known to be of this EVT"))?;
-        let mut pull = Pull::default();
-        for m in &self.pulls(repo, pr).await? {
-            if let Some((name, new)) = Pull::of(m)
-                && name == (repo.to_owned(), pr)
-            {
-                pull.add(&new);
-            }
-        }
-        Ok(pull.task())
+        history::task_now(self.hub.as_ref(), &self.history, repo, pr).await
     }
 
     /// Whether the branch has left this head and come back since an EVT place.
     /// The asker can have read further than this lander has.
     async fn came_back(&self, change: (&str, u64, &str), after: u64) -> Result<bool> {
         let (repo, pr, _) = change;
-        let pulls = self.pulls(repo, pr).await?;
+        let pulls = history::pulls_now(self.hub.as_ref(), &self.history, repo, pr).await?;
         Ok(visits::came_back(pulls.iter(), change, after))
-    }
-
-    /// The facts of the copy that name this pull request, then each
-    /// `evt.forge.pr` after them up to the EVT tail.
-    async fn pulls(&self, repo: &str, pr: u64) -> Result<Vec<Message>> {
-        let (mut facts, through) = {
-            let mut history = self.history.lock().await;
-            let facts = history.of_pull(repo, pr).await;
-            let facts = facts.context(NotNow("the lander cannot read its evidence"))?;
-            (facts, history.through())
-        };
-        let tail = self.hub.events_tail().await?;
-        let pulls = ["evt.forge.pr".to_owned()];
-        let mut at = Place::new(hub::EVENTS, through);
-        loop {
-            let step = self.hub.event_next(&pulls, &at, &tail).await?;
-            let Some(place) = step.place() else { break };
-            at = place.clone();
-            if let EventStep::Event(m) = step {
-                facts.push(*m);
-            }
-        }
-        Ok(facts)
     }
 
     /// The ways `drop` and `set-aside`. `None`: not known yet whether it was done.
@@ -1015,6 +1001,11 @@ impl Lander {
                 };
             }
         };
+        // The copy of the events is of the EVT that is gone, and a plan is made only once.
+        // The next start takes the request up.
+        if self.same_evt().await.is_err_and(|e| e.is::<Remade>()) {
+            return Ok(None);
+        }
         let repo = ov.item.repo.as_deref().context("missing repository")?;
         let Some(At::Revision(at)) = ov.item.at else {
             anyhow::bail!("name the revision of the document");
@@ -1100,11 +1091,21 @@ impl Lander {
     ) -> Result<Option<Changed>> {
         let r = self.repo(repo);
         let mut slot = r.slot.lock().await;
+        let held = slot.journal.is_some();
         let saved = async {
+            // Without a queue nothing was dropped. The lease would make one, and a repository
+            // that is followed by now would count as served before ([follow::look]).
+            if !held && !Journal::exists(self.hub.as_ref(), repo).await? {
+                return Ok(None);
+            }
             let journal = self.journal(&mut slot, repo, &s.figures).await?;
             journal.dropped_by(id).await
         }
         .await;
+        // No loop may be left to let go of a lease that was taken for this answer alone.
+        if !held {
+            self.let_go(repo, &mut slot).await;
+        }
         match saved {
             Ok(Some((ask, after))) => {
                 r.news.send_modify(|n| *n += 1);

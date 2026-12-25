@@ -10,6 +10,7 @@
 use crate::{
     evidence::Target,
     loss::{self, Lost, Turns},
+    queue::NotNow,
     risk::{Issues, short},
     unread,
     visits::{Name, Pull},
@@ -22,6 +23,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 mod index;
 mod mend;
@@ -345,6 +347,53 @@ pub async fn same_evt(hub: &dyn Hub, saved: Time) -> Result<()> {
     let now = evt_made(hub).await?;
     ensure!(now == saved, Remade { saved, now });
     Ok(())
+}
+
+/// The facts of the copy that name this pull request, then each `evt.forge.pr` after them
+/// up to the EVT tail. The copy can be behind.
+pub(crate) async fn pulls_now(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+) -> Result<Vec<Message>> {
+    let (mut facts, through) = {
+        let mut history = history.lock().await;
+        let facts = history.of_pull(repo, pr).await;
+        let facts = facts.context(NotNow("the lander cannot read its evidence"))?;
+        (facts, history.through())
+    };
+    let tail = hub.events_tail().await?;
+    let pulls = ["evt.forge.pr".to_owned()];
+    let mut at = Place::new(hub::EVENTS, through);
+    loop {
+        let step = hub.event_next(&pulls, &at, &tail).await?;
+        let Some(place) = step.place() else { break };
+        at = place.clone();
+        if let EventStep::Event(m) = step {
+            facts.push(*m);
+        }
+    }
+    Ok(facts)
+}
+
+/// The task that Forge names for this pull request, read to the EVT tail. The caller has
+/// seen that the copy is of this EVT ([same_evt]).
+pub(crate) async fn task_now(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+) -> Result<Option<u64>> {
+    let mut pull = Pull::default();
+    for m in &pulls_now(hub, history, repo, pr).await? {
+        if let Some((name, new)) = Pull::of(m)
+            && name == (repo.to_owned(), pr)
+        {
+            pull.add(&new);
+        }
+    }
+    Ok(pull.task())
 }
 
 /// `None`: it cannot be read now. Until it is saved, no loss is got past.

@@ -402,12 +402,20 @@ impl Lander {
         let staged = remotes.stage(pr, &main, head, self.now()).await?;
         let merge = staged.merge.as_str();
         let units = follow::touched(&remotes.ws, file, repo, (main.as_str(), merge)).await?;
-        // Evidence that cannot be read holds up no override.
-        let task = self.history.lock().await.task_of(repo, pr).await;
-        let task = task.unwrap_or_else(|e| {
-            tracing::warn!(repo, pr, why = %redact(&format!("{e:#}")), "task not known");
-            None
-        });
+        // Evidence that cannot be read holds up no override. A hub that is away does.
+        let task = match self.task_now(repo, pr).await {
+            Err(e) if passes(&e) => return Err(e),
+            Err(e) => {
+                tracing::warn!(repo, pr, why = %redact(&format!("{e:#}")), "task not known");
+                None
+            }
+            Ok(task) => task,
+        };
+        // Else the open ask for this head names it.
+        let task = match task {
+            None => self.asked_task(repo, pr, head).await,
+            task => task,
+        };
         let id = &named.request.env.id;
         let ask = LandAsk {
             repo: repo.into(),
@@ -477,6 +485,15 @@ impl Lander {
             receiver: answer.receiver,
             visit: source.visit,
         })
+    }
+
+    /// The task of the open ask for this head.
+    async fn asked_task(&self, repo: &str, pr: u64, head: &str) -> Option<u64> {
+        let r = self.repo(repo);
+        let slot = r.slot.lock().await;
+        let mut asks = slot.journal.as_ref()?.queue().asks().iter();
+        let ask = asks.find(|a| a.pr == pr && a.head == head)?;
+        Some(ask.task())
     }
 
     /// Ahead of each ask that waits, and after a landing that is under way.

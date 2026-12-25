@@ -719,3 +719,33 @@ async fn an_override_of_a_change_that_crosses_units_names_each() -> Result<()> {
     running.stop().await?;
     Ok(())
 }
+
+/// hgl-ai#5255: the lander's copy has the task that Forge named first. The one it names now is
+/// on EVT alone, as the copy cannot be saved.
+#[tokio::test]
+async fn an_override_states_the_task_that_forge_names_now() -> Result<()> {
+    let (mut fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    whole_unit(&mut fleet).await?;
+    let facts = fleet.facts().await?;
+    let named = facts.iter().find(|m| m.env.kind == "evt.forge.pr");
+    let mut early = named.unwrap().clone();
+    early.env.id = "early".into();
+    early.env.about.as_mut().unwrap().issue = Some(13);
+    fleet.publish(&[early]).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    running
+        .wait(|s| s.handled.iter().any(|(_, id, _)| id == "early"))
+        .await;
+    for _ in 0..20 {
+        hub.cut(EVIDENCE, 0);
+    }
+    fleet.publish(&facts).await?;
+    let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+    let reply = serving(&lander, ask).await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    let events = stated(&hub, LANDED);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].env.about.as_ref().unwrap().issue, Some(12));
+    running.stop().await?;
+    Ok(())
+}

@@ -868,3 +868,55 @@ async fn an_earlier_drop_keeps_its_answer_after_a_later_one() -> Result<()> {
     }
     Ok(())
 }
+
+/// hgl-ai#5255: a holder writes the document of a fence before its save confirms the lease.
+/// That write is held up while the next holder lands the pull request, which ends the fence.
+#[tokio::test]
+async fn a_late_write_of_a_former_holder_brings_back_no_fence() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, _) = dispatch_inputs(&r, &hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut first = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    first.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let a = first.queue().asks()[0].clone();
+    let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+    let evt = h.stream_state("evt.>").await?;
+    let dropped = first.drop_ask("drop-1", &item, &evt, &|| Ok(())).await?;
+    assert!(dropped.is_some());
+    let key = format!("doc.lander.fence.demo.{}.{}.{}", a.pr, a.task(), a.head);
+    let held = hub.gate(&format!("create:{key}"));
+    let mut later = msg.clone();
+    later.env.id = "land-later".into();
+    later.place.seq += 1;
+    let (late, next) = tokio::join!(first.enqueue(&later, Time::UNIX_EPOCH), async {
+        held.reached().await;
+        clock.advance(TTL);
+        let mut next = Journal::acquire(h.clone(), "demo", "next", TTL).await?;
+        let ask = hgl_ai_lander::queue::LandAsk {
+            request: "merge-1".into(),
+            under_way: true,
+            ..a.clone()
+        };
+        let over = hgl_ai_lander::journal::Over {
+            by: "operator".into(),
+            reason: "no reviewer".into(),
+            unmet: Vec::new(),
+            units: Vec::new(),
+        };
+        let visit = visit_of(&r.visit, 34);
+        let answered = (r.receiver.as_str(), visit.as_str());
+        let (staged, mark) = (r.staged.clone(), r.mark.clone());
+        next.dispatch_over(&r.remote, ask, staged, mark, answered, over, &|| Ok(()))
+            .await?;
+        next.finish(&r.remote).await?;
+        held.open();
+        Ok::<_, anyhow::Error>(next)
+    });
+    let next = next?;
+    assert!(late.is_err());
+    assert_eq!(h.doc_get(&key).await?.unwrap().value["ended"], true);
+    let after = next.dropped_at(a.pr, a.task(), &a.head, evt.created);
+    assert_eq!(after.await?, None);
+    Ok(())
+}

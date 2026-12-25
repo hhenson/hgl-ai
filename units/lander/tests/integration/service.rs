@@ -2941,3 +2941,48 @@ async fn an_evt_made_again_after_the_attempt_was_saved_stops_the_push() -> Resul
     running.stop().await?;
     Ok(())
 }
+
+/// hgl-ai#5255: every other request waits behind an ask, so it does not wait for the lease of
+/// another holder.
+#[tokio::test]
+async fn an_ask_does_not_wait_for_the_lease_of_another() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let hub = fleet.hub("lander");
+    let other = hgl_ai_kit::lock_acquire(hub, KEY, "other", seconds(200)).await?;
+    // The clock stands still.
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    not_now(&reply, "is held by other");
+    assert!(other.release().await?);
+    let next = fleet.landing().id("land-34-2");
+    let reply = fleet.ask("coordinator", next).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: the drop could not begin, and the repository is followed when the kit asks
+/// again. A dispatch document would say that this lander had served it.
+#[tokio::test]
+async fn a_drop_that_did_nothing_makes_no_queue_of_a_repository_followed_since() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, mut running) = fleet.start(fleet.site()).await?;
+    hub.cut(KEY, 0);
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":1,"id":"land-34"});
+    let body = json!({"way":"drop","item":item,"reason":"stuck"});
+    let request = Draft::new("req.lander.override", body).id("drop-1");
+    let (reply, changed) = tokio::join!(fleet.ask("operator", request), async {
+        running.wait(|s| s.deferred.len() == 1).await;
+        let changed = follow::settings(&fleet, "followed=true");
+        fleet.clock.advance(seconds(30));
+        changed
+    });
+    changed?;
+    let reply = reply?;
+    assert_eq!(reply.state, Said::Refused, "{reply:?}");
+    assert!(reply.reason.unwrap().contains("another lander"));
+    assert_eq!(fleet.hub("lander").doc_get(KEY).await?, None);
+    assert!(!health(&fleet).await?.contains("holds a lease"));
+    running.stop().await?;
+    Ok(())
+}

@@ -1413,3 +1413,82 @@ async fn a_drop_writes_over_no_other_lease_at_its_revision() -> anyhow::Result<(
     assert!(other.release().await?);
     Ok(())
 }
+
+/// hgl-ai#5255: a document beside the queue that does not read holds up no save. Its old
+/// value is kept.
+#[tokio::test]
+async fn unreadable_documents_beside_the_queue_are_rebuilt() -> anyhow::Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    let old = ask(1, "ask-1", 50, "a");
+    journal.enqueue(&old, intake()).await?;
+    let (item, a) = (front(&journal), journal.queue().asks()[0].clone());
+    let evt = h.stream_state("evt.>").await?;
+    let dropped = journal.drop_ask("drop-1", &item, &evt, &|| Ok(())).await?;
+    assert!(dropped.is_some());
+    let fence = format!("doc.lander.fence.hgl-ai.50.{}.{}", a.task(), a.head);
+    let newest = "doc.lander.newest.hgl-ai.50";
+    let bad = json!({"seq":"text"});
+    for name in [
+        "doc.lander.spent.hgl-ai.ask-1",
+        "doc.lander.place.hgl-ai.1",
+        "doc.lander.dropped.hgl-ai.drop-1",
+        newest,
+        fence.as_str(),
+    ] {
+        h.doc_create(name, bad.clone()).await?;
+    }
+    // The next save moves all of these out of the dispatch document.
+    journal.enqueue(&ask(2, "ask-2", 51, "a"), intake()).await?;
+    assert_eq!(journal.taken(&old).await?.as_deref(), Some("ask-1"));
+    let read = Journal::dropped(h.as_ref(), "hgl-ai", "drop-1").await?;
+    assert_eq!(read, Some((a.clone(), Value::Null)));
+    let place = h.doc_get("doc.lander.place.hgl-ai.1").await?.unwrap();
+    assert_eq!(place.value, json!({"request":"ask-1"}));
+    let at = async |journal: &Journal| {
+        let found = journal.dropped_at(50, a.task(), &a.head, evt.created);
+        found.await
+    };
+    assert_eq!(at(&journal).await?, Some(evt.last));
+    let kept = h.doc_keys("doc.lander.unread.").await?;
+    assert_eq!(kept.len(), 5, "{kept:?}");
+    for name in &kept {
+        assert_eq!(h.doc_get(name).await?.unwrap().value, bad);
+    }
+    // They can also be met by an ask first. A lost fence still refuses: the head counts as
+    // dropped now.
+    for name in [newest, fence.as_str()] {
+        let doc = h.doc_get(name).await?.unwrap();
+        h.doc_update(name, bad.clone(), doc.revision).await?;
+    }
+    let told = hub.connect("forge");
+    let event = hgl_ai_kit::Draft::new("evt.forge.comment", json!({}));
+    let last = told.publish(event).await?.place.seq;
+    assert_eq!(at(&journal).await?, Some(last));
+    assert_eq!(at(&journal).await?, Some(last));
+    journal.enqueue(&ask(3, "ask-3", 50, "b"), intake()).await?;
+    assert_eq!(journal.queue().asks().len(), 2);
+    Ok(())
+}
+
+/// The save reached the hub, and its answer was lost. The lease that is still in force there
+/// goes all the same, so that the next holder does not wait for its end.
+#[tokio::test]
+async fn a_lease_goes_though_the_answer_of_its_last_save_was_lost() -> anyhow::Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    let new = ask(1, "ask-1", 50, "a");
+    let written = hub.gate(&format!("wrote:{DISPATCH}"));
+    tokio::select! {
+        saved = journal.enqueue(&new, intake()) => panic!("{saved:?}"),
+        () = written.reached() => {}
+    }
+    assert!(journal.release().await?);
+    let next = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    assert_eq!(next.taken(&new).await?.as_deref(), Some("ask-1"));
+    Ok(())
+}
