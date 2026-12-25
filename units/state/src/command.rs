@@ -47,8 +47,23 @@ const WAITS: [&str; 13] = [
     "change",
     "turn",
 ];
+/// The names of a seat's role in `doc.state.seat.v2`.
+const ROLES: [&str; 11] = [
+    "controller",
+    "architect",
+    "triage",
+    "implementor",
+    "reviewer",
+    "debugger",
+    "test-writer",
+    "pin-updater",
+    "screen",
+    "designer",
+    "deputy",
+];
 const USAGE: &str = "status [--repo REPO] [--state STATE] [--for WAIT] [--limit N] | \
-    status REPO#N | status day [YYYY-MM-DD] | status usual [REPO] | state health | \
+    status REPO#N | status day [YYYY-MM-DD] | status usual [REPO] | \
+    status hosts [--host HOST] | status seats [--host HOST] [--role ROLE] | state health | \
     state get KEY | state list KIND [--prefix PREFIX] [--limit N | --count] | \
     state override [WAY ITEM --reason REASON [--thread ID] [--id ID]]";
 
@@ -699,6 +714,500 @@ async fn status_usual(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
     }
 }
 
+/// Options for `status hosts [--host HOST]`.
+#[derive(Default)]
+struct HostsFilter {
+    host: Option<String>,
+}
+
+impl HostsFilter {
+    fn read(options: &[&str]) -> Result<Self, Usage> {
+        let mut filter = Self::default();
+        let mut iter = options.iter().copied();
+        while let Some(option) = iter.next() {
+            match option {
+                "--host" if filter.host.is_none() => {
+                    let Some(value) = iter.next() else {
+                        return Err(Usage(format!("--host needs a value; {USAGE}")));
+                    };
+                    if !hgl_ai_kit::hub::is_host(value) {
+                        let shown = single_line(value, 128);
+                        return Err(Usage(format!("\"{shown}\" is no host name; {USAGE}")));
+                    }
+                    filter.host = Some(value.to_owned());
+                }
+                "--host" => return Err(Usage(format!("duplicate --host; {USAGE}"))),
+                other => {
+                    let shown = single_line(other, 128);
+                    return Err(Usage(format!("unexpected argument \"{shown}\"; {USAGE}")));
+                }
+            }
+        }
+        Ok(filter)
+    }
+}
+
+/// Options for `status seats [--host HOST] [--role ROLE]`.
+#[derive(Default)]
+struct SeatsFilter {
+    host: Option<String>,
+    role: Option<String>,
+}
+
+impl SeatsFilter {
+    fn read(options: &[&str]) -> Result<Self, Usage> {
+        let mut filter = Self::default();
+        let mut iter = options.iter().copied();
+        while let Some(option) = iter.next() {
+            match option {
+                "--host" if filter.host.is_none() => {
+                    let Some(value) = iter.next() else {
+                        return Err(Usage(format!("--host needs a value; {USAGE}")));
+                    };
+                    if !hgl_ai_kit::hub::is_host(value) {
+                        let shown = single_line(value, 128);
+                        return Err(Usage(format!("\"{shown}\" is no host name; {USAGE}")));
+                    }
+                    filter.host = Some(value.to_owned());
+                }
+                "--host" => return Err(Usage(format!("duplicate --host; {USAGE}"))),
+                "--role" if filter.role.is_none() => {
+                    let Some(value) = iter.next() else {
+                        return Err(Usage(format!("--role needs a value; {USAGE}")));
+                    };
+                    let name = value.to_ascii_lowercase();
+                    if !ROLES.contains(&name.as_str()) {
+                        let roles = ROLES.join(", ");
+                        let shown = single_line(value, 128);
+                        return Err(Usage(format!("\"{shown}\" is no role; the roles: {roles}")));
+                    }
+                    filter.role = Some(name);
+                }
+                "--role" => return Err(Usage(format!("duplicate --role; {USAGE}"))),
+                other => {
+                    let shown = single_line(other, 128);
+                    return Err(Usage(format!("unexpected argument \"{shown}\"; {USAGE}")));
+                }
+            }
+        }
+        Ok(filter)
+    }
+
+    fn takes(&self, seat: &Value) -> bool {
+        let is = |wanted: &Option<String>, found: &Value| {
+            wanted.as_deref().is_none_or(|w| found.as_str() == Some(w))
+        };
+        is(&self.host, &seat["host"]) && is(&self.role, &seat["role"])
+    }
+}
+
+/// Validate subcommand arguments before connecting to or querying the hub.
+pub fn check_args(args: &[String]) -> Result<(), Usage> {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["status", "hosts", rest @ ..] => {
+            HostsFilter::read(rest)?;
+        }
+        ["status", "seats", rest @ ..] => {
+            SeatsFilter::read(rest)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+struct DocError {
+    key: String,
+    error: String,
+}
+
+fn validate_host(key: &str, value: &Value) -> Result<String, String> {
+    if !schema::accepts("doc.state.host.v1", value) {
+        return Err("does not match doc.state.host.v1".into());
+    }
+    let Some(host) = value["host"].as_str() else {
+        return Err("missing host field".into());
+    };
+    if key.strip_prefix("doc.state.host.") != Some(token(host).as_str()) {
+        return Err("host field does not match document key".into());
+    }
+    Ok(host.to_owned())
+}
+
+fn seat_identifier(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let legacy = obj.get("seat").filter(|v| !v.is_null());
+    let parts = obj.get("parts").filter(|v| !v.is_null());
+    match (legacy, parts) {
+        (Some(seat), None) => {
+            let s = seat.as_str()?;
+            hgl_ai_kit::hub::is_seat(s).then(|| s.to_owned())
+        }
+        (None, Some(parts)) => {
+            let p = parts.as_object()?;
+            let has = |k| {
+                p.get(k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            };
+            let valid = match p.get("kind").and_then(Value::as_str)? {
+                "worker" => has("role") && Task::read(parts).is_some(),
+                "control" => has("name"),
+                "topic" => has("name") && Task::read(parts).is_some(),
+                _ => false,
+            };
+            valid.then(|| fleet::address(parts))
+        }
+        _ => None,
+    }
+}
+
+fn validate_seat(key: &str, value: &Value) -> Result<String, String> {
+    if !schema::accepts("doc.state.seat.v2", value) {
+        return Err("does not match doc.state.seat.v2".into());
+    }
+    let Some(obj) = value.as_object() else {
+        return Err("expected a JSON object".into());
+    };
+    let Some(seat) = seat_identifier(obj) else {
+        return Err("missing or invalid seat identity".into());
+    };
+    let key_suffix = key.strip_prefix("doc.state.seat.");
+    let legacy = obj.get("seat").and_then(Value::as_str).is_some();
+    let expected = if legacy { token(&seat) } else { seat.clone() };
+    if key_suffix != Some(expected.as_str()) && (!legacy || key_suffix != Some(seat.as_str())) {
+        return Err("seat identity does not match document key".into());
+    }
+    Ok(seat)
+}
+
+async fn read_hosts(hub: &dyn Hub, only: Option<&str>) -> Result<(Vec<Value>, Vec<DocError>)> {
+    let keys = match only {
+        Some(host) => vec![format!("doc.state.host.{}", token(host))],
+        None => hub.doc_keys("doc.state.host.").await?,
+    };
+    let mut hosts = Vec::new();
+    let mut errors = Vec::new();
+    for key in keys {
+        match hub.doc_get(&key).await {
+            Ok(None) => {}
+            Ok(Some(doc)) if doc.is_deleted() || doc.value["withdrawn"] == true => {}
+            Ok(Some(doc)) => match validate_host(&key, &doc.value) {
+                Ok(_) => hosts.push(doc.value),
+                Err(error) => errors.push(DocError { key, error }),
+            },
+            Err(HubError::Invalid(error)) => errors.push(DocError { key, error }),
+            Err(other) => return Err(other.into()),
+        }
+    }
+    hosts.sort_by(|a, b| text(&a["host"]).cmp(text(&b["host"])));
+    errors.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok((hosts, errors))
+}
+
+async fn read_seats(hub: &dyn Hub) -> Result<(Vec<(String, Value)>, Vec<DocError>)> {
+    let mut seats = Vec::new();
+    let mut errors = Vec::new();
+    for key in hub.doc_keys("doc.state.seat.").await? {
+        match hub.doc_get(&key).await {
+            Ok(None) => {}
+            Ok(Some(doc)) if doc.is_deleted() || doc.value["withdrawn"] == true => {}
+            Ok(Some(doc)) => match validate_seat(&key, &doc.value) {
+                Ok(id) => seats.push((id, doc.value)),
+                Err(error) => errors.push(DocError { key, error }),
+            },
+            Err(HubError::Invalid(error)) => errors.push(DocError { key, error }),
+            Err(other) => return Err(other.into()),
+        }
+    }
+    fn order(s: &(String, Value)) -> (&str, &str) {
+        (text(&s.1["host"]), s.0.as_str())
+    }
+    seats.sort_by(|a, b| order(a).cmp(&order(b)));
+    errors.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok((seats, errors))
+}
+
+fn host_power(h: &Value) -> &str {
+    h["power"]["state"].as_str().unwrap_or("awake")
+}
+
+fn host_drain(h: &Value) -> Option<&'static str> {
+    let boot = h["boot"].as_str();
+    if let Some(drain) = h["drain"].as_object() {
+        let drain_boot = drain.get("boot").and_then(Value::as_str);
+        let same_boot = match (boot, drain_boot) {
+            (Some(b), Some(db)) => b == db,
+            _ => true,
+        };
+        if same_boot {
+            match drain.get("outcome").and_then(Value::as_str) {
+                Some("stopped") => return Some("stopped"),
+                Some("not-stopped") => return Some("not-stopped"),
+                _ => {}
+            }
+        }
+    }
+    if let Some(since) = h["bridge"]["draining_since"].as_str()
+        && boot.is_none_or(|b| since >= b)
+    {
+        return Some("draining");
+    }
+    if h["bridge"]["upgrading"] == true {
+        return Some("upgrading");
+    }
+    None
+}
+
+fn seat_is_live(seat: &Value) -> bool {
+    !matches!(seat["state"].as_str(), Some("cleared" | "released"))
+}
+
+fn seat_is_active(seat: &Value) -> bool {
+    seat.get("turn").is_some_and(Value::is_object) || seat["state"] == "busy"
+}
+
+fn count_host_seats(host: &Value, seats: &[(String, Value)]) -> (usize, usize) {
+    let host_name = text(&host["host"]);
+    let mut total = 0_usize;
+    let mut active = 0_usize;
+    for (_, seat) in seats {
+        if seat["host"].as_str() == Some(host_name) && seat_is_live(seat) {
+            total += 1;
+            if seat_is_active(seat) {
+                active += 1;
+            }
+        }
+    }
+    for seat in rows(&host["seats"]) {
+        total += 1;
+        if seat_is_active(seat) {
+            active += 1;
+        }
+    }
+    (active, total)
+}
+
+/// Read `doc.state.host.*` (or single `doc.state.host.<host>` when `--host` is given).
+async fn status_hosts(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
+    let filter = HostsFilter::read(args)?;
+    let (hosts, mut errors) = read_hosts(hub, filter.host.as_deref()).await?;
+    let seats = if hosts.is_empty() {
+        Vec::new()
+    } else {
+        let (seats, seat_errors) = read_seats(hub).await?;
+        errors.extend(seat_errors);
+        errors.sort_by(|a, b| a.key.cmp(&b.key));
+        seats
+    };
+    let mut lines = String::from("HOST POWER DRAIN SEATS MEMCAP FREE UPDATED\n");
+    let mut host_rows = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let (active_seats, total_seats) = count_host_seats(&host, &seats);
+        let power = host_power(&host).to_owned();
+        let drain = host_drain(&host);
+        let upgrading = host["bridge"]["upgrading"] == true;
+        let memcap = host["memcap_gb"].as_u64();
+        let free_unmeasured = host["free_measured"] == false;
+        let free = if free_unmeasured {
+            None
+        } else {
+            host["work_root_free_gb"].as_u64()
+        };
+        let updated = host["updated_at"].as_str().map(str::to_owned);
+
+        let memcap_text = memcap.map_or_else(|| "-".to_owned(), |n| format!("{n}G"));
+        let free_text = if free_unmeasured {
+            "unknown".to_owned()
+        } else {
+            free.map_or_else(|| "-".to_owned(), |n| format!("{n}G"))
+        };
+        let updated_text = updated
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_owned(), |s| single_line(s, 32));
+        writeln!(
+            lines,
+            "{} {} {} {active_seats}/{total_seats} {memcap_text} {free_text} {updated_text}",
+            single_line(text(&host["host"]), 64),
+            single_line(&power, 32),
+            drain.unwrap_or("-")
+        )?;
+        host_rows.push(json!({
+            "host": host["host"],
+            "power": power,
+            "drain": drain,
+            "upgrading": upgrading,
+            "active_seats": active_seats,
+            "seats": total_seats,
+            "memcap_gb": memcap,
+            "work_root_free_gb": free,
+            "updated_at": updated,
+            "value": host,
+        }));
+    }
+    let count = host_rows.len();
+    let unreadable = errors.len();
+    let word = if count == 1 { "host" } else { "hosts" };
+    writeln!(lines, "{count} {word} ({unreadable} unreadable)")?;
+    let mut err_rows = Vec::with_capacity(errors.len());
+    for err in errors {
+        writeln!(
+            lines,
+            "warning: unreadable document {}: {}",
+            single_line(&err.key, 256),
+            single_line(&err.error, 256)
+        )?;
+        err_rows.push(json!({"key": err.key, "error": err.error}));
+    }
+    let mut result = json!({
+        "hosts": host_rows,
+        "unreadable": unreadable,
+        "errors": err_rows,
+    });
+    mask(&mut result);
+    Ok(Done::new(result, lines))
+}
+
+fn seat_runtime_model(seat: &Value) -> String {
+    let profile = seat["profile"].as_str().filter(|p| !p.is_empty());
+    let runtime = seat["runtime"].as_str().filter(|s| !s.is_empty());
+    let runtime = match (runtime, profile) {
+        (Some(r), Some(p)) => Some(format!("{r}@{p}")),
+        (Some(r), None) => Some(r.to_owned()),
+        (None, _) => None,
+    };
+    let model = seat["model"].as_str().filter(|s| !s.is_empty());
+    let joined = match (runtime, model) {
+        (Some(r), Some(m)) => format!("{r}/{m}"),
+        (Some(r), None) => r,
+        (None, Some(m)) => m.to_owned(),
+        (None, None) => return "-".into(),
+    };
+    single_line(&joined, 128)
+}
+
+fn seat_turn_text(seat: &Value) -> String {
+    let Some(turn) = seat.get("turn").filter(|v| v.is_object()) else {
+        return "-".into();
+    };
+    let shown = match Task::read(&turn["task"]) {
+        Some(k) if turn["review"] == true => format!("{}#{}:review", k.repo, k.issue),
+        Some(k) => format!("{}#{}", k.repo, k.issue),
+        None => "inbox".into(),
+    };
+    single_line(&shown, 128)
+}
+
+fn seat_wait_text(seat: &Value) -> String {
+    let mut parts = Vec::new();
+    let mut wait_is_hold = false;
+    let held_reason = seat["held"]["reason"].as_str().filter(|s| !s.is_empty());
+    if let Some(waits) = seat.get("waits").filter(|v| v.is_object()) {
+        let on = text(&waits["on"]);
+        wait_is_hold = on == "hold";
+        let mut out = single_line(on, 32);
+        if let Some(res) = waits["result"].as_str().filter(|s| !s.is_empty()) {
+            out.push(':');
+            out.push_str(&single_line(res, 32));
+        }
+        let extra = waits["reason"]
+            .as_str()
+            .or_else(|| waits["detail"].as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| held_reason.filter(|_| wait_is_hold));
+        if let Some(msg) = extra {
+            let _ = write!(out, " ({})", single_line(msg, 128));
+        }
+        parts.push(out);
+    }
+    if !wait_is_hold && seat["held"].is_object() {
+        let shown = match held_reason {
+            Some(msg) => format!("hold ({})", single_line(msg, 128)),
+            None => "hold".into(),
+        };
+        parts.push(shown);
+    }
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// Read `doc.state.seat.*`, filtering by host and/or role.
+async fn status_seats(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
+    let filter = SeatsFilter::read(args)?;
+    let (seats, errors) = read_seats(hub).await?;
+    let mut lines = String::from("SEAT HOST ROLE RUNTIME/MODEL STATE TURN WAIT\n");
+    let mut seat_rows = Vec::new();
+    for (id, seat) in seats {
+        if !filter.takes(&seat) {
+            continue;
+        }
+        let host = seat["host"].as_str().map(str::to_owned);
+        let role = text(&seat["role"]).to_owned();
+        let runtime = seat["runtime"].as_str().map(str::to_owned);
+        let profile = seat["profile"].as_str().map(str::to_owned);
+        let model = seat["model"].as_str().map(str::to_owned);
+        let state = seat["state"].as_str().map(str::to_owned);
+        let turn = seat.get("turn").filter(|v| v.is_object()).cloned();
+        let waits = seat.get("waits").filter(|v| v.is_object()).cloned();
+        let held = seat.get("held").filter(|v| v.is_object()).cloned();
+
+        let host_text = host
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_owned(), |s| single_line(s, 64));
+        let state_text = state
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_owned(), |s| single_line(s, 32));
+        writeln!(
+            lines,
+            "{} {host_text} {} {} {state_text} {} {}",
+            single_line(&id, 128),
+            single_line(&role, 32),
+            seat_runtime_model(&seat),
+            seat_turn_text(&seat),
+            seat_wait_text(&seat)
+        )?;
+        seat_rows.push(json!({
+            "seat": id,
+            "host": host,
+            "role": role,
+            "runtime": runtime,
+            "profile": profile,
+            "model": model,
+            "state": state,
+            "turn": turn,
+            "waits": waits,
+            "held": held,
+            "value": seat,
+        }));
+    }
+    let count = seat_rows.len();
+    let unreadable = errors.len();
+    let word = if count == 1 { "seat" } else { "seats" };
+    writeln!(lines, "{count} {word} ({unreadable} unreadable)")?;
+    let mut err_rows = Vec::with_capacity(errors.len());
+    for err in errors {
+        writeln!(
+            lines,
+            "warning: unreadable document {}: {}",
+            single_line(&err.key, 256),
+            single_line(&err.error, 256)
+        )?;
+        err_rows.push(json!({"key": err.key, "error": err.error}));
+    }
+    let mut result = json!({
+        "seats": seat_rows,
+        "unreadable": unreadable,
+        "errors": err_rows,
+    });
+    mask(&mut result);
+    Ok(Done::new(result, lines))
+}
+
 /// What usage stated for the task (`figure.v1`). State counts nothing.
 fn cost_text(figure: &Value) -> Option<String> {
     let tokens = format!(
@@ -756,6 +1265,8 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
         }
         ["status", "day", rest @ ..] => status_day(hub, rest).await,
         ["status", "usual", rest @ ..] => status_usual(hub, rest).await,
+        ["status", "hosts", rest @ ..] => status_hosts(hub, rest).await,
+        ["status", "seats", rest @ ..] => status_seats(hub, rest).await,
         ["status", task] if !task.starts_with("--") => {
             let (repo, issue) = task.rsplit_once('#').context("expected REPO#N")?;
             let key = format!("timeline.{}.{}", token(repo), issue.parse::<u64>()?);
@@ -1053,6 +1564,131 @@ mod tests {
         assert_eq!(
             schema["properties"]["state"]["properties"]["for"]["enum"],
             json!(WAITS)
+        );
+    }
+    #[test]
+    fn the_roles_of_the_filter_are_those_of_the_contract() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../contracts/state/doc.state.seat.v2.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(schema["properties"]["role"]["enum"], json!(ROLES));
+    }
+    #[test]
+    fn host_and_seat_helpers_validate_and_format() {
+        let folded = json!({"id": "e1", "place": 1});
+        let host_a = json!({"host": "host-a", "folded": folded});
+        let wrong = json!({"host": "host-b", "folded": folded});
+        let bad_power = json!({"host": "host-a", "power": "awake", "folded": folded});
+        let bad_seats = json!({"host": "host-a", "seats": [{}], "folded": folded});
+        let bad_bridge = json!({
+            "host": "host-a",
+            "bridge": {"id": "b", "pid": 1, "upgrading": "yes"},
+            "folded": folded
+        });
+        let no_folded = json!({"host": "host-a"});
+        assert_eq!(
+            validate_host("doc.state.host.host-a", &host_a).as_deref(),
+            Ok("host-a")
+        );
+        assert!(validate_host("doc.state.host.host-a", &json!("bad")).is_err());
+        assert!(validate_host("doc.state.host.host-a", &no_folded).is_err());
+        assert!(validate_host("doc.state.host.host-a", &wrong).is_err());
+        assert!(validate_host("doc.state.host.host-a", &bad_power).is_err());
+        assert!(validate_host("doc.state.host.host-a", &bad_seats).is_err());
+        assert!(validate_host("doc.state.host.host-a", &bad_bridge).is_err());
+
+        let stopped = json!({
+            "boot": "20261218T040000Z",
+            "drain": {"hold": 1, "boot": "20261218T040000Z", "outcome": "stopped"}
+        });
+        let stale_drain = json!({
+            "boot": "20261218T080000Z",
+            "bridge": {
+                "id": "b",
+                "pid": 1,
+                "upgrading": false,
+                "draining_since": "20261218T050000Z"
+            },
+            "drain": {"hold": 2, "boot": "20261218T040000Z", "outcome": "stopped"}
+        });
+        let rebooted = json!({
+            "boot": "20261218T090000Z",
+            "bridge": {
+                "id": "b",
+                "pid": 1,
+                "upgrading": false,
+                "draining_since": "20261218T050000Z"
+            }
+        });
+        let draining = json!({
+            "boot": "20261218T040000Z",
+            "bridge": {"draining_since": "20261218T050000Z"}
+        });
+        let upgrading = json!({"bridge": {"upgrading": true}});
+        let mut stale_redraining = stale_drain.clone();
+        stale_redraining["bridge"]["draining_since"] = json!("20261218T090000Z");
+        let mut stale_upgrading = stale_redraining.clone();
+        stale_upgrading["bridge"]["upgrading"] = json!(true);
+        assert_eq!(host_drain(&stopped), Some("stopped"));
+        assert_eq!(host_drain(&stale_drain), None);
+        assert_eq!(host_drain(&stale_redraining), Some("draining"));
+        assert_eq!(host_drain(&stale_upgrading), Some("draining"));
+        assert_eq!(host_drain(&rebooted), None);
+        assert_eq!(host_drain(&draining), Some("draining"));
+        assert_eq!(host_drain(&upgrading), Some("upgrading"));
+        assert_eq!(host_drain(&json!({})), None);
+
+        let worker = json!({
+            "parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+            "role": "implementor",
+            "host": "host-a",
+            "runtime": "codex",
+            "family": "gpt",
+            "profile": "work",
+            "model": "gpt-6.1-sol",
+            "task": {"repo": "demo", "issue": 7},
+            "binding": {"number": 1, "host": "host-a", "account": "a1", "model": "gpt-6.1-sol"},
+            "turn": {"started_at": "20261218T000000Z", "task": {"repo": "demo", "issue": 7}},
+            "waits": {"on": "build", "result": "running", "since": "20261218T000100Z"},
+            "folded": folded
+        });
+        let wkey = "doc.state.seat.worker.impl.demo.7";
+        assert_eq!(
+            validate_seat(wkey, &worker).as_deref(),
+            Ok("worker.impl.demo.7")
+        );
+        assert!(validate_seat("doc.state.seat.other", &worker).is_err());
+        let mut wrong_role = worker.clone();
+        wrong_role["role"] = json!("reviewer");
+        assert!(validate_seat(wkey, &wrong_role).is_err());
+        let mut empty_turn = worker.clone();
+        empty_turn["turn"] = json!({});
+        assert!(validate_seat(wkey, &empty_turn).is_err());
+        assert_eq!(seat_runtime_model(&worker), "codex@work/gpt-6.1-sol");
+        assert_eq!(seat_turn_text(&worker), "demo#7");
+        assert_eq!(seat_wait_text(&worker), "build:running");
+        assert_eq!(seat_runtime_model(&json!({"role": "pin-updater"})), "-");
+        assert_eq!(seat_turn_text(&json!({"turn": {}})), "inbox");
+        let held = json!({"held": {"reason": "cutover\nnow"}});
+        assert_eq!(seat_wait_text(&held), "hold (cutover\\nnow)");
+        let same_hold = json!({
+            "waits": {"on": "hold", "detail": "cutover"},
+            "held": {"reason": "cutover"}
+        });
+        assert_eq!(seat_wait_text(&same_hold), "hold (cutover)");
+        let hold_no_detail = json!({
+            "waits": {"on": "hold", "since": "20261218T100000Z"},
+            "held": {"reason": "kernel update", "queued": 1}
+        });
+        assert_eq!(seat_wait_text(&hold_no_detail), "hold (kernel update)");
+        let retry_and_hold = json!({
+            "waits": {"on": "build", "result": "not-run", "reason": "no builder"},
+            "held": {"reason": "kernel update"}
+        });
+        assert_eq!(
+            seat_wait_text(&retry_and_hold),
+            "build:not-run (no builder); hold (kernel update)"
         );
     }
     #[test]
