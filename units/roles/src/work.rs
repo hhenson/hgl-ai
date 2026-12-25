@@ -3240,8 +3240,10 @@ struct Written {
     sizes: std::collections::BTreeSet<usize>,
 }
 
-/// The lines of `text`, each without its end.
-fn lines_of(text: &[u8]) -> Vec<&[u8]> {
+/// The lines of a text, each without its end.
+type Lines<'a> = Vec<&'a [u8]>;
+
+fn lines_of(text: &[u8]) -> Lines<'_> {
     if text.is_empty() {
         return vec![];
     }
@@ -3401,7 +3403,7 @@ impl Labels {
 fn separators_of(
     lines: &[&[u8]],
     size: usize,
-    sides: Option<&(Vec<&[u8]>, Vec<&[u8]>)>,
+    sides: Option<&(Lines<'_>, Lines<'_>)>,
 ) -> Vec<usize> {
     /// More are not compared: that would take too long.
     const COMPARED: usize = 100;
