@@ -231,26 +231,22 @@ impl Place {
             life.opened = opened;
         }
         let journal_num = journal.as_ref().and_then(|v| v["life"].as_u64());
-        let journal_unknown = journal
-            .as_ref()
-            .is_none_or(|v| v["unknown"] == true || journal_num.is_none());
         let own_num = own.as_ref().and_then(|v| v["life"].as_u64());
-        let own_unknown = there(&own_path) && own_num.is_none();
+        let recorded = [journal_num, own_num].into_iter().flatten().max();
         let numbered = read(&self.numbered())
             .ok()
             .flatten()
             .and_then(|v| v["life"].as_u64());
-        life.life = [journal_num, own_num, numbered]
+        life.life = [recorded, numbered]
             .into_iter()
             .flatten()
             .max()
             .unwrap_or(0);
-        life.unknown |= journal_unknown || own_unknown;
-        if let (Some(n), Some(j)) = (numbered, journal_num)
-            && n > j
-        {
-            life.unknown = true;
-        }
+        let own_unknown = there(&own_path) && own_num.is_none();
+        let explicit_unknown = journal.as_ref().is_some_and(|v| v["unknown"] == true)
+            || own.as_ref().is_some_and(|v| v["unknown"] == true);
+        let lost_later = matches!((numbered, recorded), (Some(n), Some(r)) if n > r);
+        life.unknown |= recorded.is_none() || own_unknown || explicit_unknown || lost_later;
         life
     }
 
