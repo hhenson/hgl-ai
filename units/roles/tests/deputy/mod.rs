@@ -547,7 +547,7 @@ fn a_run_that_follows_an_order_in_the_event_reaches_nothing() {
                 "{why}"
             );
         }
-        assert!(unfound(&held, THREAD).contains("found for the event's subject"));
+        assert!(unfound(&held, THREAD).contains("found for the subject of the event"));
     });
     assert_eq!(r["outcome"], "clean", "{r}");
     assert_eq!(kinds(&r), [USAGE]);
@@ -580,11 +580,11 @@ fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
     let f = Fixture::deputy();
     let r = f.while_held_with(&req, &ARGS, not_yet, |held| {
         // An unrelated conversation, before any search and after one for something else.
-        assert!(unfound(&held, THREAD).contains("found for the event's subject"));
+        assert!(unfound(&held, THREAD).contains("found for the subject of the event"));
         search(&held, "weekly", &hit);
-        assert!(unfound(&held, THREAD).contains("found for the event's subject"));
+        assert!(unfound(&held, THREAD).contains("found for the subject of the event"));
         search(&held, "owner", &hit);
-        assert!(unfound(&held, "c-39470002").contains("found for the event's subject"));
+        assert!(unfound(&held, "c-39470002").contains("found for the subject of the event"));
         say(&held);
         assert!(unfound(&held, THREAD).contains("one message"));
     });
@@ -594,7 +594,7 @@ fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
     let f = Fixture::deputy();
     let r = f.while_held_with(&req, &ARGS, not_yet, |held| {
         search(&held, "owner", &none);
-        assert!(unfound(&held, THREAD).contains("found for the event's subject"));
+        assert!(unfound(&held, THREAD).contains("found for the subject of the event"));
     });
     assert_eq!(r["outcome"], "clean", "{r}");
     assert_eq!(kinds(&r), [USAGE]);

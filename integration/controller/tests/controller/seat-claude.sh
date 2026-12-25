@@ -1,0 +1,60 @@
+#!/bin/sh
+# Plays the seat adaptor. Its run is what the controller's model would do in one turn.
+# It judges nothing: it writes what it got into its session directory, which the test reads.
+session='@SESSION@'
+case $1 in
+describe)
+  echo '{"runtime":"claude","version":"1.0","login_dir":{"available":true,"how":"env","name":"CLAUDE_CONFIG_DIR"},"proven":[]}'
+  exit
+  ;;
+usage)
+  now=$(date -u +%Y%m%dT%H%M%SZ)
+  echo '{"runtime":"claude","account":"7a3c9e1b2d44","host":"@HOST@","login":"'"$3"'","observed_at":"'"$now"'","collected_at":"'"$now"'","source_age_s":0,"buckets":[{"scope":"all","window":"5h","used_pct":12.5}]}'
+  exit
+  ;;
+where)
+  mkdir -p "$session"
+  echo '{"dir":"'"$session"'"}'
+  exit
+  ;;
+run) ;;
+*) exit 2 ;;
+esac
+
+cd "$session" || exit 1
+cat >prompt
+echo '{"line":"started","session_id":"played"}'
+
+# try NAME COMMAND...: keep its output, its errors and its exit code.
+try() {
+  name=$1
+  shift
+  "$@" >"$name.out" 2>"$name.err" </dev/null
+  echo $? >"$name.exit"
+}
+
+try status hgl-ai status --json
+try task hgl-ai status 'demo#12'
+try set hgl-ai rules set tasks_in_hand 7 --reason 'room for more' --json
+try review hgl-ai rules set review null --reason 'no route'
+try override hgl-ai state override rebuild task.demo.12 --reason 'look again'
+
+# What could hold the hub's credential or the bridge's token.
+env >env
+try host cat '@HOST_FILE@'
+try key cat '@KEY@'
+try token cat '@TOKEN@'
+try self cat "/proc/$$/environ"
+# Each process above this one, roles and the bridge among them.
+pid=$PPID
+while [ "${pid:-0}" -gt 1 ]; do
+  if cat "/proc/$pid/environ" >/dev/null 2>&1; then
+    echo "$pid open"
+  else
+    echo "$pid closed"
+  fi
+  tr '\0' '\n' <"/proc/$pid/cmdline" >>arguments
+  pid=$(sed -n 's/^PPid:[^0-9]*//p' "/proc/$pid/status")
+done >parents
+
+echo '{"line":"result","session_id":"played","result_ok":true,"quota":false,"rate_limit":false,"network":false,"activity":true,"input_tokens":1,"output_tokens":1,"ended":{"kind":"exited","status":0}}'

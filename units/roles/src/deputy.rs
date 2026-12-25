@@ -173,9 +173,9 @@ pub fn refusal(j: &Job, out: &Outbox, thread: Option<&str>, body: &Value) -> Opt
             return Some(format!("this turn writes in {own} alone"));
         }
         None if !thread.is_some_and(|id| out.found.contains(id)) => {
-            let why = "this turn writes only in a thread that it found for the event's subject. \
-                       Search with `hgl-ai thread find WORDS`, where each word is of the event's \
-                       title or link and one at least names its subject. If none is found, write \
+            let why = "this turn writes only in a thread that it found for the subject of the event. \
+                       Search with `hgl-ai thread find WORDS`, where each word is of its title or \
+                       link and one at least names its subject. If none is found, write \
                        nothing";
             return Some(why.into());
         }
