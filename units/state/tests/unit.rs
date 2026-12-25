@@ -272,12 +272,16 @@ async fn status_lists_the_tasks_of_a_repository_and_a_state() {
     apply(&p, &c, closed, 1).await;
     apply(&p, &c, other, 2).await;
     apply(&p, &c, example("evt.builder.progress.v1", "step-starts"), 3).await;
-    apply(&p, &c, example("evt.bridge.host.v1", "host"), 4).await;
+    // Each tree of a host makes a row of its task.
+    let mut host = example("evt.bridge.host.v1", "host");
+    host["body"]["trees"] = json!([]);
+    apply(&p, &c, host, 4).await;
     let all = command::run(c.hub.as_ref(), &args(&["status"]))
         .await
         .unwrap()
         .value;
     assert_eq!(all["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(all["hosts"].as_array().unwrap().len(), 1);
     let (done, building) = ("hgl-ai#2385", "hgl-ai#2448");
     let cases: [(&[&str], &[&str]); 7] = [
         (&["--repo", "hgl-ai"], &[done, building]),
