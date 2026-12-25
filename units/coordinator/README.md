@@ -929,12 +929,12 @@ It is refused, with the reason, if
 
 An implementor's head is the last head stated by its turns (a turn that ends
 with no `end_head` keeps the known head, and a `round-end-done` of an earlier
-turn than the last does not count), a reviewer's the one that it is asked to
-review. One that cannot be read counts as the same. If a turn was given at
-such a head, the next event that states a head (`start_head`, or `end_head`
-where `start_head` is absent) fills it in. An implementor that had such a turn
-and says that it is blocked can still move its head in that turn, so the
-escalation is judged and told at the turn's end.
+turn than the last that could write does not count), a reviewer's the one that
+it is asked to review. One that cannot be read counts as the same. If a turn was
+given at such a head, the next event that states a head (`start_head`, or
+`end_head` where `start_head` is absent) fills it in. An implementor that had
+such a turn and says that it is blocked can still move its head in that turn, so
+the escalation is judged and told at the turn's end.
 
 After such a turn the next escalation of the worker at that head is the owner's:
 it is `applied`, its `to` is null, its reason starts with that, and no note goes

@@ -405,73 +405,99 @@ async fn a_turn_ending_without_end_head_keeps_the_known_head() {
     }
 }
 
-/// #5232: a round end is stated apart from its turn's end, so what comes late
-/// does not put an older head in the place of the known one.
+/// #5232: an owed round end is stated apart from its turn's end. It gives the
+/// head of the last turn that could write, and never an older one back.
 #[tokio::test]
-async fn a_round_end_does_not_bring_an_older_head_back() {
-    for how in ["of an earlier turn", "before the end that ran it"] {
+async fn an_owed_round_end_gives_the_head_of_the_last_writer_alone() {
+    for how in [
+        "an earlier turn's, late",
+        "run alone",
+        "before its turn's end",
+        "of a turn that stated no head",
+    ] {
         let (p, _, ctx) = coding().await;
         let play = async |m: &Message| {
             assert_eq!(played(false).handle(&ctx, m).await, Handled::Done);
         };
+        // The heads that a turn states, and no other.
+        let heads = |m: &mut Message, start: Option<&str>, end: Option<&str>| {
+            let b = m.body.as_object_mut().unwrap();
+            for (key, head) in [("start_head", start), ("end_head", end)] {
+                b.remove(key);
+                if let Some(head) = head {
+                    b.insert(key.into(), json!(head));
+                }
+            }
+        };
+        let began = |name: &str, start| {
+            turn(&p, "started", &format!("{name}-start"), |m| {
+                m.body["id"] = json!(format!("20261220T100000Z-host-a-{name}"));
+                heads(m, start, None);
+            })
+        };
+        let ended = |name: &str, start, end, owed: bool| {
+            turn(&p, "ended", &format!("{name}-end"), |m| {
+                m.body["id"] = json!(format!("20261220T100000Z-host-a-{name}"));
+                m.body["forge_has"] = json!(!owed);
+                if owed {
+                    m.body["owed_host"] = json!("host-a");
+                }
+                heads(m, start, end);
+            })
+        };
+        let done = |name: &str, head| {
+            turn(&p, "round-end-done", &format!("{name}-done"), |m| {
+                m.body["id"] = json!(format!("20261220T100000Z-host-a-{name}"));
+                m.body["from_turn"] = json!(format!("{name}-end"));
+                heads(m, None, Some(head));
+            })
+        };
+
         play(&idle(&p, "stop-1", |_| ())).await;
         given(&ctx, &again("ask-1", &last(&p))).await;
         let note = assigns(&p).pop().unwrap();
         over(&p, &note).await;
-        let began = turn(&p, "started", "turn-2", |m| {
-            m.body.as_object_mut().unwrap().remove("end_head");
-        });
-        play(&began).await;
-        let id = began.body["id"].clone();
-        let done = |head: &str| {
-            turn(&p, "round-end-done", "done-2", |m| {
-                m.body["id"] = id.clone();
-                m.body["end_head"] = json!(head);
-                m.body.as_object_mut().unwrap().remove("start_head");
-            })
-        };
-        if how == "of an earlier turn" {
-            play(&turn(&p, "ended", "turn-2-end", |m| {
-                m.body["id"] = id.clone()
-            }))
-            .await;
-            let began = turn(&p, "started", "turn-3", |m| {
-                m.body.as_object_mut().unwrap().remove("end_head");
-            });
-            play(&began).await;
-            play(&idle(&p, "stop-3", |m| {
-                m.body["id"] = began.body["id"].clone();
-                m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
-                m.body["end_head"] = json!(NEXT);
-            }))
-            .await;
-            play(&done(HEAD)).await;
-        } else {
-            play(&turn(&p, "ended", "turn-2-end", |m| {
-                m.body["id"] = id.clone();
-                m.body.as_object_mut().unwrap().remove("end_head");
-            }))
-            .await;
-            let alone = |m: &mut Message| {
-                m.body["id"] = json!("20261220T110000Z-host-a-alone");
-                m.body["can_write"] = json!(false);
-                m.body["family"] = Value::Null;
-                m.body["notes"] = json!([]);
-                let b = m.body.as_object_mut().unwrap();
-                b.remove("model");
-                b.remove("end_head");
-            };
-            play(&turn(&p, "started", "alone", alone)).await;
-            play(&done(NEXT)).await;
-            play(&turn(&p, "no-model-round-end-alone", "alone-end", alone)).await;
-            play(&failed(&p, "stop-3", |m| {
-                m.body["ending"] = json!({"kind":"controller-ended","reason":"stuck"});
-                let b = m.body.as_object_mut().unwrap();
-                b.remove("start_head");
-                b.remove("end_head");
-            }))
-            .await;
+        play(&began("turn-2", Some(HEAD))).await;
+        match how {
+            "an earlier turn's, late" => {
+                play(&ended("turn-2", Some(HEAD), Some(HEAD), true)).await;
+                play(&began("turn-3", Some(HEAD))).await;
+                play(&ended("turn-3", Some(HEAD), Some(NEXT), false)).await;
+                play(&done("turn-2", HEAD)).await;
+            }
+            "run alone" => {
+                play(&ended("turn-2", Some(HEAD), None, true)).await;
+                // The bridge prepares nothing for it, so it states no head.
+                let alone = |m: &mut Message| {
+                    m.body["id"] = json!("20261220T110000Z-host-a-alone");
+                    m.body["from_turn"] = json!("turn-2-end");
+                    m.body["can_write"] = json!(false);
+                    m.body["family"] = Value::Null;
+                    m.body["notes"] = json!([]);
+                    m.body.as_object_mut().unwrap().remove("model");
+                    heads(m, None, None);
+                };
+                play(&turn(&p, "started", "alone-start", alone)).await;
+                play(&done("turn-2", NEXT)).await;
+                play(&turn(&p, "no-model-round-end-alone", "alone-end", alone)).await;
+            }
+            "before its turn's end" => {
+                play(&done("turn-2", NEXT)).await;
+                play(&ended("turn-2", Some(HEAD), None, true)).await;
+            }
+            _ => {
+                play(&ended("turn-2", Some(HEAD), Some(HEAD), false)).await;
+                play(&began("turn-3", None)).await;
+                play(&ended("turn-3", None, None, true)).await;
+                play(&done("turn-3", NEXT)).await;
+            }
         }
+        // It stands still in a turn that states no head: what is known counts.
+        play(&failed(&p, "stop-2", |m| {
+            m.body["ending"] = json!({"kind":"controller-ended","reason":"stuck"});
+            heads(m, None, None);
+        }))
+        .await;
         let said = told(&p);
         assert_eq!(said.len(), 2, "{how}");
         assert_eq!(said[1].body["to"], "controller", "{how}");

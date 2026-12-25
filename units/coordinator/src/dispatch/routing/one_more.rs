@@ -55,9 +55,11 @@ pub(in crate::dispatch) struct OneMore {
     /// ended its turn.
     head: Option<String>,
     head_at: u64,
-    /// The implementor's last turn that stated a head, but for a round end
-    /// alone. None in a row from before this was kept.
-    turn: Option<String>,
+    /// The implementor's last turn that could write, and the EVT place that
+    /// showed it, also where it stated no head. A round end alone and a turn
+    /// that was not prepared write nothing. None in a row from before this was
+    /// kept.
+    turn: Option<(u64, String)>,
 }
 
 impl OneMore {
@@ -70,10 +72,17 @@ impl OneMore {
         let implementor = b["seat"] == json!(task.worker("impl").seat());
         // The round end of an earlier turn can be stated once a later one has
         // moved on: its head is not the worker's any more.
-        let earlier = |turn: &String| b["id"] != turn.as_str();
-        if implementor && b["phase"] == "round-end-done" && self.turn.as_ref().is_some_and(earlier)
-        {
+        let done = b["phase"] == "round-end-done";
+        let last = self.turn.as_ref();
+        if implementor && done && last.is_some_and(|(_, turn)| b["id"] != turn.as_str()) {
             return;
+        }
+        if implementor
+            && b["can_write"] == true
+            && last.is_none_or(|(at, _)| *at < m.place.seq)
+            && let Some(turn) = b["id"].as_str()
+        {
+            self.turn = Some((m.place.seq, turn.to_owned()));
         }
         if implementor && self.head_at < m.place.seq {
             // Where the turn before it ended: the head of a turn that was given
@@ -83,12 +92,6 @@ impl OneMore {
                 let unread = |g: &&mut Given| g.role == "impl" && g.head.is_none();
                 for g in self.given.iter_mut().filter(unread) {
                     g.head = Some(known.to_owned());
-                }
-                // A round end alone goes on with the work of the turn before it.
-                let alone = b["can_write"] != true
-                    && b["notes"].as_array().is_some_and(|notes| notes.is_empty());
-                if !alone {
-                    self.turn = b["id"].as_str().map(str::to_owned);
                 }
             }
         }
