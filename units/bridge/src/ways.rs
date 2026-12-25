@@ -585,7 +585,13 @@ impl Ways {
                 ),
             });
         }
-        let end = found.read().and_then(|d| d.value.get("end"));
+        let decided = found.read().map(|d| &d.value);
+        if decided.is_some_and(|value| value.get(passed::GIVEN_UP).is_some()) {
+            return Some(format!(
+                "{id} waits no longer: its seat gave it up, and no seat takes it"
+            ));
+        }
+        let end = decided.and_then(|value| value.get("end"));
         if let Some(end) = end {
             return Some(match end["turn"].as_str() {
                 Some(turn) => format!("{id} waits no longer: turn {turn} has it"),
@@ -806,16 +812,8 @@ impl Ways {
                         done(changed)
                     }
                     Some(_) => refused(match doc.value.get("end") {
-                        None if found
-                            .msg
-                            .as_ref()
-                            .is_some_and(|m| m.env.kind == deputy::WAKE) =>
-                        {
-                            format!(
-                                "no turn has the wake {}: its seat is not the deputy's, or its \
-                                 bridge stops for a restart of its host",
-                                found.id
-                            )
+                        None if doc.value.get(passed::GIVEN_UP).is_some() => {
+                            format!("{} was given up by its seat before its turn", found.id)
                         }
                         None if list(&doc.value, "moves").is_empty() => format!(
                             "the seat's bridge answered stopped for a restart of its host, and \

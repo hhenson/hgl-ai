@@ -485,8 +485,10 @@ and writes no handoff.
 - **A `note.wake` of the notifier** starts a turn as the owner's words do. It names no model,
   so it takes the default. One to another seat, or from another sender, is terminated. A
   control seat states it as dropped, also where the note waited as the rules gave the
-  deputy's name to that seat. It first settles a `deliver` that waits as refused, and a
-  note that has its end is not stated again. `deliver` and `move` refuse a wake that is not
+  deputy's name to that seat. It first writes `given_up` (`at`, `why`), a private
+  field, into the note's document, and settles a `deliver` that waits as refused. That is
+  final: every later override of the note is refused, whatever its seat becomes. A note that
+  has its end is not stated again. `deliver` and `move` refuse a wake that is not
   the deputy's.
 - **With no free account the note waits,** and the notes after it wait behind it, over all
   threads. The last later note of its own thread that names a model picks for it: where that

@@ -1006,6 +1006,46 @@ async fn a_way_acts_on_the_note_as_it_was_read_and_on_no_other() {
     h.check();
 }
 
+/// A designer gave up a wake, and then the rules make the deputy of its seat. The hub still
+/// has the note, but no way brings it back or ends it again.
+#[tokio::test(start_paused = true)]
+async fn no_way_acts_on_a_wake_that_its_seat_gave_up() {
+    let mut h = H::new(json!([])).await;
+    let running = h.start().await;
+    let hub = h.p.connect("notifier");
+    let note = Draft::new("note.wake", wake()).id("wake");
+    let place = hub.send_note("desk", note).await.unwrap().place;
+    h.p.hub
+        .until(|hub| hub.events(&place).contains(&Ev::Term))
+        .await;
+    let mut changed = rules(json!([]));
+    changed["seat"] = json!([]);
+    changed["deputy"] = json!({"name":"desk","host":PLAYED_HOST,"default":"quick",
+        "models":{"quick":{"model":"model-a","accounts":["login"]}}});
+    h.change(changed).await;
+    h.p.hub
+        .until(|hub| {
+            let seats = messages(hub, "evt.bridge.seat");
+            seats.last().is_some_and(|m| m.body["role"] == "deputy")
+        })
+        .await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let doc = bridge.doc_get(&note_doc("wake")).await.unwrap().unwrap();
+    assert!(doc.value["given_up"].is_object());
+    for way in ["deliver", "drop"] {
+        let body = override_of(way, at("wake", doc.revision.0));
+        let said = refused(&h, way, body).await;
+        assert!(said.contains("its seat gave it up"), "{said}");
+    }
+    assert_eq!(h.doc(&note_doc("wake")).await, doc.value);
+    let mut ended = h.events("evt.bridge.note");
+    ended.retain(|m| m.body["state"] == "ended");
+    assert_eq!(ended.len(), 1);
+    assert!(h.roles.runs().is_empty());
+    running.stop().await.unwrap();
+    h.check();
+}
+
 /// `hgl-ai tree`, played: the trees that there are, and what it was asked.
 #[derive(Clone, Default)]
 struct Trees(std::sync::Arc<std::sync::Mutex<Vec<String>>>);

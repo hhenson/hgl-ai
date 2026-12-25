@@ -450,6 +450,7 @@ async fn turn_away(bus: &Bus, cfg: &SeatConfig, d: &Delivery) -> Result<bool> {
     let (id, name) = (&msg.env.id, &cfg.name);
     let seat = json!(ways::addressee(name, msg)?);
     let key = note_key(id);
+    let why = "a wake is the notifier's, to the deputy alone";
     loop {
         let old = bus.hub.doc_get(&key).await?;
         let mut note = match &old {
@@ -467,16 +468,20 @@ async fn turn_away(bus: &Bus, cfg: &SeatConfig, d: &Delivery) -> Result<bool> {
             Some(doc) => doc.value.clone(),
             None => json!({"seat":seat,"note":id,"seq":msg.place.seq}),
         };
+        // Decided before, and perhaps not stated yet.
+        if note.get(passed::GIVEN_UP).is_some() {
+            break;
+        }
         ways::settle(&mut note, "refused");
-        // Written with nothing to settle too: a `deliver` that was allowed under the rules
-        // before loses its revision, and is judged by these.
+        // Every later override finds this, and one that read the note before loses its
+        // revision.
+        note[passed::GIVEN_UP] = json!({"at":utc_stamp(bus.hub.clock().now()),"why":why});
         match bus.put(&key, note, old.map(|doc| doc.revision)).await {
             Err(kit::HubError::Conflict { .. }) => continue,
             other => other?,
         };
         break;
     }
-    let why = "a wake is the notifier's, to the deputy alone";
     tracing::warn!("{name} takes no wake {id} from {}: {why}", msg.env.sender);
     let of = format!("{name}\0{id}");
     completion::given_up(bus, (id, Some(msg)), &seat, &of, why).await?;
@@ -785,7 +790,8 @@ impl SeatRt {
         let mut i = 0;
         while let Some(d) = self.pending.get(i).filter(|_| !self.retiring) {
             let msg = d.message.as_ref();
-            let astray = msg.is_ok_and(|msg| !deputy::takes(&self.cfg, msg));
+            let astray =
+                msg.is_ok_and(|msg| !deputy::takes(&self.cfg, msg) || self.known.given_up(msg));
             if astray && turn_away(bus, &self.cfg, d).await? {
                 self.pending.remove(i);
             } else {
@@ -890,6 +896,11 @@ impl SeatRt {
             if let Some(old) = &old {
                 if !passed::readable(bus, &msg.env.id, &old.value) {
                     behind = true;
+                    i += 1;
+                    continue;
+                }
+                // Its statement failed. After the next beat's look it is stated and goes.
+                if old.value.get(passed::GIVEN_UP).is_some() {
                     i += 1;
                     continue;
                 }

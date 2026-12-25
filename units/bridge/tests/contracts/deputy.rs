@@ -276,15 +276,22 @@ async fn a_wake_that_goes_leaves_no_override_open_and_no_second_end() {
         "overrides":[{"request":"r1","way":"deliver"}]});
     let over = json!({"note":"over","seat":seat,
         "end":{"kind":"turn","turn":turn,"at":"20261217T000000Z"}});
-    for (id, doc) in [("asked", &asked), ("over", &over)] {
+    // Given up while the deputy was another seat. A stop came before that was stated.
+    let gone = json!({"note":"gone","seat":{"kind":"control","name":"deputy"},
+        "given_up":{"at":"20261217T000000Z","why":"why"}});
+    for (id, doc) in [("asked", &asked), ("over", &over), ("gone", &gone)] {
         let name = format!("doc.bridge.note.{id}");
         writer.doc_create(&name, doc.clone()).await.unwrap();
     }
     let running = w.start().await;
     let hub = w.h.p.connect("notifier");
-    for (id, end) in [("asked", Ev::Term), ("over", Ev::Ack)] {
+    for (to, id, end) in [
+        ("desk", "asked", Ev::Term),
+        ("desk", "over", Ev::Ack),
+        ("deputy", "gone", Ev::Term),
+    ] {
         let note = Draft::new("note.wake", wake()).id(id);
-        let place = hub.send_note("desk", note).await.unwrap().place;
+        let place = hub.send_note(to, note).await.unwrap().place;
         w.h.p
             .hub
             .until(|hub| hub.events(&place).contains(&end))
@@ -296,7 +303,7 @@ async fn a_wake_that_goes_leaves_no_override_open_and_no_second_end() {
     let mut ended = w.h.events("evt.bridge.note");
     ended.retain(|m| m.body["state"] == "ended");
     let ended: Vec<_> = ended.iter().map(|m| m.body["note"].clone()).collect();
-    assert_eq!(ended, ["asked"]);
+    assert_eq!(ended, ["asked", "gone"]);
     assert!(w.roles.runs().is_empty());
     running.stop().await.unwrap();
     w.check();
