@@ -364,7 +364,7 @@ fn health_omits_url_userinfo_and_escapes_control_characters() {
     std::fs::write(&cred, "seed").unwrap();
     let host = dir.path().join("host.toml");
 
-    let cases: [(&str, &str, &[&str]); 4] = [
+    let cases: [(&str, &str, &[&str]); 6] = [
         (
             "nats://alice-user:supersecretpass123@hub.example.invalid:4222",
             "url=nats://hub.example.invalid:4222 (",
@@ -384,6 +384,12 @@ fn health_omits_url_userinfo_and_escapes_control_characters() {
             "tls://carol-user:tls-secret-999@hub.example.invalid:4222",
             "url=tls://hub.example.invalid:4222 (",
             &["carol-user", "tls-secret-999"],
+        ),
+        ("nats://[::1]:4222", "url=nats://[::1]:4222 (", &[]),
+        (
+            "nats://dave-user:ipv6-secret-321@[::1]:4222",
+            "url=nats://[::1]:4222 (",
+            &["dave-user", "ipv6-secret-321"],
         ),
     ];
     for (url, expected, leaks) in cases {

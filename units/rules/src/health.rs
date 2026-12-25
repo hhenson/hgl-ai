@@ -183,6 +183,15 @@ fn parse_hub_url(url: &str) -> Option<ServerAddr> {
     Some(addr)
 }
 
+fn format_hub_url(addr: &ServerAddr) -> String {
+    let host = addr.host();
+    if host.contains(':') && !host.starts_with('[') {
+        format!("{}://[{}]:{}", addr.scheme(), host, addr.port())
+    } else {
+        format!("{}://{}:{}", addr.scheme(), host, addr.port())
+    }
+}
+
 fn check_settings(ctx: &Ctx) -> (Check, Option<settings::HubSettings>) {
     let path = match ctx.host_file() {
         Ok(path) => path,
@@ -206,7 +215,7 @@ fn check_settings(ctx: &Ctx) -> (Check, Option<settings::HubSettings>) {
         let fix = "set [rules.hub] url in the host file";
         return (Check::fail("settings", detail, fix), None);
     };
-    let display_url = format!("{}://{}:{}", addr.scheme(), addr.host(), addr.port());
+    let display_url = format_hub_url(&addr);
     let shown_url = clean_detail(&display_url);
     let detail = format!("url={shown_url} ({shown_host})");
     (Check::ok("settings", detail), Some(cfg.hub))
