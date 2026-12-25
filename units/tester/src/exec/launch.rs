@@ -180,7 +180,6 @@ impl<W: io::Write> StepLog<W> {
     /// a fresh line when child output did not end with one. Bypasses `remaining`
     /// so a full log budget does not hide why a step was stopped.
     fn append_line(&mut self, line: &str) {
-        use std::io::Write;
         let prefix = match self.last_byte {
             Some(b) if b != b'\n' => "\n",
             _ => "",
