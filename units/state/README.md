@@ -32,9 +32,10 @@ step and unit; with `--json` it returns the masked document for one repository
 or an array of documents across repositories.
 `hgl-ai status hosts [--host HOST]` reads `doc.state.host.*` (or the single
 `doc.state.host.<host>` when `--host` is given) and renders each host's power,
-drain/upgrade state, active/total seats, memory, free disk, update stamp and
-unreadable document count; with `--json` it returns `hosts`, `unreadable` and
-`errors` with secrets masked.
+current-boot drain/upgrade state, active/live seats (excluding cleared and
+released workers), memory, free disk (`unknown` when unmeasured), update stamp
+and unreadable document count (including unreadable seats affecting load); with
+`--json` it returns `hosts`, `unreadable` and `errors` with secrets masked.
 `hgl-ai status seats [--host HOST] [--role ROLE]` reads `doc.state.seat.*`,
 filtering by host and/or role, and renders each seat's host, role,
 runtime/model, state, active turn, wait/hold and unreadable document count;

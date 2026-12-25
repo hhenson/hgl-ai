@@ -8694,9 +8694,13 @@ async fn a_command_in_a_turn_reads_by_its_relay_and_sends_no_override() {
         .unwrap();
     let turn = relay.env();
 
-    let lines: [&[&str]; 3] = [
+    let lines: [&[&str]; 7] = [
         &["status"],
         &["status", "hgl-ai#2385"],
+        &["status", "hosts"],
+        &["status", "hosts", "--host", "host-a"],
+        &["status", "seats"],
+        &["status", "seats", "--host", "host-a"],
         &["state", "get", "task.hgl-ai.2385"],
     ];
     for line in lines {
@@ -9876,27 +9880,46 @@ async fn status_hosts_reads_all_or_one_host_summarizes_load_unreadable_and_masks
     let home = ["/", "home", "/alice/creds"].concat();
     let host_a = json!({
         "host": "host-a",
+        "boot": "20261218T040000Z",
         "power": {"state": "awake"},
         "memcap_gb": 64,
         "work_root_free_gb": 812,
+        "free_measured": true,
         "updated_at": "20261218T120000Z",
         "bridge": {"id": "b1", "pid": 10, "upgrading": false, "running_version": secret},
-        "seats": [{"seat": "legacy-1", "role": "implementor", "runtime": "codex", "model": "m"}],
+        "seats": [{
+            "seat": "legacy-1",
+            "role": "implementor",
+            "runtime": "codex",
+            "family": "gpt",
+            "model": "m"
+        }],
         "folded": {"id": "e1", "place": 1}
     });
     let host_b = json!({
         "host": "host-b",
+        "boot": "20261218T040000Z",
         "power": {"state": "sleeping", "since": 100, "grace_until": 200},
         "drain": {"hold": 6, "boot": "20261218T040000Z", "outcome": "stopped"},
-        "bridge": {"id": "b2", "pid": 42, "upgrading": true},
+        "bridge": {"id": "b2", "pid": 42, "upgrading": true, "running_version": home},
         "memcap_gb": 32,
-        "work_root_free_gb": 40,
-        "updated_at": format!("20261218T110000Z {home}\nnext"),
+        "work_root_free_gb": 0,
+        "free_measured": true,
+        "updated_at": "20261218T110000Z",
         "folded": {"id": "e2", "place": 2}
     });
     let host_c = json!({
         "host": "host-c",
-        "bridge": {"id": "b3", "pid": 99, "upgrading": true},
+        "boot": "20261218T080000Z",
+        "work_root_free_gb": 0,
+        "free_measured": false,
+        "bridge": {
+            "id": "b3",
+            "pid": 99,
+            "upgrading": false,
+            "draining_since": "20261218T050000Z"
+        },
+        "drain": {"hold": 2, "boot": "20261218T040000Z", "outcome": "stopped"},
         "folded": {"id": "e3", "place": 3}
     });
     store(&c, "host.host-a", host_a).await;
@@ -9904,18 +9927,32 @@ async fn status_hosts_reads_all_or_one_host_summarizes_load_unreadable_and_masks
     store(&c, "host.host-c", host_c).await;
     store(&c, "host.gone", json!({"withdrawn": true})).await;
     store(&c, "host.bad-shape", json!("corrupt")).await;
-    store(&c, "host.bad-mismatch", json!({"host": "other"})).await;
-    let bad_power = json!({"host": "bad-power", "power": "sleeping"});
-    store(&c, "host.bad-power", bad_power).await;
+    let bad_mismatch = json!({"host": "other", "folded": {"id": "e9", "place": 9}});
+    store(&c, "host.bad-mismatch", bad_mismatch).await;
+    let bad_seats = json!({
+        "host": "bad-seats",
+        "seats": [{}],
+        "folded": {"id": "e10", "place": 10}
+    });
+    store(&c, "host.bad-seats", bad_seats).await;
+    let bad_bridge = json!({
+        "host": "bad-bridge",
+        "bridge": {"id": "b", "pid": 1, "upgrading": "yes"},
+        "folded": {"id": "e11", "place": 11}
+    });
+    store(&c, "host.bad-bridge", bad_bridge).await;
 
-    // Two v3 seats on host-a (one active with turn, one idle) plus one unreadable seat doc.
+    // Two live v3 seats on host-a (one active, one idle) plus cleared/released workers.
     let active_seat = json!({
         "parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
         "role": "implementor",
         "host": "host-a",
         "runtime": "codex",
+        "family": "gpt",
         "model": "gpt-6.1-sol",
         "state": "busy",
+        "task": {"repo": "demo", "issue": 12},
+        "binding": {"number": 1, "host": "host-a", "account": "a1", "model": "gpt-6.1-sol"},
         "turn": {"started_at": "20261218T100000Z", "task": {"repo": "demo", "issue": 12}},
         "folded": {"id": "e4", "place": 4}
     });
@@ -9924,12 +9961,57 @@ async fn status_hosts_reads_all_or_one_host_summarizes_load_unreadable_and_masks
         "role": "triage",
         "host": "host-a",
         "runtime": "agy",
+        "family": "gemini",
         "model": "gemini-4-neon",
         "state": "idle",
         "folded": {"id": "e5", "place": 5}
     });
+    let cleared_seat = json!({
+        "parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 99},
+        "role": "implementor",
+        "host": "host-a",
+        "runtime": "codex",
+        "family": "gpt",
+        "model": "gpt-6.1-sol",
+        "state": "cleared",
+        "task": {"repo": "demo", "issue": 99},
+        "binding": {"number": 1, "host": "host-a", "account": "a1", "model": "gpt-6.1-sol"},
+        "folded": {"id": "e6", "place": 6}
+    });
+    let released_seat = json!({
+        "parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 98},
+        "role": "implementor",
+        "host": "host-a",
+        "runtime": "codex",
+        "family": "gpt",
+        "model": "gpt-6.1-sol",
+        "state": "released",
+        "task": {"repo": "demo", "issue": 98},
+        "binding": {"number": 1, "host": "host-a", "account": "a1", "model": "gpt-6.1-sol"},
+        "folded": {"id": "e7", "place": 7}
+    });
     store(&c, "seat.worker.impl.demo.12", active_seat).await;
     store(&c, "seat.control.triage", idle_seat).await;
+    store(&c, "seat.worker.impl.demo.99", cleared_seat).await;
+    store(&c, "seat.worker.impl.demo.98", released_seat).await;
+
+    // `--host` reads only the single host key (never `doc.state.host.*`).
+    let allowed = ["doc.state.host.host-a".into(), "doc.state.seat.>".into()];
+    bus.reads("single-reader", &allowed);
+    let reader = bus.connect("single-reader");
+    let cmd = args(&["status", "hosts", "--host", "host-a"]);
+    let one = command::run(&reader, &cmd).await.unwrap();
+    let refused = bus.refused_reads();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(one.value["hosts"].as_array().unwrap().len(), 1);
+    assert_eq!(one.value["hosts"][0]["host"], "host-a");
+    assert_eq!(one.value["hosts"][0]["active_seats"], 1);
+    assert_eq!(one.value["hosts"][0]["seats"], 3);
+    assert_eq!(one.value["unreadable"], 0);
+    let one_text = &one.text;
+    assert!(one_text.contains("\n1 host (0 unreadable)\n"), "{one_text}");
+
+    // A corrupt seat document is reported by `status hosts` (both all and `--host`).
     store(&c, "seat.bad-seat", json!("corrupt")).await;
 
     let all = status(&c, &["hosts"]).await.unwrap();
@@ -9945,13 +10027,13 @@ async fn status_hosts_reads_all_or_one_host_summarizes_load_unreadable_and_masks
     assert_eq!(hosts[1]["power"], "sleeping");
     assert_eq!(hosts[1]["drain"], "stopped");
     assert_eq!(hosts[1]["upgrading"], true);
-    assert_eq!(hosts[1]["active_seats"], 0);
-    assert_eq!(hosts[1]["seats"], 0);
+    assert_eq!(hosts[1]["work_root_free_gb"], 0);
     assert_eq!(hosts[2]["power"], "awake");
-    assert_eq!(hosts[2]["drain"], "upgrading");
+    assert_eq!(hosts[2]["drain"], Value::Null);
     assert_eq!(hosts[2]["memcap_gb"], Value::Null);
+    assert_eq!(hosts[2]["work_root_free_gb"], Value::Null);
 
-    assert_eq!(all.value["unreadable"], 3);
+    assert_eq!(all.value["unreadable"], 5);
     let err_keys: Vec<_> = all.value["errors"]
         .as_array()
         .unwrap()
@@ -9959,19 +10041,21 @@ async fn status_hosts_reads_all_or_one_host_summarizes_load_unreadable_and_masks
         .map(|e| e["key"].as_str().unwrap())
         .collect();
     let wanted_errs = [
+        "doc.state.host.bad-bridge",
         "doc.state.host.bad-mismatch",
-        "doc.state.host.bad-power",
+        "doc.state.host.bad-seats",
         "doc.state.host.bad-shape",
+        "doc.state.seat.bad-seat",
     ];
     assert_eq!(err_keys, wanted_errs);
 
     let lines: Vec<_> = all.text.lines().collect();
-    let b_prefix = "host-b sleeping stopped 0/0 32G 40G ";
+    let expected_b = "host-b sleeping stopped 0/0 32G 0G 20261218T110000Z";
     assert_eq!(lines[0], "HOST POWER DRAIN SEATS MEMCAP FREE UPDATED");
     assert_eq!(lines[1], "host-a awake - 1/3 64G 812G 20261218T120000Z");
-    assert!(lines[2].starts_with(b_prefix), "{}", lines[2]);
-    assert_eq!(lines[3], "host-c awake upgrading 0/0 - - -");
-    assert_eq!(lines[4], "3 hosts (3 unreadable)");
+    assert_eq!(lines[2], expected_b);
+    assert_eq!(lines[3], "host-c awake - 0/0 - unknown -");
+    assert_eq!(lines[4], "3 hosts (5 unreadable)");
     let all_text = &all.text;
     for key in wanted_errs {
         let want = format!("warning: unreadable document {key}: ");
@@ -9982,19 +10066,12 @@ async fn status_hosts_reads_all_or_one_host_summarizes_load_unreadable_and_masks
     assert!(!json_text.contains(&secret) && !json_text.contains(&home));
     assert!(json_text.contains("[redacted]"), "{json_text}");
 
-    // `--host` reads only the single host key (never `doc.state.host.*`).
-    let allowed = ["doc.state.host.host-a".into(), "doc.state.seat.>".into()];
-    bus.reads("single-reader", &allowed);
-    let reader = bus.connect("single-reader");
-    let cmd = args(&["status", "hosts", "--host", "host-a"]);
-    let one = command::run(&reader, &cmd).await.unwrap();
-    let refused = bus.refused_reads();
-    assert!(refused.is_empty(), "{refused:?}");
-    assert_eq!(one.value["hosts"].as_array().unwrap().len(), 1);
-    assert_eq!(one.value["hosts"][0]["host"], "host-a");
-    assert_eq!(one.value["unreadable"], 0);
-    let one_text = &one.text;
-    assert!(one_text.contains("\n1 host (0 unreadable)\n"), "{one_text}");
+    let one_with_bad_seat = status(&c, &["hosts", "--host", "host-a"]).await.unwrap();
+    assert_eq!(one_with_bad_seat.value["unreadable"], 1);
+    assert_eq!(
+        one_with_bad_seat.value["errors"][0]["key"],
+        "doc.state.seat.bad-seat"
+    );
 
     // `--host` targeting a withdrawn host returns empty; targeting an unreadable one reports it.
     let gone = status(&c, &["hosts", "--host", "gone"]).await.unwrap();
@@ -10011,7 +10088,9 @@ async fn status_hosts_reads_all_or_one_host_summarizes_load_unreadable_and_masks
 
 #[tokio::test]
 async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secrets() {
-    let (_, c) = context();
+    use hgl_ai_kit::testing::relay::PlayedRelay;
+
+    let (bus, c) = context();
 
     let empty = status(&c, &["seats"]).await.unwrap();
     assert_eq!(
@@ -10030,9 +10109,12 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
         "role": "implementor",
         "host": "host-a",
         "runtime": "codex",
+        "family": "gpt",
         "profile": "work",
         "model": "gpt-6.1-sol",
         "state": "busy",
+        "task": {"repo": "demo", "issue": 12},
+        "binding": {"number": 1, "host": "host-a", "account": "a1", "model": "gpt-6.1-sol"},
         "turn": {"started_at": "20261218T100000Z", "task": {"repo": "demo", "issue": 12}},
         "folded": {"id": "e1", "place": 1}
     });
@@ -10041,16 +10123,23 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
         "role": "reviewer",
         "host": "host-b",
         "runtime": "claude",
+        "family": "claude",
         "model": "claude-opus-5-5",
         "state": "waiting",
+        "task": {"repo": "demo", "issue": 12},
+        "binding": {"number": 1, "host": "host-b", "account": "c1", "model": "claude-opus-5-5"},
         "turn": {
             "started_at": "20261218T100500Z",
             "task": {"repo": "demo", "issue": 12},
             "review": true
         },
+        "held": {"id": 6, "reason": "kernel update", "queued": 1, "rules": 52},
         "waits": {
             "on": "build",
             "result": "not-run",
+            "ask": "req-1",
+            "build_id": "20261218-100600-abcdef",
+            "builder": "b1",
             "since": "20261218T100600Z",
             "reason": "no builder"
         },
@@ -10061,6 +10150,7 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
         "role": "triage",
         "host": "host-a",
         "runtime": "agy",
+        "family": "gemini",
         "model": "gemini-4-neon",
         "state": "idle",
         "turn": {"started_at": "20261218T101000Z"},
@@ -10071,6 +10161,8 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
         "role": "pin-updater",
         "host": "host-b",
         "state": "held",
+        "task": {"repo": "demo", "issue": 13},
+        "binding": {"number": 1, "host": "host-b"},
         "held": {"reason": format!("hold {secret} at {home}\nnext"), "queued": 1},
         "folded": {"id": "e4", "place": 4}
     });
@@ -10079,11 +10171,21 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
         "role": "reviewer",
         "host": "host-a",
         "runtime": "codex",
+        "family": "gpt",
         "model": "gpt-6.1-sol",
         "state": "limited",
         "waits": {"on": "seat", "since": "20261218T101500Z", "detail": "account a: spent"},
         "folded": {"id": "e5", "place": 5}
     });
+    let mut bad_role = worker_impl.clone();
+    bad_role["parts"]["issue"] = json!(77);
+    bad_role["task"]["issue"] = json!(77);
+    bad_role["role"] = json!("reviewer");
+    let mut bad_turn = control_triage.clone();
+    bad_turn["parts"]["name"] = json!("bad");
+    bad_turn["turn"] = json!({});
+    let bad_key = legacy_seat.clone();
+
     store(&c, "seat.worker.impl.demo.12", worker_impl).await;
     store(&c, "seat.worker.review.demo.12", worker_review).await;
     store(&c, "seat.control.triage", control_triage).await;
@@ -10091,9 +10193,8 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
     store(&c, "seat.w3", legacy_seat).await;
     store(&c, "seat.gone", json!({"withdrawn": true})).await;
     store(&c, "seat.bad-json", json!(123)).await;
-    let bad_role = json!({"seat": "bad-role", "role": "wizard"});
-    store(&c, "seat.bad-role", bad_role).await;
-    let bad_key = json!({"seat": "other-seat", "role": "implementor"});
+    store(&c, "seat.worker.impl.demo.77", bad_role).await;
+    store(&c, "seat.control.bad", bad_turn).await;
     store(&c, "seat.bad-key", bad_key).await;
 
     let all = status(&c, &["seats"]).await.unwrap();
@@ -10113,7 +10214,7 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
         "worker.review.demo.12",
     ];
     assert_eq!(ids(&all.value), expected_all);
-    assert_eq!(all.value["unreadable"], 3);
+    assert_eq!(all.value["unreadable"], 4);
     let err_keys: Vec<_> = all.value["errors"]
         .as_array()
         .unwrap()
@@ -10125,7 +10226,8 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
         [
             "doc.state.seat.bad-json",
             "doc.state.seat.bad-key",
-            "doc.state.seat.bad-role",
+            "doc.state.seat.control.bad",
+            "doc.state.seat.worker.impl.demo.77",
         ]
     );
     let all_text = &all.text;
@@ -10134,10 +10236,10 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
         "w3 host-a reviewer codex/gpt-6.1-sol limited - seat (account a: spent)\n",
         "worker.impl.demo.12 host-a implementor codex@work/gpt-6.1-sol busy demo#12 -\n",
         "worker.review.demo.12 host-b reviewer claude/claude-opus-5-5 waiting \
-         demo#12:review build:not-run (no builder)\n",
+         demo#12:review build:not-run (no builder); hold (kernel update)\n",
         "worker.pin.demo.13 host-b pin-updater - held - \
          hold (hold [redacted] at [redacted]\\nnext)\n",
-        "\n5 seats (3 unreadable)\n",
+        "\n5 seats (4 unreadable)\n",
     ] {
         assert!(all_text.contains(row), "{row:?}: {all_text}");
     }
@@ -10173,12 +10275,25 @@ async fn status_seats_filters_by_host_and_role_handles_unreadable_and_masks_secr
     for (opts, wanted) in cases {
         let shown = status(&c, opts).await.unwrap();
         assert_eq!(ids(&shown.value), wanted, "{opts:?}");
-        assert_eq!(shown.value["unreadable"], 3, "{opts:?}");
+        assert_eq!(shown.value["unreadable"], 4, "{opts:?}");
         let word = if wanted.len() == 1 { "seat" } else { "seats" };
-        let summary = format!("\n{} {word} (3 unreadable)\n", wanted.len());
+        let summary = format!("\n{} {word} (4 unreadable)\n", wanted.len());
         let text = &shown.text;
         assert!(text.contains(&summary), "{opts:?}: {text}");
     }
+
+    // Verify full CLI `--json` stdout output on populated seat rows via relay.
+    let bridge = Arc::new(bus.connect("bridge.host-a"));
+    let relay = PlayedRelay::serve(bridge, "seat-ctl", "controller", &[])
+        .await
+        .unwrap();
+    let cli = ["status", "seats", "--host", "host-a", "--json"];
+    let (code, out, err) = program(&relay.env(), &cli).await;
+    assert_eq!((code, &*err), (0, ""));
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    let host_a_ids = ["control.triage", "w3", "worker.impl.demo.12"];
+    assert_eq!(ids(&parsed), host_a_ids);
+    assert_eq!(parsed["unreadable"], 4);
 }
 
 #[tokio::test]

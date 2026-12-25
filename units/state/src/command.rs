@@ -822,57 +822,14 @@ struct DocError {
 }
 
 fn validate_host(key: &str, value: &Value) -> Result<String, String> {
-    let Some(obj) = value.as_object() else {
-        return Err("expected a JSON object".into());
-    };
-    let Some(host) = obj.get("host").and_then(Value::as_str) else {
+    if !schema::accepts("doc.state.host.v1", value) {
+        return Err("does not match doc.state.host.v1".into());
+    }
+    let Some(host) = value["host"].as_str() else {
         return Err("missing host field".into());
     };
-    if !hgl_ai_kit::hub::is_host(host) {
-        return Err("invalid host field".into());
-    }
     if key.strip_prefix("doc.state.host.") != Some(token(host).as_str()) {
         return Err("host field does not match document key".into());
-    }
-    if let Some(power) = obj.get("power")
-        && !power.is_null()
-        && !schema::field("doc.state.host.v1", "power", power)
-    {
-        return Err("invalid power field".into());
-    }
-    if let Some(drain) = obj.get("drain")
-        && !drain.is_null()
-        && !schema::field("doc.state.host.v1", "drain", drain)
-    {
-        return Err("invalid drain field".into());
-    }
-    if let Some(bridge) = obj.get("bridge")
-        && !bridge.is_null()
-        && !bridge.is_object()
-    {
-        return Err("invalid bridge field".into());
-    }
-    if let Some(seats) = obj.get("seats")
-        && !seats.is_null()
-        && !seats
-            .as_array()
-            .is_some_and(|r| r.iter().all(Value::is_object))
-    {
-        return Err("invalid seats field".into());
-    }
-    for num in ["memcap_gb", "work_root_free_gb", "min_free_gb"] {
-        if let Some(v) = obj.get(num)
-            && !v.is_null()
-            && !v.is_u64()
-        {
-            return Err(format!("invalid {num} field"));
-        }
-    }
-    if let Some(updated) = obj.get("updated_at")
-        && !updated.is_null()
-        && !updated.is_string()
-    {
-        return Err("invalid updated_at field".into());
     }
     Ok(host.to_owned())
 }
@@ -905,6 +862,9 @@ fn seat_identifier(obj: &serde_json::Map<String, Value>) -> Option<String> {
 }
 
 fn validate_seat(key: &str, value: &Value) -> Result<String, String> {
+    if !schema::accepts("doc.state.seat.v2", value) {
+        return Err("does not match doc.state.seat.v2".into());
+    }
     let Some(obj) = value.as_object() else {
         return Err("expected a JSON object".into());
     };
@@ -916,40 +876,6 @@ fn validate_seat(key: &str, value: &Value) -> Result<String, String> {
     let expected = if legacy { token(&seat) } else { seat.clone() };
     if key_suffix != Some(expected.as_str()) && (!legacy || key_suffix != Some(seat.as_str())) {
         return Err("seat identity does not match document key".into());
-    }
-    let Some(role) = obj.get("role").and_then(Value::as_str) else {
-        return Err("missing role field".into());
-    };
-    if !ROLES.contains(&role) {
-        return Err("invalid role field".into());
-    }
-    if let Some(host) = obj.get("host")
-        && !host.is_null()
-        && !host.as_str().is_some_and(hgl_ai_kit::hub::is_host)
-    {
-        return Err("invalid host field".into());
-    }
-    for field in ["runtime", "profile", "model", "effort", "state"] {
-        if let Some(v) = obj.get(field)
-            && !v.is_null()
-            && !v.is_string()
-        {
-            return Err(format!("invalid {field} field"));
-        }
-    }
-    for field in ["turn", "held"] {
-        if let Some(v) = obj.get(field)
-            && !v.is_null()
-            && !v.is_object()
-        {
-            return Err(format!("invalid {field} field"));
-        }
-    }
-    if let Some(waits) = obj.get("waits")
-        && !waits.is_null()
-        && (!waits.is_object() || waits["on"].as_str().is_none_or(str::is_empty))
-    {
-        return Err("invalid waits field".into());
     }
     Ok(seat)
 }
@@ -1006,13 +932,38 @@ fn host_power(h: &Value) -> &str {
 }
 
 fn host_drain(h: &Value) -> Option<&'static str> {
-    match h["drain"]["outcome"].as_str() {
-        Some("stopped") => Some("stopped"),
-        Some("not-stopped") => Some("not-stopped"),
-        _ if h["bridge"]["draining_since"].is_string() => Some("draining"),
-        _ if h["bridge"]["upgrading"] == true => Some("upgrading"),
-        _ => None,
+    let boot = h["boot"].as_str();
+    if let Some(drain) = h["drain"].as_object() {
+        let drain_boot = drain.get("boot").and_then(Value::as_str);
+        let same_boot = match (boot, drain_boot) {
+            (Some(b), Some(db)) => b == db,
+            _ => true,
+        };
+        if same_boot {
+            match drain.get("outcome").and_then(Value::as_str) {
+                Some("stopped") => return Some("stopped"),
+                Some("not-stopped") => return Some("not-stopped"),
+                _ => {}
+            }
+        } else if h["bridge"]["upgrading"] == true {
+            return Some("upgrading");
+        } else {
+            return None;
+        }
     }
+    if let Some(since) = h["bridge"]["draining_since"].as_str()
+        && boot.is_none_or(|b| since >= b)
+    {
+        return Some("draining");
+    }
+    if h["bridge"]["upgrading"] == true {
+        return Some("upgrading");
+    }
+    None
+}
+
+fn seat_is_live(seat: &Value) -> bool {
+    !matches!(seat["state"].as_str(), Some("cleared" | "released"))
 }
 
 fn seat_is_active(seat: &Value) -> bool {
@@ -1024,7 +975,7 @@ fn count_host_seats(host: &Value, seats: &[(String, Value)]) -> (usize, usize) {
     let mut total = 0_usize;
     let mut active = 0_usize;
     for (_, seat) in seats {
-        if seat["host"].as_str() == Some(host_name) {
+        if seat["host"].as_str() == Some(host_name) && seat_is_live(seat) {
             total += 1;
             if seat_is_active(seat) {
                 active += 1;
@@ -1043,11 +994,14 @@ fn count_host_seats(host: &Value, seats: &[(String, Value)]) -> (usize, usize) {
 /// Read `doc.state.host.*` (or single `doc.state.host.<host>` when `--host` is given).
 async fn status_hosts(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
     let filter = HostsFilter::read(args)?;
-    let (hosts, errors) = read_hosts(hub, filter.host.as_deref()).await?;
+    let (hosts, mut errors) = read_hosts(hub, filter.host.as_deref()).await?;
     let seats = if hosts.is_empty() {
         Vec::new()
     } else {
-        read_seats(hub).await?.0
+        let (seats, seat_errors) = read_seats(hub).await?;
+        errors.extend(seat_errors);
+        errors.sort_by(|a, b| a.key.cmp(&b.key));
+        seats
     };
     let mut lines = String::from("HOST POWER DRAIN SEATS MEMCAP FREE UPDATED\n");
     let mut host_rows = Vec::with_capacity(hosts.len());
@@ -1057,11 +1011,20 @@ async fn status_hosts(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
         let drain = host_drain(&host);
         let upgrading = host["bridge"]["upgrading"] == true;
         let memcap = host["memcap_gb"].as_u64();
-        let free = host["work_root_free_gb"].as_u64();
+        let free_unmeasured = host["free_measured"] == false;
+        let free = if free_unmeasured {
+            None
+        } else {
+            host["work_root_free_gb"].as_u64()
+        };
         let updated = host["updated_at"].as_str().map(str::to_owned);
 
         let memcap_text = memcap.map_or_else(|| "-".to_owned(), |n| format!("{n}G"));
-        let free_text = free.map_or_else(|| "-".to_owned(), |n| format!("{n}G"));
+        let free_text = if free_unmeasured {
+            "unknown".to_owned()
+        } else {
+            free.map_or_else(|| "-".to_owned(), |n| format!("{n}G"))
+        };
         let updated_text = updated
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -1140,8 +1103,12 @@ fn seat_turn_text(seat: &Value) -> String {
 }
 
 fn seat_wait_text(seat: &Value) -> String {
+    let mut parts = Vec::new();
+    let mut wait_is_hold = false;
     if let Some(waits) = seat.get("waits").filter(|v| v.is_object()) {
-        let mut out = single_line(text(&waits["on"]), 32);
+        let on = text(&waits["on"]);
+        wait_is_hold = on == "hold";
+        let mut out = single_line(on, 32);
         if let Some(res) = waits["result"].as_str().filter(|s| !s.is_empty()) {
             out.push(':');
             out.push_str(&single_line(res, 32));
@@ -1153,16 +1120,21 @@ fn seat_wait_text(seat: &Value) -> String {
         if let Some(msg) = extra {
             let _ = write!(out, " ({})", single_line(msg, 128));
         }
-        return out;
+        parts.push(out);
     }
-    if let Some(held) = seat.get("held").filter(|v| v.is_object()) {
+    if let Some(held) = seat.get("held").filter(|v| !wait_is_hold && v.is_object()) {
         let reason = held["reason"].as_str().filter(|s| !s.is_empty());
-        return match reason {
+        let shown = match reason {
             Some(msg) => format!("hold ({})", single_line(msg, 128)),
             None => "hold".into(),
         };
+        parts.push(shown);
     }
-    "-".into()
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        parts.join("; ")
+    }
 }
 
 /// Read `doc.state.seat.*`, filtering by host and/or role.
@@ -1607,20 +1579,59 @@ mod tests {
     }
     #[test]
     fn host_and_seat_helpers_validate_and_format() {
-        let host_a = json!({"host": "host-a"});
-        let wrong = json!({"host": "host-b"});
-        let bad_power = json!({"host": "host-a", "power": "awake"});
+        let folded = json!({"id": "e1", "place": 1});
+        let host_a = json!({"host": "host-a", "folded": folded});
+        let wrong = json!({"host": "host-b", "folded": folded});
+        let bad_power = json!({"host": "host-a", "power": "awake", "folded": folded});
+        let bad_seats = json!({"host": "host-a", "seats": [{}], "folded": folded});
+        let bad_bridge = json!({
+            "host": "host-a",
+            "bridge": {"id": "b", "pid": 1, "upgrading": "yes"},
+            "folded": folded
+        });
+        let no_folded = json!({"host": "host-a"});
         assert_eq!(
             validate_host("doc.state.host.host-a", &host_a).as_deref(),
             Ok("host-a")
         );
         assert!(validate_host("doc.state.host.host-a", &json!("bad")).is_err());
+        assert!(validate_host("doc.state.host.host-a", &no_folded).is_err());
         assert!(validate_host("doc.state.host.host-a", &wrong).is_err());
         assert!(validate_host("doc.state.host.host-a", &bad_power).is_err());
-        let stopped = json!({"drain": {"outcome": "stopped"}});
-        let draining = json!({"bridge": {"draining_since": "20261218T000000Z"}});
+        assert!(validate_host("doc.state.host.host-a", &bad_seats).is_err());
+        assert!(validate_host("doc.state.host.host-a", &bad_bridge).is_err());
+
+        let stopped = json!({
+            "boot": "20261218T040000Z",
+            "drain": {"hold": 1, "boot": "20261218T040000Z", "outcome": "stopped"}
+        });
+        let stale_drain = json!({
+            "boot": "20261218T080000Z",
+            "bridge": {
+                "id": "b",
+                "pid": 1,
+                "upgrading": false,
+                "draining_since": "20261218T050000Z"
+            },
+            "drain": {"hold": 2, "boot": "20261218T040000Z", "outcome": "stopped"}
+        });
+        let rebooted = json!({
+            "boot": "20261218T090000Z",
+            "bridge": {
+                "id": "b",
+                "pid": 1,
+                "upgrading": false,
+                "draining_since": "20261218T050000Z"
+            }
+        });
+        let draining = json!({
+            "boot": "20261218T040000Z",
+            "bridge": {"draining_since": "20261218T050000Z"}
+        });
         let upgrading = json!({"bridge": {"upgrading": true}});
         assert_eq!(host_drain(&stopped), Some("stopped"));
+        assert_eq!(host_drain(&stale_drain), None);
+        assert_eq!(host_drain(&rebooted), None);
         assert_eq!(host_drain(&draining), Some("draining"));
         assert_eq!(host_drain(&upgrading), Some("upgrading"));
         assert_eq!(host_drain(&json!({})), None);
@@ -1630,16 +1641,27 @@ mod tests {
             "role": "implementor",
             "host": "host-a",
             "runtime": "codex",
+            "family": "gpt",
             "profile": "work",
             "model": "gpt-6.1-sol",
+            "task": {"repo": "demo", "issue": 7},
+            "binding": {"number": 1, "host": "host-a", "account": "a1", "model": "gpt-6.1-sol"},
             "turn": {"started_at": "20261218T000000Z", "task": {"repo": "demo", "issue": 7}},
-            "waits": {"on": "build", "result": "running", "since": "20261218T000100Z"}
+            "waits": {"on": "build", "result": "running", "since": "20261218T000100Z"},
+            "folded": folded
         });
+        let wkey = "doc.state.seat.worker.impl.demo.7";
         assert_eq!(
-            validate_seat("doc.state.seat.worker.impl.demo.7", &worker).as_deref(),
+            validate_seat(wkey, &worker).as_deref(),
             Ok("worker.impl.demo.7")
         );
         assert!(validate_seat("doc.state.seat.other", &worker).is_err());
+        let mut wrong_role = worker.clone();
+        wrong_role["role"] = json!("reviewer");
+        assert!(validate_seat(wkey, &wrong_role).is_err());
+        let mut empty_turn = worker.clone();
+        empty_turn["turn"] = json!({});
+        assert!(validate_seat(wkey, &empty_turn).is_err());
         assert_eq!(seat_runtime_model(&worker), "codex@work/gpt-6.1-sol");
         assert_eq!(seat_turn_text(&worker), "demo#7");
         assert_eq!(seat_wait_text(&worker), "build:running");
@@ -1647,6 +1669,19 @@ mod tests {
         assert_eq!(seat_turn_text(&json!({"turn": {}})), "inbox");
         let held = json!({"held": {"reason": "cutover\nnow"}});
         assert_eq!(seat_wait_text(&held), "hold (cutover\\nnow)");
+        let same_hold = json!({
+            "waits": {"on": "hold", "detail": "cutover"},
+            "held": {"reason": "cutover"}
+        });
+        assert_eq!(seat_wait_text(&same_hold), "hold (cutover)");
+        let retry_and_hold = json!({
+            "waits": {"on": "build", "result": "not-run", "reason": "no builder"},
+            "held": {"reason": "kernel update"}
+        });
+        assert_eq!(
+            seat_wait_text(&retry_and_hold),
+            "build:not-run (no builder); hold (kernel update)"
+        );
     }
     #[test]
     fn duration_and_day_helpers_validate_and_format() {
