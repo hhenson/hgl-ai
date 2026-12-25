@@ -778,7 +778,10 @@ async fn publish(
     let full = repo.full(name);
     let saved = match read_doc(hub, &key, attempt).await? {
         Some(doc) => {
-            let intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
+            let mut intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
+            for refusal in intent.reasons.values_mut() {
+                refusal.mask();
+            }
             // The reply to its creation can have been lost.
             if intent.unsent {
                 ingress.claims.remove(&key);
@@ -801,7 +804,6 @@ async fn publish(
                     Refusal::new(Cause::Forge, why.into())
                 };
                 let why = intent.reasons.get(&work.id).cloned();
-                let why = why.map(Refusal::redacted);
                 return Err(Stop::Refused(why.unwrap_or_else(unknown)));
             }
             if intent.branch != work.branch {

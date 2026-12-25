@@ -65,8 +65,13 @@ impl Refusal {
     /// Mask a refusal loaded from an earlier record before returning,
     /// persisting or publishing it.
     pub(super) fn redacted(mut self) -> Self {
-        self.line = clean(&self.line);
+        self.mask();
         self
+    }
+
+    /// Mask this refusal in place.
+    pub(super) fn mask(&mut self) {
+        self.line = clean(&self.line);
     }
 
     pub(super) fn to(mut self, to: To) -> Self {

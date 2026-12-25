@@ -322,5 +322,17 @@ async fn pre_upgrade_unredacted_refusals_are_masked_on_retry() {
         let detail = &ready::checks(&ingress, hub).await.pop().unwrap().detail;
         assert!(detail.contains("[redacted]"), "{case}: {detail}");
         assert!(!detail.contains(leaked), "{case}: {detail}");
+
+        if case == "intent reason" {
+            // A fresh Ready for the same task must not persist the old credential back.
+            let fresh = ready(&ingress, "fresh-after-legacy", 12, BRANCH, "host-a");
+            assert_eq!(ready::handle(&ingress, hub, &fresh).await, Handled::Done);
+            assert_eq!(state.lock().unwrap().posts, 1);
+            let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+            let binding = hub.doc_get(&key).await.unwrap().unwrap().value;
+            let kept = binding["reasons"][id]["line"].as_str().unwrap();
+            assert!(kept.contains("[redacted]"), "{kept}");
+            assert!(!binding.to_string().contains(leaked), "{binding}");
+        }
     }
 }
