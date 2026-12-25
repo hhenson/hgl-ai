@@ -843,9 +843,10 @@ impl<'a> Draw<'a> {
         self.read_events().await?;
         if reads {
             // Its binding is void, so no bridge would end it, and a bind waits for its end.
+            // This bridge has the seat's lock, so it states the start too.
             let rules = self.bus.hub.doc_get(RULES).await?;
             let rules = rules.map_or(Value::Null, |rules| rules.value);
-            match work::cut(self.bus, &with, &rules).await {
+            match work::cut(self.bus, &with, &rules, true).await {
                 Err(error) if outage::away(&error) => return Err(error),
                 // It never ran, and its note starts another.
                 Ok(Some(work::Cut::Not)) => {
