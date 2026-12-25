@@ -638,7 +638,9 @@ async fn colliding_redacted_models_and_malformed_doc_errors_are_safe() {
         )
         .await
         .unwrap();
-    let err = accounts::show(&reader, &Asked::default()).await.unwrap_err();
+    let err = accounts::show(&reader, &Asked::default())
+        .await
+        .unwrap_err();
     let msg = err.to_string();
     assert!(!msg.contains(&secret), "{msg}");
     assert!(!msg.contains('\x1b'), "{msg}");
