@@ -1167,7 +1167,13 @@ fn run_usage_health(host_file: &Path, args: &[&str], stdin: &str) -> (i32, Strin
     let mut argv = vec!["--host-file".to_owned(), host_str];
     argv.extend(args.iter().map(|s| (*s).to_owned()));
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = kit_cmd::run(&program::Usage, &argv, &mut stdin.as_bytes(), &mut out, &mut err);
+    let code = kit_cmd::run(
+        &program::Usage,
+        &argv,
+        &mut stdin.as_bytes(),
+        &mut out,
+        &mut err,
+    );
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -1203,7 +1209,10 @@ fn usage_health_reports_healthy_config_plain_and_json() {
     assert!(lines[3].starts_with("ok   schemas: "), "{out_a}");
 
     let mut json_outputs = Vec::new();
-    for args in [&["health", "--json"][..], &["usage", "health", "--json"][..]] {
+    for args in [
+        &["health", "--json"][..],
+        &["usage", "health", "--json"][..],
+    ] {
         let (code, out, err) = run_usage_health(&host, args, "");
         assert_eq!((code, err.as_str()), (0, ""), "{args:?}: {out}");
         let v: Value = serde_json::from_str(&out).unwrap();
@@ -1219,7 +1228,11 @@ fn usage_health_reports_healthy_config_plain_and_json() {
     assert_eq!(json_outputs[0], json_outputs[1]);
 
     // Default seat_days and boundary values 1 and 366 all pass.
-    let cases = [("", 92usize), ("seat_days = 1\n", 1), ("seat_days = 366\n", 366)];
+    let cases = [
+        ("", 92usize),
+        ("seat_days = 1\n", 1),
+        ("seat_days = 366\n", 366),
+    ];
     for (setting, expected) in cases {
         fs::write(
             &host,
@@ -1254,7 +1267,10 @@ fn usage_health_detects_bad_settings_seat_days_credential_and_usage_errors() {
             ),
         )
         .unwrap();
-        for args in [&["health", "--json"][..], &["usage", "health", "--json"][..]] {
+        for args in [
+            &["health", "--json"][..],
+            &["usage", "health", "--json"][..],
+        ] {
             let (code, out, err) = run_usage_health(&host, args, "");
             assert_eq!(code, EXIT_FAIL, "{bad_days} {args:?}: {out}");
             assert!(err.contains("a check failed"), "{err}");
@@ -1287,7 +1303,10 @@ fn usage_health_detects_bad_settings_seat_days_credential_and_usage_errors() {
         ),
     )
     .unwrap();
-    for args in [&["health", "--json"][..], &["usage", "health", "--json"][..]] {
+    for args in [
+        &["health", "--json"][..],
+        &["usage", "health", "--json"][..],
+    ] {
         let (code, out, _) = run_usage_health(&host, args, "");
         assert_eq!(code, EXIT_FAIL, "{args:?}: {out}");
         let v: Value = serde_json::from_str(&out).unwrap();
@@ -1311,7 +1330,12 @@ fn usage_health_detects_bad_settings_seat_days_credential_and_usage_errors() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["checks"][1]["name"], "credential");
     assert_eq!(v["checks"][1]["level"], "fail");
-    assert!(v["checks"][1]["detail"].as_str().unwrap().contains("not a regular file"));
+    assert!(
+        v["checks"][1]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not a regular file")
+    );
 
     // Missing host file and missing [usage.hub] fail settings while still reporting schemas.
     let missing_host = dir.path().join("absent.toml");
@@ -1363,6 +1387,9 @@ fn usage_health_detects_bad_settings_seat_days_credential_and_usage_errors() {
         assert_eq!(code, EXIT_USAGE, "{raw:?}");
         assert!(out_buf.is_empty(), "{raw:?}");
         let err = String::from_utf8(err_buf).unwrap();
-        assert!(err.contains("usage: hgl-ai usage health [--json]"), "{raw:?}: {err}");
+        assert!(
+            err.contains("usage: hgl-ai usage health [--json]"),
+            "{raw:?}: {err}"
+        );
     }
 }

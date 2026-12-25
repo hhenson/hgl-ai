@@ -124,7 +124,11 @@ fn check_settings(ctx: &Ctx) -> (Check, Option<settings::HubSettings>) {
 
 fn check_credential(hub: &settings::HubSettings) -> Check {
     if hub.credential.trim().is_empty() {
-        return Check::fail("credential", "[usage.hub] credential is empty", CREDENTIAL_FIX);
+        return Check::fail(
+            "credential",
+            "[usage.hub] credential is empty",
+            CREDENTIAL_FIX,
+        );
     }
     let path = match hub.credential_path() {
         Ok(path) => path,

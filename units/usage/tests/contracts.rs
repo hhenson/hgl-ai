@@ -289,7 +289,10 @@ fn usage_health_json_matches_health_v1_schema() {
         (code, String::from_utf8(out).unwrap())
     };
 
-    for args in [&["health", "--json"][..], &["usage", "health", "--json"][..]] {
+    for args in [
+        &["health", "--json"][..],
+        &["usage", "health", "--json"][..],
+    ] {
         let (code, out) = call(args);
         assert_eq!(code, 0, "{args:?}: {out}");
         let val: Value = serde_json::from_str(&out).unwrap();
@@ -307,7 +310,10 @@ fn usage_health_json_matches_health_v1_schema() {
         ),
     )
     .unwrap();
-    for args in [&["health", "--json"][..], &["usage", "health", "--json"][..]] {
+    for args in [
+        &["health", "--json"][..],
+        &["usage", "health", "--json"][..],
+    ] {
         let (code, out) = call(args);
         assert_eq!(code, EXIT_FAIL, "{args:?}: {out}");
         let val: Value = serde_json::from_str(&out).unwrap();
