@@ -796,20 +796,41 @@ mod tests {
             assert_eq!(ready.pinned, Some(auth::UNIFIED), "{state}");
             verify_login(&cfg, &dir, Some("1.6.1"), ready.pinned).expect(state);
         }
-        // One that is gone, with its link still there and then without it.
-        fs::remove_file(&sidecar).unwrap();
-        for unlinked in [false, true] {
-            if unlinked {
-                fs::remove_file(&link).unwrap();
+        // One that is gone when cap starts gets no grant, and Seatbelt then denies
+        // its metadata. A closed directory does the same here, for the token too.
+        for state in ["denied", "gone", "unlinked"] {
+            match state {
+                "denied" => {
+                    fs::set_permissions(&native, fs::Permissions::from_mode(0o000)).unwrap();
+                    let e = sidecar.symlink_metadata().unwrap_err();
+                    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+                "gone" => fs::remove_file(&sidecar).unwrap(),
+                _ => fs::remove_file(&link).unwrap(),
             }
             let refused = check_with_policy(&cfg, &args, true, no_probe).await.err();
-            assert!(refused.unwrap().contains("refresh with where"));
             let turn = verify_login(&cfg, &dir, Some("1.6.1"), Some(auth::UNIFIED));
-            assert!(turn.is_err());
+            fs::set_permissions(&native, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(refused.unwrap().contains("refresh with where"), "{state}");
+            assert!(turn.is_err(), "{state}");
         }
-        // Where links none that is not there, and a foreign link is refused.
+        // Where never links the unified token without it, and leaves the binding.
+        let token = dir.join(auth::NATIVE).join(auth::UNIFIED);
+        for linked in [true, false] {
+            if !linked {
+                fs::remove_file(&token).unwrap();
+            }
+            let e = session::link_login(&cfg.home, &dir, Some(auth::UNIFIED)).unwrap_err();
+            assert!(e.to_string().contains("session file is gone"), "{e}");
+            assert_eq!(token.is_symlink(), linked);
+            assert!(!link.is_symlink());
+        }
+        // With it both are linked again. A foreign link is refused.
+        private(b"session");
         session::link_login(&cfg.home, &dir, Some(auth::UNIFIED)).unwrap();
-        assert!(!link.is_symlink());
+        assert!(token.is_symlink() && link.is_symlink());
+        assert!(check_with_policy(&cfg, &args, true, no_probe).await.is_ok());
+        fs::remove_file(&link).unwrap();
         symlink(&file, &link).unwrap();
         assert!(
             check_with_policy(&cfg, &args, true, no_probe)

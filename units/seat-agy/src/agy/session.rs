@@ -517,17 +517,15 @@ pub(super) fn prepared_login(native: &Path, dir: &Path) -> io::Result<Option<&'s
     };
     let unified = link(auth::UNIFIED)?;
     let legacy = link(auth::LEGACY)?;
-    // The CLI uses the unified token only beside the session file. Cap may not
-    // grant that file, and nobody reads it, so its link is enough (#2806)
-    // unless the file is known to be gone.
+    // The CLI uses the unified token only beside the session file. Nobody reads
+    // that file, so its mode and size do not matter (#2806). Cap grants its
+    // metadata if it is there at the launch. Otherwise Seatbelt denies them, so
+    // any error here means that the CLI does not see the file either.
     let sidecar = link(auth::SIDECAR)?;
-    let gone = |file: &Path| {
-        file.symlink_metadata()
-            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-    };
+    let there = |file: &Path| file.symlink_metadata().is_ok();
     let (name, source) = match (unified, legacy, sidecar) {
         (None, None, None) => return Ok(None),
-        (Some(file), None, Some(session)) if !gone(&session) => (auth::UNIFIED, file),
+        (Some(file), None, Some(session)) if there(&session) => (auth::UNIFIED, file),
         (Some(_), None, _) => {
             return Err(io::Error::other(
                 "binding login changed, refresh with where",
@@ -560,13 +558,23 @@ pub fn link_login(home: &Path, dir: &Path, token: Option<&str>) -> io::Result<()
 fn relink(native: &Path, target: Option<&OwnedFd>, token: Option<&str>) -> io::Result<()> {
     use rustix::fs::{AtFlags, symlinkat, unlinkat};
     let alias = token == Some(auth::LEGACY) && auth::migration_alias(native);
+    let session = token == Some(auth::UNIFIED);
+    // Before any link changes: the unified token alone is no login of the CLI.
+    if session
+        && !native
+            .join(auth::SIDECAR)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    {
+        return Err(io::Error::other(
+            "the login's session file is gone, try again",
+        ));
+    }
     for name in auth::AGY_TOKEN_FILES.into_iter().chain([auth::SIDECAR]) {
         let src = native.join(name);
         let wanted = Some(name) == token
             || (name == auth::UNIFIED && alias)
-            || (name == auth::SIDECAR
-                && token == Some(auth::UNIFIED)
-                && src.symlink_metadata().is_ok_and(|m| m.is_file()));
+            || (name == auth::SIDECAR && session);
         // Reproduce the migration alias locally. Only regular native files
         // ever receive absolute links (and a read grant from cap).
         let link = if alias && name == auth::LEGACY {
@@ -574,11 +582,7 @@ fn relink(native: &Path, target: Option<&OwnedFd>, token: Option<&str>) -> io::R
         } else {
             &src
         };
-        if wanted
-            && name != auth::SIDECAR
-            && link.is_absolute()
-            && !src.symlink_metadata()?.is_file()
-        {
+        if wanted && link.is_absolute() && !src.symlink_metadata()?.is_file() {
             return Err(io::Error::other("unsafe login file"));
         }
         match binding_link(target, native, name)? {
@@ -1923,8 +1927,10 @@ mod tests {
         let native = home.join(auth::NATIVE);
         private_dir(&native).unwrap();
         let token = native.join(auth::UNIFIED);
-        fs::write(&token, "native").unwrap();
-        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        for file in [&token, &native.join(auth::SIDECAR)] {
+            fs::write(file, "native").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let dir = root.path().join("binding");
         let target = dir.join(auth::NATIVE);
         private_dir(&target).unwrap();
