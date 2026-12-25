@@ -4,10 +4,13 @@
 use std::sync::Arc;
 
 use chrono::Duration;
-use hgl_ai_kit::{Draft, Hub, clock::utc_stamp, command::Ctx, hub::HubError, way::Check};
+use hgl_ai_kit::service::Status;
+use hgl_ai_kit::{
+    Answer, Draft, Hub, Reply, clock::utc_stamp, command::Ctx, hub::HubError, way::Check,
+};
 use hgl_ai_release::{
     command::{self, Cmd},
-    prepare::{Act, Asked, Started},
+    prepare::{Act, Asked, Started, Word},
     run, service, status,
     way::{self, Order},
 };
@@ -600,6 +603,318 @@ async fn the_alert_of_a_run_that_is_not_named_goes_out_once_over_a_cut() {
     }
 }
 
+// --- base: what GitHub's last tag stands for ---------------------------------------------
+
+const BASE: &str = "doc.release.base.hgraph";
+
+/// hgraph with three landings, the second and the third with one tree where there are
+/// `several`, and GitHub's tag 0.9.41 on a commit of its own: with that tree, or with one that
+/// no landing has.
+fn unknown(several: bool) -> (Bench, [String; 3]) {
+    let bench = Bench::new();
+    let world = &bench.world;
+    let at = bench.now() - Duration::days(1);
+    let lost = world.land("hgraph", "Lost (#1)", &[]);
+    let first = world.land("hgraph", "One (#2)", &[]);
+    let second = world.land("hgraph", "Two (#3)", &[]);
+    let of = if several { &second } else { &lost };
+    world.publish_sync("hgraph", "0.9.41", of, at);
+    world.forget("hgraph", &lost);
+    let third = world.land("hgraph", "Three (#4)", &[]);
+    if several {
+        world.like("hgraph", &second);
+    }
+    (bench, [first, second, third])
+}
+
+fn word<'a>(id: &'a str, seq: u64, commit: &'a str, tag: &'a str) -> Word<'a> {
+    Word {
+        id,
+        seq,
+        repo: "hgraph",
+        commit,
+        tag,
+    }
+}
+
+async fn says(bench: &Bench, word: &Word<'_>) -> Result<(), String> {
+    bench.preparer().base(word).await.unwrap()
+}
+
+async fn cannot_start(bench: &Bench) -> String {
+    let started = bench.preparer().start("hgraph", "no-1", None).await;
+    format!("{:#}", started.unwrap_err())
+}
+
+fn landings(run: &Value) -> Vec<&str> {
+    let changes = run["changes"].as_array().unwrap().iter();
+    changes.map(|c| c["commit"].as_str().unwrap()).collect()
+}
+
+/// Each of the two stalls, by the service: `status` shows the way with the reason, a wrong word
+/// is refused, the right one lets the next run start, and the record has the tag and the commit.
+#[tokio::test]
+async fn a_tag_that_says_no_landing_is_passed_by_the_operators_word() {
+    for several in [false, true] {
+        let (bench, [first, second, third]) = unknown(several);
+        let hub = Arc::new(bench.unit());
+        let _running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
+            .await
+            .unwrap();
+        let operator = bench.bus.connect("operator");
+        let show = async || {
+            let synced = status::synced(&operator, Duration::seconds(10)).await;
+            let done = status::status(&operator, &bench.list, &synced).await;
+            done.unwrap()
+        };
+        let prepare = async || {
+            let wait = Duration::minutes(5);
+            command::prepare(&operator, "hgraph", None, wait).await
+        };
+        let command = "hgl-ai release override base hgraph COMMIT 0.9.41 --reason REASON";
+        let why = prepare().await.unwrap_err().to_string();
+        assert!(why.contains(command), "{why}");
+        let shown = show().await;
+        let row = &shown.value["releases"].as_array().unwrap()[..];
+        let row = row.iter().find(|r| r["repo"] == "hgraph").unwrap();
+        let stops = row["stops"].as_array().unwrap();
+        let stops: Vec<_> = stops.iter().filter(|s| s["step"] == "start").collect();
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!(stops[0]["command"], command);
+        let reason = stops[0]["reason"].as_str().unwrap();
+        let of = if several { "2 landings" } else { "never had" };
+        assert!(reason.contains(of), "{reason}");
+        assert!(shown.text.contains(&format!("    {command}\n")));
+
+        // As it is typed, with the operator's commit.
+        let say = async |commit: &str, tag: &str| {
+            let typed = command.replace("COMMIT", commit).replace("0.9.41", tag);
+            let typed: Vec<_> = typed.split(' ').skip(3).collect();
+            way::send(&operator, &way::parse(&typed).unwrap()).await
+        };
+        for (commit, tag, why) in [
+            ("e".repeat(40), "0.9.41", "no landing of the forge's main"),
+            (second.clone(), "0.9.40", "is 0.9.41, not 0.9.40"),
+        ] {
+            let refused = say(&commit, tag).await.unwrap_err().to_string();
+            assert!(refused.contains(why), "{refused}");
+        }
+        assert!(bench.unit().doc_get(BASE).await.unwrap().is_none());
+        let done = say(&second, "0.9.41").await.unwrap();
+        assert!(
+            done.text.contains("release prepare hgraph"),
+            "{}",
+            done.text
+        );
+        let events = bench.bus.stored().into_iter();
+        let mut events = events.filter(|m| m.subject == "evt.release.override");
+        let record = events.next_back().unwrap().decode().unwrap().body;
+        assert_eq!(
+            (&record["way"], &record["outcome"]),
+            (&json!("base"), &json!("done"))
+        );
+        let item = json!({ "repo": "hgraph", "head": second, "tag": "0.9.41" });
+        assert_eq!(record["item"], item);
+        assert!(!show().await.text.contains("stop at start"));
+
+        prepare().await.unwrap();
+        let run = bench.run("hgraph").await;
+        assert_eq!(landings(&run), [&third]);
+        assert_eq!(run["since"]["tag"], "0.9.41");
+        assert!(!landings(&run).contains(&first.as_str()));
+        // What the run counts from is fixed.
+        let refused = say(&first, "0.9.41").await.unwrap_err().to_string();
+        assert!(
+            refused.contains("`hgl-ai release withdraw hgraph`"),
+            "{refused}"
+        );
+    }
+}
+
+/// The tick meets it too, and the next look by the list does not hide it while it is there.
+#[tokio::test]
+async fn a_tag_that_says_no_landing_stays_in_health_until_it_does() {
+    let (bench, [_, second, _]) = unknown(true);
+    bench.clock.advance(Duration::days(30));
+    let unit = bench.preparer();
+    let fix = || {
+        let checks = unit.checks().into_iter();
+        let mut of = checks.filter(|c| c.name == "start-hgraph");
+        let fix = of.next().map(|c| c.fix.unwrap());
+        assert!(of.next().is_none());
+        fix
+    };
+    assert!(!unit.start_due("tick-1").await.is_empty());
+    assert!(fix().unwrap().contains("override base hgraph"));
+    // Another trouble does not say that this one is past.
+    bench.world.down(Some("no route"));
+    unit.start_due("tick-2").await;
+    assert!(fix().unwrap().contains("override base hgraph"));
+    bench.world.down(None);
+    let said = unit.base(&word("say-1", 1, &second, "0.9.41")).await;
+    assert_eq!(said.unwrap(), Ok(()));
+    assert_eq!(fix(), None);
+    unit.start_due("tick-3").await;
+    assert_eq!(bench.run("hgraph").await["id"], "tick-3");
+}
+
+/// It counts for the tag and the commit that it was on, and not where the tag says it itself.
+#[tokio::test]
+async fn the_operators_word_counts_for_that_tag_alone() {
+    let (bench, [first, second, third]) = unknown(false);
+    assert_eq!(
+        says(&bench, &word("say-1", 1, &second, "0.9.41")).await,
+        Ok(())
+    );
+    let at = bench.now();
+    // The next tag is on a commit that the forge never had either.
+    let lost = bench.world.land("hgraph", "Lost (#5)", &[]);
+    bench.world.publish_sync("hgraph", "0.9.42", &lost, at);
+    bench.world.forget("hgraph", &lost);
+    let why = cannot_start(&bench).await;
+    assert!(why.contains("base hgraph COMMIT 0.9.42"), "{why}");
+    let old = says(&bench, &word("say-2", 2, &second, "0.9.41")).await;
+    assert!(old.unwrap_err().contains("is 0.9.42, not 0.9.41"));
+    // One that is a landing's needs no word, and takes none.
+    bench.world.publish("hgraph", "0.9.43", &first, at);
+    let own = says(&bench, &word("say-3", 3, &third, "0.9.43")).await;
+    let own = own.unwrap_err();
+    assert!(
+        own.contains(&format!("stands for the landing {first}")),
+        "{own}"
+    );
+    let run = bench.prepare("hgraph", "ask-1").await;
+    assert_eq!(landings(&run), [&second, &third]);
+}
+
+/// The tag was put on another commit: what was said of the first is not said of that.
+#[tokio::test]
+async fn a_word_on_a_tag_that_was_moved_counts_no_more() {
+    let (bench, [first, second, _]) = unknown(false);
+    assert_eq!(
+        says(&bench, &word("say-1", 1, &second, "0.9.41")).await,
+        Ok(())
+    );
+    let doc = bench.unit().doc_get(BASE).await.unwrap().unwrap();
+    let mut value = doc.value;
+    assert_eq!(value["said"][0]["on"], "f".repeat(40));
+    value["said"][0]["on"] = json!("d".repeat(40));
+    spoil(&bench, BASE, value).await;
+    assert!(cannot_start(&bench).await.contains("never had"));
+    assert_eq!(
+        says(&bench, &word("say-2", 2, &first, "0.9.41")).await,
+        Ok(())
+    );
+    let run = bench.prepare("hgraph", "ask-1").await;
+    assert_eq!(landings(&run).len(), 2);
+}
+
+/// A word can be put right before a run starts. An earlier request that comes again, done or
+/// not, changes nothing of the later one.
+#[tokio::test]
+async fn the_last_word_on_a_tag_is_in_force() {
+    let (bench, [first, second, third]) = unknown(true);
+    assert_eq!(
+        says(&bench, &word("say-2", 2, &third, "0.9.41")).await,
+        Ok(())
+    );
+    assert!(
+        bench
+            .refused("hgraph", None)
+            .await
+            .contains("nothing is new")
+    );
+    assert_eq!(
+        says(&bench, &word("say-3", 3, &second, "0.9.41")).await,
+        Ok(())
+    );
+    let before = bench.unit().doc_get(BASE).await.unwrap().unwrap().value;
+    assert_eq!(
+        says(&bench, &word("say-2", 2, &third, "0.9.41")).await,
+        Ok(())
+    );
+    let early = says(&bench, &word("say-1", 1, &first, "0.9.41")).await;
+    assert!(early.unwrap_err().contains("a later request, say-3"));
+    let after = bench.unit().doc_get(BASE).await.unwrap().unwrap().value;
+    assert_eq!(after, before);
+    assert_eq!(landings(&bench.prepare("hgraph", "ask-1").await), [&third]);
+}
+
+/// The document cannot be read: the tag stalls the start as before, and the way is the same.
+#[tokio::test]
+async fn a_word_that_cannot_be_read_is_said_anew() {
+    let (bench, [_, second, third]) = unknown(true);
+    assert_eq!(
+        says(&bench, &word("say-1", 1, &second, "0.9.41")).await,
+        Ok(())
+    );
+    spoil(&bench, BASE, json!({ "said": 7 })).await;
+    assert!(cannot_start(&bench).await.contains("override base hgraph"));
+    assert_eq!(
+        says(&bench, &word("say-2", 2, &second, "0.9.41")).await,
+        Ok(())
+    );
+    assert_eq!(landings(&bench.prepare("hgraph", "ask-1").await), [&third]);
+}
+
+/// The hub goes away at each write of the request, the kit's too. The service starts anew where
+/// that ended it, and the request is done once, with one record and one event.
+#[tokio::test]
+async fn a_word_that_is_cut_off_at_any_write_is_taken_once() {
+    let claim = "doc.release.override-claim.say-1";
+    let record = "doc.release.override.say-1";
+    for (name, after) in [
+        (claim, 0),
+        (BASE, 0),
+        (record, 0),
+        ("evt.release.override", 0),
+        (claim, 1),
+    ] {
+        let (bench, [_, second, third]) = unknown(true);
+        bench.bus.cut(name, after);
+        let operator = bench.bus.connect("operator");
+        let body = json!({
+            "way": "base", "reason": "by the test",
+            "item": { "repo": "hgraph", "head": second, "tag": "0.9.41" },
+        });
+        let until = bench.now() + Duration::hours(1);
+        let ask = Draft::new("req.release.override", body).v(way::VERSION);
+        let asked = operator.request(ask.id("say-1"), until);
+        let serve = async {
+            let mut starts = 0;
+            loop {
+                starts += 1;
+                let hub = Arc::new(bench.unit());
+                let unit = (bench.preparer(), bench.syncer(), bench.installed());
+                let mut running = service::start(hub, unit.0, unit.1, unit.2).await.unwrap();
+                let past = |s: &Status| !s.answered.is_empty() || !s.deferred.is_empty();
+                let status = running.wait(past).await;
+                if status.answered.is_empty() && !status.deferred.is_empty() {
+                    bench.clock.advance(Duration::seconds(30));
+                    running.wait(|s| !s.answered.is_empty()).await;
+                }
+                if !running.status().answered.is_empty() {
+                    return (running, starts);
+                }
+            }
+        };
+        let (answer, (_running, starts)) = tokio::join!(asked, serve);
+        let Answer::Reply(m) = answer.unwrap() else {
+            panic!("no answer: {name} {after}")
+        };
+        let (_, reply) = Reply::of(&m.body).unwrap();
+        assert_eq!(reply.state, hgl_ai_kit::way::State::Done, "{name} {after}");
+        assert_eq!(starts, if name == BASE { 1 } else { 2 }, "{name} {after}");
+        let writes = bench.bus.writes();
+        let of = |name: &str| writes.iter().filter(|w| w.name == name).count();
+        assert_eq!((of(BASE), of(record)), (1, 1), "{name} {after}");
+        let events = bench.bus.stored().into_iter();
+        let events = events.filter(|m| m.subject == "evt.release.override");
+        assert_eq!(events.count(), 1, "{name} {after}");
+        assert_eq!(landings(&bench.prepare("hgraph", "ask-1").await), [&third]);
+    }
+}
+
 // --- What no run's document says ------------------------------------------------------------
 
 /// Why no run could be started is in `status` with its command, and so is a run that the
@@ -835,6 +1150,35 @@ fn the_words_of_the_ways() {
         wait: Duration::minutes(1),
     };
     assert_eq!(skip.unwrap(), Cmd::Override(order));
+    let head = "89abcdef".repeat(5);
+    let base = parse(&format!(
+        "override base hgraph {head} v0.9.41 --reason late"
+    ));
+    let order = Order {
+        body: json!({
+            "way": "base", "reason": "late",
+            "item": { "repo": "hgraph", "head": head, "tag": "v0.9.41" },
+        }),
+        id: None,
+        wait: Duration::minutes(15),
+    };
+    assert_eq!(base.unwrap(), Cmd::Override(order));
+    for (bad, why) in [
+        ("hgraph --reason late", "needs a repository"),
+        (&*format!("a/b {head} v1 --reason late"), "not a repository"),
+        ("hgraph 89abcdef v1 --reason late", "not a full commit"),
+        (
+            &*format!("hgraph {head} --reason late"),
+            "a commit and a tag",
+        ),
+        (&*format!("hgraph {head} v1..^ --reason late"), "not a tag"),
+        (&*format!("hgraph {head} v1"), "needs --reason"),
+    ] {
+        let refused = parse(&format!("override base {bad}"))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
     let later = parse("override publish hgraph 0123 --reason late");
     assert!(later.unwrap_err().to_string().contains("hgl-ai#4357"));
     for bad in [
