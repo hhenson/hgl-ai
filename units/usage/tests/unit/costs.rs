@@ -1426,7 +1426,10 @@ async fn concurrent_displaced_run_reconciles_against_latest_task_revision() {
 
     // r1 arrives, displaces r2, and completes.
     let svc2 = UsageService::default();
-    assert!(matches!(svc2.handle(&b.ctx, &m1).await, Handled::Refused(_)));
+    assert!(matches!(
+        svc2.handle(&b.ctx, &m1).await,
+        Handled::Refused(_)
+    ));
 
     // Resuming r2 must recheck the task revision and leave PR 41 without task 12.
     gate.open();
