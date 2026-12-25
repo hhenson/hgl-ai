@@ -45,7 +45,7 @@ fn the_commands_play_their_examples() {
     let data = Data::new();
     let report = contract::command(&data.roots(), &data.unit_toml(), &hgl_ai_checks::Checks);
     report.assert_clean();
-    for command in ["change", "contracts", "units", "literals"] {
+    for command in ["change", "contracts", "units", "literals", "layers"] {
         let name = format!("cmd.checks.{command}.v1");
         assert!(
             report.played.iter().any(|p| p.contains(&name)),
@@ -61,7 +61,7 @@ fn the_arguments_may_be_any_path() {
     let data = Data::new();
     let roots = data.roots();
     let mut schemas = Schemas::new(&roots);
-    for command in ["change", "contracts", "units", "literals"] {
+    for command in ["change", "contracts", "units", "literals", "layers"] {
         let file = roots[1].join(format!("cmd.checks.{command}.v1.schema.json"));
         for root in ["/srv/checkout", ".", "../repo", "~/work/repo", "a b"] {
             let run = json!({"args": [command, "--root", root], "exit": 0});
@@ -103,6 +103,11 @@ fn release_tests_run_every_test_target() {
         (
             "git_literals",
             "tests/git_literals",
+            &["tool:git", "step:contracts"],
+        ),
+        (
+            "git_layers",
+            "tests/git_layers",
             &["tool:git", "step:contracts"],
         ),
         ("gate", "tests/gate", &["tool:git", "step:contracts"]),

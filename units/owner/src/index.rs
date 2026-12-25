@@ -15,8 +15,8 @@ use std::{
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Check, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
-    SendReceipt, Time, hub,
+    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, HubError, Message, Place,
+    Revision, Seat, SendReceipt, Time, hub,
 };
 use serde_json::{Value, json};
 
@@ -413,6 +413,19 @@ impl Hub for Noted<'_> {
 
     async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
         self.hub.fetch(id).await
+    }
+
+    async fn events_tail(&self) -> hub::Result<Place> {
+        self.hub.events_tail().await
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> hub::Result<EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {

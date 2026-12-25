@@ -512,15 +512,19 @@ impl Gate<'_> {
         };
         // On line 1: the coordinator asks for the read itself, and would take
         // another line for a missing review or sign-off.
-        let read = match self.unit {
-            plan::CONTRACTS => {
+        let contract = self.unit == plan::CONTRACTS;
+        let needed = match contract {
+            true => Ok(true),
+            false => Box::pin(read_needed(remote, target, staged, &file)).await,
+        };
+        let read = match st.take(1, needed) {
+            Some(true) => {
                 // By the rules read above, at each check: they can name another
                 // designer while the gate runs.
                 let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
                 let read = revocations(&file).and_then(|listed| {
-                    contract_read::check(target, &originals, present, designer, |who, seq| {
-                        (self.revoked)(who, seq) || listed(who, seq)
-                    })
+                    let revoked = |who: &str, seq| (self.revoked)(who, seq) || listed(who, seq);
+                    contract_read::check(target, &originals, present, designer, contract, revoked)
                 });
                 st.take(1, read)
             }
@@ -899,6 +903,22 @@ pub(crate) fn platforms(file: &Value, repo: &str, unit: &str) -> Result<Vec<Stri
     }
     ensure!(!platforms.is_empty(), "incomplete platform plan");
     Ok(platforms)
+}
+
+/// Whether the merge touches a path of the owner's `read_paths`, by the settings
+/// of this check.
+async fn read_needed(
+    remote: &Remotes,
+    target: Target<'_>,
+    staged: &Staged,
+    file: &Value,
+) -> Result<bool> {
+    let listed = crate::tier::read_paths(file, target.repo)?;
+    if listed.is_empty() {
+        return Ok(false);
+    }
+    let paths = remote.landing_paths(target, &staged.merge).await?;
+    Ok(crate::tier::touches(&paths, &listed))
 }
 
 /// Restatements have their own build/run IDs. Re-enveloping a previous

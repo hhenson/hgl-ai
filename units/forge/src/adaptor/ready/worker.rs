@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 const SEATS: &str = "doc.bridge.seat.";
 
-/// What is read of `doc.bridge.seat.v2`.
+/// What is read of `doc.bridge.seat.v3`.
 #[derive(Deserialize)]
 struct Record {
     seat: Seat,

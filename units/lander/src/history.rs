@@ -64,8 +64,8 @@ const FACTS: [&str; 11] = [
     "evt.tester.verdict",
 ];
 const NOT_RUN: &str = "evt.tester.not_run";
-/// The designer's word on a contract, and the requests for it and for the
-/// reviews. Only a change of the contracts rests on them.
+/// The designer's word on a change, and the requests for it and for the
+/// reviews. Only a change that needs the designer's read rests on them.
 const READS: [&str; 3] = ["evt.roles.done", "evt.roles.blocked", DECISION];
 const DECISION: &str = "evt.coordinator.decision";
 /// The rule of the request for the designer's read. That and each request for a
@@ -73,10 +73,10 @@ const DECISION: &str = "evt.coordinator.decision";
 /// says, and would wake it for nothing.
 pub(crate) const READ_RULE: &str = "contract-read";
 
-/// The kinds that a landing rests on, each a subject of EVT. `contracts`: it
-/// changes them.
-pub(crate) fn kinds(contracts: bool) -> impl Iterator<Item = &'static str> {
-    let reads = READS.into_iter().filter(move |_| contracts);
+/// The kinds that a landing rests on, each a subject of EVT. `read`: it
+/// needs the designer's read.
+pub(crate) fn kinds(read: bool) -> impl Iterator<Item = &'static str> {
+    let reads = READS.into_iter().filter(move |_| read);
     FACTS.into_iter().chain([NOT_RUN]).chain(reads)
 }
 

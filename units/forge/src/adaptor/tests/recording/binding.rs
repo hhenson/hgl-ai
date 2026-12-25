@@ -58,7 +58,7 @@ impl Task {
     /// The path as the first task has it.
     fn path(self, path: &str) -> String {
         let Self { issue, branch, pr } = self;
-        if (issue, pr) == (12, 40) {
+        if (issue, branch, pr) == (12, BRANCH, 40) {
             return path.to_owned();
         }
         for (own, first) in [

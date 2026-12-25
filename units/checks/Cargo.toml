@@ -56,6 +56,11 @@ path = "tests/git_literals.rs"
 required-features = ["integration"]
 
 [[test]]
+name = "git_layers"
+path = "tests/git_layers.rs"
+required-features = ["integration"]
+
+[[test]]
 name = "gate"
 path = "tests/gate.rs"
 required-features = ["integration"]

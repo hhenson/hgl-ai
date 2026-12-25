@@ -52,6 +52,7 @@ struct Gate {
     owner_question_labels: Option<Vec<String>>,
     bar: Bar,
     signoff_paths: Vec<String>,
+    read_paths: Vec<String>,
 }
 
 // v2 Settings::gate_rules adds each repository's prefixes to the fleet
@@ -60,6 +61,19 @@ pub(crate) fn global_paths(settings: &Value, repo: &str) -> Result<Vec<String>> 
     let mut paths = Gate::read(settings, repo)?.global_paths;
     paths.extend([".github/", "Cargo.toml", "Cargo.lock"].map(String::from));
     Ok(paths)
+}
+
+/// The owner's prefixes whose change needs the designer's read, as one of the
+/// contracts does (hgl-ai#5145).
+pub(crate) fn read_paths(settings: &Value, repo: &str) -> Result<Vec<String>> {
+    Ok(Gate::read(settings, repo)?.read_paths)
+}
+
+/// Whether one of these paths starts with one of the prefixes.
+pub(crate) fn touches(files: &BTreeSet<String>, prefixes: &[String]) -> bool {
+    files
+        .iter()
+        .any(|path| prefixes.iter().any(|p| path.starts_with(p)))
 }
 
 const TIER_LABELS: [(u8, &str); 3] = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")];
@@ -112,11 +126,6 @@ impl Gate {
                 "owner-question label on PR, task or closing issue",
             ));
         }
-        let touches = |prefixes: &[String]| {
-            files
-                .iter()
-                .any(|path| prefixes.iter().any(|p| path.starts_with(p)))
-        };
         let mut risks = issue.iter().filter_map(|label| {
             let (scope, value) = label.split_once(':')?;
             scope
@@ -129,7 +138,7 @@ impl Gate {
             "invalid or conflicting task risk"
         );
         // Git can count lines but coordinator cannot. Even a small bug stays at 2.
-        let high = risk == "sensitive" || all().any(|s| s.high) || touches(tier3_paths);
+        let high = risk == "sensitive" || all().any(|s| s.high) || touches(files, tier3_paths);
         let floor = if high { 3 } else { 2 };
         let minimum = floor.max(highest_tier(issue).unwrap_or(0));
         let tier =
@@ -138,7 +147,7 @@ impl Gate {
         let bar = (self.owner_bar
             && (self.bar == Bar::Owner
                 || self.signoff_paths.is_empty()
-                || touches(&self.signoff_paths)))
+                || touches(files, &self.signoff_paths)))
         .then_some(self.bar);
         let review_receipt = bar == Some(Bar::Architect)
             || self

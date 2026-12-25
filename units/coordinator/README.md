@@ -660,6 +660,14 @@ always taken up, and `cleared` removes the record.
 
 A change to `contracts/`, in a repository with units, needs the designer's read
 before its last review, so before the only review of a one-stage path (#2693).
+So does a change with a path that starts with an entry of `read_paths`, in any
+repository (#5144). That is a list of the repository's row in the landing
+settings, `github.gate.<repo>`, compared as `signoff_paths` is and over the same
+paths. It adds to `contracts/`. Absent or empty, it asks for nothing. An empty
+entry makes the file invalid. All below holds for both, also the rule's name. The
+texts say "the change" where no contract is touched. Restart the coordinator after
+a change of the setting.
+
 It adapts `plan_item`, `review_note` and `decision_event` of
 `crates/gh/src/routing.rs` and `routing/events.rs` at `9fb8f993`. The control
 step is new. It is no reviewer kind and no receipt: it binds nobody and takes no
@@ -697,12 +705,9 @@ asked for again, once: an answer to the early one that comes later asks for no
 third. Its receipt can still take an earlier stage. The same holds for a first
 review from before the read that a change of the policy makes the last.
 
-**Not ready for a rollout.** The tests play the designer. Today's roles cannot
-complete the read: `units/roles/src/job.rs` takes a topic turn of the architect
-alone, and `units/roles/src/note_send.rs` puts no `step` on a done, and no `pr`
-outside a review. A live contract change would end in a `contract-read`
-`escalate`, and a new head would only repeat it. Roles must first run the
-designer's topic turn and send that `about`.
+The tests play the designer. The roles' part of the read is in `units/roles/README.md`
+("Contract read"). The owner writes `read_paths` only when the coordinator, the
+lander (#5145) and roles all serve it (`file.lander.landing.v1`).
 
 ### The area of a change
 

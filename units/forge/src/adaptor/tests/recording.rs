@@ -179,10 +179,10 @@ async fn contracts_for_signed_facts_and_read() {
         std::fs::remove_file(dir.path().join(file)).unwrap();
     }
     let copy = dir.path().join("copy");
-    let bound = "bridge/doc.bridge.seat.v2.examples/ok/worker-running.json";
+    let bound = "bridge/doc.bridge.seat.v3.examples/ok/worker-running.json";
     let bound = std::fs::read(dir.path().join(bound)).unwrap();
     let bound = serde_json::from_slice(&bound).unwrap();
-    let docs = Fixtures::new().doc("doc.bridge.seat.v2", "worker.impl.demo.12", bound);
+    let docs = Fixtures::new().doc("doc.bridge.seat.v3", "worker.impl.demo.12", bound);
     let docs = docs.key("doc.rules.v2", "rules");
     let roots = [dir.path().to_owned()];
     let prepare = |p: &mut hgl_ai_kit::testing::player::Player| p.fixtures = docs;

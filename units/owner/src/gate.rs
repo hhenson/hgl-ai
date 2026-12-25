@@ -1199,6 +1199,7 @@ async fn tell(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing, limits: &Lim
                 answer: false,
                 model: None,
                 proposal: Some(id.to_owned()),
+                after: None,
             };
             create(hub, &format!("{NOTE}{}", doing.id), &carried).await?;
             let mut draft = Draft::new("note.said", note.body.clone()).id(&doing.id);

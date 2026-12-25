@@ -140,7 +140,7 @@ of another way, line 8 names none. `drop` stands for
 | --- | --- | --- |
 | Evidence is missing or fails: review, sign-off, findings, gate, risk, hold label, freeze, open question, closing keyword, hygiene, a change of two units, a loss | lines 1 to 7, or `evt.lander.refused` | supply it, or `merge` |
 | The settings have no fitting row for the change | line 1 or 5 | the owner sets the row, or `merge` |
-| The designer's read of a contract change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
+| The designer's read of a change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
 | Evidence of the change cannot be read | the health checks `evidence` and `landing` | `merge` |
 | The head moved, conflicts with `main` or is on it, or the pull request is closed | `evt.lander.refused` or the override's refusal | none: ask for the new head |
 | The head holds a commit that a merge left as `main`, and `main` lacks it (#4815) | line 1, with both commits | none needed where `main` was read too early; after a rewrite of `main`, a head without that commit, or `merge` |
@@ -543,7 +543,8 @@ No ask, label or result adds to it or takes from it.
 | --- | --- | --- |
 | a unit, or `repository` | that one | |
 | `kit`, also with locks of units | `kit` and every unit | `lander.checks` |
-| `contracts` | `contracts` | `lander.checks`, and the designer's read |
+| `contracts` | `contracts` | `lander.checks`, and [the designer's read](#the-designers-read) |
+| any that touches `read_paths` | as above | the designer's read too |
 
 - **Platforms** are the `verdicts` of each target's own row, and a row that is too short
   lets nothing land. `kit` and `contracts` need `linux-x86_64` and `macos-arm64`. A unit
@@ -659,7 +660,28 @@ such a base, and the gate is not run.
   atomic push. A drop takes a new lease too: requests on a base then wait for the next look. The mark cannot do this, as the receiver takes no other ref with it.
 - **A limit:** `from_build` cannot replay a gate on such a base before the base is on `main`.
 
-**The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
+### The designer's read
+
+A change of `contracts` needs it, and so does one that touches a path of `read_paths` in the
+repository's row of the landing settings (#5145):
+
+```toml
+[github.gate.REPO]
+read_paths = ["context/core.md", "context/roles/architect.md"]
+```
+
+- An entry is a prefix, compared as those of `signoff_paths` are, with each path that the staged
+  merge changes. A rename counts by both names. An empty entry makes the file invalid.
+- It holds in every repository that this lander lands, also where `repository` is the only row.
+  It adds to `contracts` and takes nothing from it. In a [followed](#a-followed-repository)
+  repository it has no effect.
+- It is worked out at each check, from the settings read then. So a line that the owner adds
+  while a gate runs holds for that landing too.
+- **The order for the owner:** first install the coordinator, the roles and the lander that serve
+  the key, then write the line, then restart the coordinator. Under an older coordinator nobody
+  asks for the read, and the change waits. An older lander does not require it.
+
+The rules are the coordinator's of #2693 (`src/contract_read.rs`). The
 coordinator asks for it at this visit of the head: its newest `forward` decision with the
 rule `contract-read` for the PR and head names the designer and the note. Until the read
 holds, line 1 is `missing` and no gate is asked for. Each check asks all of this again:
@@ -1080,6 +1102,10 @@ of an override, a failure of each write, and another lander after each step.
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
 recipe, main moves, an inventory does not fit, the designer's read is late, and a head has
 merged a newer main than the forge first shows, by whoever moved it.
+
+`read_paths.rs` has the same read for the owner's `read_paths` in a repository whose only row is
+`repository`: with it and without it, a rename, a waived review, the architect's bar, and a line
+that is added after the gate.
 
 `ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, also under
 one that then fails, a restart between the gates, the order of the landings, which
