@@ -648,3 +648,64 @@ async fn a_restart_runs_no_turn_again_that_a_person_ended() {
     running.stop().await.unwrap();
     w.check();
 }
+
+/// A schedule can fire more often than the inbox is quiet for a beat.
+#[tokio::test(start_paused = true)]
+async fn ticks_that_come_soon_after_another_put_off_no_turn() {
+    let mut w = W::gathers(gathering()).await;
+    let running = w.start().await;
+    let one = w.lines("one").await;
+    w.wait_with(&["one"]).await;
+    w.later(1);
+    for n in 0..4 {
+        let tick = w.tick(&format!("tick-{n}")).await;
+        w.h.ack(&tick).await;
+        w.later(10_000);
+    }
+    w.h.ack(&one).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The end could not be kept, so it is not accepted before the document is repaired.
+#[tokio::test(start_paused = true)]
+async fn a_turn_of_a_held_seat_is_not_ended_until_that_can_be_kept() {
+    let w = W::gathers(gathering()).await;
+    w.roles.answers(dies());
+    w.roles.gate(1);
+    let running = w.start().await;
+    let one = w.lines("one").await;
+    w.wait_with(&["one"]).await;
+    w.later(1);
+    w.ticks("tick").await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    let intact = w.h.doc(SEAT).await;
+    let turn = intact["turn"]["id"].clone();
+    w.amend(PLAYED_HOST, SEAT, |d| d["asks"] = json!("bad"))
+        .await;
+    w.later(31_000);
+    let hub = w.h.p.connect("operator");
+    let body = json!({"turn":turn,"decision":{"action":"end"},"reason":"enough"});
+    let until = w.h.p.clock.now() + chrono::Duration::seconds(60);
+    let asked = hub.request(Draft::new("req.bridge.run", body), until).await;
+    let Answer::Reply(reply) = asked.unwrap() else {
+        panic!("no answer")
+    };
+    assert_eq!(reply.body["state"], "refused", "{}", reply.body);
+
+    w.amend(PLAYED_HOST, SEAT, |d| *d = intact.clone()).await;
+    w.later(31_000);
+    w.end_turn(&turn).await;
+    assert_eq!(w.h.doc(SEAT).await["turn"]["ended_by"], "operator");
+    w.roles.release(1).await;
+    w.h.ack(&one).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    assert!(w.h.doc(SEAT).await.get("again").is_none());
+    running.stop().await.unwrap();
+    // The contract refuses the document that the test wrote.
+    w.check_turns();
+}

@@ -568,6 +568,7 @@ impl SeatRt {
             .control_inbox(&format!("control-{}", cfg.name), &cfg.name)
             .await?;
         let owed = held::Owed::open(&inbox, bus.hub.clock().now());
+        let gather = gather::Gather::open(bus.hub.clock().now(), inbox.opened_through);
         let inbox = inbox.deliveries;
         let mut seat = Self {
             cfg,
@@ -582,7 +583,7 @@ impl SeatRt {
             inbox,
             replays: requests::Replays::new(),
             owed,
-            gather: gather::Gather::open(bus.hub.clock().now()),
+            gather,
             pending: VecDeque::new(),
             known: Default::default(),
             desk: Default::default(),
@@ -638,7 +639,7 @@ impl SeatRt {
             return self.ticked(bus, d).await;
         }
         self.owed.given(&d);
-        self.gather.came(bus.hub.clock().now());
+        self.gather.came(bus.hub.clock().now(), d.place().seq);
         let Ok(msg) = &d.message else {
             return Ok(d.term().await?);
         };
@@ -820,6 +821,7 @@ impl SeatRt {
         }
         if !deputy::is(&self.cfg) {
             self.reassemble(bus).await?;
+            self.survey(bus, state).await?;
         }
         if self.pending.is_empty() {
             return Ok(());
@@ -944,9 +946,10 @@ impl SeatRt {
                 continue;
             };
             if !deputy && gather::is(msg) {
-                let (topics, now) = (&doc.value["topics"], bus.hub.clock().now());
-                let job = Job::by_rules(&self.cfg, topics, state, msg, d.delivered, now);
-                if let Some(why) = gather::too_large(&job)? {
+                let owed = deputy::owed(&own, &msg.env.id).is_some();
+                let (of, now) = ((msg, d.delivered), bus.hub.clock().now());
+                let job = gather::job(&self.cfg, &own, state, of, owed, now)?;
+                if let Some(why) = gather::too_large(&job, owed)? {
                     self.known.because(&msg.env.id, why);
                     i += 1;
                     continue;
@@ -971,7 +974,12 @@ impl SeatRt {
         let none = Value::Null;
         let topics = if deputy { &none } else { &before["topics"] };
         let now = bus.hub.clock().now();
-        let mut job = Job::by_rules(&cfg, topics, state, msg, d.delivered, now);
+        let mut job = if !deputy && gather::is(msg) {
+            let owed = deputy::owed(&before, &msg.env.id).is_some();
+            gather::job(&cfg, &before, state, (msg, d.delivered), owed, now)?
+        } else {
+            Job::by_rules(&cfg, topics, state, msg, d.delivered, now)
+        };
         job.with_account(account.as_deref());
         let thread = deputy::thread_of(msg).map(str::to_owned);
         let mut again = false;

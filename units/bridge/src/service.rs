@@ -924,12 +924,18 @@ impl Bridge {
             let Some(run) = seat.running.as_mut().filter(|run| named(run)) else {
                 continue;
             };
-            let reply = run.answer(body, by);
-            // Also for a repeat, where the write failed the first time.
-            if run.ending && run.topic.is_none() && seat.held.is_none() {
+            let of_lines = |d: &Delivery| d.message.as_ref().is_ok_and(gather::is);
+            if run.topic.is_none() && run.takes_end(body) && run.deliveries().any(of_lines) {
+                // Kept first: what is accepted then holds after a restart too.
+                if let Some(unread) = &seat.held {
+                    return Ok(Reply::refused(format!(
+                        "the end cannot be kept, and a restart would run the turn again: \
+                         {unread}. Repair that, and ask again"
+                    )));
+                }
                 gather::ended(&self.bus, &seat.doc, &run.id, by).await?;
             }
-            return Ok(reply);
+            return Ok(run.answer(body, by));
         }
         let mut workers = self.bound.values_mut().filter_map(|b| b.running.as_mut());
         if let Some(run) = workers.find(|run| named(run)) {
@@ -1044,6 +1050,14 @@ pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
 }
 
 impl RunningTurn {
+    /// Whether [`Self::answer`] would end the turn by this request.
+    fn takes_end(&self, body: &Value) -> bool {
+        let warning = self.warning.lock().unwrap();
+        !self.ending
+            && body["decision"]["action"] == "end"
+            && (body["warning"].as_str()).is_none_or(|id| warning.as_deref() == Some(id))
+    }
+
     pub(super) fn answer(&mut self, body: &Value, by: &str) -> Reply {
         if self.ending {
             return if body["decision"]["action"] == "end" {

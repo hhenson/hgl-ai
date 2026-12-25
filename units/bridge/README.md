@@ -528,8 +528,11 @@ It names no task, and its turn is the seat's own.
   tick that came while no bridge or another host had the seat, loses nothing.
 - **One turn takes all that are due,** the oldest first, 50 at most, and fewer where the request
   would pass the kit's `MAX_REQUEST_BYTES`. After a start and after each new tick it begins once
-  the inbox gave no note for a beat, at the latest after an acknowledgement wait, so that it has
-  them all. One that comes later is due already, and goes into the next turn.
+  the inbox gave no note for a beat and the note stream was read by place up to the tick, from
+  the last note that the inbox gave. What it has for the seat there and the inbox has not given
+  is taken in from it. The turn begins at the latest an acknowledgement wait after the first
+  tick that is not met yet, however many follow. A note that is found later is due already,
+  and goes into the next turn.
 - **A note that roles would refuse goes alone,** as it refuses the whole request for one: a note
   that was moved here keeps its first address, and one can have no valid line. One whose request
   would be over the limit by itself starts no turn. The check `notes` lists it with the reason.
@@ -546,7 +549,9 @@ It names no task, and its turn is the seat's own.
   answered at all. The notes of the row are fetched from the hub where the inbox has not given
   them, and one that the hub holds no longer leaves the row. They keep the end by the first turn,
   which is stated once. A person's end is in `ended_by` of the turn before it is answered, so a
-  restart runs no such turn again. After a second death, or a write, the notes are over, and the
+  restart runs no such turn again. While the seat is held by its document the end is refused, as
+  it could not be kept. A second turn whose request has grown over the limit goes without the
+  list of topics. Where the owner's ways alone are too much it waits, and `notes` says so. After a second death, or a write, the notes are over, and the
   end of the turn names them.
 
 ### The owner's ways of working
