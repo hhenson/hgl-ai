@@ -2914,12 +2914,13 @@ async fn a_run_that_is_proven_names_the_way_to_its_release() {
     );
 }
 
-/// After every check held, a blocker is opened, or the tests of a proof are replaced. The unit
+/// After every check held, a blocker is opened, the tests of a proof are replaced, or somebody
+/// whom `status_by` does not name sets the commit status. The unit
 /// does not look at those again yet, so `status` and the alert say when they held and what to
 /// see to first, and not that they hold.
 #[tokio::test]
 async fn a_proven_run_does_not_call_old_checks_current() {
-    for blocker in [true, false] {
+    for since in ["label", "title", "tests", "status"] {
         let case = Case::new().await;
         case.prepare().await;
         case.bench.clock.advance(Duration::minutes(2));
@@ -2927,29 +2928,44 @@ async fn a_proven_run_does_not_call_old_checks_current() {
         assert_eq!(states(&run), DONE);
         let held = utc_stamp(case.bench.now());
         case.bench.clock.advance(Duration::minutes(1));
-        if blocker {
-            case.open(700, "A key is lost", &["release-blocker"]);
-            case.issue("issue-labelled", 700, &["release-blocker"])
-                .await;
-        } else {
-            let tests = row(&run, "linux-x86_64")["run"].as_str().unwrap();
-            let by = json!({ "by": "20261224-060000-0000ff", "override": "fresh" });
-            let replaced = |run: &mut Value| run["replaced"] = by;
-            case.fleet.change_run(tests, replaced).await;
+        let opened = async |title: &str, label: &str| {
+            case.open(700, title, &[label]);
+            case.says(json!({
+                "kind": "issue-labelled", "number": 700, "title": title, "names": [label],
+            }))
+            .await;
+        };
+        match since {
+            "label" => opened("A key is lost", "release-blocker").await,
+            "title" => opened("[P1] A key is lost", "bug").await,
+            "tests" => {
+                let tests = row(&run, "linux-x86_64")["run"].as_str().unwrap();
+                let by = json!({ "by": "20261224-060000-0000ff", "override": "fresh" });
+                let replaced = |run: &mut Value| run["replaced"] = by;
+                case.fleet.change_run(tests, replaced).await;
+            }
+            _ => case.windows(&case.first, "success", "somebody"),
         }
         case.look().await;
         case.unheard().await;
         assert_eq!(case.bench.causes(), ["not_served rehearsal"]);
         let alert = case.bench.alerts()[0].2["reason"].take();
+        let cut = &case.first[..12];
         for said in [case.status().await, alert.as_str().unwrap().to_owned()] {
             for part in [
                 &format!("Every check held at {held}, "),
                 "has not looked at the proofs and the blockers since",
                 "First see that they hold now",
-                "no open issue of hgraph has the label `release-blocker`",
-                "no build or test run of the proofs was replaced",
+                "No open issue of hgraph has the label `release-blocker`, or the label `bug` and \
+                 a title that starts with `[P1]`, or with `P1` and no letter or digit right \
+                 after it.",
+                "No build or test run of the proofs was replaced",
+                &format!(
+                    "Each of these commit statuses of {cut} is `success`, set by a login that \
+                     `status_by` of [release.prepare] names: `windows`."
+                ),
             ] {
-                assert!(said.contains(part), "{part}: {said}");
+                assert!(said.contains(part), "{since}: {part}: {said}");
             }
             assert!(!said.contains("Every check holds"), "{said}");
         }

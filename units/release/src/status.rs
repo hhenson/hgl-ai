@@ -267,13 +267,25 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
             .filter_map(|step| run.step(step)?.at.as_deref())
             .max();
         let repo = &run.repo;
+        // As `proof::by_status` and `is_p1` of the look have them.
+        let names = run.proofs.iter().filter_map(|p| p.status.as_ref());
+        let names: Vec<_> = names.map(|name| format!("`{name}`")).collect();
+        let statuses = match (&run.commit, names.is_empty()) {
+            (Some(cut), false) => format!(
+                " Each of these commit statuses of {} is `success`, set by a login that \
+                 `status_by` of [release.prepare] names: {}.",
+                short(cut),
+                names.join(", ")
+            ),
+            _ => String::new(),
+        };
         let what = format!(
             "Every check held at {}, and the unit has not looked at the proofs and the blockers \
              since. This version does not publish yet (hgl-ai#4353 to hgl-ai#4356). First see \
-             that they hold now: no build or test run of the proofs was replaced or has failed \
-             since, each commit status is still `success`, and no open issue of {repo} has the \
-             label `release-blocker`, or `bug` with a title that starts with P1. Then release it \
-             by the owner's own command (hgl-ai#4340). The command here then ends the run.",
+             that they hold now. No build or test run of the proofs was replaced or has failed \
+             since.{statuses} No open issue of {repo} has the label `release-blocker`, or the \
+             label `bug` and a title that starts with `[P1]`, or with `P1` and no letter or \
+             digit right after it. Then release it by the owner's own command (hgl-ai#4340). The command here then ends the run.",
             looked.unwrap_or("a time that is not known"),
         );
         let command = format!("hgl-ai release withdraw {}", run.repo);
