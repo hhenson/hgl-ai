@@ -44,7 +44,7 @@ impl Fixture {
     }
 
     /// The request for the owner's message in a conversation that names no task.
-    fn in_inbox(&self, role: &str) -> Value {
+    pub fn in_inbox(&self, role: &str) -> Value {
         let path = "roles/note.said.v1.examples/ok/in-a-thread-no-model.json";
         let mut req = self.in_topic(role, contract(path));
         for key in ["topic", "topics", "thread"] {
@@ -235,7 +235,9 @@ fn a_session_that_goes_on_is_told_a_changed_line_once() {
         f.text("prompt")
     };
     let first = told(ways("ways-first-in-session"));
-    assert!(first.starts_with("The owner's ways of working, at revision 42"));
+    // Only what is said of the layers comes before them.
+    let at = first.find("The owner's ways of working, at revision 42");
+    assert!(at.is_some() && at < first.find("You are seat"), "{first}");
     let mut with = changed.clone();
     with["since"] = since;
     let second = told(with);
