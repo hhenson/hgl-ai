@@ -29,24 +29,25 @@ pub const SHIM: &str = "cap-git";
 /// from cap's read-only view directory instead.
 const OPTIONAL_STORE_FILES: &[&str] = &["packed-refs", "HEAD", "shallow"];
 
-/// Entries symlinked from the projected worktree view into `<gitdir>`.
-const WORKTREE_LINKS: &[&str] = &[
-    "HEAD",
-    "index",
-    "logs",
-    "modules",
+/// Optional OID pseudo-refs copied from `<gitdir>` as regular read-only files.
+/// Git rejects symlinked ref files whose target does not start with `refs/`,
+/// and `FETCH_HEAD` is excluded because it can contain remote URLs.
+const WORKTREE_OID_REFS: &[&str] = &[
     "ORIG_HEAD",
-    "FETCH_HEAD",
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
     "AUTO_MERGE",
-    "shallow",
-    "refs",
 ];
 
-/// Entries symlinked from the projected common view into `<common>`.
-const COMMON_LINKS: &[&str] = &["objects", "refs", "info", "packed-refs", "HEAD", "shallow"];
+/// Optional regular files symlinked from the projected worktree view into `<gitdir>`.
+const WORKTREE_FILE_LINKS: &[&str] = &["index", "shallow"];
+
+/// Optional directories symlinked from the projected worktree view into `<gitdir>`.
+const WORKTREE_DIR_LINKS: &[&str] = &["logs", "modules", "refs"];
+
+/// Optional regular files symlinked from the projected common view into `<common>`.
+const COMMON_FILE_LINKS: &[&str] = &["packed-refs", "shallow"];
 
 /// Upper bound on `<common>/config` bytes read for projection.
 const CONFIG_MAX: u64 = 64 << 10;
@@ -109,6 +110,16 @@ pub(super) struct GitGrant {
     pub src_path: PathBuf,
     pub common_path: PathBuf,
     pub projected_config: String,
+    /// Validated `HEAD` copied as a regular file from `<gitdir>/HEAD`.
+    pub worktree_head: String,
+    /// Optional validated `HEAD` copied as a regular file from `<common>/HEAD`.
+    pub common_head: Option<String>,
+    /// Optional validated OID pseudo-refs copied as regular files from `<gitdir>`.
+    pub worktree_refs: Vec<(&'static str, String)>,
+    /// Existing non-ref entries in `<gitdir>` symlinked into the worktree view.
+    pub worktree_links: Vec<&'static str>,
+    /// Existing entries in `<common>` symlinked into the common view.
+    pub common_links: Vec<&'static str>,
     /// Pinned read-only directories: `<common>/worktrees/<entry>`,
     /// `<common>/objects`, `<common>/refs`, and `<common>/info` (when present).
     pub dirs: Vec<Root>,
@@ -155,14 +166,21 @@ pub(super) fn materialize_all(
         fs::create_dir(&common_dir)?;
         fs::create_dir(&worktree_dir)?;
         write_ro(&common_dir.join("config"), &grant.projected_config)?;
-        for name in COMMON_LINKS {
+        if let Some(head) = &grant.common_head {
+            write_ro(&common_dir.join("HEAD"), head)?;
+        }
+        for name in &grant.common_links {
             symlink(grant.common_path.join(name), common_dir.join(name))?;
         }
         write_ro(&worktree_dir.join("commondir"), "../common\n")?;
         let dot_git = format!("{}\n", grant.src_path.join(".git").display());
         write_ro(&worktree_dir.join("gitdir"), &dot_git)?;
+        write_ro(&worktree_dir.join("HEAD"), &grant.worktree_head)?;
+        for (name, content) in &grant.worktree_refs {
+            write_ro(&worktree_dir.join(name), content)?;
+        }
         let gitdir = grant.worktree_dir();
-        for name in WORKTREE_LINKS {
+        for name in &grant.worktree_links {
             symlink(gitdir.join(name), worktree_dir.join(name))?;
         }
         entries.push((grant.src_path.as_path(), worktree_dir));
@@ -409,6 +427,49 @@ fn pointer_at(dir: &File, name: &str) -> Option<String> {
 
 fn valid_pointer_target(target: &str) -> bool {
     !target.is_empty() && !target.ends_with('/') && !target.contains('\0')
+}
+
+fn is_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_refname(name: &str) -> bool {
+    let ok = |b: u8| b.is_ascii_graphic() && !b"~^:?*[\\".contains(&b);
+    name.starts_with("refs/")
+        && name.len() <= 1024
+        && !name.ends_with('/')
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && name.bytes().all(ok)
+}
+
+fn read_head_at(dir: &File, name: &str) -> Option<String> {
+    let text = pointer_at(dir, name)?;
+    if is_hex_oid(&text) {
+        return Some(format!("{text}\n"));
+    }
+    let target = text.strip_prefix("ref: ")?;
+    is_valid_refname(target).then(|| format!("ref: {target}\n"))
+}
+
+fn read_oid_file_at(dir: &File, name: &str) -> Option<String> {
+    let file = open_regular_at(dir, name)?;
+    let mut text = String::new();
+    file.take(4097).read_to_string(&mut text).ok()?;
+    if text.len() > 4096 {
+        return None;
+    }
+    let mut out = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if !is_hex_oid(trimmed) {
+            return None;
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn project_safe_config(file: &File) -> Option<String> {
@@ -771,6 +832,29 @@ pub(super) fn resolve(src: &Root) -> Option<ResolvedGit> {
 fn build_grant(src: &Root, common: &Root, gitdir: &Root) -> Option<GitGrant> {
     let config_file = open_regular_at(&common.dir, "config")?;
     let projected_config = project_safe_config(&config_file)?;
+    let worktree_head = read_head_at(&gitdir.dir, "HEAD")?;
+    let common_head = read_head_at(&common.dir, "HEAD");
+    let mut worktree_refs = Vec::new();
+    for name in WORKTREE_OID_REFS {
+        if let Some(content) = read_oid_file_at(&gitdir.dir, name) {
+            worktree_refs.push((*name, content));
+        }
+    }
+    let mut worktree_links = Vec::new();
+    for name in WORKTREE_FILE_LINKS {
+        if let Ok(st) = rustix::fs::statat(&gitdir.dir, *name, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+        {
+            worktree_links.push(*name);
+        }
+    }
+    for name in WORKTREE_DIR_LINKS {
+        if let Ok(st) = rustix::fs::statat(&gitdir.dir, *name, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(st.st_mode) == FileType::Directory
+        {
+            worktree_links.push(*name);
+        }
+    }
     let gitdir_grant = gitdir.open_no_symlinks(Path::new(".")).ok()?;
     if !gitdir_grant.same(gitdir) || gitdir_grant.path != gitdir.path {
         return None;
@@ -781,6 +865,7 @@ fn build_grant(src: &Root, common: &Root, gitdir: &Root) -> Option<GitGrant> {
         return None;
     }
     let mut dirs = vec![gitdir_grant, objects, refs];
+    let mut common_links = vec!["objects", "refs"];
     #[cfg(target_os = "macos")]
     let mut absent_dirs = Vec::new();
     let info_stat = rustix::fs::statat(&common.dir, "info", AtFlags::SYMLINK_NOFOLLOW);
@@ -790,10 +875,18 @@ fn build_grant(src: &Root, common: &Root, gitdir: &Root) -> Option<GitGrant> {
         && info.path == common.path.join("info")
     {
         dirs.push(info);
+        common_links.push("info");
     }
     #[cfg(target_os = "macos")]
     if info_stat.is_err_and(|e| e == rustix::io::Errno::NOENT) {
         absent_dirs.push(common.path.join("info"));
+    }
+    for name in COMMON_FILE_LINKS {
+        if let Ok(st) = rustix::fs::statat(&common.dir, *name, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+        {
+            common_links.push(*name);
+        }
     }
     let mut files = Vec::new();
     for name in OPTIONAL_STORE_FILES {
@@ -821,6 +914,11 @@ fn build_grant(src: &Root, common: &Root, gitdir: &Root) -> Option<GitGrant> {
         src_path: src.path.clone(),
         common_path: common.path.clone(),
         projected_config,
+        worktree_head,
+        common_head,
+        worktree_refs,
+        worktree_links,
+        common_links,
         dirs,
         #[cfg(target_os = "macos")]
         absent_dirs,
@@ -1179,6 +1277,16 @@ mod tests {
 
         // Materializing a direct custom `git` without a `PATH` `git` creates
         // only `direct-git` targeting that exact binary and omits `bin/git`.
+        // `HEAD` and OID pseudo-refs are regular files (never symlinks, which
+        // Git rejects unless their target starts with `refs/`), and `FETCH_HEAD`
+        // is excluded.
+        let orig = "0123456789abcdef0123456789abcdef01234567\n";
+        fs::write(f.gitdir.join("ORIG_HEAD"), orig).unwrap();
+        fs::write(
+            f.gitdir.join("FETCH_HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\t\tbranch of https://u:secret@x/\n",
+        )
+        .unwrap();
         let grant = resolve(&f.open_src()).unwrap().grant.unwrap();
         let view_dir = f.root.join("direct-only-view");
         fs::create_dir(&view_dir).unwrap();
@@ -1196,6 +1304,14 @@ mod tests {
         let shim_text = fs::read_to_string(&direct_shim).unwrap();
         let custom_str = custom_git.to_str().unwrap();
         assert!(shim_text.contains(custom_str), "{shim_text}");
+        let wt = view_dir.join("repos/0/worktree");
+        let cm = view_dir.join("repos/0/common");
+        for reg in [wt.join("HEAD"), wt.join("ORIG_HEAD"), cm.join("HEAD")] {
+            assert!(reg.symlink_metadata().unwrap().is_file(), "{reg:?}");
+        }
+        assert!(wt.join("FETCH_HEAD").symlink_metadata().is_err());
+        let objects = cm.join("objects");
+        assert!(objects.symlink_metadata().unwrap().is_symlink());
     }
 
     #[test]
