@@ -6,7 +6,7 @@ use std::sync::Arc;
 use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::{About, Ctx, Draft, Handled, Hub, Message, ScriptedClock, Unit};
-use hgl_ai_usage::cost::cost_doc_name;
+use hgl_ai_usage::cost::{self, cost_doc_name};
 use hgl_ai_usage::{UsageService, schema};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -763,7 +763,8 @@ async fn overflow_is_resolved_deterministically_by_evt_order() {
 
         if reverse {
             assert_eq!(b.svc.handle(&b.ctx, &m2).await, Handled::Done);
-            assert_eq!(b.svc.handle(&b.ctx, &m1).await, Handled::Done);
+            let h = b.svc.handle(&b.ctx, &m1).await;
+            assert!(matches!(h, Handled::Refused(_)));
         } else {
             assert_eq!(b.svc.handle(&b.ctx, &m1).await, Handled::Done);
             let h = b.svc.handle(&b.ctx, &m2).await;
@@ -776,6 +777,25 @@ async fn overflow_is_resolved_deterministically_by_evt_order() {
         docs.push(doc);
     }
     assert_eq!(docs[0], docs[1]);
+
+    // Directly through `cost::count`, reversing delivery accepts the earlier-EVT run.
+    let b = bench();
+    let turn_about = about("demo", Some(12), Some(40), None);
+    let body = worker_turn(t_id, "implementor", "impl", 12, None);
+    let d = event("evt.bridge.turn", 2, "ovf-turn", turn_about, body);
+    let mt = b.publish("bridge.host-a", at, d).await;
+    let b1 = worker_run(t_id, "impl", 12, json!(u64::MAX), json!(1));
+    let d1 = event("evt.roles.run", 2, "ovf-r1", task12(), b1);
+    let m1 = b.publish("bridge.host-a", at, d1).await;
+    let b2 = worker_run(t_id, "impl", 12, json!(1), json!(1));
+    let d2 = event("evt.roles.run", 2, "ovf-r2", task12(), b2);
+    let m2 = b.publish("bridge.host-a", at, d2).await;
+    for msg in [&mt, &m2, &m1] {
+        let change = cost::read(msg).unwrap().unwrap();
+        let res = cost::count(b.ctx.hub.as_ref(), &change).await;
+        assert_eq!(res.unwrap(), Ok(()));
+    }
+    assert_eq!(b.cost("demo", 40).await.unwrap(), docs[0]);
 }
 
 /// Concurrent publisher advancing `doc.usage.cost.<repo>.<pr>` forces the slow publisher

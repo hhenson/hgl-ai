@@ -688,6 +688,14 @@ impl UsageService {
     }
 }
 
+fn merge_handled(first: Handled, second: Handled) -> Handled {
+    match (first, second) {
+        (Handled::Stuck(e), _) | (_, Handled::Stuck(e)) => Handled::Stuck(e),
+        (Handled::Refused(why), _) | (_, Handled::Refused(why)) => Handled::Refused(why),
+        (Handled::Done, Handled::Done) => Handled::Done,
+    }
+}
+
 #[async_trait]
 impl Unit for UsageService {
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
@@ -695,18 +703,29 @@ impl Unit for UsageService {
             "evt.bridge.account" => self.handle_account(ctx.hub.as_ref(), msg).await,
             "evt.usage.override" => self.handle_override(ctx.hub.as_ref(), msg).await,
             task::SEAT => self.handle_task(ctx.hub.as_ref(), msg).await,
-            // A run is of a task or of a control seat, never of both.
-            task::RUN => match self.handle_task(ctx.hub.as_ref(), msg).await {
-                Handled::Done => match self.handle_seat(ctx.hub.as_ref(), msg).await {
-                    Handled::Done => self.handle_cost(ctx.hub.as_ref(), msg).await,
-                    other => other,
-                },
-                other => other,
-            },
-            seat::TURN => match self.handle_seat(ctx.hub.as_ref(), msg).await {
-                Handled::Done => self.handle_cost(ctx.hub.as_ref(), msg).await,
-                other => other,
-            },
+            // A run is of a task or of a control seat, never of both. Each projection validates
+            // the message on its own, so a refusal in task or seat (e.g., an out-of-order sum
+            // overflow) still lets cost resolve its own EVT-order state.
+            task::RUN => {
+                let first = self.handle_task(ctx.hub.as_ref(), msg).await;
+                if matches!(first, Handled::Stuck(_)) {
+                    return first;
+                }
+                let second = self.handle_seat(ctx.hub.as_ref(), msg).await;
+                if matches!(second, Handled::Stuck(_)) {
+                    return second;
+                }
+                let third = self.handle_cost(ctx.hub.as_ref(), msg).await;
+                merge_handled(merge_handled(first, second), third)
+            }
+            seat::TURN => {
+                let first = self.handle_seat(ctx.hub.as_ref(), msg).await;
+                if matches!(first, Handled::Stuck(_)) {
+                    return first;
+                }
+                let second = self.handle_cost(ctx.hub.as_ref(), msg).await;
+                merge_handled(first, second)
+            }
             cost::RECEIPT | cost::ESCAPED | cost::LANDED | cost::PR => {
                 self.handle_cost(ctx.hub.as_ref(), msg).await
             }
