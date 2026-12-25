@@ -212,7 +212,9 @@ fn refusal(asked: &Wanted, repos: &[String]) -> Option<String> {
     if let Some(Lines { start, end }) = asked.lines
         && (start == 0 || start > end)
     {
-        return Some(format!("invalid line range {start}-{end}: expected 1 <= START <= END"));
+        return Some(format!(
+            "invalid line range {start}-{end}: expected 1 <= START <= END"
+        ));
     }
     let inside = |part: &str| !matches!(part, "" | "." | "..");
     (!asked.path.split('/').all(inside) || asked.path.contains(char::is_control)).then(|| {
@@ -300,7 +302,9 @@ fn answer(
     let (text, missing) = match (&asked.find, asked.lines) {
         (Some(_), Some(_)) => return Err("give at most one of --find and --lines".into()),
         (_, Some(Lines { start, end })) if start == 0 || start > end => {
-            return Err(format!("invalid line range {start}-{end}: expected 1 <= START <= END"));
+            return Err(format!(
+                "invalid line range {start}-{end}: expected 1 <= START <= END"
+            ));
         }
         (Some(_), None) if !searchable => {
             return Err(format!(
@@ -945,7 +949,11 @@ Prose after the table.
         for bad in [Lines { start: 0, end: 1 }, Lines { start: 5, end: 2 }] {
             let mut invalid = wanted("demo", "a.md");
             invalid.lines = Some(bad);
-            assert!(refusal(&invalid, &repos).unwrap().contains("invalid line range"));
+            assert!(
+                refusal(&invalid, &repos)
+                    .unwrap()
+                    .contains("invalid line range")
+            );
             assert!(answer(&("x\n".into(), 0), "c0", &invalid, 200).is_err());
         }
     }
