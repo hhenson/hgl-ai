@@ -1005,39 +1005,20 @@ async fn the_ask_of_an_attempt_is_refused_where_a_drop_cannot_be_read_and_none_i
     Ok(())
 }
 
-/// The lander stops with the ask saved and not answered. A renewal refuses it, and then the
-/// hub gives it again.
+/// No document knows the ask after the renewal. Its asker sends it again under the same ID,
+/// as where the answer was lost.
 #[tokio::test]
 async fn an_ask_that_a_renewal_refused_is_not_queued_when_it_comes_again() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
-    let (lander, running) = fleet.start(fleet.site()).await?;
-    let act = async {
-        loop {
-            let written = hub.gate(&format!("wrote:{KEY}"));
-            written.reached().await;
-            if last_of(&hub, KEY)["asks"][0]["request"] == "land-34" {
-                break;
-            }
-            written.open();
-        }
-        assert!(running.stop_unless(async {}).await.is_none());
-        drop(lander);
-        // The lease ends, and the asker still waits.
-        fleet.clock.advance(seconds(200));
-        let (at, _) = edit(&fleet, |value| value["accepted"]["land-34"] = json!(7)).await?;
-        let next = fleet.start(fleet.site()).await?;
-        done(renewal(&fleet, at).await?);
-        assert_eq!(refused(&hub), ["land-34"]);
-        let all = hub.stored();
-        let mut asks = all.iter().filter_map(|s| s.decode().ok());
-        let ask = asks.find(|m| m.env.id == "land-34").unwrap();
-        hub.redeliver(&ask.place);
-        Ok::<_, anyhow::Error>(next)
-    };
-    let (reply, next) = tokio::join!(fleet.ask("coordinator", fleet.landing()), act);
-    let (_lander, running) = next?;
-    let reply = reply?;
-    assert_eq!(reply.value, None);
+    left_queued(&fleet).await?;
+    let (at, _) = edit(&fleet, |value| value["accepted"]["land-34"] = json!(7)).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at).await?);
+    assert_eq!(refused(&hub), ["land-34"]);
+    assert!(last_of(&hub, KEY)["accepted"].get("land-34").is_none());
+
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.value, None, "{reply:?}");
     let why = refusal(reply);
     assert!(why.contains("refused before"), "{why}");
     assert_eq!(fleet.asks().await?, json!([]));

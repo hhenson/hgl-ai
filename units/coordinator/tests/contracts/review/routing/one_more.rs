@@ -562,7 +562,7 @@ async fn the_command_asks_by_the_relay_of_the_turn() {
         };
         let asked = one_more::asked(&turn)?.expect("a turn to ask for");
         let hub = command::hub(&turn, || anyhow::bail!("a turn reads no host file")).await?;
-        one_more::send(hub.as_ref(), asked).await
+        one_more::send(hub.as_ref(), asked, &hgl_ai_coordinator::Tuning::default()).await
     };
     let mut requests = ctx.hub.requests("coordinator").await.unwrap();
     let serve = async {
