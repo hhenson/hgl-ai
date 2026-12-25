@@ -186,7 +186,7 @@ pub async fn turn(
     // As the bridge has it: a turn that prepares `none` runs no model.
     let (runs, base) = match &plan {
         Plan::Ask(_, rules) => {
-            let base = base::load(env, j, Ok(rules.clone()), None, control).await;
+            let base = base::load(env, j, Ok(rules.clone()), &[], control).await;
             (session(j), base)
         }
         _ => ("none", Base::default()),
@@ -467,7 +467,7 @@ fn proposal(said: &str) -> Result<Option<Proposal>> {
 
 /// How the title of a role's task starts.
 fn title(role: &str) -> String {
-    format!("Layer of the role {role}: ")
+    crate::lines::Layer::Role(role.into()).title_prefix()
 }
 
 /// The line of a task that names the note it comes from.
@@ -498,8 +498,9 @@ fn write(
             body += &format!("  - in place of: {old}\n");
         }
     }
-    // `look` finds the task by the note.
-    body += &format!("\n{}\n", note_line(note));
+    // `look` finds the task by the note, and `lines` finds an open one by the layer.
+    let layer = crate::lines::Layer::Role(role.clone());
+    body += &format!("\n{}\n\n{}\n", layer.marker_line(), note_line(note));
     body += if has {
         "\nThe seat had the text of the layer, which can have changed since."
     } else {
@@ -675,6 +676,12 @@ mod tests {
             &p.unwrap().unwrap(),
         );
         assert!(changes_layer(&json!({"issue_text":{"body":w["body"]}})));
+        assert!(
+            w["body"]
+                .as_str()
+                .unwrap()
+                .contains("\nLayer: role architect\n")
+        );
         assert!(!changes_layer(&json!({"issue_text":{"body":"Fix drain"}})));
         assert!(!changes_layer(&Value::Null));
     }

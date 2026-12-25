@@ -32,25 +32,30 @@ every property.
 
 `recipe` also enforces the page 5 platform and release-list rules when `recipe.toml` is
 valid (`design/v3/5-build-and-change.md`):
-- Each platform in a unit's `unit.toml` `platforms` (and each platform on which
-  `units/release/release.toml` carries that unit) must have a pull-request step in the
-  unit's `recipe.toml` that runs on that platform and architecture and is not omitted by
-  `left_out`, or be recorded in `left_out` (`what = "platform"`).
+- Each platform in a unit's `unit.toml` `platforms`, each platform on which
+  `units/release/release.toml` carries that unit, and (for `release`) each package's
+  `made_on` platform must have a non-omitted, non-no-op pull-request step in the unit's
+  `recipe.toml` for that OS and architecture, or be recorded in `left_out`
+  (`what = "platform"`).
 - When `units/release/release.toml` has `[[release.platform]]` rows, each carried unit's
-  `recipe.toml` must have a step running on pull-request, main and release triggers with
-  `target` equal to the release target and a command that builds that target with every
-  option in `options`, or record the target (`what = "target"`) or platform
-  (`what = "platform"`) in `left_out`.
+  `recipe.toml` must cover pull-request, main and release triggers (in one step or split
+  across steps) in `cwd = "."` with `target` equal to the release target, no build-altering
+  `env`, and a `cargo build` (or `cargo rustc`) command passing `--target` and the exact
+  release `options` (allowing only output-formatting flags), or record the target
+  (`what = "target"`) or platform (`what = "platform"`) in `left_out`.
 - When `units/release/release.toml` has `[[release.package]]` rows,
-  `units/release/recipe.toml` must have a step running on pull-request, main and release
-  triggers on `made_on` with `package` equal to the package name, or record the package
-  (`what = "package"`) or `made_on` platform (`what = "platform"`) in `left_out`.
+  `units/release/recipe.toml` must cover pull-request, main and release triggers on
+  `made_on` in `cwd = "."` with `package` equal to the package name and a non-no-op
+  command, or record the package (`what = "package"`) or `made_on` platform
+  (`what = "platform"`) in `left_out`.
 
-`release-list` refuses a malformed `units/release/release.toml` or a `[[release.platform]]`
-row that carries a unit not present under `units/`.
+`release-list` checks `units/release/release.toml` for TOML syntax, required `release`
+entries (`version` with `scheme` and `tag`, `trigger` with `kind`), `sync` entries with
+`repo`, valid `platform` and `package` rows, and that every unit carried in
+`[[release.platform]]` exists under `units/`.
 
 `recipe` also refuses the recipe of a unit with the feature `integration` where, on a platform
-of its `unit.toml` that is built (not left out), no step of a pull request runs exactly
+of its `unit.toml` that has an applicable pull-request step, no step of a pull request runs exactly
 `cargo clippy --all-targets --all-features --locked -- -D warnings` and fails with it: a lint
 error in the integration tests would land (hgl-ai#4320, hgl-ai#4712). Such a step runs in the
 unit's directory, has no `target` or `package`, and holds only plain `cargo` commands, joined

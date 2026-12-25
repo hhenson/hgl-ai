@@ -113,7 +113,9 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
     );
     repo.write(
         "units/release/recipe.toml",
-        "repo = \"demo\"\nunit = \"release\"\n[[step]]\nname = \"fmt\"\nrun = \"cargo fmt\"\n",
+        "repo = \"demo\"\nunit = \"release\"\n\
+         [[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n",
     );
     repo.write(
         "units/release/tests.toml",
@@ -121,13 +123,18 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
     );
     repo.write("units/release/Cargo.toml", "[package]\n");
     repo.write("units/release/Cargo.lock", &lock());
-    // A release list with no `platform` or `package` rows passes cleanly, as on main.
+    // A release list with sync and release entries and no `platform` or `package` rows passes.
     repo.write(
         "units/release/release.toml",
         "[[sync]]\nrepo = \"demo-sync\"\n\
+         [[sync]]\nrepo = \"demo-tap\"\nfrom = \"github\"\n\
          [[release]]\nrepo = \"demo\"\ncut = \"version-landing\"\n\
+         proof = [{ platform = \"linux-arm64\" }]\n\
          [release.version]\nscheme = \"year.month.count\"\ntag = \"{version}\"\nsources = []\n\
-         [release.trigger]\nkind = \"none\"\ntimeout = \"10m\"\n",
+         [release.trigger]\nkind = \"tag\"\nworkflows = [\"Release\"]\ntimeout = \"110m\"\n\
+         [[release]]\nrepo = \"demo-plugin\"\ncut = \"before-version-landing\"\n\
+         [release.version]\nsource = \"gradle-properties\"\nscheme = \"year.month.count\"\ntag = \"{version}\"\n\
+         [release.trigger]\nkind = \"none\"\ntimeout = \"45m\"\n",
     );
     repo.commit();
     assert_output(repo.check("units", &[]), 0, &["units: pass"]);
@@ -141,7 +148,7 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
     repo.write(
         "units/tree/recipe.toml",
         "repo = \"demo\"\nunit = \"tree\"\n\
-         [[step]]\nname = \"fmt\"\nrun = \"cargo fmt\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
          platforms = [\"linux\"]\narch = [\"x86_64\"]\n",
     );
     repo.commit();
@@ -155,7 +162,7 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
     repo.write(
         "units/tree/recipe.toml",
         "repo = \"demo\"\nunit = \"tree\"\n\
-         [[step]]\nname = \"fmt\"\nrun = \"cargo fmt\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
          platforms = [\"linux\"]\narch = [\"x86_64\"]\n\
          [[left_out]]\nwhat = \"platform\"\nplatform = \"linux\"\narch = \"aarch64\"\n\
          by = \"owner\"\non = \"2026-12-25\"\nwhy = \"no arm64 builder\"\n",
@@ -184,22 +191,22 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
         ],
     );
 
-    // Target step missing a build option is still rejected.
+    // Target step with extra build-altering flag is rejected even with `assets` left out.
     repo.write(
         "units/tree/recipe.toml",
         "repo = \"demo\"\nunit = \"tree\"\n\
-         [[step]]\nname = \"fmt\"\nrun = \"cargo fmt\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
          platforms = [\"linux\"]\narch = [\"x86_64\"]\n\
          [[step]]\nname = \"musl\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
          target = \"x86_64-unknown-linux-musl\"\n\
-         run = \"cargo build --release --target x86_64-unknown-linux-musl\"\n\
+         run = \"cargo build --release --locked --all-features --target x86_64-unknown-linux-musl\"\n\
          [[left_out]]\nwhat = \"platform\"\nplatform = \"linux\"\narch = \"aarch64\"\n\
          by = \"owner\"\non = \"2026-12-25\"\nwhy = \"no arm64 builder\"\n",
     );
     repo.write(
         "units/release/recipe.toml",
         "repo = \"demo\"\nunit = \"release\"\n\
-         [[step]]\nname = \"fmt\"\nrun = \"cargo fmt\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
          [[left_out]]\nwhat = \"package\"\npackage = \"assets\"\n\
          by = \"owner\"\non = \"2026-12-25\"\nwhy = \"pending\"\n",
     );
@@ -210,11 +217,11 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
         &["units/tree/recipe.toml: recipe: no step builds release target"],
     );
 
-    // Matching target + build options and a release package step pass.
+    // Matching target + exact build options and a release package step pass.
     repo.write(
         "units/tree/recipe.toml",
         "repo = \"demo\"\nunit = \"tree\"\n\
-         [[step]]\nname = \"fmt\"\nrun = \"cargo fmt\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
          platforms = [\"linux\"]\narch = [\"x86_64\"]\n\
          [[step]]\nname = \"musl\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
          target = \"x86_64-unknown-linux-musl\"\n\
@@ -225,7 +232,7 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
     repo.write(
         "units/release/recipe.toml",
         "repo = \"demo\"\nunit = \"release\"\n\
-         [[step]]\nname = \"fmt\"\nrun = \"cargo fmt\"\n\
+         [[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n\
          [[step]]\nname = \"pack\"\nplatforms = [\"linux\"]\narch = [\"x86_64\"]\n\
          package = \"assets\"\nrun = \"sh pack.sh\"\n",
     );
