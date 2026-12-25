@@ -976,17 +976,18 @@ fn is_state_ref(name: &str) -> bool {
 
 fn pointer_selects_state_prop(pointer: &str) -> bool {
     let mut segments = pointer.strip_prefix('/').unwrap_or(pointer).split('/');
+    let mut selected = None;
     while let Some(seg) = segments.next() {
-        if seg == "properties"
-            && let Some(prop) = segments.next()
-        {
-            let decoded = prop.replace("~1", "/").replace("~0", "~");
-            if is_state_prop(&decoded) {
-                return true;
-            }
+        if seg == "properties" {
+            selected = segments.next();
+        } else {
+            selected = None;
         }
     }
-    false
+    selected.is_some_and(|prop| {
+        let decoded = prop.replace("~1", "/").replace("~0", "~");
+        is_state_prop(&decoded)
+    })
 }
 
 fn has_state_key(map: &Map<String, Value>) -> bool {
@@ -1872,11 +1873,24 @@ mod tests {
             "properties": {"result": {"properties": {"session_id": {"type": "string"}}}}
         });
         let seat_parts = json!({"properties": {"name": {"type": "string"}}});
+        let usage_cost = json!({
+            "description": "Cost. Level: the task's.",
+            "properties": {
+                "workers": {
+                    "items": {
+                        "properties": {
+                            "worker": {"properties": {"kind": {"const": "worker"}}}
+                        }
+                    }
+                }
+            }
+        });
         let envelope = json!({"properties": {"seat": {"type": "string"}}});
         let schemas = BTreeMap::from([
             ("contracts/state/doc.state.task.v3.schema.json", &task_doc),
             ("contracts/seat/cmd.seat.run.v1.schema.json", &seat_run),
             ("contracts/bridge/seat-parts.v1.schema.json", &seat_parts),
+            ("contracts/usage/evt.usage.cost.v1.schema.json", &usage_cost),
             ("contracts/common/envelope.v1.schema.json", &envelope),
         ]);
         for (path, schema) in [
@@ -1941,6 +1955,10 @@ mod tests {
             (
                 "contracts/demo/evt.demo.control.v1.schema.json",
                 json!({"properties": {"control": {"$ref": "../bridge/seat-parts.v1.schema.json#/properties/name"}}}),
+            ),
+            (
+                "contracts/demo/evt.demo.kind.v1.schema.json",
+                json!({"properties": {"label": {"$ref": "../usage/evt.usage.cost.v1.schema.json#/properties/workers/items/properties/worker/properties/kind"}}}),
             ),
             (
                 "contracts/demo/doc.demo.host.v1.schema.json",

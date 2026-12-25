@@ -1425,6 +1425,23 @@ mod tests {
             "contracts/bridge/seat-parts.v1",
             json!({"type": "object", "properties": {"name": {"type": "string"}}}),
         );
+        base = add_contract(
+            base,
+            "contracts/usage/evt.usage.cost.v1",
+            json!({
+                "type": "object",
+                "description": "Cost. Level: the task's.",
+                "properties": {
+                    "workers": {
+                        "items": {
+                            "properties": {
+                                "worker": {"properties": {"kind": {"const": "worker"}}}
+                            }
+                        }
+                    }
+                }
+            }),
+        );
         let state_cases = [
             (
                 "contracts/demo/doc.demo.task.v1",
@@ -1500,6 +1517,10 @@ mod tests {
             (
                 "contracts/demo/evt.demo.control.v1",
                 json!({"type": "object", "properties": {"control": {"$ref": "../bridge/seat-parts.v1.schema.json#/properties/name"}}}),
+            ),
+            (
+                "contracts/demo/evt.demo.kind.v1",
+                json!({"type": "object", "properties": {"label": {"$ref": "../usage/evt.usage.cost.v1.schema.json#/properties/workers/items/properties/worker/properties/kind"}}}),
             ),
             (
                 "contracts/demo/doc.demo.host.v1",
