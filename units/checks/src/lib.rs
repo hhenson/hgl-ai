@@ -117,7 +117,9 @@ mod tests {
         assert_eq!(value["unit"], "checks");
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         let checks = value["checks"].as_array().unwrap();
-        let name = |c: &Value| c["name"].as_str().unwrap();
+        fn name(c: &Value) -> &str {
+            c["name"].as_str().unwrap()
+        }
         let names: Vec<&str> = checks.iter().map(name).collect();
         assert_eq!(names, ["git", "one-area", "schemas"]);
     }
