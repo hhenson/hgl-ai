@@ -155,7 +155,7 @@ impl Order {
         &self,
         hub: &dyn Hub,
         wait: Duration,
-        printed: fn(&Value) -> String,
+        printed: impl Fn(&Value) -> String,
     ) -> Result<Done> {
         let (id, reply) = self.ask(hub, wait).await?;
         let Some(reply) = reply else {
