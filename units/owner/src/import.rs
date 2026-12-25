@@ -24,6 +24,11 @@ use crate::{
 
 /// Who opened a thread that came in, in [`Opened::by`]. No request has such an id.
 const BY: &str = "import:";
+
+/// The id of the decision that an import makes of the answer of `thread`.
+pub(crate) fn answer_decision(thread: &str) -> String {
+    decision_id(&format!("{BY}{thread}"))
+}
 const MARK: &str = "This is v2's: v2 takes the answer until v2 is retired, and v3 takes none.";
 
 /// `req.owner.import`, whose body its contract accepts.
@@ -315,7 +320,7 @@ fn whole(mut t: Thread) -> Result<Thread, Refused> {
         let said = t.messages.iter().rev();
         let mut said = said.filter(|m| m.sender == OWNER && m.at == a.at);
         let decision = Decision {
-            id: decision_id(&format!("{BY}{}", t.id)),
+            id: answer_decision(&t.id),
             at: a.at.clone(),
             line: answer_line(&t, a),
             by: OWNER.into(),

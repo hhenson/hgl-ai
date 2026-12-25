@@ -881,12 +881,15 @@ async fn an_old_message_is_moved_once() {
 
 /// Two messages of the record have one id, and only one of them can be kept by it. The owner's
 /// keeps it, with the decision that rests on it, and the close gives the other its own, also where
-/// one is kept by then. It takes no id that something else has. The thread goes on.
+/// one is kept by then. It takes no id that something else has, also
+/// where that says the same. The thread goes on.
 #[tokio::test]
 async fn two_messages_with_one_id_both_stay() {
     for broken in [true, false] {
-        for kept in [None, Some(0), Some(1)] {
-            let case = format!("{broken} {kept:?}");
+        let same = "Not the owner's.";
+        let cases = [None, Some(0), Some(1)].map(|kept| [(kept, "An old one."), (kept, same)]);
+        for (kept, old) in cases.into_iter().flatten() {
+            let case = format!("{broken} {kept:?} {old}");
             let fleet = Fleet::new().await;
             let one = Tuning {
                 messages_kept: 1,
@@ -917,7 +920,7 @@ async fn two_messages_with_one_id_both_stay() {
             let new =
                 |n: u32| hgl_ai_owner::model::derived("message-again", &format!("{Q}.r-2.{n}"));
             let taken = json!({ "message": { "id": new(1), "sender": "impl-demo#12",
-                "at": two[0]["at"], "body": "An old one." }, "n": 0 });
+                "at": two[0]["at"], "body": old }, "n": 0 });
             let name = format!("doc.owner.whole.{Q}.{}", new(1));
             hub.doc_create(&name, taken.clone()).await.unwrap();
 
@@ -936,7 +939,10 @@ async fn two_messages_with_one_id_both_stay() {
             let shown = fleet.show(&["show", Q]).await.unwrap().value;
             let all = shown["messages"].as_array().unwrap();
             assert_eq!(all.len(), 5, "{case}: {shown}");
-            assert_eq!(all[0]["body"], "An old one.", "{case}");
+            assert_eq!(
+                (&all[0]["id"], &all[0]["body"]),
+                (&json!(new(1)), &json!(old))
+            );
             assert_eq!(hub.doc_get(&name).await.unwrap().unwrap().value, taken);
             for (now, was) in all[1..].iter().zip(&two) {
                 for field in ["sender", "user", "body"] {
@@ -950,6 +956,53 @@ async fn two_messages_with_one_id_both_stay() {
             assert_eq!(all[3]["id"], new(0), "{case}");
             assert_eq!(shown["decisions"][0]["message"], "r-2", "{case}");
         }
+    }
+}
+
+/// A decision rests on what the owner said before it. Another message of the owner with that id, from
+/// the time of the decision, takes nothing from it: what is told of the decision has the words that
+/// it was made with.
+#[tokio::test]
+async fn a_decision_keeps_the_words_that_it_rests_on() {
+    for kept in [true, false] {
+        let fleet = Fleet::new().await;
+        let mut up = fleet.start().await;
+        fleet.question(&mut up).await;
+        fleet.said("r-1", say(Q, "First.")).await;
+        fleet.clock.advance(Duration::seconds(30));
+        let mut rests = decide(Q, "Do it.");
+        rests["message"] = json!("r-1");
+        let decision = fleet.decides("r-2", rests).await;
+        let t = fleet.thread(Q).await;
+        let first = t["messages"][0].clone();
+        let mut other = first.clone();
+        other["at"] = t["decisions"][0]["at"].clone();
+        other["body"] = json!("Other.");
+        assert_ne!(first["at"], other["at"]);
+        // Where nothing is kept by the id, the wrong one is also the first of the two.
+        let messages = match kept {
+            true => json!([first, t["messages"][1], other]),
+            false => json!([other, first, t["messages"][1]]),
+        };
+        let name = format!("doc.owner.thread.{Q}");
+        fleet.breaks(&name, json!({ "messages": messages })).await;
+        if kept {
+            let name = format!("doc.owner.whole.{Q}.r-1");
+            let whole = json!({ "message": first });
+            fleet.owner().doc_create(&name, whole).await.unwrap();
+        }
+
+        assert_eq!(fleet.closes("o-1", Q).await.state, State::Done);
+        let t = fleet.thread(Q).await;
+        let all = t["messages"].as_array().unwrap();
+        let of_id: Vec<_> = all.iter().filter(|m| m["id"] == "r-1").collect();
+        assert_eq!(of_id, [&first], "{kept}");
+        assert!(all.iter().any(|m| m["body"] == "Other."), "{kept}");
+        fleet.decides("r-3", strike(Q, &decision)).await;
+        let told = fleet.decided().pop().unwrap().1;
+        assert_eq!(told["what"], "struck");
+        assert_eq!(told["message"]["id"], "r-1", "{kept}");
+        assert_eq!(told["message"]["text"], "First.", "{kept}");
     }
 }
 

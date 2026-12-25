@@ -11,7 +11,11 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     gate::forget,
-    model::{Answer, Change, Decision, Message, OWNER, Thread, ThreadKind, ThreadState, derived},
+    import::answer_decision,
+    model::{
+        Answer, Change, Decision, Message, OWNER, Thread, ThreadKind, ThreadState, decision_id,
+        derived,
+    },
     schema,
     store::{
         ANSWERED, CHANGE, DECISION, Dropped, ENVELOPE_ROOM, Opened, Result, WHOLE, Whole, encode,
@@ -95,6 +99,7 @@ pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Re
             Some(was) => was,
             None => beside_as(hub, &name).await?.flatten(),
         };
+        let kept = kept.map(|(kept, _)| kept);
         let (others, again) = twins(t, id, kept.as_ref());
         let mut n = 0u64;
         for i in others {
@@ -114,10 +119,12 @@ pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Re
                     id: Some(new.clone()),
                     ..t.messages[i].clone()
                 };
-                // One of another message is taken. This one can be there from a try before.
+                // One of another message is taken, also of one with the same words that the record
+                // dropped before. This one can be there from a try before.
+                let here = |n: &Value| n.is_null() || n.as_u64().is_some_and(|n| n >= t.older);
                 let free = match beside_as(hub, &format!("{WHOLE}{}.{new}", t.id)).await? {
                     None => true,
-                    Some(there) => there.is_some_and(|there| named.is_of(&there)),
+                    Some(there) => there.is_some_and(|(there, n)| named.is_of(&there) && here(&n)),
                 };
                 if free {
                     t.messages[i] = named;
@@ -132,11 +139,14 @@ pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Re
     Ok(!twice.is_empty())
 }
 
-/// The message that is kept as the document `name`: `None` with no document, and `Some(None)` where
-/// it cannot be read.
-async fn beside_as(hub: &dyn Hub, name: &str) -> Result<Option<Option<Message>>> {
+/// The message that is kept as the document `name`, and its number there: `None` with no document,
+/// and `Some(None)` where it cannot be read.
+async fn beside_as(hub: &dyn Hub, name: &str) -> Result<Option<Option<(Message, Value)>>> {
     match hub.doc_get(name).await {
-        Ok(doc) => Ok(doc.map(|doc| serde_json::from_value(doc.value["message"].clone()).ok())),
+        Ok(doc) => Ok(doc.map(|doc| {
+            let message = serde_json::from_value(doc.value["message"].clone()).ok()?;
+            Some((message, doc.value["n"].clone()))
+        })),
         Err(HubError::Invalid(_)) => Ok(Some(None)),
         Err(e) => Err(e.into()),
     }
@@ -144,27 +154,27 @@ async fn beside_as(hub: &dyn Hub, name: &str) -> Result<Option<Option<Message>>>
 
 /// The messages of `t` with this `id` that need another one, and those that are there again. The
 /// owner's keeps it before a seat's, as a decision, the answer's note and the owner's words that a
-/// note carries go by it: of several the one said at the time of the answer or of a decision that
-/// rests on it. Then the one that is `kept` whole by it, and then the first.
+/// note carries go by it. Of several it is the answer itself, where the answer's decision names it,
+/// as both have one time. Then the one that is `kept` whole by it, then one from before each
+/// decision that rests on it, and then the first.
 fn twins(t: &Thread, id: &str, kept: Option<&Message>) -> (Vec<usize>, Vec<usize>) {
+    // Any other decision has its own time, and its message was said before.
+    let answers = [decision_id(id), answer_decision(&t.id)];
     let rests = t
         .decisions
         .iter()
         .filter(|d| d.message.as_deref() == Some(id));
-    let times: BTreeSet<_> = rests
-        .map(|d| d.at.as_str())
-        .chain(t.answer.as_ref().map(|a| a.at.as_str()))
-        .collect();
+    let (of_answer, of_others): (Vec<&Decision>, Vec<&Decision>) =
+        rests.partition(|d| answers.contains(&d.id));
     let mut all: Vec<_> = t.messages.iter().enumerate().collect();
     all.retain(|(_, m)| m.id.as_deref() == Some(id));
     // The first of those with the least.
     let own = all.iter().min_by_key(|(_, m)| {
-        let owners = m.sender == OWNER;
-        let of_kept = kept.is_some_and(|kept| m.is_of(kept));
         (
-            !owners,
-            !(owners && times.contains(m.at.as_str())),
-            !of_kept,
+            m.sender != OWNER,
+            !of_answer.iter().any(|d| d.at == m.at),
+            !kept.is_some_and(|kept| m.is_of(kept)),
+            of_others.iter().any(|d| m.at >= d.at),
         )
     });
     let Some(&(own, holder)) = own else {
@@ -478,20 +488,32 @@ mod tests {
             m
         };
         let (own, one, two) = (message("m-1"), seats("One."), seats("Two."));
-        let decision = json!([{ "id": "d-1", "at": "20261224T110000Z", "line": "So.",
-            "by": "owner", "message": "m-1" }]);
-        for (all, kept, others, again) in [
+        let then = later(own.clone());
+        let (cites, answers) = ("d-1".to_owned(), decision_id("m-1"));
+        for (id, all, kept, others, again) in [
             (
+                &cites,
                 vec![&one, &own, &one, &own],
                 Some(&one),
                 vec![0],
                 vec![2, 3],
             ),
-            (vec![&one, &two], Some(&two), vec![0], vec![]),
-            (vec![&one, &two, &two], None, vec![1], vec![2]),
-            // The decision was made with the later one.
-            (vec![&own, &later(own.clone())], Some(&own), vec![0], vec![]),
+            (&cites, vec![&one, &two], Some(&two), vec![0], vec![]),
+            (&cites, vec![&one, &two, &two], None, vec![1], vec![2]),
+            // A decision rests on what was said before it. The answer's is of the same time.
+            (&cites, vec![&own, &then], Some(&own), vec![1], vec![]),
+            (&cites, vec![&then, &own], None, vec![0], vec![]),
+            (&answers, vec![&own, &then], Some(&own), vec![0], vec![]),
+            (
+                &answer_decision(ID),
+                vec![&own, &then],
+                None,
+                vec![0],
+                vec![],
+            ),
         ] {
+            let decision = json!([{ "id": id, "at": then["at"], "line": "So.", "by": "owner",
+                "message": "m-1" }]);
             let raw = json!({ "messages": all, "decisions": decision });
             let t = mended(ID, &raw, None, AT).unwrap();
             assert_eq!(t.messages.len(), all.len());
