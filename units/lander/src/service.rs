@@ -3093,26 +3093,26 @@ impl Lander {
                             lane.asked.insert(id, (ask.request.clone(), told));
                         }
                         Err(e) => {
-                            if fresh {
-                                let recorded = match build.as_deref() {
-                                    Some(id) => plan::recorded(self.hub.as_ref(), id).await,
-                                    None => Ok(false),
-                                };
-                                match recorded {
-                                    Ok(true) => accepted = true,
-                                    Ok(false) => {
-                                        untaken = true;
+                            let recorded = match build.as_deref() {
+                                Some(id) => plan::recorded(self.hub.as_ref(), id).await,
+                                None => Ok(false),
+                            };
+                            match recorded {
+                                Ok(true) => accepted = true,
+                                Ok(false) => {
+                                    untaken = true;
+                                    if fresh {
                                         timed_out = true;
                                     }
-                                    Err(check_err) => {
-                                        untaken = true;
-                                        uncertain_wide = true;
-                                        let where_ = format!("{}#{}", ask.repo, ask.pr);
-                                        trouble.get_or_insert(check_err.context(where_));
-                                    }
                                 }
-                            } else {
-                                untaken = true;
+                                Err(check_err) => {
+                                    untaken = true;
+                                    if fresh {
+                                        uncertain_wide = true;
+                                    }
+                                    let where_ = format!("{}#{}", ask.repo, ask.pr);
+                                    trouble.get_or_insert(check_err.context(where_));
+                                }
                             }
                             failed = Some(e);
                         }
