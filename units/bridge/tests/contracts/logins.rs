@@ -486,7 +486,7 @@ async fn a_forced_start_with_no_reading_never_takes_a_later_sign_in_for_run_usag
     // A vendor account signs in before the forced turn emits evt.roles.run.
     says(&w, figures(GUARDED, w.h.p.clock.now()));
     w.read_account(GUARDED).await;
-    w.roles.release(1).await;
+    w.roles.release(&w.h.p.hub, 1).await;
     w.h.ack(&place).await;
 
     assert!(w.h.events("evt.roles.run").is_empty());
@@ -523,7 +523,7 @@ async fn real_admission_keeps_the_admitted_account_across_mid_turn_changes_and_r
     assert_eq!(doc["turn"]["account"], GUARDED);
     says(&w, figures(OTHER, w.h.p.clock.now()));
     w.read_account(OTHER).await;
-    w.roles.release(1).await;
+    w.roles.release(&w.h.p.hub, 1).await;
     w.h.ack(&p1).await;
 
     // 2. Topic admission (`topics.rs`).
@@ -542,7 +542,7 @@ async fn real_admission_keeps_the_admitted_account_across_mid_turn_changes_and_r
     assert_eq!(doc["turn"]["account"], OTHER);
     says(&w, figures(GUARDED, w.h.p.clock.now()));
     w.read_account(GUARDED).await;
-    w.roles.release(2).await;
+    w.roles.release(&w.h.p.hub, 2).await;
     w.h.ack(&p2).await;
 
     // 3. Control seat admission (`dispatch.rs`).
@@ -561,17 +561,15 @@ async fn real_admission_keeps_the_admitted_account_across_mid_turn_changes_and_r
     assert_eq!(doc["turn"]["account"], GUARDED);
     says(&w, figures(OTHER, w.h.p.clock.now()));
     w.read_account(OTHER).await;
-    w.h.p
-        .hub
-        .until(|hub| {
-            messages(hub, "evt.bridge.seat").iter().any(|m| {
-                m.body["seat"] == control_seat
-                    && m.body["state"] == "busy"
-                    && m.body["turn"]["id"] == doc["turn"]["id"]
-            })
+    w.h.until_without_crash(|hub| {
+        messages(hub, "evt.bridge.seat").iter().any(|m| {
+            m.body["seat"] == control_seat
+                && m.body["state"] == "busy"
+                && m.body["turn"]["id"] == doc["turn"]["id"]
         })
-        .await;
-    w.roles.release(3).await;
+    })
+    .await;
+    w.roles.release(&w.h.p.hub, 3).await;
     w.h.ack(&p3).await;
 
     let runs = w.h.events("evt.roles.run");

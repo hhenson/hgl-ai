@@ -515,6 +515,19 @@ impl H {
             })
             .await;
     }
+    /// Wait for `ready`, failing at once if a turn crashes without a result (either its
+    /// command did not start or the stand-in exited before giving a result).
+    async fn until_without_crash(&self, ready: impl Fn(&MemoryHub) -> bool) {
+        self.p
+            .hub
+            .until(|hub| {
+                if let Some(why) = turn_crashed(hub) {
+                    panic!("{why}");
+                }
+                ready(hub)
+            })
+            .await;
+    }
     /// Take the next delivery from `stream`, failing at once if a turn crashes without a
     /// result (such as when its command did not start).
     async fn next_delivery(&self, stream: &mut kit::Deliveries) -> kit::Delivery {
@@ -1172,7 +1185,7 @@ async fn restart_fails_an_admitted_turn_once_without_another_command() {
     h.roles.answer("assign.json").unwrap();
     let running = h.start().await;
     let place = h.send("admitted").await;
-    h.until(|hub| !messages(hub, "req.builder.run").is_empty())
+    h.until_without_crash(|hub| !messages(hub, "req.builder.run").is_empty())
         .await;
     let end_id = h.record().await["turn"]["end_id"].clone();
     assert!(h.p.hub.events(&place).is_empty());
@@ -1346,7 +1359,25 @@ async fn waiting_for_a_turns_request_fails_when_the_command_does_not_start() {
     h.opts.roles = h.opts.data_dir.join("absent");
     let _running = h.start().await;
     h.send("first").await;
-    h.until(|hub| !messages(hub, "req.builder.run").is_empty())
+    h.until_without_crash(|hub| !messages(hub, "req.builder.run").is_empty())
+        .await;
+}
+
+/// Waiting for a turn's request on the hub also fails at once when the stand-in exits
+/// without giving a result (producing a bare `crashed` ending).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "crashed with no result")]
+async fn waiting_for_a_turns_request_fails_when_the_command_exits_without_a_result() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = H::new(json!([])).await;
+    let exit_one = h._dir.path().join("exit-one");
+    std::fs::write(&exit_one, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+    std::fs::set_permissions(&exit_one, std::fs::Permissions::from_mode(0o755)).unwrap();
+    h.opts.roles = exit_one;
+    let _running = h.start().await;
+    h.send("first").await;
+    h.until_without_crash(|hub| !messages(hub, "req.builder.run").is_empty())
         .await;
 }
 

@@ -246,11 +246,31 @@ impl Script {
         // SAFETY: `path` is a C string that lives through the call.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     }
-    async fn release(&self, run: usize) {
+    async fn release(&self, hub: &MemoryHub, run: usize) {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(why) = turn_crashed(hub) {
+            panic!("{why}");
+        }
         let path = self.0.join(format!("gate.{run}"));
-        tokio::task::spawn_blocking(move || std::fs::write(path, "\n").unwrap())
-            .await
-            .unwrap();
+        let write_path = path.clone();
+        let mut writer = tokio::task::spawn_blocking(move || std::fs::write(write_path, "\n"));
+        tokio::select! {
+            biased;
+            wrote = &mut writer => {
+                wrote.unwrap().unwrap();
+            }
+            () = hub.until(|h| turn_crashed(h).is_some()) => {
+                // Open the read end non-blockingly so any blocked O_WRONLY open unblocks,
+                // and wait for the blocking thread to finish before unwinding.
+                let drain = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path);
+                let _ = writer.await;
+                drop(drain);
+                panic!("{}", turn_crashed(hub).unwrap());
+            }
+        }
     }
     /// Run N has the bridge send `message` while it runs.
     fn sends(&self, run: usize, message: Value) {
@@ -5362,6 +5382,82 @@ async fn a_refused_ending_is_published_once_as_v3_and_kept_in_the_seat_record() 
     running.stop().await.unwrap();
     w.check();
 }
+/// Review turns targeting two PRs that share the same head stamp each admitted
+/// note's `about.repo`, `about.issue`, and `about.pr` onto both `started` and
+/// `ended` `evt.bridge.turn` envelopes, including across a restart before the
+/// end is published.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn review_turns_stamp_admitted_about_pr_across_restart_for_shared_head_prs() {
+    const REVIEW: &str = "doc.bridge.seat.worker.review.demo.12";
+    let mut w = W::new().await;
+    w.roles.answers(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[review-demo#12]","result_ok":true}}));
+    let running = w.start().await;
+    w.bind("review", 1).await;
+    // Let started go out; cut the first publish of ended before stopping.
+    w.h.p.hub.cut("evt.bridge.turn", 1);
+    let hub = w.h.p.connect("coordinator");
+    let review_note = |id: &str, pr: u64| {
+        let body = json!({"text":format!("Review PR {pr}."),"review":{"round":1}});
+        Draft::new("note.review", body).id(id).about(kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(pr),
+            head: Some(H1.into()),
+            ..Default::default()
+        })
+    };
+    let first = hub
+        .send_note_to(&worker("review"), review_note("look-40", 40))
+        .await
+        .unwrap()
+        .place;
+    let decided = |d: &Value| d.get("turn").is_none() && d["turns"][0]["published"] == false;
+    let doc = w.until(REVIEW, decided).await;
+    let expected_40 = kit::About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        pr: Some(40),
+        ..Default::default()
+    };
+    assert_eq!(doc["turns"][0]["about"], json!(expected_40));
+    running.stop().await.unwrap();
+    assert!(w.turns("ended").is_empty());
+
+    let running = w.start().await;
+    w.h.ack(&first).await;
+    let published = |d: &Value| d["turns"][0]["published"] == true;
+    w.until(REVIEW, published).await;
+    let second = hub
+        .send_note_to(&worker("review"), review_note("look-41", 41))
+        .await
+        .unwrap()
+        .place;
+    w.h.ack(&second).await;
+    let both = |d: &Value| {
+        d["turns"]
+            .as_array()
+            .is_some_and(|t| t.len() == 2 && t[1]["published"] == true)
+    };
+    w.until(REVIEW, both).await;
+
+    let expected_41 = kit::About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        pr: Some(41),
+        ..Default::default()
+    };
+    let starts = w.turns("started");
+    let ended = w.turns("ended");
+    assert_eq!((starts.len(), ended.len()), (2, 2));
+    assert_eq!(starts[0].env.about.as_ref(), Some(&expected_40));
+    assert_eq!(ended[0].env.about.as_ref(), Some(&expected_40));
+    assert_eq!(starts[1].env.about.as_ref(), Some(&expected_41));
+    assert_eq!(ended[1].env.about.as_ref(), Some(&expected_41));
+    running.stop().await.unwrap();
+    w.check();
+}
 
 /// Waiting on a turn's reply pipe fails at once when the turn's command cannot start,
 /// instead of blocking on a FIFO with no writer (hgl-ai#5183).
@@ -5377,4 +5473,19 @@ async fn waiting_on_a_reply_pipe_fails_when_the_command_does_not_start() {
     w.roles.pipes_reply(1);
     w.assign("long").await;
     w.roles.replied(&w.h.p.hub, 1).await;
+}
+
+/// Releasing a turn's gate fails at once when the turn's command cannot start,
+/// unblocking the FIFO open instead of hanging without a reader (hgl-ai#5183).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn releasing_a_gate_fails_when_the_command_does_not_start() {
+    let mut w = W::new().await;
+    w.h.opts.roles = w.h.opts.data_dir.join("absent");
+    let _running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.gate(1);
+    w.assign("gated").await;
+    w.roles.release(&w.h.p.hub, 1).await;
 }

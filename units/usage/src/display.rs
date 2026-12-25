@@ -1,6 +1,9 @@
 //! Display and staleness helpers moved from v2 `crates/usage/src/lib.rs`.
 
+use std::collections::BTreeMap;
+
 use hgl_ai_kit::{Time, clock::parse_stamp};
+use serde::Deserialize;
 
 use crate::record::UsageRecord;
 use crate::way;
@@ -113,6 +116,24 @@ fn spent(r: &UsageRecord, now: Time) -> Vec<String> {
     out
 }
 
+fn render_rows(rows: &[Vec<String>]) -> String {
+    let cols = rows.first().map_or(0, Vec::len);
+    let widths: Vec<usize> = (0..cols)
+        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for r in rows {
+        let cells: Vec<String> = r
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        out.push_str(cells.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 /// The `usage show` table: one row per bucket, then the records' notes; a STATE column
 /// names each stale record's state (`usage show --all`).
 pub fn table(records: &[UsageRecord], now: Time) -> String {
@@ -194,24 +215,405 @@ pub fn table(records: &[UsageRecord], now: Time) -> String {
             notes.push(format!("{key}: unparsed: {}", sanitize(u)));
         }
     }
-    let widths: Vec<usize> = (0..head.len())
-        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
-        .collect();
-    let mut out = String::new();
-    for r in &rows {
-        let cells: Vec<String> = r
-            .iter()
-            .zip(&widths)
-            .map(|(c, w)| format!("{c:<w$}"))
-            .collect();
-        out.push_str(cells.join("  ").trim_end());
-        out.push('\n');
-    }
+    let mut out = render_rows(&rows);
     for n in notes {
         out.push_str(&n);
         out.push('\n');
     }
     out
+}
+
+/// Token and optional monetary cost view of `figure.v1`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct FigureView {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cost: Option<f64>,
+    #[serde(default)]
+    pub currency: Option<String>,
+}
+
+fn format_cost(cost: Option<f64>, currency: Option<&str>) -> String {
+    match (cost, currency) {
+        (Some(amount), Some(currency)) if amount.is_finite() => {
+            format!("{amount:.2} {}", sanitize(currency))
+        }
+        _ => "-".to_owned(),
+    }
+}
+
+/// Last-turn summary from `doc.usage.seat.v1`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SeatLastView {
+    pub id: String,
+    pub seat: String,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub ended_at: Option<String>,
+    pub outcome: String,
+}
+
+/// One per-day row of `doc.usage.seat.v1`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SeatDayView {
+    pub day: String,
+    #[serde(rename = "for")]
+    pub cause: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub turns: u64,
+    #[serde(default)]
+    pub cost: Option<FigureView>,
+    #[serde(default)]
+    pub unknown: Option<u64>,
+}
+
+/// Display view of `doc.usage.seat.v1`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SeatSummary {
+    pub seat: String,
+    #[serde(default)]
+    pub turns: Option<u64>,
+    #[serde(default)]
+    pub outcomes: Option<BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub last: Option<SeatLastView>,
+    #[serde(default)]
+    pub days: Vec<SeatDayView>,
+}
+
+impl SeatSummary {
+    /// Sum of `outcomes` when present; `Err` on `u64` overflow.
+    pub fn outcomes_sum(&self) -> Result<Option<u64>, &'static str> {
+        let Some(outcomes) = &self.outcomes else {
+            return Ok(None);
+        };
+        let mut sum = 0u64;
+        for &count in outcomes.values() {
+            sum = sum.checked_add(count).ok_or("seat outcomes overflow")?;
+        }
+        Ok(Some(sum))
+    }
+
+    /// Total turns when stated via `turns` or `outcomes`; `Err` on `u64` overflow.
+    pub fn total_turns(&self) -> Result<Option<u64>, &'static str> {
+        let outcomes = self.outcomes_sum()?;
+        Ok(self.turns.or(outcomes))
+    }
+}
+
+fn seat_days_cost(s: &SeatSummary) -> String {
+    let mut by_currency = BTreeMap::<String, f64>::new();
+    let mut min_day: Option<&str> = None;
+    let mut max_day: Option<&str> = None;
+    let mut unpriced_in_days = false;
+    let mut days_turns = Some(0u64);
+    let mut days_in = Some(0u64);
+    let mut days_out = Some(0u64);
+    for day in &s.days {
+        let d = day.day.as_str();
+        min_day = Some(min_day.map_or(d, |cur| cur.min(d)));
+        max_day = Some(max_day.map_or(d, |cur| cur.max(d)));
+        days_turns = days_turns.and_then(|acc| acc.checked_add(day.turns));
+        if day.unknown.unwrap_or(0) > 0 {
+            unpriced_in_days = true;
+        }
+        match &day.cost {
+            Some(fig) => {
+                days_in = days_in.and_then(|acc| acc.checked_add(fig.input_tokens));
+                days_out = days_out.and_then(|acc| acc.checked_add(fig.output_tokens));
+                if let (Some(amount), Some(currency)) = (fig.cost, fig.currency.as_deref())
+                    && amount.is_finite()
+                {
+                    *by_currency.entry(sanitize(currency)).or_default() += amount;
+                } else if day.turns > 0 || fig.input_tokens > 0 || fig.output_tokens > 0 {
+                    unpriced_in_days = true;
+                }
+            }
+            None if day.turns > 0 => unpriced_in_days = true,
+            None => {}
+        }
+    }
+    if by_currency.is_empty() {
+        return "-".to_owned();
+    }
+    let amounts = by_currency
+        .into_iter()
+        .map(|(currency, total)| format!("{total:.2} {currency}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let total_turns = s.total_turns().ok().flatten();
+    let complete = !unpriced_in_days
+        && total_turns.is_some()
+        && total_turns == days_turns
+        && s.input_tokens.is_some()
+        && s.input_tokens == days_in
+        && s.output_tokens.is_some()
+        && s.output_tokens == days_out;
+    let period = match (min_day, max_day) {
+        (Some(lo), Some(hi)) if lo == hi => sanitize(lo),
+        (Some(lo), Some(hi)) => format!("{}..{}", sanitize(lo), sanitize(hi)),
+        _ => String::new(),
+    };
+    match (complete, period.is_empty()) {
+        (true, true) => amounts,
+        (true, false) => format!("{amounts} ({period})"),
+        (false, true) => format!("{amounts} (partial)"),
+        (false, false) => format!("{amounts} (partial, {period})"),
+    }
+}
+
+fn seat_last_stamp(last: &SeatLastView) -> Option<&str> {
+    last.ended_at
+        .as_deref()
+        .or(last.started_at.as_deref())
+        .or_else(|| last.id.get(..16).filter(|s| parse_stamp(s).is_some()))
+}
+
+fn opt_text(s: Option<&str>) -> String {
+    s.map_or_else(|| "-".to_owned(), sanitize)
+}
+
+fn seat_days_table(days: &[SeatDayView]) -> String {
+    let show_unknown = days.iter().any(|d| d.unknown.is_some());
+    let mut head = vec!["DAY", "FOR", "MODEL", "TURNS"];
+    head.extend(["INPUT", "OUTPUT", "COST"]);
+    if show_unknown {
+        head.push("UNKNOWN");
+    }
+    let mut rows: Vec<Vec<String>> = vec![head.into_iter().map(str::to_owned).collect()];
+    for d in days {
+        let (input, output, cost) = match &d.cost {
+            Some(c) => (
+                c.input_tokens.to_string(),
+                c.output_tokens.to_string(),
+                format_cost(c.cost, c.currency.as_deref()),
+            ),
+            None => ("-".to_owned(), "-".to_owned(), "-".to_owned()),
+        };
+        let mut row = vec![
+            sanitize(&d.day),
+            sanitize(&d.cause),
+            opt_text(d.model.as_deref()),
+            d.turns.to_string(),
+            input,
+            output,
+            cost,
+        ];
+        if show_unknown {
+            let unknown = match d.unknown {
+                Some(n) => n.to_string(),
+                None => "-".to_owned(),
+            };
+            row.push(unknown);
+        }
+        rows.push(row);
+    }
+    render_rows(&rows)
+}
+
+/// The `usage seats` table: one row per seat, and a daily breakdown when showing one named
+/// seat with per-day rows. `DAYS_COST` sums only priced entries retained in `days`, labelled
+/// with its period and `partial` whenever history or unpriced rows are excluded.
+pub fn seats_table(seats: &[SeatSummary], now: Time, show_days: bool) -> String {
+    let mut head = vec!["SEAT", "TURNS", "INPUT", "OUTPUT", "DAYS_COST"];
+    head.extend(["OUTCOME", "LAST", "AGE"]);
+    let mut rows: Vec<Vec<String>> = vec![head.into_iter().map(str::to_owned).collect()];
+    for s in seats {
+        let turns = match s.total_turns() {
+            Ok(Some(n)) => n.to_string(),
+            Ok(None) => "-".to_owned(),
+            Err(_) => "?".to_owned(),
+        };
+        let input = match s.input_tokens {
+            Some(n) => n.to_string(),
+            None => "-".to_owned(),
+        };
+        let output = match s.output_tokens {
+            Some(n) => n.to_string(),
+            None => "-".to_owned(),
+        };
+        let (outcome, last_at, last_age) = match &s.last {
+            Some(last) => {
+                let stamp = seat_last_stamp(last);
+                let last_at = opt_text(stamp);
+                let last_age = match stamp.and_then(parse_stamp) {
+                    Some(t) => age((now - t).num_seconds()),
+                    None => "-".to_owned(),
+                };
+                (sanitize(&last.outcome), last_at, last_age)
+            }
+            None => {
+                let day = opt_text(s.days.first().map(|d| d.day.as_str()));
+                ("-".to_owned(), day, "-".to_owned())
+            }
+        };
+        rows.push(vec![
+            sanitize(&s.seat),
+            turns,
+            input,
+            output,
+            seat_days_cost(s),
+            outcome,
+            last_at,
+            last_age,
+        ]);
+    }
+    let mut out = render_rows(&rows);
+    if show_days
+        && let [one] = seats
+        && !one.days.is_empty()
+    {
+        out.push('\n');
+        out.push_str(&seat_days_table(&one.days));
+    }
+    out
+}
+
+/// Display view of a task's cost statement (`evt.usage.cost.v1`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TaskStatementView {
+    pub cost: FigureView,
+    #[serde(default)]
+    pub workers: Vec<TaskWorkerView>,
+    #[serde(default)]
+    pub control: Vec<TaskControlView>,
+}
+
+/// One worker's totals and bindings in [`TaskStatementView`].
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TaskWorkerView {
+    pub worker: TaskWorkerSeatView,
+    pub cost: FigureView,
+    #[serde(default)]
+    pub bindings: Vec<TaskBindingView>,
+}
+
+/// The worker seat's role.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TaskWorkerSeatView {
+    pub role: String,
+}
+
+/// One binding's metadata and totals in [`TaskWorkerView`].
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TaskBindingView {
+    pub number: u64,
+    pub host: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    pub cost: FigureView,
+}
+
+/// One control topic's totals in [`TaskStatementView`].
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TaskControlView {
+    pub seat: TaskControlSeatView,
+    pub cost: FigureView,
+}
+
+/// The control topic's seat name.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TaskControlSeatView {
+    pub name: String,
+}
+
+struct TaskRow<'a> {
+    role: String,
+    binding: String,
+    host: String,
+    account: String,
+    model: String,
+    effort: String,
+    fig: &'a FigureView,
+}
+
+/// The `usage task` table: per-worker/binding totals, control topics, and task total.
+pub fn task_table(stmt: &TaskStatementView) -> String {
+    let show_effort = stmt
+        .workers
+        .iter()
+        .any(|w| w.bindings.iter().any(|b| b.effort.is_some()));
+    let mut head = vec!["ROLE", "BINDING", "HOST", "ACCOUNT", "MODEL"];
+    if show_effort {
+        head.push("EFFORT");
+    }
+    head.extend(["INPUT", "OUTPUT", "COST"]);
+    let mut rows: Vec<Vec<String>> = vec![head.into_iter().map(str::to_owned).collect()];
+    let mut push_row = |entry: TaskRow<'_>| {
+        let mut row = vec![
+            entry.role,
+            entry.binding,
+            entry.host,
+            entry.account,
+            entry.model,
+        ];
+        if show_effort {
+            row.push(entry.effort);
+        }
+        let fig = entry.fig;
+        row.push(fig.input_tokens.to_string());
+        row.push(fig.output_tokens.to_string());
+        row.push(format_cost(fig.cost, fig.currency.as_deref()));
+        rows.push(row);
+    };
+    let dash = || "-".to_owned();
+    for w in &stmt.workers {
+        let role = sanitize(&w.worker.role);
+        for b in &w.bindings {
+            push_row(TaskRow {
+                role: role.clone(),
+                binding: b.number.to_string(),
+                host: sanitize(&b.host),
+                account: b.account.as_deref().map_or_else(dash, sanitize),
+                model: b.model.as_deref().map_or_else(dash, sanitize),
+                effort: b.effort.as_deref().map_or_else(dash, sanitize),
+                fig: &b.cost,
+            });
+        }
+        if w.bindings.len() > 1 {
+            push_row(TaskRow {
+                role,
+                binding: "total".to_owned(),
+                host: dash(),
+                account: dash(),
+                model: dash(),
+                effort: dash(),
+                fig: &w.cost,
+            });
+        }
+    }
+    for c in &stmt.control {
+        push_row(TaskRow {
+            role: format!("control:{}", sanitize(&c.seat.name)),
+            binding: dash(),
+            host: dash(),
+            account: dash(),
+            model: dash(),
+            effort: dash(),
+            fig: &c.cost,
+        });
+    }
+    push_row(TaskRow {
+        role: "total".to_owned(),
+        binding: dash(),
+        host: dash(),
+        account: dash(),
+        model: dash(),
+        effort: dash(),
+        fig: &stmt.cost,
+    });
+    render_rows(&rows)
 }
 
 #[cfg(test)]
@@ -386,5 +788,165 @@ codex.0123456789ab: unparsed: odd line
             .collect();
         assert_eq!(states, ["STATE", "-", "replaced", "seen"], "{out}");
         assert!(out.contains("not seen"), "{out}");
+    }
+
+    #[test]
+    fn seats_table_summary_and_days() {
+        let now = parse_stamp("20261223T170000Z").unwrap();
+        let deputy: SeatSummary = serde_json::from_value(serde_json::json!({
+            "seat": "deputy",
+            "turns": 9,
+            "outcomes": {"clean": 8, "cannot-start": 1},
+            "input_tokens": 310_000_000,
+            "output_tokens": 9_100_000,
+            "last": {
+                "id": "20261223T160000Z-host-a-deputy-1-1",
+                "seat": "deputy",
+                "outcome": "clean"
+            },
+            "days": [
+                {
+                    "day": "2026-12-24",
+                    "for": "said",
+                    "model": "claude-opus-5-5",
+                    "turns": 3,
+                    "cost": {
+                        "input_tokens": 410_000,
+                        "output_tokens": 9_200,
+                        "cost": 1.84,
+                        "currency": "USD"
+                    }
+                },
+                {
+                    "day": "2026-12-24",
+                    "for": "wake",
+                    "turns": 1,
+                    "unknown": 1
+                }
+            ]
+        }))
+        .unwrap();
+        let summary = seats_table(std::slice::from_ref(&deputy), now, false);
+        assert_eq!(
+            summary,
+            "\
+SEAT    TURNS  INPUT      OUTPUT   DAYS_COST                       OUTCOME  LAST              AGE
+deputy  9      310000000  9100000  1.84 USD (partial, 2026-12-24)  clean    20261223T160000Z  60m
+"
+        );
+        let detailed = seats_table(std::slice::from_ref(&deputy), now, true);
+        assert_eq!(
+            detailed,
+            "\
+SEAT    TURNS  INPUT      OUTPUT   DAYS_COST                       OUTCOME  LAST              AGE
+deputy  9      310000000  9100000  1.84 USD (partial, 2026-12-24)  clean    20261223T160000Z  60m
+
+DAY         FOR   MODEL            TURNS  INPUT   OUTPUT  COST      UNKNOWN
+2026-12-24  said  claude-opus-5-5  3      410000  9200    1.84 USD  -
+2026-12-24  wake  -                1      -       -       -         1
+"
+        );
+
+        // Complete days coverage omits "partial"; missing turns/outcomes stays "-".
+        let complete: SeatSummary = serde_json::from_value(serde_json::json!({
+            "seat": "full",
+            "turns": 2,
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "days": [{
+                "day": "2026-12-24",
+                "for": "said",
+                "turns": 2,
+                "cost": {
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "cost": 0.5,
+                    "currency": "USD"
+                }
+            }]
+        }))
+        .unwrap();
+        let sparse: SeatSummary = serde_json::from_value(serde_json::json!({
+            "seat": "empty"
+        }))
+        .unwrap();
+        let pair = seats_table(&[complete, sparse], now, false);
+        assert_eq!(
+            pair,
+            "\
+SEAT   TURNS  INPUT  OUTPUT  DAYS_COST              OUTCOME  LAST        AGE
+full   2      1000   200     0.50 USD (2026-12-24)  -        2026-12-24  -
+empty  -      -      -       -                      -        -           -
+"
+        );
+    }
+
+    #[test]
+    fn task_table_renders_workers_bindings_control_and_total() {
+        let fig = |input: u64, output: u64, cost: f64| {
+            serde_json::json!({
+                "input_tokens": input,
+                "output_tokens": output,
+                "cost": cost,
+                "currency": "USD"
+            })
+        };
+        let stmt: TaskStatementView = serde_json::from_value(serde_json::json!({
+            "cost": fig(231_100, 30_400, 5.51),
+            "workers": [
+                {
+                    "worker": {"role": "impl"},
+                    "cost": fig(182_000, 24_100, 4.82),
+                    "bindings": [
+                        {
+                            "number": 1,
+                            "host": "host-a",
+                            "account": "claude-a",
+                            "model": "claude-opus-5-5",
+                            "cost": fig(120_000, 16_000, 3.2)
+                        },
+                        {
+                            "number": 2,
+                            "host": "host-a",
+                            "account": "claude-b",
+                            "model": "claude-opus-5-5",
+                            "cost": fig(62_000, 8_100, 1.62)
+                        }
+                    ]
+                },
+                {
+                    "worker": {"role": "review-final"},
+                    "cost": fig(40_100, 5_100, 0.49),
+                    "bindings": [
+                        {
+                            "number": 1,
+                            "host": "host-b",
+                            "account": "codex-b",
+                            "model": "gpt-6.2-sol",
+                            "cost": fig(40_100, 5_100, 0.49)
+                        }
+                    ]
+                }
+            ],
+            "control": [
+                {
+                    "seat": {"name": "designer"},
+                    "cost": fig(9_000, 1_200, 0.2)
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            task_table(&stmt),
+            "\
+ROLE              BINDING  HOST    ACCOUNT   MODEL            INPUT   OUTPUT  COST
+impl              1        host-a  claude-a  claude-opus-5-5  120000  16000   3.20 USD
+impl              2        host-a  claude-b  claude-opus-5-5  62000   8100    1.62 USD
+impl              total    -       -         -                182000  24100   4.82 USD
+review-final      1        host-b  codex-b   gpt-6.2-sol      40100   5100    0.49 USD
+control:designer  -        -       -         -                9000    1200    0.20 USD
+total             -        -       -         -                231100  30400   5.51 USD
+"
+        );
     }
 }
