@@ -47,7 +47,7 @@ pub(crate) struct Question {
     text: bool,
 }
 
-fn is_open(thread: &Value) -> bool {
+pub(crate) fn is_open(thread: &Value) -> bool {
     thread["kind"] == "question" && thread["state"] == "open"
 }
 
