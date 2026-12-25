@@ -134,8 +134,14 @@ here, as two providers may each do a part: `roles` forms `evt.roles.ready` and
 the bridge publishes it. To move a contract to another unit, use
 `hgl-ai deploy override roll`.
 
-Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
-`hgl-ai restart HOST`. `restarts` in deploy status has the `hgl-ai hold clear` for each
+Use `hgl-ai deploy status [--host HOST] [--unit UNIT] [--waiting]`,
+`hgl-ai deploy rollback UNIT` and `hgl-ai restart HOST`. Without `--json`,
+`hgl-ai deploy status` prints a tabular summary of active and waiting flights,
+per-host unit versions (`installed`, `prior`, state and waiting reason), ways
+past stalls, and pending restarts; `--json` preserves the structured document
+output (filtered by any flags given). `--host HOST` narrows to one host,
+`--unit UNIT` narrows to one unit, and `--waiting` limits output to active,
+behind, stalled, or pending items. `restarts` in deploy status has the `hgl-ai hold clear` for each
 restart that is not done, also of a host without a report. The `hgl-ai restart` that waits
 for a hold which is cleared goes on waiting where the bridge of the host has answered, as the restart then
 still comes. Else it ends with an error, and `restarts` of the host shows whether one came. Restart waits for the agent's decision, which

@@ -16,6 +16,7 @@ pub mod rights;
 pub mod round;
 mod service;
 pub mod slots;
+pub mod status;
 pub mod upgrade;
 mod ways;
 use anyhow::{Context, Result, bail, ensure};

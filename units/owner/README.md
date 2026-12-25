@@ -494,6 +494,7 @@ in the thread is kept as a plain message. Only the seat that asked withdraws a q
 hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
                    [--repo REPO] [--issue REPO#N] [--decided] [--limit N]
 hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
+hgl-ai thread show ID [--tail N | --decisions-only]
 hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
                    [--decided] [--via page|slack|terminal] [--limit N] [--after NEXT]
 hgl-ai thread since [D | --after-file FILE] [--limit N]
@@ -523,6 +524,13 @@ go by the issue that the thread is linked to, in upper or lower case; `find --pr
 repository that only a message or a change names. `--decided` keeps a thread whose record has a
 decision that is neither struck nor replaced. `--limit`, 1 or more, keeps the first N of what is
 left. `unreadable` names every record that cannot be read, whatever the flags.
+
+`show --tail N`, 1 or more, leaves out all messages but the newest N and says how many it left out;
+the rest of the thread stays. With `--json`, `older` counts them too, so `import` refuses such a
+thread as not whole. `show --decisions-only` gives the decisions in the thread's record, those
+struck or replaced too and marked so, or says that there are none; with `--json` it is `thread` (the
+ID), `decisions`, and `partial`, true where older decisions can be missing. Neither goes with the
+other, nor with `--at`, `--before` or `--after`.
 
 `find` and `show --at` ask the unit. D is a day of the machine's own zone, `YYYY-MM-DD`, or a time,
 `YYYYMMDDTHHMMSSZ`; `--to` a day has that day too, and `--around` a day is its noon. `--project` and

@@ -1726,20 +1726,6 @@ fn skip_override_draft(way: &str, args: &[&str]) -> Result<Draft> {
     Ok(draft)
 }
 
-async fn status_command(h: &dyn Hub) -> Result<Value> {
-    let mut hosts = Map::new();
-    for name in h.doc_keys("doc.deploy.host.").await? {
-        let doc = h.doc_get(&name).await?.context("host missing")?;
-        hosts.insert(name, doc.value);
-    }
-    // Not every reader of the status can read the rules.
-    let rules = h.doc_get(RULES).await.ok().flatten();
-    let rules = rules.map(|d| d.value).unwrap_or_default();
-    let restarts = ways::restarts(&rules, &hosts);
-    let set = h.doc_get(SET).await?.map(|d| d.value);
-    Ok(json!({ "set": set, "hosts": hosts, "restarts": restarts }))
-}
-
 async fn rollback_command(h: &dyn Hub, unit: &str) -> Result<Value> {
     let mut pair = None;
     for key in h.doc_keys("doc.deploy.host.").await? {
@@ -1821,7 +1807,10 @@ async fn end_override_command(h: &dyn Hub, flight: &str, flags: &[&str]) -> Resu
 pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
-        ["deploy", "status"] => status_command(h).await,
+        ["deploy", "status", flags @ ..] => {
+            let filter = status::StatusFilter::parse(flags)?;
+            status::query(h, &filter).await
+        }
         ["deploy", "rollback", unit] => rollback_command(h, unit).await,
         ["deploy", "override"] | ["override"] => Ok(json!(OVERRIDE_WAYS)),
         ["deploy", "override", "roll", target, flags @ ..] => {
