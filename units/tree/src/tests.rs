@@ -4734,7 +4734,9 @@ fn a_failed_salvage_names_what_it_cannot_delete_or_see() {
         let (trees, hook, dir) = staged_work(&e);
         let shut = e.root.join("work").join(at);
         assert!(at == "salvage" || dir.starts_with(&shut));
-        std::fs::write(&hook, format!("chmod {mode} '{}'", shut.display())).unwrap();
+        // From the bundle's path: the shell reads no name as text of its own.
+        let text = format!(r#"chmod {mode} "${{a%/*}}/../{at}""#);
+        std::fs::write(&hook, text).unwrap();
         let way = failed_salvage(&trees);
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(dir.join("src/mine").is_file());
