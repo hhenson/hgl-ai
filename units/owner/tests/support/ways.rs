@@ -1131,28 +1131,49 @@ async fn a_dropped_message_and_one_of_the_record_both_stay() {
 }
 
 /// The record has other words of the owner, said later, by the id that a decision rests on, and
-/// nothing tells what was there. The decision is told without them.
+/// nothing tells what was there. The decision is told without them, also where they are of the same
+/// second, and where the record has dropped both.
 #[tokio::test]
 async fn a_decision_is_not_told_with_later_words() {
-    let fleet = Fleet::new().await;
-    let mut up = fleet.start().await;
-    fleet.question(&mut up).await;
-    fleet.said("r-1", say(Q, "First.")).await;
-    let mut rests = decide(Q, "Do it.");
-    rests["message"] = json!("r-1");
-    let decision = fleet.decides("r-2", rests).await;
-    fleet.clock.advance(Duration::seconds(30));
-    fleet.said("r-3", say(Q, "Other.")).await;
-    let t = fleet.thread(Q).await;
-    let mut other = t["messages"][2].clone();
-    assert_ne!(other["at"], t["decisions"][0]["at"]);
-    other["id"] = json!("r-1");
-    let change = json!({ "messages": [t["messages"][1], other] });
-    fleet.breaks(&format!("doc.owner.thread.{Q}"), change).await;
-    fleet.decides("r-4", strike(Q, &decision)).await;
-    let told = fleet.decided().pop().unwrap().1;
-    assert_eq!(told["what"], "struck");
-    assert!(told["message"].is_null(), "{told}");
+    for (seconds, dropped) in [(30, false), (0, false), (0, true)] {
+        let case = format!("{seconds} {dropped}");
+        let fleet = Fleet::new().await;
+        let mut up = fleet.start().await;
+        fleet.question(&mut up).await;
+        fleet.said("r-1", say(Q, "First.")).await;
+        let mut rests = decide(Q, "Do it.");
+        rests["message"] = json!("r-1");
+        let decision = fleet.decides("r-2", rests).await;
+        fleet.clock.advance(Duration::seconds(seconds));
+        fleet.said("r-3", say(Q, "Other.")).await;
+        fleet.said("r-4", say(Q, "Last.")).await;
+        let t = fleet.thread(Q).await;
+        let (decided, last) = (&t["messages"][1], &t["messages"][3]);
+        let mut other = t["messages"][2].clone();
+        assert_eq!(other["at"] == t["decisions"][0]["at"], seconds == 0);
+        other["id"] = json!("r-1");
+        let change = match dropped {
+            false => json!({ "messages": [decided, other, last] }),
+            true => json!({ "messages": [last], "older": 2 }),
+        };
+        fleet.breaks(&format!("doc.owner.thread.{Q}"), change).await;
+        if dropped {
+            for (n, message) in [decided, &other].into_iter().enumerate() {
+                let name = format!("doc.owner.whole.{Q}.{}", message["id"].as_str().unwrap());
+                let whole = json!({ "message": message, "n": n });
+                fleet.owner().doc_create(&name, whole).await.unwrap();
+            }
+        }
+        let line = json!({ "line": "Do it now." });
+        fleet.decides("r-5", correct(Q, &decision, line)).await;
+        fleet.decides("r-6", strike(Q, &decision)).await;
+        let told = fleet.decided().split_off(1);
+        let what: Vec<_> = told.iter().map(|(_, told)| &told["what"]).collect();
+        assert_eq!(what, ["corrected", "struck"], "{case}");
+        for (_, told) in &told {
+            assert!(told["message"].is_null(), "{case}: {told}");
+        }
+    }
 }
 
 /// The hub goes away before the other message is kept under its new id, when nothing is kept by the

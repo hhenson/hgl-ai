@@ -688,6 +688,13 @@ pub(crate) fn decision_message(id: &str) -> String {
     derived("decision-message", id)
 }
 
+impl Decision {
+    /// Whether the message of this `id` is the one by which the decision came.
+    pub(crate) fn came_by(&self, id: &str) -> bool {
+        decision_id(id) == self.id || id == decision_message(&self.id)
+    }
+}
+
 /// The least bytes that a record can be set to keep of a text or of a message's links.
 const TEXT_MIN: usize = 1024;
 

@@ -14,7 +14,7 @@ use crate::{
     import::answer_decision,
     model::{
         Answer, Change, Decision, Message, OWNER, Thread, ThreadKind, ThreadState, decision_id,
-        decision_message, derived,
+        derived,
     },
     schema,
     store::{
@@ -271,10 +271,7 @@ fn twins(
     // By their places, where they are known: of what the record still has, all is later than what it
     // dropped.
     let after = |i: usize, m: &Message, d: &Decision| {
-        let says = |m: &Message| {
-            let id = m.id.as_deref();
-            id.is_some_and(|id| decision_id(id) == d.id || id == decision_message(&d.id))
-        };
+        let says = |m: &Message| m.id.as_deref().is_some_and(|id| d.came_by(id));
         let later = m.at > d.at;
         match t.messages.iter().position(says) {
             _ if i == end => later,

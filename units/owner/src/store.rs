@@ -859,6 +859,55 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
     })
 }
 
+/// Whether the message `m` of `t`, by the id that the decision `d` rests on, cannot be what it was made
+/// with, as the record was damaged: it was said after the decision, or it is not alone with that id.
+async fn unfit(hub: &dyn Hub, t: &Thread, m: &model::Message, d: &Decision) -> Result<bool> {
+    let id = m.id.as_deref().unwrap_or_default();
+    if m.at > d.at
+        || t.messages
+            .iter()
+            .filter(|m| m.id.as_deref() == Some(id))
+            .count()
+            > 1
+    {
+        return Ok(true);
+    }
+    // Of one second, the places tell.
+    let said = place(hub, t, &|other| other == id).await?;
+    let decided = place(hub, t, &|other| d.came_by(other)).await?;
+    Ok(said
+        .zip(decided)
+        .is_some_and(|(said, decided)| said > decided))
+}
+
+/// The number in `t` of the first message whose id `is` the one, also where the record has dropped it.
+async fn place(
+    hub: &dyn Hub,
+    t: &Thread,
+    is: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<Option<u64>> {
+    let mut all = (t.older..).zip(&t.messages);
+    if let Some((n, _)) = all.find(|(_, m)| m.id.as_deref().is_some_and(is)) {
+        return Ok(Some(n));
+    }
+    if t.older == 0 {
+        return Ok(None);
+    }
+    let of = format!("{WHOLE}{}.", t.id);
+    let names = hub.doc_keys(&of).await?;
+    let Some(name) = names
+        .iter()
+        .find(|name| name.strip_prefix(&of).is_some_and(is))
+    else {
+        return Ok(None);
+    };
+    match hub.doc_get(name).await {
+        Ok(doc) => Ok(doc.and_then(|doc| doc.value["n"].as_u64().filter(|n| *n < t.older))),
+        Err(HubError::Invalid(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// The body of `evt.owner.decided` for `ev`, which makes `after` of `base`; `None` where
 /// `ev` is no decision. Refused where it names a message or a decision that is not there.
 pub(crate) async fn decided(
@@ -894,9 +943,13 @@ pub(crate) async fn decided(
     let Some(message) = &d.message else {
         return Ok(Some(b));
     };
-    match self::message(hub, base, message).await? {
-        // What was said after the decision is not what it was made with: its record was damaged.
-        Some(m) if m.sender == OWNER && (what == "decided" || m.at <= d.at) => {
+    let there = self::message(hub, base, message).await?;
+    let fits = match &there {
+        Some(m) if what != "decided" => !unfit(hub, base, m, d).await?,
+        _ => true,
+    };
+    match there {
+        Some(m) if m.sender == OWNER && fits => {
             b["message"] = json!({ "id": message, "text": m.body, "at": m.at });
             if let Some(handle) = &m.handle {
                 b["message"]["handle"] = json!(handle);
