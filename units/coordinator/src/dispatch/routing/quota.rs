@@ -82,9 +82,21 @@ impl Routing {
     }
 }
 
-/// Whether the worker took up other notes after this turn.
+/// Whether this turn took up no note.
+fn no_note(turn: &Value) -> bool {
+    turn["notes"].as_array().is_none_or(Vec::is_empty)
+}
+
+/// Whether this turn is a round end that runs alone (#5096). It takes up no
+/// request. An operator's `ready` has no note either, but sends the work on.
+fn round_end_alone(turn: &Value) -> bool {
+    no_note(turn) && turn["override"].is_null()
+}
+
+/// Whether the worker went on after this turn, or does so now.
 fn went_on(doc: &Value, turn: &Value) -> bool {
-    if doc["turn"]["id"].is_string() && doc["turn"]["id"] != *turn {
+    let now = &doc["turn"];
+    if now["id"].is_string() && now["id"] != *turn && !round_end_alone(now) {
         return true;
     }
     took_notes_after(doc, turn)
@@ -123,10 +135,12 @@ impl Handling<'_> {
             self.finish_repeat(hub, row).await?;
         }
         if b["phase"] == "started" {
-            // Its session goes on by itself.
-            // The round end that runs alone takes up no send-back.
-            let alone = b["notes"].as_array().is_none_or(Vec::is_empty);
-            let over = |s: &Spent| s.request.at < m.place.seq && !(s.request.refused && alone);
+            // Its session goes on by itself, but not by a round end alone. An
+            // operator's `ready` takes up no send-back either.
+            let over = |s: &Spent| {
+                let stays = round_end_alone(b) || (s.request.refused && no_note(b));
+                s.request.at < m.place.seq && !stays
+            };
             if author && row.spent.as_deref().is_some_and(over) {
                 row.spent = None;
             }
