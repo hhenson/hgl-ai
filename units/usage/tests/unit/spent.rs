@@ -109,7 +109,7 @@ fn account_reading(host: &str, login: &str, fp: &str, profile: Option<&str>) -> 
 #[test]
 fn event_id_matches_v2_for_refusal() {
     let id = spent::event_id("turn-a", "20261205T041100Z");
-    let digest = format!("{:x}", Sha256::digest("turn-a\020261205T041100Z"));
+    let digest = format!("{:x}", Sha256::digest("turn-a\x0020261205T041100Z"));
     assert_eq!(id, format!("allowance-spent-{}", &digest[..24]));
     assert_eq!(id.len(), 40);
     assert_eq!(id, spent::event_id("turn-a", "20261205T041100Z"));
