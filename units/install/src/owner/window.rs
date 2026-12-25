@@ -1010,7 +1010,7 @@ mod tests {
                     panic!("no request")
                 };
                 let request: receiver::Request = serde_json::from_slice(input).unwrap();
-                assert_eq!(request.repositories, [self.repo.clone()]);
+                assert_eq!(request.repositories, std::slice::from_ref(&self.repo));
                 assert!(request.program.starts_with(LIBEXEC) && !request.url.is_empty());
                 if let Some(why) = self.unguarded.get() {
                     let said = serde_json::json!({"ok": false, "error": why});
