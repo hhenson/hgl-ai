@@ -353,7 +353,8 @@ session. No Mac has run this yet: its tests play launchd, the account records an
 | `doctor` | Also has rows for the directories, for each LaunchAgent and for each profile's confinement. After `prepare` alone it has the first two |
 
 The services' output is in `logs/<service>.log` of the stack. Each start opens it anew and
-runs nothing where it is a link, has a second name or is not 0600. A cut-off command is run again.
+runs nothing where it or its directory is a link or not private, or it has a second name.
+A cut-off command is run again.
 
 From v2 at `crates/install/src/client/single_user.rs`: the session check, `env -i`, the order
 of `launchctl` calls, the ownership check of a definition and the refusal to start without

@@ -1270,15 +1270,21 @@ echo confined
         let script = if cfg!(target_os = "macos") {
             single_user::LOGGED.to_owned()
         } else {
-            let look = "look() { stat -c '%d %i %l %u %A' \"${2:--}\"; }\n";
+            let look = "look() { stat -c \"${1%Sp}A\" \"${2:--}\"; }\n";
             look.to_owned() + &single_user::LOGGED.replace("/usr/bin/stat -f", "look")
         };
         let dir = Home::new(SINGLE_DIRS)?;
         let (log, own) = (dir.path.join("logs/x.log"), dir.path.join("own"));
         let run = || -> Result<()> {
             let mut cmd = Command::new("/bin/sh");
-            cmd.args(["-c", script.as_str(), "service"]).arg(&log);
-            cmd.args(["/bin/sh", "-c", "echo out; echo err >&2"]);
+            cmd.args(["-c", script.as_str(), "service"]).arg(&dir.path);
+            // It runs in the stack, not in its logs.
+            cmd.args([
+                "x",
+                "/bin/sh",
+                "-c",
+                "[ -d logs ] && echo out; echo err >&2",
+            ]);
             // A refusal is no failure, or launchd would try again.
             ensure!(cmd.run()?.success(), "it failed");
             Ok(())
@@ -1299,9 +1305,32 @@ echo confined
         run()?;
         assert_eq!(fs::read_to_string(&own)?, "mine");
         fs::remove_file(&log)?;
-        put(&log, "", 0o644)?;
+        for mode in [0o644, 0o4600] {
+            put(&log, "", mode)?;
+            run()?;
+            assert_eq!(fs::read_to_string(&log)?, "", "{mode:o}");
+            fs::remove_file(&log)?;
+        }
+
+        // A directory in the place of `logs`, or of the stack, that is a link or not private.
+        let (logs, kept) = (dir.path.join("logs"), dir.path.join("kept"));
+        fs::rename(&logs, &kept)?;
+        std::os::unix::fs::symlink(&kept, &logs)?;
         run()?;
-        assert_eq!(fs::read_to_string(&log)?, "");
+        fs::remove_file(&logs)?;
+        fs::rename(&kept, &logs)?;
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o755))?;
+        run()?;
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o700))?;
+        let moved = dir.path.with_extension("moved");
+        fs::rename(&dir.path, &moved)?;
+        std::os::unix::fs::symlink(&moved, &dir.path)?;
+        run()?;
+        fs::remove_file(&dir.path)?;
+        fs::rename(&moved, &dir.path)?;
+        assert_eq!(fs::read_dir(&logs)?.count(), 0);
+        run()?;
+        assert_eq!(fs::read_to_string(&log)?, "out\nerr\n");
         Ok(())
     }
 

@@ -53,22 +53,35 @@ echo confined"#;
 
 /// launchd opens an output path itself and follows what is there, at each login anew. So
 /// the job opens its log: only a private file of its own with one name gets the output.
-/// It is compared after the open, so a swap in between is seen. A refusal ends with 0,
-/// after which launchd does not try again.
+/// It is opened from inside `logs`, after the stack and `logs` are seen to be private
+/// directories and no links. Each is compared once it is entered or open, so a swap in
+/// between is seen. A refusal ends with 0, after which launchd does not try again.
+/// A directory's link count is left out: it changes with what others write there.
 pub(super) const LOGGED: &str = r#"umask 077
-log=$1
-shift
+me=$(/usr/bin/id -u)
+form='%d %i %u %Sp'
+for dir in "$1" ./logs; do
+at=$(/usr/bin/stat -f "$form" "$dir")
+cd -P "$dir" || exit 0
+[ "$at" = "$(/usr/bin/stat -f "$form" .)" ] || exit 0
+case $at in
+*" $me drwx------") ;;
+*) exit 0 ;;
+esac
+done
+log=./$2.log
+shift 2
 [ ! -L "$log" ] || exit 0
 [ ! -e "$log" ] || [ -f "$log" ] || exit 0
 exec 3>>"$log"
 form='%d %i %l %u %Sp'
-me=$(/usr/bin/id -u)
 at=$(/usr/bin/stat -f "$form" "$log")
 [ "$at" = "$(/usr/bin/stat -f "$form" <&3)" ] || exit 0
 case $at in
 *" 1 $me -rw-------") ;;
 *) exit 0 ;;
 esac
+cd -P .. || exit 0
 exec "$@" >&3 2>&3 3>&-"#;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -262,7 +275,8 @@ impl Login {
             "-c".into(),
             LOGGED.into(),
             "service".into(),
-            format!("{root}/logs/{app}.log"),
+            root.into(),
+            app.into(),
             format!("{root}/bin/{app}"),
         ];
         let words: String = words
@@ -290,23 +304,32 @@ impl Login {
     /// Whether the log of `app` is one that [`LOGGED`] takes. One that is not there is, and
     /// `create` makes it.
     fn log(&self, app: &str, create: bool) -> Result<()> {
-        let path = self.root.join("logs").join(format!("{app}.log"));
-        let file = File::options()
-            .append(true)
-            .create(create)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path);
-        let m = match file {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
-            file => file.and_then(|file| file.metadata()),
+        let root = files::directory(&self.root, false)?;
+        let logs = files::child_dir(&root, "logs", false)?;
+        // The shell compares the whole mode, with the bits above 0777.
+        for (name, dir) in [("the stack", &root), ("logs", &logs)] {
+            ensure!(
+                dir.metadata()?.mode() & 0o7777 == 0o700,
+                "{name} is not a private directory (0700)"
+            );
+        }
+        let mut flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CLOEXEC;
+        flags |= OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        if create {
+            flags |= OFlags::CREATE;
+        }
+        let name = format!("{app}.log");
+        let m = match openat(&logs, name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
+            Err(rustix::io::Errno::NOENT) if !create => return Ok(()),
+            Err(_) => None,
+            Ok(file) => Some(File::from(file).metadata()?),
         };
         ensure!(
-            m.is_ok_and(|m| m.is_file()
+            m.is_some_and(|m| m.is_file()
                 && m.uid() == self.uid
                 && m.nlink() == 1
-                && m.mode() & 0o777 == 0o600),
-            "logs/{app}.log is not a private file (0600) with one name"
+                && m.mode() & 0o7777 == 0o600),
+            "logs/{name} is not a private file (0600) with one name"
         );
         Ok(())
     }
@@ -982,7 +1005,7 @@ pub(super) mod tests {
             "<string>/usr/bin/env</string>\n    <string>-i</string>".to_owned(),
             format!("<string>HOME={root}</string>"),
             format!("<string>{root}/bin/builder</string>"),
-            format!("<string>{root}/logs/builder.log</string>"),
+            format!("<string>{root}</string>\n    <string>builder</string>"),
             "<key>RunAtLoad</key><true/>".into(),
         ] {
             assert!(text.contains(&part), "{part}\n{text}");
@@ -1245,9 +1268,23 @@ pub(super) mod tests {
         refused()?;
         fs::hard_link(&own, &log)?;
         refused()?;
-        put(&log, "", 0o644)?;
-        refused()?;
+        for mode in [0o644, 0o4600] {
+            put(&log, "", mode)?;
+            refused()?;
+        }
         assert_eq!(fs::read_to_string(&own)?, "mine");
+
+        // Neither is `logs` one that leads elsewhere, or that the job's shell refuses.
+        let (logs, kept) = (stack.login.root.join("logs"), stack.login.home.join("kept"));
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o1700))?;
+        stack.refused(&s, "logs is not a private directory");
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o700))?;
+        fs::rename(&logs, &kept)?;
+        std::os::unix::fs::symlink(&kept, &logs)?;
+        assert!(stack.login.log("bridge", true).is_err());
+        assert_eq!(fs::read_dir(&kept)?.count(), 0);
+        fs::remove_file(&logs)?;
+        fs::rename(&kept, &logs)?;
 
         stack.apply(&s)?;
         assert_eq!(log.metadata()?.mode() & 0o777, 0o600);
