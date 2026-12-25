@@ -678,6 +678,12 @@ its issue was opened again. It stays in the binding, and each turn under that bi
 gives it to roles, so that tree makes the task's place again. Absent: the first life.
 The same step with another `life` is refused.
 
+The bridge also sets `life` in each `req.builder.run` of a seat (#5193), so that a build
+makes the place again: a worker's from its own binding, a topic's or a control seat's from
+the binding of the task's implementor. What the seat gives there is dropped. While the
+implementor's document cannot be read, a build request of a topic or a control seat is
+refused.
+
 No bind writes a topic, so its `life` is the one that the binding of the task's
 implementor names, read at each note but a closure (#4612). It stays in the topic's
 document and goes with each of its turns. A cleared topic is opened again, under a new
