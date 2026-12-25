@@ -13,6 +13,7 @@ use crate::{
     redact::bound,
     release,
     settings::Settings,
+    stall::{self, ActiveStall},
 };
 
 pub const PREFIX: &str = "doc.notifier.item.";
@@ -106,9 +107,27 @@ impl Item {
     /// not delivered until a channel took it (PROTO-26, rule 12). A release that is out is
     /// news and no alarm; every other event here is one that a row makes urgent.
     pub fn new(msg: &Message, settings: &Settings, now: Time) -> Self {
+        Self::build(msg, false, settings, now)
+    }
+
+    /// The item of a stall event; `repeat` marks a re-notification after its repeat wait.
+    pub fn new_stall(msg: &Message, repeat: bool, settings: &Settings, now: Time) -> Self {
+        Self::build(msg, repeat, settings, now)
+    }
+
+    fn build(msg: &Message, repeat: bool, settings: &Settings, now: Time) -> Self {
         let (title, priority, link) = if msg.env.kind == release::KIND {
             let (text, link) = release::message(msg, settings);
             (text, Priority::Normal, link)
+        } else if msg.env.kind == stall::KIND {
+            let target = stall::about(msg);
+            let on = about(target.as_ref());
+            let title = shown(
+                &stall::title(&on, &msg.body, repeat),
+                settings.tuning.title_chars as usize,
+            );
+            let link = settings.link(target.as_ref());
+            (title, Priority::Urgent, link)
         } else {
             let title = title(msg, settings.tuning.title_chars as usize);
             let link = settings.link(msg.env.about.as_ref());
@@ -125,6 +144,44 @@ impl Item {
                 seq: Some(msg.place.seq),
             }),
             asked: Asked::of(msg).filter(|_| msg.env.kind == QUESTION),
+            state: ItemState::Unsent,
+            channel: None,
+            failures: Vec::new(),
+            created_at: Some(now),
+            sent_at: None,
+            next_at: Some(now),
+            wake: None,
+            said: None,
+        }
+    }
+
+    /// A re-notification item for an active stall that is still open on `tick_id`.
+    pub fn stall_reminder(
+        tick_id: &str,
+        seq: u64,
+        stall_key: &str,
+        entry: &ActiveStall,
+        settings: &Settings,
+        now: Time,
+    ) -> Self {
+        let id = stall::reminder_id(tick_id, stall_key);
+        let on = about(entry.about.as_ref());
+        let title = shown(
+            &stall::title(&on, &entry.body, true),
+            settings.tuning.title_chars as usize,
+        );
+        let link = settings.link(entry.about.as_ref());
+        Self {
+            id: id.clone(),
+            title,
+            priority: Priority::Urgent,
+            link,
+            source: Some(Source {
+                kind: stall::KIND.into(),
+                id,
+                seq: Some(seq),
+            }),
+            asked: None,
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),
@@ -272,6 +329,9 @@ pub fn subject(msg: &Message) -> String {
     // One version put back on many hosts is one matter.
     if msg.env.kind == "evt.deploy.rolled_back" {
         return format!("unit {}", text("unit"));
+    }
+    if msg.env.kind == stall::KIND {
+        return format!("stall {}", stall::key(b));
     }
     let about = msg.env.about.as_ref();
     let repo = about.and_then(|a| a.repo.as_deref());

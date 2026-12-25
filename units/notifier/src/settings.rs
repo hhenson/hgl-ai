@@ -38,6 +38,10 @@ pub struct Tuning {
     pub first_start_minutes: u32,
     /// Headlines of a release that its message shows; the rest are counted.
     pub release_headlines: u32,
+    /// Seconds until an active stall is pushed again. The wait doubles.
+    pub stall_repeat_min_seconds: u32,
+    /// Seconds up to which an active stall's repeat wait doubles.
+    pub stall_repeat_max_seconds: u32,
 }
 
 impl Default for Tuning {
@@ -50,6 +54,8 @@ impl Default for Tuning {
             keep_days: 30,
             first_start_minutes: 60,
             release_headlines: 5,
+            stall_repeat_min_seconds: 3600,
+            stall_repeat_max_seconds: 28_800,
         }
     }
 }
@@ -60,7 +66,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 7] = [
+const KEYS: [Key; 9] = [
     Key {
         name: "attempt_seconds",
         range: 1..=120,
@@ -97,6 +103,16 @@ const KEYS: [Key; 7] = [
         name: "release_headlines",
         range: 1..=20,
         slot: |t| &mut t.release_headlines,
+    },
+    Key {
+        name: "stall_repeat_min_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.stall_repeat_min_seconds,
+    },
+    Key {
+        name: "stall_repeat_max_seconds",
+        range: 1..=604_800,
+        slot: |t| &mut t.stall_repeat_max_seconds,
     },
 ];
 
@@ -141,6 +157,17 @@ impl Tuning {
         );
         let doubled = min.saturating_mul(1 << tried.saturating_sub(1).min(32));
         chrono::Duration::seconds(doubled.min(max.max(min)) as i64)
+    }
+
+    /// The wait after push number `pushed` (from 1) before an active stall is pushed again.
+    /// `rule_every_secs` overrides the base wait when `doc.rules.stall_limits` names one.
+    pub fn stall_backoff(&self, pushed: u32, rule_every_secs: Option<u64>) -> chrono::Duration {
+        let min = rule_every_secs
+            .unwrap_or(u64::from(self.stall_repeat_min_seconds))
+            .max(1);
+        let max = u64::from(self.stall_repeat_max_seconds).max(min);
+        let doubled = min.saturating_mul(1 << pushed.saturating_sub(1).min(32));
+        chrono::Duration::seconds(doubled.min(max) as i64)
     }
 
     pub fn attempt(&self) -> Duration {
@@ -471,6 +498,24 @@ mod tests {
             ..t
         };
         assert_eq!(low.backoff(5).num_seconds(), 30);
+    }
+
+    #[test]
+    fn stall_repeat_wait_doubles_up_to_its_maximum() {
+        let t = Tuning::default();
+        let waits: Vec<_> = [1, 2, 3, 4, 5, u32::MAX]
+            .map(|pushed| t.stall_backoff(pushed, None).num_seconds())
+            .into();
+        assert_eq!(waits, [3600, 7200, 14_400, 28_800, 28_800, 28_800]);
+        let ruled: Vec<_> = [1, 2, 3]
+            .map(|pushed| t.stall_backoff(pushed, Some(600)).num_seconds())
+            .into();
+        assert_eq!(ruled, [600, 1200, 2400]);
+        let capped = Tuning {
+            stall_repeat_max_seconds: 60,
+            ..t
+        };
+        assert_eq!(capped.stall_backoff(4, Some(300)).num_seconds(), 300);
     }
 
     #[test]

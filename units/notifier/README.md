@@ -2,15 +2,16 @@
 
 First slice of hgl-ai#2400: what is urgent, and each release that is out, goes to the owner
 **at once**, by push or email, and is tried again until a channel takes it. Only a row of `wakes`
-at the stage `instead` lets one wait, for some minutes ("An event that waits"). The digest, the
-report and stalls follow ("Left", below).
+at the stage `instead` lets one wait, for some minutes ("An event that waits"). Urgent stalls are
+pushed at once and re-pushed on later `watch` ticks while they stay active ("Stalls"). The digest
+and the report follow ("Left", below).
 
-- Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `note.wake.v1`, the kit's `health`, and
-  `override` with `skip` and `unskip`.
+- Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `doc.notifier.wakes.v1`,
+  `note.wake.v1`, the kit's `health`, and `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
-  `evt.release.published.v1`, `evt.release.stopped.v1`, every `evt.<unit>.override`
-  (`override-record.v1`) and `doc.rules.v2`.
+  `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`,
+  `evt.scheduler.tick.v1`, every `evt.<unit>.override` (`override-record.v1`) and `doc.rules.v2`.
 - Commands: `hgl-ai notifier serve`, `health`, `wakes`, `override skip|unskip MESSAGE --reason ...`.
 
 ## What is sent
@@ -33,6 +34,27 @@ GitHub that a person has to end, once ([release](../release/README.md), "What th
 told"). Its title names the repository, what stopped, the reason and the command that goes on. A
 long reason is cut and the command stays whole. A command that does not fit in `title_chars` even
 without the reason is left out: `hgl-ai release status` shows it.
+
+### Stalls
+
+An `evt.watcher.stall.v2` that matches an `urgent` row in `doc.rules.v2` (such as a critical
+`disk` stall or a `ready_stalled` pull request waiting `on` `landing`) is pushed at once and
+tracked in `doc.notifier.stalls`, this unit's own document, keyed by the stalled subject rather
+than by `env.id`.
+
+- **Deduplication and backoff.** Repeated events for the same active stall are suppressed until
+  its repeat wait elapses. The first wait is `stall_repeat_min_seconds` (or
+  `doc.rules.stall_limits.disk_alert_every` for `disk`,
+  `controller_inbox_alert_every` for `unread_inbox`), and each repeat doubles up to
+  `stall_repeat_max_seconds`.
+- **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
+  past `not_after`), any tracked stall that was reported during the preceding watch cycle, still
+  matches `urgent`, and has passed its repeat wait is pushed again under a deterministic item id
+  derived from the tick id and stall key, so tick redelivery never duplicates it.
+- **Resolution.** When a `watch` tick arrives and a tracked stall was not reported during the
+  preceding watch cycle, it is cleared from `doc.notifier.stalls` and no further notification is
+  sent unless it recurs.
+- The health check `stalls` reports how many active stalls are tracked.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
 --reason TEXT` replaces the whole list, so send every row.
@@ -205,6 +227,8 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `keep_days` | 30 | 15 to 3650 | Records of items that are over, deleted at a start; and the days of `wakes` |
 | `first_start_minutes` | 60 | 0 to 20160 | See "Delivery" |
 | `release_headlines` | 5 | 1 to 20 | Headlines in the message of a release |
+| `stall_repeat_min_seconds` | 3600 | 1 to 86400 | First wait before an active stall is pushed again |
+| `stall_repeat_max_seconds` | 28800 | 1 to 604800 | Up to which an active stall's repeat wait doubles |
 
 ## Source in v2
 
@@ -221,7 +245,6 @@ From units: the line layout of `redact.rs` and the shape of `settings.rs` from t
 
 ## Left of hgl-ai#2400
 
-- Stalls (`evt.watcher.stall`), pushed when still there on a later tick. No unit sends one yet.
 - The digest at `evt.scheduler.tick`, with the hourly `p2` batch, `evt.lander.landed`, the
   overrides and what is set aside. It can read the events by place, so nothing that is
   passed over now is lost to it while the hub holds it.

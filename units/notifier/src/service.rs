@@ -4,7 +4,7 @@
 //! that waits for the deputy is counted first, and its item has the end of the wait as the
 //! time of its first attempt: that it goes out rests on nothing that comes later.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use async_trait::async_trait;
 use chrono::Duration;
@@ -20,6 +20,7 @@ use crate::{
     release, schema,
     sender::{Channels, Queue, Sender},
     settings::{Live, Tuning},
+    stall,
     wake::{self, Hold, Waker},
 };
 
@@ -29,8 +30,10 @@ const REPORT: &str = "evt.receiver.report";
 const FAULT: &str = "evt.builder.fault";
 const RELEASE: &str = release::KIND;
 const STOPPED: &str = "evt.release.stopped";
+const STALL: &str = stall::KIND;
+const TICK: &str = stall::TICK;
 const OVERRIDES: &str = "evt.*.override";
-const READ: [&str; 8] = [
+const READ: [&str; 10] = [
     DECISION,
     QUESTION,
     ROLLED_BACK,
@@ -38,6 +41,8 @@ const READ: [&str; 8] = [
     FAULT,
     RELEASE,
     STOPPED,
+    STALL,
+    TICK,
     OVERRIDES,
 ];
 
@@ -56,8 +61,8 @@ fn is_override(kind: &str) -> bool {
 /// The contract and major version of an event that the unit reads.
 fn contract(kind: &str) -> Option<(String, u32)> {
     match kind {
-        DECISION => Some((format!("{kind}.v2"), 2)),
-        QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED => {
+        DECISION | STALL => Some((format!("{kind}.v2"), 2)),
+        QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK => {
             Some((format!("{kind}.v1"), 1))
         }
         kind if is_override(kind) => Some(("override-record.v1".into(), 1)),
@@ -179,8 +184,33 @@ impl Notify {
     /// item, and one that is not delivered is still tried. With `hold` the first attempt is
     /// at its end, unless the deputy answers before.
     async fn tell(&self, hub: &dyn Hub, msg: &Message, hold: Option<Hold>) -> hub::Result<()> {
+        self.tell_with(hub, msg, false, hold).await
+    }
+
+    async fn tell_with(
+        &self,
+        hub: &dyn Hub,
+        msg: &Message,
+        repeat: bool,
+        hold: Option<Hold>,
+    ) -> hub::Result<()> {
         let now = hub.clock().now();
-        let mut item = Item::new(msg, &self.live.refresh(), now);
+        let settings = self.live.refresh();
+        let item = if msg.env.kind == STALL {
+            Item::new_stall(msg, repeat, &settings, now)
+        } else {
+            Item::new(msg, &settings, now)
+        };
+        self.tell_item(hub, item, hold, now).await
+    }
+
+    async fn tell_item(
+        &self,
+        hub: &dyn Hub,
+        mut item: Item,
+        hold: Option<Hold>,
+        now: Time,
+    ) -> hub::Result<()> {
         if let Some(hold) = hold.as_ref().filter(|h| h.until > now) {
             item.next_at = Some(hold.until);
         }
@@ -198,6 +228,71 @@ impl Notify {
             self.queue.add(&item, now, hold.as_ref());
         }
         Ok(())
+    }
+
+    /// On a `watch` tick, re-push active urgent stalls whose repeat wait elapsed and clear
+    /// stalls that did not appear during the previous watch cycle.
+    async fn on_tick(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        if msg.body["schedule"].as_str() != Some(stall::WATCH_SCHEDULE) {
+            return Handled::Done;
+        }
+        let now = hub.clock().now();
+        let until = msg.body["not_after"].as_str().and_then(parse_stamp);
+        if until.is_none_or(|until| now > until) {
+            return Handled::Done;
+        }
+        let ledger = match stall::load(hub).await {
+            Ok((ledger, _)) => ledger,
+            Err(HubError::Invalid(why)) => {
+                tracing::error!("{why}");
+                return Handled::Done;
+            }
+            Err(e) => return Handled::Stuck(e.to_string()),
+        };
+        if ledger.seen_ticks.contains(&msg.env.id) || ledger.active.is_empty() {
+            return Handled::Done;
+        }
+        let (rules, rows) = match urgent_rows(hub).await {
+            Ok(read) => read,
+            Err(why) => return Handled::Stuck(why),
+        };
+        let at = msg.accepted_at().unwrap_or(now);
+        let settings = self.live.refresh();
+        let due: Vec<(String, stall::ActiveStall)> = ledger
+            .active
+            .iter()
+            .filter(|(_, entry)| {
+                entry.seen_in_cycle
+                    && at >= entry.next_push
+                    && rows.iter().any(|r| r.matches(STALL, &entry.body))
+            })
+            .map(|(k, entry)| (k.clone(), entry.clone()))
+            .collect();
+        for (key, entry) in &due {
+            let item = Item::stall_reminder(&msg.env.id, msg.place.seq, key, entry, &settings, now);
+            if let Err(e) = self.tell_item(hub, item, None, now).await {
+                return Handled::Stuck(e.to_string());
+            }
+        }
+        let pushed: BTreeSet<&str> = due.iter().map(|(k, _)| k.as_str()).collect();
+        match stall::finish_tick(
+            hub,
+            &msg.env.id,
+            at,
+            &pushed,
+            &rules,
+            &rows,
+            &settings.tuning,
+        )
+        .await
+        {
+            Ok(()) => Handled::Done,
+            Err(HubError::Invalid(why)) => {
+                tracing::error!("{why}");
+                Handled::Done
+            }
+            Err(e) => Handled::Stuck(e.to_string()),
+        }
     }
 
     /// Send what waits for the deputy's answer, where `msg` is one: with its text above the
@@ -308,6 +403,7 @@ impl Unit for Notify {
         });
         checks.push(self.queue.check(ctx.hub.clock().now()));
         checks.push(self.waker.check(reads).await);
+        checks.push(stall::check(ctx.hub.as_ref()).await);
         checks
     }
 
@@ -330,6 +426,9 @@ impl Unit for Notify {
         if msg.accepted_at().is_some_and(|at| at < self.from) {
             return Handled::Done;
         }
+        if kind == TICK {
+            return self.on_tick(hub, msg).await;
+        }
         // The owner is told of every release (hgl-ai#4341), whatever the rows are.
         let release = kind == RELEASE;
         let (rules, rows) = match urgent_rows(hub).await {
@@ -349,12 +448,26 @@ impl Unit for Notify {
             return Handled::Stuck(e.to_string());
         }
         let urgent = rows.iter().any(|r| r.matches(kind, &msg.body));
-        let item = release || (urgent && !wake::is_for_thread(msg));
+        let (item, repeat, stall_record) = if kind == STALL {
+            let at = msg.accepted_at().unwrap_or_else(|| hub.clock().now());
+            match stall::decide(hub, msg, urgent, at).await {
+                Ok(stall::Decision::Duplicate) => return Handled::Done,
+                Ok(stall::Decision::Suppress) => (false, false, Some((at, false))),
+                Ok(stall::Decision::Push { repeat }) => (true, repeat, Some((at, true))),
+                Err(HubError::Invalid(why)) => {
+                    tracing::error!("{why}");
+                    (urgent, false, None)
+                }
+                Err(e) => return Handled::Stuck(e.to_string()),
+            }
+        } else {
+            (release || (urgent && !wake::is_for_thread(msg)), false, None)
+        };
         let waits = item && wake::may_wait(&rules, msg);
         // The owner first: a wake holds nothing back, unless a row at `instead` says so.
         if item
             && !waits
-            && let Err(e) = self.tell(hub, msg, None).await
+            && let Err(e) = self.tell_with(hub, msg, repeat, None).await
         {
             return Handled::Stuck(e.to_string());
         }
@@ -371,16 +484,24 @@ impl Unit for Notify {
         if waits {
             // Where the wait could not be recorded, it goes at once.
             let hold = taken.as_ref().ok().cloned().flatten();
-            if let Err(e) = self.tell(hub, msg, hold).await {
+            if let Err(e) = self.tell_with(hub, msg, repeat, hold).await {
                 return Handled::Stuck(e.to_string());
             }
             // Its note can be out already, and only now is there an item to name it.
             self.waker.stir.notify_one();
         }
-        match taken {
-            Ok(_) => Handled::Done,
-            Err(e) => Handled::Stuck(e.to_string()),
+        if let Err(e) = taken {
+            return Handled::Stuck(e.to_string());
         }
+        if let Some((at, pushed)) = stall_record {
+            let tuning = self.live.refresh().tuning;
+            match stall::record(hub, msg, urgent, pushed, at, &rules, &tuning).await {
+                Ok(()) => {}
+                Err(HubError::Invalid(why)) => tracing::error!("{why}"),
+                Err(e) => return Handled::Stuck(e.to_string()),
+            }
+        }
+        Handled::Done
     }
 }
 

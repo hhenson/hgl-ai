@@ -5,7 +5,7 @@ provides = ["doc.notifier.item.v1", "doc.notifier.wakes.v1", "note.wake.v1"]
 consumes = [
   "evt.coordinator.decision.v2", "evt.roles.question.v1", "evt.deploy.rolled_back.v1",
   "evt.receiver.report.v1", "evt.builder.fault.v1", "evt.release.published.v1",
-  "evt.release.stopped.v1",
+  "evt.release.stopped.v1", "evt.watcher.stall.v2", "evt.scheduler.tick.v1",
   "override-record.v1", "doc.rules.v2",
 ]
 commands = ["notifier"]
