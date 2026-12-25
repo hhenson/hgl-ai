@@ -86,7 +86,7 @@ pub(super) struct Routing {
     #[serde(default)]
     // Boxed: a row lies on the stack of each step that loads it.
     pub(super) land: Option<Box<landing::Land>>,
-    // The designer's read of a contract change, with what came of it.
+    // The designer's read of the change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<Box<contract_read::Read>>,
     // The review request whose turn ran out of allowance or failed, until one
@@ -505,7 +505,7 @@ fn plan_item(
             whole,
         });
     };
-    // The designer reads a contract before the last review is asked for.
+    // The designer reads such a change before the last review is asked for.
     let unread = read.filter(|r| !r.open());
     if let Some(read) = unread
         && misses_last(doc, &judgement.outcome)
