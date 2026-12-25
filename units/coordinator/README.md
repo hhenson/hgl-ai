@@ -1670,3 +1670,24 @@ With `--json` it prints `health.v1`; without `--json` it prints
 `coordinator <version>` and one line per check. It exits `0` when no check fails
 (`ok` or `warn`), `1` when any check fails, and `2` on extra arguments,
 `--request`, or duplicate global flags (`--json`, `--host-file`).
+
+## Blocked tasks
+
+`hgl-ai coordinator blocked [--repo REPO] [--json]` lists all currently blocked
+tasks from `doc.coordinator.blocked.*` (also accepting `blocked` without the
+leading `coordinator` group word, #5533). It reads `doc.coordinator.blocked.*`
+via `doc_keys` and `doc_get`, skips withdrawn or absent keys, filters by
+`--repo REPO` when supplied, and sorts deterministically by `(repo, issue)`.
+Unreadable or invalid documents are surfaced clearly without hiding other
+blocked tasks.
+
+Plain text shows each task's `REPO#ISSUE`, revision (`rev N`, for
+`coordinator override unblock --at REV`), item/host/seat/waiver when set, and
+each reason (`code`, `reference`, `since`, `detail`, `clears`), single-line
+sanitized via `redact::line`, or `no blocked tasks` when none match. `--json`
+returns `{"blocked": [...], "errors": [...]}` with each record's `revision`. It
+connects through the turn's relay where set, else `[coordinator.hub]` or
+`[hub]` of the host file (live turn-relay reads of `doc.coordinator.blocked.*`
+also require bridge relay access; tracked separately in #5569). `--request`,
+duplicate global flags (`--json`, `--host-file`), and unknown arguments fail
+with a usage error before reading files, standard input, or the hub.
