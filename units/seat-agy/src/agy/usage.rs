@@ -584,7 +584,8 @@ mod tests {
                 .append(true)
                 .open(log_dir.join("cli-old.log"))
                 .unwrap();
-            f.write_all(b"I1225 diagnostic line without auth\n").unwrap();
+            f.write_all(b"I1225 diagnostic line without auth\n")
+                .unwrap();
             f.set_modified(at(30)).unwrap();
         }
         assert!(agy_login_with(d.path(), &before, 256).is_err());
