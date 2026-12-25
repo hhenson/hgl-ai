@@ -182,6 +182,27 @@ impl Item {
         }
     }
 
+    /// One of the unit's own making, which no event says: the page of `gate_speed.rs`.
+    pub(crate) fn own(id: &str, text: &str, settings: &Settings, now: Time) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: shown(text, settings.tuning.title_chars as usize),
+            priority: Priority::Urgent,
+            link: settings.link(None),
+            source: None,
+            asked: None,
+            state: ItemState::Unsent,
+            channel: None,
+            failures: Vec::new(),
+            created_at: Some(now),
+            sent_at: None,
+            next_at: Some(now),
+            wake: None,
+            said: None,
+            digest: None,
+        }
+    }
+
     pub fn name(&self) -> String {
         format!("{PREFIX}{}", self.id)
     }

@@ -290,9 +290,7 @@ async fn advance_empty(hub: &dyn Hub, expected_after: u64, through: u64) -> hub:
     let mut advanced = false;
     update(hub, |cursor| {
         advanced = false;
-        if cursor.pending.is_some()
-            || cursor.through != expected_after
-            || through <= cursor.through
+        if cursor.pending.is_some() || cursor.through != expected_after || through <= cursor.through
         {
             return false;
         }
@@ -335,9 +333,7 @@ async fn claim_pending(
             }
             return false;
         }
-        if cursor.pending.is_some()
-            || cursor.through != expected_after
-            || through <= cursor.through
+        if cursor.pending.is_some() || cursor.through != expected_after || through <= cursor.through
         {
             return false;
         }
@@ -555,12 +551,7 @@ async fn drain_deferred(
         )
         .await?;
         let (after, _) = load(hub).await?;
-        if after.pending.is_none()
-            && after
-                .deferred
-                .as_ref()
-                .is_some_and(|d| d.through == prev)
-        {
+        if after.pending.is_none() && after.deferred.as_ref().is_some_and(|d| d.through == prev) {
             return Ok(());
         }
     }
@@ -1320,11 +1311,7 @@ pub fn render(summary: &Summary, settings: &Settings) -> (String, Priority, Stri
 }
 
 fn question_label(q: &Question) -> &str {
-    if q.title.is_empty() {
-        &q.id
-    } else {
-        &q.title
-    }
+    if q.title.is_empty() { &q.id } else { &q.title }
 }
 
 fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {

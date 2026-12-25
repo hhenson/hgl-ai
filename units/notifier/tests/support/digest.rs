@@ -6,7 +6,7 @@ use hgl_ai_kit::{Clock as _, clock::utc_stamp};
 use hgl_ai_notifier::{digest, schema};
 
 impl Fleet {
-    async fn tick(&self, id: &str, schedule: &str, seq: u64, not_after_s: i64) -> u64 {
+    async fn schedule_tick(&self, id: &str, schedule: &str, seq: u64, not_after_s: i64) -> u64 {
         let now = self.clock.now();
         let body = json!({
             "schedule": schedule,
@@ -203,12 +203,12 @@ async fn a_scheduled_digest_combines_p2_landings_overrides_and_set_aside() {
         .unwrap();
 
     // Another schedule triggers no digest.
-    fleet.tick("tick-watch-1", "watch", 1, 300).await;
+    fleet.schedule_tick("tick-watch-1", "watch", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-watch-1").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
 
     // Scheduled digest tick delivers one combined digest.
-    let tick_seq = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    let tick_seq = fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(sent.priority, Priority::High);
@@ -247,7 +247,7 @@ async fn a_scheduled_digest_combines_p2_landings_overrides_and_set_aside() {
         .doc_update("doc.state.unit.forge", quiet, rev)
         .await
         .unwrap();
-    let tick2_seq = fleet.tick("tick-digest-2", "digest", 2, 300).await;
+    let tick2_seq = fleet.schedule_tick("tick-digest-2", "digest", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
     assert_eq!(fleet.cursor().await, Some(json!({ "through": tick2_seq })));
     assert_eq!(fleet.item("tick-digest-2").await, None);
@@ -266,7 +266,7 @@ async fn a_digest_reads_events_by_place_and_does_not_repeat_them() {
     fleet.landed("land-1", "demo", 7, "state", "rules").await;
     let mut up = fleet.start().await;
 
-    let seq1 = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    let seq1 = fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     let first = fleet.attempts.recv().await.unwrap();
     assert!(first.title.contains("Before start"), "{}", first.title);
@@ -280,7 +280,7 @@ async fn a_digest_reads_events_by_place_and_does_not_repeat_them() {
 
     // A second landing arrives: the next digest has only the new landing.
     fleet.landed("land-2", "demo", 8, "rules", "owner").await;
-    let seq2 = fleet.tick("tick-digest-2", "digest", 2, 300).await;
+    let seq2 = fleet.schedule_tick("tick-digest-2", "digest", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
     let second = fleet.attempts.recv().await.unwrap();
     assert_eq!(second.priority, Priority::Normal);
@@ -307,7 +307,7 @@ async fn a_restart_before_or_after_digest_delivery_neither_loses_nor_duplicates(
     let mut up = fleet.start().await;
     let q = ask("p2", "Survives restart");
     fleet.question("ask-1", "q-00000021", q).await;
-    let seq1 = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    let seq1 = fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     let first_attempt = fleet.attempts.recv().await.unwrap();
     assert_eq!(first_attempt.title, "p2 question: Survives restart");
@@ -333,7 +333,7 @@ async fn a_restart_before_or_after_digest_delivery_neither_loses_nor_duplicates(
     fleet
         .landed("land-after", "demo", 9, "notifier", "rules")
         .await;
-    let seq2 = fleet.tick("tick-digest-2", "digest", 2, 300).await;
+    let seq2 = fleet.schedule_tick("tick-digest-2", "digest", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     let cur = fleet.cursor().await.unwrap();
@@ -369,7 +369,7 @@ async fn a_restart_before_or_after_digest_delivery_neither_loses_nor_duplicates(
         .await;
     let point = format!("put:{}", digest::RECORD);
     let (pending_gate, settle_gate) = (fleet.bus.gate(&point), fleet.bus.gate(&point));
-    let seq3 = fleet.tick("tick-digest-3", "digest", 3, 300).await;
+    let seq3 = fleet.schedule_tick("tick-digest-3", "digest", 3, 300).await;
     // The first `put:doc.notifier.digest` records `pending`; open it so delivery starts.
     pending_gate.reached().await;
     pending_gate.open();
@@ -403,12 +403,12 @@ async fn a_stale_digest_tick_does_not_lose_events() {
     fleet
         .question("ask-1", "q-00000031", ask("p2", "Not lost"))
         .await;
-    fleet.tick("tick-stale", "digest", 1, -1).await;
+    fleet.schedule_tick("tick-stale", "digest", 1, -1).await;
     assert_eq!(handled(&mut up, "tick-stale").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(fleet.cursor().await, None);
 
-    fleet.tick("tick-fresh", "digest", 2, 300).await;
+    fleet.schedule_tick("tick-fresh", "digest", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-fresh").await, Handled::Done);
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(sent.title, "p2 question: Not lost");
@@ -599,7 +599,7 @@ async fn a_pending_p2_digest_is_dropped_when_its_question_is_answered() {
     // 1. Answered via `evt.owner.answer`: dropped immediately without waiting for backoff.
     let q1 = ask("p2", "Answered by event");
     fleet.question("ask-1", "q-00000101", q1).await;
-    let seq1 = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    let seq1 = fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     fleet.attempts.recv().await.unwrap();
     fleet.settled("tick-digest-1", "unsent", "HTTP 500").await;
@@ -616,7 +616,7 @@ async fn a_pending_p2_digest_is_dropped_when_its_question_is_answered() {
     // 2. Answered only in `doc.owner.thread.<id>`: pruned and dropped right before retry.
     let q2 = ask("p2", "Answered in thread doc");
     fleet.question("ask-2", "q-00000102", q2).await;
-    let seq2 = fleet.tick("tick-digest-2", "digest", 2, 300).await;
+    let seq2 = fleet.schedule_tick("tick-digest-2", "digest", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
     fleet.attempts.recv().await.unwrap();
     fleet.settled("tick-digest-2", "unsent", "HTTP 500").await;
@@ -645,7 +645,7 @@ async fn a_retrying_mixed_digest_prunes_an_answered_p2_question_and_keeps_other_
         fleet
             .landed("land-1", "demo", 42, "notifier", "rules")
             .await;
-        let seq1 = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+        let seq1 = fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
         assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
 
         let first = fleet.attempts.recv().await.unwrap();
@@ -719,7 +719,7 @@ async fn a_digest_preserves_the_routing_decision_made_when_events_were_handled()
     // Remove those urgent rules before the tick runs.
     rules.doc_update(RULES, orig.value, rev).await.unwrap();
 
-    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(
@@ -773,9 +773,9 @@ async fn a_wakes_row_for_scheduler_tick_counts_and_wakes_the_deputy() {
     let fleet = Fleet::waking(rows, 0).await;
     let mut up = fleet.start().await;
 
-    fleet.tick("tick-watch-1", "watch", 1, 300).await;
+    fleet.schedule_tick("tick-watch-1", "watch", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-watch-1").await, Handled::Done);
-    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
 
     assert_eq!(fleet.counted("20261218", 2).await, [2, 2, 2]);
@@ -793,7 +793,7 @@ async fn a_crash_before_pending_record_still_prunes_answered_p2_on_restart() {
     let q = ask("p2", "Answered while pending unwritten");
     fleet.question("ask-1", "q-00000201", q).await;
     let gate = fleet.bus.gate("create:doc.notifier.digest");
-    let seq1 = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    let seq1 = fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     gate.reached().await;
     up.stop().await;
     gate.open();
@@ -824,7 +824,7 @@ async fn a_tick_arriving_as_pending_settles_is_not_stranded_in_deferred() {
 
     let q = ask("p2", "First pending");
     fleet.question("ask-1", "q-00000211", q).await;
-    let seq1 = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    let seq1 = fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     fleet.attempts.recv().await.unwrap();
     fleet.settled("tick-digest-1", "unsent", "HTTP 500").await;
@@ -834,7 +834,7 @@ async fn a_tick_arriving_as_pending_settles_is_not_stranded_in_deferred() {
         .await;
     // Pause tick-2 inside `reconcile` after it reads `tick-digest-1` as still `unsent`.
     let gate = fleet.bus.gate("get:doc.notifier.item.tick-digest-1");
-    let seq2 = fleet.tick("tick-digest-2", "digest", 2, 300).await;
+    let seq2 = fleet.schedule_tick("tick-digest-2", "digest", 2, 300).await;
     gate.reached().await;
 
     // Let tick-1 retry, settle, and drain an empty `deferred` slot while tick-2 is paused.
@@ -870,13 +870,13 @@ async fn a_stale_empty_deferred_drain_does_not_clear_a_newer_pending_digest() {
 
     let q = ask("p2", "Pending A");
     fleet.question("ask-1", "q-00000251", q).await;
-    fleet.tick("tick-a", "digest", 1, 300).await;
+    fleet.schedule_tick("tick-a", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-a").await, Handled::Done);
     fleet.attempts.recv().await.unwrap();
     fleet.settled("tick-a", "unsent", "HTTP 500").await;
 
     // Empty deferred tick B arrives while A is pending.
-    let seq_b = fleet.tick("tick-b", "digest", 2, 300).await;
+    let seq_b = fleet.schedule_tick("tick-b", "digest", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-b").await, Handled::Done);
 
     // Gate A's settle write and the sender's subsequent empty-B advance write.
@@ -893,7 +893,7 @@ async fn a_stale_empty_deferred_drain_does_not_clear_a_newer_pending_digest() {
     fleet
         .landed("land-c", "demo", 99, "notifier", "rules")
         .await;
-    let seq_c = fleet.tick("tick-c", "digest", 3, 300).await;
+    let seq_c = fleet.schedule_tick("tick-c", "digest", 3, 300).await;
     assert_eq!(handled(&mut up, "tick-c").await, Handled::Done);
     let cur = fleet.cursor().await.unwrap();
     assert_eq!(cur["through"], seq_b);
@@ -921,7 +921,7 @@ async fn a_failed_settlement_during_answer_prune_retries_and_drains_deferred_tic
 
     let q = ask("p2", "Pruned before cut");
     fleet.question("ask-1", "q-00000221", q).await;
-    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     fleet.attempts.recv().await.unwrap();
     fleet.settled("tick-digest-1", "unsent", "HTTP 500").await;
@@ -929,7 +929,7 @@ async fn a_failed_settlement_during_answer_prune_retries_and_drains_deferred_tic
     fleet
         .landed("land-1", "demo", 70, "notifier", "rules")
         .await;
-    let seq2 = fleet.tick("tick-digest-2", "digest", 2, 300).await;
+    let seq2 = fleet.schedule_tick("tick-digest-2", "digest", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
 
     // Cut the next write to `doc.notifier.digest` so settlement fails after dropping item 1.
@@ -965,7 +965,7 @@ async fn a_mixed_digest_race_between_sender_and_answer_prune_is_consistent() {
     fleet
         .landed("land-1", "demo", 80, "notifier", "rules")
         .await;
-    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     fleet.attempts.recv().await.unwrap();
     fleet.settled("tick-digest-1", "unsent", "HTTP 500").await;
@@ -993,7 +993,7 @@ async fn a_mixed_digest_race_between_sender_and_answer_prune_is_consistent() {
         .landed("land-2", "demo", 81, "notifier", "rules")
         .await;
     let gate = fleet.bus.gate("put:doc.notifier.item.tick-digest-1");
-    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     let sent = fleet.attempts.recv().await.unwrap();
     assert!(sent.title.contains("In flight mix"), "{}", sent.title);
     gate.reached().await;
@@ -1021,13 +1021,13 @@ async fn an_urgent_non_digest_tick_does_not_advance_the_digest_cursor() {
         .await;
     let q = ask("p2", "Not skipped by watch");
     fleet.question("ask-1", "q-00000241", q).await;
-    fleet.tick("tick-watch-1", "watch", 1, 300).await;
+    fleet.schedule_tick("tick-watch-1", "watch", 1, 300).await;
     let watch = fleet.attempts.recv().await.unwrap();
     assert_eq!(watch.title, "tick watch #1");
     fleet.settled("tick-watch-1", "sent", "").await;
     assert_eq!(fleet.cursor().await, None);
 
-    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(
@@ -1057,7 +1057,7 @@ async fn a_digest_tick_honors_instead_wakes_for_the_deputy() {
     fleet
         .landed("land-1", "demo", 95, "notifier", "rules")
         .await;
-    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err(), "held for deputy");
 

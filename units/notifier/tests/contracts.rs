@@ -11,6 +11,7 @@ use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, player::Fixtures, sch
 use hgl_ai_notifier::{
     item::Item,
     notify::{Error, Notification},
+    report::Report,
     schema,
     sender::Deliver,
     service,
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 13] = [
+const UNITS: [&str; 14] = [
     "common",
     "coordinator",
     "roles",
@@ -32,10 +33,11 @@ const UNITS: [&str; 13] = [
     "builder",
     "release",
     "rules",
-    "notifier",
     "scheduler",
-    "lander",
     "owner",
+    "tester",
+    "notifier",
+    "lander",
     "state",
 ];
 
@@ -184,6 +186,27 @@ fn the_digest_and_answer_contract_examples_match_their_schemas() {
     }
 }
 
+#[test]
+fn the_report_examples_are_read_and_written_as_the_contract_has_them() {
+    let id = "doc.notifier.report.v1";
+    let (mut ok, mut bad) = (0, 0);
+    for (name, text) in CONTRACTS.iter() {
+        let Some(rest) = name.strip_prefix("notifier/doc.notifier.report.v1.examples/") else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text).unwrap();
+        if rest.starts_with("ok/") {
+            assert!(schema::accepts(id, &value), "{name}");
+            let read: Report = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), value, "{name}");
+            ok += 1;
+        } else {
+            assert!(!schema::accepts(id, &value), "{name}");
+            bad += 1;
+        }
+    }
+    assert!(ok > 0 && bad > 0);
+}
 /// The rows that the fleet's rules have, and a bad one.
 #[test]
 fn the_urgent_rows_of_the_rules_examples() {

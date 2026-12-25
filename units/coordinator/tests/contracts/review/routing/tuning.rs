@@ -360,3 +360,36 @@ async fn a_send_back_shows_what_the_bounds_in_force_allow_and_goes_once() {
         assert!(answering.findings().is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_long_review_escalation_is_cut_to_the_note_limit_and_names_its_decision() {
+    let file = HostFile::new("escalation-cut");
+    let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let globs: Vec<_> = (0..30)
+        .map(|n| format!("g{n:02}-{}", "a".repeat(96)))
+        .collect();
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let path = r["review"]["rule"][0]["path"].clone();
+        let rules: Vec<_> = (0..4)
+            .map(|i| json!({"id": format!("r{i}"), "when": {"repo": globs}, "path": path}))
+            .collect();
+        r["review"]["rule"] = json!(rules);
+    })
+    .await;
+    file.set("review_value_bytes = 16384\nreview_reason_bytes = 16384\nescalation_bytes = 16384");
+    let d = file.start(service());
+    done(&d, &ctx, &m).await;
+    let said = decisions(&p, "escalate");
+    let notes = all(&p, "note.escalate");
+    assert_eq!((said.len(), notes.len()), (1, 1));
+    let reason = said[0].body["reason"].as_str().unwrap();
+    assert!(reason.len() > 8192, "{}", reason.len());
+    let text = notes[0].body["text"].as_str().unwrap();
+    assert!(text.len() <= 8192, "{}", text.len());
+    assert!(text.chars().count() <= 8192, "{}", text.chars().count());
+    assert!(text.contains(&said[0].env.id), "{text}");
+    assert!(text.contains("cut here"), "{text}");
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
