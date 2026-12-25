@@ -69,6 +69,14 @@ enum Halt {
         /// How often its request went out again before this turn.
         tries: usize,
     },
+    /// A reviewer's turn failed for the same reason again, and does not go out
+    /// again (#5302).
+    Repeated {
+        /// How many failed turns had this reason since the last clean turn.
+        times: usize,
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
     /// Its turn ended `prep-failed` or `busy`, and does not go out again.
     Unprepared {
         /// How many: `prep-failed` in a row, `busy` since the last clean turn.
@@ -316,6 +324,22 @@ impl Halted {
                 }
                 ("turn-failed", what, failure(b))
             }
+            Halt::Repeated { times, next } => {
+                let end = b["ending"]["kind"].as_str().filter(|s| !s.is_empty());
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!(
+                    "turn {turn} of {name} failed for the same reason ({times} times), \
+                     outcome {outcome}"
+                );
+                if let Some(end) = end {
+                    what += &format!(", ending {end}");
+                }
+                what += ": it is not run again";
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
+                }
+                ("turn-failed", what, failure(b))
+            }
             Halt::Failed { tries } => {
                 let end = b["ending"]["kind"].as_str().unwrap_or_default();
                 let outcome = b["outcome"].as_str().unwrap_or_default();
@@ -530,7 +554,12 @@ impl Handling<'_> {
             }
             let last = row.failures.get(&worker.role);
             *tries = last.map_or(0, |f| f.tries);
-            if failed::not_run(&m.body) {
+            let repeated = last.and_then(|f| failed::repeated(f, &m.body));
+            let prep_again = failed::prep_failed(&m.body)
+                && last.is_some_and(|f| f.unprepared >= failed::UNPREPARED);
+            if failed::not_run(&m.body)
+                && (failed::busy(&m.body) || prep_again || repeated.is_none())
+            {
                 let times = last.map_or(0, |f| {
                     if failed::busy(&m.body) {
                         f.busy
@@ -543,6 +572,9 @@ impl Handling<'_> {
             } else if failed::ended_on_purpose(&m.body) {
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Settled { next };
+            } else if let Some(times) = repeated {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Repeated { times, next };
             }
         }
         if let Halt::Idle { owed, .. } = &mut halt
