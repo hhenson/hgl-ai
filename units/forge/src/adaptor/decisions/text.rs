@@ -67,7 +67,7 @@ fn decision(
 ) {
     let body = &entry.body;
     let what = body["what"].as_str().unwrap_or_default();
-    let id = page.name(&body["id"]);
+    let id = ident(&body["id"]);
     let (at, whole) = (date(&entry.time), page.whole.clone());
     page.say(match what {
         "corrected" => format!("**Correction of the owner's decision `{id}`**, {at}, in {whole}."),
@@ -101,8 +101,8 @@ fn decision(
     if body["replaces"].is_object() {
         let replaced = format!(
             "It replaces the decision `{}` of thread {}.",
-            page.name(&body["replaces"]["id"]),
-            page.name(&body["replaces"]["thread"])
+            ident(&body["replaces"]["id"]),
+            ident(&body["replaces"]["thread"])
         );
         page.say(replaced);
     }
@@ -151,7 +151,7 @@ fn answer(page: &mut Page, entry: &Entry, thread: Option<&Value>) {
     );
     page.say(heading);
     if let Some(made) = &entry.made {
-        let made = page.name(&Value::from(made.as_str()));
+        let made = ident(&Value::from(made.as_str()));
         page.say(format!("It is the decision `{made}`."));
     }
     page.title(thread);
@@ -166,11 +166,11 @@ fn answer(page: &mut Page, entry: &Entry, thread: Option<&Value>) {
         (Some("accept"), true) => {
             format!(
                 "The owner accepted the suggestion, option `{}`.",
-                page.name(option)
+                ident(option)
             )
         }
         (Some("accept"), false) => "The owner accepted the suggestion.".into(),
-        (Some("option"), _) => format!("The owner took option `{}`.", page.name(option)),
+        (Some("option"), _) => format!("The owner took option `{}`.", ident(option)),
         (Some("reject"), _) => "The owner rejected it.".into(),
         _ => "The owner took none of the options, and answered in words.".into(),
     };
@@ -238,21 +238,31 @@ impl Page {
         }
     }
 
-    /// A name inside a sentence: no character that the forge could read as a mention, a
-    /// reference or markup. A worker's `impl-demo#12` stays.
+    /// A name inside a sentence: sanitized and capped at `self.short` characters.
     fn name(&self, words: &Value) -> String {
-        let words = redact(words.as_str().unwrap_or_default());
-        let mut name = String::new();
-        for c in words.chars().take(self.short) {
-            let inside = c == '#' && name.ends_with(|c: char| c.is_ascii_alphanumeric());
-            let plain = c.is_ascii_alphanumeric() || "-_.:".contains(c) || inside;
-            name.push(if plain { c } else { '-' });
-        }
-        if name.is_empty() {
-            name.push_str("somebody");
-        }
-        name
+        sanitize(words, Some(self.short))
     }
+}
+
+/// Sanitize an inline identifier without truncating it.
+fn ident(words: &Value) -> String {
+    sanitize(words, None)
+}
+
+/// A name inside a sentence: no character that the forge could read as a mention, a
+/// reference or markup. A worker's `impl-demo#12` stays.
+fn sanitize(words: &Value, most: Option<usize>) -> String {
+    let words = redact(words.as_str().unwrap_or_default());
+    let mut name = String::new();
+    for c in words.chars().take(most.unwrap_or(usize::MAX)) {
+        let inside = c == '#' && name.ends_with(|c: char| c.is_ascii_alphanumeric());
+        let plain = c.is_ascii_alphanumeric() || "-_.:".contains(c) || inside;
+        name.push(if plain { c } else { '-' });
+    }
+    if name.is_empty() {
+        name.push_str("somebody");
+    }
+    name
 }
 
 /// A quoted code block that nothing in `text` ends.

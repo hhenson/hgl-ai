@@ -949,6 +949,77 @@ async fn short_setting_bounds_titles_options_and_names() {
     assert!(!shown.contains("longer than twelve"), "{shown}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn short_setting_preserves_exact_option_decision_and_thread_identifiers() {
+    const EVENT: &str = "cc9a4257b4dc5860c6017359f2a025ee";
+    const MADE: &str = "d-03613808ad97";
+    let mut rig = Rig::new();
+    rig.stop();
+    rig.ingress = start(&rig.bus, &rig.state);
+    let figures = DecidedFigures {
+        short: 1,
+        console_url: Some("https://console.example".into()),
+        ..Default::default()
+    };
+    Arc::get_mut(&mut rig.ingress).unwrap().decisions = decisions::Decisions::new(figures, None);
+    rig.go();
+    let thread = json!({
+        "id": "q-0123abcd",
+        "title": "Choice",
+        "question": "Pick one",
+        "seat": "impl-demo#12",
+        "decisions": [{
+            "id": MADE,
+            "at": "20261223T155800Z",
+            "line": "Second option",
+            "by": "owner",
+            "message": "m-1"
+        }],
+        "options": [
+            {"label": "a", "line": "First option"},
+            {"label": "approve", "line": "Second option"}
+        ]
+    });
+    rig.put("owner", "doc.owner.thread.q-0123abcd", thread)
+        .await;
+    let body = json!({
+        "id": "q-0123abcd",
+        "type": "answer",
+        "choice": "option",
+        "option": "approve",
+        "handle": "owner"
+    });
+    let m = rig.message(draft(decisions::ANSWER, EVENT, body, on(12)));
+    assert_eq!(rig.give(&m).await, Handled::Done);
+    let shown = rig.at(12).remove(0);
+    has(
+        &shown,
+        &[
+            &format!("It is the decision `{MADE}`."),
+            "The owner took option `approve`.",
+            "> ```text\n> S\n> ```",
+        ],
+    );
+    assert!(!shown.contains("option `a`"), "{shown}");
+
+    let body = with(
+        decision("dec-42"),
+        json!({
+            "issue": "demo#13",
+            "replaces": {"id": "dec-10", "thread": "q-0123abcd"}
+        }),
+    );
+    rig.decide("e-2", body).await;
+    let shown = rig.at(13).remove(0);
+    has(
+        &shown,
+        &[
+            "**Decision of the owner `dec-42`**",
+            "It replaces the decision `dec-10` of thread q-0123abcd.",
+        ],
+    );
+}
+
 async fn ask(bus: &MemoryHub, way: &str) -> Value {
     ask_for(bus, way, "blocked").await
 }
