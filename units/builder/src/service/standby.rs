@@ -283,8 +283,14 @@ mod tests {
         let standby = Late::new(false);
         assert_eq!(standby.checks(&ctx).await, [Check::ok("standby", NO_WORK)]);
         standby.starting();
-        assert_eq!(standby.checks(&ctx).await, [Check::ok("starting", STARTING)]);
+        assert_eq!(
+            standby.checks(&ctx).await,
+            [Check::ok("starting", STARTING)]
+        );
         let starting = Late::new(true);
-        assert_eq!(starting.checks(&ctx).await, [Check::ok("starting", STARTING)]);
+        assert_eq!(
+            starting.checks(&ctx).await,
+            [Check::ok("starting", STARTING)]
+        );
     }
 }

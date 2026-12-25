@@ -1609,9 +1609,8 @@ mod tests {
         let is_starting = |report: &Value| {
             let checks = report["checks"].as_array().unwrap();
             assert!(checks.iter().all(|c| c["level"] == "ok"), "{report}");
-            let starting = |c: &Value| {
-                c["name"] == "starting" && c["detail"] == "reads the working copies"
-            };
+            let starting =
+                |c: &Value| c["name"] == "starting" && c["detail"] == "reads the working copies";
             checks.iter().any(starting)
         };
 
@@ -1692,9 +1691,8 @@ mod tests {
         };
         assert!(!is_starting(&report), "{report}");
         let checks = report["checks"].as_array().unwrap();
-        let is_executor = |c: &Value| {
-            c["name"] == "executor" && c["level"] == "ok" && c["detail"] == "host-a"
-        };
+        let is_executor =
+            |c: &Value| c["name"] == "executor" && c["level"] == "ok" && c["detail"] == "host-a";
         assert!(checks.iter().any(is_executor), "{report}");
 
         clock.advance(chrono::Duration::seconds(2));
