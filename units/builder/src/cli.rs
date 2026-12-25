@@ -249,7 +249,7 @@ pub(crate) async fn serve(
     } else {
         tracing::info!("standby: another builder has builder.lock");
     }
-    let (hub, open) = standby::hub(h.clone(), waits.clone());
+    let (hub, open) = standby::hub(h.clone(), waits.clone(), lock.is_some());
     let unit = standby::Late::new(lock.is_some());
     let start = || {
         Builder::service(hub.clone())
@@ -315,10 +315,22 @@ pub(crate) async fn serve(
         resources = Some(worker.follow_resources(h.clone()).await);
         let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
         tokio::pin!(requests);
-        let ownership = tokio::select! {
-            ownership = worker.start(h.clone()) => owning.insert(ownership?),
-            ended = &mut requests => return ended,
+        let starting = worker.start(h.clone());
+        tokio::pin!(starting);
+        let mut requests_ended = None;
+        let ownership = loop {
+            tokio::select! {
+                ownership = &mut starting => break owning.insert(ownership?),
+                ended = &mut requests, if requests_ended.is_none() => {
+                    // Keep `builder.lock` until outstanding startup work finishes.
+                    worker.close();
+                    requests_ended = Some(ended);
+                }
+            }
         };
+        if let Some(ended) = requests_ended {
+            return ended;
+        }
         unit.begin(Builder::new(contracts, worker.clone()));
         if !worker.is_closing() {
             open.send_replace(true);
@@ -1560,12 +1572,16 @@ mod tests {
         let script = format!(
             "#!/bin/sh\n\
              if [ \"$1\" = list ]; then\n\
-               printf 'listed\\n' > '{}'\n\
-               read -r _ < '{}'\n\
+               if mkdir '{}' 2>/dev/null; then\n\
+                 printf 'listed\\n' > '{}'\n\
+                 read -r _ < '{}'\n\
+               fi\n\
                printf '[]\\n'\n\
                exit 0\n\
              fi\n\
-             exit 2\n",
+             printf '{{\"error\":\"stub\"}}\\n'\n\
+             exit 1\n",
+            dir.join("listed-once").display(),
             listed_path.display(),
             release_path.display(),
         );
@@ -1576,11 +1592,38 @@ mod tests {
         cfg.tree = tree;
         let builder = Arc::new(hub.connect("builder.host-a"));
         let sign_doc = "doc.builder.sign.host-a";
-        // Drain so the build accepted after startup stays queued without invoking `tree make`.
-        builder
-            .doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
-            .await
-            .unwrap();
+        // Pre-existing queued build on an active host must not start until `tree list` ends.
+        let queued_id = "20261218-163500-4c2a18";
+        let queued_doc = format!("doc.builder.build.{queued_id}");
+        let queued_row = json!({
+            "v": 1,
+            "id": queued_id,
+            "repo": "demo",
+            "unit": "demo",
+            "purpose": "artifact",
+            "host": "host-a",
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "executor": "local",
+            "status": "queued",
+            "head": "1".repeat(40),
+            "started_at": "20261218T163500Z",
+            "log_dir": "",
+            "steps": [],
+            "asked": {
+                "request": {
+                    "env": {"id": "ask-queued"},
+                    "body": {
+                        "id": queued_id,
+                        "repo": "demo",
+                        "unit": "demo",
+                        "purpose": "artifact",
+                        "head": "1".repeat(40),
+                    },
+                },
+            },
+        });
+        builder.doc_create(&queued_doc, queued_row).await.unwrap();
         let operator = hub.connect("operator");
         let (stop, stops) = futures::channel::mpsc::unbounded();
         let mut served = std::pin::pin!(serve(builder.clone(), cfg, stops));
@@ -1598,8 +1641,15 @@ mod tests {
 
         let health = async || {
             let draft = Draft::new("req.builder.health", json!({})).host("host-a");
+            let limit = std::time::Duration::from_secs(90);
             let until = operator.clock().now() + chrono::Duration::seconds(90);
-            let Answer::Reply(reply) = operator.request(draft, until).await.unwrap() else {
+            let asked = operator.request(draft, until);
+            // test-sleeps: exception: hang guard on paused time if health goes unanswered
+            let answer = tokio::time::timeout(limit, asked)
+                .await
+                .expect("builder gave no health report within 90s")
+                .unwrap();
+            let Answer::Reply(reply) = answer else {
                 panic!("builder gave no health report within 90s");
             };
             let (_, reply) = Reply::of(&reply.body).unwrap();
@@ -1614,13 +1664,15 @@ mod tests {
             checks.iter().any(starting)
         };
 
-        // Health is reported before `tree list` ends, and no sign of life is written yet.
+        // Health is reported before `tree list` ends; no sign is written and queued work waits.
         let report = tokio::select! {
             ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
             report = health() => report,
         };
         assert!(is_starting(&report), "{report}");
         assert!(builder.doc_get(sign_doc).await.unwrap().is_none());
+        let queued = builder.doc_get(&queued_doc).await.unwrap().unwrap();
+        assert_eq!(queued.value["status"], "queued", "{}", queued.value);
 
         // Work sent while `tree list` runs is returned and not admitted.
         let build_id = "20261218-163500-4c2a19";
@@ -1662,7 +1714,7 @@ mod tests {
         assert!(builder.doc_get(&build_doc).await.unwrap().is_none());
 
         // Five virtual minutes pass while `tree list` is still running: start does not fail,
-        // health still reports starting, and the build is still returned and not admitted.
+        // health still reports starting, queued work still waits, and new work is returned.
         clock.advance(chrono::Duration::minutes(5));
         tokio::time::advance(std::time::Duration::from_secs(300)).await;
         tokio::select! {
@@ -1672,14 +1724,18 @@ mod tests {
         assert_eq!(hub.events(&place), [Ev::Nak(wait), Ev::Nak(wait)]);
         assert!(builder.doc_get(&build_doc).await.unwrap().is_none());
         assert!(builder.doc_get(sign_doc).await.unwrap().is_none());
+        let queued = builder.doc_get(&queued_doc).await.unwrap().unwrap();
+        assert_eq!(queued.value["status"], "queued", "{}", queued.value);
         let report = tokio::select! {
             ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
             report = health() => report,
         };
         assert!(is_starting(&report), "{report}");
 
-        // Once `tree list` finishes, health switches to `executor` and the builder takes work.
+        // Once `tree list` finishes, health switches to `executor`, queued work starts, and
+        // incoming work is accepted.
         let mut signs = builder.doc_watch(sign_doc).await.unwrap();
+        let mut watch = builder.doc_watch(&queued_doc).await.unwrap();
         release.write_all(b"go\n").unwrap();
         tokio::select! {
             ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
@@ -1694,6 +1750,13 @@ mod tests {
         let is_executor =
             |c: &Value| c["name"] == "executor" && c["level"] == "ok" && c["detail"] == "host-a";
         assert!(checks.iter().any(is_executor), "{report}");
+        let started = async {
+            while watch.next().await.unwrap().unwrap().value["status"] == "queued" {}
+        };
+        tokio::select! {
+            ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
+            () = started => {}
+        }
 
         clock.advance(chrono::Duration::seconds(2));
         let answer = tokio::select! {
@@ -1706,8 +1769,7 @@ mod tests {
         let (_, reply) = Reply::of(&reply.body).unwrap();
         assert_eq!(reply.state, State::Accepted, "{reply:?}");
         assert_eq!(reply.value, Some(json!({"id": build_id})));
-        let doc = builder.doc_get(&build_doc).await.unwrap().unwrap();
-        assert_eq!(doc.value["status"], "queued", "{}", doc.value);
+        assert!(builder.doc_get(&build_doc).await.unwrap().is_some());
 
         stop.unbounded_send(()).unwrap();
         served.await.unwrap();
