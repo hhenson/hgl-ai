@@ -62,14 +62,6 @@ pub(crate) fn pull_ref(number: u64) -> String {
     format!("refs/pull/{number}/head")
 }
 
-/// The number of a pull request ref (`refs/pull/<n>/head`).
-fn pull_number(name: &str) -> Option<u64> {
-    name.strip_prefix("refs/pull/")?
-        .strip_suffix("/head")?
-        .parse()
-        .ok()
-}
-
 impl Remotes {
     pub async fn new(forge: GitEndpoint, mirror: GitEndpoint) -> Result<Self> {
         ensure!(forge.url != mirror.url, "landing requires a second host");
@@ -100,13 +92,6 @@ impl Remotes {
     /// restored backup has another.
     pub async fn identity(&self) -> Result<String> {
         Ok(self.ask(None).await?.receiver)
-    }
-
-    /// The highest pull request number that has a ref on the forge, or 0 if none.
-    pub async fn highest_pr(&self) -> Result<u64> {
-        let refs = self.ws.remote_refs(&self.forge, "refs/pull/*/head").await?;
-        let max = refs.iter().filter_map(|(name, _)| pull_number(name)).max();
-        Ok(max.unwrap_or(0))
     }
 
     /// The empty tree is independent of any repository contents.

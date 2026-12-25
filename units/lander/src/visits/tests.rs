@@ -214,8 +214,9 @@ async fn of_unreadable_visits_the_rows_that_read_stay_and_the_others_are_noted_a
     Ok(())
 }
 
-/// hgl-ai#5254: across an EVT remake, pre-existing pull requests (silent, reopened, or
-/// scanned) stay unsure while pull requests created above the forge's bound qualify as first.
+/// hgl-ai#5254: across an EVT remake, `sure` keeps `unsure` active so pre-existing pull
+/// requests stay uncertain, while each first-seen pull request records the rebuild point
+/// so judgement can still prove a genuinely new task began after it.
 #[tokio::test(start_paused = true)]
 async fn lost_visits_stay_unsure_across_an_evt_remake() -> Result<()> {
     let name = "doc.lander.visits.demo";
@@ -226,67 +227,57 @@ async fn lost_visits_stay_unsure_across_an_evt_remake() -> Result<()> {
     }
     lander.doc_create(name, json!({"seen":1})).await?;
     let mut visits = Visits::load(lander.clone(), "demo").await?;
-    assert!(visits.needs_bound());
-    assert_eq!(visits.unsure.unwrap().after, 5);
+    let rebuilt = visits.unsure.unwrap();
+    assert_eq!(rebuilt.after, 5);
     hub.remake_stream("EVT");
     event(&hub, 12, "pull-request-read").await?;
     let now = visits.evt().await?.created;
-    // Before the forge bound is recorded, every pull request stays unsure.
-    assert!(visits.is_unsure(999));
-    visits.bound(50).await?;
-    assert!(!visits.needs_bound());
-    let bounded = visits.unsure.unwrap();
-    assert_eq!(bounded.above, Some(50));
-    for whole in [None, Some((now, 1)), Some((bounded.made, 5))] {
+    for whole in [None, Some((now, 1)), Some((rebuilt.made, 5))] {
         visits.sure(whole).await?;
-        assert_eq!(visits.unsure, Some(bounded));
+        assert_eq!(visits.unsure, Some(rebuilt));
     }
     let mut visits = Visits::load(lander.clone(), "demo").await?;
-    assert_eq!(visits.unsure, Some(bounded));
-    assert!(!visits.needs_bound());
+    assert_eq!(visits.unsure, Some(rebuilt));
     visits.note(12, "a", 1).await?;
     visits.sure(None).await?;
     visits.sure(Some((now, 1))).await?;
-    assert_eq!(visits.unsure, Some(bounded));
-    // Reopened or scanned pre-remake PR #49 (<= 50) stays unsure even on pull-request-opened.
-    event(&hub, 49, "pull-request-opened").await?;
-    assert_eq!(visits.note(49, "a", 2).await?, 2);
-    assert_eq!(visits.began(49), Some(3));
-    // Silent pre-remake PR #50 (<= 50) stays unsure when judged without a new event.
+    assert_eq!(visits.unsure, Some(rebuilt));
+    assert_eq!(visits.unsure_of(12), Some(rebuilt));
+    // Re-noting the same visit keeps `unsure_of`; a second visit clears it.
+    event(&hub, 12, "pull-request-edited").await?;
+    visits.note(12, "a", 2).await?;
+    assert_eq!(visits.unsure_of(12), Some(rebuilt));
+    visits.note(12, "b", 2).await?;
+    assert_eq!(visits.began(12), Some(3));
+    assert_eq!(visits.unsure_of(12), None);
+    // Silent and newly opened pull requests both record the rebuild point on first note.
     visits.note(50, "a", 0).await?;
-    assert_eq!((visits.began(12), visits.began(50)), (Some(2), Some(3)));
-    // Genuinely new PR #51 (> 50) created after the bound qualifies as a first visit.
-    event(&hub, 51, "pull-request-opened").await?;
-    assert_eq!(visits.note(51, "a", 3).await?, 3);
-    assert_eq!(visits.began(51), Some(0));
-    // A second visit of PR #51 still counts from its new place.
-    event(&hub, 51, "pull-request-synchronized").await?;
-    assert_eq!(visits.note(51, "b", 4).await?, 4);
-    assert_eq!(visits.began(51), Some(5));
-    // A refused genuinely new PR #52 (> 50) stays eligible for first visit once answered.
+    assert_eq!(visits.began(50), Some(3));
+    assert_eq!(visits.unsure_of(50), Some(rebuilt));
+    // A refused pull request carries the rebuild point across to its first note.
     event(&hub, 52, "pull-request-opened").await?;
     let evt = visits.evt().await?;
-    visits.refuse(52, 5, &evt).await?;
-    visits.note(52, "a", 5).await?;
-    assert_eq!(visits.began(52), Some(0));
-    // A second rebuild resets the bound; PR #52 is now <= the new bound, only #53 is new.
+    visits.refuse(52, 3, &evt).await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    visits.note(52, "a", 3).await?;
+    assert_eq!(visits.began(52), Some(4));
+    assert_eq!(visits.unsure_of(52), Some(rebuilt));
+    // A second rebuild records the newer rebuild point for pull requests whose rows were lost.
     let doc = lander.doc_get(name).await?.unwrap();
     lander
         .doc_update(name, json!({"seen":1}), doc.revision)
         .await?;
     let mut visits = Visits::load(lander, "demo").await?;
-    assert!(visits.needs_bound());
-    visits.bound(52).await?;
-    visits.note(52, "a", 5).await?;
-    assert_eq!(visits.began(52), Some(6));
-    event(&hub, 53, "pull-request-opened").await?;
-    visits.note(53, "a", 6).await?;
-    assert_eq!(visits.began(53), Some(0));
+    let rebuilt_again = visits.unsure.unwrap();
+    assert_eq!(rebuilt_again.made, now);
+    assert_eq!(rebuilt_again.after, 3);
+    visits.note(52, "a", 3).await?;
+    assert_eq!(visits.unsure_of(52), Some(rebuilt_again));
     Ok(())
 }
 
-/// hgl-ai#5254: a missing range before `unsure.after` keeps PRs up to the forge bound unsure
-/// while genuinely new PRs above it qualify as first visits.
+/// hgl-ai#5254: a missing range before `unsure.after` keeps `unsure` active until filled,
+/// while recording the rebuild point on first-seen and refused pull requests.
 #[tokio::test(start_paused = true)]
 async fn lost_visits_stay_unsure_while_a_missing_range_holds_earlier_events() -> Result<()> {
     let name = "doc.lander.visits.demo";
@@ -303,31 +294,37 @@ async fn lost_visits_stay_unsure_while_a_missing_range_holds_earlier_events() ->
     }
     lander.doc_create(name, json!({"seen":1})).await?;
     let mut visits = Visits::load(lander.clone(), "demo").await?;
-    assert_eq!(visits.unsure.unwrap().after, 3);
-    visits.bound(50).await?;
+    let rebuilt = visits.unsure.unwrap();
+    assert_eq!(rebuilt.after, 3);
     // EVT 2 (PR #50) is missing from history.
     history.take(&events[0], 1 << 20).await?;
     history.take(&events[2], 1 << 20).await?;
     assert_eq!(history.through(), 3);
     visits.note(12, "a", 3).await?;
     assert_eq!(visits.began(12), Some(4));
+    assert_eq!(visits.unsure_of(12), Some(rebuilt));
     visits.sure(history.whole_through()).await?;
-    assert!(visits.unsure.is_some());
-    // A new pull request above the forge bound qualifies even while EVT 2 is missing.
+    assert_eq!(visits.unsure, Some(rebuilt));
+    // A refused PR retains the rebuild point even after `sure` clears `visits.unsure`.
     let opened_51 = event(&hub, 51, "pull-request-opened").await?;
     history.take(&opened_51, 1 << 20).await?;
-    visits.note(51, "a", 4).await?;
-    assert_eq!(visits.began(51), Some(0));
-    // When PR #50 (<= 50) is judged without its event in history, it is not treated as first.
+    let evt = visits.evt().await?;
+    visits.refuse(51, 4, &evt).await?;
+    // When PR #50 is judged without its event in history, it is not treated as first.
     visits.note(50, "a", 0).await?;
     assert_eq!(visits.began(50), Some(5));
-    // Once the missing place is delivered, sure clears unsure for all later pull requests.
+    assert_eq!(visits.unsure_of(50), Some(rebuilt));
+    // Once the missing place is delivered, sure clears unsure for later pull requests.
     history.take(&events[1], 1 << 20).await?;
     visits.sure(history.whole_through()).await?;
     assert!(visits.unsure.is_none());
+    visits.note(51, "a", 4).await?;
+    assert_eq!(visits.began(51), Some(5));
+    assert_eq!(visits.unsure_of(51), Some(rebuilt));
     let place = event(&hub, 52, "pull-request-opened").await?.place.seq;
     visits.note(52, "a", place).await?;
     assert_eq!(visits.began(52), Some(0));
+    assert_eq!(visits.unsure_of(52), None);
     Ok(())
 }
 

@@ -25,6 +25,11 @@ struct Seen {
     /// record from before this field does not say, and counts as another.
     #[serde(default)]
     first: bool,
+    /// Where `first` is false only because of a visits rebuild, when that
+    /// rebuild took place: a pull request whose writing turns all began later
+    /// had no visit before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsure: Option<Unsure>,
 }
 
 /// The receiver did not answer about a pull request: it is not open onto `main`, or its
@@ -38,17 +43,16 @@ struct Refused {
     /// Its row can be one of those that were lost: see [Unsure].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unsure: bool,
+    /// The rebuild point that made `unsure` true, kept across a later [Visits::sure].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<Unsure>,
 }
 
 /// Rows were lost, and EVT had come this far then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Unsure {
-    made: Time,
-    after: u64,
-    /// Pull requests up to this number already existed on the forge when the bound was read,
-    /// so only a higher number is proved to have been created since the rebuild.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    above: Option<u64>,
+pub(crate) struct Unsure {
+    pub made: Time,
+    pub after: u64,
 }
 
 impl Unsure {
@@ -56,7 +60,6 @@ impl Unsure {
         Self {
             made: evt.created,
             after: evt.last,
-            above: None,
         }
     }
 }
@@ -167,37 +170,18 @@ impl Visits {
         row.is_some_and(|r| r.told >= told && r.made == evt.created)
     }
 
-    /// Whether the forge has yet to be asked for the highest existing pull request number.
-    pub fn needs_bound(&self) -> bool {
-        self.unsure.is_some_and(|at| at.above.is_none())
-    }
-
-    /// Record that pull requests up to `highest` already existed on the forge, so only a
-    /// higher number is proved to have been created since the rebuild.
-    pub async fn bound(&mut self, highest: u64) -> Result<()> {
-        let Some(mut at) = self.unsure else {
-            return Ok(());
-        };
-        if at.above.is_some() {
-            return Ok(());
-        }
-        let known = self.pulls().into_iter().max().unwrap_or(0);
-        at.above = Some(highest.max(known));
-        self.unsure = Some(at);
-        Ok(self.save(self.seen.clone()).await?)
-    }
-
-    /// Whether `pr` could have had a row lost when the visits document was rebuilt.
-    fn is_unsure(&self, pr: u64) -> bool {
-        self.unsure
-            .is_some_and(|at| at.above.is_none_or(|n| pr <= n))
-    }
-
     /// Keep that the receiver does not answer about this pull request.
     pub async fn refuse(&mut self, pr: u64, told: u64, evt: &StreamState) -> Result<()> {
-        let unsure = self.is_unsure(pr) || self.refused.get(&pr).is_some_and(|r| r.unsure);
+        let prev = self.refused.get(&pr).copied();
+        let unsure = self.unsure.is_some() || prev.is_some_and(|r| r.unsure);
+        let at = self.unsure.or_else(|| prev.and_then(|r| r.at));
         let made = evt.created;
-        let row = Refused { told, made, unsure };
+        let row = Refused {
+            told,
+            made,
+            unsure,
+            at,
+        };
         self.refused.insert(pr, row);
         Ok(self.save(self.seen.clone()).await?)
     }
@@ -214,9 +198,16 @@ impl Visits {
             return Ok(old.after);
         }
         let after = old.map_or(evt.last, |old| old.after);
-        let unsure = self.is_unsure(pr) || refused.is_some_and(|r| r.unsure);
-        let new = !unsure && !self.seen.contains_key(&pr);
-        let first = old.map_or(new, |old| old.first);
+        let is_unsure = self.unsure.is_some() || refused.is_some_and(|r| r.unsure);
+        let absent = !self.seen.contains_key(&pr);
+        let first = old.map_or(!is_unsure && absent, |old| old.first);
+        let unsure = old.map_or_else(
+            || {
+                let at = self.unsure.or_else(|| refused.and_then(|r| r.at));
+                (absent && is_unsure).then_some(at).flatten()
+            },
+            |old| old.unsure,
+        );
         let mut seen = self.seen.clone();
         let new = Seen {
             visit: visit.to_owned(),
@@ -224,6 +215,7 @@ impl Visits {
             made: evt.created,
             told: old.map_or(told, |old| old.told.max(told)),
             first,
+            unsure,
         };
         seen.insert(pr, new);
         self.save(seen).await?;
@@ -237,6 +229,12 @@ impl Visits {
     pub fn began(&self, pr: u64) -> Option<u64> {
         let seen = self.seen.get(&pr)?;
         Some(if seen.first { 0 } else { seen.after + 1 })
+    }
+
+    /// Where `pr`'s noted visit is uncertain only because of a visits rebuild,
+    /// the rebuild point that its task must be proved to come after.
+    pub(crate) fn unsure_of(&self, pr: u64) -> Option<Unsure> {
+        self.seen.get(&pr).filter(|s| !s.first)?.unsure
     }
 
     /// The pull requests with a visit, and those that the receiver does not answer about.
