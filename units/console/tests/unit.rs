@@ -158,15 +158,40 @@ async fn the_page_has_what_the_deputy_may_do_and_its_turns() {
     page.beside(async {
         reader.until(followed).await;
         let whole = page.reader().until(|u| u["all"] == true).await;
-        // Not the accounts of its models, nor its last turn.
-        let limits = &all["deputy"]["limits"];
-        let rules = json!({ "powers": all["powers"], "wakes": all["wakes"],
-            "deputy": { "host": "host-a", "name": "aide_1", "limits": limits } });
+        // Not its issue for decisions, nor its last turn.
+        let mut deputy = all["deputy"].clone();
+        deputy.as_object_mut().unwrap().remove("decisions_issue");
+        let rules = json!({ "powers": all["powers"], "wakes": all["wakes"], "deputy": deputy });
         let turned = json!({ "days": seat["days"] });
         assert_eq!(
             whole["docs"],
             json!({ RULES: rules, cards: acts, turns: turned })
         );
+    })
+    .await;
+}
+
+/// Of the seats the page follows those that answer in a thread, and not the workers.
+#[tokio::test(start_paused = true)]
+async fn the_page_has_what_a_control_seat_does_now() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let ok = "state/doc.state.seat.v2.examples/ok";
+    let mut seat = example(&format!("{ok}/v3-deputy.json"));
+    seat["state"] = json!("busy");
+    seat["turn"] = json!({ "started_at": "20261223T160000Z" });
+    let worker = example(&format!("{ok}/v3-worker-bound.json"));
+    let name = "doc.state.seat.control.deputy";
+    state.doc_create(name, seat.clone()).await.unwrap();
+    let other = "doc.state.seat.worker.impl.demo.12";
+    state.doc_create(other, worker).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        let shown = json!({ "role": "deputy", "state": "busy", "turn": seat["turn"] });
+        assert_eq!(whole["docs"], json!({ name: shown }));
+        assert_eq!(whole["status"]["quiet_hours"], 4);
     })
     .await;
 }

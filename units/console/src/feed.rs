@@ -69,7 +69,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 13] = [
+const SOURCES: [Source; 14] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -89,7 +89,16 @@ const SOURCES: [Source; 13] = [
             "deputy.host",
             "deputy.name",
             "deputy.limits",
+            // The menu of the chat, each row with its accounts, which say whether it is free.
+            "deputy.models",
+            "deputy.default",
         ],
+    ),
+    // The control seats. The page says of the one that answers a thread what it does now.
+    all(
+        "doc.state.seat.control.",
+        "doc.state.seat.v2",
+        &["role", "state", "turn", "held", "activity"],
     ),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
@@ -347,6 +356,7 @@ impl Feed {
                 "draw_ms": s.tuning.draw_ms,
                 "glide_ms": s.tuning.glide_ms,
                 "weekday_days": s.tuning.weekday_days,
+                "quiet_hours": s.tuning.quiet_hours,
             });
         }
         let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());

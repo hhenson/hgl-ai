@@ -211,6 +211,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     for (of, contract) in [
         ("doc.state.host", "doc.state.host.v1"),
         ("doc.state.thread", "doc.state.thread.v2"),
+        ("doc.state.seat.control", "doc.state.seat.v2"),
         ("doc.deploy.host", "doc.deploy.host.v1"),
         ("doc.rules.alive", "alive.v1"),
         ("doc.bridge.alive", "alive.v1"),
@@ -355,6 +356,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("/", "app.js"),
         ("/app.js", "model.js"),
         ("/model.js", "export function tasks"),
+        ("/chat.js", "export function chatting"),
         ("/drafts.js", "export function desk"),
         ("/find.js", "export function parse"),
         ("/smooth.js", "export function change"),
@@ -378,6 +380,8 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
 fn the_pages_own_tests() {
     let dir = OwnedDir::new("console-web").unwrap();
     for (name, text) in [
+        ("chat.js", include_str!("../web/chat.js")),
+        ("chat.test.mjs", include_str!("chat.test.mjs")),
         ("drafts.js", include_str!("../web/drafts.js")),
         ("drafts.test.mjs", include_str!("drafts.test.mjs")),
         ("find.js", include_str!("../web/find.js")),
@@ -393,6 +397,7 @@ fn the_pages_own_tests() {
     let run = Command::new("node")
         .args([
             "--test",
+            "chat.test.mjs",
             "drafts.test.mjs",
             "find.test.mjs",
             "model.test.mjs",
@@ -425,7 +430,7 @@ fn a_browser_that_stops_is_reported() {
     assert!(run.status.success(), "{text}");
 }
 
-/// How the page changes, and the list of threads, in a real browser with the page's files as they are embedded. A
+/// How the page changes, the chat, and the list of threads, in a real browser with the page's files as they are embedded. A
 /// host without one, or whose sandbox does not let it start, runs the rest and says so: a
 /// need of the step in `tests.toml` would leave the whole verdict open there.
 #[test]
@@ -437,6 +442,7 @@ fn a_change_moves_the_page_smoothly() {
         ("web/app.css", include_str!("../web/app.css")),
         ("web/signin.css", include_str!("../web/signin.css")),
         ("web/app.js", include_str!("../web/app.js")),
+        ("web/chat.js", include_str!("../web/chat.js")),
         ("web/drafts.js", include_str!("../web/drafts.js")),
         ("web/find.js", include_str!("../web/find.js")),
         ("web/key.js", include_str!("../web/key.js")),
@@ -448,6 +454,7 @@ fn a_change_moves_the_page_smoothly() {
         ("browser.mjs", include_str!("browser.mjs")),
         ("burst.mjs", include_str!("burst.mjs")),
         ("smooth.test.mjs", include_str!("smooth.test.mjs")),
+        ("talk.test.mjs", include_str!("talk.test.mjs")),
         ("threads.mjs", include_str!("threads.mjs")),
         ("threads.test.mjs", include_str!("threads.test.mjs")),
         ("package.json", r#"{ "type": "module" }"#),
@@ -455,7 +462,12 @@ fn a_change_moves_the_page_smoothly() {
         fs::write(dir.path().join(name), text).unwrap();
     }
     let run = Command::new("node")
-        .args(["--test", "smooth.test.mjs", "threads.test.mjs"])
+        .args([
+            "--test",
+            "smooth.test.mjs",
+            "talk.test.mjs",
+            "threads.test.mjs",
+        ])
         .current_dir(dir.path())
         .output()
         .expect("node");

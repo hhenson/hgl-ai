@@ -1,0 +1,391 @@
+// The chat with the system: what is sent, once, what of it is not recorded yet, who is to answer
+// and what a message waits for. It knows no element, so node tests it.
+import { keyOf, list, time, token, under } from "./model.js";
+
+const THREAD = "doc.owner.thread.";
+const RULES = "doc.rules.rules";
+const SEAT = "doc.state.seat.control.";
+const ACCOUNTS = "doc.coordinator.accounts";
+
+/** What the other side is called. */
+export const SYSTEM = "System";
+
+// ---- Who answers ----------------------------------------------------------------------
+
+const nameOf = (docs) => docs[RULES]?.deputy?.name ?? "deputy";
+/** The deputy's seat, also under a name that it had before the rules gave it another. */
+const isDeputy = (docs, seat) => seat === nameOf(docs) || seat === "deputy";
+
+/** Who said a message, or answers in a thread, by its seat. */
+export const speaker = (docs, seat) => (seat === "owner" ? "You" : isDeputy(docs, seat) ? SYSTEM : seat);
+
+/** Whether a thread takes a message: not one of the terminal's words, which is a record, nor a
+ *  question of unit release, which reads the answer alone. Unit owner refuses both. */
+export const takes = (t) => !t.day && t.seat !== "release";
+
+/**
+ * The conversation that a message from the first screen goes on with: the one with the newest
+ * word, if that is less than `hours` old. `null`: the message starts a thread.
+ */
+export function latest(docs, now, hours) {
+  const there = Boolean(docs[RULES]?.deputy);
+  const last = (t) => time(t.messages.at(-1).at);
+  const [t = null] = under(docs, THREAD).map(([, t]) => t)
+    .filter((t) => t.kind === "conversation" && t.state === "open" && takes(t) && (!there || isDeputy(docs, t.seat)))
+    .filter((t) => t.messages?.some((m) => m.sender === "owner"))
+    .sort((a, b) => last(b) - last(a));
+  return t && now - last(t) < hours * 3_600_000 ? t : null;
+}
+
+// ---- The menu of models ---------------------------------------------------------------
+
+/**
+ * Why no turn starts under an account for a model now, with its end where one is stated; `null`
+ * where one may. As the deputy's bridge reads the document (units/bridge/src/deputy.rs): a full or
+ * a reserved place is a worker's and keeps no answer back. A hold on the account does.
+ */
+function shut(account, model, now) {
+  const whole = account && (["signed-out", "hold"].includes(account.cause) || (account.cause === "spent" && account.scope === "all"));
+  const said = account?.models?.[model] ?? (whole ? account : null);
+  if (!["spent", "stop", "signed-out", "hold"].includes(said?.cause)) return null;
+  const until = said.until ? time(said.until) : null;
+  return until !== null && until <= now ? null : { until };
+}
+
+/** The rows of the menu: each with its model, whether an account of it is `free`, and else
+ *  `until` when none is, `null` where that is not stated. `standard`: the one for a message that
+ *  names none. */
+export function menu(docs, now) {
+  const { models = {}, default: standard = null } = docs[RULES]?.deputy ?? {};
+  const accounts = docs[ACCOUNTS]?.accounts ?? {};
+  const rows = Object.entries(models).map(([name, row]) => {
+    const all = row.accounts.map((a) => shut(accounts[a], row.model, now));
+    const ends = all.map((s) => s?.until).filter(Boolean);
+    return { name, model: row.model, free: all.includes(null), until: ends.length ? Math.min(...ends) : null };
+  });
+  return { rows, standard };
+}
+
+/** That no account of `row` is free, until when, and what is free instead; empty where one is. */
+export function noAccount({ rows }, name, clock) {
+  const row = rows.find((r) => r.name === name);
+  if (!row || row.free) return "";
+  const others = rows.filter((r) => r.free).map((r) => r.name);
+  return `No account for ${name} is free${row.until ? ` until ${clock(row.until)}` : ", and nothing states until when"}. ${others.length ? `Free now: ${list(others)}.` : "No other model is free either."}`;
+}
+
+// ---- What a message waits for ---------------------------------------------------------
+
+/** Whether a message of the owner's is one that a seat is told of. A decision, the end of the
+ *  thread and the answer to a question are written there too: the card tells of the last. */
+const told = (t, m) => m.sender === "owner"
+  && !(t.answer && m.at === t.answer.at)
+  && !(t.state === "closed" && m.body === "closed")
+  && !t.decisions?.some((d) => m.body.startsWith(`Decision ${d.id}`));
+
+/**
+ * What the owner's last message in a thread waits for: `says`, whether that is `bad`, and `again`,
+ * the text to send once more where nothing goes on by itself. `null`: it is answered, or nobody
+ * is to. `rowOf` gives the row of the menu that is to answer a message.
+ */
+export function waits(docs, t, now, rowOf, clock) {
+  if (!takes(t)) return null;
+  const said = t.messages ?? [];
+  const at = said.findLastIndex((m) => told(t, m));
+  if (at < 0) return null;
+  const m = said[at];
+  const answered = said.slice(at + 1).some((x) => x.sender !== "owner" && x.sender !== "operator");
+  const deputy = isDeputy(docs, t.seat);
+  // One that nobody took yet can stand before the answer to the message before it.
+  if (answered && (m.taken_by || m.dropped || !deputy)) return null;
+  const who = speaker(docs, t.seat);
+  const seat = docs[SEAT + token(deputy ? nameOf(docs) : t.seat)];
+  const works = seat?.state === "busy" && seat.turn ? time(seat.turn.started_at) : null;
+  const again = m.body;
+  if (m.dropped) return { says: `Nobody takes it: ${m.dropped}`, bad: true, again };
+  if (m.taken_by) {
+    const taken = time(m.taken_at);
+    if (!(time(seat?.activity?.last_turn_ended_at) > taken)) {
+      return { says: works === null ? `${who} took it at ${clock(taken)}. No answer has come yet.` : `${who} works on it since ${clock(taken)}.` };
+    }
+    // A turn that died before it said anything runs once more.
+    if (works !== null) return { says: `The turn that took it has ended without an answer. ${who} works again since ${clock(works)}.` };
+    return { says: `${who} took it at ${clock(taken)}, and that turn has ended without an answer.`, bad: true, again };
+  }
+  const waiting = (why) => ({ says: `It is recorded. ${why}` });
+  if (seat?.held) return waiting(`${who} is held: ${seat.held.reason}`);
+  if (deputy) {
+    const all = menu(docs, now);
+    const none = noAccount(all, rowOf(m), clock);
+    // The last message of a thread that names a model picks for those before it.
+    if (none) return waiting(`${none}${all.rows.some((r) => r.free) ? " Send another message with one of them, and it answers this one too." : ""}`);
+  }
+  if (seat?.state === "limited") return waiting(`${who} waits for an account that may work.`);
+  if (works !== null) return waiting(`${who} works on something else since ${clock(works)}, and this comes after it.`);
+  return waiting(`No bridge has taken it since ${clock(time(m.at))}.`);
+}
+
+// ---- Words ----------------------------------------------------------------------------
+
+/** Whether what somebody looks for is a question. */
+export const isQuestion = (text) => /\?["”»)]*\s*$/.test(text)
+  || /^\s*(?:who|whom|whose|what|when|where|why|which|how|is|are|was|were|do|does|did|can|could|should|will|would|has|have|had)\s+\S+\s+\S/i.test(text);
+
+const LINKS = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`]+|(?<![\w/#.-])[qc]-[0-9a-f]{8}(?![\w-])|(?<![\w/#.-])\w[\w.-]*#[1-9]\d*(?!\w)/g;
+
+/** A text in pieces: each has its `text`, and what it is a link `to` where it is one: an address,
+ *  a thread's id or `repo#n`. */
+export function pieces(says) {
+  const out = [];
+  let from = 0;
+  const plain = (to) => { if (to > from) out.push({ text: says.slice(from, to) }); };
+  for (const found of says.matchAll(LINKS)) {
+    // What ends the sentence is not of the address.
+    const whole = found[1] ? found[0] : found[0].replace(/[.,;:!?)\]*]+$/, "");
+    plain(found.index);
+    out.push({ text: found[1] ?? whole, to: found[2] ?? whole });
+    from = found.index + whole.length;
+  }
+  plain(says.length);
+  return out;
+}
+
+/** Where on this page a record is shown, as the part of its address from `#` on; `null` for one
+ *  that is elsewhere. `here` is the page's own address. */
+export function inside(to, docs, here) {
+  if (to.startsWith(`${here}#`)) return to.slice(here.length);
+  const [, thread] = /^(?:doc\.owner\.thread\.)?([qc]-[0-9a-f]{8})$/.exec(to) ?? [];
+  if (thread) return `#thread/${thread}`;
+  const task = keyOf(to) ?? /^doc\.state\.(?:task|thread|timeline)\.([\w.-]+\.\d+)$/.exec(to)?.[1];
+  return task && docs[`doc.state.task.${task}`] ? `#task/${task}` : null;
+}
+
+// ---- What the browser keeps -----------------------------------------------------------
+
+const PREFIX = "hgl_v3_chat ";
+
+/** Each thing under a name of its own, so that no tab writes over what another one keeps. What
+ *  the browser does not take is in memory until the page is left. */
+function keeper(storage) {
+  const memory = new Map();
+  return {
+    get(name) {
+      if (memory.has(name)) return memory.get(name);
+      try { return JSON.parse(storage().getItem(PREFIX + name)); } catch { return null; }
+    },
+    set(name, value) {
+      try {
+        storage().setItem(PREFIX + name, JSON.stringify(value));
+        memory.delete(name);
+      } catch { memory.set(name, value); }
+    },
+    drop(name) {
+      memory.delete(name);
+      try { storage().removeItem(PREFIX + name); } catch { /* It has none. */ }
+    },
+    names() {
+      const names = new Set(memory.keys());
+      try {
+        const all = storage();
+        for (let i = 0; i < all.length; i += 1) if (all.key(i).startsWith(PREFIX)) names.add(all.key(i).slice(PREFIX.length));
+      } catch { /* It has none. */ }
+      return [...names];
+    },
+  };
+}
+
+const hex = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+const EMPTY = Object.freeze({ text: "", model: null, keep: false });
+const OUT = "You are no longer signed in. It is kept here, and goes out once you have signed in again.";
+/** With these the console says that a message is not recorded and will not be (src/chat.rs). */
+const REFUSED = [400, 403, 409, 413, 422];
+/** Of how many messages it is known here which model was asked. */
+const MOST_ASKED = 50;
+
+/**
+ * The owner's side of the chat. `send` and `signedIn` are the session's, `docs` gives the
+ * documents, `now` the hub's time, `draw` draws the page. `went(message, thread)` is called once a
+ * message is recorded.
+ *
+ * A message has its id from the tap on. It is kept, and sent again under that id, until unit
+ * owner has said that it is recorded or its thread shows it. So it is recorded once, and a page
+ * that is loaded again goes on with it. They go out one after another, in their order.
+ */
+export function chatting({ storage, send, signedIn, docs, now, draw, went, fresh = hex }) {
+  const kept = keeper(storage);
+  const mine = (what) => `${signedIn()?.id} ${what}`;
+  /** Why a message is not recorded yet, by its id, and why one was refused, by its box. */
+  const why = new Map();
+  const refused = new Map();
+  let busy = null;
+  let going = null;
+  /** One more with each change of the user: an answer to an earlier one is nothing to the next. */
+  let era = 0;
+
+  const draft = (where) => ({ ...EMPTY, ...(signedIn() && kept.get(mine(`draft ${where}`))) });
+
+  function change(where, what) {
+    const next = { ...draft(where), ...what };
+    if (next.text || next.model || next.keep) kept.set(mine(`draft ${where}`), next);
+    else kept.drop(mine(`draft ${where}`));
+  }
+
+  /** The row of the menu that answers in the thread `to`: `picked` for one message, else what was
+   *  chosen here for the thread, else what the thread was started with, else the standard one. A
+   *  row that is no longer in the menu is passed over. */
+  function row(to, picked = null) {
+    const { rows, standard } = menu(docs(), now());
+    const here = to && kept.get(mine(`model ${to}`));
+    const all = [picked, here && (here.row ?? standard), to && docs()[THREAD + to]?.model, standard];
+    return all.find((name) => name && rows.some((r) => r.name === name)) ?? null;
+  }
+
+  /** What is not recorded yet, the oldest first. */
+  function unsent() {
+    if (!signedIn()) return [];
+    const its = mine("out ");
+    return kept.names().filter((name) => name.startsWith(its)).map((name) => kept.get(name)).filter(Boolean)
+      .sort((a, b) => a.at - b.at || a.n - b.n)
+      .map((m) => ({ ...m, busy: busy === m.id, why: why.get(m.id) ?? "" }));
+  }
+
+  const drop = (m) => { kept.drop(mine(`out ${m.id}`)); why.delete(m.id); };
+
+  function recorded(m, thread) {
+    // Its thread can show it before the reply comes, and the other way round.
+    if (!kept.get(mine(`out ${m.id}`))) return;
+    drop(m);
+    if (m.model) {
+      kept.set(mine("asked"), [...(kept.get(mine("asked")) ?? []), [m.id, m.model]].slice(-MOST_ASKED));
+      if (m.keep) kept.set(mine(`model ${thread}`), { row: m.model });
+      // Unit owner takes the model of the first message for the whole thread.
+      else if (!m.to && m.model !== m.stands) kept.set(mine(`model ${thread}`), { row: null });
+    }
+    went(m, thread);
+  }
+
+  /** Put the text of a message in its box again, before what was written there since. */
+  function back(id, because = "") {
+    const m = kept.get(mine(`out ${id}`));
+    if (!m || busy === id) return;
+    drop(m);
+    const { text, model, keep } = draft(m.where);
+    change(m.where, { text: [m.text, text].filter(Boolean).join("\n\n"), model: model ?? (m.model === m.stands ? null : m.model), keep: keep || m.keep });
+    if (because) refused.set(m.where, because);
+  }
+
+  /** Send one. Whether the next one may go. */
+  async function one(m) {
+    const who = signedIn();
+    const began = era;
+    busy = m.id;
+    why.delete(m.id);
+    draw();
+    let [next, because] = [false, null];
+    try {
+      const said = await send("api/chat", { id: m.id, ...(m.to && { thread: m.to }), text: m.text, ...(m.model && { model: m.model }) }, who);
+      if (began !== era) return false;
+      busy = null;
+      // Unit owner has it and has not finished: its thread shows it once it has.
+      if (said.error) why.set(m.id, said.error);
+      else {
+        recorded(m, said.thread);
+        next = true;
+      }
+    } catch (e) {
+      if (began !== era) return false;
+      busy = null;
+      if (e.status === 401 || e.changed) why.set(m.id, OUT);
+      else if (REFUSED.includes(e.status)) {
+        because = e.message;
+        next = true;
+      } else why.set(m.id, e.status ? e.message : `The console did not reply, so it is not known whether your message was recorded (${e.message}). It is kept here until it is.`);
+    }
+    if (because) back(m.id, because);
+    draw();
+    return next;
+  }
+
+  async function all() {
+    const tried = new Set();
+    for (;;) {
+      const m = signedIn() && unsent().find((x) => !tried.has(x.id));
+      if (!m) return;
+      tried.add(m.id);
+      if (!(await one(m))) return;
+    }
+  }
+
+  /** Send all that is not recorded yet, each under its own id. */
+  function run() {
+    if (going) return going;
+    const its = all().finally(() => { if (going === its) going = null; });
+    going = its;
+    return its;
+  }
+
+  let count = 0;
+
+  return {
+    draft, change, row, unsent, run, back,
+    refused: (where) => refused.get(where) ?? "",
+    /** The row that was asked for a message, or that answers in its thread. */
+    asked: (m, thread) => kept.get(mine("asked"))?.find(([id]) => id === m.id)?.[1] ?? row(thread),
+
+    /**
+     * Send what is written in the box `where`, or `text`, to the thread `to`, `null` for a new
+     * one. `about` is added where the text does not have it. A second tap finds the box empty.
+     */
+    say(where, to, { text = null, about = "", from = "" } = {}) {
+      const written = draft(where);
+      const words = (text ?? written.text).trim();
+      if (!signedIn() || !words) return null;
+      const stands = row(to);
+      const own = text === null;
+      count += 1;
+      const m = {
+        id: `say-${fresh()}`, to, where, from, at: now(), n: count,
+        text: about && !words.includes(about) ? `${words}\n\n${about}` : words,
+        model: own ? row(to, written.model) : stands, stands, own, keep: own && written.keep,
+      };
+      kept.set(mine(`out ${m.id}`), m);
+      if (own) change(where, EMPTY);
+      refused.delete(where);
+      draw();
+      return run();
+    },
+
+    /** Take off what its thread shows by now. */
+    settle() {
+      const waiting = unsent();
+      if (!waiting.length) return;
+      const threads = under(docs(), THREAD);
+      for (const m of waiting) {
+        const at = threads.find(([, t]) => t.messages?.some((x) => x.id === m.id));
+        if (at) recorded(m, at[0]);
+      }
+    },
+
+    /** The user `id` is signed in: what another one left in this browser goes. */
+    belongs(id) {
+      const others = kept.names().filter((name) => !name.startsWith(`${id} `));
+      for (const name of others) kept.drop(name);
+      if (others.length) this.forget();
+    },
+
+    forget() {
+      era += 1;
+      // What is on its way is the last user's. The next one does not wait for it.
+      [busy, going] = [null, null];
+      why.clear();
+      refused.clear();
+    },
+
+    /** The user has signed out: nothing of theirs stays. */
+    clear() {
+      for (const name of kept.names()) kept.drop(name);
+      this.forget();
+    },
+  };
+}
