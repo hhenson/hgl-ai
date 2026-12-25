@@ -297,23 +297,8 @@ impl Gate<'_> {
     }
 
     fn request(&self, main: &str, platform: &str, after: &str) -> Result<Draft> {
-        let key = [
-            self.ask.request.as_str(),
-            &self.ask.head,
-            main,
-            self.unit,
-            platform,
-            after,
-            // A head that returns needs work of its own.
-            &self.after.to_string(),
-        ]
-        .join("\0");
-        let digest = format!("{:x}", Sha256::digest(key));
-        let id = format!(
-            "{}-{}",
-            self.ask.asked_at.format("%Y%m%d-%H%M%S"),
-            &digest[..6]
-        );
+        let digest = request_digest(self.ask, main, self.unit, platform, after, self.after);
+        let id = build_id_of(self.ask, &digest);
         let (os, arch) = platform.split_once('-').context("invalid platform")?;
         let arch = if arch == "arm64" { "aarch64" } else { arch };
         let body = json!({
@@ -599,6 +584,60 @@ impl Gate<'_> {
 
 const BUILD: &str = "doc.builder.build";
 const RUN: &str = "doc.tester.run";
+
+fn request_digest(
+    ask: &LandAsk,
+    main: &str,
+    unit: &str,
+    platform: &str,
+    after: &str,
+    visit_after: u64,
+) -> String {
+    let key = [
+        ask.request.as_str(),
+        &ask.head,
+        main,
+        unit,
+        platform,
+        after,
+        // A head that returns needs work of its own.
+        &visit_after.to_string(),
+    ]
+    .join("\0");
+    format!("{:x}", Sha256::digest(key))
+}
+
+fn build_id_of(ask: &LandAsk, digest: &str) -> String {
+    format!("{}-{}", ask.asked_at.format("%Y%m%d-%H%M%S"), &digest[..6])
+}
+
+/// Whether the builder already recorded or stated a build of `(unit, platform)` for `ask`
+/// on `main` in this visit (`visit_after`). Used to reconcile accepted wide gates before
+/// ordering after a crash between acceptance and journal persistence.
+pub(crate) async fn started_on(
+    hub: &dyn Hub,
+    originals: &[&Message],
+    ask: &LandAsk,
+    main: &str,
+    (unit, platform): (&str, &str),
+    visit_after: u64,
+) -> Result<bool> {
+    let digest = request_digest(ask, main, unit, platform, "", visit_after);
+    let id = build_id_of(ask, &digest);
+    if recorded(hub, &id).await? {
+        return Ok(true);
+    }
+    Ok(originals.iter().copied().any(|m| {
+        is_service(&m.env.sender, "builder")
+            && m.env.kind == "evt.builder.built"
+            && m.body["repo"] == ask.repo
+            && m.body["head"] == ask.head
+            && m.body["base_sha"] == main
+            && m.body["unit"] == unit
+            && stated(&m.body) == platform
+            && current_visit(m, originals, visit_after)
+    }))
+}
 
 async fn recorded(hub: &dyn Hub, build: &str) -> Result<bool> {
     Ok(hub.doc_get(&format!("{BUILD}.{build}")).await?.is_some())

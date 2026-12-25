@@ -47,7 +47,9 @@ One loop for each repository of the landing settings, beside the kit's service:
    planned, get a `req.builder.run` for each target on each platform
    ([below](#what-is-proved)), in queue order, up to `figures.gates_ahead` asks at once
    ([below](#gates-ahead)). The requests of a round leave together, once `main` of each
-   is saved. The
+   non-wide or already-begun gate is saved (fresh wide gates are saved once a builder
+   accepts them, preserving batch order, and reconciled from recorded builds after a
+   stop). The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
    of adding one. Work is replaced when its own record or that of the work it
@@ -610,9 +612,9 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
 - It is worked out at each look and at both checks of an attempt. Line 5 names the earlier
   `main`, and so do the `proofs` in `doc.lander.dispatch`.
 - **One still under way** is waited for in the same way. `gates` in `doc.lander.dispatch` has
-  the `main` of each, saved before its request leaves, so a restart repeats none after
-  `main` moved. Once that `main` no longer counts, the gate is asked for on the one of now,
-  whatever the earlier one answers.
+  the `main` of each (saved before its request leaves, or once a builder accepts a fresh
+  wide gate), so a restart repeats none after `main` moved. Once that `main` no longer counts,
+  the gate is asked for on the one of now, whatever the earlier one answers.
 - **They land in queue order**, but for a [late one](#a-gate-on-top-of-those-ahead) and for an
   independent one (#4843). While an ask waits for its gate, a later one with every verdict lands
   if neither [depends on](#a-gate-on-top-of-those-ahead) the other. So `usage` passes

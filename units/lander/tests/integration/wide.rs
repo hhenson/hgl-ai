@@ -1,7 +1,7 @@
 //! Wide (`kit/` and `contracts/`) landing limits: allowed UTC hours and how many
 //! run at once (hgl-ai#5659), from real Git against played peers.
 use super::ahead::Run;
-use super::matrix::{ask_read, designers, install_checks, read, rig, rows};
+use super::matrix::{ask_read, designers, install_checks, read, rig, rig_with, rows};
 use super::repository::with_text;
 use super::*;
 use hgl_ai_kit::clock::parse_stamp;
@@ -590,5 +590,188 @@ async fn passed_proof_in_retry_backoff_still_reserves_wide_slot() -> Result<()> 
     assert_eq!(gates_of(&run.hub, 34), 0);
     assert!(stated(&run.hub, REFUSED).is_empty());
     run.running.stop().await?;
+    Ok(())
+}
+
+/// With `stack_ahead > 0`, a fresh `kit` ask (#34) and a `release` ask (#35, no packed
+/// inputs) leave in one batch. Recording #34 after builder acceptance preserves batch order
+/// ahead of #35 so #35 does not land first and void #34's running gate.
+#[tokio::test]
+async fn mixed_fresh_wide_and_release_batch_preserves_order_with_stack_ahead() -> Result<()> {
+    let release_files = [
+        (
+            "units/release/unit.toml",
+            "name='release'\nplatforms=['linux-x86_64']\n",
+        ),
+        ("units/release/recipe.toml", TESTS),
+        ("units/release/tests.toml", TESTS),
+        ("units/release/release.toml", "[[release]]\nrepo='demo'\n"),
+    ];
+    let rig = rig_with(&release_files, &[("kit/src/lib.rs", "2\n")]).await?;
+    let clock = ScriptedClock::new(stamp("20261218T020000Z"));
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let units = format!(
+        "{}[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n",
+        waived_rows()
+    );
+    let fleet = Fleet::of(connect, clock, Work::Slow("kit"), rig, &units).await?;
+    install_checks(&fleet)?;
+    fleet.wide("at_once=1\nhours='01:00-07:00'")?;
+    let lease = 3 * RETRY;
+    fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
+    ))?;
+
+    let s = &fleet.rig.staged;
+    let ws = &fleet.rig.primary;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let head_35 = with_text(ws, &s.main, "units/release/src/a", "35\n").await?;
+    ws.run_checked(&["update-ref", "refs/pull/35/head", &head_35], None, None)
+        .await?;
+    fleet.publish(&for_other(&facts, &s.head, &head_35, 1)).await?;
+    let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
+    ask_35.about.as_mut().unwrap().issue = Some(13);
+
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    for ask in [fleet.landing(), ask_35] {
+        let reply = fleet.ask("coordinator", ask).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    }
+    let run = Run {
+        fleet,
+        hub,
+        idle,
+        lander,
+        running,
+    };
+
+    let main = run.fleet.rig.staged.main.clone();
+    let held_35 = |hub: &MemoryHub| {
+        told(hub, 35)
+            .iter()
+            .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
+    };
+    run.until(|hub| kit_building(hub, 34, &main) && held_35(hub))
+        .await?;
+    assert!(landings(&run.hub).is_empty());
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    let saved_gates = saved["gates"].as_array().unwrap();
+    let pos_34 = saved_gates
+        .iter()
+        .position(|row| row["request"] == "land-34")
+        .unwrap();
+    let pos_35 = saved_gates
+        .iter()
+        .position(|row| row["request"] == "land-35")
+        .unwrap();
+    assert!(pos_34 < pos_35, "{saved_gates:?}");
+
+    finish_unit(&run, 34, "kit").await?;
+    run.until(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// With `stack_ahead > 0`, #34 (ordinary unit) lacks review while #35 (`kit`) is accepted by
+/// the builder. Either `record_started_wide` fails on the hub (`crash = false`) or the lander
+/// stops before it writes (`crash = true`). Once #34 becomes ready, pending retry or restart
+/// reconciliation preserves #35's priority so #34 does not land ahead of #35.
+#[tokio::test]
+async fn failed_record_or_crash_after_accept_keeps_wide_priority_with_stack_ahead() -> Result<()> {
+    for crash in [false, true] {
+        let files = ["units/demo/src/a", "kit/src/b.rs"];
+        let wide = "at_once=1\nhours='01:00-07:00'";
+        let late = "evt.forge.review";
+        let at = "20261218T020000Z";
+        let (run, facts) = start_wide(at, Work::Slow("kit"), &files, wide, late).await?;
+        let lease = 3 * RETRY;
+        run.fleet.figures(&format!(
+            "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
+        ))?;
+
+        let main = run.fleet.rig.staged.main.clone();
+        let missing: Vec<_> = facts.into_iter().filter(|m| m.env.kind == late).collect();
+        let waiting_34 = |hub: &MemoryHub| {
+            told(hub, 34).iter().any(|m| {
+                row(m, 5).1.contains("passed on top of #35") || row(m, 1).1.contains("#35 is ahead")
+            })
+        };
+        let point = format!("put:{KEY}");
+        let run = if crash {
+            let intercept = async {
+                loop {
+                    let put = run.hub.gate(&point);
+                    put.reached().await;
+                    let accepted = run
+                        .hub
+                        .writes()
+                        .iter()
+                        .any(|w| w.name.starts_with("doc.builder.build."));
+                    if accepted {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    put.open();
+                }
+            };
+            tokio::select! {
+                biased;
+                ended = intercept => ended?,
+                ended = run.until(|hub| !landings(hub).is_empty()) => ended?,
+            }
+            let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+            assert!(saved["gates"].is_null(), "crash=true: {saved}");
+            run.fleet.publish(&missing).await?;
+            let run = run.restarted().await?;
+            run.until(|hub| kit_building(hub, 35, &main) && waiting_34(hub))
+                .await?;
+            run
+        } else {
+            let intercept = async {
+                loop {
+                    let put = run.hub.gate(&point);
+                    put.reached().await;
+                    let accepted = run
+                        .hub
+                        .writes()
+                        .iter()
+                        .any(|w| w.name.starts_with("doc.builder.build."));
+                    if accepted {
+                        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+                        assert!(saved["gates"].is_null(), "before cut: {saved}");
+                        run.hub.cut(KEY, 0);
+                        run.fleet.publish(&missing).await?;
+                        put.open();
+                        let retry = run.hub.gate(&point);
+                        retry.reached().await;
+                        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+                        assert!(saved["gates"].is_null(), "at pending retry: {saved}");
+                        retry.open();
+                        break;
+                    }
+                    put.open();
+                }
+                std::future::pending::<Result<()>>().await
+            };
+            tokio::select! {
+                biased;
+                ended = intercept => ended?,
+                ended = run.until(|hub| kit_building(hub, 35, &main) && waiting_34(hub)) => ended?,
+            }
+            run
+        };
+        assert!(landings(&run.hub).is_empty(), "crash={crash}");
+
+        finish_unit(&run, 35, "kit").await?;
+        run.until(|hub| landings(hub).len() == 2).await?;
+        assert_eq!(landings(&run.hub), [35, 34], "crash={crash}");
+        assert!(stated(&run.hub, REFUSED).is_empty(), "crash={crash}");
+        run.running.stop().await?;
+    }
     Ok(())
 }

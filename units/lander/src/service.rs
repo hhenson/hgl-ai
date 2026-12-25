@@ -138,6 +138,9 @@ struct Lane {
     /// Wide (`kit` or `contracts`) asks whose saved gates on `main` were found neither
     /// running nor ready on the last look, so they do not hold up another wide ask.
     wide_idle: BTreeSet<String>,
+    /// Accepted fresh wide gates whose `AskedOn` rows could not yet be saved, with their
+    /// original batch order, retried before ordering on the next round.
+    pending_wide: Vec<(Vec<AskedOn>, Vec<String>)>,
     /// What each open ask changes, as the last look saw it.
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
@@ -172,6 +175,7 @@ impl Lane {
             untaken: BTreeSet::new(),
             wide_begun: BTreeMap::new(),
             wide_idle: BTreeSet::new(),
+            pending_wide: Vec::new(),
             changes: BTreeMap::new(),
             stack: Stack::default(),
             kept: None,
@@ -1546,6 +1550,10 @@ impl Lander {
         lane.untaken.retain(open);
         lane.wide_begun.retain(|request, _| open(request));
         lane.wide_idle.retain(open);
+        for (gates, _) in &mut lane.pending_wide {
+            gates.retain(|row| open(&row.request));
+        }
+        lane.pending_wide.retain(|(gates, _)| !gates.is_empty());
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
@@ -1561,7 +1569,8 @@ impl Lander {
             }
         };
         self.bases(lane, &r, s.figures.stack_ahead).await?;
-        let asks = self.in_order(lane, &s, asks).await?;
+        self.flush_pending_wide(lane, &r, &s).await?;
+        let asks = self.in_order(lane, &r, &s, asks).await?;
         lane.stack = Stack::new(s.figures.stack_ahead);
         let prs = asks
             .iter()
@@ -1744,14 +1753,114 @@ impl Lander {
         Ok(Ok(fence))
     }
 
+    /// Retry any accepted wide gate rows whose journal write failed in an earlier round,
+    /// before `in_order` reads `lane.gates`.
+    async fn flush_pending_wide(&self, lane: &mut Lane, r: &Repo, s: &Settings) -> Result<()> {
+        while let Some((gates, batch)) = lane.pending_wide.first().cloned() {
+            self.record_started_wide(lane, r, s, &gates, &batch).await?;
+            lane.pending_wide.remove(0);
+        }
+        Ok(())
+    }
+
+    /// Before `stack::order`, restore `AskedOn` rows for any wide ask that already has
+    /// recorded or built work on `main` (for example after a stop between builder acceptance
+    /// and `record_started_wide`).
+    async fn reconcile_wide_gates(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        asks: &[(LandAsk, (usize, usize))],
+        main: &str,
+    ) -> Result<()> {
+        let Ok(file) = landing_file(s) else {
+            return Ok(());
+        };
+        let rows = plan::rows(&file, &lane.repo);
+        let mut started_rows = Vec::new();
+        for (ask, _) in asks {
+            let Some(change) = lane.changes.get(&ask.request) else {
+                continue;
+            };
+            if !plan::is_area(&change.unit) {
+                continue;
+            }
+            if lane
+                .gates
+                .iter()
+                .any(|row| row.request == ask.request && row.main == main)
+            {
+                continue;
+            }
+            let targets = wide_targets(&change.unit, rows);
+            if targets.is_empty() {
+                continue;
+            }
+            let target = Target {
+                repo: &ask.repo,
+                issue: ask.task(),
+                pr: ask.pr,
+                head: &ask.head,
+                main,
+            };
+            let (view, made) = {
+                let mut history = self.history.lock().await;
+                history.configure(&s.figures);
+                let view = history.view_past(target, Default::default(), None).await?;
+                (view, history.made())
+            };
+            let Ok(originals) = complete_originals(&view.events, &view.passed) else {
+                continue;
+            };
+            let Ok(tier) = crate::tier::from_originals(target, &originals) else {
+                continue;
+            };
+            let seen = self.visits(&mut lane.visits, &lane.repo).await?;
+            let visit_after = tier.after.max(seen.after(ask.pr, made).unwrap_or(0));
+            let mut started = false;
+            let hub = self.hub.as_ref();
+            for (unit, platform) in &targets {
+                let pair = (unit.as_str(), platform.as_str());
+                if plan::started_on(hub, &originals, ask, main, pair, visit_after).await? {
+                    started = true;
+                    break;
+                }
+            }
+            if started {
+                for (unit, platform) in targets {
+                    started_rows.push(AskedOn {
+                        request: ask.request.clone(),
+                        unit,
+                        platform,
+                        main: main.to_owned(),
+                        on: Vec::new(),
+                    });
+                }
+            }
+        }
+        if !started_rows.is_empty() {
+            let batch: Vec<String> = asks.iter().map(|(ask, _)| ask.request.clone()).collect();
+            let rows = &started_rows;
+            self.record_started_wide(lane, r, s, rows, &batch).await?;
+        }
+        Ok(())
+    }
+
     /// The asks in the order in which they are to land ([stack::order]).
     async fn in_order(
         &self,
         lane: &mut Lane,
+        r: &Repo,
         s: &Settings,
         asks: Vec<(LandAsk, (usize, usize))>,
     ) -> Result<Vec<(LandAsk, (usize, usize))>> {
-        if s.figures.stack_ahead == 0 || asks.len() < 2 || lane.gates.is_empty() {
+        let has_area_row = landing_file(s).ok().is_some_and(|file| {
+            let rows = plan::rows(&file, &lane.repo);
+            rows.get(plan::KIT).is_some() || rows.get(plan::CONTRACTS).is_some()
+        });
+        if s.figures.stack_ahead == 0 || asks.len() < 2 || (lane.gates.is_empty() && !has_area_row)
+        {
             return Ok(asks);
         }
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
@@ -1766,6 +1875,10 @@ impl Lander {
             {
                 lane.changes.insert(ask.request.clone(), change);
             }
+        }
+        Box::pin(self.reconcile_wide_gates(lane, r, s, &asks, &main)).await?;
+        if lane.gates.is_empty() {
+            return Ok(asks);
         }
         let requests: Vec<_> = asks.iter().map(|(ask, _)| ask.request.as_str()).collect();
         let mut live = BTreeSet::new();
@@ -2868,6 +2981,10 @@ impl Lander {
         if open.is_empty() {
             return unkept.map_or(Ok(dropped), Err);
         }
+        let batch_order: Vec<String> = open
+            .iter()
+            .map(|asking| asking.ask.request.clone())
+            .collect();
         let mut batch = Vec::with_capacity(open.len());
         for asking in open {
             let fresh_rows = if asking.fresh_wide {
@@ -2931,9 +3048,12 @@ impl Lander {
             }
         }
         if !started_wide.is_empty()
-            && let Err(e) = self.record_started_wide(lane, r, s, started_wide).await
+            && let Err(e) = self
+                .record_started_wide(lane, r, s, &started_wide, &batch_order)
+                .await
         {
-            trouble.get_or_insert(e);
+            lane.pending_wide.push((started_wide, batch_order));
+            return Err(e);
         }
         match trouble {
             Some(e) if !sent => Err(e),
@@ -2942,13 +3062,15 @@ impl Lander {
     }
 
     /// Persist `AskedOn` rows for fresh wide asks once a builder has accepted at least one
-    /// request, so `in_order` and restart recovery see them as started work.
+    /// request, preserving `batch` order so `in_order` and restart recovery see them as
+    /// started work in their original dispatch position.
     async fn record_started_wide(
         &self,
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
-        gates: Vec<AskedOn>,
+        gates: &[AskedOn],
+        batch: &[String],
     ) -> Result<()> {
         let mut slot = r.slot.lock().await;
         self.journal(&mut slot, &lane.repo, &s.figures).await?;
@@ -2960,13 +3082,14 @@ impl Lander {
             .map(|ask| ask.request.clone())
             .collect();
         let gates: Vec<_> = gates
-            .into_iter()
+            .iter()
             .filter(|row| open.contains(&row.request))
+            .cloned()
             .collect();
         if gates.is_empty() {
             return Ok(());
         }
-        if let Err(e) = journal.ask_gates(gates).await {
+        if let Err(e) = journal.ask_gates_ordered(gates, batch).await {
             self.let_go(&lane.repo, &mut slot).await;
             return Err(e);
         }
@@ -3242,6 +3365,31 @@ impl Lander {
         }
         Err(e)
     }
+}
+
+/// Candidate `(unit, platform)` pairs for a wide (`kit` or `contracts`) gate from the
+/// landing settings rows, used when reconciling accepted wide work before ordering.
+fn wide_targets(primary: &str, rows: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(map) = rows.as_object() else {
+        return out;
+    };
+    let mut push_row = |unit: &str| {
+        if let Some(verdicts) = map.get(unit).and_then(|r| r["verdicts"].as_array()) {
+            for platform in verdicts.iter().filter_map(Value::as_str) {
+                out.push((unit.to_owned(), platform.to_owned()));
+            }
+        }
+    };
+    push_row(primary);
+    if primary == plan::KIT {
+        for unit in map.keys() {
+            if plan::is_unit(unit) {
+                push_row(unit);
+            }
+        }
+    }
+    out
 }
 
 /// An error, so that health shows it and the round looks again after its wait.
