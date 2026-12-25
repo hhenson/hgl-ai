@@ -54,7 +54,7 @@ if [ "$1" = where ]; then exec location/program "$@"; fi
 [ -z "${HGL_AI_NOTE_ROUTES_READY:-}" ]
 [ "$1" = run ] && [ "$8" = --cwd ]
 cat >prompt
-echo trial >>"$9/file"
+if [ ! -f still ]; then echo trial >>"$9/file"; fi
 echo new >"$9/left"
 mkdir -p "$9/dep"
 echo new >"$9/dep/left"
@@ -499,6 +499,7 @@ fn a_custom_build_is_against_the_build_that_was_tested() {
 fn a_refused_push_keeps_the_report_and_the_next_turn_pays_it() {
     let f = Fixture::debugger();
     f.shut();
+    fs::write(f.root.join("big"), vec![0u8; 5_000_001]).unwrap();
     let r = f.debugs(&of_run());
     assert_eq!(r["outcome"], "failed", "{r}");
     names(&r, "the edits are not on the forge", &[]);
@@ -508,12 +509,15 @@ fn a_refused_push_keeps_the_report_and_the_next_turn_pays_it() {
     assert!(body.get("branch").is_none() && body.get("head").is_none());
     let text = body["text"].as_str().unwrap();
     assert!(text.starts_with("Cause: a race.") && text.contains("not pushed"));
+    assert!(text.contains("the branch lacks them"), "{text}");
     // The tree stays with the turn, so nobody loses the commit.
     assert!(f.free.runs().is_empty());
     let left = r["round_end"]["head"].as_str().unwrap().to_owned();
 
-    // The same ask comes again, and goes on from those edits.
+    // The same ask comes again, and goes on from those edits. This run makes none.
     f.open();
+    fs::remove_file(f.root.join("big")).unwrap();
+    fs::write(f.root.join("still"), "").unwrap();
     let mut again = of_run();
     again["turn_id"] = json!("20261218T181000Z-host-b-debug-demo-12-1-2");
     again["owed"] = json!({"turn":"evt-1"});
@@ -523,7 +527,15 @@ fn a_refused_push_keeps_the_report_and_the_next_turn_pays_it() {
         (&r["owed_end"]["head"], &r["owed_end"]["pushed"]),
         (&json!(left), &json!(true))
     );
-    assert_eq!(find(&r, "note.report").unwrap()["body"]["head"], f.tried());
+    assert_eq!(r["owed_end"]["committed"], left);
+    // The commit is of the owed round end alone, and not of this turn's own.
+    assert_eq!(r["round_end"]["commits"], json!([]));
+    assert!(r["record"].get("end_head").is_none(), "{r}");
+    assert_eq!(f.tried(), left);
+    assert_eq!(find(&r, "note.report").unwrap()["body"]["head"], left);
+    // The files went in the turn before, and this one is still told.
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("Files of your last turn were refused"));
 }
 
 /// What the size limit refuses is refused at each try, so the round end drops it.

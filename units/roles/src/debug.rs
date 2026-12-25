@@ -447,14 +447,19 @@ impl Tree {
             let why = format!("the edits are not on the forge: {why}");
             way::with(&why, &way::renew(&j.key()))
         });
-        if refusal.is_none() {
-            let head = end["head"].as_str().map(str::to_owned);
-            let dropped = paid.dropped.clone();
-            self.change(|w| {
+        let head = end["head"].as_str().map(str::to_owned);
+        let dropped = paid.dropped.clone();
+        let pushed = refusal.is_none();
+        self.change(|w| {
+            // The files are gone, also where the push has to be tried again: that try finds
+            // none to drop, and keeps the reason of this one.
+            w.dropped = dropped.or(w.dropped.take());
+            if pushed {
                 w.head = head;
                 w.owes = None;
-                w.dropped = dropped;
-            })?;
+            }
+        })?;
+        if pushed {
             paid.leave();
         }
         self.paid = Some(paid);
@@ -590,7 +595,6 @@ pub async fn turn(
     };
     let recovered = tree.paid.take();
     if let Some(end) = owed_end(&tree, recovered) {
-        draft.round_end(&end, end.get("committed").is_some());
         result["owed_end"] = end;
     }
     if j.notes.is_none() {
@@ -601,6 +605,7 @@ pub async fn turn(
                 &way::renew(&j.key()),
             )
         })?;
+        draft.round_end(&end, end.get("committed").is_some());
         result["handoff"] = handoff(j, &tree, &end, j.asked());
         result["record"] = draft.finish(j, &result, "", &tree.file, None);
         return Ok(result);
@@ -717,7 +722,8 @@ pub async fn turn(
     {
         messages.push(record::usage(j, &run));
     }
-    // The bridge takes a round end only of a turn that it gave leave.
+    // The bridge takes a round end only of a turn that it gave leave. The record of such a
+    // turn names its own commit alone: the one of an owed round end is in `owed_end`.
     if prepared {
         draft.round_end(&end, committed);
         let mut handoff = handoff(j, &tree, &end, asked);
@@ -733,6 +739,7 @@ pub async fn turn(
         result["handoff"] = handoff;
         result["round_end"] = end;
     } else if let Some(end) = result.get("owed_end").cloned() {
+        draft.round_end(&end, end.get("committed").is_some());
         result["handoff"] = handoff(j, &tree, &end, j.asked());
     }
     if let Some(base) = base {
@@ -984,16 +991,20 @@ impl Work {
             body["branch"] = json!(Asked::of(j, &self.note)?.branch(j));
             body["head"] = json!(head);
         }
-        let lacks = match (&self.owes, failed, &self.dropped) {
-            (Some(_), Some(why), _) => format!("The last edits are not pushed: {why}"),
-            (_, _, Some(why)) => format!("Files were refused, and the branch lacks them: {why}"),
-            _ => return Ok(()),
-        };
-        let text = body["text"].as_str().unwrap_or_default().trim_end();
-        body["text"] = json!(format!(
-            "{text}\n\nFrom the role: {}\n",
-            single_line(&lacks, 512)
-        ));
+        let mut lacks = Vec::new();
+        if let (Some(_), Some(why)) = (&self.owes, failed) {
+            lacks.push(format!("The last edits are not pushed: {why}"));
+        }
+        if let Some(why) = &self.dropped {
+            lacks.push(format!(
+                "Files were refused, and the branch lacks them: {why}"
+            ));
+        }
+        for why in lacks {
+            let text = body["text"].as_str().unwrap_or_default().trim_end();
+            let text = format!("{text}\n\nFrom the role: {}\n", single_line(&why, 512));
+            body["text"] = json!(text);
+        }
         Ok(())
     }
 }

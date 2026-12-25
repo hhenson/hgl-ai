@@ -657,15 +657,812 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             format!("correct keep_transcripts in [{UNIT}] of the host file"),
         ),
     });
-    out.push(match std::fs::symlink_metadata(&cfg.logins.root) {
-        Ok(m) if m.is_dir() => Check::ok("logins", "the logins' directory is there"),
-        Ok(_) => Check::fail(
+    out.extend(login_checks(&cfg.logins.root));
+    out
+}
+
+const OPTIONAL_LOGIN_CREDENTIAL_FILES: &[&str] = &[
+    ".credentials.json.hgl",
+    ".claude.json",
+    ".claude.json.hgl",
+    "settings.json",
+];
+
+const STAGING_CREDENTIAL_FILES: &[&str] = &[
+    ".credentials.json",
+    ".credentials.json.hgl",
+    ".claude.json",
+    ".claude.json.hgl",
+    "settings.json",
+];
+
+const BINDING_CREDENTIAL_FILES: &[&str] = &[
+    ".credentials.json",
+    ".credentials.json.hgl",
+    ".claude.json",
+    "settings.json",
+];
+
+const FIX_BOTH: &str = "fix login entries and chmod 700/600, or re-run seat-claude login";
+const FIX_ENTRY: &str = "remove symlinked or invalid entries and re-run seat-claude login";
+const FIX_MODE: &str = "set login dirs to 0700 (owned by this user) and credential files to 0600";
+const FIX_OTHER: &str = "check the logins directory and re-run seat-claude login";
+
+#[derive(Default)]
+struct LoginReport {
+    healthy: usize,
+    signed_out: usize,
+    issues: Vec<String>,
+    leftovers: Vec<String>,
+    has_mode_issue: bool,
+    has_entry_issue: bool,
+    has_renewal_leftover: bool,
+    has_staged_signin_leftover: bool,
+    has_unknown_lock: bool,
+    has_other_leftover: bool,
+}
+
+enum LockProbe {
+    Unlocked { _guard: Option<std::fs::File> },
+    Held,
+    Unknown(String),
+}
+
+enum StageLockState {
+    Active,
+    Stale,
+    Unknown(String),
+}
+
+fn classify_staged_sign_in(
+    login_fd: std::os::fd::BorrowedFd<'_>,
+    stage_fd: std::os::fd::BorrowedFd<'_>,
+    login_lock: &LockProbe,
+    probe_child: impl FnOnce(std::os::fd::BorrowedFd<'_>) -> LockProbe,
+) -> StageLockState {
+    // Acquire and retain the parent `.sign-in.lock` probe before probing the child
+    // `.renewal.lock`, matching `Staged::new`'s handoff order (parent -> child ->
+    // drop parent) so an in-progress creation cannot slip between the two probes.
+    let making_reprobe = if matches!(login_lock, LockProbe::Unlocked { _guard: None }) {
+        Some(probe_lock_at(login_fd, ".sign-in.lock"))
+    } else {
+        None
+    };
+    let making = making_reprobe.as_ref().unwrap_or(login_lock);
+    let stage_lock = match making {
+        LockProbe::Held => LockProbe::Held,
+        _ => probe_child(stage_fd),
+    };
+    let state = match (making, &stage_lock) {
+        (LockProbe::Held, _) | (_, LockProbe::Held) => StageLockState::Active,
+        (LockProbe::Unknown(why), _) | (_, LockProbe::Unknown(why)) => {
+            StageLockState::Unknown(why.clone())
+        }
+        (LockProbe::Unlocked { .. }, LockProbe::Unlocked { .. }) => StageLockState::Stale,
+    };
+    drop(stage_lock);
+    drop(making_reprobe);
+    state
+}
+
+fn count_word(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn safe_name(name: &str) -> String {
+    if name.chars().any(char::is_control) {
+        name.escape_default().to_string()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn permissive_mode(meta: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mode = meta.mode() & 0o7777;
+    (mode & 0o077 != 0).then_some(mode)
+}
+
+fn check_account_dir_unix(
+    account: &str,
+    meta: &std::fs::Metadata,
+    report: &mut LoginReport,
+) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut clean = true;
+    // SAFETY: geteuid has no preconditions.
+    let euid: u32 = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        report
+            .issues
+            .push(format!("{account}: not owned by the current user"));
+        report.has_mode_issue = true;
+        clean = false;
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode != 0o700 {
+        let msg = format!("{account}: mode {mode:04o} (expected 0700)");
+        report.issues.push(msg);
+        report.has_mode_issue = true;
+        clean = false;
+    }
+    clean
+}
+
+fn open_dir_nofollow(
+    parent: impl std::os::fd::AsFd,
+    name: &Path,
+) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    openat(parent, name, flags, Mode::empty())
+}
+
+fn probe_lock_at(dir_fd: std::os::fd::BorrowedFd<'_>, lock_name: &str) -> LockProbe {
+    use rustix::fs::{Mode, OFlags, openat};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match openat(dir_fd, lock_name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return LockProbe::Unlocked { _guard: None },
+        Err(e) => return LockProbe::Unknown(io::Error::from(e).to_string()),
+    };
+    let file = std::fs::File::from(fd);
+    match file.metadata() {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return LockProbe::Unknown("lock path is not a regular file".into()),
+        Err(e) => return LockProbe::Unknown(e.to_string()),
+    }
+    match file.try_lock_shared() {
+        Ok(()) => LockProbe::Unlocked { _guard: Some(file) },
+        Err(std::fs::TryLockError::WouldBlock) => LockProbe::Held,
+        Err(std::fs::TryLockError::Error(e)) => LockProbe::Unknown(e.to_string()),
+    }
+}
+
+fn sorted_entries(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut items = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        items.push((name, entry.path()));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(items)
+}
+
+fn is_canonical_uuid(s: &str) -> bool {
+    uuid::Uuid::parse_str(s).is_ok_and(|u| u.to_string() == s)
+}
+
+fn is_staged_sign_in_name(name: &str) -> bool {
+    name.strip_prefix("sign-in.").is_some_and(is_canonical_uuid)
+}
+
+fn is_hgl_tmp_name(name: &str) -> bool {
+    name.strip_prefix(".hgl-tmp-")
+        .is_some_and(is_canonical_uuid)
+}
+
+fn inspect_credential_file(path: &Path, label: &str, report: &mut LoginReport) -> bool {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+        Err(e) => {
+            report.issues.push(format!("{label}: cannot inspect ({e})"));
+            report.has_entry_issue = true;
+            return false;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        report.issues.push(format!("{label}: symlink"));
+        report.has_entry_issue = true;
+        return false;
+    }
+    if !meta.is_file() {
+        report.issues.push(format!("{label}: not a regular file"));
+        report.has_entry_issue = true;
+        return false;
+    }
+    if let Some(mode) = permissive_mode(&meta) {
+        let msg = format!("{label}: mode {mode:04o} is group/world-accessible");
+        report.issues.push(msg);
+        report.has_mode_issue = true;
+        return false;
+    }
+    true
+}
+
+fn inspect_credential_file_at(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    file: &str,
+    label: &str,
+    report: &mut LoginReport,
+) -> bool {
+    use rustix::fs::{AtFlags, FileType, statat};
+    use rustix::io::Errno;
+
+    let st = match statat(dir_fd, file, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return true,
+        Err(e) => {
+            let err = io::Error::from(e);
+            report
+                .issues
+                .push(format!("{label}: cannot inspect ({err})"));
+            report.has_entry_issue = true;
+            return false;
+        }
+    };
+    let kind = FileType::from_raw_mode(st.st_mode as _);
+    if kind == FileType::Symlink {
+        report.issues.push(format!("{label}: symlink"));
+        report.has_entry_issue = true;
+        return false;
+    }
+    if kind != FileType::RegularFile {
+        report.issues.push(format!("{label}: not a regular file"));
+        report.has_entry_issue = true;
+        return false;
+    }
+    let mode = st.st_mode & 0o7777;
+    if mode & 0o077 != 0 {
+        let msg = format!("{label}: mode {mode:04o} is group/world-accessible");
+        report.issues.push(msg);
+        report.has_mode_issue = true;
+        return false;
+    }
+    true
+}
+
+fn inspect_leftover_dir(dir: &Path, label: &str, report: &mut LoginReport) {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            let msg = format!("{label}: cannot inspect ({e})");
+            report.leftovers.push(msg);
+            report.has_other_leftover = true;
+            return;
+        }
+    };
+    if !meta.is_dir() {
+        report.leftovers.push(format!("{label}: not a directory"));
+        report.has_other_leftover = true;
+        return;
+    }
+    match sorted_entries(dir) {
+        Ok(entries) if !entries.is_empty() => {
+            let count = count_word(entries.len(), "leftover entry", "leftover entries");
+            report.leftovers.push(format!("{label} ({count})"));
+            report.has_other_leftover = true;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            report.leftovers.push(format!("{label}: cannot read ({e})"));
+            report.has_other_leftover = true;
+        }
+    }
+}
+
+fn inspect_hgl_tmp_dir(dir: &Path, label: &str, one: &str, many: &str, report: &mut LoginReport) {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            let msg = format!("{label}: cannot inspect ({e})");
+            report.leftovers.push(msg);
+            report.has_other_leftover = true;
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let entries = match sorted_entries(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            let msg = format!("{label}: cannot read ({e})");
+            report.leftovers.push(msg);
+            report.has_other_leftover = true;
+            return;
+        }
+    };
+    let count = entries
+        .iter()
+        .filter(|(name, _)| is_hgl_tmp_name(name))
+        .count();
+    if count > 0 {
+        let what = count_word(count, one, many);
+        report.leftovers.push(format!("{label} ({what})"));
+        report.has_other_leftover = true;
+    }
+}
+
+fn inspect_staging_dir(
+    login_fd: std::os::fd::BorrowedFd<'_>,
+    account: &str,
+    name: &str,
+    login_lock: &LockProbe,
+    is_renewal: bool,
+    report: &mut LoginReport,
+) -> bool {
+    use rustix::fs::{AtFlags, FileType, fstat, statat};
+    use rustix::io::Errno;
+    use std::os::fd::AsFd as _;
+
+    let label = format!("{account}/{name}");
+    // Validate and pin the staging directory relative to login_fd without following
+    // symlinks before probing any lock or credential file inside it.
+    let st = match statat(login_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return true,
+        Err(e) => {
+            let err = io::Error::from(e);
+            report
+                .issues
+                .push(format!("{label}: cannot inspect ({err})"));
+            report.has_entry_issue = true;
+            return false;
+        }
+    };
+    let kind = FileType::from_raw_mode(st.st_mode as _);
+    if kind == FileType::Symlink {
+        report.issues.push(format!("{label}: symlink"));
+        report.has_entry_issue = true;
+        return false;
+    }
+    if kind != FileType::Directory {
+        report.leftovers.push(format!("{label}: not a directory"));
+        report.has_other_leftover = true;
+        return true;
+    }
+    let stage_fd = match open_dir_nofollow(login_fd, Path::new(name)) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => {
+            report.issues.push(format!("{label}: symlink"));
+            report.has_entry_issue = true;
+            return false;
+        }
+        Err(Errno::NOENT) => return true,
+        Err(e) => {
+            let err = io::Error::from(e);
+            report.issues.push(format!("{label}: cannot open ({err})"));
+            report.has_entry_issue = true;
+            return false;
+        }
+    };
+    let mut clean = true;
+    if let Ok(fst) = fstat(&stage_fd) {
+        let mode = fst.st_mode & 0o7777;
+        if mode & 0o077 != 0 {
+            let msg = format!("{label}: mode {mode:04o} is group/world-accessible");
+            report.issues.push(msg);
+            report.has_mode_issue = true;
+            clean = false;
+        }
+    }
+    for file in STAGING_CREDENTIAL_FILES {
+        let flabel = format!("{label}/{file}");
+        if !inspect_credential_file_at(stage_fd.as_fd(), file, &flabel, report) {
+            clean = false;
+        }
+    }
+    if is_renewal {
+        // Re-probe if no lock file existed before enumerating entries.
+        let reprobe = if matches!(login_lock, LockProbe::Unlocked { _guard: None }) {
+            Some(probe_lock_at(login_fd, ".renewal.lock"))
+        } else {
+            None
+        };
+        let effective = reprobe.as_ref().unwrap_or(login_lock);
+        match effective {
+            LockProbe::Held => {}
+            LockProbe::Unknown(why) => {
+                let msg = format!("{label} (renewal lock status unknown: {why})");
+                report.leftovers.push(msg);
+                report.has_renewal_leftover = true;
+                report.has_unknown_lock = true;
+            }
+            LockProbe::Unlocked { .. } => {
+                let what = if name == "renewal" {
+                    "interrupted renewal directory"
+                } else {
+                    "pending renewal offer directory"
+                };
+                report.leftovers.push(format!("{label} ({what})"));
+                report.has_renewal_leftover = true;
+            }
+        }
+    } else {
+        match classify_staged_sign_in(login_fd, stage_fd.as_fd(), login_lock, |fd| {
+            probe_lock_at(fd, ".renewal.lock")
+        }) {
+            StageLockState::Active => {}
+            StageLockState::Unknown(why) => {
+                let msg = format!("{label} (sign-in lock status unknown: {why})");
+                report.leftovers.push(msg);
+                report.has_unknown_lock = true;
+            }
+            StageLockState::Stale => {
+                report
+                    .leftovers
+                    .push(format!("{label} (stale sign-in directory)"));
+                report.has_staged_signin_leftover = true;
+            }
+        }
+    }
+    clean
+}
+
+fn inspect_sessions_dir(account: &str, login_dir: &Path, report: &mut LoginReport) -> bool {
+    let sessions = login_dir.join("sessions");
+    let meta = match std::fs::symlink_metadata(&sessions) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+        Err(e) => {
+            let msg = format!("{account}/sessions: cannot inspect ({e})");
+            report.issues.push(msg);
+            report.has_entry_issue = true;
+            return false;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        report.issues.push(format!("{account}/sessions: symlink"));
+        report.has_entry_issue = true;
+        return false;
+    }
+    if !meta.is_dir() {
+        let msg = format!("{account}/sessions: not a directory");
+        report.issues.push(msg);
+        report.has_entry_issue = true;
+        return false;
+    }
+
+    inspect_leftover_dir(
+        &sessions.join(".ending"),
+        &format!("{account}/sessions/.ending"),
+        report,
+    );
+    inspect_leftover_dir(
+        &sessions.join(".importing"),
+        &format!("{account}/sessions/.importing"),
+        report,
+    );
+    inspect_hgl_tmp_dir(
+        &sessions.join(".forgotten"),
+        &format!("{account}/sessions/.forgotten"),
+        "leftover temp file",
+        "leftover temp files",
+        report,
+    );
+
+    let entries = match sorted_entries(&sessions) {
+        Ok(e) => e,
+        Err(e) => {
+            let msg = format!("{account}/sessions: cannot read ({e})");
+            report.issues.push(msg);
+            report.has_entry_issue = true;
+            return false;
+        }
+    };
+
+    let mut clean = true;
+    let mut sessions_tmp = 0usize;
+    for (raw_name, path) in entries {
+        if matches!(
+            raw_name.as_str(),
+            ".ended" | ".forgotten" | ".ending" | ".importing"
+        ) {
+            continue;
+        }
+        if is_hgl_tmp_name(&raw_name) {
+            sessions_tmp += 1;
+            continue;
+        }
+        if raw_name.starts_with('.') {
+            continue;
+        }
+        let name = safe_name(&raw_name);
+        let bmeta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                let msg = format!("{account}/sessions/{name}: cannot inspect ({e})");
+                report.issues.push(msg);
+                report.has_entry_issue = true;
+                clean = false;
+                continue;
+            }
+        };
+        if bmeta.file_type().is_symlink() {
+            let msg = format!("{account}/sessions/{name}: symlink");
+            report.issues.push(msg);
+            report.has_entry_issue = true;
+            clean = false;
+            continue;
+        }
+        if !bmeta.is_dir() {
+            continue;
+        }
+        for file in BINDING_CREDENTIAL_FILES {
+            let label = format!("{account}/sessions/{name}/{file}");
+            if !inspect_credential_file(&path.join(file), &label, report) {
+                clean = false;
+            }
+        }
+        inspect_hgl_tmp_dir(
+            &path,
+            &format!("{account}/sessions/{name}"),
+            "leftover temp file",
+            "leftover temp files",
+            report,
+        );
+        let projects = path.join("projects");
+        match std::fs::symlink_metadata(&projects) {
+            Ok(m) if m.is_dir() => {
+                inspect_hgl_tmp_dir(
+                    &projects.join("imported"),
+                    &format!("{account}/sessions/{name}/projects/imported"),
+                    "leftover import temp file",
+                    "leftover import temp files",
+                    report,
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let msg = format!("{account}/sessions/{name}/projects: cannot inspect ({e})");
+                report.leftovers.push(msg);
+                report.has_other_leftover = true;
+            }
+        }
+    }
+    if sessions_tmp > 0 {
+        let what = count_word(sessions_tmp, "leftover temp entry", "leftover temp entries");
+        report
+            .leftovers
+            .push(format!("{account}/sessions ({what})"));
+        report.has_other_leftover = true;
+    }
+    clean
+}
+
+fn inspect_login_dir(account: &str, path: &Path, report: &mut LoginReport) {
+    use rustix::fs::{AtFlags, CWD, statat};
+    use rustix::io::Errno;
+    use std::os::fd::AsFd as _;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = format!("{account}: cannot inspect ({e})");
+            report.issues.push(msg);
+            report.has_entry_issue = true;
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        let msg = format!("{account}: symlink where a login directory is expected");
+        report.issues.push(msg);
+        report.has_entry_issue = true;
+        return;
+    }
+    if !meta.is_dir() {
+        report.issues.push(format!("{account}: not a directory"));
+        report.has_entry_issue = true;
+        return;
+    }
+    let mut clean = check_account_dir_unix(account, &meta, report);
+    let login_fd = match open_dir_nofollow(CWD, path) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => {
+            let msg = format!("{account}: symlink where a login directory is expected");
+            report.issues.push(msg);
+            report.has_entry_issue = true;
+            return;
+        }
+        Err(e) => {
+            let err = io::Error::from(e);
+            report
+                .issues
+                .push(format!("{account}: cannot open ({err})"));
+            report.has_entry_issue = true;
+            return;
+        }
+    };
+    let signed_in = match statat(
+        login_fd.as_fd(),
+        ".credentials.json",
+        AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Err(Errno::NOENT) => false,
+        _ => {
+            let label = format!("{account}/.credentials.json");
+            if !inspect_credential_file_at(login_fd.as_fd(), ".credentials.json", &label, report) {
+                clean = false;
+            }
+            true
+        }
+    };
+    for file in OPTIONAL_LOGIN_CREDENTIAL_FILES {
+        let label = format!("{account}/{file}");
+        if !inspect_credential_file_at(login_fd.as_fd(), file, &label, report) {
+            clean = false;
+        }
+    }
+    // Hold shared lock probes across entry enumeration and staging-dir inspection
+    // so an active renewal or sign-in starting mid-scan is not misclassified as stale.
+    let renewal_lock = probe_lock_at(login_fd.as_fd(), ".renewal.lock");
+    let staging_lock = probe_lock_at(login_fd.as_fd(), ".sign-in.lock");
+    match sorted_entries(path) {
+        Ok(entries) => {
+            let mut tmp_count = 0usize;
+            for (name, _) in entries {
+                if matches!(name.as_str(), "renewal" | "renewal.offer") {
+                    if !inspect_staging_dir(
+                        login_fd.as_fd(),
+                        account,
+                        &name,
+                        &renewal_lock,
+                        true,
+                        report,
+                    ) {
+                        clean = false;
+                    }
+                } else if is_staged_sign_in_name(&name) {
+                    if !inspect_staging_dir(
+                        login_fd.as_fd(),
+                        account,
+                        &name,
+                        &staging_lock,
+                        false,
+                        report,
+                    ) {
+                        clean = false;
+                    }
+                } else if is_hgl_tmp_name(&name) {
+                    tmp_count += 1;
+                }
+            }
+            if tmp_count > 0 {
+                let what = count_word(tmp_count, "leftover temp entry", "leftover temp entries");
+                report.leftovers.push(format!("{account} ({what})"));
+                report.has_other_leftover = true;
+            }
+        }
+        Err(e) => {
+            report.issues.push(format!("{account}: cannot read ({e})"));
+            report.has_entry_issue = true;
+            clean = false;
+        }
+    }
+    drop(staging_lock);
+    drop(renewal_lock);
+    if !inspect_sessions_dir(account, path, report) {
+        clean = false;
+    }
+    if clean {
+        if signed_in {
+            report.healthy += 1;
+        } else {
+            report.signed_out += 1;
+        }
+    }
+}
+
+fn leftovers_fix(report: &LoginReport) -> String {
+    let mut parts = Vec::new();
+    if report.has_renewal_leftover {
+        parts.push(
+            "run seat-claude usage --account NAME to retry recovery of renewal/renewal.offer; \
+             never delete renewal or renewal.offer directly",
+        );
+    }
+    if report.has_staged_signin_leftover {
+        parts.push(
+            "abandoned sign-in.<uuid> directories are cleared on the next intentional \
+             seat-claude login (or remove them once no login is running)",
+        );
+    }
+    if report.has_unknown_lock {
+        parts.push(
+            "check lock file permissions and verify no active login or renewal before cleanup",
+        );
+    }
+    if report.has_other_leftover {
+        parts.push(
+            "ensure no forget or import is running, then inspect and remove leftover \
+             .ending or .hgl-tmp entries",
+        );
+    }
+    if parts.is_empty() {
+        "inspect leftover entries before removing them".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn login_checks(root: &Path) -> Vec<Check> {
+    let meta = match std::fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return vec![Check::warn("logins", "no login yet", "seat-claude login")];
+        }
+        Err(e) => {
+            return vec![Check::fail(
+                "logins",
+                format!("cannot inspect the logins' directory: {e}"),
+                "check permissions on the logins directory",
+            )];
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return vec![Check::fail(
+            "logins",
+            "the logins' path is a symlink",
+            "set logins to a directory",
+        )];
+    }
+    if !meta.is_dir() {
+        return vec![Check::fail(
             "logins",
             "the logins' path is not a directory",
             "set logins to a directory",
-        ),
-        Err(_) => Check::warn("logins", "no login yet", "seat-claude login"),
-    });
+        )];
+    }
+    let entries = match sorted_entries(root) {
+        Ok(e) => e,
+        Err(e) => {
+            return vec![Check::fail(
+                "logins",
+                format!("cannot read the logins' directory: {e}"),
+                "check permissions on the logins directory",
+            )];
+        }
+    };
+
+    let mut report = LoginReport::default();
+    for (raw_name, path) in entries {
+        if raw_name.starts_with('.') {
+            continue;
+        }
+        let name = safe_name(&raw_name);
+        inspect_login_dir(&name, &path, &mut report);
+    }
+
+    let healthy = count_word(report.healthy, "healthy account", "healthy accounts");
+    let summary = if report.signed_out > 0 {
+        format!("{healthy}, {} signed out", report.signed_out)
+    } else {
+        healthy
+    };
+    let mut out = Vec::new();
+    if report.issues.is_empty() {
+        out.push(Check::ok(
+            "logins",
+            format!("the logins' directory is there ({summary})"),
+        ));
+    } else {
+        let fix = match (report.has_entry_issue, report.has_mode_issue) {
+            (true, true) => FIX_BOTH,
+            (true, false) => FIX_ENTRY,
+            (false, true) => FIX_MODE,
+            (false, false) => FIX_OTHER,
+        };
+        out.push(Check::fail(
+            "logins",
+            format!("{summary}; {}", report.issues.join("; ")),
+            fix,
+        ));
+    }
+    if !report.leftovers.is_empty() {
+        out.push(Check::warn(
+            "login-leftovers",
+            report.leftovers.join("; "),
+            leftovers_fix(&report),
+        ));
+    }
     out
 }
 
@@ -999,5 +1796,490 @@ mod tests {
         let forgotten = forget(&cfg, &lower_req).unwrap();
         assert_eq!(forgotten, json!({"forgotten": true}));
         assert_eq!(legacy_dir.exists(), !aliases_legacy);
+    }
+
+    fn check_of<'a>(list: &'a [Check], name: &str) -> &'a Check {
+        list.iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing check {name}: {list:?}"))
+    }
+
+    fn write_private(path: &Path, contents: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn health_reports_missing_and_clean_login_directories() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+        use hgl_ai_kit::way::Level as HealthLevel;
+
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+
+        let missing = checks(Ok(c.clone()));
+        let logins = check_of(&missing, "logins");
+        assert_eq!(logins.level, HealthLevel::Warn, "{logins:?}");
+        assert_eq!(logins.detail, "no login yet");
+        assert!(missing.iter().all(|ch| ch.name != "login-leftovers"));
+
+        let a = c.logins.create("claude-a").unwrap();
+        let b = c.logins.create("claude-b").unwrap();
+        // Signed-out account (no primary .credentials.json) is excluded from healthy count.
+        let _signed_out = c.logins.create("claude-signed-out").unwrap();
+        write_private(
+            &a.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"secret-a"}}"#,
+            0o600,
+        );
+        write_private(&a.join(".claude.json"), "{}", 0o600);
+        write_private(
+            &b.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"secret-b"}}"#,
+            0o600,
+        );
+        // Dot-prefixed root metadata, empty .ending, and non-UUID sign-in.backup stay clean.
+        std::fs::write(c.logins.root.join(".keep_transcripts"), "14d").unwrap();
+        let binding_dir = a.join("sessions/worker.impl.demo.12.2");
+        private_dir(&binding_dir).unwrap();
+        write_private(&binding_dir.join(".credentials.json"), "{}", 0o600);
+        private_dir(&a.join("sessions/.ending")).unwrap();
+        private_dir(&a.join("sign-in.backup")).unwrap();
+
+        let clean = checks(Ok(c));
+        let logins = check_of(&clean, "logins");
+        assert_eq!(logins.level, HealthLevel::Ok, "{logins:?}");
+        assert!(logins.detail.contains("2 healthy accounts"), "{logins:?}");
+        assert!(logins.detail.contains("1 signed out"), "{logins:?}");
+        assert!(clean.iter().all(|ch| ch.name != "login-leftovers"));
+    }
+
+    #[test]
+    fn health_fails_on_permissive_credential_and_login_dir_modes() {
+        use hgl_ai_kit::way::Level as HealthLevel;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let ok_dir = c.logins.create("claude-ok").unwrap();
+        write_private(&ok_dir.join(".credentials.json"), "{}", 0o600);
+
+        let bad_dir = c.logins.create("claude-bad").unwrap();
+        let secret = "never-print-this-oauth-token";
+        write_private(
+            &bad_dir.join(".credentials.json"),
+            &format!(r#"{{"claudeAiOauth":{{"accessToken":"{secret}"}}}}"#),
+            0o644,
+        );
+
+        let out = checks(Ok(c.clone()));
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Fail, "{logins:?}");
+        assert!(logins.detail.contains("1 healthy account"), "{logins:?}");
+        assert!(
+            logins.detail.contains("claude-bad/.credentials.json"),
+            "{logins:?}"
+        );
+        assert!(logins.detail.contains("0644"), "{logins:?}");
+        assert!(!logins.detail.contains(secret), "{logins:?}");
+        let fix = logins.fix.as_deref().unwrap_or_default();
+        assert!(fix.contains("0600"), "{logins:?}");
+        assert!(!fix.contains(secret), "{logins:?}");
+
+        // Tightening the file but loosening the login dir itself still fails.
+        write_private(&bad_dir.join(".credentials.json"), "{}", 0o600);
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = checks(Ok(c.clone()));
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Fail, "{logins:?}");
+        assert!(
+            logins.detail.contains("claude-bad: mode 0755"),
+            "{logins:?}"
+        );
+
+        // A non-0700 account dir such as 0500 also fails and is not counted as healthy.
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let out = checks(Ok(c));
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Fail, "{logins:?}");
+        assert!(logins.detail.contains("1 healthy account"), "{logins:?}");
+        assert!(
+            logins
+                .detail
+                .contains("claude-bad: mode 0500 (expected 0700)"),
+            "{logins:?}"
+        );
+    }
+
+    #[test]
+    fn health_fails_on_symlinked_login_dir_non_dir_entry_and_symlinked_credential() {
+        use hgl_ai_kit::way::Level as HealthLevel;
+        use std::os::unix::fs::symlink;
+
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let real = c.logins.create("claude-real").unwrap();
+        let target = d.path().join("outside");
+        std::fs::create_dir(&target).unwrap();
+        let secret_file = target.join("cred.json");
+        let secret = "do-not-leak-linked-token";
+        write_private(&secret_file, secret, 0o600);
+
+        symlink(&target, c.logins.root.join("claude-link")).unwrap();
+        write_private(&c.logins.root.join("stray-file"), "x", 0o600);
+        symlink(&secret_file, real.join(".credentials.json")).unwrap();
+
+        let out = checks(Ok(c));
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Fail, "{logins:?}");
+        assert!(logins.detail.contains("0 healthy accounts"), "{logins:?}");
+        assert!(logins.detail.contains("claude-link: symlink"), "{logins:?}");
+        assert!(
+            logins.detail.contains("stray-file: not a directory"),
+            "{logins:?}"
+        );
+        assert!(
+            logins
+                .detail
+                .contains("claude-real/.credentials.json: symlink"),
+            "{logins:?}"
+        );
+        assert!(!logins.detail.contains(secret), "{logins:?}");
+        assert!(logins.fix.is_some(), "{logins:?}");
+    }
+
+    #[test]
+    fn health_checks_credential_files_inside_staging_directories() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+        use hgl_ai_kit::way::Level as HealthLevel;
+        use std::os::unix::fs::symlink;
+
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let login = c.logins.create("claude-a").unwrap();
+        write_private(&login.join(".credentials.json"), "{}", 0o600);
+
+        let renewal_dir = login.join("renewal");
+        private_dir(&renewal_dir).unwrap();
+        let secret = "staged-secret-never-printed";
+        write_private(
+            &renewal_dir.join(".credentials.json"),
+            &format!(r#"{{"claudeAiOauth":{{"accessToken":"{secret}"}}}}"#),
+            0o644,
+        );
+
+        let offer_dir = login.join("renewal.offer");
+        private_dir(&offer_dir).unwrap();
+        let outside = d.path().join("outside-cred.json");
+        write_private(&outside, secret, 0o600);
+        symlink(&outside, offer_dir.join(".credentials.json")).unwrap();
+
+        let out = checks(Ok(c));
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Fail, "{logins:?}");
+        assert!(logins.detail.contains("0 healthy accounts"), "{logins:?}");
+        assert!(
+            logins
+                .detail
+                .contains("claude-a/renewal/.credentials.json: mode 0644"),
+            "{logins:?}"
+        );
+        assert!(
+            logins
+                .detail
+                .contains("claude-a/renewal.offer/.credentials.json: symlink"),
+            "{logins:?}"
+        );
+        assert!(!logins.detail.contains(secret), "{logins:?}");
+
+        let leftovers = check_of(&out, "login-leftovers");
+        assert_eq!(leftovers.level, HealthLevel::Warn, "{leftovers:?}");
+        let fix = leftovers.fix.as_deref().unwrap_or_default();
+        assert!(fix.contains("seat-claude usage"), "{leftovers:?}");
+        assert!(
+            fix.contains("never delete renewal or renewal.offer directly"),
+            "{leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn health_warns_on_leftover_ending_and_stale_temp_directories() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+        use hgl_ai_kit::way::Level as HealthLevel;
+        use std::os::unix::fs::symlink;
+
+        assert_eq!(safe_name("bad\nname"), r"bad\nname");
+
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let login = c.logins.create("claude-a").unwrap();
+        write_private(&login.join(".credentials.json"), "{}", 0o600);
+
+        // Active renewal and active staged sign-in are not reported as leftovers.
+        let held = renewal::Held::lock(&login).unwrap();
+        private_dir(&login.join("renewal")).unwrap();
+        let staged = renewal::Staged::new(&login).unwrap();
+        let active_out = checks(Ok(c.clone()));
+        assert!(active_out.iter().all(|ch| ch.name != "login-leftovers"));
+        drop(staged);
+        drop(held);
+
+        let stale_uuid = "12345678-1234-4123-8123-123456789abc";
+        private_dir(&login.join("sessions/.ending/worker.impl.demo.12.1")).unwrap();
+        private_dir(&login.join(format!("sign-in.{stale_uuid}"))).unwrap();
+
+        let binding_dir = login.join("sessions/worker.impl.demo.12.2");
+        let imported = binding_dir.join("projects/imported");
+        private_dir(&imported).unwrap();
+        write_private(&imported.join(format!(".hgl-tmp-{stale_uuid}")), "x", 0o600);
+        // Arbitrary worker-named .hgl-tmp-* files are never echoed into health output.
+        write_private(
+            &binding_dir.join(".hgl-tmp-worker-secret-token"),
+            "x",
+            0o600,
+        );
+        // Symlinked projects/imported inside another binding is never followed.
+        let linked_binding = login.join("sessions/worker.impl.demo.12.3");
+        private_dir(&linked_binding.join("projects")).unwrap();
+        symlink(&imported, linked_binding.join("projects/imported")).unwrap();
+
+        let out = checks(Ok(c));
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Ok, "{logins:?}");
+        assert!(logins.detail.contains("1 healthy account"), "{logins:?}");
+
+        let leftovers = check_of(&out, "login-leftovers");
+        assert_eq!(leftovers.level, HealthLevel::Warn, "{leftovers:?}");
+        assert!(
+            leftovers.detail.contains("claude-a/sessions/.ending"),
+            "{leftovers:?}"
+        );
+        assert!(
+            leftovers.detail.contains("claude-a/renewal"),
+            "{leftovers:?}"
+        );
+        assert!(
+            leftovers
+                .detail
+                .contains(&format!("claude-a/sign-in.{stale_uuid}")),
+            "{leftovers:?}"
+        );
+        assert!(
+            leftovers.detail.contains(
+                "claude-a/sessions/worker.impl.demo.12.2/projects/imported (1 leftover import temp file)"
+            ),
+            "{leftovers:?}"
+        );
+        assert!(
+            !leftovers.detail.contains("worker.impl.demo.12.3"),
+            "{leftovers:?}"
+        );
+        assert!(
+            !leftovers.detail.contains("worker-secret-token"),
+            "{leftovers:?}"
+        );
+        assert!(
+            !leftovers.detail.contains(&format!(".hgl-tmp-{stale_uuid}")),
+            "{leftovers:?}"
+        );
+        let fix = leftovers.fix.as_deref().unwrap_or_default();
+        assert!(fix.contains("seat-claude usage"), "{leftovers:?}");
+        assert!(
+            fix.contains("never delete renewal or renewal.offer directly"),
+            "{leftovers:?}"
+        );
+        assert!(
+            fix.contains("next intentional seat-claude login"),
+            "{leftovers:?}"
+        );
+        assert!(
+            fix.contains("ensure no forget or import is running"),
+            "{leftovers:?}"
+        );
+        assert!(fix.contains(".ending or .hgl-tmp"), "{leftovers:?}");
+    }
+
+    #[test]
+    fn health_handles_staging_symlinks_unknown_locks_and_unreadable_import_dirs() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+        use hgl_ai_kit::way::Level as HealthLevel;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let login = c.logins.create("claude-a").unwrap();
+        write_private(&login.join(".credentials.json"), "{}", 0o600);
+
+        // A canonical sign-in.<uuid> symlink must be reported as a symlink without opening
+        // or locking any .renewal.lock in its target directory.
+        let outside = d.path().join("outside-stage");
+        private_dir(&outside).unwrap();
+        let _outside_held = renewal::Held::lock(&outside).unwrap();
+        let link_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        symlink(&outside, login.join(format!("sign-in.{link_uuid}"))).unwrap();
+
+        // A symlinked (unopenable with O_NOFOLLOW) lock reports unknown rather than unlocked.
+        private_dir(&login.join("renewal")).unwrap();
+        let target_lock = d.path().join("target.lock");
+        write_private(&target_lock, "", 0o600);
+        symlink(&target_lock, login.join(".renewal.lock")).unwrap();
+
+        let stage_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let stage_dir = login.join(format!("sign-in.{stage_uuid}"));
+        private_dir(&stage_dir).unwrap();
+        symlink(&target_lock, stage_dir.join(".renewal.lock")).unwrap();
+
+        // An unreadable projects/imported directory surfaces a warning instead of silent skip,
+        // and a write-only .renewal.lock (0200) reports unknown lock status rather than unlocked.
+        let imported = login.join("sessions/worker.impl.demo.12.2/projects/imported");
+        private_dir(&imported).unwrap();
+        let wo_login = c.logins.create("claude-wo").unwrap();
+        write_private(&wo_login.join(".credentials.json"), "{}", 0o600);
+        private_dir(&wo_login.join("renewal")).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let non_root = unsafe { libc::geteuid() } != 0;
+        if non_root {
+            std::fs::set_permissions(&imported, std::fs::Permissions::from_mode(0o300)).unwrap();
+            write_private(&wo_login.join(".renewal.lock"), "", 0o200);
+        }
+
+        let out = checks(Ok(c));
+        if non_root {
+            std::fs::set_permissions(&imported, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(
+                wo_login.join(".renewal.lock"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Fail, "{logins:?}");
+        assert!(
+            logins
+                .detail
+                .contains(&format!("claude-a/sign-in.{link_uuid}: symlink")),
+            "{logins:?}"
+        );
+
+        let leftovers = check_of(&out, "login-leftovers");
+        assert_eq!(leftovers.level, HealthLevel::Warn, "{leftovers:?}");
+        assert!(
+            leftovers
+                .detail
+                .contains("claude-a/renewal (renewal lock status unknown:"),
+            "{leftovers:?}"
+        );
+        assert!(
+            leftovers.detail.contains(&format!(
+                "claude-a/sign-in.{stage_uuid} (sign-in lock status unknown:"
+            )),
+            "{leftovers:?}"
+        );
+        assert!(
+            !leftovers.detail.contains("stale sign-in directory"),
+            "{leftovers:?}"
+        );
+        let fix = leftovers.fix.as_deref().unwrap_or_default();
+        assert!(
+            fix.contains("never delete renewal or renewal.offer directly"),
+            "{leftovers:?}"
+        );
+        assert!(fix.contains("check lock file permissions"), "{leftovers:?}");
+        if non_root {
+            assert!(
+                !leftovers.detail.contains("interrupted renewal directory"),
+                "{leftovers:?}"
+            );
+            assert!(
+                leftovers
+                    .detail
+                    .contains("claude-wo/renewal (renewal lock status unknown:"),
+                "{leftovers:?}"
+            );
+            assert!(
+                leftovers.detail.contains(
+                    "claude-a/sessions/worker.impl.demo.12.2/projects/imported: cannot read"
+                ),
+                "{leftovers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_retains_parent_sign_in_lock_guard_across_child_probe_handoff() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+        use rustix::fs::CWD;
+        use std::os::fd::AsFd as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let login = c.logins.create("claude-a").unwrap();
+        write_private(&login.join(".credentials.json"), "{}", 0o600);
+
+        let stage_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let stage_name = format!("sign-in.{stage_uuid}");
+        let stage_dir = login.join(&stage_name);
+        private_dir(&stage_dir).unwrap();
+
+        // 1. Mid-creation handoff: parent `.sign-in.lock` is held and child `.renewal.lock`
+        // does not exist yet. Health must treat the stage as active, not stale.
+        let parent_lock_path = login.join(".sign-in.lock");
+        let parent_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&parent_lock_path)
+            .unwrap();
+        parent_lock.lock().unwrap();
+
+        let mid = checks(Ok(c.clone()));
+        assert!(mid.iter().all(|ch| ch.name != "login-leftovers"), "{mid:?}");
+
+        // 2. Prove the parent retry is acquired before the child probe and its shared
+        // guard stays held during the child probe when `.sign-in.lock` was initially absent.
+        drop(parent_lock);
+        let login_fd = open_dir_nofollow(CWD, &login).unwrap();
+        let stage_fd = open_dir_nofollow(login_fd.as_fd(), Path::new(&stage_name)).unwrap();
+        let initial = LockProbe::Unlocked { _guard: None };
+        let mut parent_guard_held_during_child = false;
+        let state = classify_staged_sign_in(login_fd.as_fd(), stage_fd.as_fd(), &initial, |fd| {
+            let probe_ex = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&parent_lock_path)
+                .unwrap();
+            parent_guard_held_during_child =
+                matches!(probe_ex.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+            probe_lock_at(fd, ".renewal.lock")
+        });
+        assert!(parent_guard_held_during_child);
+        assert!(matches!(state, StageLockState::Stale));
+
+        // 3. Post-handoff: parent `.sign-in.lock` is unlocked while child `.renewal.lock`
+        // is held. Both the direct handoff helper and full `checks()` treat it as active.
+        let child_held = renewal::Held::lock(&stage_dir).unwrap();
+        let post_state =
+            classify_staged_sign_in(login_fd.as_fd(), stage_fd.as_fd(), &initial, |fd| {
+                probe_lock_at(fd, ".renewal.lock")
+            });
+        assert!(matches!(post_state, StageLockState::Active));
+        let post = checks(Ok(c.clone()));
+        assert!(
+            post.iter().all(|ch| ch.name != "login-leftovers"),
+            "{post:?}"
+        );
+
+        // 4. Once child lock is released, the abandoned stage is reported as stale.
+        drop(child_held);
+        let after = checks(Ok(c));
+        let leftovers = check_of(&after, "login-leftovers");
+        assert!(
+            leftovers
+                .detail
+                .contains(&format!("claude-a/{stage_name} (stale sign-in directory)")),
+            "{leftovers:?}"
+        );
     }
 }
