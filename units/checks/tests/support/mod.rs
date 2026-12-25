@@ -133,8 +133,12 @@ impl Fixture {
         self.git(&["commit", "-qm", "submodule"]);
     }
 
+    /// A repository in which git starts no background maintenance: that would write to
+    /// `.git/objects` while a test reads it.
     pub fn init(&self) {
         self.git(&["init", "-q", "-b", "main"]);
+        self.git(&["config", "maintenance.auto", "false"]);
+        self.git(&["config", "gc.auto", "0"]);
     }
 
     pub fn stage(&self) {
