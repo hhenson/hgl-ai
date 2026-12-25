@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 #[path = "deputy.rs"]
 mod deputy;
 #[cfg(feature = "integration")]
+#[path = "gather.rs"]
+mod gather;
+#[cfg(feature = "integration")]
 #[path = "given_up.rs"]
 mod given_up;
 #[path = "handover.rs"]

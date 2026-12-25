@@ -1920,6 +1920,7 @@ mod tests {
             job: "turn".into(),
             decision,
             delivery: Some(delivery),
+            more: Vec::new(),
             topic: None,
             claims: None,
             login: Value::Null,

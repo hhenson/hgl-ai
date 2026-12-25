@@ -382,11 +382,24 @@ impl Waiting {
 
 impl Bridge {
     /// Look at the notes that are kept back, for health.
-    pub(super) fn list_waiting(&self) {
+    pub(super) async fn list_waiting(&mut self) {
+        let docs: Vec<_> = (self.seats.values())
+            .map(|seat| (seat.cfg.clone(), seat.doc.clone()))
+            .collect();
+        let mut due = BTreeMap::new();
+        for (cfg, doc) in docs {
+            let doc = doc.lock().await;
+            let of = gather::Due::of(&cfg.role, &self.state.rules, &doc.value);
+            due.insert(cfg.name, of);
+        }
         let (state, now) = (&self.state, self.bus.hub.clock().now());
         let mut rows = Vec::new();
         for (name, seat) in &self.seats {
             rows.extend(seat.known.list(name, &seat.pending, |msg| {
+                // It waits for its tick, whatever else there is.
+                if due.get(name).is_some_and(|due| due.waits(msg)) {
+                    return None;
+                }
                 if deputy::is(&seat.cfg) && !state.stopped && !state.invalid {
                     return seat.desk.why(&msg.env.id);
                 }

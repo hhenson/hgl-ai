@@ -9,7 +9,7 @@ pub(super) fn kept<'a>(
     ends: &'a BTreeMap<String, (RunningTurn, TurnOut)>,
 ) -> impl Iterator<Item = &'a Delivery> {
     let runs = running.iter().chain(ends.values().map(|(run, _)| run));
-    runs.filter_map(|run| run.delivery.as_ref())
+    runs.flat_map(|run| run.deliveries())
 }
 
 impl SeatRt {
@@ -80,7 +80,9 @@ impl SeatRt {
     /// The seat was held until this beat. Its document may have other ends to state and
     /// other topics than the one before, and notes came that its inbox has not given yet.
     async fn resumed(&mut self, bus: &Bus) -> Result<()> {
-        self.owed.resumed(bus.hub.clock().now());
+        let now = bus.hub.clock().now();
+        self.owed.resumed(now);
+        self.gather.resumed(now);
         let mut doc = bus.record(&self.doc).await?;
         completion::publish_owed(bus, &mut doc).await?;
         drop(doc);
@@ -106,6 +108,7 @@ impl SeatRt {
     /// Close the inbox, and give the deliveries that no turn has.
     pub(super) fn close(&mut self) -> Vec<Delivery> {
         self.inbox = futures::stream::pending().boxed();
+        self.gather.close();
         self.pending.drain(..).collect()
     }
 
@@ -114,7 +117,10 @@ impl SeatRt {
         let mut held = self.close();
         let ends = self.ends.values_mut().map(|(run, _)| run);
         let runs = self.running.iter_mut().chain(ends);
-        held.extend(runs.filter_map(|run| run.delivery.take()));
+        for run in runs {
+            held.extend(run.delivery.take());
+            held.append(&mut run.more);
+        }
         held
     }
 }

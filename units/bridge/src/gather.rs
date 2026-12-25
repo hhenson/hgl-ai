@@ -1,0 +1,704 @@
+//! The lines of cleared workers for the context layers, gathered into one turn
+//! (hgl-ai#5111; design/v3/3-contracts.md, "bridge"). A `note.distil` waits for the next tick
+//! of the schedule `distil` of the rules. The seat's document has the newest one
+//! (`gathered`), so what is due rests on no bridge's memory. Without that schedule each note
+//! has its turn at once.
+use super::*;
+use bindings::list;
+use chrono::{DateTime, SecondsFormat};
+use kit::{command::MAX_REQUEST_BYTES, hub::nats::ACK_WAIT};
+
+pub(super) const TICK: &str = "evt.scheduler.tick";
+pub(super) const SCHEDULE: &str = "distil";
+const NOTE: &str = "note.distil";
+
+/// The most notes of one turn, as roles takes them (units/roles/src/lines.rs `MAX_NOTES`).
+const MOST: usize = 50;
+
+/// Whether the note is a worker's lines. One that names a task goes to its topic.
+pub(super) fn is(msg: &Message) -> bool {
+    msg.env.kind == NOTE && dispatch::task(msg).is_null()
+}
+
+/// Whether the document's `turn` is a control seat's own on such notes.
+fn on_lines(turn: &Value) -> bool {
+    let start = &turn["start"];
+    start["notes"][0]["kind"] == NOTE.trim_start_matches("note.")
+        && start["role"] != deputy::ROLE
+        && turn.get("binding").is_none()
+}
+
+fn ids(value: &Value) -> Vec<String> {
+    let ids = list(value, "notes").iter();
+    ids.filter_map(|id| id.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The hub's time of the newest tick that the seat's document `value` has.
+fn tick_of(value: &Value) -> Option<Time> {
+    let at = value["gathered"]["at"].as_str()?;
+    Some(DateTime::parse_from_rfc3339(at).ok()?.to_utc())
+}
+
+/// The document with this tick. None: it has it, or a newer one.
+fn gathered(value: &Value, tick: &Message) -> Option<Value> {
+    let at = tick.accepted_at()?;
+    if tick_of(value).is_some_and(|newest| newest >= at) {
+        return None;
+    }
+    let mut next = value.clone();
+    next["gathered"] = json!({"tick":tick.env.id,
+        "at":at.to_rfc3339_opts(SecondsFormat::Nanos, true)});
+    Some(next)
+}
+
+/// Which of a seat's notes of this kind may go, by the rules and by its document.
+pub(super) struct Due {
+    scheduled: bool,
+    tick: Option<Time>,
+    /// The notes of each turn that died and runs once more.
+    again: Vec<Vec<String>>,
+}
+
+impl Due {
+    pub fn of(role: &str, rules: &Value, value: &Value) -> Self {
+        Self {
+            scheduled: role != deputy::ROLE && rules["schedules"][SCHEDULE].is_object(),
+            tick: tick_of(value),
+            again: list(value, "again").iter().map(ids).collect(),
+        }
+    }
+
+    /// Whether the rules have the schedule, so that one turn takes all that are due.
+    pub fn scheduled(&self) -> bool {
+        self.scheduled
+    }
+
+    fn again(&self, msg: &Message) -> Option<&Vec<String>> {
+        self.again.iter().find(|notes| notes.contains(&msg.env.id))
+    }
+
+    /// Whether the note waits for a tick. That is its course, and no stall.
+    pub fn waits(&self, msg: &Message) -> bool {
+        let ticked = || {
+            let taken = msg.accepted_at();
+            self.tick
+                .is_some_and(|tick| taken.is_none_or(|taken| tick > taken))
+        };
+        is(msg) && self.scheduled && self.again(msg).is_none() && !ticked()
+    }
+
+    /// Whether its turn can take others beside it, so that the inbox is to have given them.
+    pub fn with_others(&self, msg: &Message) -> bool {
+        let many = |notes: &Vec<String>| notes.len() > 1;
+        is(msg) && self.again(msg).map_or(self.scheduled, many)
+    }
+}
+
+/// The seat's reader of the ticks, and whether its inbox has given what it had.
+#[derive(Default)]
+pub(super) struct Gather {
+    /// The ticks of the schedule alone. None until the first note that waits for one: the
+    /// hub keeps the reader's place, and gives a new one every tick that it holds.
+    ticks: Option<kit::Deliveries>,
+    /// When the inbox last gave a note, and when it is waited for no more.
+    last: Time,
+    until: Time,
+    whole: bool,
+}
+
+impl Gather {
+    /// The inbox is read from now on. After a start it gives the notes that wait one by one,
+    /// and a turn that began with the first would leave the others to the next.
+    pub fn open(now: Time) -> Self {
+        Self {
+            ticks: None,
+            last: now,
+            until: now + ACK_WAIT,
+            whole: false,
+        }
+    }
+
+    /// The same for an inbox that was not read for a time.
+    pub fn resumed(&mut self, now: Time) {
+        let ticks = self.ticks.take();
+        *self = Self {
+            ticks,
+            ..Self::open(now)
+        };
+    }
+
+    pub fn came(&mut self, now: Time) {
+        self.last = now;
+    }
+
+    /// Whether the inbox has given what it had: once it was quiet for a beat, or after an
+    /// acknowledgement wait.
+    pub fn whole(&mut self, now: Time) -> bool {
+        self.whole |= now >= self.last + tuning::beat() || now >= self.until;
+        self.whole
+    }
+
+    /// Read no tick any more. One that is not acknowledged comes again.
+    pub fn close(&mut self) {
+        self.ticks = None;
+    }
+
+    /// The next tick of the schedule. Never one where no reader is open.
+    pub async fn next(&mut self) -> Result<Option<Delivery>> {
+        let Some(ticks) = &mut self.ticks else {
+            return std::future::pending().await;
+        };
+        Ok(Some(ticks.next().await.context("the ticks ended")??))
+    }
+
+    /// Each seat has a reader of its own: with one for the host, a tick that came while
+    /// another host had the seat would be gone.
+    async fn follow(&mut self, bus: &Bus, name: &str) -> Result<()> {
+        if self.ticks.is_some() {
+            return Ok(());
+        }
+        let durable = format!("{SCHEDULE}-{name}");
+        let all = bus.hub.consume(&durable, &[TICK.to_owned()]).await?;
+        let of = bus.clone();
+        let ticks = all.filter_map(move |given| {
+            let bus = of.clone();
+            async move { sifted(&bus, given).await }
+        });
+        self.ticks = Some(ticks.boxed());
+        Ok(())
+    }
+}
+
+/// Keep a tick of the schedule. The others are settled here, so that they are no step of the
+/// seat loop.
+async fn sifted(
+    bus: &Bus,
+    given: kit::hub::Result<Delivery>,
+) -> Option<kit::hub::Result<Delivery>> {
+    let d = match given {
+        Ok(d) => d,
+        Err(error) => return Some(Err(error)),
+    };
+    let by_contract = d.message.as_ref().is_ok_and(|tick| {
+        tick.env.kind == TICK
+            && tick.env.v == 1
+            && tick.env.sender == "scheduler"
+            && tick.accepted_at().is_some()
+            && bus.check("evt.scheduler.tick.v1", &tick.body).is_ok()
+    });
+    let ours = |tick: &Message| tick.body["schedule"] == SCHEDULE;
+    if by_contract && d.message.as_ref().is_ok_and(ours) {
+        return Some(Ok(d));
+    }
+    let settled = if by_contract {
+        d.ack().await
+    } else {
+        d.term().await
+    };
+    if let Err(error) = settled {
+        tracing::warn!("the tick at {} comes again: {error}", d.place());
+    }
+    None
+}
+
+impl SeatRt {
+    /// Read the ticks once a note waits for one.
+    pub(super) async fn follow_ticks(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
+        let due = Due::of(&self.cfg.role, &state.rules, &Value::Null);
+        let mut notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
+        if due.scheduled && notes.any(is) {
+            self.gather.follow(bus, &self.cfg.name).await?;
+        }
+        Ok(())
+    }
+
+    /// The tick is in the seat's document before it is acknowledged.
+    pub(super) async fn ticked(&mut self, bus: &Bus, d: Delivery) -> Result<()> {
+        let tick = d.message.as_ref().ok().context("no tick")?;
+        let mut doc = bus.record(&self.doc).await?;
+        if let Some(next) = gathered(&doc.value, tick) {
+            doc.save(bus, next).await?;
+        }
+        drop(doc);
+        Ok(d.ack().await?)
+    }
+
+    /// How many notes something keeps back. One that waits for its tick is none of them.
+    pub(super) fn kept_back(&self, state: &RunState, value: &Value) -> usize {
+        let due = Due::of(&self.cfg.role, &state.rules, value);
+        let waits = |d: &&Delivery| d.message.as_ref().is_ok_and(|msg| due.waits(msg));
+        self.pending.len() - self.pending.iter().filter(waits).count()
+    }
+}
+
+/// The write of a note's end: its document with the turn, and the revision that it replaces.
+pub(super) struct Claim {
+    pub key: String,
+    pub note: Value,
+    pub at: Option<Revision>,
+}
+
+impl Claim {
+    /// False: another write was first.
+    pub async fn write(mut self, bus: &Bus, turn: &Value) -> Result<bool> {
+        ends(&mut self.note, turn);
+        match bus.put(&self.key, self.note, self.at).await {
+            Err(kit::HubError::Conflict { .. }) => Ok(false),
+            // An unknown outcome must be resolved by recovery, never by guessing that the
+            // write failed.
+            other => {
+                other?;
+                Ok(true)
+            }
+        }
+    }
+}
+
+fn ends(note: &mut Value, turn: &Value) {
+    note["end"] = json!({"kind":"turn","turn":turn["id"],"at":turn["started_at"]});
+    ways::settle(note, "done");
+}
+
+/// Take out of `pending`, the oldest first, the notes that go into the turn of `job` beside
+/// its first one: those that are due, or for a turn that runs again (`row`) those of the
+/// first try. As many as the turn and its request may have.
+pub(super) async fn others(
+    bus: &Bus,
+    cfg: &SeatConfig,
+    known: &passed::Known,
+    pending: &mut VecDeque<Delivery>,
+    job: &mut Job,
+    due: &Due,
+    row: Option<&Value>,
+) -> Result<Vec<(Delivery, Claim)>> {
+    let same = row.map(ids);
+    let mut room = MAX_REQUEST_BYTES.saturating_sub(serde_json::to_vec(&job.request)?.len());
+    let mut found = Vec::new();
+    let mut i = 0;
+    while found.len() + 1 < MOST
+        && let Some(d) = pending.get(i)
+    {
+        let goes = d.message.as_ref().ok().filter(|msg| {
+            let id = &msg.env.id;
+            let takes = match &same {
+                Some(same) => same.contains(id),
+                None => is(msg) && !due.waits(msg) && due.again(msg).is_none(),
+            };
+            takes && !known.stays(msg) && !list(&job.turn, "notes").iter().any(|n| n == id)
+        });
+        let Some(msg) = goes else {
+            i += 1;
+            continue;
+        };
+        let key = dispatch::note_key(&msg.env.id);
+        let old = bus.hub.doc_get(&key).await?;
+        let free = |note: &Value| {
+            passed::readable(bus, &msg.env.id, note)
+                && note.get(passed::GIVEN_UP).is_none()
+                && ways::ours(&cfg.name, &note["seat"])
+                && (same.is_some() || note.get("end").is_none())
+        };
+        let note = match &old {
+            Some(old) if free(&old.value) => {
+                completion::taken(bus, &cfg.name, msg).await?;
+                old.value.clone()
+            }
+            // The pass that comes to it as the first note settles it.
+            Some(_) => {
+                i += 1;
+                continue;
+            }
+            None => json!({"seat":cfg.seat(),"note":msg.env.id,"seq":msg.place.seq}),
+        };
+        if !job.add(cfg, msg, d.delivered, &mut room)? {
+            break;
+        }
+        let at = old.map(|old| old.revision);
+        let d = pending.remove(i).context("no note")?;
+        found.push((d, Claim { key, note, at }));
+    }
+    Ok(found)
+}
+
+/// The row of those notes of `row` that the second turn had no room for, and that wait here.
+pub(super) fn left(pending: &VecDeque<Delivery>, row: &Value) -> Option<Value> {
+    let waits = pending.iter().filter_map(|d| d.message.as_ref().ok());
+    let waits: Vec<_> = waits.map(|msg| msg.env.id.as_str()).collect();
+    let mut notes = ids(row);
+    notes.retain(|id| waits.contains(&id.as_str()));
+    (!notes.is_empty()).then(|| json!({"notes":notes,"turn":row["turn"]}))
+}
+
+/// Put back the notes of a turn that did not start.
+pub(super) fn requeue(
+    pending: &mut VecDeque<Delivery>,
+    first: Delivery,
+    more: Vec<(Delivery, Claim)>,
+) {
+    held::queue(pending, first);
+    for (d, _) in more {
+        held::queue(pending, d);
+    }
+}
+
+/// Take the notes `gone` out of a turn, which has others.
+pub(super) fn trim(turn: &mut Value, gone: &[String]) {
+    let stays = |id: &Value| !gone.iter().any(|gone| id == gone.as_str());
+    if let Some(notes) = turn["notes"].as_array_mut() {
+        notes.retain(stays);
+    }
+    if let Some(notes) = turn["start"]["notes"].as_array_mut() {
+        notes.retain(|note| stays(&note["id"]));
+    }
+    let mut notices = vec![turn["notice"].take()];
+    notices.extend(list(turn, "more").iter().cloned());
+    notices.retain(|notice| stays(&notice["note"]));
+    if let Some(fields) = turn.as_object_mut() {
+        fields.remove("more");
+        fields.remove("notice");
+    }
+    let mut notices = notices.into_iter();
+    if let Some(first) = notices.next() {
+        turn["notice"] = first;
+    }
+    let more: Vec<_> = notices.collect();
+    if !more.is_empty() {
+        turn["more"] = json!(more);
+    }
+}
+
+/// Whether the end in a note's document is by `turn`, or by the one that it runs again.
+fn has(turn: &Value, note: &Value) -> bool {
+    let end = &note["end"];
+    end["kind"] == "turn"
+        && (end["turn"] == turn["id"]
+            || (turn["again"].is_object() && end["turn"] == turn["again"]["turn"]))
+}
+
+async fn has_any(bus: &Bus, turn: &Value) -> Result<bool> {
+    for id in ids(turn) {
+        let note = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
+        if note.is_some_and(|note| has(turn, &note.value)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The document of a note of the turn that has none yet.
+fn fresh(value: &Value, id: &str) -> Value {
+    let mut note = json!({"seat":value["seat"],"note":id});
+    let mut rows = list(&value["turn"]["start"], "notes").iter();
+    if let Some(seq) = rows.find(|row| row["id"] == id).and_then(|r| r.get("seq")) {
+        note["seq"] = seq.clone();
+    }
+    note
+}
+
+/// The turn of a seat's document that a bridge before this one started, with the notes that
+/// are its own. A stop between two of the notes' ends leaves some without one: they get it
+/// here, so that none is left out and none has two turns. A note that was dropped or moved
+/// first is taken out. None: no note has its end by the turn, so it never ran.
+pub(super) async fn claimed(bus: &Bus, value: &Value) -> Result<Option<Value>> {
+    let turn = &value["turn"];
+    let notes = ids(turn);
+    if notes.len() == 1 {
+        let note = completion::admission(bus, value).await?;
+        return Ok(note.map(|_| turn.clone()));
+    }
+    if !has_any(bus, turn).await? {
+        return Ok(None);
+    }
+    let mut gone = Vec::new();
+    for id in notes {
+        if !claim(bus, value, &id).await? {
+            gone.push(id);
+        }
+    }
+    let mut turn = turn.clone();
+    if !gone.is_empty() {
+        trim(&mut turn, &gone);
+    }
+    Ok(Some(turn))
+}
+
+/// Give a note of the document's turn its end. False: it is not the turn's.
+async fn claim(bus: &Bus, value: &Value, id: &str) -> Result<bool> {
+    let (turn, key) = (&value["turn"], dispatch::note_key(id));
+    let name = value["seat"]["name"].as_str().context("no seat")?;
+    loop {
+        let old = bus.hub.doc_get(&key).await?;
+        let note = match &old {
+            Some(old) if !passed::readable(bus, id, &old.value) => return Ok(false),
+            Some(old) if old.value.get("end").is_some() => return Ok(has(turn, &old.value)),
+            Some(old) if !ways::ours(name, &old.value["seat"]) => return Ok(false),
+            Some(old) => old.value.clone(),
+            None => fresh(value, id),
+        };
+        let at = old.map(|old| old.revision);
+        let key = key.clone();
+        if (Claim { key, note, at }).write(bus, turn).await? {
+            return Ok(true);
+        }
+    }
+}
+
+/// Fence the notes of a turn that never ran: the bridge that began it cannot write their
+/// ends any more. True: it wrote one first, and the turn is to be looked at again.
+pub(super) async fn fence(bus: &Bus, value: &Value) -> Result<bool> {
+    let turn = &value["turn"];
+    for id in ids(turn) {
+        let key = dispatch::note_key(&id);
+        loop {
+            let old = bus.hub.doc_get(&key).await?;
+            let note = match &old {
+                Some(old)
+                    if old.value.get("end").is_some()
+                        || !passed::readable(bus, &id, &old.value) =>
+                {
+                    break;
+                }
+                Some(old) => old.value.clone(),
+                None => fresh(value, &id),
+            };
+            match bus.put(&key, note, old.map(|old| old.revision)).await {
+                Err(kit::HubError::Conflict { .. }) => continue,
+                other => other?,
+            };
+            break;
+        }
+    }
+    has_any(bus, turn).await
+}
+
+/// The row of the notes that run once more, where `turn` died by its result `out` before it
+/// asked the forge for anything. One that a person ended did not die, and after a second
+/// death the notes are over: the end of the turn names them.
+pub(super) fn died(turn: &Value, out: &TurnOut) -> Option<Value> {
+    let ending = out.ending.as_ref().map(|ending| &ending["kind"]);
+    let ended = ending.is_some_and(|kind| kind == "controller-ended");
+    if !on_lines(turn) || out.outcome == "clean" || ended {
+        return None;
+    }
+    if turn.get("again").is_some() || !list(turn, "spoke").is_empty() {
+        let (id, notes) = (&turn["id"], ids(turn).join(", "));
+        tracing::warn!("turn {id} died, and its notes do not run again: {notes}");
+        return None;
+    }
+    Some(json!({"notes":turn["notes"],"turn":turn["id"]}))
+}
+
+/// Note in the turn on workers' lines that the request `id` to the forge goes out. It is
+/// written before that, so a turn is known to have opened a task wherever it may have.
+pub(super) async fn writes(bus: &Bus, doc: &Document, turn: &str, id: &str) -> Result<()> {
+    let mut doc = bus.record(doc).await?;
+    if !on_lines(&doc.value["turn"]) {
+        return Ok(());
+    }
+    ensure!(doc.value["turn"]["id"] == turn, "turn ended");
+    let mut next = doc.value.clone();
+    deputy::says(&mut next["turn"], id);
+    doc.save(bus, next).await
+}
+
+/// No unit took that request, so nothing came of it.
+pub(super) async fn unwritten(bus: &Bus, doc: &Document, turn: &str, id: &str) -> Result<()> {
+    let mut doc = bus.record(doc).await?;
+    let mut next = doc.value.clone();
+    deputy::unsaid(&mut next, turn, id);
+    if next != doc.value {
+        doc.save(bus, next).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kit::testing::player::Player;
+
+    fn at(text: &str) -> Time {
+        DateTime::parse_from_rfc3339(text).unwrap().to_utc()
+    }
+
+    fn message(kind: &str, id: &str, seq: u64, taken: &str, body: Value) -> Message {
+        let (env, body) = Draft::new(kind, body)
+            .id(id)
+            .stamp("bridge.one", &kit::ScriptedClock::at_epoch());
+        let place = kit::Place::new("notes", seq).with_accepted_at(at(taken));
+        Message { env, body, place }
+    }
+
+    fn lines(id: &str, taken: &str) -> Message {
+        message(NOTE, id, 1, taken, json!({}))
+    }
+
+    fn scheduled() -> Value {
+        json!({"schedules":{"distil":{}}})
+    }
+
+    #[test]
+    fn a_note_is_due_by_the_whole_instant_of_the_newest_tick() {
+        let tick = |id: &str, taken: &str| message(TICK, id, 1, taken, json!({}));
+        let first = tick("first", "2026-12-25T02:00:00.900000001Z");
+        let value = gathered(&json!({}), &first).unwrap();
+        assert_eq!(
+            value["gathered"],
+            json!({"tick":"first","at":"2026-12-25T02:00:00.900000001Z"})
+        );
+        // It again, and an older one that comes late.
+        assert!(gathered(&value, &first).is_none());
+        let older = tick("older", "2026-12-25T02:00:00.9Z");
+        assert!(gathered(&value, &older).is_none());
+
+        let due = Due::of("architect", &scheduled(), &value);
+        for (taken, waits) in [
+            ("2026-12-25T01:59:59Z", false),
+            ("2026-12-25T02:00:00.1Z", false),
+            ("2026-12-25T02:00:00.900000001Z", true),
+            ("2026-12-25T02:00:00.95Z", true),
+        ] {
+            assert_eq!(due.waits(&lines("one", taken)), waits, "{taken}");
+        }
+        // The same instants, written otherwise.
+        let short = json!({"gathered":{"tick":"t","at":"2026-12-25T02:00:01Z"}});
+        let due = Due::of("architect", &scheduled(), &short);
+        assert!(!due.waits(&lines("one", "2026-12-25T02:00:00.95Z")));
+        assert!(due.waits(&lines("one", "2026-12-25T02:00:01.000Z")));
+    }
+
+    #[test]
+    fn only_a_worker_lines_note_under_the_schedule_waits() {
+        let note = lines("one", "2026-12-25T02:00:00Z");
+        let none = json!({});
+        assert!(Due::of("architect", &scheduled(), &none).waits(&note));
+        assert!(!Due::of("architect", &none, &none).waits(&note));
+        assert!(!Due::of(deputy::ROLE, &scheduled(), &none).waits(&note));
+        let other = message("note.assign", "a", 1, "2026-12-25T02:00:00Z", json!({}));
+        assert!(!Due::of("architect", &scheduled(), &none).waits(&other));
+        // One that runs again has had its tick, or a `deliver`.
+        let again = json!({"again":[{"notes":["one"],"turn":"t"}]});
+        let due = Due::of("architect", &scheduled(), &again);
+        assert!(!due.waits(&note) && !due.with_others(&note));
+    }
+
+    #[test]
+    fn an_inbox_is_whole_once_it_was_quiet_for_a_beat_and_at_the_latest_after_its_wait() {
+        let start = at("2026-12-25T02:00:00Z");
+        let after = |secs: i64| start + chrono::Duration::seconds(secs);
+        let mut gather = Gather::open(start);
+        gather.came(after(20));
+        assert!(!gather.whole(after(49)));
+        assert!(gather.whole(after(50)));
+        // It stays so with the notes that come then.
+        gather.came(after(51));
+        assert!(gather.whole(after(52)));
+        gather.resumed(after(60));
+        assert!(!gather.whole(after(61)));
+        gather.came(start + ACK_WAIT);
+        assert!(gather.whole(after(60) + ACK_WAIT));
+    }
+
+    #[test]
+    fn a_trimmed_turn_names_its_other_notes_alone() {
+        let notice = |id: &str| json!({"note":id});
+        let turn = json!({"notes":["a","b","c"],"notice":notice("a"),
+            "more":[notice("b"),notice("c")],
+            "start":{"notes":[{"id":"a"},{"id":"b"},{"id":"c"}]}});
+        let mut two = turn.clone();
+        trim(&mut two, &["a".into()]);
+        assert_eq!(
+            two,
+            json!({"notes":["b","c"],"notice":notice("b"),"more":[notice("c")],
+                "start":{"notes":[{"id":"b"},{"id":"c"}]}})
+        );
+        let mut one = turn;
+        trim(&mut one, &["a".into(), "c".into()]);
+        assert_eq!(
+            one,
+            json!({"notes":["b"],"notice":notice("b"),"start":{"notes":[{"id":"b"}]}})
+        );
+    }
+
+    #[test]
+    fn a_turn_runs_again_once_and_only_where_it_asked_the_forge_for_nothing() {
+        let turn = json!({"id":"t","notes":["a","b"],
+            "start":{"role":"architect","notes":[{"id":"a","kind":"distil"}]}});
+        let failed = TurnOut::failed("crashed");
+        assert_eq!(
+            died(&turn, &failed),
+            Some(json!({"notes":["a","b"],"turn":"t"}))
+        );
+        assert!(died(&turn, &TurnOut::failed("controller-ended")).is_none());
+        let mut clean = TurnOut::failed("crashed");
+        (clean.outcome, clean.ending) = ("clean".into(), None);
+        assert!(died(&turn, &clean).is_none());
+        for (key, value) in [
+            ("again", json!({"notes":["a","b"],"turn":"s"})),
+            ("spoke", json!(["write"])),
+            ("binding", json!(1)),
+        ] {
+            let mut other = turn.clone();
+            other[key] = value;
+            assert!(died(&other, &failed).is_none(), "{key}");
+        }
+        let mut other = turn.clone();
+        other["start"]["notes"][0]["kind"] = json!("assign");
+        assert!(died(&other, &failed).is_none());
+    }
+
+    /// A turn takes 50 notes at most, and fewer where its request would pass the limit. The
+    /// order is kept: a small note behind one with no room waits with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_takes_the_oldest_notes_that_it_has_room_for() {
+        let p = Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let cfg = SeatConfig {
+            name: "architect".into(),
+            role: "architect".into(),
+            binding: json!({"host":"first","account":"login","runtime":"codex","family":"gpt",
+                "model":"model-a"}),
+            text: String::new(),
+        };
+        let value = json!({"gathered":{"tick":"t","at":"2026-12-25T02:00:00Z"}});
+        let due = Due::of("architect", &scheduled(), &value);
+        let part = MAX_REQUEST_BYTES * 2 / 5;
+        for (sizes, taken) in [(vec![10; 60], 50), (vec![part, part, part, 10], 2)] {
+            let mut pending = VecDeque::new();
+            for (n, size) in sizes.iter().enumerate() {
+                let body = json!({"text":"x".repeat(*size)});
+                let seq = n as u64 + 1;
+                let taken = "2026-12-25T01:00:00Z";
+                let msg = message(NOTE, &format!("n-{n}"), seq, taken, body);
+                pending.push_back(Delivery::detached(msg));
+            }
+            let first = pending.pop_front().unwrap();
+            let msg = first.message.as_ref().unwrap();
+            let now = bus.hub.clock().now();
+            let mut job = Job::new(&cfg, &Value::Null, 1, msg, 1, now);
+            let known = passed::Known::default();
+            let more = others(&bus, &cfg, &known, &mut pending, &mut job, &due, None)
+                .await
+                .unwrap();
+            assert_eq!(more.len() + 1, taken);
+            assert_eq!(pending.len(), sizes.len() - taken);
+            let expected: Vec<_> = (0..taken).map(|n| format!("n-{n}")).collect();
+            assert_eq!(ids(&job.turn), expected);
+            assert_eq!(list(&job.request, "notes").len(), taken);
+            assert_eq!(list(&job.turn["start"], "notes").len(), taken);
+            let bytes = serde_json::to_vec(&job.request).unwrap().len();
+            assert!(bytes <= MAX_REQUEST_BYTES, "{bytes}");
+            requeue(&mut pending, first, more);
+            let places: Vec<_> = pending.iter().map(|d| d.place().seq).collect();
+            assert!(places.is_sorted() && places.len() == sizes.len());
+        }
+    }
+}

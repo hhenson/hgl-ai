@@ -515,6 +515,33 @@ A control seat's note that names no issue opens no topic, as `note.triage`, whic
 a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
 no `binding.number`, it claims no tree, and `evt.bridge.turn` names the note and no task.
 
+### The workers' lines
+
+`src/gather.rs` (hgl-ai#5111). A `note.distil` has a cleared worker's lines for a context layer.
+It names no task, and its turn is the seat's own.
+
+- **It waits for the next tick** of the schedule `distil` of the rules. The seat's document has
+  the newest one in `gathered`, and a note is due when that is later than the note, both by the
+  hub's time with its fraction. Without the schedule each note has a turn of its own at once.
+- **Each seat reads `evt.scheduler.tick` by a durable of its own,** `distil-<seat>`, from the first
+  note that waits for a tick. The tick is written before it is acknowledged. So a stop, or a
+  tick that came while no bridge or another host had the seat, loses nothing.
+- **One turn takes all that are due,** the oldest first, 50 at most, and fewer where the request
+  would pass the kit's `MAX_REQUEST_BYTES`. After a start it begins once the inbox gave no note
+  for a beat, at the latest after an acknowledgement wait, so that it has them all.
+- **Each note's document names the turn as its end.** Those writes follow the one that starts
+  the turn. After a stop between them the next bridge writes the ones that are missing. A note
+  that was dropped or moved first is taken out of the turn. `more` in the turn has the notices of
+  the notes after the first one.
+- **No other note waits behind it,** and it is no stall: it is not counted in `held.queued`, and
+  `notes` does not list it. `bridge status` has it as `busy`, with the time of the next tick
+  where the rules' schedule gives one (`src/cadence.rs`). `deliver` lets one note go alone.
+- **A turn that died** has any outcome but `clean`, unless a person ended it. Before its first
+  `req.forge.write` its notes have one more turn, by the row in `again` of the document. Each
+  such request is in `spoke` of the turn before it goes out, and is taken out only where no unit
+  answered at all. After a second death, or a write, the notes are over, and the end of the turn
+  names them.
+
 ### The owner's ways of working
 
 `src/owner_ways.rs`, `design/v3/9-chat.md` (hgl-ai#3985). The request of a turn that can run a
