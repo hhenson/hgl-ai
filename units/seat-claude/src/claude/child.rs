@@ -221,17 +221,19 @@ mod tests {
         // and completes on EOF with all bytes retained.
         let (mut writer, mut reader) = tokio::io::duplex(64);
         let mut bytes = Vec::new();
-        let waiting = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(7));
-        tokio::pin!(waiting);
-        writer.write_all(b"2.1.0 ").await.unwrap();
-        tokio::select! {
-            biased;
-            res = &mut waiting => panic!("drain ended before EOF: {res:?}"),
-            () = tokio::time::advance(Duration::from_secs(3)) => {}
+        {
+            let waiting = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(7));
+            tokio::pin!(waiting);
+            writer.write_all(b"2.1.0 ").await.unwrap();
+            tokio::select! {
+                biased;
+                res = &mut waiting => panic!("drain ended before EOF: {res:?}"),
+                () = tokio::time::advance(Duration::from_secs(3)) => {}
+            }
+            writer.write_all(b"(Claude Code)\n").await.unwrap();
+            drop(writer);
+            waiting.await.unwrap();
         }
-        writer.write_all(b"(Claude Code)\n").await.unwrap();
-        drop(writer);
-        waiting.await.unwrap();
         assert_eq!(bytes, b"2.1.0 (Claude Code)\n");
 
         // A still-open writer does not hang drain once virtual time passes the configured
@@ -239,15 +241,17 @@ mod tests {
         let (mut writer, mut reader) = tokio::io::duplex(64);
         writer.write_all(b"kept\n").await.unwrap();
         let mut bytes = Vec::new();
-        let waiting = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(1));
-        tokio::pin!(waiting);
-        tokio::select! {
-            biased;
-            res = &mut waiting => panic!("drain ended while pipe stayed open: {res:?}"),
-            () = std::future::ready(()) => {}
+        {
+            let waiting = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(1));
+            tokio::pin!(waiting);
+            tokio::select! {
+                biased;
+                res = &mut waiting => panic!("drain ended while pipe stayed open: {res:?}"),
+                () = std::future::ready(()) => {}
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+            waiting.await.unwrap();
         }
-        tokio::time::advance(Duration::from_secs(2)).await;
-        waiting.await.unwrap();
         assert_eq!(bytes, b"kept\n");
         drop(writer);
 
@@ -256,12 +260,14 @@ mod tests {
         writer.write_all(b"done\n").await.unwrap();
         drop(writer);
         let mut bytes = Vec::new();
-        let waiting = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(9));
-        tokio::pin!(waiting);
-        tokio::select! {
-            biased;
-            res = &mut waiting => res.unwrap(),
-            () = std::future::ready(()) => panic!("drain did not finish at EOF"),
+        {
+            let waiting = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(9));
+            tokio::pin!(waiting);
+            tokio::select! {
+                biased;
+                res = &mut waiting => res.unwrap(),
+                () = std::future::ready(()) => panic!("drain did not finish at EOF"),
+            }
         }
         assert_eq!(bytes, b"done\n");
 
