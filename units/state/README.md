@@ -36,6 +36,12 @@ one is known. With `--json` the rows stay a list without that line; the figure i
 `cost` in `hgl-ai state get task.REPO.N`.
 Status lists set-aside message IDs and places without their bodies.
 JSON output masks secrets and otherwise keeps every value whole.
+`hgl-ai state health [--json]` (or `hgl-ai-state health [--json]`) runs offline
+diagnostic checks without connecting to the hub: `settings` verifies `[state.hub]`
+in the host file, `credential` verifies that its credential file exists and is
+readable, and `schemas` verifies that the built-in contract schemas compile cleanly.
+With `--json` it emits `health.v1` JSON; extra arguments and `--request` are refused
+with a usage error.
 In a control seat's turn a command goes by the turn's relay and reads no host
 file (hgl-ai#3672). The bridge refuses `state override` there.
 
