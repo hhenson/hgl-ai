@@ -329,6 +329,23 @@ export function joined(read, doc) {
 /** The message from which more is read, `older` or `newer`: the outermost that has an id. */
 export const edge = ({ messages }, way) => (way === "older" ? messages.find((m) => m.id) : messages.findLast((m) => m.id))?.id ?? null;
 
+/**
+ * The messages that are shown and the `cards` of the thread, in the order of their times: a card
+ * stands after the messages of its second. One from a time whose messages can still be read
+ * comes with them, or it would stand beside a message that it does not belong to.
+ */
+export function placed(shown, cards) {
+  const { messages } = shown;
+  const [older, newer] = ["older", "newer"].map((way) => shown[way] > 0 && edge(shown, way) !== null);
+  const after = new Map();
+  for (const card of cards) {
+    const i = messages.findLastIndex((m) => time(m.at) <= card.at);
+    if ((older && i < 0) || (newer && i === messages.length - 1)) continue;
+    after.set(i, [...(after.get(i) ?? []), { card }]);
+  }
+  return [...(after.get(-1) ?? []), ...messages.flatMap((message, i) => [{ message }, ...(after.get(i) ?? [])])];
+}
+
 /** The body of `req.owner.find` for the messages around `message`, or on one side of it. */
 export const place = (thread, message, way = null) => ({
   thread, message, ...(way === "older" && { after: 0 }), ...(way === "newer" && { before: 0 }),
