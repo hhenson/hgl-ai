@@ -451,7 +451,11 @@ impl Launch {
             rules: linux::Rules::new(&opts, program)?,
         };
         #[cfg(target_os = "macos")]
-        let launch = Self::seat(&opts, program)?;
+        let launch = {
+            let endpoint = std::env::var_os(seatbelt::ENDPOINT_ENV);
+            let stack = seatbelt::Stack::detect(&seatbelt::service_home()?, endpoint.as_deref())?;
+            Self::seat(&opts, program, stack)?
+        };
         Ok(Some(launch))
     }
 
@@ -483,8 +487,8 @@ impl Launch {
     }
 
     #[cfg(target_os = "macos")]
-    fn seat(opts: &LaunchOptions, program: &Path) -> io::Result<Self> {
-        use seatbelt::{Mode, Network};
+    fn seat(opts: &LaunchOptions, program: &Path, stack: seatbelt::Stack) -> io::Result<Self> {
+        use seatbelt::Network;
         let control = tempfile::tempdir()?;
         let root = control.path().canonicalize()?;
         let marker = root.join("marker");
@@ -511,22 +515,14 @@ impl Launch {
         opts.check_readable(&Root::open(&scratch)?)?;
         let cache: &Path = if fetch { &scratch } else { work };
         let network = match opts.role {
-            Role::Seat => Network::LoopbackSeat(443),
+            Role::Seat => Network::LoopbackSeat(stack.seat_port),
             // net-local excludes SSH and v2's default egress proxy port.
             Role::BuilderStep => Network::Local(3128),
             Role::Fetch => Network::Fetch,
             Role::Source => Network::None,
         };
         let mut run = seatbelt::Launch::prepare(
-            opts.role,
-            network,
-            Mode::MultiUser,
-            work,
-            cache,
-            &scratch,
-            state,
-            &scratch,
-            &scratch,
+            opts.role, network, stack.mode, work, cache, &scratch, state, &scratch, &scratch,
         )?;
         run.check_roots(work, cache, state)?;
         if opts.role == Role::BuilderStep {
@@ -643,6 +639,9 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     let mine = root.join("sessions/mine");
     for path in [
         &gitdir,
+        &gitdir.join("logs"),
+        &gitdir.join("modules"),
+        &gitdir.join("refs"),
         &other_gitdir,
         &common.join("objects"),
         &common.join("refs"),
@@ -666,6 +665,18 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     std::fs::write(gitdir.join("HEAD"), head).unwrap();
     std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
     std::fs::write(gitdir.join("gitdir"), format!("{}\n", dot_git.display())).unwrap();
+    std::fs::write(gitdir.join("index"), "DIRC").unwrap();
+    std::fs::write(gitdir.join("shallow"), head).unwrap();
+    std::fs::write(
+        gitdir.join("FETCH_HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\t\tbranch of https://u:secret@forge.invalid/\n",
+    )
+    .unwrap();
+    std::fs::write(
+        gitdir.join("config.worktree"),
+        "[http]\n\textraHeader = Authorization: Bearer secret\n",
+    )
+    .unwrap();
     std::fs::write(&dot_git, format!("gitdir: {}\n", gitdir.display())).unwrap();
     let program = root.join("seat-agy");
     std::fs::write(&program, []).unwrap();
@@ -679,7 +690,7 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
         Some(root.clone()),
     )
     .unwrap();
-    let launch = Launch::seat(&opts, &program).unwrap();
+    let launch = Launch::seat(&opts, &program, seatbelt::Stack::MULTI_USER).unwrap();
     let command = launch.command(&program).unwrap();
     let view_root = launch._control.path().canonicalize().unwrap().join("git");
     let projected = std::fs::read_to_string(view_root.join("repos/0/common/config")).unwrap();
@@ -713,10 +724,12 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     };
     for subpath in [
         view_root.as_path(),
-        gitdir.as_path(),
         common.join("objects").as_path(),
         common.join("refs").as_path(),
         common.join("info").as_path(),
+        gitdir.join("logs").as_path(),
+        gitdir.join("modules").as_path(),
+        gitdir.join("refs").as_path(),
     ] {
         let keys = key_for(subpath);
         assert_eq!(keys.len(), 1, "{subpath:?}");
@@ -728,6 +741,8 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
         common.join("packed-refs"),
         common.join("HEAD"),
         common.join("shallow"),
+        gitdir.join("index"),
+        gitdir.join("shallow"),
     ] {
         let keys = key_for(&literal);
         assert_eq!(keys.len(), 1, "{literal:?}");
@@ -741,12 +756,19 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     let deny_rule = format!(r#"(deny file-read* file-write* (subpath (param "{deny_key}")))"#);
     let last_allow = profile.rfind("(allow file-read*").unwrap();
     assert!(profile.rfind(&deny_rule).unwrap() > last_allow);
-    // Neither `<common>/config` nor any forbidden sibling/credential has a grant.
+    // Neither `<common>/config`, `<gitdir>` itself, `<gitdir>/FETCH_HEAD`,
+    // nor any forbidden sibling/credential has a grant.
     for forbidden in [
         work.join("clones"),
         common.clone(),
         common.join("config"),
         common.join("worktrees"),
+        gitdir.clone(),
+        gitdir.join("FETCH_HEAD"),
+        gitdir.join("config.worktree"),
+        gitdir.join("HEAD"),
+        gitdir.join("commondir"),
+        gitdir.join("gitdir"),
         other_gitdir,
         work.join("clones/other"),
         common.join("credential"),
@@ -770,7 +792,8 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     .unwrap()
     .readable(std::slice::from_ref(&src))
     .unwrap();
-    let direct_launch = Launch::seat(&direct_opts, &custom_git).unwrap();
+    let direct_launch =
+        Launch::seat(&direct_opts, &custom_git, seatbelt::Stack::MULTI_USER).unwrap();
     let direct_view = direct_launch._control.path().canonicalize().unwrap();
     let direct_shim = direct_view.join("git/direct-git");
     let direct_cmd = direct_launch.command(&custom_git).unwrap();
@@ -1158,7 +1181,7 @@ fn check_seatbelt(adaptor: &str, name: &str, role: Profile, with_tree: bool) {
     std::fs::write(&sibling, "other").unwrap();
     std::fs::remove_file(&credential).unwrap();
     std::os::unix::fs::symlink(&sibling, &credential).unwrap();
-    let launch = Launch::seat(&opts, &program).unwrap();
+    let launch = Launch::seat(&opts, &program, seatbelt::Stack::MULTI_USER).unwrap();
     let command = launch.command(&program).unwrap();
     let original_home = command
         .get_envs()
@@ -1223,7 +1246,7 @@ fn check_seatbelt(adaptor: &str, name: &str, role: Profile, with_tree: bool) {
     std::os::unix::fs::symlink(&sibling, link).unwrap();
     let mut opts = options();
     opts.host = Some(host);
-    let launch = Launch::seat(&opts, &program).unwrap();
+    let launch = Launch::seat(&opts, &program, seatbelt::Stack::MULTI_USER).unwrap();
     let command = launch.command(&program).unwrap();
     for arg in command.get_args().filter_map(OsStr::to_str) {
         assert!(!arg.contains("LOGIN_FILE"));
@@ -1273,7 +1296,7 @@ fn seatbelt_grants_and_names_an_explicit_host_file() {
                 continue;
             }
             assert_eq!(opts.host.as_ref(), Some(&host), "{adaptor} {args:?}");
-            let launch = Launch::seat(&opts, &program).unwrap();
+            let launch = Launch::seat(&opts, &program, seatbelt::Stack::MULTI_USER).unwrap();
             let command = launch.command(&program).unwrap();
             assert!(
                 command.get_envs().any(|(k, v)| {
@@ -1316,7 +1339,7 @@ fn seatbelt_reads_but_never_writes_a_readable_directory() {
             .unwrap()
             .readable(&[src.clone(), clone.clone()])
             .unwrap();
-        let launch = Launch::seat(&opts, program).unwrap();
+        let launch = Launch::seat(&opts, program, seatbelt::Stack::MULTI_USER).unwrap();
         let command = launch.command(program).unwrap();
         let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
         let rules = args[args.iter().position(|a| *a == "-p").unwrap() + 1];
@@ -1376,10 +1399,52 @@ fn a_parent_changed_after_the_check_never_reaches_the_profile() {
             .unwrap();
         std::fs::rename(root.join("checked"), root.join("moved")).unwrap();
         std::os::unix::fs::symlink(root.join("other"), root.join("checked")).unwrap();
-        let error = Launch::seat(&opts, program).err().unwrap();
+        let error = Launch::seat(&opts, program, seatbelt::Stack::MULTI_USER)
+            .err()
+            .unwrap();
         assert_eq!(error.to_string(), "redirected grant directory");
         std::fs::remove_file(root.join("checked")).unwrap();
         std::fs::remove_dir_all(root.join("moved")).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn every_profile_takes_the_single_user_rules_after_its_grants() {
+    use clap::ValueEnum;
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().canonicalize().unwrap();
+    let program = Path::new("/bin/sh");
+    let single = seatbelt::Stack {
+        mode: seatbelt::Mode::SingleUser,
+        seat_port: 4711,
+    };
+    for profile in Profile::value_variants() {
+        let opts = LaunchOptions::new(*profile, std::slice::from_ref(&tree), program, &[]).unwrap();
+        let rules = |stack| {
+            let launch = Launch::seat(&opts, program, stack).unwrap();
+            let command = launch.command(program).unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_str().unwrap().to_owned())
+                .collect();
+            let at = args.iter().position(|a| a == "-p").unwrap();
+            (args[at + 1].clone(), args[..at].to_vec())
+        };
+        let seat = opts.role == Role::Seat;
+        let (text, params) = rules(single);
+        for rule in [
+            r#"(deny process-exec* (literal "/bin/launchctl"))"#,
+            "(deny process-info-pidinfo)",
+            "(deny user-preference-read)",
+        ] {
+            assert!(text.rfind(rule).unwrap() > text.rfind("(allow process-info*").unwrap());
+        }
+        let loopback = r#"(deny network-outbound (remote tcp "localhost:*"))"#;
+        assert_eq!(text.contains(loopback), seat);
+        assert_eq!(params.contains(&"HUB_PORT=4711".to_owned()), seat);
+        let (text, _) = rules(seatbelt::Stack::MULTI_USER);
+        assert!(!text.contains("/bin/launchctl") && !text.contains(loopback));
     }
 }
 
@@ -1411,7 +1476,7 @@ fn private_scratch_is_outside_work_and_builder_loopback_is_local() {
             .unwrap()
             .readable(readable)
             .unwrap();
-        let launch = Launch::seat(&opts, program).unwrap();
+        let launch = Launch::seat(&opts, program, seatbelt::Stack::MULTI_USER).unwrap();
         let command = launch.command(program).unwrap();
         let mut args = command.get_args().map(|arg| arg.to_str().unwrap());
         let mut params = std::collections::HashMap::new();

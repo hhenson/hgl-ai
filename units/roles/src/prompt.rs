@@ -8,6 +8,7 @@ use crate::{
     redact::{escape, redact, single_line},
     review::{Delta, Review, Scope},
     target::Ask,
+    test_writer::Open,
     work::{Conflict, Given, HYGIENE, MAX_NAMED},
 };
 use serde_json::{Value, json};
@@ -155,6 +156,47 @@ fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
         include_str!("../skills/ask.md"),
         include_str!("../skills/replies.md")
     );
+}
+
+/// A test writer's turn (hgl-ai#5372): for a new ask, or for the answer to its own test run.
+pub fn tests(j: &Job, open: &Open, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let (ask, tested) = (&open.ask, &open.tested);
+    let mut s = format!(
+        "You are seat `{}` (test writer) on host `{}`, running {} with {} model `{}`.\nYou write tests for build {} of {}#{}, unit `{}`, commit {}, and find out what they show. Each test runs {} times. The ask is {}.\nThe checkout is the current directory: the task's test tree, a copy at that commit with your tests so far. Nothing of it reaches the task's branch. Git is not available in this turn.\nThe role commits what you leave and pushes it to the probe branch `{}` at turn end. {HYGIENE} Return a JSON handoff with done, next, open, found and a layer array of {{layer, line, rests_on}}.\n{}",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        ask.build,
+        j.repo(),
+        j.issue(),
+        tested.unit,
+        tested.head,
+        ask.times,
+        ask.ask,
+        open.branch(j.issue()),
+        include_str!("../skills/test-writer.md")
+    );
+    if let Some(run) = &open.run {
+        let _ = writeln!(
+            s,
+            "The last test run that you asked for is of the custom build {run}. A result of another build is not of these tests."
+        );
+    }
+    if relay {
+        s.push_str(concat!(
+            "Read the log of a build or a test run\n",
+            include_str!("../skills/logs.md"),
+            "Look up and propose issues\n",
+            include_str!("../skills/issues.md"),
+            include_str!("../skills/issue-show.md")
+        ));
+    }
+    s.push_str(&crate::open::told(j, limits));
+    context(j, limits, &mut s);
+    s
 }
 
 /// A conflicted file of the merge that waits, as the worker is told of it.
@@ -392,6 +434,59 @@ const ASK: &str = concat!("Ask the owner\n", include_str!("../skills/ask-control
 
 /// A question in a turn that owes the coordinator an answer.
 const BESIDE_AN_ANSWER: &str = "A question to the owner is not that answer. If yours rests on one, send the question and then the blocked note, which names its ID. The turn that brings the owner's answer takes no sign-off and no agreement.\n";
+
+/// The debugger's turn for one build or test run (hgl-ai#5371). `build` is the build output
+/// that tree gave the copy, where it has some.
+pub fn debug(
+    j: &Job,
+    asked: &crate::debug::Asked,
+    head: &str,
+    build: Option<&std::path::Path>,
+    limits: &Limits,
+) -> String {
+    let b = &j.binding;
+    let (field, work) = (asked.field, &asked.work);
+    let (what, group) = match field {
+        "run" => ("test run", "test"),
+        _ => ("build", "build"),
+    };
+    let mut s = format!(
+        "You are seat `{}` (debugger) on host `{}`, running {} with {} model `{}`.\nFind why {what} {work} of task {}#{} failed, for the seat that asked in the note below (ask {}). The current directory is the task's debug tree, a copy of your own at commit {head}, which is what was built. Git is not available in this turn.\n",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        j.issue(),
+        asked.ask
+    );
+    let _ = write!(
+        s,
+        "Find the cause\n- Start with the log: `hgl-ai {group} log {work}` prints the end of the first step that failed.\n"
+    );
+    if let Some(dir) = build {
+        let _ = writeln!(
+            s,
+            "- The build output that this tree started from is in `{}`. A later build can have made it: check that a program there is of this commit before you rely on it.",
+            dir.display()
+        );
+    }
+    let _ = write!(
+        s,
+        "{}Read the log of a build or a test run\n{}Look up and propose issues\n{}{}",
+        include_str!("../skills/debugger.md"),
+        include_str!("../skills/logs.md"),
+        include_str!("../skills/issues.md"),
+        include_str!("../skills/issue-show.md")
+    );
+    s.push_str(&crate::open::told(j, limits));
+    if j.resume().is_none() && j.thread.is_none() {
+        s.push_str("The text of the task is not at hand.\n");
+    }
+    context(j, limits, &mut s);
+    s
+}
 
 /// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
 pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {

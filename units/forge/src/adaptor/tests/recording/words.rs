@@ -11,7 +11,7 @@ use std::sync::{Mutex as StdMutex, atomic::Ordering};
 use tokio::task::JoinHandle;
 
 const API: &str = "https://forge.example/api/v1";
-const LINK: &str = "[thread c-39680001](<https://console.example/t/c-39680001>)";
+const LINK: &str = "[thread c-39680001](<https://console.example/#thread/c-39680001>)";
 const WRITER: u64 = 7;
 
 #[derive(Default)]
@@ -302,6 +302,7 @@ async fn an_answer_shows_the_question_the_option_and_the_owners_words() {
             ),
             &[
                 "**Answer of the owner (owner-a)**, 2026-12-23 16:00 UTC",
+                "in [thread q-0123abcd](<https://console.example/#thread/q-0123abcd>).",
                 "> ```text\n> The cadence\n> ```",
                 "The question, as impl-demo#12 asked it:\n\n> ```text\n> How often, @writer?\n> ```",
                 "The owner took option `b`.",
@@ -708,6 +709,33 @@ async fn a_text_of_another_that_holds_the_marker_does_not_count_as_written() {
     assert!(rig.owed().is_some());
     rig.later().await;
     assert_eq!((rig.at(12).len(), rig.owed()), (4, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_existing_comment_with_the_old_url_is_neither_edited_nor_reposted() {
+    let mut rig = Rig::new();
+    let d_marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"e-1"));
+    let a_marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"e-2"));
+    let old_decision = format!(
+        "**Decision of the owner `dec-1`**, 2026-12-23 16:00 UTC, in \
+         [thread c-39680001](<https://console.example/t/c-39680001>).\n\n\
+         {d_marker}"
+    );
+    let old_answer = format!(
+        "**Answer of the owner**, 2026-12-23 16:00 UTC, in \
+         [thread q-0123abcd](<https://console.example/t/q-0123abcd>).\n\n\
+         {a_marker}"
+    );
+    let existing = [old_decision, old_answer];
+    rig.forge(|f| f.comments = existing.clone().map(|text| (12, WRITER, text)).into());
+    rig.decide("e-1", with(decision("dec-1"), json!({"issue":"demo#12"})))
+        .await;
+    let body = json!({"id":"q-0123abcd","type":"answer","choice":"reject"});
+    let m = rig.message(draft(decisions::ANSWER, "e-2", body, on(12)));
+    assert_eq!(rig.give(&m).await, Handled::Done);
+    assert_eq!(rig.forge(|f| f.reads.clone()), [12, 12]);
+    assert_eq!(rig.at(12), existing);
+    assert_eq!(rig.owed(), None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1393,6 +1421,65 @@ async fn the_worker_does_not_settle_what_an_unskip_is_writing() {
         let doc = rig.ingress.hub.doc_get(&name).await.unwrap().unwrap();
         assert_eq!(doc.value["settled"], true);
         assert_eq!(doc.value["skipped"], false);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_correction_waits_for_an_unskip_that_is_writing_the_original() {
+    for lost in [false, true] {
+        let (mut rig, mut running, stall) = stalling(false).await;
+        let owner = rig.bus.connect("owner");
+        let first = draft(decisions::DECIDED, "blocked", decision("dec-1"), None);
+        owner.publish(first).await.unwrap();
+        running.wait(|s| s.handled.len() == 1).await;
+        // Without the rules' issue it fails before touching the decision's place.
+        rig.go();
+        rig.idle().await;
+        assert_eq!(ask(&rig.bus, "skip").await, "done");
+        rig.later().await;
+        rig.stop();
+        assert_eq!((rig.all(), rig.owed()), (0, None));
+        // Now the rules put the original on demo#30, and its correction names demo#13 alone.
+        rig.rule(30).await;
+        let given = json!({"what":"corrected","issue":"demo#13"});
+        let given = with(decision("dec-1"), given);
+        let given = draft(decisions::DECIDED, "given", given, None);
+        owner.publish(given).await.unwrap();
+        running.wait(|s| s.handled.len() == 2).await;
+        if lost {
+            rig.forge(|f| f.answers = [None].into());
+        }
+        // The unskip holds the decision's turn while reading demo#30, before any place is saved.
+        stall.on.store(true, Ordering::SeqCst);
+        let mut unskip = Box::pin(ask(&rig.bus, "unskip"));
+        tokio::select! {
+            biased;
+            state = &mut unskip => panic!("{state} before the forge answered"),
+            () = stall.reached.notified() => (),
+        }
+        let place = rig.ingress.hub.doc_get(&place_of("dec-1")).await.unwrap();
+        assert!(place.is_none());
+        // The worker tries the correction meanwhile and waits on the same turn.
+        let mut work = Box::pin(decisions::work(rig.ingress.clone()));
+        assert!(futures::poll!(&mut work).is_pending());
+        assert_eq!(rig.all(), 0);
+        stall.on.store(false, Ordering::SeqCst);
+        stall.release.notify_waiters();
+        let expected = if lost { "refused" } else { "done" };
+        assert_eq!(unskip.await, expected);
+        tokio::select! {
+            biased;
+            () = &mut work => unreachable!(),
+            () = rig.idle() => (),
+        }
+        let texts = rig.at(30);
+        assert_eq!((texts.len(), rig.at(13).len(), rig.owed()), (2, 1, None));
+        has(&texts[0], &["**Decision of the owner `dec-1`**"]);
+        assert!(!texts[0].contains("newest word"), "{}", texts[0]);
+        let moved = "It was recorded on demo#30. It is now about demo#13.";
+        has(&texts[1], &["Correction", "`dec-1`", moved]);
+        has(&rig.at(13)[0], &["Correction", "`dec-1`", moved]);
         running.stop().await.unwrap();
     }
 }
