@@ -167,6 +167,14 @@ pub(super) fn config(
     })
 }
 
+/// The versions of the context layers that the session of the binding in force has. None
+/// where the turn starts a new session: roles then reads `main` (page 2, context in layers).
+fn layers(value: &Value) -> Option<&Value> {
+    let bound = bindings::in_force(value)?;
+    bound.get("session")?;
+    bound.get("layers")
+}
+
 /// What a turn is started from: a note, or a round end that is owed.
 pub(super) struct Order<'a> {
     pub cfg: &'a SeatConfig,
@@ -182,6 +190,8 @@ pub(super) struct Order<'a> {
     /// again, with no admission of its own.
     pub again: bool,
     pub rules: u64,
+    /// The owner's ways of working, the section of the rules at that revision.
+    pub ways: &'a Value,
 }
 
 /// The task's text. A long thread is kept in parts, all of one fold. A session
@@ -296,6 +306,13 @@ async fn history(bus: &Bus, value: &Value) -> Result<Vec<Value>> {
 }
 
 impl Order<'_> {
+    /// Whether it is a reviewer's first round, or that again: roles starts a new session for
+    /// it beside a saved one (`Job::resume`). A note that names no round is of the first.
+    fn first_review(&self) -> bool {
+        let round = |msg: &Message| msg.body["review"]["round"].as_u64().unwrap_or(1);
+        self.cfg.role == "reviewer" && self.note.is_some_and(|(msg, _)| round(msg) == 1)
+    }
+
     /// None while a required input is not there yet: the task's text for a
     /// new session, or the handoff record that the document names.
     pub async fn job(&self, bus: &Bus) -> Result<Option<Job>> {
@@ -356,6 +373,9 @@ impl Order<'_> {
         // Without it tree refuses the place of a task that was opened again.
         if let Some(life) = bindings::task_life(value) {
             request["life"] = json!(life);
+        }
+        if let Some(layers) = layers(value).filter(|_| !self.first_review()) {
+            request["layers"] = layers.clone();
         }
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
             "binding":cfg.binding["number"]});
@@ -433,6 +453,14 @@ impl Order<'_> {
                 request["rules"] = json!({"revision":self.rules,"text":control.text});
             }
         }
+        if models {
+            let binding = bindings::in_force(value).filter(|_| !self.first_review());
+            let given = owner_ways::given(self.ways, self.rules, &cfg.role, binding);
+            if let Some(ways) = given {
+                turn["ways"] = owner_ways::kept(&ways);
+                request["ways"] = ways;
+            }
+        }
         turn["start"] = start;
         let mut job = Job {
             id,
@@ -486,6 +514,9 @@ pub(super) enum Begun {
     Started,
     /// Nothing is written. The note waits for another look at the document.
     Not,
+    /// As [`Begun::Not`]: a wait that the note would end is not known to be over. That
+    /// can have changed since, so it is said here and not looked up after.
+    Unproven,
     /// The note has its end already.
     Over,
 }
@@ -514,6 +545,7 @@ pub(super) async fn begin(
     rules: u64,
     // The control seat of a topic, for a wait from before its topics.
     parent: Option<(&str, &Value)>,
+    admission: &bound::Admission,
 ) -> Result<Begun> {
     let mut doc = doc.lock().await;
     seat::read(bus, &mut doc).await?;
@@ -540,9 +572,10 @@ pub(super) async fn begin(
         let journal = dispatch::journal(bus, &doc.name, &doc.value).await?;
         let older = parent.is_some_and(|(_, v)| dispatch::replies_to(&bus.senders, v, msg));
         given_up = replies::given_up(bus, &doc.value, msg).await;
-        if (dispatch::waits(&bus.senders, &doc.value, msg) && !older && given_up.is_empty())
-            || dispatch::publishing(&bus.senders, &doc.value, &journal, msg)
-        {
+        if dispatch::waits(&bus.senders, &doc.value, msg) && !older && given_up.is_empty() {
+            return Ok(Begun::Unproven);
+        }
+        if dispatch::publishing(&bus.senders, &doc.value, &journal, msg) {
             return Ok(Begun::Not);
         }
         let key = dispatch::note_key(&msg.env.id);
@@ -592,11 +625,16 @@ pub(super) async fn begin(
     }
     // A wait can have ended since the job was made.
     job.asks(&doc.value, &given_up, found.as_ref());
-    if !doc.save_if_current(bus, next).await? {
+    if bus.stopping() || !doc.save_if_current(bus, next).await? {
         return Ok(Begun::Not);
     }
-    // A rule changed during admission. Process it in watch order.
-    if !dispatch::current(bus, rules).await? {
+    // The other bridge of this host can have written a wait since admission looked. From
+    // here on it writes one after this turn. A rule or the login's allowance changed
+    // during admission is processed in watch order.
+    if !admission.free_elsewhere(bus).await
+        || !dispatch::current(bus, rules).await?
+        || accounts::unheard(bus, &job.request["binding"]["account"]).await?
+    {
         withdraw(bus, &mut doc, &job.id).await?;
         return Ok(Begun::Not);
     }
@@ -619,10 +657,10 @@ pub(super) async fn begin(
     // A new try can begin after the first look, as a `fresh` can for a reply.
     if let Some(msg) = msg
         && !given_up.is_empty()
-        && replies::given_up(bus, &doc.value, msg).await != given_up
+        && !replies::still_given_up(bus, &doc.value, msg, &given_up).await
     {
         withdraw(bus, &mut doc, &job.id).await?;
-        return Ok(Begun::Not);
+        return Ok(Begun::Unproven);
     }
     if let Some((key, value, old)) = note {
         match bus.put(&key, value, old).await {
@@ -705,6 +743,7 @@ pub(super) fn run(
 ) -> RunningTurn {
     let (decision, rx) = mpsc::channel(4);
     let warning = Arc::new(Mutex::new(None));
+    let login = cfg.binding["account"].clone();
     let mut handler = note_send::Handler::new(
         bus.direct(),
         cfg,
@@ -719,11 +758,15 @@ pub(super) fn run(
         delivery: None,
         topic: None,
         claims: None,
+        login,
         decision,
         warning,
         ending: false,
     };
     let program = opts.roles.clone();
+    if let Some(link) = &bus.link {
+        link.runs(true);
+    }
     turns.spawn(async move { (name, role_service::turn(program, job, handler, rx).await) });
     running
 }
@@ -778,14 +821,15 @@ async fn retained(bus: &Bus, value: &Value) -> Result<Option<Value>> {
     let id = turn["id"].as_str().context("missing turn id")?;
     let event = bus.hub.fetch(id).await?.filter(|event| {
         let from = event.env.sender.strip_prefix("bridge.");
+        let schema = format!("evt.bridge.turn.v{}", event.env.v);
         from.is_some_and(kit::hub::is_host)
             && event.env.kind == "evt.bridge.turn"
-            && event.env.v == 2
+            && matches!(event.env.v, 2 | 3)
             && event.body["phase"] == "started"
             && event.body["id"] == id
             && event.body["seat"] == value["seat"]
             && event.body["binding"] == turn["binding"]
-            && bus.check("evt.bridge.turn.v2", &event.body).is_ok()
+            && bus.check(&schema, &event.body).is_ok()
     });
     Ok(event.map(|e| e.body))
 }
@@ -823,7 +867,7 @@ async fn snapshot(bus: &Bus, value: &Value, rules: &Value) -> Result<Value> {
         start["target"] = json!({"kind":"tree","repo":start["task"]["repo"],
             "issue":start["task"]["issue"]});
     }
-    bus.check("evt.bridge.turn.v2", &start)?;
+    bus.check("evt.bridge.turn.v3", &start)?;
     Ok(start)
 }
 
@@ -851,8 +895,14 @@ pub(super) enum Cut {
 }
 
 /// Settle the document's turn for a bridge that takes it over: the turn's
-/// own after a restart, or another host's.
-pub(super) async fn cut(bus: &Bus, value: &Value, rules: &Value) -> Result<Option<Cut>> {
+/// own after a restart, or another host's. Without `state` its start is not published here:
+/// the turn's end keeps it for the bridge that has the seat.
+pub(super) async fn cut(
+    bus: &Bus,
+    value: &Value,
+    rules: &Value,
+    state: bool,
+) -> Result<Option<Cut>> {
     let Some(turn) = value.get("turn") else {
         return Ok(None);
     };
@@ -883,7 +933,7 @@ pub(super) async fn cut(bus: &Bus, value: &Value, rules: &Value) -> Result<Optio
     }
     // The start of a turn that prepared nothing goes out with its end: its
     // own bridge may still save a preparation, and one write decides.
-    if accepted(&turn) {
+    if state && accepted(&turn) {
         completion::publish_start(bus, &turn).await?;
     }
     Ok(Some(Cut::Admitted(turn)))
@@ -900,7 +950,7 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
         sweep_handoff(bus, &mut doc).await?;
         doc.value.clone()
     };
-    let Some(cut) = cut(bus, &value, rules).await? else {
+    let Some(cut) = cut(bus, &value, rules, true).await? else {
         return Ok(());
     };
     ensure!(bindings::host(&value) == Some(bus.host()?), "seat not held");
@@ -939,6 +989,7 @@ pub(super) async fn first(
     doc: &Document,
     cfg: &SeatConfig,
     rules: u64,
+    admission: &bound::Admission,
 ) -> Result<Option<(String, Job)>> {
     let value = {
         let mut doc = doc.lock().await;
@@ -959,6 +1010,8 @@ pub(super) async fn first(
         ready: None,
         again: false,
         rules,
+        // It runs no model.
+        ways: &Value::Null,
     };
     let Some(mut job) = order.job(bus).await? else {
         tracing::warn!("the run alone of {} waits for its inputs", cfg.name);
@@ -971,7 +1024,8 @@ pub(super) async fn first(
         .amend(bus, &|value: &Value| {
             let here = bindings::in_force(value)
                 .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"]);
-            if value["turn"]["id"] != id || !here {
+            // Asked at each try: the stop can come between two.
+            if value["turn"]["id"] != id || !here || bus.stopping() {
                 return Ok(None);
             }
             let mut next = value.clone();
@@ -979,6 +1033,25 @@ pub(super) async fn first(
             Ok(Some(next))
         })
         .await?;
+    // As in `begin`: the run is taken back, and the turn owes it still.
+    if written && !admission.free_elsewhere(bus).await {
+        let before = turn.get("first");
+        record
+            .amend(bus, &|value: &Value| {
+                if value["turn"]["id"] != id || value["turn"]["first"]["id"] != job.id {
+                    return Ok(None);
+                }
+                let mut next = value.clone();
+                let turn = next["turn"].as_object_mut().unwrap();
+                match before {
+                    Some(before) => turn.insert("first".into(), before.clone()),
+                    None => turn.remove("first"),
+                };
+                Ok(Some(next))
+            })
+            .await?;
+        return Ok(None);
+    }
     // A wait can have ended since the job was made.
     job.asks(&record.value, &[], None);
     Ok(written.then_some((id, job)))
@@ -1464,6 +1537,17 @@ pub(super) fn ended(
     {
         if let Some(session) = result["run"].get("session") {
             bound["session"] = session.clone();
+            // A turn that ran no model gave its session nothing: the next one says it again.
+            // A new session that was given none knows nothing of the one before.
+            match (turn.get("ways"), bound.as_object_mut()) {
+                (Some(ways), Some(bound)) => {
+                    bound.insert("ways".into(), ways.clone());
+                }
+                (None, Some(bound)) => {
+                    bound.remove("ways");
+                }
+                _ => {}
+            }
         }
         if let Some(layers) = result.get("layers") {
             bound["layers"] = layers.clone();
@@ -1566,7 +1650,7 @@ fn begun(value: &Value, end: &Value, began: &Value) -> bool {
 /// [`publish_ends`] and [`recover`] would refuse. A turn that prepared nothing states
 /// its start with its end, so its start is read too.
 pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
-    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
+    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v3", body).is_ok();
     let ends = |turn: &Value| {
         completion::dated(turn)
             && match turn.get("start") {
@@ -1615,7 +1699,7 @@ pub(super) async fn publish_ends(bus: &Bus, doc: &mut Record) -> Result<()> {
         for part in unstated(turn) {
             ensure!(own(&doc.value, &part["body"]), "foreign turn");
             let id = part["id"].as_str().context("no end id")?;
-            bus.publish_once("evt.bridge.turn", 2, id, &part["body"])
+            bus.publish_once("evt.bridge.turn", 3, id, &part["body"])
                 .await?;
             stated.push(part["id"].clone());
         }
@@ -1763,6 +1847,33 @@ mod tests {
         let host = bound(json!({"number":1,"host":"one"}));
         let pin = config("worker.pin.demo.12", &host, &rules(), None).unwrap();
         assert!(pin.binding.get("family").is_none());
+    }
+
+    #[test]
+    fn only_a_session_that_goes_on_has_the_versions_of_its_layers() {
+        let versions = json!({"core":H1,"project":H2,"role":H3});
+        let mut value = bound(json!({"number":1,"host":"one","account":"login",
+            "model":"model-a","level":"task-only","proven":true}));
+        assert_eq!(layers(&value), None);
+        // Versions with no session are of no session that goes on.
+        value["bindings"][0]["layers"] = versions.clone();
+        assert_eq!(layers(&value), None);
+        value["bindings"][0]["session"] = json!("model-a-[impl-demo#12]");
+        assert_eq!(layers(&value), Some(&versions));
+
+        let next = json!({"number":2,"host":"one","account":"other","model":"model-a"});
+        // At `task-only` it has neither, whatever the binding before it had.
+        let mut fresh = value.clone();
+        bindings::append(&mut fresh, next).unwrap();
+        assert_eq!(fresh["bindings"][1]["level"], "task-only");
+        assert_eq!(layers(&fresh), None);
+
+        // A session of a binding from before the versions were kept.
+        value["bindings"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("layers");
+        assert_eq!(layers(&value), None);
     }
 
     #[test]
@@ -2354,7 +2465,16 @@ mod tests {
             let (bus, doc) = (bus.clone(), doc.clone());
             async move {
                 let mut job = job;
-                begin(&bus, &doc, &mut job, None, rules.0, None).await
+                begin(
+                    &bus,
+                    &doc,
+                    &mut job,
+                    None,
+                    rules.0,
+                    None,
+                    &Default::default(),
+                )
+                .await
             }
         });
         let mut begun = begun;

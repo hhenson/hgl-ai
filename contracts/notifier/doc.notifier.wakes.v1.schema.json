@@ -38,7 +38,7 @@
             "wakes": {
               "type": "integer",
               "minimum": 0,
-              "description": "The wakes: the events of one subject within the rules' `gather_minutes` are one."
+              "description": "The wakes. One is the events of the row and one subject from the first of them until the rules' `gather_minutes` after it; the next one after that begins another. More than 1440 minutes (a day) count as 1440. That time can end early: where the document would pass its 1 MiB, the notifier first drops gatherings that are still open, and a later event of such a subject counts as a new wake, also within `gather_minutes` of the first."
             },
             "events": {
               "type": "integer",

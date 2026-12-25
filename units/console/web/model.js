@@ -473,6 +473,11 @@ const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /** The roles in one order. `all` has the others in it. */
 const whom = (roles) => (roles.includes("all") ? ["all"] : FOR.filter((r) => roles.includes(r)));
 
+/** A line as each card of it shows it: whom it is for, and where and when it was said. */
+const told = (docs, line) => ({
+  text: line.text, roles: line.roles.map(forWhom), thread: line.thread ? { id: line.thread, title: docs[ASKED + line.thread]?.title ?? "" } : null, at: time(line.at),
+});
+
 /**
  * The owner's ways of working, each with its earlier versions, the newest first; and the lines
  * that were taken out, the last one first. `past` has the versions of each line by its id, the
@@ -480,8 +485,7 @@ const whom = (roles) => (roles.includes("all") ? ["all"] : FOR.filter((r) => rol
  */
 export function ways(docs, past = {}) {
   const now = docs[RULES]?.ways ?? {};
-  const said = (line) => ({ line, text: line.text, roles: line.roles.map(forWhom), thread: thread(line.thread), at: time(line.at) });
-  const thread = (id) => (id ? { id, title: docs[ASKED + id]?.title ?? "" } : null);
+  const said = (line) => ({ line, ...told(docs, line) });
   const before = (id, line) => {
     const all = (past[id] ?? []).toReversed();
     return (line && equal(all[0]?.line, line) ? all.slice(1) : all).filter((v) => v.line).map((v) => ({ ...said(v.line), from: time(v.at), same: equal(v.line, line) }));
@@ -577,7 +581,7 @@ function cost(rows, locale) {
 }
 
 /** A part of a document's name, as `key_token` of kit/src/hub/seat.rs writes a seat's. */
-const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+export const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 
 /** The longest that notifier gathers events or has one wait, whatever the rules say
  *  (units/notifier/src/wake.rs). */
@@ -689,6 +693,12 @@ const ACTS = {
 const value = (v) =>
   v === null || v === undefined ? { says: "not set" } : typeof v === "object" ? { says: JSON.stringify(v, null, 2), block: true } : { says: String(v), code: true };
 
+/** A line of the page "How you work" as a value: `line` is what its card there shows. */
+function lineValue(docs, v, none) {
+  if (v === null) return { says: none };
+  return typeof v?.text === "string" && Array.isArray(v.roles) ? { says: v.text, line: told(docs, v) } : value(v);
+}
+
 /** What stands under the sentence of a proposal: what unit owner read itself, and what the
  *  request names. Each has its name and what it `says`. */
 function facts(p, t, docs, status) {
@@ -701,9 +711,12 @@ function facts(p, t, docs, status) {
     if (body.repo && body.number) add(name, `${body.repo}#${body.number}`, { url: link(status.issue_url, body.repo, body.number) });
   };
   if (p.act === "rule" || p.act === "way") {
-    add("Key", shows.key ?? body.key, { code: true });
-    if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
-    else change({ says: "not stated" }, value(body.value));
+    const key = shows.key ?? body.key;
+    const one = p.act === "way" && key?.startsWith("ways.");
+    const has = (v, none) => (one ? lineValue(docs, v, none) : value(v));
+    add("Key", key, { code: true });
+    if ("now" in shows || "then" in shows) change(has(shows.now, "no such line"), has(shows.then, "taken out"));
+    else change({ says: "not stated" }, has(body.value, "taken out"));
   } else if (p.act === "deploy") {
     add("Unit", shows.unit ?? body.unit);
     if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
@@ -764,7 +777,8 @@ const ofPowers = (key) => key === "powers" || Boolean(key?.startsWith("powers.")
 
 /**
  * The proposals of every thread: those that wait for the owner's tap, the oldest first; those
- * on their way; and those that ended within a day, the newest first.
+ * on their way; and those that ended within a day, the newest first. `all` has the older ones
+ * too, in the order in which they came: a thread keeps its cards.
  */
 export function proposals(docs, status, now) {
   const rows = under(docs, ASKED).flatMap(([, t]) => (t.proposals ?? []).map((p) => {
@@ -801,19 +815,21 @@ export function proposals(docs, status, now) {
   // section and a key in it change each other. What was not changed by a proposal is not known
   // here: src/tap.rs looks into the rules themselves.
   const rules = rows.filter((r) => r.rule);
+  const lately = (r) => now - (r.ended ?? r.at) < DAY;
   const place = (r) => (r.state === "doing" ? Infinity : r.state === "done" ? r.ended ?? r.at : -Infinity);
   const touches = (a, b) => a.rule === b.rule || a.rule.startsWith(`${b.rule}.`) || b.rule.startsWith(`${a.rule}.`);
   for (const [i, r] of rules.entries()) {
     const others = rules.filter((o) => o !== r && touches(o, r));
-    r.back = r.state === "done" && r.had && !others.some((o) => place(o) > place(r) || (place(o) === place(r) && rules.indexOf(o) > i));
+    r.back = r.state === "done" && r.had && lately(r) && !others.some((o) => place(o) > place(r) || (place(o) === place(r) && rules.indexOf(o) > i));
     // What became of the change back is on a card of its own.
     if (r.state === "done") r.mark = [r.state, ...others.map((o) => `${o.row} ${o.state}`)].join(", ");
   }
   const old = (a, b) => a.at - b.at || text(a.row, b.row);
   return {
+    all: rows.toSorted(old),
     open: rows.filter((r) => r.state === "waiting").sort(old),
     doing: rows.filter((r) => r.state === "doing").sort(old),
-    over: rows.filter((r) => r.became && now - (r.ended ?? r.at) < DAY).sort((a, b) => (b.ended ?? b.at) - (a.ended ?? a.at) || text(a.row, b.row)),
+    over: rows.filter((r) => r.became && lately(r)).sort((a, b) => (b.ended ?? b.at) - (a.ended ?? a.at) || text(a.row, b.row)),
   };
 }
 
@@ -1121,27 +1137,158 @@ export function services(docs, now) {
 
 const WINDOWS = { "5h": "5 hours", week: "Week", month: "Month" };
 
-/** Each account with its windows as they were last read. One that another replaced is left out. */
+const windowName = (window, scope) =>
+  [WINDOWS[window] ?? window, !scope || scope === "all" ? "" : scope].filter(Boolean).join(", ");
+
+/** Why an account or a model gets no work from the coordinator, in the contract's order.
+ *  tests/contracts.rs compares them with `doc.coordinator.accounts.v1`. */
+export const CAUSES = {
+  full: "Full",
+  stop: "Stopped by rules",
+  spent: "Spent",
+  reserved: "Reserved",
+  unread: "No current reading",
+  "signed-out": "Signed out",
+  hold: "Held",
+  off: "Off",
+};
+
+const CAUSE_MARKS = {
+  full: "",
+  stop: "warn",
+  spent: "bad",
+  reserved: "warn",
+  unread: "warn",
+  "signed-out": "bad",
+  hold: "warn",
+  off: "",
+};
+
+/** One account's or model's work eligibility from `doc.coordinator.accounts`. */
+function standing(entry, name = "", host = "") {
+  const workers = entry.workers ?? 0;
+  const limit = entry.limit ?? null;
+  if (entry.open) {
+    return { open: true, cause: null, says: "Takes work", mark: "good", until: null, reason: "", detail: "", window: "", stop: null, workers, limit };
+  }
+  const cause = entry.cause ?? "";
+  const window = windowName(entry.window, entry.scope);
+  const stop = entry.stop_at_pct ?? null;
+  const detail = entry.detail ?? "";
+  let reason = "";
+  if (cause === "signed-out") {
+    const extra = detail && detail !== "signed-out" ? detail : "";
+    if (name) {
+      const act = host ? `Sign ${name} in again on ${host}` : `Sign ${name} in again`;
+      reason = extra ? `${act} (${extra})` : act;
+    } else reason = extra;
+  } else if (cause === "spent" && window) {
+    reason = detail ? `${window}: ${detail}` : window;
+  } else if (detail) {
+    reason = detail;
+  } else if (window) {
+    reason = stop !== null ? `${window}, stop at ${stop}%` : window;
+  }
+  return {
+    open: false,
+    cause,
+    says: CAUSES[cause] ?? (cause || "Not open"),
+    mark: CAUSE_MARKS[cause] ?? "",
+    until: entry.until ?? null,
+    reason,
+    detail,
+    window,
+    stop,
+    workers,
+    limit,
+  };
+}
+
+/** An account's eligibility and its offered models from `doc.coordinator.accounts`. */
+function workOf(name, entry) {
+  const base = standing(entry, name, entry.host);
+  const models = Object.entries(entry.models ?? {})
+    .map(([model, m]) => ({
+      name: model,
+      ...standing(m),
+      stops: (m.stops ?? []).map((s) => ({ name: windowName(s.window, s.scope), stop: s.stop_at_pct })),
+    }))
+    .sort((a, b) => text(a.name, b.name));
+  const closed = models.filter((m) => !m.open);
+  if (base.open && closed.length) {
+    return {
+      name,
+      ...base,
+      says: `Takes work (${models.length - closed.length} of ${models.length} models)`,
+      reason: closed.map((m) => `${m.name}: ${m.says.toLowerCase()}`).join("; "),
+      models,
+    };
+  }
+  return { name, ...base, models };
+}
+
+/**
+ * Each account with its windows as they were last read and its work eligibility from
+ * `doc.coordinator.accounts` where present. One that another replaced is left out.
+ */
 export function accounts(docs) {
-  return under(docs, ACCOUNT)
-    .filter(([, a]) => !a.replaced_by)
-    .map(([id, a]) => ({
+  const allUsage = under(docs, ACCOUNT);
+  const usageDocs = allUsage.filter(([, a]) => !a.replaced_by);
+  const coordEntries = Object.entries(docs[OPEN]?.accounts ?? {});
+  const byUsageId = new Map();
+  const matched = new Set();
+  const pair = (id, name, c) => { byUsageId.set(id, [name, c]); matched.add(name); };
+  // Pair only where the coordinator names a reading (`usage`) and the reading still belongs
+  // to the same login, host and runtime (units/coordinator/src/rotation.rs). Absent `usage`
+  // means no reading was used; conflicting or unreferenced readings stay separate.
+  const sameAccount = (a, name, c) => a.login === name && a.host === c.host && a.runtime === c.runtime;
+  for (const [name, c] of coordEntries) {
+    if (!c.usage) continue;
+    const hit = usageDocs.find(([id, a]) => id === c.usage && !byUsageId.has(id) && sameAccount(a, name, c));
+    if (hit) pair(hit[0], name, c);
+  }
+  for (const [name, c] of coordEntries) {
+    if (matched.has(name) || !c.usage) continue;
+    const hit = usageDocs.find(([id, a]) => `${a.runtime}.${a.account}` === c.usage && !byUsageId.has(id) && sameAccount(a, name, c));
+    if (hit) pair(hit[0], name, c);
+  }
+  const usedIds = new Set(allUsage.map(([id]) => id));
+  const rows = usageDocs.map(([id, a]) => {
+    const coord = byUsageId.get(id);
+    return {
       id,
       name: a.label ?? a.login ?? a.account,
-      login: a.label && a.login ? a.login : "",
+      login: a.label && a.login && a.label !== a.login ? a.login : "",
       runtime: a.runtime,
       plan: a.plan ?? "",
       host: a.host,
       read: a.observed_at,
       limit: a.limit_reached ?? "",
       windows: a.buckets.map((b) => ({
-        name: [WINDOWS[b.window] ?? b.window, b.scope === "all" ? "" : b.scope].filter(Boolean).join(", "),
+        name: windowName(b.window, b.scope),
         used: b.used_pct,
         resets: b.resets_at ?? null,
         spent: a.forecast?.find((f) => f.scope === b.scope && f.window === b.window)?.spent_at ?? null,
       })),
-    }))
-    .sort((a, b) => text(a.runtime, b.runtime) || text(a.name, b.name) || text(a.id, b.id));
+      work: coord ? workOf(coord[0], coord[1]) : null,
+    };
+  });
+  for (const [name, c] of coordEntries) {
+    if (matched.has(name)) continue;
+    rows.push({
+      id: usedIds.has(name) ? `coordinator.${name}` : name,
+      name,
+      login: "",
+      runtime: c.runtime ?? "",
+      plan: "",
+      host: c.host ?? "",
+      read: null,
+      limit: "",
+      windows: [],
+      work: workOf(name, c),
+    });
+  }
+  return rows.sort((a, b) => text(a.runtime, b.runtime) || text(a.name, b.name) || text(a.id, b.id));
 }
 
 /** How long a window is, by its name; `null` for one whose name does not say it. */
@@ -1152,7 +1299,8 @@ function span(window) {
 
 /**
  * Each account in short: its longest window with the use that would last until the reset
- * at an even pace, its other windows, the workers bound to it, and whether it is spent.
+ * at an even pace, its other windows, the workers bound to it, whether it is spent, and
+ * its work eligibility from `doc.coordinator.accounts` where present.
  * The pace is in whole percents, so the page does not change with each second.
  */
 export function allowances(docs, now) {
@@ -1162,24 +1310,26 @@ export function allowances(docs, now) {
     for (const w of t.workers ?? []) if (w.account) bound.set(w.account, (bound.get(w.account) ?? 0) + 1);
   }
   return accounts(docs).map((x) => {
-    const a = docs[ACCOUNT + x.id];
-    const windows = a.buckets.map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
+    const a = x.read !== null ? docs[ACCOUNT + x.id] : null;
+    const windows = (a?.buckets ?? []).map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
     const all = windows.filter((w) => w.scope === "all");
     const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));
     const left = main?.long && main.resets ? time(main.resets) - now : null;
     const pace = left === null || left < 0 || left > main.long ? null : Math.round(100 * (1 - left / main.long));
     // Spent for all its models. Of several windows the last reset counts.
     const spent = [...all.filter((w) => w.used >= 100).map((w) => w.resets),
-      ...(a.exhaustion ?? []).filter((e) => e.scope === "all").map((e) => e.resets_at)]
+      ...(a?.exhaustion ?? []).filter((e) => e.scope === "all").map((e) => e.resets_at)]
       .filter((r) => r === null || time(r) > now).sort().at(-1);
     const soon = windows.filter((w) => w.spent && time(w.spent) > now && (!w.resets || time(w.spent) < time(w.resets))).map((w) => w.spent).sort()[0];
+    const work = x.work ? { ...x.work, until: x.work.until && time(x.work.until) > now ? x.work.until : null } : null;
     return {
-      id: x.id, name: x.name, runtime: x.runtime, read: x.read, main, pace,
+      id: x.id, name: x.name, login: x.login, runtime: x.runtime, read: x.read, main, pace,
       others: windows.filter((w) => w !== main),
-      workers: bound.get(a.login) ?? 0,
+      workers: work ? work.workers : bound.get(a?.login) ?? 0,
       spent: Boolean(x.limit) || spent !== undefined,
       until: spent ?? null,
       soon: soon ?? null,
+      work,
     };
   });
 }

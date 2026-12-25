@@ -19,19 +19,7 @@ impl Method {
         {
             static METHOD: std::sync::OnceLock<Method> = std::sync::OnceLock::new();
             *METHOD.get_or_init(|| {
-                let out =
-                    cap_command(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()))
-                        .args([
-                            "1G",
-                            "--time",
-                            "10s",
-                            "--profile",
-                            PROFILE,
-                            "--",
-                            "/usr/bin/true",
-                        ])
-                        .stdin(Stdio::null())
-                        .output();
+                let out = probe().stdin(Stdio::null()).output();
                 if let Ok(out) = out
                     && out.status.success()
                     && let Ok(CapReply::Result(r)) =
@@ -49,6 +37,18 @@ impl Method {
             Method::Rlimit
         }
     }
+}
+
+/// The cap that [`Method::detect`] runs. It asks the host for no share of its memory, which
+/// it does not need: a full host would keep it waiting, outside `--time`, or refuse it
+/// (125), and neither says whether scopes work (hgl-ai#5028).
+#[cfg(target_os = "linux")]
+fn probe() -> Command {
+    let mut cap = cap_command(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
+    mark_pooled(&mut cap, true);
+    cap.args(["1G", "--time", "10s", "--profile", PROFILE])
+        .args(["--", "/usr/bin/true"]);
+    cap
 }
 
 /// Read while a child is between its fork and its exec.
@@ -899,7 +899,7 @@ enum CapReply {
 fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> {
     let outcome = match reply {
         CapReply::Result(outcome) => outcome,
-        CapReply::Error(message) if matches!(status, 1 | 2 | 126 | 127) => {
+        CapReply::Error(message) if matches!(status, 1 | 2 | 125 | 126 | 127) => {
             r.launched = None;
             r.error = Some(crate::redact::single_line(&message, 240));
             return Ok(());
@@ -1630,6 +1630,29 @@ dd if=/dev/zero bs=1048576 count="$1" >&2
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn exit_125_is_a_refusal_without_a_result_and_the_commands_own_with_one() {
+        let apply = |lines: &str| {
+            let mut run = StepRun {
+                launched: Some(tokio::time::Instant::now().into_std()),
+                ..Default::default()
+            };
+            let reply = cap_output(lines.as_bytes(), io::sink()).unwrap();
+            apply_reply(&mut run, 125, reply).unwrap();
+            run
+        };
+        let why = "hgl-ai cap: not admitted: no room on this host";
+        let refused = apply(&format!("{why}\n"));
+        assert!(refused.launched.is_none() && refused.exit.is_none());
+        assert_eq!(refused.error.as_deref(), Some(why));
+
+        let result = serde_json::json!({"cap":"result","status":125,"command_status":125,
+            "memory_limit":false,"time_limit":false,"stopped":false});
+        let own = apply(&format!("{result}\n"));
+        assert!(own.launched.is_some() && own.error.is_none());
+        assert_eq!(own.exit, Some(125));
+    }
+
     #[test]
     fn only_a_pooled_step_tells_cap_so_and_the_gate_keeps_it() {
         for (pooled, value) in [(true, Some("1")), (false, None)] {
@@ -1640,6 +1663,15 @@ dd if=/dev/zero bs=1048576 count="$1" >&2
             let found = gated.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
             assert_eq!(found.1.and_then(|v| v.to_str()), value);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_for_scopes_never_waits_for_room_on_the_host() {
+        let probe = probe();
+        let pooled = probe.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
+        assert_eq!(pooled.1.and_then(|v| v.to_str()), Some("1"));
+        assert!(probe.get_args().any(|a| a == "/usr/bin/true"));
     }
 
     #[cfg(feature = "integration")]

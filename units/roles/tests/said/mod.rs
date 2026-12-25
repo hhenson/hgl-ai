@@ -10,18 +10,18 @@ const CONVERSATION: &str = "c-39470001";
 const EARLIER: &str = "q-89ab4567";
 const ASK: &str = "hgl-ai ask --title Wording --priority p2 --question 'Keep it?' >asked\n";
 
-fn kinds(r: &Value) -> Vec<&str> {
+pub fn kinds(r: &Value) -> Vec<&str> {
     let sent = r["messages"].as_array().unwrap().iter();
     sent.map(|m| m["kind"].as_str().unwrap()).collect()
 }
 
 /// Shell for the agent: a command that has to be refused, with the reason in `file`.
-fn refused(command: &str, file: &str) -> String {
+pub fn refused(command: &str, file: &str) -> String {
     format!("if hgl-ai {command} >{file} 2>&1; then exit 1; fi\n")
 }
 
 impl Fixture {
-    fn agent(&self, text: &str) {
+    pub fn agent(&self, text: &str) {
         fs::write(self.root.join("before"), format!("set -e\n{text}")).unwrap();
     }
 
@@ -44,7 +44,7 @@ impl Fixture {
     }
 
     /// The request for the owner's message in a conversation that names no task.
-    fn in_inbox(&self, role: &str) -> Value {
+    pub fn in_inbox(&self, role: &str) -> Value {
         let path = "roles/note.said.v1.examples/ok/in-a-thread-no-model.json";
         let mut req = self.in_topic(role, contract(path));
         for key in ["topic", "topics", "thread"] {
@@ -58,7 +58,7 @@ impl Fixture {
     }
 
     /// The turn took no tree and made no round end.
-    fn no_tree(&self, r: &Value) {
+    pub fn no_tree(&self, r: &Value) {
         assert!(self.tree.runs().is_empty() && self.free.runs().is_empty());
         for key in ["round_end", "owed_end", "handoff"] {
             assert!(r.get(key).is_none(), "{key}: {r}");
@@ -212,4 +212,37 @@ fn a_question_beside_a_signoff_goes_out_and_is_no_answer_to_it() {
         "missing sign-off",
         &["hgl-ai land override merge demo#40"],
     );
+}
+
+#[test]
+fn a_closed_question_starts_a_turn_that_owes_no_outcome() {
+    let f = Fixture::control("controller");
+    let note = contract("roles/note.answer.v1.examples/ok/closed-without-an-answer.json");
+    let id = note["env"]["about"]["ask"].as_str().unwrap().to_owned();
+    let req = f.in_topic("controller", note);
+    f.agent(&format!(
+        "{}{}",
+        refused(&format!("ask withdraw {id}"), "late"),
+        refused("note send --kind done --body settled", "note"),
+    ));
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.no_tree(&r);
+    assert_eq!(kinds(&r), [USAGE]);
+    assert!(f.text("late").contains("no open question of this seat"));
+    assert!(f.text("note").contains("sends no note"));
+    let prompt = f.text("prompt");
+    for part in [
+        id.as_str(),
+        "operator's reason",
+        "no decision of the owner",
+        "owe no outcome",
+        "asked again as q-feedf00e",
+    ] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+    let outcome = format!("ask reply {id} --outcome");
+    for absent in ["owner's words", outcome.as_str(), "Without that outcome"] {
+        assert!(!prompt.contains(absent), "{absent}: {prompt}");
+    }
 }

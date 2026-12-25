@@ -5,12 +5,12 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use hgl_ai_kit::{Hub, hub::Revision, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::run::Run;
+use crate::{run::Run, sources::wrong};
 
 const PREFIX: &str = "doc.release.waits.";
 
@@ -33,12 +33,53 @@ pub struct Waits {
     /// the run has gone on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<u64>,
+    /// The rehearsal on GitHub, once every check held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rehearsal: Option<Rehearsal>,
+}
+
+/// The rehearsal of one cut on GitHub.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Rehearsal {
+    pub cut: String,
+    /// Its limit counts from here. `None`: from the next look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    pub flows: Vec<Flow>,
+}
+
+/// One workflow of it.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Flow {
+    pub workflow: String,
+    pub state: Stage,
+    /// No run up to this one counts. `None`: it was not looked at yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
+    /// When the unit started it, written before it does. `None`: it is to be started, unless a
+    /// run is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    /// The run that counts, with its page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    #[default]
+    Open,
+    Passed,
+    Failed,
 }
 
 /// One thing that is missing, which a change or an answer of the agents mends.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Cause {
-    /// `proof:PLATFORM`, `review:COMMIT` or `issue:NUMBER`.
+    /// `proof:PLATFORM`, `review:COMMIT`, `issue:NUMBER` or `rehearsal:WORKFLOW`.
     pub key: String,
     pub step: String,
     pub what: String,
@@ -138,8 +179,9 @@ pub async fn of(hub: &dyn Hub, run: &Run) -> Result<Held> {
     let saved = match hub.doc_get(&key).await? {
         None => None,
         Some(doc) => {
+            // Without it the unit could take a cut that lacks a mend. A new run begins anew.
             let waits: Waits = serde_json::from_value(doc.value)
-                .with_context(|| format!("{key} cannot be read"))?;
+                .map_err(|_| wrong(format!("{key}, what the run waits for, cannot be read")))?;
             Some((waits, doc.revision))
         }
     };
@@ -151,6 +193,18 @@ pub async fn of(hub: &dyn Hub, run: &Run) -> Result<Held> {
             ..Waits::default()
         });
     Ok(Held { waits, saved, key })
+}
+
+/// Take away a document that cannot be read, before a new run. It is of one that is over.
+pub async fn clear(hub: &dyn Hub, repo: &str) -> Result<()> {
+    let key = key(repo)?;
+    if let Some(doc) = hub.doc_get(&key).await?
+        && serde_json::from_value::<Waits>(doc.value).is_err()
+    {
+        tracing::warn!(%key, "it cannot be read, and is taken away");
+        hub.doc_delete(&key, doc.revision).await?;
+    }
+    Ok(())
 }
 
 impl Held {

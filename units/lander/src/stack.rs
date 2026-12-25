@@ -11,6 +11,21 @@ pub(crate) struct Change {
     pub paths: BTreeSet<String>,
 }
 
+impl Change {
+    /// Whether the landing of the other would void a gate of this one.
+    fn depends_on(&self, other: &Change) -> bool {
+        voided_by(&self.unit, &other.paths)
+    }
+}
+
+/// An ask that is to land before each later one that is not independent of it
+/// (hgl-ai#4843).
+struct Waiter {
+    pr: u64,
+    /// `None`: no later ask lands before it.
+    change: Option<Change>,
+}
+
 /// One ask of this round that has its pass, or lacks its gate alone.
 #[derive(Debug)]
 pub(crate) struct Below {
@@ -27,17 +42,17 @@ pub(crate) struct Below {
 pub(crate) struct Stack {
     /// `figures.stack_ahead`. With 0 no ask is ever added.
     pub most: usize,
-    /// The gate of one before the ask looked at is under way, so that ask cannot land now.
-    pub busy: bool,
     below: Vec<Below>,
+    /// The asks before the one looked at that wait for a gate, or for one of these.
+    waiters: Vec<Waiter>,
 }
 
 impl Stack {
     pub fn new(most: u32) -> Self {
         Self {
             most: most as usize,
-            busy: false,
             below: Vec::new(),
+            waiters: Vec::new(),
         }
     }
 
@@ -53,6 +68,39 @@ impl Stack {
             paths: change.paths.clone(),
             under,
         });
+    }
+
+    /// This ask waits for its gate, or for one before it. Without a change it holds up each
+    /// later one.
+    pub fn wait(&mut self, pr: u64, change: Option<Change>) {
+        self.waiters.push(Waiter { pr, change });
+    }
+
+    pub fn has_waiters(&self) -> bool {
+        !self.waiters.is_empty()
+    }
+
+    /// Why this change cannot land now, though it has its pass: the first of those that wait
+    /// which it depends on, or which depends on it. One that passes the others voids no gate of
+    /// theirs, so nobody is passed over without end.
+    pub fn held_up(&self, change: Option<&Change>) -> Option<String> {
+        self.waiters.iter().find_map(|waiter| {
+            let pr = waiter.pr;
+            match (&waiter.change, change) {
+                (Some(first), Some(then)) => {
+                    let one = first.depends_on(then) || then.depends_on(first);
+                    one.then(|| {
+                        format!(
+                            "#{pr} is ahead in the queue and still waits, and one of the two \
+                             changes depends on the other"
+                        )
+                    })
+                }
+                _ => Some(format!(
+                    "#{pr} is ahead in the queue, and its gate is asked for first"
+                )),
+            }
+        })
     }
 
     /// Those that a change of this unit depends on, with those that these depend on.
@@ -101,7 +149,7 @@ pub(crate) fn order(
         rows.any(|row| row.on.iter().any(|request| request == asks[b]))
     };
     let needs = |a: usize, b: usize| match (changes.get(asks[a]), changes.get(asks[b])) {
-        (Some(a), Some(b)) => voided_by(&a.unit, &b.paths),
+        (Some(a), Some(b)) => a.depends_on(b),
         _ => true,
     };
     let asked = |a: usize| {
@@ -167,6 +215,11 @@ mod tests {
         // It reads `rules`.
         assert_eq!(under(3, &ahead, "install"), [1, 4]);
         assert!(under(3, &ahead, "cap").is_empty());
+        // It reads `builder`, which does not read it.
+        let builder = [("builder", "units/builder/tests.toml")];
+        assert_eq!(under(3, &builder, "tester"), [1]);
+        let tester = [("tester", "units/tester/a")];
+        assert!(under(3, &tester, "builder").is_empty());
         for exact in ["repository", "kit", "contracts", "release"] {
             assert!(under(3, &ahead, exact).is_empty(), "{exact}");
         }
@@ -176,6 +229,65 @@ mod tests {
         let checks = [("tree", "units/tree/a"), ("checks", "units/checks/a")];
         assert!(under(3, &checks, "tree").is_empty());
         assert!(under(0, &ahead, "tree").is_empty());
+    }
+
+    #[test]
+    fn a_change_passes_only_those_that_wait_and_are_independent_of_it() {
+        let held = |waiting: &[(&str, &str)], (unit, path): (&str, &str)| {
+            // No gate stands on another, and the order is the same.
+            let mut stack = Stack::new(0);
+            for (pr, (unit, path)) in (1..).zip(waiting) {
+                stack.wait(pr, Some(change(unit, path)));
+            }
+            let why = stack.held_up(Some(&change(unit, path)));
+            let pr = |why: String| why[1..].split(' ').next().unwrap().parse::<u64>().unwrap();
+            why.map(pr)
+        };
+        let install = ("install", "units/install/a");
+        let (rules, tree) = (("rules", "units/rules/a"), ("tree", "units/tree/a"));
+        let checks = ("checks", "units/checks/a");
+        let builder = ("builder", "units/builder/tests.toml");
+        let tester = ("tester", "units/tester/a");
+        type Row<'a> = (&'a [(&'a str, &'a str)], (&'a str, &'a str), Option<u64>);
+        let rows: [Row; 13] = [
+            (&[], tree, None),
+            // The measured case.
+            (&[install], ("usage", "units/usage/a"), None),
+            (&[install], ("state", "units/state/a"), None),
+            (&[install], ("cap", "units/cap/a"), None),
+            (&[install], checks, Some(1)),
+            (&[tree], ("tree", "units/tree/b"), Some(1)),
+            // One reads the other, in either order.
+            (&[install], rules, Some(1)),
+            (&[rules], install, Some(1)),
+            (&[tester], builder, Some(1)),
+            (&[builder], tester, Some(1)),
+            (&[checks], tree, Some(1)),
+            // Each one that waits counts, not the first alone.
+            (&[rules, tree], ("tree", "units/tree/b"), Some(2)),
+            (&[rules, tree], ("cap", "units/cap/a"), None),
+        ];
+        for (waiting, then, by) in rows {
+            assert_eq!(held(waiting, then), by, "{waiting:?} {then:?}");
+        }
+        // Their gates need the exact `main`.
+        for exact in ["repository", "kit", "contracts", "release"] {
+            let exact = (exact, "docs/a");
+            assert_eq!(held(&[exact], tree), Some(1), "{exact:?}");
+            assert_eq!(held(&[tree], exact), Some(1), "{exact:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_that_is_not_known_passes_none_and_none_passes_it() {
+        let mut stack = Stack::new(0);
+        assert!(!stack.has_waiters() && stack.held_up(None).is_none());
+        stack.wait(1, Some(change("tree", "units/tree/a")));
+        assert!(stack.has_waiters() && stack.held_up(None).is_some());
+        let cap = change("cap", "units/cap/a");
+        assert!(stack.held_up(Some(&cap)).is_none());
+        stack.wait(2, None);
+        assert!(stack.held_up(Some(&cap)).unwrap().starts_with("#2 "));
     }
 
     fn gate(request: &str, on: &[&str]) -> AskedOn {

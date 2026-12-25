@@ -1,6 +1,7 @@
 //! The local v2 tree commands, plus admission and release.
 use crate::{
     place::{Place, User},
+    release::Ask,
     *,
 };
 use hgl_ai_kit::{
@@ -35,22 +36,28 @@ impl Command for Tree {
         let words: Vec<_> = ctx.args.iter().map(String::as_str).collect();
         let usage = || {
             Usage(
-                "usage: tree make|copy|list|free|remove|reopen|set-branch [arguments] --json"
+                "usage: tree make|copy|list|free|remove|reopen|set-branch [arguments] --json, or \
+                 tree override release KEY --at ID --reason TEXT --json"
                     .into(),
             )
         };
         let ["tree", cmd, args @ ..] = words.as_slice() else {
             return Err(usage().into());
         };
+        let legacy_remove = |args: &[&str]| {
+            matches!(
+                args,
+                [a, b, c] | [a, b, c, "--review"]
+                    if ![a, b, c].iter().any(|w| w.starts_with("--"))
+            )
+        };
         let valid = match *cmd {
             "list" => args.iter().all(|a| matches!(*a, "--local" | "--stale")),
             "free" | "make" | "copy" => args.is_empty(),
-            "remove" => matches!(
-                args,
-                [_] | [_, "--salvage"] | [_, _, _] | [_, _, _, "--review"]
-            ),
+            "remove" => crate::retire::RemoveAsk::read(args).is_some() || legacy_remove(args),
             "set-branch" => args.len() == 2,
             "reopen" => matches!(args, [_, "--reason", _]),
+            "override" => Ask::read(args).is_some(),
             _ => false,
         };
         if !valid {
@@ -78,9 +85,15 @@ impl Command for Tree {
             ("free", _) => trees.free(request),
             ("set-branch", [key, branch]) => trees.change_branch(key, branch),
             ("reopen", [key, _, reason]) => trees.reopen(key, reason),
-            ("remove", [key] | [key, "--salvage"]) => trees.remove_place(key, args.len() == 2),
-            ("remove", [seat, repo, issue, ..]) => {
-                trees.legacy_remove(seat, repo, issue, args.len() == 4)
+            ("override", args) => trees.release(&Ask::read(args).ok_or_else(usage)?),
+            ("remove", args) => {
+                if let Some(ask) = crate::retire::RemoveAsk::read(args) {
+                    trees.remove_asked(&ask)
+                } else if let [seat, repo, issue, ..] = args {
+                    trees.legacy_remove(seat, repo, issue, args.len() == 4)
+                } else {
+                    return Err(usage().into());
+                }
             }
             _ => return Err(usage().into()),
         };
@@ -96,8 +109,9 @@ impl Command for Tree {
                 };
                 let code = match &e {
                     TreeError::Refused(c, _) => *c,
+                    TreeError::InUse(..) => "in-use",
                     TreeError::Gone(..) => "gone",
-                    TreeError::BranchBlocked(_) => "not-clean",
+                    TreeError::BranchBlocked(_) | TreeError::RefreshBlocked { .. } => "not-clean",
                     TreeError::Invalid(_) => "bad-request",
                     _ => "tree",
                 };
@@ -107,6 +121,7 @@ impl Command for Tree {
                 }
                 let mut value = match e {
                     TreeError::Gone(_, receipt) => *receipt,
+                    TreeError::InUse(_, holder) if *cmd == "free" => json!({"holder": *holder}),
                     _ => json!({}),
                 };
                 value["code"] = code.into();
@@ -159,7 +174,7 @@ impl Trees {
         Ok(out)
     }
 
-    fn free(&self, request: &Value) -> Result<Value> {
+    pub(crate) fn free(&self, request: &Value) -> Result<Value> {
         let key = request["key"]
             .as_str()
             .ok_or_else(|| TreeError::Invalid("missing key".into()))?;
@@ -238,6 +253,18 @@ impl Trees {
         }
         for p in self.places()? {
             let _held = self.inspect_lock(&p.root)?;
+            let life = if p.task.is_some() {
+                match p.life() {
+                    Ok(life) if !life.unknown => Some(life.life),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::warn!(key = %p.key, "the life of a place: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             for tree in self.past(&p, p.trees(self))? {
                 let mut row = if let Some(task) = &tree.task {
                     // As in v2, keep partial trees visible with the identity
@@ -255,6 +282,9 @@ impl Trees {
                     .suffix
                     .unwrap_or(if tree.task.is_some() { "task" } else { "main" })
                     .into();
+                if let Some(life) = life {
+                    row["life"] = life.into();
+                }
                 match place::user_at(&tree.dir) {
                     Ok(Some(user)) => row["user"] = json!(user),
                     Ok(None) => {}
@@ -290,5 +320,157 @@ impl Trees {
         }
         rows.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
         Ok(Value::Array(rows))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host_file(root: &Path) -> PathBuf {
+        let path = root.join("host.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[tree]\nhost='host-a'\nwork_root='{0}/work'\nclone_url='{0}/{{repo}}.git'\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn run_err(host: &Path, args: &[&str], request: Option<Value>) -> Value {
+        let ctx = Ctx {
+            host_file: Some(host.to_path_buf()),
+            json: true,
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            request,
+            ..Ctx::default()
+        };
+        let err = Tree.run(&ctx).unwrap_err();
+        err.downcast_ref::<WithValue>().unwrap().value.clone()
+    }
+
+    #[test]
+    fn free_in_use_names_the_holder_without_redaction() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let host = host_file(&root);
+        let work = root.join("work");
+        let repo = format!("AKIA{}", "0".repeat(16));
+        let key = format!("host-a={repo}=12");
+        let dir = work.join(format!(".tasks/{repo}#12/{repo}#12"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let holder = json!({
+            "kind": "turn",
+            "seat": {
+                "kind": "worker",
+                "role": "impl",
+                "repo": repo,
+                "issue": 12
+            },
+            "turn": format!("20261219T090000Z-host-a-impl-{repo}-12-1-1")
+        });
+        std::fs::write(dir.join("user.json"), holder.to_string()).unwrap();
+
+        let caller = json!({"kind": "build", "build": "20261219-085000-4c2a19"});
+        let refused = run_err(
+            &host,
+            &["tree", "free"],
+            Some(json!({"key": key, "user": caller})),
+        );
+        assert_eq!(refused["code"], "in-use");
+        assert_eq!(refused["holder"], holder);
+        let error = refused["error"].as_str().unwrap();
+        assert!(!error.contains(&repo), "{error}");
+        assert!(error.contains("[redacted]"), "{error}");
+
+        // Other commands keep `in-use` without adding an undocumented `holder`.
+        let remove = run_err(&host, &["tree", "remove", &key], None);
+        assert_eq!(remove["code"], "in-use");
+        assert!(remove.get("holder").is_none(), "{remove}");
+
+        // Build, run, topic-turn and control-turn holders are all returned as structured JSON.
+        let cases = [
+            (
+                work.join(".tasks/demo#12/demo#12"),
+                "host-a=demo=12",
+                json!({"kind": "build", "build": "20261219-085000-4c2a19"}),
+                json!({"kind": "run", "run": "20261219-085100-c0ffee"}),
+            ),
+            (
+                work.join(".tasks/demo#12/demo#12-test"),
+                "host-a=demo=12=test",
+                json!({"kind": "run", "run": "20261219-085100-c0ffee"}),
+                json!({"kind": "build", "build": "20261219-085000-4c2a19"}),
+            ),
+            (
+                work.join(".main/demo"),
+                "host-a=demo",
+                json!({"kind": "build", "build": "20261219-085000-4c2a19"}),
+                json!({"kind": "build", "build": "20261219-090500-ab12cd"}),
+            ),
+            (
+                work.join(".tasks/demo#13/demo#13"),
+                "host-a=demo=13",
+                json!({
+                    "kind": "turn",
+                    "seat": {"kind": "topic", "name": "triage", "repo": "demo", "issue": 13},
+                    "turn": "20261219T090000Z-triage"
+                }),
+                json!({"kind": "build", "build": "20261219-085000-4c2a19"}),
+            ),
+            (
+                work.join(".tasks/demo#14/demo#14"),
+                "host-a=demo=14",
+                json!({
+                    "kind": "turn",
+                    "seat": {"kind": "control", "name": "controller"},
+                    "turn": "20261219T090000Z-controller"
+                }),
+                json!({"kind": "build", "build": "20261219-085000-4c2a19"}),
+            ),
+        ];
+        for (tree_dir, tree_key, held_by, asked_by) in cases {
+            std::fs::create_dir_all(&tree_dir).unwrap();
+            std::fs::write(tree_dir.join("user.json"), held_by.to_string()).unwrap();
+            let refused = run_err(
+                &host,
+                &["tree", "free"],
+                Some(json!({"key": tree_key, "user": asked_by})),
+            );
+            assert_eq!(refused["code"], "in-use", "{tree_key}");
+            assert_eq!(refused["holder"], held_by, "{tree_key}");
+        }
+
+        // When the place lock itself is held, tree does not state a holder.
+        let remote = Remote {
+            clone_url: format!("{}/{{repo}}.git", root.display()),
+            branch_prefix: String::new(),
+        };
+        let layout = Layout::new(work.clone()).unwrap();
+        let trees = Trees::with(layout, "host-a", &remote, Git::default());
+        let place = Place::parse(&trees, "host-a=demo=12").unwrap();
+        let lock_path = lock::FileLock::try_turn(&work, &place.root)
+            .unwrap()
+            .unwrap()
+            .path()
+            .to_owned();
+        let lock_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        let locked = run_err(
+            &host,
+            &["tree", "free"],
+            Some(json!({"key": "host-a=demo=12", "user": caller})),
+        );
+        assert_eq!(locked["code"], "in-use");
+        assert!(locked.get("holder").is_none(), "{locked}");
+        drop(lock_file);
     }
 }

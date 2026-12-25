@@ -113,7 +113,7 @@ pub(crate) fn authenticated(m: &Message) -> bool {
     m.place.stream == hub::EVENTS
         && m.place.seq > 0
         && m.env.kind == "evt.bridge.turn"
-        && m.env.v == 2
+        && matches!(m.env.v, 2 | 3)
         && m.env
             .sender
             .strip_prefix("bridge.")
@@ -123,13 +123,15 @@ pub(crate) fn authenticated(m: &Message) -> bool {
 
 pub(crate) fn fixed(m: &Message) -> Value {
     let mut stamp = m.env.fixed();
-    // A takeover bridge may publish the very same decided end.
+    // A takeover bridge may publish the very same decided end, and a newer one
+    // may state it as v3. The saved digests are of v2.
     if matches!(
         m.body["phase"].as_str(),
         Some("ended" | "failed" | "round-end-done")
     ) && authenticated(m)
     {
         stamp["sender"] = Value::Null;
+        stamp["v"] = 2.into();
     }
     stamp
 }
@@ -549,6 +551,30 @@ impl Writers {
 
     pub fn mark_conflict(&mut self) -> bool {
         !std::mem::replace(&mut self.conflict, true)
+    }
+
+    /// Whether this worker has a folded `started` turn after `trigger`.
+    pub(crate) async fn started_after(
+        &self,
+        hub: &dyn Hub,
+        seat: &Value,
+        trigger: u64,
+    ) -> anyhow::Result<bool> {
+        for id in self.originals.events.keys() {
+            if let Some(m) = hub.fetch(id).await?
+                && m.place.seq > trigger
+                && m.body["phase"] == "started"
+                && m.body["seat"] == *seat
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a turn with this ID has an `ended` or `failed` link recorded.
+    pub(crate) fn has_ended(&self, turn_id: &str) -> bool {
+        self.ends.values().any(|link| link.id == turn_id)
     }
 
     pub fn record(&mut self, m: &Message) -> anyhow::Result<bool> {

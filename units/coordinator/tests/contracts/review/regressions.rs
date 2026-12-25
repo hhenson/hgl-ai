@@ -248,9 +248,9 @@ async fn a_turn_with_a_role_that_the_contract_lacks_is_refused() {
         (doc.unwrap().value, p.hub.sent_calls().len())
     };
     let before = saved().await;
-    let turn = |example: &str, can_write: bool| {
+    let turn = |example: &str, v: u32, can_write: bool| {
         let mut m = event(
-            &format!("bridge/evt.bridge.turn.v2.examples/ok/{example}"),
+            &format!("bridge/evt.bridge.turn.v{v}.examples/ok/{example}"),
             7,
         );
         if example != "round-end-done" {
@@ -258,27 +258,31 @@ async fn a_turn_with_a_role_that_the_contract_lacks_is_refused() {
         }
         m
     };
-    for name in ["started", "ended", "failed", "round-end-done"] {
-        for can_write in [true, false] {
-            for role in [json!("operator"), json!(""), json!(null), json!(7)] {
-                let mut m = turn(name, can_write);
-                m.body["role"] = role.clone();
-                assert_eq!(
-                    service().handle(&ctx, &m).await,
-                    Handled::Refused("unknown turn role".into()),
-                    "{name} {role}"
-                );
+    for v in [2, 3] {
+        for name in ["started", "ended", "failed", "round-end-done"] {
+            for can_write in [true, false] {
+                for role in [json!("operator"), json!(""), json!(null), json!(7)] {
+                    let mut m = turn(name, v, can_write);
+                    m.body["role"] = role.clone();
+                    assert_eq!(
+                        service().handle(&ctx, &m).await,
+                        Handled::Refused("unknown turn role".into()),
+                        "v{v} {name} {role}"
+                    );
+                }
             }
         }
     }
     assert_eq!(saved().await, before);
-    let schema = example("bridge/evt.bridge.turn.v2.schema.json");
-    for role in schema["properties"]["role"]["enum"].as_array().unwrap() {
-        let mut m = turn("started", false);
-        m.body["role"] = role.clone();
-        play(&ctx, &m).await;
+    for v in [2, 3] {
+        let schema = example(&format!("bridge/evt.bridge.turn.v{v}.schema.json"));
+        for role in schema["properties"]["role"]["enum"].as_array().unwrap() {
+            let mut m = turn("started", v, false);
+            m.body["role"] = role.clone();
+            play(&ctx, &m).await;
+        }
+        play(&ctx, &turn("round-end-done", v, true)).await;
     }
-    play(&ctx, &turn("round-end-done", true)).await;
 }
 
 pub(super) fn topic(seq: u64, role: &str) -> Message {

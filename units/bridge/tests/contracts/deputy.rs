@@ -219,6 +219,137 @@ async fn each_note_has_a_turn_with_its_own_binding_and_session() {
     w.check();
 }
 
+/// The notifier's wake has a turn as the owner's words have, on the menu's default, and the
+/// lines of the deputy's role with it. Another seat takes none, and neither does the deputy
+/// from another sender (hgl-ai#3985).
+#[tokio::test(start_paused = true)]
+async fn a_wake_starts_a_turn_of_the_deputy_alone() {
+    let mut rules = chat_rules();
+    rules["ways"] = json!({"short":{"text":"Short.","roles":["deputy"]}});
+    let mut w = chat(rules).await;
+    let running = w.start().await;
+    let send = async |from: &str, to: &str, id: &str| {
+        let hub = w.h.p.connect(from);
+        let note = Draft::new("note.wake", wake()).id(id);
+        hub.send_note(to, note).await.unwrap().place
+    };
+    for (from, to, id) in [("notifier", "desk", "astray"), ("owner", "deputy", "false")] {
+        let place = send(from, to, id).await;
+        w.h.p
+            .hub
+            .until(|hub| hub.events(&place).contains(&Ev::Term))
+            .await;
+    }
+    let woken = send("notifier", "deputy", "wake").await;
+    w.h.ack(&woken).await;
+    let said = w.said("said", CHAT, None).await;
+    w.h.ack(&said).await;
+    let desk = w.h.send("desk").await;
+    w.h.ack(&desk).await;
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["wake", "said", "desk"]);
+    assert_eq!(runs[0]["notes"][0]["note"]["body"], wake());
+    assert_eq!(runs[0]["binding"]["account"], "login");
+    assert!(runs[0].get("owner_thread").is_none());
+    // Each turn of the deputy has a new session, so nothing changed in it.
+    for run in &runs[..2] {
+        assert_eq!(
+            run["ways"]["lines"],
+            json!([{"id":"short","text":"Short."}])
+        );
+        assert!(run["ways"].get("since").is_none());
+    }
+    assert!(runs[2].get("ways").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A `deliver` that waits on a wake is answered before that goes, and one that is over already
+/// is not stated again.
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_goes_leaves_no_override_open_and_no_second_end() {
+    let mut w = chat(chat_rules()).await;
+    let writer = w.h.p.connect(&w.h.p.identity("bridge"));
+    let seat = json!({"kind":"control","name":"desk"});
+    let turn = format!("20261217T000000Z-{PLAYED_HOST}-desk-1");
+    let asked = json!({"note":"asked","seat":seat,
+        "overrides":[{"request":"r1","way":"deliver"}]});
+    let over = json!({"note":"over","seat":seat,
+        "end":{"kind":"turn","turn":turn,"at":"20261217T000000Z"}});
+    // Given up while the deputy was another seat. A stop came before that was stated.
+    let gone = json!({"note":"gone","seat":{"kind":"control","name":"deputy"},
+        "given_up":{"at":"20261217T000000Z","why":"why"}});
+    for (id, doc) in [("asked", &asked), ("over", &over), ("gone", &gone)] {
+        let name = format!("doc.bridge.note.{id}");
+        writer.doc_create(&name, doc.clone()).await.unwrap();
+    }
+    let running = w.start().await;
+    let hub = w.h.p.connect("notifier");
+    for (to, id, end) in [
+        ("desk", "asked", Ev::Term),
+        ("desk", "over", Ev::Ack),
+        ("deputy", "gone", Ev::Term),
+    ] {
+        let note = Draft::new("note.wake", wake()).id(id);
+        let place = hub.send_note(to, note).await.unwrap().place;
+        w.h.p
+            .hub
+            .until(|hub| hub.events(&place).contains(&end))
+            .await;
+    }
+    let doc = w.h.doc("doc.bridge.note.asked").await;
+    assert_eq!(doc["overrides"][0]["outcome"], "refused");
+    assert_eq!(w.h.doc("doc.bridge.note.over").await, over);
+    let mut ended = w.h.events("evt.bridge.note");
+    ended.retain(|m| m.body["state"] == "ended");
+    let ended: Vec<_> = ended.iter().map(|m| m.body["note"].clone()).collect();
+    assert_eq!(ended, ["asked", "gone"]);
+    assert!(w.roles.runs().is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A wake waits at the deputy, and the rules give the deputy another name and its old one to
+/// a designer. The designer has no turn on it.
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_waits_is_given_up_where_the_seat_is_the_deputys_no_more() {
+    let mut w = chat(chat_rules()).await;
+    let late = w.hours(5);
+    let both = [
+        ("login", "model-a", late.as_str()),
+        ("spare", "model-a", late.as_str()),
+    ];
+    w.accounts(spent(&both)).await;
+    let running = w.start().await;
+    let hub = w.h.p.connect("notifier");
+    let note = Draft::new("note.wake", wake()).id("wake");
+    let woken = hub.send_note("deputy", note).await.unwrap().place;
+    w.waits(&["wake"]).await;
+    let mut rules = chat_rules();
+    rules["deputy"]["name"] = json!("chat");
+    let row = json!({"name":"deputy","role":"designer","model":"model-a","account":"login"});
+    rules["seat"].as_array_mut().unwrap().push(row);
+    w.h.change(rules).await;
+    w.h.p
+        .hub
+        .until(|hub| hub.events(&woken).contains(&Ev::Term))
+        .await;
+    let hub = w.h.p.connect("coordinator");
+    let note = Draft::new("note.assign", json!({"text":"work"})).id("work");
+    let work = hub.send_note("deputy", note).await.unwrap().place;
+    w.h.ack(&work).await;
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["work"]);
+    assert_eq!(runs[0]["role"], "designer");
+    let mut stated = w.h.events("evt.bridge.note");
+    stated.retain(|m| m.body["note"] == "wake");
+    let states: Vec<_> = stated.iter().map(|m| m.body["state"].clone()).collect();
+    assert_eq!(states, ["taken", "ended"]);
+    assert_eq!(stated[1].body["end"], "drop");
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// Points 3 and 4: the first account is spent and the second free, then none is.
 #[tokio::test(start_paused = true)]
 async fn a_note_takes_the_next_account_and_waits_where_none_is_free() {
@@ -528,6 +659,34 @@ async fn a_restart_before_the_turn_spoke_runs_it_again() {
     assert!(w.unanswered().is_empty());
     // The session of the turn that was cut is forgotten before the next one.
     assert!(!w.adaptor.runs().is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The second turn is on a note of another thread, and proposes in the first one's.
+#[tokio::test(start_paused = true)]
+async fn a_proposal_goes_out_with_the_note_and_in_the_thread_of_its_turn() {
+    let mut w = chat(chat_rules()).await;
+    let proposal = |id: &str| {
+        json!({"kind":"evt.roles.proposed","about":{"ask":CHAT},
+            "body":{"id":id,"act":"decision","sentence":"Record it.","line":"Daily.",
+                "message":"first"}})
+    };
+    w.roles.sends(1, proposal("one"));
+    w.roles.sends(2, proposal("two"));
+    let running = w.start().await;
+    for (id, thread) in [("first", CHAT), ("second", OTHER)] {
+        let place = w.said(id, thread, None).await;
+        w.h.ack(&place).await;
+    }
+    assert_eq!(notes_of(&w.roles.runs()), ["first", "second"]);
+    let sent = w.h.events("evt.roles.proposed");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body["id"], "one");
+    assert_eq!(sent[0].body["note"], "first");
+    assert_eq!(sent[0].env.role.as_deref(), Some("deputy"));
+    let about = sent[0].env.about.as_ref().unwrap();
+    assert_eq!(about.ask.as_deref(), Some(CHAT));
     running.stop().await.unwrap();
     w.check();
 }

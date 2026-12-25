@@ -153,14 +153,15 @@ struct By {
     class: Requirement,
 }
 
-/// These events in their order, or none if EVT no longer holds one of them.
-async fn kept(hub: &dyn Hub, rows: &[(String, u64)]) -> Result<Option<Vec<Message>>> {
+/// These events in their order, from this many reads at once, or none if EVT no
+/// longer holds one of them.
+async fn kept(hub: &dyn Hub, rows: &[(String, u64)], reads: usize) -> Result<Option<Vec<Message>>> {
     let read: Vec<Option<Message>> = futures::stream::iter(rows.to_vec())
         .map(|(id, at)| async move {
             let m = hub.read_at(&Place::new(EVENTS, at)).await?;
             anyhow::Ok(m.filter(|m| m.env.id == id))
         })
-        .buffered(AHEAD)
+        .buffered(reads)
         .try_collect()
         .await?;
     Ok(read.into_iter().collect())
@@ -209,7 +210,7 @@ fn joined(early: &[Message], late: &[Message]) -> bool {
 async fn opened_before(hub: &dyn Hub, line: &Line, end: u64) -> Result<Option<u64>> {
     let rows = line.of("evt.forge.issue");
     for row in rows.iter().rev().filter(|(_, at)| *at < end) {
-        let Some(found) = kept(hub, std::slice::from_ref(row)).await? else {
+        let Some(found) = kept(hub, std::slice::from_ref(row), 1).await? else {
             return Ok(None);
         };
         let opens = |m: &Message| matches!(fact(m), Ok(Fact::Reopened(_)));
@@ -253,7 +254,7 @@ async fn landing(
     let mut lost = 0;
     let id = landing_id(hub, repo, pr).await?;
     for row in line.of("evt.lander.landed") {
-        let Some(found) = kept(hub, std::slice::from_ref(&row)).await? else {
+        let Some(found) = kept(hub, std::slice::from_ref(&row), 1).await? else {
             if id.as_ref() == Some(&row.0) {
                 return Ok(Landing::Lost);
             }
@@ -287,9 +288,9 @@ async fn landing(
 
 /// The class by the labels of the life that landed. Without all of them the
 /// strictest review does: those of an earlier life were for another change.
-async fn class(hub: &dyn Hub, rows: &[(String, u64)]) -> Result<Requirement> {
+async fn class(hub: &dyn Hub, rows: &[(String, u64)], reads: usize) -> Result<Requirement> {
     let mut labels = crate::review::History::default();
-    for m in kept(hub, rows).await?.unwrap_or_default() {
+    for m in kept(hub, rows, reads).await?.unwrap_or_default() {
         if matches!(fact(&m), Ok(Fact::Labelled(..))) {
             let names = serde_json::from_value(m.body["names"].clone())?;
             labels.issue(&m.env.id, names, true);
@@ -306,7 +307,7 @@ async fn class(hub: &dyn Hub, rows: &[(String, u64)]) -> Result<Requirement> {
 ///
 /// What a later event can still show is not yet. Only what is lost, or is there
 /// and shows no writers, is refused for good.
-async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules) -> Result<Result<By, Said>> {
+async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules, reads: usize) -> Result<Result<By, Said>> {
     let (repo, pr, head) = (&ask.task.repo, ask.pr, ask.head.as_str());
     let unknown = |why: &str| format!("the writers of {repo}#{pr} are not known: {why}");
     let refused = |why: &str| Ok(Err(Said::Refused(unknown(why))));
@@ -340,8 +341,8 @@ async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules) -> Result<Result<By, Sai
         rows.retain(|(_, seq)| *seq < at);
         rows
     };
-    let turns = kept(hub, &before("evt.bridge.turn")).await?;
-    let signoffs = kept(hub, &before("evt.roles.signoff")).await?;
+    let turns = kept(hub, &before("evt.bridge.turn"), reads).await?;
+    let signoffs = kept(hub, &before("evt.roles.signoff"), reads).await?;
     // A lost turn can be a writer's, also where the others have no gap. One of
     // an earlier life can have left what this change began with.
     let Some(mut turns) = turns else {
@@ -381,7 +382,7 @@ async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules) -> Result<Result<By, Sai
         writers,
         contributors,
         signers: signers.collect(),
-        class: class(hub, &issue).await?,
+        class: class(hub, &issue, reads).await?,
     }))
 }
 
@@ -412,7 +413,7 @@ async fn words(hub: &dyn Hub, ask: &Ask, tuning: &Tuning) -> Result<String> {
                 Item {
                     seq,
                     head: format!("\nFindings at EVT {seq}, by {by}:\n\n"),
-                    parts: vec![quoted(text, usize::MAX)],
+                    parts: vec![quoted(text, tuning.sendback_evidence_bytes)],
                 }
             }
             _ => Item {
@@ -448,7 +449,7 @@ impl Row {
         else {
             return;
         };
-        if !routing.unread(routing.review.as_ref()) {
+        if !routing.left(routing.review.as_ref()) {
             routing.quota = None;
             routing.review_short = None;
         }
@@ -467,6 +468,15 @@ impl Row {
             let mut notes = l.notes.iter();
             let target = Some((l.pr, l.head.as_str()));
             notes.any(|(seq, seat)| self.proofs.answers(&[*seq], seat, target) > 0)
+        })
+    }
+
+    /// Whether the request that created this unsent review was already answered
+    /// `NotYet`, so its open bind is only settled and never sent.
+    fn landed_refused(&self) -> bool {
+        self.routing.landed.as_ref().is_some_and(|l| {
+            l.asked.is_none()
+                && matches!(self.landed_answers.get(&l.request), Some(Said::NotYet(_)))
         })
     }
 }
@@ -528,7 +538,7 @@ impl Handling<'_> {
                 let why = e.to_string();
                 let (now, saved) = load().await?;
                 (j, rev) = (now, saved.context("missing task pool")?);
-                // What was asked is saved, and is tried again by itself.
+                // The open bind stays on record until it is settled, with no note sent.
                 if j.row.routing.landed.is_some() {
                     self.bind_later(hub, &ask.task, at, e).await?;
                 }
@@ -540,7 +550,7 @@ impl Handling<'_> {
         let answers = &mut j.row.landed_answers;
         let said = answers.entry(ask.request.clone()).or_insert(said).clone();
         j.save(hub, Some(rev)).await?;
-        if matches!(said, Said::Asked(_)) {
+        if !j.row.binds() {
             self.bind_over(hub, &ask.task).await?;
         }
         Ok((said, false))
@@ -619,11 +629,12 @@ impl Handling<'_> {
         {
             return wait(format!("{repo}#{issue} has an author at work"));
         }
-        let by = match wrote(hub, ask, &rules(hub).await?).await? {
+        let tuning = self.tuning.get();
+        let by = match wrote(hub, ask, &rules(hub).await?, tuning.history_reads).await? {
             Ok(by) => by,
             Err(said) => return Ok(said),
         };
-        let words = words(hub, ask, &self.tuning.get()).await?;
+        let words = words(hub, ask, &tuning).await?;
         j.row.routing.drop_landed();
         j.row.routing.landed = Some(Box::new(Landed {
             request: ask.request.clone(),
@@ -868,7 +879,7 @@ impl Handling<'_> {
         };
         let done = Box::pin(self.deliver(hub, j, &order, rev, rules, retry)).await?;
         let refused = match done {
-            // The live service has no inbox for an escalation yet.
+            // Kept pending if the inbox holds escalations back.
             Delivery::Pending => return Ok(Ok(())),
             Delivery::Sent => {
                 order.sent = true;
@@ -912,19 +923,21 @@ impl Handling<'_> {
             self.retire_unsent(hub, j, rev).await?;
             return Ok(false);
         }
-        let now = hub.doc_get(RULES).await?.context("missing rules")?.revision;
-        if order.revision == now || hub.fetch(&order.id).await?.is_some() {
+        if hub.fetch(&order.id).await?.is_some() {
             return Ok(true);
         }
         let Some(plan) = self.plan_now(hub, j, rev, at).await? else {
             return Ok(true);
         };
-        if plan.pick.is_ok_and(|(want, _)| want == order.intent) {
-            j.row.routing.review = Some(Order {
-                revision: plan.revision,
-                ..order
-            });
-            *rev = j.save(hub, Some(*rev)).await?;
+        let same = |(want, bind): (Intent, bool)| want == order.intent && (!bind || order.bind);
+        if plan.pick.is_ok_and(same) {
+            if order.revision != plan.revision {
+                j.row.routing.review = Some(Order {
+                    revision: plan.revision,
+                    ..order
+                });
+                *rev = j.save(hub, Some(*rev)).await?;
+            }
             return Ok(true);
         }
         self.retire_unsent(hub, j, rev).await?;
@@ -987,7 +1000,7 @@ impl Handling<'_> {
             j.row.landed_out();
             *rev = j.save(hub, Some(*rev)).await?;
         }
-        if j.row.landed_answered() {
+        if j.row.landed_answered() || j.row.landed_refused() {
             self.retire_unsent(hub, j, rev).await?;
             j.row.routing.drop_landed();
             *rev = j.save(hub, Some(*rev)).await?;

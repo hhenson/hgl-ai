@@ -64,6 +64,12 @@ fn fixtures(player: &mut Player) {
             "control.designer",
             example("bridge/doc.bridge.seat.v2.examples/ok/control-seat.json"),
         )
+        // The same document: without one, the player writes each v3 example.
+        .doc(
+            "doc.bridge.seat.v3",
+            "control.designer",
+            example("bridge/doc.bridge.seat.v3.examples/ok/control-seat.json"),
+        )
         .reply("req.bridge.bind.v1", Reply::done())
         .reply("req.lander.land.v1", Reply::accepted())
         .doc(
@@ -616,7 +622,10 @@ async fn binds_due(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
         sent.filter(|m| m.body["rule"] == "bind-again")
             .collect::<Vec<_>>()
     };
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     p.hub.until(|_| due().len() >= n).await;
     watch.abort();
     due()

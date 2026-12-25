@@ -435,6 +435,14 @@ async fn receive(State(ingress): State<Arc<Ingress>>, request: Request) -> Statu
     }
 }
 
+impl Ingress {
+    /// The copy of the issues reads this item again: the adaptor wrote on it, or the operator
+    /// asks for it. The webhook of it can be lost, or never come.
+    fn changed(&self, repo: &str, number: u64) {
+        self.find.hear(repo, number, self.hub.clock().now());
+    }
+}
+
 /// Tell the copy of the issues what a signed delivery is about, also one that has no event.
 fn hear(ingress: &Ingress, payload: &Value) {
     let repository = &payload["repository"];
@@ -442,7 +450,10 @@ fn hear(ingress: &Ingress, payload: &Value) {
     let Some(repo) = ingress.repos.get(&name.to_ascii_lowercase()) else {
         return;
     };
-    if repository["private"] == true || repository["internal"] == true {
+    // Where it does not say, the copy's own question to the forge decides.
+    let owner = &repository["owner"]["visibility"];
+    let hidden = !owner.is_null() && owner != "public";
+    if repository["private"] == true || repository["internal"] == true || hidden {
         ingress.find.hide(&repo.repo);
     }
     let mut items = ["issue", "pull_request"].into_iter();

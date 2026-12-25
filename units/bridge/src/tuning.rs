@@ -33,6 +33,10 @@ pub struct Tuning {
     /// A control seat's call that the hub did not answer is made again after
     /// this. At most a beat, for the lease ends two beats after a missed one.
     pub hub_retry_s: u32,
+    /// A control seat that another host serves is taken over, or its document
+    /// written, only once that host has not written it for this long. At least
+    /// [`activity::GAP`], for which a bridge takes its own seat as held.
+    pub seat_lease_s: u32,
     /// Each login is read again after this, or sooner where a guard of the
     /// rules takes only younger figures.
     pub usage_every_s: u32,
@@ -47,8 +51,9 @@ pub struct Tuning {
     /// that a bridge starts with a host file that sets it.
     pub held_notes: serde::de::IgnoredAny,
     /// A note returned at a stop comes again after this, by when the stopping
-    /// process no longer pulls it. At most the hub's wait for an acknowledgement:
-    /// the next start keeps the notes' order for that long.
+    /// process no longer pulls it. So does a request that a standby gives back.
+    /// At most the hub's wait for an acknowledgement: the next start keeps the
+    /// notes' order for that long.
     pub return_after_s: u32,
     /// The load of this machine is read and written this often.
     pub load_every_s: u32,
@@ -81,6 +86,7 @@ pub struct Tuning {
 }
 
 const HOUR_S: u32 = 3600;
+const LEAST_LEASE_S: u32 = activity::GAP.num_seconds() as u32;
 /// The receipts share the seat's document, and its limit, with all else in it.
 const MOST_RECEIPTS: u32 = 64;
 
@@ -93,6 +99,7 @@ impl Default for Tuning {
             state_beats: 20,
             late_note_s: 30,
             hub_retry_s: 2,
+            seat_lease_s: LEAST_LEASE_S,
             usage_every_s: 900,
             usage_min_s: 60,
             usage_limit_s: 300,
@@ -115,7 +122,7 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 22] {
+    fn rows(&self) -> [(&'static str, u32); 23] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -123,6 +130,7 @@ impl Tuning {
             ("state_beats", self.state_beats),
             ("late_note_s", self.late_note_s),
             ("hub_retry_s", self.hub_retry_s),
+            ("seat_lease_s", self.seat_lease_s),
             ("usage_every_s", self.usage_every_s),
             ("usage_min_s", self.usage_min_s),
             ("usage_limit_s", self.usage_limit_s),
@@ -148,6 +156,8 @@ impl Tuning {
             format!("{key} is 0")
         } else if self.hub_retry_s > BEAT_S {
             format!("hub_retry_s is over {BEAT_S}, the beat")
+        } else if self.seat_lease_s < LEAST_LEASE_S {
+            format!("seat_lease_s is under {LEAST_LEASE_S}, so a seat could have two bridges")
         } else if self.return_after() > ACK_WAIT {
             // The next start keeps the order of what came before it for no longer.
             format!(
@@ -207,6 +217,10 @@ impl Tuning {
 
     pub(super) fn hub_retry(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.hub_retry_s.into())
+    }
+
+    pub(super) fn seat_lease(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.seat_lease_s.into())
     }
 
     pub(super) fn host_every(&self) -> chrono::Duration {
@@ -271,6 +285,7 @@ impl Bridge {
                     tracing::info!("the settings in force are now: {}", opts.tuning);
                 }
                 self.state.tuning = opts.tuning;
+                self.opts.tuning = opts.tuning;
                 self.opts.logins = opts.logins;
                 None
             }
@@ -386,6 +401,7 @@ mod tests {
             assert!(line.contains("quiet_beats 3,"), "{line}");
             assert!(!format!("{check:?}").contains(MARKER), "{line}");
             assert_eq!(bridge.state.tuning.quiet_beats, 3);
+            assert_eq!(bridge.opts.tuning, bridge.state.tuning);
         }
     }
 
@@ -458,6 +474,9 @@ mod tests {
         assert_eq!(set.return_after_s, 300);
         let set = read("[bridge.tuning]\nwait_receipts=64\n").unwrap();
         assert_eq!(set.wait_receipts, 64);
+        assert_eq!(set.seat_lease_s, 120);
+        let set = read("[bridge.tuning]\nseat_lease_s=121\n").unwrap();
+        assert_eq!(set.seat_lease(), chrono::Duration::seconds(121));
         // An older host file can set this one, which has no effect any more.
         let set = read("[bridge.tuning]\nheld_notes=1\n").unwrap();
         assert_eq!(set, Tuning::default());
@@ -467,6 +486,8 @@ mod tests {
             "quiet_beats='x'",
             "hub_retry_s=0",
             "hub_retry_s=31",
+            "seat_lease_s=0",
+            "seat_lease_s=119",
             "return_after_s=0",
             "return_after_s=301",
             "quite_beats=3",

@@ -10,11 +10,16 @@ mod deputy;
 #[cfg(feature = "integration")]
 #[path = "given_up.rs"]
 mod given_up;
+#[path = "handover.rs"]
+mod handover;
 #[path = "idle.rs"]
 mod idle;
 #[cfg(feature = "integration")]
 #[path = "logins.rs"]
 mod logins;
+#[cfg(feature = "integration")]
+#[path = "owner_ways.rs"]
+mod owner_ways;
 #[path = "settling.rs"]
 mod settling;
 #[cfg(feature = "integration")]
@@ -249,6 +254,17 @@ fn wrote(head: &str) -> Value {
         "run":{"session":"model-a-[impl-demo#12]","result_ok":true}})
 }
 
+/// The versions of the context layers that a turn's result names.
+fn versions() -> Value {
+    json!({"core":H1,"project":H2,"role":H3})
+}
+
+/// `result`, of a session that has those versions.
+fn layered(mut result: Value) -> Value {
+    result["layers"] = versions();
+    result
+}
+
 /// Roles' record of a writer's run that committed `head` (roles, record).
 fn record(head: &str, pushed: bool) -> Value {
     let mut record = json!({"phase":"ended","id":"TURN_ID","host":PLAYED_HOST,
@@ -321,6 +337,13 @@ fn worker(role: &str) -> Seat {
         repo: "demo".into(),
         issue: 12,
     }
+}
+
+/// What the notifier wakes the deputy with (note.wake.v1).
+fn wake() -> Value {
+    json!({"event":{"kind":"evt.deploy.rolled_back","id":"evt-1",
+        "title":"The owner unit was rolled back","link":"https://console.example/deploy"},
+        "stage":"beside"})
 }
 
 fn worker_rules() -> Value {
@@ -894,6 +917,7 @@ async fn a_bind_writes_only_the_next_number_and_a_login_that_fits() {
 #[tokio::test(start_paused = true)]
 async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
     let mut w = W::new().await;
+    w.roles.answer(1, layered(wrote(H1)));
     let running = w.start().await;
     w.bind("impl", 1).await;
     let first = w.assign("first").await;
@@ -919,11 +943,12 @@ async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
         request["thread"]["text"]["comments"][0]["body"],
         "Keep the flag."
     );
-    for key in ["history", "handoff", "owed"] {
+    for key in ["history", "handoff", "owed", "layers"] {
         assert!(request.get(key).is_none(), "{key}");
     }
     let request = &runs[1];
     assert_eq!(request["binding"]["session"], "model-a-[impl-demo#12]");
+    assert_eq!(request["layers"], versions());
     // Beside the saved session the author has the thread, with what was said
     // since, and not the notes that the session has read.
     assert_eq!(request["thread"], runs[0]["thread"]);
@@ -1026,6 +1051,7 @@ async fn a_start_and_a_bind_cannot_both_be_written() {
 #[tokio::test(start_paused = true)]
 async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes() {
     let mut w = W::new().await;
+    w.roles.answer(1, layered(wrote(H1)));
     let running = w.start().await;
     let (second, theirs) = w.second().await;
     w.bind("impl", 1).await;
@@ -1036,7 +1062,10 @@ async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes(
     let doc = w.h.doc(DOC).await;
     assert_eq!(doc["bindings"][1]["level"], "task-only");
     assert!(doc["bindings"][1]["level_reason"].is_string());
-    assert!(doc["bindings"][1].get("session").is_none());
+    assert_eq!(doc["bindings"][0]["layers"], versions());
+    for key in ["session", "layers"] {
+        assert!(doc["bindings"][1].get(key).is_none(), "{key}");
+    }
 
     // No result of the model: the binding stays unproven.
     let mut empty = wrote(H2);
@@ -1053,6 +1082,8 @@ async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes(
     assert_eq!(request["handoff"]["record"]["model"]["done"], "written");
     assert!(request["thread"].is_object());
     assert_eq!(request["binding"]["level"], "task-only");
+    // Its session is new, so it starts from the layers of `main`.
+    assert!(request.get("layers").is_none());
 
     w.assign("proven").await;
     let doc = w.until(DOC, |d| d["bindings"][0]["released"] == true).await;
@@ -1847,6 +1878,7 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
         .id("answer")
         .about(kit::About {
             ask: Some(sent.env.id.clone()),
+            head: Some(H1.into()),
             ..demo()
         });
     let place = tester
@@ -2054,7 +2086,7 @@ async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
         json!({"outcome":"clean","messages":[],
             "run":{"session":session,"result_ok":true}})
     };
-    w.roles.answers(talked("model-a-[desk-demo#12]"));
+    w.roles.answers(layered(talked("model-a-[desk-demo#12]")));
     let running = w.start().await;
     for id in ["open", "again"] {
         let place = w.h.send_task(id).await;
@@ -2074,8 +2106,11 @@ async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
     assert!(runs[0]["thread"].is_object());
     assert_eq!(runs[1]["topic"]["session"], "model-a-[desk-demo#12]");
     assert!(runs[1].get("thread").is_none());
+    assert!(runs[0].get("layers").is_none());
+    assert_eq!(runs[1]["layers"], versions());
     // A note that names no task has no topic and no binding.
     assert!(runs[2].get("topic").is_none());
+    assert!(runs[2].get("layers").is_none());
     assert!(runs[2]["binding"].get("number").is_none());
 
     let doc = w.h.doc(TOPIC).await;
@@ -2516,15 +2551,20 @@ async fn a_first_review_starts_a_new_session_with_the_thread() {
     let mut w = W::new().await;
     let running = w.start().await;
     w.bind("review", 1).await;
-    w.roles.answers(json!({"outcome":"clean","messages":[],
-        "run":{"session":"model-a-[review-demo#12]","result_ok":true}}));
+    w.roles
+        .answers(layered(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[review-demo#12]","result_ok":true}})));
     let round = |round: u64| json!({"text":"look","review":{"round":round}});
-    for (id, n) in [("one", 1), ("again", 1)] {
+    for (id, n) in [("one", 1), ("again", 1), ("two", 2)] {
         let place = w.note("review", id, "note.review", round(n)).await;
         w.h.ack(&place).await;
     }
     let runs = w.roles.runs();
     assert_eq!(runs[1]["binding"]["session"], "model-a-[review-demo#12]");
+    // The binding has the versions of the session before. The retry's session is
+    // new and starts from `main`; round two goes on with the session it has.
+    assert!(runs[1].get("layers").is_none());
+    assert_eq!(runs[2]["layers"], versions());
     // A retry of round one is given the thread and the notes before it, as
     // for a new session, which is what roles then prepares.
     assert!(runs[1]["thread"].is_object());
@@ -3328,6 +3368,7 @@ async fn writer_starts_and_ends_pair_as_the_coordinator_reads_them() {
     .unwrap();
     let about = kit::About {
         ask: Some("req-0104-7c1e".into()),
+        head: pass["body"]["head"].as_str().map(Into::into),
         ..demo()
     };
     let to = json!(worker("impl"));
@@ -4003,6 +4044,7 @@ async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
     .unwrap();
     let about = kit::About {
         ask: Some("req-0104-7c1e".into()),
+        head: pass["body"]["head"].as_str().map(Into::into),
         ..demo()
     };
     let to = json!(worker("impl"));
@@ -5178,4 +5220,100 @@ async fn a_stop_returns_every_held_note() {
         assert!(!events.contains(&Ev::Ack), "{place}: {events:?}");
     }
     assert!(w.roles.runs().is_empty());
+}
+
+/// A worker's unpublished end and round-end-done that an earlier bridge already published
+/// as v2 are not published a second time as v3 after a restart.
+#[tokio::test(start_paused = true)]
+async fn a_workers_v2_end_and_round_end_done_are_not_published_again_as_v3() {
+    for prior in [None, Some(2), Some(3)] {
+        let mut w = W::new().await;
+        let hub = w.h.p.connect(&w.h.p.identity("bridge"));
+        let id = format!("20261219T120000Z-{PLAYED_HOST}-impl-demo-12-1-1");
+        let seat = json!(worker("impl"));
+        let task = json!({"repo":"demo","issue":12});
+        let end = json!({"phase":"failed","id":id,"host":PLAYED_HOST,"seat":seat,
+            "role":"implementor","task":task,"binding":1,"family":"gpt","model":"model-a",
+            "runtime":"codex","account":"login","can_write":true,"start_head":H0,"end_head":H1,
+            "forge_has":false,"owed_host":PLAYED_HOST,"notes":[{"id":"work"}],
+            "started_at":"20261219T120000Z","ended_at":"20261219T120100Z","duration_ms":60000,
+            "outcome":"failed","ending":{"kind":"crashed","why":"push refused"}});
+        let done = json!({"phase":"round-end-done","id":id,"host":PLAYED_HOST,"seat":seat,
+            "task":task,"binding":1,"family":"gpt","end_head":H1,"forge_has":true,
+            "from_turn":"evt-end"});
+        let doc = json!({"seat":seat,"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+                "level":"task-only","proven":true,"step":"seeded"}],
+            "turns":[{"id":"evt-end","body":end,"model_ran":true,"published":false,
+                "owed":{"host":PLAYED_HOST,"committed":H1,
+                    "done":{"id":"evt-done","body":done,"published":false}}}]});
+        hub.doc_create(DOC, doc).await.unwrap();
+        if let Some(v) = prior {
+            for (event_id, body) in [("evt-end", &end), ("evt-done", &done)] {
+                let draft = Draft::new("evt.bridge.turn", body.clone())
+                    .v(v)
+                    .id(event_id);
+                hub.publish(draft).await.unwrap();
+            }
+        }
+        let running = w.start().await;
+        let published = |d: &Value| {
+            let t = &d["turns"][0];
+            t["published"] == true && t["owed"]["done"]["published"] == true
+        };
+        w.until(DOC, published).await;
+        running.stop().await.unwrap();
+
+        let running = w.start().await;
+        w.beats(1).await;
+        let events = w.h.events("evt.bridge.turn");
+        assert_eq!(events.len(), 2, "{prior:?}");
+        for event in &events {
+            assert_eq!(event.env.v, prior.unwrap_or(3), "{prior:?}");
+        }
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
+/// A `refused` ending from `roles` is published once as a v3 end with the provider's
+/// message and kept in the seat's record, including across a restart between deciding and
+/// publishing.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_refused_ending_is_published_once_as_v3_and_kept_in_the_seat_record() {
+    let why = "provider refused: content policy";
+    let ending = json!({"kind":"refused","why":why});
+    let mut w = W::new().await;
+    let failure = json!({"turn_id":"TURN_ID","why":why,"ending":ending});
+    let answer = json!({"outcome":"failed","messages":[],"failure":failure,
+        "round_end":{"head":"START_HEAD","branch":"task","pushed":true,"commits":[]}});
+    w.roles.answers(answer);
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    // The start goes out; the first publish of the end fails before the bridge stops.
+    w.h.p.hub.cut("evt.bridge.turn", 1);
+    let place = w.assign("refused").await;
+    let decided = |d: &Value| d.get("turn").is_none() && d["turns"][0]["published"] == false;
+    let doc = w.until(DOC, decided).await;
+    let row = doc["turns"][0].clone();
+    assert_eq!(row["body"]["ending"], ending);
+    assert_eq!(row["body"]["error"], why);
+    running.stop().await.unwrap();
+    assert!(w.turns("failed").is_empty());
+
+    let running = w.start().await;
+    w.h.ack(&place).await;
+    let doc = w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+    assert_eq!(doc["turns"][0]["body"]["ending"], ending);
+    assert_eq!(w.roles.runs().len(), 1);
+    let starts = w.turns("started");
+    let failed = w.turns("failed");
+    assert_eq!((starts.len(), failed.len()), (1, 1));
+    assert_eq!((starts[0].env.v, failed[0].env.v), (3, 3));
+    assert_eq!(failed[0].env.id, row["id"]);
+    assert_eq!(failed[0].body["ending"], ending);
+    assert_eq!(failed[0].body["error"], why);
+    running.stop().await.unwrap();
+    w.check();
 }

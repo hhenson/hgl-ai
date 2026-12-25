@@ -140,6 +140,12 @@ impl Hub for Lossy {
     async fn doc_watch(&self, name: &str) -> hub::Result<Revisions> {
         self.hub.doc_watch(name).await
     }
+    async fn stream_state(&self, of: &str) -> hub::Result<hub::StreamState> {
+        self.hub.stream_state(of).await
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> hub::Result<Revisions> {
+        self.hub.doc_watch_all(prefix).await
+    }
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }
@@ -242,7 +248,8 @@ async fn a_worker_runs_only_once_every_build_it_awaits_is_answered() {
 async fn an_ask_ends_with_its_admitted_answer_though_the_note_is_gone() {
     for displaced in [false, true] {
         let mut w = W::new().await;
-        w.roles.answers(quiet());
+        // A writer's turn with no round end would owe one, which runs alone after it.
+        w.roles.answers(wrote(H1));
         let running = w.start().await;
         w.bind("impl", 1).await;
         w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([build(ASK)]))

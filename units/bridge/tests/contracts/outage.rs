@@ -11,7 +11,7 @@ type At = Box<dyn FnMut(&str, &Value) -> bool + Send>;
 
 /// The bridge's connection, which goes away at a call and comes back when told.
 #[derive(Clone)]
-struct Away {
+pub(super) struct Away {
     hub: Arc<dyn Hub>,
     down: Arc<Mutex<Option<At>>>,
     /// Whether the hub does what the first call asks, and only its answer is lost.
@@ -19,20 +19,64 @@ struct Away {
     is_down: Arc<Mutex<bool>>,
     /// How many calls the hub did not answer.
     failed: Arc<watch::Sender<usize>>,
+    /// The lists of the build records that were begun, and how many of them may end.
+    lists: Arc<watch::Sender<(usize, usize)>>,
+    /// How many of them have ended.
+    listed: Arc<watch::Sender<usize>>,
+    /// The reads of a build record.
+    reads: Arc<Mutex<usize>>,
+    /// The kit's `up`: it goes through, is to be kept back, or is.
+    up: Arc<watch::Sender<Up>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Up {
+    Goes,
+    Stops,
+    Stopped,
 }
 
 impl Away {
-    fn new(h: &H, done: bool) -> Self {
+    pub(super) fn new(h: &H, done: bool) -> Self {
+        Self::over(h.p.connect(&h.p.identity("bridge")), done)
+    }
+    pub(super) fn over(hub: Arc<dyn Hub>, done: bool) -> Self {
         Self {
-            hub: h.p.connect(&h.p.identity("bridge")),
+            hub,
             down: Default::default(),
             done,
             is_down: Default::default(),
             failed: Arc::new(watch::Sender::new(0)),
+            lists: Arc::new(watch::Sender::new((0, usize::MAX))),
+            listed: Arc::new(watch::Sender::new(0)),
+            reads: Default::default(),
+            up: Arc::new(watch::Sender::new(Up::Goes)),
         }
     }
+    /// How often a build record was read since this was last asked.
+    pub(super) fn reads(&self) -> usize {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+    /// Each later list of the build records takes until it is let go.
+    pub(super) fn lists_slowly(&self) {
+        self.lists.send_replace((0, 0));
+        self.listed.send_replace(0);
+    }
+    /// Wait until `n` of those lists have ended, and the bridge has what they gave.
+    pub(super) async fn listed(&self, n: usize) {
+        let mut listed = self.listed.subscribe();
+        listed.wait_for(|ended| *ended >= n).await.unwrap();
+    }
+    /// Wait until `n` of those lists were begun.
+    pub(super) async fn lists(&self, n: usize) {
+        let mut lists = self.lists.subscribe();
+        lists.wait_for(|(begun, _)| *begun >= n).await.unwrap();
+    }
+    pub(super) fn let_go(&self, n: usize) {
+        self.lists.send_modify(|(_, ends)| *ends = n);
+    }
     /// Go away at the first call for which `at` holds.
-    fn at(&self, at: impl FnMut(&str, &Value) -> bool + Send + 'static) {
+    pub(super) fn at(&self, at: impl FnMut(&str, &Value) -> bool + Send + 'static) {
         *self.down.lock().unwrap() = Some(Box::new(at));
     }
     /// Go away at no later call.
@@ -47,12 +91,12 @@ impl Away {
     fn back(&self) {
         *self.is_down.lock().unwrap() = false;
     }
-    async fn fails(&self, calls: usize) {
+    pub(super) async fn fails(&self, calls: usize) {
         let mut failed = self.failed.subscribe();
         failed.wait_for(|n| *n >= calls).await.unwrap();
     }
     /// The hub stays away for `secs`: each try in that time fails.
-    async fn stays(&self, h: &H, secs: i64) {
+    pub(super) async fn stays(&self, h: &H, secs: i64) {
         self.fails(1).await;
         for _ in 0..secs / 2 {
             let failed = *self.failed.borrow();
@@ -139,6 +183,10 @@ impl Hub for Away {
     }
     async fn publish(&self, event: Draft) -> hub::Result<SendReceipt> {
         let (kind, body) = (event.kind.clone(), event.body.clone());
+        if kind == "evt.bridge.up" && *self.up.borrow() == Up::Stops {
+            self.up.send_replace(Up::Stopped);
+            std::future::pending::<()>().await;
+        }
         self.call(&kind, &body, self.hub.publish(event)).await
     }
     async fn send_note(&self, seat: &str, note: Draft) -> hub::Result<SendReceipt> {
@@ -170,10 +218,33 @@ impl Hub for Away {
     async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
         self.call(id, &Value::Null, self.hub.fetch(id)).await
     }
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> hub::Result<hub::NoteInbox> {
+        self.hub.note_inbox(durable, seat).await
+    }
+    async fn read_at(&self, place: &Place) -> hub::Result<Option<Message>> {
+        self.hub.read_at(place).await
+    }
+    async fn events_tail(&self) -> hub::Result<Place> {
+        self.hub.events_tail().await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> hub::Result<hub::EventStep> {
+        self.hub.event_next(filters, after, through).await
+    }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> hub::Result<()> {
+        self.hub.doc_delete(name, revision).await
+    }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get(&self, name: &str) -> hub::Result<Option<Doc>> {
+        if name.starts_with("doc.builder.build.") {
+            *self.reads.lock().unwrap() += 1;
+        }
         self.call(name, &Value::Null, self.hub.doc_get(name)).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> hub::Result<Option<Doc>> {
@@ -190,9 +261,26 @@ impl Hub for Away {
     async fn doc_watch(&self, name: &str) -> hub::Result<Revisions> {
         self.hub.doc_watch(name).await
     }
+    async fn stream_state(&self, of: &str) -> hub::Result<hub::StreamState> {
+        self.hub.stream_state(of).await
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> hub::Result<Revisions> {
+        self.hub.doc_watch_all(prefix).await
+    }
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
-        self.call(prefix, &Value::Null, self.hub.doc_keys(prefix))
-            .await
+        let builds = prefix == "doc.builder.build.";
+        if builds {
+            self.lists.send_modify(|(begun, _)| *begun += 1);
+            let mut lists = self.lists.subscribe();
+            let n = lists.borrow().0;
+            lists.wait_for(|(_, ends)| *ends >= n).await.unwrap();
+        }
+        let names = self.call(prefix, &Value::Null, self.hub.doc_keys(prefix));
+        let names = names.await;
+        if builds {
+            self.listed.send_modify(|ended| *ended += 1);
+        }
+        names
     }
 }
 
@@ -373,9 +461,38 @@ async fn a_stop_in_an_outage_ends_a_served_bridge() {
     hub.fails(1).await;
     stop.send(()).unwrap();
     tokio::select! {
-        ended = served => drop(ended.unwrap()),
+        // It was asked to stop, so this is no failure.
+        ended = served => ended.unwrap().unwrap(),
         () = hub.stays(&h, 50) => panic!("the stop waited for the hub"),
     }
+}
+
+/// The service still waits for the hub to take its `up`, and a stop drops that start. The
+/// seat loop would have had a turn by then.
+#[tokio::test(start_paused = true)]
+async fn no_seat_is_taken_before_the_service_is_up() {
+    let h = H::new(json!([])).await;
+    h.send("early").await;
+    let hub = Away::new(&h, false);
+    hub.up.send_replace(Up::Stops);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(Bridge::serve(
+        Arc::new(hub.clone()),
+        h.opts.clone(),
+        h.p.clock.now(),
+        None,
+        async { stopped.await.unwrap() },
+    ));
+    let mut up = hub.up.subscribe();
+    up.wait_for(|up| *up == Up::Stopped).await.unwrap();
+    // The logins are read beside the loop, so there was time for it too.
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.account").len() == 2)
+        .await;
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    assert!(h.p.hub.writes().iter().all(|w| w.name != SEAT));
+    assert!(h.events("evt.bridge.turn").is_empty());
 }
 
 /// The hub comes back with the seat at another host.

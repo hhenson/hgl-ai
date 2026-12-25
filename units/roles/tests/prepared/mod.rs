@@ -76,7 +76,7 @@ impl Shared {
 
 /// Wakes the listener at this address when it goes, also by a panic, so that nobody waits
 /// there for a role that nobody watches.
-struct Wake(SocketAddr);
+pub struct Wake(pub SocketAddr);
 
 impl Drop for Wake {
     fn drop(&mut self) {
@@ -111,19 +111,27 @@ pub fn refuse(p: &Value) -> Option<String> {
     Some(json!({ "refused": no }).to_string())
 }
 
-/// Answer the one request of a connection; none where the role has ended.
+/// Answer the next request but a read of the rules; none where the role has ended. The rules
+/// here place no layer.
 pub fn serve(
     listener: &TcpListener,
     reply: impl FnOnce(&Value) -> Option<String>,
 ) -> Option<Value> {
-    let (mut stream, _) = listener.accept().unwrap();
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).unwrap();
-    if line.is_empty() {
-        return None;
-    }
-    let request: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(request["token"], TOKEN);
+    let (mut stream, request) = loop {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        if line.is_empty() {
+            return None;
+        }
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["token"], TOKEN);
+        if request["read"] != json!({"doc":"doc.rules"}) {
+            break (stream, request);
+        }
+        let rules = json!({"ok":{"revision":7,"value":{"context":{}}}});
+        writeln!(stream, "{rules}").unwrap();
+    };
     let mut record = json!({"request":request,"reply":{"error":"none"}});
     let errors = check("cmd.bridge.prepared.v1", &record);
     assert!(errors.is_empty(), "{errors:?} {record}");

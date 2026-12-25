@@ -17,15 +17,18 @@ mod ask;
 mod busy;
 mod close;
 mod conflict;
+mod deputy;
 mod distil;
 mod ended;
 mod escalate;
+mod layers;
 mod lines;
 mod main_moved;
 mod overridden;
 mod pin;
 mod platform;
 mod prepared;
+mod record;
 mod relay;
 mod review;
 mod said;
@@ -160,7 +163,7 @@ tree)
     else
         exec tree/program "$@"
     fi ;;
-note|ask|roles|issue) exec roles "$@" ;;
+note|ask|roles|issue|record) exec roles "$@" ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {
@@ -215,6 +218,8 @@ esac"#
             asking: prepared::Shared::default(),
         };
         f.adaptor("exec run/program \"$@\"");
+        // Never the settings of the user who runs these tests, which name a real forge.
+        f.host_file("[roles]\n");
         f
     }
 
@@ -425,6 +430,26 @@ exec run/program "$@""#,
         find(&r, "evt.roles.done").unwrap()["body"]["text"],
         "first\nsecond\n"
     );
+}
+
+#[test]
+fn only_agy_gets_a_terminal_in_its_sandbox() {
+    for runtime in ["claude", "agy"] {
+        let f = Fixture::new();
+        let adaptor = f.root.join(format!("bin/seat-{runtime}"));
+        if runtime != "claude" {
+            fs::copy(f.root.join("bin/seat-claude"), adaptor).unwrap();
+        }
+        let mut req = assign();
+        req["binding"]["runtime"] = json!(runtime);
+        let r = f.turn(&req);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        let cap = f.cap.runs();
+        let args = cap[0]["args"].as_array().unwrap();
+        let own = args.iter().take_while(|a| **a != "--");
+        let asked = own.filter(|a| **a == "--terminal").count();
+        assert_eq!(asked, usize::from(runtime == "agy"), "{args:?}");
+    }
 }
 
 #[test]

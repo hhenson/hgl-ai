@@ -52,6 +52,15 @@ pub(super) fn file(name: &str) -> String {
     }
 }
 
+/// The name of the lock file that says which bridge of this host acts for the seat. A
+/// topic goes by its control seat's.
+pub(super) fn lock(seat: &Seat) -> Result<String> {
+    Ok(match seat {
+        Seat::Control { name } | Seat::Topic { name, .. } => name.clone(),
+        Seat::Worker { .. } => file(&key(seat)?),
+    })
+}
+
 /// A seat's document that cannot be read: the contract or this bridge's own reader
 /// refuses it. It holds that seat alone, and only the operator's way rewrites it.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,7 +125,7 @@ pub(super) fn check(bus: &Bus, name: &str, at: Option<Revision>, value: &Value) 
             completion::readable(bus, value)
         }
     };
-    let why = if bus.check("doc.bridge.seat.v2", value).is_err() {
+    let why = if bus.check("doc.bridge.seat.v3", value).is_err() {
         "it is not by its contract"
     } else if !parts(name).is_ok_and(|seat| value["seat"] == json!(seat)) {
         "it is of another seat"

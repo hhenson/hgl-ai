@@ -4,7 +4,7 @@ use crate::{
     Env,
     child::Stop,
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
-    issue::{REPO_ENV, TURN_ENV},
+    issue::{LAYERS_ENV, REPO_ENV, TURN_ENV},
     job::Job,
     limits::{Limits, TURN_GIB},
     note_send::TurnHandler,
@@ -147,22 +147,26 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
     if j.writes() {
         cmd.arg("--writable").arg(cwd);
     }
-    cmd.arg("--writable")
-        .arg(session)
-        .args([
-            "--",
-            &format!("seat-{}", b.runtime),
-            "run",
-            "--account",
-            &b.account,
-            "--serves",
-            &j.serves(),
-            "--binding",
-        ])
-        .arg(binding)
-        .arg("--cwd")
-        .arg(cwd)
-        .args(["--model", &b.model]);
+    cmd.arg("--writable").arg(session);
+    // Agy opens a pseudo-terminal for each command of its agent. Without this the
+    // sandbox on Linux refuses it, and the agent can read but not run anything.
+    if b.runtime == "agy" {
+        cmd.arg("--terminal");
+    }
+    cmd.args([
+        "--",
+        &format!("seat-{}", b.runtime),
+        "run",
+        "--account",
+        &b.account,
+        "--serves",
+        &j.serves(),
+        "--binding",
+    ])
+    .arg(binding)
+    .arg("--cwd")
+    .arg(cwd)
+    .args(["--model", &b.model]);
     if let Some(effort) = &b.effort {
         cmd.args(["--effort", effort]);
     }
@@ -576,13 +580,13 @@ pub async fn launch(
     if bridge.is_some() {
         cmd.env(RELAY_ENV, endpoint.address());
         // Where the run may propose an issue: a control seat only for a layer.
-        let repo = if j.control() {
-            j.layer.get().map(|place| place.repo.as_str())
-        } else {
-            Some(j.repo())
-        };
-        if let Some(repo) = repo {
-            cmd.env(TURN_ENV, &j.turn_id).env(REPO_ENV, repo);
+        if j.has_lines() {
+            if let Some(plan) = j.lines.get() {
+                cmd.env(TURN_ENV, &j.turn_id)
+                    .env(LAYERS_ENV, plan.env_json());
+            }
+        } else if !j.control() {
+            cmd.env(TURN_ENV, &j.turn_id).env(REPO_ENV, j.repo());
         }
     }
     // Nothing waits from here to the spawn. A later end stops the run.

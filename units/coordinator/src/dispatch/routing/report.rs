@@ -24,7 +24,7 @@ pub(in crate::dispatch) struct Report {
     to: Option<Seat>,
     reason: String,
     text: String,
-    /// Its decision is out. The live service has no note for it yet.
+    /// Its decision is out; its note was held before #3677.
     decided: bool,
     /// The worker had its one more turn at this head, so the owner decides and
     /// nobody is sent a note.
@@ -69,9 +69,17 @@ enum Halt {
         /// How often its request went out again before this turn.
         tries: usize,
     },
-    /// Its turn ended `prep-failed`, and does not go out again.
+    /// A reviewer's turn failed for the same reason again, and does not go out
+    /// again (#5302).
+    Repeated {
+        /// How many failed turns had this reason since the last clean turn.
+        times: usize,
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
+    /// Its turn ended `prep-failed` or `busy`, and does not go out again.
     Unprepared {
-        /// How many in a row.
+        /// How many: `prep-failed` in a row, `busy` since the last clean turn.
         times: usize,
         /// What the task waits for now, if this turn left anything open.
         next: Option<String>,
@@ -97,7 +105,7 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
     }
     let halt = match b["phase"].as_str()? {
         // It has no `idle`, which only a clean turn gets (#4419).
-        "ended" if failed::prep_failed(b) => Halt::Failed { tries: 0 },
+        "ended" if failed::not_run(b) => Halt::Failed { tries: 0 },
         "ended" => {
             let refused = b.get("idle")?["refused"].as_array();
             let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -119,7 +127,7 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
 }
 
 /// What a failed turn says of its failure.
-fn failure(b: &Value) -> Vec<(String, String)> {
+pub(super) fn failure(b: &Value) -> Vec<(String, String)> {
     let ending = &b["ending"];
     [
         ("error", &b["error"]),
@@ -204,7 +212,12 @@ impl Row {
 
     /// What starts the work again that this worker's last turn left. None if
     /// it left nothing: the Ready is in hand, or no review is owed.
-    async fn next_step(&self, hub: &dyn Hub, worker: &Worker, b: &Value) -> Result<Option<String>> {
+    pub(super) async fn next_step(
+        &self,
+        hub: &dyn Hub,
+        worker: &Worker,
+        b: &Value,
+    ) -> Result<Option<String>> {
         if crate::worker::review(&worker.role) {
             // An assign goes to the implementor alone.
             let order = self.owed_review(hub, worker, &b["notes"]).await?;
@@ -298,9 +311,28 @@ impl Halted {
                 ("turn-failed", what, failure(b))
             }
             Halt::Unprepared { times, next } => {
-                let mut what = format!("turn {turn} of {name} ended prep-failed");
-                if times > 1 {
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!("turn {turn} of {name} ended {outcome}");
+                if times > 1 && failed::busy(b) {
+                    what += &format!(", {times} times since its last clean turn");
+                } else if times > 1 {
                     what += &format!(", {times} in a row");
+                }
+                what += ": it is not run again";
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
+                }
+                ("turn-failed", what, failure(b))
+            }
+            Halt::Repeated { times, next } => {
+                let end = b["ending"]["kind"].as_str().filter(|s| !s.is_empty());
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!(
+                    "turn {turn} of {name} failed for the same reason ({times} times), \
+                     outcome {outcome}"
+                );
+                if let Some(end) = end {
+                    what += &format!(", ending {end}");
                 }
                 what += ": it is not run again";
                 if let Some(next) = next {
@@ -485,6 +517,8 @@ impl Handling<'_> {
             row.reports.retain(|r| {
                 !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
             });
+            row.drop_unserved_escalations(hub, trigger, &m.body["seat"])
+                .await?;
         }
         row.one_more.observe(&row.task, m);
         if !started {
@@ -520,13 +554,27 @@ impl Handling<'_> {
             }
             let last = row.failures.get(&worker.role);
             *tries = last.map_or(0, |f| f.tries);
-            if failed::prep_failed(&m.body) {
-                let times = last.map_or(0, |f| f.unprepared);
+            let repeated = last.and_then(|f| failed::repeated(f, &m.body));
+            let prep_again = failed::prep_failed(&m.body)
+                && last.is_some_and(|f| f.unprepared >= failed::UNPREPARED);
+            if failed::not_run(&m.body)
+                && (failed::busy(&m.body) || prep_again || repeated.is_none())
+            {
+                let times = last.map_or(0, |f| {
+                    if failed::busy(&m.body) {
+                        f.busy
+                    } else {
+                        f.unprepared
+                    }
+                });
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Unprepared { times, next };
             } else if failed::ended_on_purpose(&m.body) {
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Settled { next };
+            } else if let Some(times) = repeated {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Repeated { times, next };
             }
         }
         if let Halt::Idle { owed, .. } = &mut halt
@@ -599,7 +647,7 @@ impl Handling<'_> {
         while at < j.row.reports.len() {
             let report = &j.row.reports[at];
             let over = j.row.work.ended;
-            if report.held.is_some() && !over {
+            if (report.held.is_some() || (report.decided && !j.row.unjudged.is_empty())) && !over {
                 at += 1;
                 continue;
             }
@@ -611,7 +659,9 @@ impl Handling<'_> {
             }
             let body = json!({"text":report.text});
             let to = report.to.as_ref().filter(|_| !over);
-            if let Some(to) = to {
+            if let Some(to) = to
+                && control(&rules(hub).await?, "controller").as_ref() == Some(to)
+            {
                 match self.notes.escalation(body) {
                     Some(note) => {
                         let id = report.id();

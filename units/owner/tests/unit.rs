@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use chrono::Duration;
 use hgl_ai_kit::{
-    About, Answer, Clock as _, Draft, Handled, Hub, HubError, Level, Reply, Running, ScriptedClock,
-    Seat, State,
+    About, Answer, Clock as _, Draft, Handled, Hub, HubError, Level, Message, Place, Reply,
+    Running, ScriptedClock, Seat, State,
     hub::{memory::MemoryHub, nats::MAX_MESSAGE_BYTES, relay::RelayHub},
     testing::relay::PlayedRelay,
 };
@@ -34,6 +34,8 @@ mod rules;
 mod search;
 #[path = "support/since.rs"]
 mod since;
+#[path = "support/ways.rs"]
+mod ways;
 
 const Q: &str = "q-0123abcd";
 
@@ -470,6 +472,72 @@ async fn a_stopped_unit_goes_on_after_its_start() {
     }
 }
 
+/// The process ends right before or right after the event is published, and starts again once
+/// the hub no longer knows the event's id: one that is on the hub is not published again.
+#[tokio::test]
+async fn an_event_goes_out_once_also_after_a_day() {
+    let conversation = "c-1";
+    for (body, kind) in [
+        (accept(Q), "evt.owner.answer"),
+        (say(conversation, "And now?"), "evt.owner.said"),
+    ] {
+        for sent in [true, false] {
+            let fleet = Fleet::new().await;
+            let mut up = fleet.start().await;
+            fleet.question(&mut up).await;
+            let mut body = body.clone();
+            if body["id"] == conversation {
+                body["id"] = json!(fleet.said("r-0", start("The wording")).await);
+            }
+            let thread = body["id"].as_str().unwrap().to_owned();
+            // Every event is read. The service is stopped, so nothing goes on with the input
+            // before the next start.
+            fleet.check("h-1", "inputs").await;
+            up.stop().await.unwrap();
+            let tries = || {
+                let all = fleet.bus.sent_calls();
+                all.iter().filter(|(subject, _)| subject == kind).count()
+            };
+            let before = tries();
+            let record = format!("doc.owner.thread.{thread}");
+            // The record is written, then the event's place on it.
+            match sent {
+                true => fleet.bus.cut(&record, 1),
+                false => fleet.bus.cut(kind, 0),
+            }
+            let request = json!({ "env": { "id": "r-1", "kind": "req.owner.answer", "v": 1,
+                "time": "20261218T182000Z", "sender": "console" }, "body": body });
+            let place = Place::new("REQ", 1);
+            let request = Message::decode(request.to_string().as_bytes(), place).unwrap();
+            let limits = Live::default().refresh().limits();
+            let taken = store::take(fleet.owner().as_ref(), &request, &limits, None).await;
+            let stopped = matches!(taken, Ok(store::Outcome::Unfinished(_)));
+            assert!(stopped, "{kind} {sent}: {taken:?}");
+            assert_eq!(tries(), before + usize::from(sent), "{kind} {sent}");
+            assert_eq!(fleet.pending().await.len(), 1, "{kind} {sent}");
+
+            // Others go on meanwhile.
+            fleet
+                .seat_says(worker(), "q-4567cdef", "ask-2", ask())
+                .await;
+            fleet.clock.advance(Duration::hours(25));
+            let up = fleet.start().await;
+            assert!(fleet.pending().await.is_empty(), "{kind} {sent}");
+            // The hub in memory knows an id for ever, so the tries are counted.
+            assert_eq!(tries(), before + 1, "{kind} {sent}");
+            let own = fleet.bus.stored().into_iter().rfind(|m| m.subject == kind);
+            let place = own.unwrap().place.seq;
+            assert_eq!(fleet.thread(&thread).await["seq"], place, "{kind} {sent}");
+
+            // Asked again after its end, it does not go out again either.
+            fleet.owner_says("console", "r-1", body).await;
+            assert_eq!(tries(), before + 1, "{kind} {sent}");
+            assert!(fleet.pending().await.is_empty(), "{kind} {sent}");
+            up.stop().await.unwrap();
+        }
+    }
+}
+
 /// The note cannot be sent at once: the event is tried again until it is.
 #[tokio::test]
 async fn a_note_that_is_not_sent_is_tried_again() {
@@ -778,6 +846,101 @@ async fn a_note_has_its_place_and_the_model() {
             (&json!(thread), &model),
             "{message}"
         );
+    }
+}
+
+/// A choice that stays is the thread's for each later message that names none, until the next
+/// one that stays.
+#[tokio::test]
+async fn a_model_chosen_later_stays() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.give_deputy(None, &["quick", "deep", "long"]).await;
+    let stays = |mut body: Value, stays: bool| {
+        body["model_stays"] = json!(stays);
+        body
+    };
+    let c = fleet.said("r-1", chosen(start("A model"), "quick")).await;
+    let say = |text: &str| say(&c, text);
+    let says = async |id: &str, body: Value| {
+        let draft = Draft::new("req.owner.answer", body).v(2).id(id);
+        fleet.ask("console", draft).await
+    };
+    for (id, body, of_thread) in [
+        (
+            "r-2",
+            stays(chosen(say("From now on"), "deep"), true),
+            "deep",
+        ),
+        ("r-3", say("Which?"), "deep"),
+        (
+            "r-4",
+            stays(chosen(say("Only this"), "quick"), false),
+            "deep",
+        ),
+        ("r-5", chosen(say("This too"), "quick"), "deep"),
+        ("r-6", say("And now?"), "deep"),
+        ("r-7", stays(chosen(say("Another"), "long"), true), "long"),
+        ("r-8", say("At last?"), "long"),
+    ] {
+        let reply = says(id, body).await;
+        assert_eq!(reply.state, State::Done, "{id}: {reply:?}");
+        assert_eq!(fleet.thread(&c).await["model"], of_thread, "{id}");
+    }
+    // The same request again sets nothing back.
+    let again = stays(chosen(say("From now on"), "deep"), true);
+    let again = says("r-2", again).await;
+    assert_ne!(again.state, State::Refused);
+    let before = fleet.thread(&c).await;
+    assert_eq!(before["model"], "long");
+
+    let none = says("r-9", stays(say("No model"), true)).await;
+    assert!(refusal(&none).contains("`model_stays`"));
+    let unknown = stays(chosen(say("Not there"), "best"), true);
+    let unknown = says("r-10", unknown).await;
+    assert!(refusal(&unknown).contains("\"best\""));
+    assert_eq!(fleet.thread(&c).await, before);
+
+    let notes = fleet.notes(8).await;
+    for (message, model) in [
+        ("r-1", "quick"),
+        ("r-2", "deep"),
+        ("r-3", "deep"),
+        ("r-4", "quick"),
+        ("r-5", "quick"),
+        ("r-6", "deep"),
+        ("r-7", "long"),
+        ("r-8", "long"),
+    ] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.2["model"], model, "{message}");
+    }
+}
+
+/// In v1 `model_stays` is a field that nobody knows, whatever is in it.
+#[tokio::test]
+async fn a_model_does_not_stay_by_v1() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.give_deputy(None, &["quick", "deep"]).await;
+    let c = fleet.said("r-1", chosen(start("A model"), "quick")).await;
+    for (id, model, stays) in [
+        ("r-2", Some("deep"), json!(true)),
+        ("r-3", Some("deep"), json!("thread")),
+        ("r-4", None, json!(true)),
+    ] {
+        let mut body = say(&c, "By v1");
+        if let Some(model) = model {
+            body["model"] = json!(model);
+        }
+        body["model_stays"] = stays;
+        fleet.said(id, body).await;
+        assert_eq!(fleet.thread(&c).await["model"], "quick", "{id}");
+    }
+    let notes = fleet.notes(4).await;
+    for (message, model) in [("r-2", "deep"), ("r-3", "deep"), ("r-4", "quick")] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.2["model"], model, "{message}");
     }
 }
 
@@ -1166,7 +1329,12 @@ async fn the_operator_closes_a_thread() {
         fleet.texts(Q).await,
         ["closed by the operator: asked again"]
     );
-    assert!(fleet.sent("note.").is_empty());
+    let notes = fleet.sent("note.");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].1["kind"], "note.answer");
+    assert_eq!(notes[0].2["closed"], true);
+    assert!(notes[0].2["by"].is_null());
+    assert!(fleet.events().is_empty());
 }
 
 #[tokio::test]

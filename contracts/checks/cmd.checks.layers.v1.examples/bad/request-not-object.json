@@ -1,0 +1,8 @@
+{
+  "args": [
+    "layers",
+    "context/core.md"
+  ],
+  "request": "tree",
+  "exit": 1
+}

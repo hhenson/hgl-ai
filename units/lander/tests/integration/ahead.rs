@@ -1,6 +1,6 @@
 //! The gates of several asks at once, and one that counts on a later `main`
 //! (hgl-ai#4751), from real Git against played peers.
-use super::matrix::{rig, rig_with};
+use super::matrix::rig_with;
 use super::repository::with_text;
 use super::*;
 
@@ -10,7 +10,7 @@ mod stack;
 /// matter here, so the settings waive it.
 fn units() -> String {
     let row = |unit| format!("[github.gate.demo.units.{unit}]\nverdicts=['linux-x86_64']\n");
-    let rows = ["builder", "checks", "demo", "install", "next"]
+    let rows = ["builder", "checks", "demo", "install", "next", "rules"]
         .map(row)
         .concat();
     format!("tiers.2.review_receipt=false\n{rows}")
@@ -97,7 +97,8 @@ async fn set_up(
 /// Three pull requests from 34 on that write these files, each asked for, and the
 /// lander with this figure.
 pub(super) async fn asked(work: Work, files: [&str; 3], gates: u32) -> Result<Run> {
-    let set = set_up(rig(&files[..1]).await?, work, gates).await?;
+    let rig = rig_with(&CHECKS, &[(files[0], "2\n")]).await?;
+    let set = set_up(rig, work, gates).await?;
     asked_of(set, &files, "").await
 }
 
@@ -155,6 +156,19 @@ pub(super) const THREE: [&str; 3] = [
     "units/builder/src/a",
 ];
 
+/// The last is independent of neither: the checks are an input of each gate.
+const CHECKED: [&str; 3] = [THREE[0], THREE[1], "units/checks/src/a"];
+
+/// The unit `checks` on `main`.
+const CHECKS: [(&str, &str); 3] = [
+    (
+        "units/checks/unit.toml",
+        "name='checks'\nplatforms=['linux-x86_64']\n",
+    ),
+    ("units/checks/recipe.toml", TESTS),
+    ("units/checks/tests.toml", TESTS),
+];
+
 /// The pull request and the main of each gate, in the order asked for. A request that
 /// is sent again under its own ID is the same gate.
 fn gates(hub: &MemoryHub) -> Vec<(u64, String)> {
@@ -174,6 +188,13 @@ fn landings(hub: &MemoryHub) -> Vec<u64> {
     events.iter().map(pr).collect()
 }
 
+/// Independent ones land as their passes come in.
+fn landed_set(hub: &MemoryHub) -> Vec<u64> {
+    let mut all = landings(hub);
+    all.sort();
+    all
+}
+
 fn told(hub: &MemoryHub, pr: u64) -> Vec<Message> {
     let mut all = stated(hub, STATUS);
     all.retain(|m| m.body["pr"] == pr);
@@ -187,7 +208,7 @@ async fn three_asks_of_three_units_land_with_gates_that_overlap() -> Result<()> 
     run.until_or_refused(landed).await?;
     let (fleet, hub) = (&run.fleet, &run.hub);
     assert!(stated(hub, REFUSED).is_empty());
-    assert_eq!(landings(hub), [34, 35, 36]);
+    assert_eq!(landed_set(hub), [34, 35, 36]);
     // One for each, on the main from before the first landing.
     let first = &fleet.rig.staged.main;
     assert_eq!(gates(hub), [34, 35, 36].map(|pr| (pr, first.clone())));
@@ -291,6 +312,16 @@ async fn finish_as(run: &Run, unit: &str, work: Work, tree: Option<String>) -> R
     answer_gate(builder.as_ref(), tester.as_ref(), work, &m, id, &tree).await
 }
 
+/// The builder and the tester end the newest gate of this pull request.
+async fn end(run: &Run, pr: u64, work: Work) -> Result<()> {
+    let all = stated(&run.hub, GATE);
+    let m = all.iter().rfind(|m| m.body["issue"] == pr).unwrap();
+    let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+    let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
+    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+    answer_gate(builder.as_ref(), tester.as_ref(), work, m, id, &tree).await
+}
+
 /// Line 5 says that the gate of this pull request is under way, on this `main`.
 fn under_way(hub: &MemoryHub, pr: u64, main: &str) -> bool {
     let asked = |m: &Message| m.body["main"] == json!(main) && row(m, 5).1.contains(" asked");
@@ -370,28 +401,189 @@ fn behind(hub: &MemoryHub, pr: u64, first: u64) -> bool {
     told(hub, pr).iter().any(waits)
 }
 
-/// The gates of the second and the third are in before that of the first.
+/// The gates of the second and the third are in before that of the first, whose own is not
+/// asked for again.
 #[tokio::test]
-async fn a_gate_that_is_in_first_does_not_land_first() -> Result<()> {
+async fn independent_units_pass_one_whose_gate_is_under_way() -> Result<()> {
     let run = asked(Work::Slow("demo"), THREE, 6).await?;
-    run.until(|hub| !landings(hub).is_empty() || behind(hub, 35, 34) && behind(hub, 36, 34))
+    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landed_set(&run.hub), [35, 36]);
+    let main = run.fleet.on(MAIN).await?;
+    run.until_or_refused(|hub| under_way(hub, 34, &main))
         .await?;
-    assert!(landings(&run.hub).is_empty());
     finish(&run, "demo", Work::Pass).await?;
     run.until_or_refused(|hub| landings(hub).len() == 3).await?;
-    assert_eq!(landings(&run.hub), [34, 35, 36]);
+    assert_eq!(landings(&run.hub)[2], 34);
     let first = &run.fleet.rig.staged.main;
     assert_eq!(gates(&run.hub), [34, 35, 36].map(|pr| (pr, first.clone())));
     run.running.stop().await?;
     Ok(())
 }
 
-/// The builder never takes the gate of the first, so that is not under way.
+/// The second is of the unit of the first, and the third an input of its gate.
+#[tokio::test]
+async fn a_change_that_is_not_independent_does_not_pass_a_gate_under_way() -> Result<()> {
+    let files = [THREE[0], "units/demo/src/b", CHECKED[2]];
+    let run = asked(Work::Slow("demo"), files, 6).await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    end(&run, 35, Work::Pass).await?;
+    run.until(|hub| !landings(hub).is_empty() || behind(hub, 35, 34) && behind(hub, 36, 34))
+        .await?;
+    assert!(landings(&run.hub).is_empty());
+    end(&run, 34, Work::Pass).await?;
+    // The landing made the pass of the second void.
+    run.until_or_refused(|hub| gates(hub).len() == 4).await?;
+    end(&run, 35, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+    assert_eq!(landings(&run.hub), [34, 35, 36]);
+    let asked: Vec<_> = gates(&run.hub).into_iter().map(|gate| gate.0).collect();
+    assert_eq!(asked, [34, 35, 36, 35]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The third is independent of the first, but not of the second, which has its pass and
+/// waits for the first.
+#[tokio::test]
+async fn one_that_waits_with_its_pass_is_not_passed_over_either() -> Result<()> {
+    let files = [CHECKED[0], CHECKED[2], CHECKED[1]];
+    let run = asked(Work::Slow("demo"), files, 6).await?;
+    run.until(|hub| !landings(hub).is_empty() || behind(hub, 35, 34) && behind(hub, 36, 35))
+        .await?;
+    assert!(landings(&run.hub).is_empty());
+    finish(&run, "demo", Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+    assert_eq!(landings(&run.hub), [34, 35, 36]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The second has no `tests.toml`, so no gate of it can be planned. The third is an input of
+/// its gate, and independent of the first.
+#[tokio::test]
+async fn one_whose_gate_cannot_be_planned_holds_up_none_behind_a_gate_under_way() -> Result<()> {
+    let files = [
+        "units/demo/src/a",
+        "units/install/src/a",
+        "units/rules/src/a",
+    ];
+    let rules = [
+        (
+            "units/rules/unit.toml",
+            "name='rules'\nplatforms=['linux-x86_64']\n",
+        ),
+        ("units/rules/recipe.toml", TESTS),
+        ("units/rules/tests.toml", TESTS),
+    ];
+    let rig = rig_with(&rules, &[(files[0], "2\n")]).await?;
+    let set = set_up(rig, Work::Slow("demo"), 6).await?;
+    let run = asked_of(set, &files, "").await?;
+    run.until_or_refused(|hub| !landings(hub).is_empty())
+        .await?;
+    assert_eq!(landings(&run.hub), [36]);
+    let waits = told(&run.hub, 35).pop().unwrap();
+    assert_eq!(
+        row(&waits, 5),
+        ("missing", "missing tests.toml in the merge")
+    );
+    for item in [1, 2, 3, 4, 6, 7] {
+        assert_eq!(row(&waits, item).0, "holds", "{}", waits.body);
+    }
+    // The first was under way all the time, and lands by the same gate.
+    finish(&run, "demo", Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [36, 34]);
+    let first = &run.fleet.rig.staged.main;
+    assert_eq!(gates(&run.hub), [34, 36].map(|pr| (pr, first.clone())));
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The builder never takes the gate of the first, so that is not under way. It does not keep
+/// the only place either.
 #[tokio::test]
 async fn a_gate_that_no_builder_takes_holds_up_no_landing() -> Result<()> {
-    let run = asked(Work::Late("demo"), THREE, 6).await?;
-    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
-    assert_eq!(landings(&run.hub), [35, 36]);
+    for figure in [6, 1] {
+        let run = asked(Work::Late("demo"), THREE, figure).await?;
+        run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+        assert_eq!(landed_set(&run.hub), [35, 36], "{figure}");
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The first has a gate on two platforms. The one is never taken, and the request for the
+/// other is taken when it is sent again, before the first is due. Once that has passed, what
+/// is left is not under way. The clock stands still, so it is not asked for again either.
+#[tokio::test]
+async fn a_gate_that_is_taken_in_part_does_not_keep_the_only_place() -> Result<()> {
+    let run = asked(Work::LateAndLost("demo"), THREE, 1).await?;
+    let (one, both) = ("['linux-x86_64']", "['macos-arm64','linux-x86_64']");
+    let demo = |on: &str| format!("units.demo]\nverdicts={on}\n");
+    let rows = units().replace(&demo(one), &demo(both));
+    assert_ne!(rows, units());
+    Fleet::rows(run.fleet.dir.path(), &rows)?;
+    let main = run.fleet.rig.staged.main.clone();
+    let act = async {
+        run.hub.until(|hub| gates(hub).len() == 2).await;
+        let news = threads(&run.fleet.facts().await?, "news", 0);
+        run.fleet.publish(&[news]).await?;
+        run.hub.until(|hub| under_way(hub, 34, &main)).await;
+        end(&run, 34, Work::Pass).await?;
+        run.hub.until(|hub| landings(hub).len() == 2).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(landed_set(&run.hub), [35, 36]);
+    let of_first = gates(&run.hub).iter().filter(|(pr, _)| *pr == 34).count();
+    assert_eq!(of_first, 2);
+    let waits = told(&run.hub, 34).pop().unwrap();
+    assert!(row(&waits, 5).1.contains("macos-arm64: no build yet"));
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// Both have their pass. The forge does not read the risk of the first again at its first
+/// attempt, and the mark is not used up by that.
+#[tokio::test]
+async fn one_whose_attempt_stops_before_the_push_is_not_passed_over() -> Result<()> {
+    let files = [THREE[0], "units/demo/src/b", THREE[1]];
+    let run = asked(Work::Slow("demo"), files, 6).await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    end(&run, 35, Work::Pass).await?;
+    run.until_or_refused(|hub| behind(hub, 35, 34)).await?;
+    // The reply does not name the pull request, and the result right before it does.
+    let refuses = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (now, mut before) = (refuses.clone(), false);
+    run.fleet.adaptor.on_result(move |doc| {
+        let first = doc["pr"] == 34 && doc["read"]["refresh"]["asks"].is_array();
+        now.store(first && !before, std::sync::atomic::Ordering::Relaxed);
+        before |= first;
+    });
+    run.fleet.adaptor.on_reply(move |reply| {
+        if refuses.load(std::sync::atomic::Ordering::Relaxed) {
+            *reply = Some(Reply::refused("busy"));
+        }
+    });
+    end(&run, 34, Work::Pass).await?;
+    let of_demo = |hub: &MemoryHub| {
+        let mut all = landings(hub);
+        all.retain(|pr| *pr != 36);
+        all
+    };
+    run.until_or_refused(|hub| !of_demo(hub).is_empty()).await?;
+    assert_eq!(of_demo(&run.hub), [34]);
+    let missed = |m: &Message| row(m, 1).1.contains("refused to refresh the risk: busy");
+    assert!(told(&run.hub, 34).iter().any(missed));
+    // The landing made the pass of the second void, as ever.
+    run.until_or_refused(|hub| gates(hub).len() == 4).await?;
+    end(&run, 35, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+    assert_eq!(of_demo(&run.hub), [34, 35]);
     run.running.stop().await?;
     Ok(())
 }
@@ -400,23 +592,23 @@ async fn a_gate_that_no_builder_takes_holds_up_no_landing() -> Result<()> {
 #[tokio::test]
 async fn a_gate_whose_reply_was_lost_keeps_its_place() -> Result<()> {
     for built in [false, true] {
-        let run = asked(Work::Lost("demo", built), THREE, 6).await?;
-        run.until(|hub| !landings(hub).is_empty() || behind(hub, 35, 34) && behind(hub, 36, 34))
+        let run = asked(Work::Lost("demo", built), CHECKED, 6).await?;
+        run.until(|hub| landings(hub).len() > 1 || landings(hub) == [35] && behind(hub, 36, 34))
             .await?;
-        assert!(landings(&run.hub).is_empty(), "built: {built}");
+        assert_eq!(landings(&run.hub), [35], "built: {built}");
         finish(&run, "demo", Work::Pass).await?;
         run.until_or_refused(|hub| landings(hub).len() == 3).await?;
-        assert_eq!(landings(&run.hub), [34, 35, 36], "built: {built}");
+        assert_eq!(landings(&run.hub), [35, 34, 36], "built: {built}");
         run.running.stop().await?;
     }
     Ok(())
 }
 
-/// The first, which no builder takes, has the only place left. The gate of the second
-/// runs since before that.
+/// The first, which no builder takes, is asked for again and has no place. The gate of the
+/// second runs since before the figure fell, and has the only one.
 #[tokio::test]
 async fn a_running_gate_keeps_its_place_when_the_figure_falls() -> Result<()> {
-    let run = asked(Work::LateAndSlow("demo", "next"), THREE, 3).await?;
+    let run = asked(Work::LateAndSlow("demo", "next"), CHECKED, 3).await?;
     let of_first = |hub: &MemoryHub| gates(hub).iter().filter(|(pr, _)| *pr == 34).count();
     let lowered = std::cell::Cell::new(None);
     // The loops go on over the change. A round looks at every ask before it sends, so
@@ -449,7 +641,7 @@ async fn a_pass_counts_that_comes_after_another_unit_landed() -> Result<()> {
         }
         finish(&run, "builder", Work::Pass).await?;
         run.until_or_refused(|hub| landings(hub).len() == 3).await?;
-        assert_eq!(landings(&run.hub), [34, 35, 36]);
+        assert_eq!(landed_set(&run.hub), [34, 35, 36]);
         let first = &run.fleet.rig.staged.main;
         assert_eq!(gates(&run.hub), [34, 35, 36].map(|pr| (pr, first.clone())));
         run.running.stop().await?;
@@ -470,7 +662,7 @@ async fn a_restart_between_the_gates_repeats_none() -> Result<()> {
         .await?;
     let first = &run.fleet.rig.staged.main;
     assert_eq!(gates(&run.hub), [34, 35, 36].map(|pr| (pr, first.clone())));
-    assert_eq!(landings(&run.hub), [34, 35]);
+    assert_eq!(landed_set(&run.hub), [34, 35]);
     run.running.stop().await?;
     Ok(())
 }
@@ -498,7 +690,7 @@ async fn the_figure_says_how_many_gates_there_are_at_once() -> Result<()> {
 /// Each has its gate at once. The landing of one asks for that of the other again.
 #[tokio::test]
 async fn two_asks_of_one_unit_land_with_one_gate_more() -> Result<()> {
-    let files = ["units/demo/src/a", "units/demo/src/b", "units/next/src/a"];
+    let files = [THREE[0], "units/demo/src/b", CHECKED[2]];
     let run = asked(Work::Together(3), files, 6).await?;
     run.until_or_refused(|hub| landings(hub).len() == 3).await?;
     assert_eq!(landings(&run.hub), [34, 35, 36]);

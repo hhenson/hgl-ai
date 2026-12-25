@@ -15,14 +15,14 @@ use std::{
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Check, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
-    SendReceipt, Time, hub,
+    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, HubError, Message, Place,
+    Revision, Seat, SendReceipt, Time, hub,
 };
 use serde_json::{Value, json};
 
 use crate::{
     acts::Acts,
-    model::{Thread, check_id, derived, message_id},
+    model::{Thread, check_id, day_title, derived, message_id},
     schema,
     settings::Live,
     store::{self, Error},
@@ -185,13 +185,17 @@ impl Index {
             let Some(id) = self.held().touched.pop_first() else {
                 return Ok(());
             };
-            let read = store::show_full(hub, &id).await;
+            let read = store::show_checked(hub, &id).await;
             let mut held = self.held();
             held.unread.remove(&id);
             held.version += 1;
             let version = held.version;
             match read {
-                Ok(Some(t)) => {
+                Ok(Some((t, flaw))) => {
+                    // It is searched all the same.
+                    if let Some(why) = flaw {
+                        held.unread.insert(id.clone(), why);
+                    }
                     let before = held.threads.remove(&id);
                     held.threads.insert(id, Entry::new(t, version, before));
                 }
@@ -201,6 +205,11 @@ impl Index {
                 Err(Error::Hub(HubError::Invalid(why))) => {
                     tracing::warn!(thread = id, %why, "a thread is not searched");
                     held.threads.remove(&id);
+                    held.unread.insert(id, why);
+                }
+                Err(Error::Refused(_)) => {
+                    held.threads.remove(&id);
+                    let why = store::no_key(&id);
                     held.unread.insert(id, why);
                 }
                 Err(e) => {
@@ -307,7 +316,9 @@ impl Index {
             held.days.len()
         );
         let mut wrong = Vec::new();
-        if let Some((name, why)) = held.unread.first_key_value() {
+        // A thread before a day: it stops the landings.
+        let first = held.unread.iter();
+        if let Some((name, why)) = first.min_by_key(|(name, _)| day_title(name).is_some()) {
             let n = held.unread.len();
             wrong.push(format!("{n} cannot be read, first {name}: {why}"));
         }
@@ -318,8 +329,8 @@ impl Index {
             true => Check::ok("texts", said),
             false => {
                 said.push_str(&format!("; {}", wrong.join("; ")));
-                let fix = "the days come back by themselves; the unit that writes a document \
-                           corrects it";
+                let fix = "the days come back by themselves, and unit state corrects one; for a \
+                           thread the detail says what to do";
                 Check::warn("texts", said, fix)
             }
         };
@@ -402,6 +413,19 @@ impl Hub for Noted<'_> {
 
     async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
         self.hub.fetch(id).await
+    }
+
+    async fn events_tail(&self) -> hub::Result<Place> {
+        self.hub.events_tail().await
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> hub::Result<EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {

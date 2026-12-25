@@ -22,7 +22,7 @@ fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-use crate::place::{Place, User, build_id, invalid, parse, real_dir};
+use crate::place::{Place, User, build_id, invalid, parse, real_dir, turn_id};
 use crate::submodule::Fill;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +37,11 @@ struct Merge {
     head: String,
     base: String,
 }
+/// The recovery form: the turn of the same seat whose round end is owed.
+#[derive(Deserialize)]
+struct Recover {
+    turn: String,
+}
 #[derive(Deserialize)]
 struct Ask {
     user: Value,
@@ -48,9 +53,21 @@ struct Ask {
     purpose: Option<String>,
     from_build: Option<String>,
     life: Option<u64>,
+    recover: Option<Recover>,
 }
 
 impl Ask {
+    /// The one other user whose claim `user` replaces.
+    fn owed(&self, user: &User) -> Option<User> {
+        match (&self.recover, user) {
+            (Some(Recover { turn }), User::Turn { seat, .. }) => Some(User::Turn {
+                seat: seat.clone(),
+                turn: turn.clone(),
+            }),
+            _ => None,
+        }
+    }
+
     fn validate(&self, request: &Value, user: &User, copy: bool) -> Result<Option<Delivery>> {
         // Optional fields stay in the transcript even on paths that do not
         // use them to select a checkout. Validate before taking a claim.
@@ -62,9 +79,17 @@ impl Ask {
         if let Some(repo) = request.get("repo") {
             check_task_repo(repo.as_str().ok_or_else(|| invalid("invalid repo"))?)?;
         }
-        if ["at", "merge", "task", "create", "from_build", "life"]
-            .iter()
-            .any(|k| request.get(k).is_some_and(Value::is_null))
+        if [
+            "at",
+            "merge",
+            "task",
+            "create",
+            "from_build",
+            "life",
+            "recover",
+        ]
+        .iter()
+        .any(|k| request.get(k).is_some_and(Value::is_null))
         {
             return Err(invalid("null tree request field"));
         }
@@ -84,6 +109,14 @@ impl Ask {
         }
         if self.life.is_some() && (self.life == Some(0) || self.task.is_none()) {
             return Err(invalid("invalid life"));
+        }
+        if let Some(Recover { turn }) = &self.recover
+            && (copy
+                || self.create.is_none()
+                || !matches!(user, User::Turn { .. })
+                || !turn_id(turn))
+        {
+            return Err(invalid("invalid recover"));
         }
         if let Some(id) = &self.from_build
             && !build_id(id)
@@ -210,13 +243,20 @@ impl Trees {
             let _guard = self.lock_clone(&p.repo)?;
             self.finish_place(p)?;
         }
+        // Whose claim may stand there: the user's own, or that of the turn it recovers. That
+        // one stays until the new claim replaces it, so a recovery that fails can be retried.
+        let owed = ask.owed(user);
+        let holder = match &owed {
+            Some(owed) if p.owner()?.as_ref() == Some(owed) => owed,
+            _ => user,
+        };
         if p.task.is_some() {
-            self.admit(p, ask.life, user)?;
+            self.admit(p, ask.life, holder)?;
         } else {
             // Clears a stale journal of the main tree.
             p.removed()?;
         }
-        p.check_user(Some(user))?;
+        p.check_user(Some(holder))?;
         let dir = &p.dir;
         let exists = real_dir(dir)?;
         if exists {
@@ -258,17 +298,29 @@ impl Trees {
                 if non_turn && reused {
                     self.check_worker_input(p, &p.file(task)?)?;
                 }
-                let made = self.worker(p, task, &ask, request, delivery)?;
-                // Only a turn can repair what it finds.
-                self.fill_place(p, if non_turn { Fill::Copy } else { Fill::Worker })?;
-                result["reused"] = made.reused.into();
-                if non_turn {
-                    self.check_worker_input(p, &made.file)?;
+                let recovers = ask.recover.is_some() && reused && !p.file(task)?.review;
+                match self.worker(p, task, &ask, request, delivery) {
+                    Err(TreeError::RefreshBlocked { why, files, .. }) if recovers => {
+                        // Its submodules stay as they are too.
+                        let _guard = self.lock_clone(&p.repo)?;
+                        self.guard_place(p)?;
+                        result["refresh"] = json!({"blocked":why,"files":files});
+                        p.file(task)?
+                    }
+                    made => {
+                        let made = made?;
+                        // Only a turn can repair what it finds.
+                        self.fill_place(p, if non_turn { Fill::Copy } else { Fill::Worker })?;
+                        result["reused"] = made.reused.into();
+                        if non_turn {
+                            self.check_worker_input(p, &made.file)?;
+                        }
+                        if let Some(head) = made.pushed_pr_head {
+                            result["pushed_pr_head"] = head.into()
+                        }
+                        made.file
+                    }
                 }
-                if let Some(head) = made.pushed_pr_head {
-                    result["pushed_pr_head"] = head.into()
-                }
-                made.file
             } else {
                 let file = self.checkout(p, task, &ask, reused)?;
                 let gate = p.suffix == Some("gate");
@@ -276,6 +328,10 @@ impl Trees {
                 file
             };
             result["file"] = json!(file);
+            let saved = p.earlier_saved()?;
+            if !saved.is_empty() {
+                result["saved"] = json!(saved);
+            }
         } else {
             self.main_tree(p, ask.at.as_deref(), reused)?;
             self.fill_place(p, Fill::Copy)?;
@@ -288,10 +344,16 @@ impl Trees {
     /// next `make` or `copy`, which finds the tree recorded.
     fn fill_place(&self, place: &Place, how: Fill) -> Result<()> {
         let _guard = self.lock_clone(&place.repo)?;
+        self.guard_place(place)?;
+        self.fill_submodules(&place.dir.join("src"), how)
+    }
+
+    /// What each user's checkout needs, also one that is left as it is. Requires the clone
+    /// lock.
+    fn guard_place(&self, place: &Place) -> Result<()> {
         self.verify_checkout(&place.dir, &place.repo)?;
         let src = place.dir.join("src");
-        self.guard_stash(&self.layout.clone_dir(&place.repo)?, &src)?;
-        self.fill_submodules(&src, how)
+        self.guard_stash(&self.layout.clone_dir(&place.repo)?, &src)
     }
 
     /// Before anything moves the checkout: its paths are still those of the stopped fill.
@@ -516,6 +578,12 @@ impl Trees {
                 && matches!(what, Create::Implement { .. })
                 && f.branch.as_deref() != Some(&branch)
             {
+                if ask.recover.is_some() {
+                    return Err(TreeError::refresh_blocked(format!(
+                        "requested branch {} is not the tree's own",
+                        refresh_label(&branch)
+                    )));
+                }
                 return Err(TreeError::BranchBlocked(format!(
                     "requested branch differs from the working tree: where the checkout is \
                          on it, `hgl-ai bridge override tree set-branch {} {} --reason TEXT` \
@@ -534,16 +602,25 @@ impl Trees {
         )?;
         if made.reused
             && matches!(what, Create::Implement { .. })
-            && let Refresh::Blocked { why, .. } = self.refresh_branch(&made.dir, &made.file)?
+            && let Refresh::Blocked {
+                why,
+                files,
+                omitted_files,
+            } = self.refresh_branch(&made.dir, &made.file)?
         {
-            if why.starts_with("HEAD is on branch") {
+            // A turn that recovers gets the tree, and its reason names no override.
+            if ask.recover.is_none() && why.starts_with("HEAD is on branch") {
                 return Err(TreeError::BranchBlocked(format!(
                     "{why}: `hgl-ai bridge override tree set-branch {} BRANCH --reason TEXT` \
                      makes a pushed branch the tree's own",
                     p.key
                 )));
             }
-            return Err(TreeError::BranchBlocked(why));
+            return Err(TreeError::RefreshBlocked {
+                why,
+                files,
+                omitted_files,
+            });
         }
         Ok(made)
     }
@@ -579,11 +656,8 @@ impl Trees {
     pub(crate) fn clean_head(&self, dir: &Path, repo: &str) -> Result<String> {
         self.verify_checkout(dir, repo)?;
         let src = dir.join("src");
-        let head = self
-            .head_and_state(&src)
-            .map_err(TreeError::BranchBlocked)?;
-        self.checkout_is_clean(&src, &head)
-            .map_err(TreeError::BranchBlocked)?;
+        let head = self.head_and_state(&src)?;
+        self.checkout_is_clean(&src, &head)?;
         Ok(head)
     }
     pub(crate) fn safe_to_move(

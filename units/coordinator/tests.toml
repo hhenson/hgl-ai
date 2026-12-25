@@ -15,7 +15,11 @@ name = "contracts"
 run = "cd units/coordinator && tests/contracts"
 parser = "cargo"
 needs = ["step:unit"]
-time = "10m"
+# With the 2 jobs that a busy host gives, 629 of the 708 tests took 10 minutes and 1136 s
+# of CPU (hgl-ai#5096). The peak was 187 MiB.
+memory_per_job_mib = 128
+min_jobs = 8
+time = "20m"
 
 [[step]]
 name = "integration"

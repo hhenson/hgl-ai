@@ -82,6 +82,27 @@ async fn a_follower_runs_when_its_leader_did_not_judge() {
     );
     assert_eq!(h.doc_get(CLAIM).await.unwrap().unwrap().value["id"], SECOND);
 }
+/// hgl-ai#4996: a leader whose inputs changed is queued again, and leads this work no more.
+#[tokio::test(start_paused = true)]
+async fn a_follower_leads_once_its_leader_is_queued_again() {
+    let (_, h) = hub();
+    let claim = h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+    let rev = h
+        .doc_create(&key(FIRST), record(FIRST, "running"))
+        .await
+        .unwrap();
+    let follower = record(SECOND, "running");
+    let cancel = Cancel::default();
+    let waiting = admit_work(h.as_ref(), &follower, CLAIM, &cancel);
+    tokio::pin!(waiting);
+    assert!(waiting.as_mut().now_or_never().is_none());
+    h.doc_delete(CLAIM, claim).await.unwrap();
+    let mut queued = record(FIRST, "queued");
+    queued.as_object_mut().unwrap().remove("fingerprint");
+    h.doc_update(&key(FIRST), queued, rev).await.unwrap();
+    assert!(waiting.await.unwrap().is_none());
+    assert_eq!(h.doc_get(CLAIM).await.unwrap().unwrap().value["id"], SECOND);
+}
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_follower_returns_its_job() {
     let (_, h) = hub();
@@ -963,6 +984,29 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
         get(h.as_ref(), FIRST).await.unwrap().value["status"],
         "queued"
     );
+}
+
+/// hgl-ai#4090: the stop comes while the hub writes that the build runs.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_the_running_claim_keeps_the_job_queued() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let r = record(FIRST, "queued");
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let write = memory.gate(&format!("put:{}", key(FIRST)));
+    let end = Cancel::default();
+    let stop = async {
+        write.reached().await;
+        worker.close();
+        write.open();
+    };
+    let (claimed, ()) = tokio::join!(worker.claim(h.as_ref(), &mut d, &end), stop);
+    assert!(claimed.unwrap().is_none());
+    let left = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(left["status"], "queued", "{left}");
+    assert_eq!(worker.slots.available_permits(), 1);
 }
 
 /// hgl-ai#3877: position and words, as the builds before it leave the line.
@@ -1900,7 +1944,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s","fault_known":"604800s"});
+        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.
@@ -1917,7 +1961,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s","fault_known":"604800s"});
+        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
 

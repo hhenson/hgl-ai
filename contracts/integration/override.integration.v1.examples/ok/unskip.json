@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "ov-20261226-103",
+    "kind": "req.integration.override",
+    "v": 1,
+    "time": "20261226T011000Z",
+    "sender": "operator",
+    "until": "20261226T011500Z",
+    "reply": "_INBOX.operator.ov-20261226-103"
+  },
+  "body": {
+    "way": "unskip",
+    "item": {
+      "id": "tick-integration-1766500000000000000-g3-12"
+    },
+    "reason": "a tick that the unit cannot read"
+  }
+}

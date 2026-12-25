@@ -1,0 +1,28 @@
+{
+  "args": [
+    "layers",
+    "context/core.md"
+  ],
+  "request": {
+    "tree": {
+      "context/core.md": "<!-- hgl-ai:layer core; cap 2000; keeper architect -->\n# Core\n\n- Search the earlier rulings before you ask the owner. [WRK-1]\n- A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, A unit test uses virtual time and starts no process, always. [WRK-12]\n\n## Glossary\n\n- Ready: the author's statement that a head passes its checks.\n"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "layer-line"
+    ],
+    "files": [
+      "context/core.md"
+    ],
+    "layers": [
+      {
+        "file": "context/core.md",
+        "layer": "core",
+        "tokens": 321,
+        "cap": 2000
+      }
+    ]
+  }
+}

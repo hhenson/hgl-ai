@@ -1,8 +1,8 @@
 # Console
 
 One page on which the owner sees what v3 does. First slice of hgl-ai#2403 (hgl-ai#3825).
-Everybody who reaches it reads it. For an owner who signed in with a passkey it sends the answer
-to a question, the tap on a proposal, and a change of a way of working. For any reader it sends
+Everybody who reaches it reads it. For an owner who signed in with a passkey it sends the messages
+of the chat, the answer to a question, the tap on a proposal, and a change of a way of working. For any reader it sends
 a search of the threads, which changes nothing.
 
 - Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
@@ -30,12 +30,15 @@ a search of the threads, which changes nothing.
     against the usual one where that is stated. Then those that wait, with the reason.
   - The queue in its order, and what landed that day by project.
   - Each account in short: its longest window, with a mark at the use that lasts until the
-    reset at an even pace, the other windows, how many workers of open tasks are bound to
-    it, and whether it is spent or is forecast to be.
+    reset at an even pace, the other windows, whether the coordinator gives it work now and
+    why not (`doc.coordinator.accounts`, with its end time and reason where stated), whether
+    it is spent or is forecast to be, and how many workers count against its limit (or, without
+    `doc.coordinator.accounts`, how many workers of open tasks are bound to it).
   - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use, with a bar for
     each volume that the bridge names (`now.volumes`), else one for the work root's. The hub's
     machine has the hub's store too (`hub_store`): used, limit, and the level as the bridge
     states it, which is `doctor`'s.
+- **The chat**, on the first screen and at the end of each thread (below).
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the
   oldest; the first one stands beside the status. An answered one says who took the answer
@@ -50,6 +53,9 @@ a search of the threads, which changes nothing.
   way. What the table of powers let through at once has the same card, marked as the deputy's. The
   record does not say when an act began: "since" is there only for a tap in this tab, else the
   card has the time of the proposal. A signed-in reader decides on the card (below).
+  The same card stands in its thread (hgl-ai#4580), after the messages up to its time, and stays there
+  when it is older than a day. One from a time whose messages are not read yet comes with them. The
+  card of a way of working shows the line as "How you work" does.
 - **Threads**, `#threads`: every question and conversation, and what happened beside them (below).
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
@@ -75,8 +81,10 @@ a search of the threads, which changes nothing.
   record that would say so. A machine that states no `hub_store` has none shown.
 - **How you work**, `#ways`: the owner's ways of working (below).
 - **The deputy**, `#deputy`: what it may do and what it costs (below).
-- **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
-  and when it is forecast to be spent.
+- **Accounts**, `#accounts`: for each account (including one in `doc.coordinator.accounts`
+  with no usage reading yet), whether the coordinator gives it work now, why not and until
+  when, its workers against any limit, each window with how much is used, when it resets and
+  when it is forecast to be spent, and each offered model's eligibility and rules stop limits.
 
 It derives nothing. A row is put in a group by its own fields and in the queue in the order
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
@@ -105,9 +113,6 @@ Missing in the documents, asked for on hgl-ai#3825:
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.
-
-Not shown yet: whether the coordinator gives an account work now, and why not (hgl-ai#3904).
-`doc.coordinator.accounts` has it, and the page takes only the lost sign-ins from it.
 
 ## The threads
 
@@ -143,6 +148,52 @@ Not shown yet: whether the coordinator gives an account work now, and why not (h
 - **The right to send it** is withheld with that for an answer (`ASK_NOTHING`, hgl-ai#3931). Until then
   the page says that the console may not search yet. Threads that are linked from elsewhere open, with
   the messages that their documents have.
+
+## The chat
+
+hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The other side is called
+"System": the deputy, whatever its name in the rules. It answers, and changes nothing by itself.
+
+- **One box.** On the first screen it goes on with the last open conversation with System, and says
+  which. Where the rules name no deputy it always starts a thread. After `quiet_hours` without a word there, or by "New" (`#new`), it starts a thread. In a thread
+  the box writes to that thread, however old it is. A question takes a message too, which asks back.
+- **No box** stands in a thread of the terminal's words (`day`) and in a question of unit release, since
+  unit owner refuses a message there. "New chat about this" (`#new/<thread>`) starts a thread, with the
+  link of the other one in its first message.
+- **`POST api/chat`**, for a session that a passkey opened: `req.owner.answer.v2` to unit owner, `start`
+  or `owner_message`. A new thread's title is the first line of the message. It has no `session`, which
+  counts for a yes and an act alone, so that the same message is the same request after another sign-in.
+- **A message is recorded once.** The page makes its id at the tap (`say-` and 32 hex digits), and that is
+  the id of the request and of the message in the thread's record. A second tap finds the box empty.
+- **Nothing typed is lost.** What is in a box is kept for its tab (`sessionStorage`): it is there after a
+  reload and a sign-in, and gone with the tab. So two tabs do not write into each other's box. Each
+  message that is sent and not recorded is in `localStorage`, for every tab, under the user's id. It
+  leaves the box only once the browser has it: with no room there it is not sent, and the page says so.
+  It is taken off once unit owner has said `done`, or its thread shows it. Until then the page shows it as not recorded, with the reason, and sends it again under the
+  same id: when it is loaded, after a sign-in, when the hub or the console is back, and by "Send again".
+  They go out one after another. One that was refused is not sent again.
+  It goes back into the box of the page that sent it. Any other, also the same tab once it is loaded
+  again or its duplicate, shows it with the reason, and has it in its box only by "Put it back in the box". It leaves the browser's storage once the tab has kept it. "Sign out" deletes all of
+  it, and so does the page once another user is signed in.
+- **Unit owner is stopped:** the hub keeps the request for `message_minutes`. The page is told after
+  `answer_seconds` that no reply came, and sees the message in its thread once it is recorded.
+- **The menu** stands in System's threads alone, since unit owner passes a model on to the deputy only. It
+  has the rows of `deputy.models`, for this message or for the thread from now on, which holds from the
+  tap on. Unit owner records a model for a thread only with its first message (hgl-ai#5034). So the
+  choice for a thread is kept in this browser, and each message names its row. Another browser has the model that the thread was started with.
+- **What a message waits for** is said under the last one: the turn that took it, since when; a turn that
+  ended without an answer, with "Ask again", which has the whole message in the box; a
+  hold; no free account, until when, with the rows that are free; other work of the deputy; or that no
+  bridge took it. A reply counts as its answer only if the turn that gave it began once the message was
+  there. The times are whole seconds: where two are the same, the message is shown as waiting. From `taken_by` on the message,
+  `doc.state.seat` of the seat and `doc.coordinator.accounts`, read as the deputy's bridge reads it
+  (`units/bridge/src/deputy.rs`). Which row a message asked for is no part of the record: it is known in
+  the browser that sent it, and elsewhere the thread's row is taken.
+- **An answer** has its model, its links, code as code, and "I don't know" or "Asks you back" as a mark.
+- **"Ask the chat"** stands first in the search where the text is a question or nothing was found. A tap
+  starts a thread with that text.
+- **The right to send** is withheld with that for an answer (`ASK_NOTHING`, hgl-ai#3931). Until then each
+  message stays on the page as "not sent".
 
 ## Live
 
@@ -443,9 +494,11 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
-| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer, a tap, a change or a search |
+| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer, a message, a tap, a change or a search |
 | `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
 | `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
+| `quiet_hours` | 4 | 1 to 168 | Without a word for so long, a message from the first screen starts a new thread |
+| `message_minutes` | 60 | 1 to 600 | For how long unit owner may still take a message, as after a stop |
 | `weekday_days` | 6 | 0 to 6 | Within how many days from now a time on another day has its weekday, not its date; 0: always the date |
 
 | `[console.sign_in]` | Default | Range | |
@@ -492,12 +545,18 @@ From units: `schema.rs` from state; `build.rs`, `way.rs` and the shape of
 `settings.rs` from the notifier.
 
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
-on a live hub and the page's own tests, which need `node`.
+on a live hub and the page's own tests, which need `node`. The program takes no users from a
+host file below a directory that others can write, as a builder's work directory is (mode 775),
+and a step can write nowhere else. So the sign-in tests run `src/program.rs` in a process of
+the test program, which judges the test's own directory alone. The shipped program cannot be
+told to: one test runs it below such a directory, and it refuses the file. On a host whose sign-in
+is off for that reason, `hgl-ai console passkeys` names the directory in full, which the health
+check masks below a home.
 
-How the page moves, and the list of threads, are tested in a real Chrome, also by hand:
-`node --test tests/smooth.test.mjs tests/threads.test.mjs`. With `HGL_AI_TEST_PICTURES=DIR` they
+How the page moves, the chat, and the list of threads are tested in a real Chrome, also by hand:
+`node --test tests/smooth.test.mjs tests/talk.test.mjs tests/threads.test.mjs`. With `HGL_AI_TEST_PICTURES=DIR` they
 write pictures there, light, dark and on a phone, with invented text: the first of "How you
-work" and "The deputy", the second of the list and of a thread.
+work" and "The deputy", the second of the chat and the cards in it, the third of the list and of a thread.
 It takes the first Chrome on `PATH` that it may open, or `HGL_AI_TEST_BROWSER`. A host without
 one leaves these tests out and says so. A step of the browser that does not end is stopped
 after a minute and named. **v3's tester does not run them** (hgl-ai#4314): cap's

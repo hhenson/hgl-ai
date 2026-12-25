@@ -114,9 +114,12 @@ pub async fn run_apart(
     let mut result = json!({"outcome":"clean","messages":[]});
     // The handler of every turn has a checkout. This one's is the private directory, and no
     // operation that would use it as one is open to these roles.
-    let trees = Trees::new(cwd.to_owned(), Git::default());
+    let mut trees = Trees::new(cwd.to_owned(), Git::default());
+    // The deputy's links into a repository are looked up on the forge.
+    trees.git.under(control.stop.clone());
     let kept = WorkRecord::default();
     let handler = TurnHandler {
+        env,
         job: j,
         trees: &trees,
         dir: cwd,

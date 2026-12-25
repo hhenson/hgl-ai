@@ -282,9 +282,11 @@ impl Forge {
             tokens.push((name, token));
         }
         // A socket's address has room for about 100 bytes and the path of a step's
-        // directory can be longer, so it goes through a descriptor of the directory.
-        let open = std::fs::File::open(root).unwrap();
-        let at_ready = format!("/proc/{}/fd/{}/ready", std::process::id(), open.as_raw_fd());
+        // directory can be longer, so it goes through a descriptor of the directory. The
+        // tester's sandbox takes only a process's own `self/fd`, so the forge inherits
+        // this descriptor: a duplicate stays open across exec.
+        let open = rustix::io::dup(std::fs::File::open(root).unwrap()).unwrap();
+        let at_ready = format!("/proc/self/fd/{}/ready", open.as_raw_fd());
         let ready = UnixDatagram::bind(&at_ready).unwrap();
         let log = std::fs::File::create(root.join("web.log")).unwrap();
         let server = Self::command(root, &["web"])
@@ -1569,6 +1571,25 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     assert!(said.contains("no ref shows its move"), "{said}");
     assert!(said.contains(&format!("{MAIN}: now {}", r.base)), "{said}");
     assert!(said.contains(&format!("`renew {}`", r.id)), "{said}");
+    // Refs below a deleted one are not taken for it.
+    let below = [format!("{MAIN}/a"), format!("{MAIN}/b")];
+    let set = |args: &[&str]| {
+        let git = &["-c", "core.hooksPath=/dev/null", "update-ref"][..];
+        let args = [git, args].concat();
+        let out = r.local("owner", &args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+    };
+    set(&["-d", MAIN]);
+    for name in &below {
+        set(&[name, &r.head]);
+    }
+    let said = ok_both(&mut r.receive("state"));
+    let gone = format!("{MAIN}: now nothing, last {}", r.base);
+    assert!(said.contains(&gone), "{said}");
+    for name in &below {
+        set(&["-d", name]);
+    }
+    set(&[MAIN, &r.base]);
     r.assert_unrecorded(&mark);
     let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:refs/heads/other")));

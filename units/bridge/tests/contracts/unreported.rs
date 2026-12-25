@@ -26,7 +26,8 @@ pub(super) fn words(hub: &MemoryHub) -> Vec<Message> {
 async fn a_worker_goes_on_when_no_report_came_in_time() {
     let mut w = W::new().await;
     w.h.opts.tuning.helper_report_s = 120;
-    w.roles.answers(quiet());
+    // A writer's turn with no round end would owe one, which runs alone after it.
+    w.roles.answers(wrote(H1));
     let running = w.start().await;
     w.bind("impl", 1).await;
     ask_for_a_debugger(&w, DOC).await;
@@ -54,7 +55,8 @@ async fn a_worker_goes_on_when_no_report_came_in_time() {
 #[tokio::test(start_paused = true)]
 async fn a_worker_goes_on_when_the_coordinator_refuses_its_ask() {
     let mut w = W::new().await;
-    w.roles.answers(quiet());
+    // A writer's turn with no round end would owe one, which runs alone after it.
+    w.roles.answers(wrote(H1));
     let running = w.start().await;
     w.bind("impl", 1).await;
     ask_for_a_debugger(&w, DOC).await;

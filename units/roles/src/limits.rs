@@ -18,6 +18,7 @@ const KEPT: &str = "settings.json";
 const LOCK: &str = "settings.lock";
 
 /// One wait, in seconds.
+#[derive(Debug)]
 pub struct Wait {
     name: &'static str,
     default: u64,
@@ -93,7 +94,14 @@ pub const CHECKOUT_GIT_RETRY: Wait = Wait {
     least: 1,
     most: 60,
 };
-const ALL: [&Wait; 9] = [
+/// For the forge to give a file that a run asked for. The command waits as long.
+pub const RECORD_ANSWER: Wait = Wait {
+    name: "record_answer",
+    default: 60,
+    least: 5,
+    most: 600,
+};
+const ALL: [&Wait; 10] = [
     &RUN_GRACE,
     &RUN_KILL_WAIT,
     &FORGE_ANSWER,
@@ -103,6 +111,7 @@ const ALL: [&Wait; 9] = [
     &RELAY_ANSWER,
     &CHECKOUT_GIT,
     &CHECKOUT_GIT_RETRY,
+    &RECORD_ANSWER,
 ];
 
 /// A number that is no wait.
@@ -135,6 +144,13 @@ pub const COMMENT_BYTES: Count = Count {
     least: 1 << 10,
     most: 8 << 20,
 };
+/// The bytes that the deputy's prompt has at most of what was done since its last turn.
+pub const SINCE_BYTES: Count = Count {
+    name: "since_bytes",
+    default: 32 << 10,
+    least: 1 << 10,
+    most: 1 << 20,
+};
 /// Between two looks at whether a run that outlived its role is gone, in milliseconds.
 pub const RUN_POLL_MS: Count = Count {
     name: "run_poll_ms",
@@ -164,14 +180,24 @@ pub const TURN_GIB: Count = Count {
     least: 2,
     most: 512,
 };
-const COUNTS: [&Count; 7] = [
+/// The bytes that `hgl-ai record` prints at most of a file. An agent's tool cuts what a
+/// command prints at about 30,000, and the last line has to be seen.
+pub const RECORD_BYTES: Count = Count {
+    name: "record_bytes",
+    default: 24 << 10,
+    least: 1 << 10,
+    most: 1 << 20,
+};
+const COUNTS: [&Count; 9] = [
     &BUNDLE_LEAST,
     &BUNDLE_MOST,
     &COMMENT_BYTES,
+    &SINCE_BYTES,
     &RUN_POLL_MS,
     &GIT_BUSY_TRIES,
     &DIAGNOSTIC_BYTES,
     &TURN_GIB,
+    &RECORD_BYTES,
 ];
 
 /// Counts that a kept file of an earlier version may have. The coordinator acts on them now
@@ -194,7 +220,19 @@ fn names_repo(value: &Value) -> bool {
     value.as_str().is_some_and(|url| url.contains("{repo}"))
 }
 
-/// Seconds of a wait, a count, a switch's boolean, or the forge's address.
+/// The repositories that a turn may read beside its own (hgl-ai#5150). The role's login on the
+/// forge may see private ones, so each is named.
+const RECORD_REPOS: &str = "record_repos";
+
+fn names_repos(value: &Value) -> bool {
+    let name = |repo: &Value| {
+        repo.as_str()
+            .is_some_and(|repo| crate::job::matches(repo, crate::lines::REPO))
+    };
+    value.as_array().is_some_and(|repos| repos.iter().all(name))
+}
+
+/// Seconds of a wait, a count, a switch's boolean, the forge's address, or the repositories.
 type Set = BTreeMap<String, Value>;
 
 /// The settings in force now.
@@ -244,6 +282,17 @@ impl Limits {
         let url = self.set.get(CLONE_URL).and_then(Value::as_str);
         url.map(|url| url.replace("{repo}", repo))
             .ok_or_else(|| self.last_good(format!("[roles] {CLONE_URL} is not set")))
+    }
+
+    /// The forge's address, with `{repo}` in the place of a repository.
+    pub fn forge(&self) -> Option<&str> {
+        self.set.get(CLONE_URL).and_then(Value::as_str)
+    }
+
+    /// What [`RECORD_REPOS`] names; none by default.
+    pub fn record_repos(&self) -> impl Iterator<Item = &str> {
+        let repos = self.set.get(RECORD_REPOS).and_then(Value::as_array);
+        repos.into_iter().flatten().filter_map(Value::as_str)
     }
 
     /// The numbers on bundles in force, for the prompt that has them.
@@ -348,6 +397,13 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
             set.insert(key.clone(), value.clone());
             continue;
         }
+        if key == RECORD_REPOS {
+            if !names_repos(value) {
+                return Err(format!("{key} is not a list of names of repositories"));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
         if let Some(Count { least, most, .. }) = COUNTS.iter().find(|c| c.name == key) {
             if !value
                 .as_u64()
@@ -404,6 +460,7 @@ impl Kept {
             None => {
                 key == MERGE_MAIN.name && value.is_boolean()
                     || key == CLONE_URL && names_repo(value)
+                    || key == RECORD_REPOS && names_repos(value)
             }
         };
         (set.iter().all(fits) && sizes(&set).is_ok()).then_some(set)
@@ -525,6 +582,35 @@ mod tests {
     }
 
     #[test]
+    fn the_repositories_to_read_are_none_or_a_list_of_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let now = |table: &str| {
+            std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
+            let limits = Limits::read(&env);
+            limits.record_repos().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(now(""), "");
+        assert_eq!(now("record_repos = [\"demo\", \"rules\"]"), "demo rules");
+        // The last good list stays in force.
+        for bad in [
+            "\"demo\"",
+            "[1]",
+            "[\"../demo\"]",
+            "[\"demo\", \"\"]",
+            "true",
+        ] {
+            assert_eq!(now(&format!("record_repos = {bad}")), "demo rules", "{bad}");
+        }
+        assert_eq!(now("record_repos = []"), "");
+    }
+
+    #[test]
     fn a_kept_file_with_the_counts_that_are_gone_keeps_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host.toml");
@@ -614,10 +700,12 @@ mod tests {
             assert_eq!(Limits::read(&env).count(&COMMENT_BYTES), bytes, "{set}");
         }
         for (count, default, good, bad) in [
+            (&SINCE_BYTES, 32768, 2048, 1023),
             (&RUN_POLL_MS, 50, 100, 9),
             (&GIT_BUSY_TRIES, 200, 5, 0),
             (&DIAGNOSTIC_BYTES, 300, 1000, 4096),
             (&TURN_GIB, 16, 96, 1),
+            (&RECORD_BYTES, 24576, 2048, 1023),
         ] {
             let name = count.name;
             for (set, held) in [
