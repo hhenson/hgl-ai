@@ -1,5 +1,5 @@
 use anyhow::Result;
-use hgl_ai_coordinator::{Dispatch, Kept, Live, Settings, Tuning, one_more, step, why};
+use hgl_ai_coordinator::{Dispatch, Kept, Live, Settings, Tuning, accounts, one_more, step, why};
 use hgl_ai_kit::{
     Service, UtcClock, command,
     hub::nats::NatsHub,
@@ -46,6 +46,16 @@ impl command::Command for Coordinator {
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
+        if let Some(asked) = accounts::asked(ctx)? {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    // A turn has its relay, and may have no host file.
+                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
+                    accounts::show(hub.as_ref(), &asked).await
+                });
+        }
         if let Some(asked) = one_more::asked(ctx)? {
             return tokio::runtime::Builder::new_current_thread()
                 .enable_all()

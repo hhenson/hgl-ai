@@ -463,6 +463,15 @@ up a decision.
 - `signed-out` is a login whose newest `evt.bridge.account` says so (#3917). It
   has no `until`: a person must sign in.
 
+`hgl-ai coordinator accounts [--family FAMILY] [--available|--blocked] [--json]`
+reads `doc.coordinator.accounts` (and `doc.rules.rules` for each offered model's
+family) and prints a table of each account's family, host, state (`available` or
+`blocked`), seats (`used/limit` or `used`), and reason, or structured JSON under
+`--json` (#5495). It connects through the turn's relay where set, else `[coordinator.hub]`
+or `[hub]` of the host file. When `doc.coordinator.accounts` has not been published
+yet, it reports that clearly and returns `{"at": null, "accounts": []}` under
+`--json`. Untrusted text is redacted and escaped with `redact::line`.
+
 ## Live figures
 
 `[coordinator.tuning]` of the host file. Every key is optional.

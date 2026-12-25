@@ -3,17 +3,436 @@
 //! the decisions, never in the path of one. It looks when something changes
 //! that a decision reads, and when time alone changes what one would say.
 use crate::{Kept, Live, Pool, again, allowance, dispatch, redact};
-use anyhow::{Error, Result, anyhow};
+use anyhow::{Context, Error, Result, anyhow};
 use futures::{
     FutureExt, StreamExt,
     stream::{self, BoxStream, SelectAll},
 };
-use hgl_ai_kit::{Hub, Revisions, Time, clock::utc_stamp};
-use serde_json::json;
-use std::{convert::Infallible, sync::Arc};
+use hgl_ai_kit::{
+    Hub, HubError, Revisions, Time,
+    clock::utc_stamp,
+    command::{self, Done, Usage},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    sync::Arc,
+};
 
 const DOC: &str = "doc.coordinator.accounts";
 const SEATS: &str = "doc.bridge.seat.";
+
+pub const USAGE: &str =
+    "usage: hgl-ai coordinator accounts [--family FAMILY] [--available|--blocked] [--json]";
+
+/// Filters for `hgl-ai coordinator accounts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    pub family: Option<String>,
+    pub availability: Option<Availability>,
+}
+
+/// Filter by whether an account currently gets work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    Blocked,
+}
+
+impl Asked {
+    fn set_mode(&mut self, next: Availability) -> Result<(), &'static str> {
+        use Availability::{Available, Blocked};
+        match (self.availability, next) {
+            (Some(Available), Available) => Err("--available is given twice"),
+            (Some(Blocked), Blocked) => Err("--blocked is given twice"),
+            (Some(_), _) => Err("--available and --blocked cannot be used together"),
+            (None, _) => {
+                self.availability = Some(next);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The filter that the arguments ask for, or none where they ask something else.
+/// Fails with [`Usage`] before a file or the hub is read.
+pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
+    let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+    let (["accounts", rest @ ..] | ["coordinator", "accounts", rest @ ..]) = args.as_slice() else {
+        return Ok(None);
+    };
+    let usage = |why: &str| Error::from(Usage(format!("{why}; {USAGE}")));
+    if ctx.request.is_some() {
+        return Err(usage("no request file is taken"));
+    }
+    let mut filter = Asked::default();
+    let mut left = rest;
+    while let [arg, tail @ ..] = left {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (*arg, None),
+        };
+        match flag {
+            "--available" if inline.is_none() => {
+                filter.set_mode(Availability::Available).map_err(usage)?;
+                left = tail;
+            }
+            "--blocked" if inline.is_none() => {
+                filter.set_mode(Availability::Blocked).map_err(usage)?;
+                left = tail;
+            }
+            "--family" => {
+                if filter.family.is_some() {
+                    return Err(usage("--family is given twice"));
+                }
+                let (value, next) = match inline {
+                    Some(value) => (value, tail),
+                    None => {
+                        let [value, next @ ..] = tail else {
+                            return Err(usage("--family needs a value"));
+                        };
+                        (*value, next)
+                    }
+                };
+                let value = value.trim();
+                if value.is_empty() || value.starts_with('-') {
+                    return Err(usage("--family needs a family name"));
+                }
+                filter.family = Some(value.to_owned());
+                left = next;
+            }
+            _ => return Err(usage(&format!("unexpected argument {arg:?}"))),
+        }
+    }
+    Ok(Some(filter))
+}
+
+#[derive(Deserialize)]
+struct AccountsDoc {
+    at: String,
+    accounts: BTreeMap<String, AccountEntry>,
+}
+
+#[derive(Deserialize)]
+struct AccountEntry {
+    host: String,
+    runtime: String,
+    #[serde(default)]
+    usage: Option<String>,
+    open: bool,
+    #[serde(default)]
+    cause: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    window: Option<String>,
+    #[serde(default)]
+    stop_at_pct: Option<f64>,
+    workers: usize,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    models: BTreeMap<String, ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    open: bool,
+    #[serde(default)]
+    cause: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    workers: usize,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct SeatsView {
+    used: usize,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ModelRow {
+    open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    workers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct AccountRow {
+    account: String,
+    host: String,
+    runtime: String,
+    family: Option<String>,
+    families: Vec<String>,
+    state: &'static str,
+    gets_work: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_at_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    seats: SeatsView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<String>,
+    models: BTreeMap<String, ModelRow>,
+}
+
+struct Families {
+    models: BTreeMap<String, String>,
+    seats: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Families {
+    fn from_rules(rules: Option<&Value>) -> Self {
+        let mut models = BTreeMap::new();
+        let mut seats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let Some(rules) = rules else {
+            return Self { models, seats };
+        };
+        if let Some(map) = rules.get("models").and_then(Value::as_object) {
+            for (name, spec) in map {
+                if let Some(family) = spec.get("family").and_then(Value::as_str)
+                    && !family.is_empty()
+                {
+                    models.insert(name.clone(), family.to_owned());
+                }
+            }
+        }
+        if let Some(list) = rules.get("seat").and_then(Value::as_array) {
+            for seat in list {
+                let Some(account) = seat.get("account").and_then(Value::as_str) else {
+                    continue;
+                };
+                let family = seat
+                    .get("family")
+                    .and_then(Value::as_str)
+                    .filter(|f| !f.is_empty())
+                    .or_else(|| {
+                        seat.get("model")
+                            .and_then(Value::as_str)
+                            .and_then(|m| models.get(m).map(String::as_str))
+                    });
+                if let Some(family) = family {
+                    seats
+                        .entry(account.to_owned())
+                        .or_default()
+                        .insert(family.to_owned());
+                }
+            }
+        }
+        Self { models, seats }
+    }
+
+    fn of_model(&self, model: &str) -> Option<&str> {
+        self.models.get(model).map(String::as_str)
+    }
+
+    fn of_account(&self, name: &str, models: &BTreeMap<String, ModelEntry>) -> BTreeSet<String> {
+        let mut found: BTreeSet<String> = models
+            .keys()
+            .filter_map(|m| self.of_model(m).map(str::to_owned))
+            .collect();
+        if found.is_empty()
+            && let Some(from_seats) = self.seats.get(name)
+        {
+            found.extend(from_seats.iter().cloned());
+        }
+        found
+    }
+}
+
+fn blocked_reason(cause: Option<&str>, detail: Option<&str>, until: Option<&str>) -> String {
+    let cause = cause.unwrap_or("blocked");
+    let detail = detail.filter(|d| !d.is_empty() && *d != cause);
+    let base = match detail {
+        Some(detail) => format!("{cause}: {detail}"),
+        None => cause.to_owned(),
+    };
+    match until.filter(|u| !u.is_empty()) {
+        Some(until) => format!("{base} (until {until})"),
+        None => base,
+    }
+}
+
+fn partial_reason(models: &BTreeMap<String, ModelRow>) -> Option<String> {
+    let closed: Vec<String> = models
+        .iter()
+        .filter(|(_, m)| !m.open)
+        .map(|(name, m)| {
+            let cause = m.cause.as_deref().unwrap_or("blocked");
+            match m.until.as_deref().filter(|u| !u.is_empty()) {
+                Some(until) => format!("{name}: {cause} (until {until})"),
+                None => format!("{name}: {cause}"),
+            }
+        })
+        .collect();
+    (!closed.is_empty()).then(|| closed.join("; "))
+}
+
+fn render_table(rows: &[AccountRow]) -> String {
+    let mut grid = vec![vec![
+        "ACCOUNT".to_owned(),
+        "FAMILY".to_owned(),
+        "HOST".to_owned(),
+        "STATE".to_owned(),
+        "SEATS".to_owned(),
+        "REASON".to_owned(),
+    ]];
+    for row in rows {
+        let family = row.family.as_deref().unwrap_or("-");
+        let seats = match row.seats.limit {
+            Some(limit) => format!("{}/{limit}", row.seats.used),
+            None => row.seats.used.to_string(),
+        };
+        let reason = row.reason.as_deref().unwrap_or("-");
+        grid.push(vec![
+            row.account.clone(),
+            family.to_owned(),
+            row.host.clone(),
+            row.state.to_owned(),
+            seats,
+            reason.to_owned(),
+        ]);
+    }
+    let cols = grid[0].len();
+    let widths: Vec<usize> = (0..cols)
+        .map(|i| grid.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for r in &grid {
+        let cells: Vec<String> = r
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        out.push_str(cells.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// Read `doc.coordinator.accounts` (and `doc.rules.rules` for model families),
+/// filter according to `filter`, and format both text and JSON output.
+pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
+    let Some(doc) = hub.doc_get(DOC).await? else {
+        let value = json!({ "at": null, "accounts": [] });
+        let text = "no account state published yet (doc.coordinator.accounts is absent)\n";
+        return Ok(Done::new(value, text));
+    };
+    let doc: AccountsDoc =
+        serde_json::from_value(doc.value).with_context(|| format!("invalid document {DOC}"))?;
+    let rules = match hub.doc_get(dispatch::RULES).await {
+        Ok(doc) => doc.map(|d| d.value),
+        Err(HubError::Forbidden { .. }) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let families = Families::from_rules(rules.as_ref());
+    let mut rows = Vec::new();
+    for (name, entry) in doc.accounts {
+        match filter.availability {
+            Some(Availability::Available) if !entry.open => continue,
+            Some(Availability::Blocked) if entry.open => continue,
+            _ => {}
+        }
+        let raw_families = families.of_account(&name, &entry.models);
+        if let Some(wanted) = &filter.family
+            && !raw_families.contains(wanted)
+        {
+            continue;
+        }
+        let families_out: Vec<String> = raw_families.iter().map(|f| redact::line(f)).collect();
+        let family = (!families_out.is_empty()).then(|| families_out.join(","));
+        let cause = entry.cause.as_deref().map(redact::line);
+        let until = entry.until.as_deref().map(redact::line);
+        let detail = entry.detail.as_deref().map(redact::line);
+        let models: BTreeMap<String, ModelRow> = entry
+            .models
+            .into_iter()
+            .map(|(model_name, model)| {
+                let model_family = families.of_model(&model_name).map(redact::line);
+                let row = ModelRow {
+                    open: model.open,
+                    family: model_family,
+                    cause: model.cause.as_deref().map(redact::line),
+                    until: model.until.as_deref().map(redact::line),
+                    detail: model.detail.as_deref().map(redact::line),
+                    workers: model.workers,
+                    limit: model.limit,
+                };
+                (redact::line(&model_name), row)
+            })
+            .collect();
+        let reason = if entry.open {
+            partial_reason(&models)
+        } else {
+            let (c, d, u) = (cause.as_deref(), detail.as_deref(), until.as_deref());
+            Some(blocked_reason(c, d, u))
+        };
+        rows.push(AccountRow {
+            account: redact::line(&name),
+            host: redact::line(&entry.host),
+            runtime: redact::line(&entry.runtime),
+            family,
+            families: families_out,
+            state: if entry.open { "available" } else { "blocked" },
+            gets_work: entry.open,
+            cause,
+            until,
+            detail,
+            scope: entry.scope.as_deref().map(redact::line),
+            window: entry.window.as_deref().map(redact::line),
+            stop_at_pct: entry.stop_at_pct,
+            reason,
+            seats: SeatsView {
+                used: entry.workers,
+                limit: entry.limit,
+            },
+            usage: entry.usage.as_deref().map(redact::line),
+            models,
+        });
+    }
+    let at = redact::line(&doc.at);
+    let text = if rows.is_empty() {
+        if filter.family.is_some() || filter.availability.is_some() {
+            format!("no matching accounts (as of {at})\n")
+        } else {
+            format!("no accounts configured (as of {at})\n")
+        }
+    } else {
+        render_table(&rows)
+    };
+    let value = json!({ "at": at, "accounts": rows });
+    Ok(Done::new(value, text))
+}
 
 /// Keep the document true. No fault of the hub or of a record ends this: it is
 /// logged, and tried again at the next look. `kept` is that of the dispatch, whose
