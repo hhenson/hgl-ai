@@ -1387,17 +1387,11 @@ fn rust_unit_reads(
 
     // 3. Build-time and test-time filesystem / path calls (`../...` relative to the unit dir).
     let is_build_rs = rel == "build.rs";
-    let call_re = re!(concat!(
-        r"(?:",
-        r"\bPath::new",
-        r"|\bPathBuf::from",
-        r"|\.\s*join",
-        r"|\bfs::(?:read|read_to_string|read_dir|canonicalize|metadata|symlink_metadata|copy)",
-        r"|\bFile::open",
-        r"|\.\s*open",
-        r"|\.\s*arg",
-        r")\s*\("
-    ));
+    let call_re = re!(
+        "(?:\\bPath::new|\\bPathBuf::from|\\.\\s*join\
+         |\\bfs::(?:read|read_to_string|read_dir|canonicalize|metadata|symlink_metadata|copy)\
+         |\\bFile::open|\\.\\s*open|\\.\\s*arg)\\s*\\("
+    );
     for m in call_re.find_iter(&code) {
         let open = m.end() - 1;
         let Some(close) = rust_source::matching_delimiter(&code, open, b'(', b')') else {
