@@ -1,0 +1,5 @@
+- `hgl-ai status` and `hgl-ai status REPO#N` show the fleet and one task. `hgl-ai rules show`, `hgl-ai rules log` and `hgl-ai hold list` show the rules in force, their changes and the holds.
+- `hgl-ai thread find WORDS` searches the threads, the decisions and the lines of the day. `--from D`, `--to D`, `--project REPO` and `--decided` narrow it. `hgl-ai thread show ID` shows a thread, and `--at MESSAGE` the messages around one, whole.
+- `hgl-ai build status ID`, `hgl-ai build list` and `hgl-ai build log ID --step STEP` read builds, and `hgl-ai test status ID`, `hgl-ai test list` and `hgl-ai test log ID --step STEP` read test runs.
+- `hgl-ai issues find WORDS --repo R` finds issues and pull requests by their titles, texts and comments. `--open` leaves out the closed ones.
+- Nothing else reaches the hub from here. One of these commands can fail because it is not served in a turn yet: then you do not know what it would have said, so say that.
