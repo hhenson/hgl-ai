@@ -675,6 +675,9 @@ two steps. `refused` is said only where the document shows that nothing was
 saved for the turn. Every other failure is an `error`, which grants nothing.
 The bridge guesses no head.
 
+A turn whose command could not start, as the host has no process or descriptor left or
+the program is not there, ends as `crashed` with that reason in `error`.
+
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both
 write nothing, and it owes nothing. One that says it acted all the same, by

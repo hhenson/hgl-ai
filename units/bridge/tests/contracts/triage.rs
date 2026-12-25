@@ -95,6 +95,11 @@ async fn a_triage_note_has_a_turn_of_no_task_whose_end_is_on_the_hub() {
     h.check();
 }
 
+async fn wait_for_build_request(h: &H) {
+    h.until_without_crash(|hub| !messages(hub, "req.builder.run").is_empty())
+        .await;
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_triage_turn_that_a_restart_cuts_ends_once_on_the_hub() {
@@ -104,9 +109,7 @@ async fn a_triage_turn_that_a_restart_cuts_ends_once_on_the_hub() {
     h.roles.answer("assign.json").unwrap();
     let running = h.start().await;
     let place = pass(&h, "cut", "demo").await;
-    h.p.hub
-        .until(|hub| !messages(hub, "req.builder.run").is_empty())
-        .await;
+    wait_for_build_request(&h).await;
     let end_id = h.record().await["turn"]["end_id"].clone();
     assert!(h.p.hub.events(&place).is_empty());
     running.stop().await.unwrap();
@@ -121,6 +124,19 @@ async fn a_triage_turn_that_a_restart_cuts_ends_once_on_the_hub() {
     opened_no_topic(&h);
     running.stop().await.unwrap();
     h.check();
+}
+
+/// Waiting for a triage turn's build request fails at once when its command cannot start.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn a_triage_request_wait_fails_when_the_command_does_not_start() {
+    let mut h = H::new(json!([])).await;
+    h.change(triage_rules(json!([]))).await;
+    h.opts.roles = h.opts.data_dir.join("absent");
+    let _running = h.start().await;
+    pass(&h, "cut", "demo").await;
+    wait_for_build_request(&h).await;
 }
 
 /// Both wait for the seat's hold, as any other note of it does. The session that the
