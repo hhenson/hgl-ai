@@ -799,9 +799,7 @@ mod tests {
     #[test]
     fn an_open_task_is_matched_by_state_title_and_standalone_layer_line() {
         let layer = Layer::Role("reviewer".into());
-        let row = |issue: u64, state: &str, title: &str, hit: Value| {
-            json!({"repo":"wrapper","issue":issue,"state":state,"title":title,"hits":[hit]})
-        };
+        let row = |issue: u64, state: &str, title: &str, hit: Value| json!({"repo":"wrapper","issue":issue,"state":state,"title":title,"hits":[hit]});
         let search = |issues: Value| {
             let reply = json!({"ok":{"id":"req-1","state":"done",
                 "value":{"as_of":"20261219T100000Z","issues":issues}}});
@@ -809,7 +807,12 @@ mod tests {
         };
         let title = "Layer of the role reviewer: Existing";
         let line = json!({"hit":"Layer: role reviewer"});
-        let open_80 = row(80, "open", "Layer of the role reviewer: Newer", line.clone());
+        let open_80 = row(
+            80,
+            "open",
+            "Layer of the role reviewer: Newer",
+            line.clone(),
+        );
         let open_42 = row(42, "open", title, line.clone());
         // Lowest number wins when several open tasks match.
         assert_eq!(
@@ -833,7 +836,12 @@ mod tests {
             json!([row(12, "open", title, quoted)]),
             json!([row(12, "open", title, longer)]),
             json!([row(12, "open", "About that layer", line.clone())]),
-            json!([row(12, "open", "Layer of the role designer: T", line.clone())]),
+            json!([row(
+                12,
+                "open",
+                "Layer of the role designer: T",
+                line.clone()
+            )]),
             json!([json!({"repo":"other","issue":12,"state":"open","title":title,"hits":[line]})]),
         ] {
             assert_eq!(search(other.clone()), Open::None, "{other}");
@@ -907,7 +915,12 @@ mod tests {
 
         // Missing --layer is refused when multiple layers are in the turn.
         let no_layer = json!({"kind":WRITE,"body":body});
-        assert!(prepare_write(&j, &no_layer).err().unwrap().contains("missing --layer"));
+        assert!(
+            prepare_write(&j, &no_layer)
+                .err()
+                .unwrap()
+                .contains("missing --layer")
+        );
 
         // New issue for role:reviewer names both reviewer notes, not core's, and adds title prefix + Layer: line.
         let (group, usable, key, prepared) = prepare_write(&j, &send).unwrap();
@@ -930,7 +943,11 @@ mod tests {
         other["body"]["key"] = json!("issue:2");
         other["body"]["title"] = json!("Another line");
         let (g2, u2, k2, p2) = prepare_write(&j, &other).unwrap();
-        assert!(claim(g2, u2, &k2, p2.write()).unwrap_err().contains("at most one"));
+        assert!(
+            claim(g2, u2, &k2, p2.write())
+                .unwrap_err()
+                .contains("at most one")
+        );
 
         // Open task for core produces post_comment on #42, naming only note-core-1.
         let mut core_send = send.clone();
@@ -975,7 +992,12 @@ mod tests {
         // Unknown layer and bad fields are refused.
         let mut unknown = send.clone();
         unknown["layer"] = json!("project:demo");
-        assert!(prepare_write(&j, &unknown).err().unwrap().contains("no note"));
+        assert!(
+            prepare_write(&j, &unknown)
+                .err()
+                .unwrap()
+                .contains("no note")
+        );
         for (field, value, why) in [
             ("op", json!("close_issue"), "create_issue"),
             ("labels", json!(["unit:roles"]), "--unit"),

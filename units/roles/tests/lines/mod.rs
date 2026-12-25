@@ -341,7 +341,15 @@ fn two_layers_in_one_repository_are_sorted_and_keyed_apart() {
             // Missing --layer and unknown layer are refused.
             let (exit, res) = ended(held.issue(&PROPOSED), &PROPOSED);
             assert!(exit == 1 && res["error"].as_str().unwrap().contains("missing --layer"));
-            let foreign = ["--layer", "project:demo", "--title", TITLE, "--body", TEXT, "--json"];
+            let foreign = [
+                "--layer",
+                "project:demo",
+                "--title",
+                TITLE,
+                "--body",
+                TEXT,
+                "--json",
+            ];
             let (exit, res) = ended(held.issue(&foreign), &foreign);
             assert!(exit == 1 && res["error"].as_str().unwrap().contains("no note"));
 
@@ -374,7 +382,8 @@ fn two_layers_in_one_repository_are_sorted_and_keyed_apart() {
                     assert!(!text.contains("note-core-1"), "{text}");
                 }
                 keys.push(body["key"].as_str().unwrap().to_owned());
-                let made = json!({"op":"create_issue","key":body["key"],"number":13,"created":true});
+                let made =
+                    json!({"op":"create_issue","key":body["key"],"number":13,"created":true});
                 taken.answer(&json!({"ok":{"id":"req-1","state":"done","value":made}}).to_string());
                 assert_eq!(ended(command, &args), (0, made));
             }
@@ -395,7 +404,11 @@ fn two_layers_in_one_repository_are_sorted_and_keyed_apart() {
         "Rev line 1.",
         "Rev line 2.",
     ];
-    let at = order.map(|part| prompt.find(part).unwrap_or_else(|| panic!("{part}: {prompt}")));
+    let at = order.map(|part| {
+        prompt
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {prompt}"))
+    });
     assert!(at.is_sorted(), "{at:?} {prompt}");
     // Core was not loaded twice, and demo's project layer was not loaded.
     assert_eq!(prompt.matches("Core, new.").count(), 1, "{prompt}");
@@ -425,13 +438,29 @@ fn a_layer_without_a_place_beside_a_good_one_does_not_end_the_turn() {
             find_none(bridge, "wrapper", "Layer: role reviewer");
         },
         |held| {
-            let bad = ["--layer", "role:designer", "--title", TITLE, "--body", TEXT, "--json"];
+            let bad = [
+                "--layer",
+                "role:designer",
+                "--title",
+                TITLE,
+                "--body",
+                TEXT,
+                "--json",
+            ];
             let (exit, res) = ended(held.issue(&bad), &bad);
             assert!(exit == 1 && res["error"].as_str().unwrap().contains("no task"));
             // Missing --layer is still refused when 2 layers were named.
             let (exit, res) = ended(held.issue(&PROPOSED), &PROPOSED);
             assert!(exit == 1 && res["error"].as_str().unwrap().contains("missing --layer"));
-            let good = ["--layer", "role:reviewer", "--title", TITLE, "--body", TEXT, "--json"];
+            let good = [
+                "--layer",
+                "role:reviewer",
+                "--title",
+                TITLE,
+                "--body",
+                TEXT,
+                "--json",
+            ];
             let command = held.issue(&good);
             let taken = held.taken();
             let key = &taken.1["send"]["body"]["key"];
@@ -468,7 +497,15 @@ fn a_layer_without_a_place_beside_a_good_one_does_not_end_the_turn() {
             find_none(bridge, "demo", "Layer: project demo");
         },
         |held| {
-            let good = ["--layer", "project:demo", "--title", TITLE, "--body", TEXT, "--json"];
+            let good = [
+                "--layer",
+                "project:demo",
+                "--title",
+                TITLE,
+                "--body",
+                TEXT,
+                "--json",
+            ];
             let command = held.issue(&good);
             let taken = held.taken();
             assert_eq!(taken.1["send"]["body"]["repo"], "demo");
@@ -541,7 +578,15 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
         },
         |held| {
             // Comment on the lower-numbered open task (#42), twice with the same call.
-            let rev_args = ["--layer", "role:reviewer", "--title", TITLE, "--body", TEXT, "--json"];
+            let rev_args = [
+                "--layer",
+                "role:reviewer",
+                "--title",
+                TITLE,
+                "--body",
+                TEXT,
+                "--json",
+            ];
             let mut first = Value::Null;
             for repeat in [false, true] {
                 let command = held.issue(&rev_args);
@@ -551,7 +596,10 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
                 let errors = contracts.check_value("req.forge.write.v1", body);
                 assert!(errors.is_empty(), "{errors:?} {body}");
                 assert_eq!(body["op"], "post_comment");
-                assert_eq!((&body["repo"], &body["number"]), (&json!("wrapper"), &json!(42)));
+                assert_eq!(
+                    (&body["repo"], &body["number"]),
+                    (&json!("wrapper"), &json!(42))
+                );
                 let text = body["body"].as_str().unwrap();
                 assert!(text.contains("note-rev-1") && text.contains(TEXT), "{text}");
                 if !repeat {
@@ -580,21 +628,43 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
             assert!(stdout.starts_with("wrapper#42\n"), "{stdout}");
 
             // A second, different call for role:reviewer is refused.
-            let diff = ["--layer", "role:reviewer", "--title", "Other", "--body", TEXT, "--json"];
+            let diff = [
+                "--layer",
+                "role:reviewer",
+                "--title",
+                "Other",
+                "--body",
+                TEXT,
+                "--json",
+            ];
             let (exit, res) = ended(held.issue(&diff), &diff);
             assert!(exit == 1 && res["error"].as_str().unwrap().contains("at most one"));
 
             // A declined comment on demo#55 returns exit 1 with the reason.
-            let demo_args = ["--layer", "project:demo", "--title", TITLE, "--body", TEXT, "--json"];
+            let demo_args = [
+                "--layer",
+                "project:demo",
+                "--title",
+                TITLE,
+                "--body",
+                TEXT,
+                "--json",
+            ];
             let command = held.issue(&demo_args);
             let taken = held.taken();
             let body = &taken.1["send"]["body"];
-            assert_eq!((&body["op"], &body["number"]), (&json!("post_comment"), &json!(55)));
+            assert_eq!(
+                (&body["op"], &body["number"]),
+                (&json!("post_comment"), &json!(55))
+            );
             let declined = json!({"ok":{"id":"req-d","state":"done","value":{
                 "op":"post_comment","key":body["key"],"outcome":"declined"}}});
             taken.answer(&declined.to_string());
             let (exit, res) = ended(command, &demo_args);
-            assert!(exit == 1 && res["error"].as_str().unwrap().contains("demo#55"), "{res}");
+            assert!(
+                exit == 1 && res["error"].as_str().unwrap().contains("demo#55"),
+                "{res}"
+            );
         },
     );
     assert_eq!(r["outcome"], "clean", "{r}");
@@ -662,8 +732,12 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
                 let command = held.issue(&args);
                 let taken = held.taken();
                 let body = &taken.1["send"]["body"];
-                assert_eq!((&body["op"], &body["repo"]), (&json!("create_issue"), &json!(repo)));
-                let made = json!({"op":"create_issue","key":body["key"],"number":99,"created":true});
+                assert_eq!(
+                    (&body["op"], &body["repo"]),
+                    (&json!("create_issue"), &json!(repo))
+                );
+                let made =
+                    json!({"op":"create_issue","key":body["key"],"number":99,"created":true});
                 taken.answer(&json!({"ok":{"id":"req-n","state":"done","value":made}}).to_string());
                 assert_eq!(ended(command, &args), (0, made));
             }
@@ -671,7 +745,10 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
     );
     assert_eq!(r["outcome"], "clean", "{r}");
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
-    assert!(prompt.contains("No open task was found for this layer"), "{prompt}");
+    assert!(
+        prompt.contains("No open task was found for this layer"),
+        "{prompt}"
+    );
     assert!(
         prompt.contains("could not be checked") && prompt.contains("the forge is away"),
         "{prompt}"
@@ -852,7 +929,10 @@ fn a_layer_without_a_place_or_a_turn_without_a_bridge_runs_no_model() {
     );
     assert_eq!(r["outcome"], "prep-failed", "{r}");
     let why = r["why"].as_str().unwrap();
-    assert!(why.contains("context.core") && why.contains("context.layers.reviewer"), "{why}");
+    assert!(
+        why.contains("context.core") && why.contains("context.layers.reviewer"),
+        "{why}"
+    );
     names_no_task(&f, &r, &[]);
 
     let r = f.turn(&distil("project"));

@@ -78,8 +78,8 @@ impl Turn {
             .filter(|v| !v.is_empty())
         {
             Some(raw) => {
-                let layers: BTreeMap<String, Option<String>> =
-                    serde_json::from_str(raw).with_context(|| format!("{LAYERS_ENV} is invalid"))?;
+                let layers: BTreeMap<String, Option<String>> = serde_json::from_str(raw)
+                    .with_context(|| format!("{LAYERS_ENV} is invalid"))?;
                 ensure!(!layers.is_empty(), "{LAYERS_ENV} names no layer");
                 Mode::Lines { layers }
             }
@@ -424,7 +424,9 @@ mod tests {
         // Refused: --unit, unknown layer, unusable layer, bad --layer syntax.
         for (args, why) in [
             (
-                &["--title", "A", "--body", "x", "--layer", "core", "--unit", "roles"][..],
+                &[
+                    "--title", "A", "--body", "x", "--layer", "core", "--unit", "roles",
+                ][..],
                 "--unit",
             ),
             (
@@ -546,7 +548,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!((&commented["number"], &commented["commented"]), (&json!(42), &json!(42)));
+        assert_eq!(
+            (&commented["number"], &commented["commented"]),
+            (&json!(42), &json!(42))
+        );
 
         let whole = "the key is another sender's: \"a\\b\"\na new write takes a new key";
         for line in [
