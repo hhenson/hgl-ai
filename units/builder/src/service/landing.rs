@@ -23,6 +23,25 @@ fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
     format!("{}{repo}.{issue}", prefix(h))
 }
 
+/// The build that is to replace an input of a release.
+pub(super) struct Replacement {
+    pub(super) id: String,
+    /// While it has no record of its own: the document that saved it, and the build.
+    saved: Option<(String, Value)>,
+}
+
+/// The replacement that `r` has saved, while no record in `rows` is that build. The
+/// pointer is written first, and another build can have taken its ID.
+fn unsubmitted<'a>(r: &'a Value, rows: &[Value]) -> Option<&'a Value> {
+    let by = r["replaced"]["by"].as_str()?;
+    let next = &r["replacement"];
+    let host = next["host"].as_str()?;
+    let submitted = rows
+        .iter()
+        .any(|v| v["id"] == by && same_build(v, next, host));
+    (!submitted).then_some(next)
+}
+
 impl Worker {
     // A queued build or a claim has no checkout version yet. Its head
     // may still identify that version through a snapshot or Git history.
@@ -148,6 +167,12 @@ impl Worker {
             if pending(row) && self.can_supply(h, body, packages, &platform, row).await? {
                 return Ok(true);
             }
+            if let Some(next) = unsubmitted(row, rows)
+                && self.can_supply(h, body, packages, &platform, next).await?
+                && !self.is_gone(h, field(next, "host")?).await?
+            {
+                return Ok(true);
+            }
         }
         let submitted: BTreeSet<_> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
         for name in h.doc_keys(CLAIMS).await? {
@@ -164,11 +189,24 @@ impl Worker {
         Ok(false)
     }
 
-    /// A pending build of this host that replaces an input of the release `r`. The input
-    /// itself counts for nothing any more, so the release cannot be packed yet, unless
-    /// another package of the same version is here.
-    pub(super) async fn replaced_input(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+    /// A build of this host that replaces an input of the release `r` and is pending, or
+    /// saved and not submitted yet. The input itself counts for nothing any more, so the
+    /// release cannot be packed yet, unless another package of the same version is here.
+    pub(super) async fn replaced_input(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+    ) -> Result<Option<Replacement>> {
         let rows = records(h).await?;
+        let find = |id: &str| rows.iter().find(|v| v["id"] == id);
+        // `fresh` marks the build that did the work, which can be a gate that `v` reused.
+        let marked = |v: &Value| {
+            [v["id"].as_str(), Some(work(v))]
+                .into_iter()
+                .flatten()
+                .filter_map(find)
+                .find(|v| v["replaced"]["by"].is_string())
+        };
         let (os, arch) = (field(r, "platform")?, field(r, "arch")?);
         let platform = format!("{os}-{arch}");
         let packed = |unit: &Value, version: &Value| {
@@ -184,13 +222,21 @@ impl Worker {
         for old in rows.iter().filter(|v| v["host"] == r["host"]) {
             let mut seen = BTreeSet::new();
             let mut last = old;
-            while let Some(by) = last["replaced"]["by"].as_str()
+            let mut saved = None;
+            while let Some(from) = marked(last)
+                && let Some(by) = from["replaced"]["by"].as_str()
                 && seen.insert(by)
-                && let Some(next) = rows.iter().find(|v| v["id"] == by)
             {
+                if let Some(next) = unsubmitted(from, &rows) {
+                    saved = Some((key(field(from, "id")?), next.clone()));
+                    last = next;
+                    break;
+                }
+                let Some(next) = find(by) else { break };
                 last = next;
             }
-            if seen.is_empty() || !pending(last) {
+            // The new build of a gate itself makes no package.
+            if seen.is_empty() || !pending(last) || last["purpose"] != "artifact" {
                 continue;
             }
             if packages.is_none() {
@@ -210,10 +256,53 @@ impl Worker {
             if self.can_supply(h, r, packages, &platform, old).await?
                 && !packed(&old["unit"], needed)
             {
-                return Ok(Some(field(last, "id")?.to_owned()));
+                let id = field(last, "id")?.to_owned();
+                return Ok(Some(Replacement { id, saved }));
             }
         }
         Ok(None)
+    }
+
+    /// Wait until [`Self::replaced_input`] can have another answer than `input`.
+    pub(super) async fn replacement_changed(
+        &self,
+        h: &dyn Hub,
+        input: &Replacement,
+        stop: &tokio::sync::Notify,
+    ) -> Result<()> {
+        // Each watch gives the current revision first, so no write is missed.
+        let mut builds = h.doc_watch(&key(&input.id)).await?;
+        let Some((from, next)) = &input.saved else {
+            loop {
+                tokio::select! {
+                    () = stop.notified() => return Ok(()),
+                    row = builds.next() => {
+                        if !pending(&row.context("build stream ended")??.value) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        };
+        let mut marks = h.doc_watch(from).await?;
+        loop {
+            tokio::select! {
+                () = stop.notified() => return Ok(()),
+                row = builds.next() => {
+                    let row = row.context("build stream ended")??.value;
+                    // Not where another build has the ID: the mark then gets a new one.
+                    if same_build(&row, next, &self.lane.cfg.host) {
+                        return Ok(());
+                    }
+                }
+                row = marks.next() => {
+                    let row = row.context("build stream ended")??.value;
+                    if row["replaced"]["by"] != input.id.as_str() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 
     pub(super) async fn place_artifact(

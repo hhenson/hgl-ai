@@ -93,6 +93,10 @@ fn work(r: &Value) -> &str {
 #[derive(Debug, thiserror::Error)]
 #[error("build id is already taken")]
 struct IdTaken;
+/// A release that had left the queue is in it again.
+#[derive(Debug, thiserror::Error)]
+#[error("a release input was replaced")]
+struct QueuedAgain;
 /// Whether `old` on `host` is the build that `r` asks for.
 fn same_build(old: &Value, r: &Value, host: &str) -> bool {
     old["host"] == host
@@ -663,6 +667,40 @@ impl Worker {
         Ok(None)
     }
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
+        loop {
+            match self.run_queued(h.clone(), id, cancel).await {
+                Err(error) if error.is::<QueuedAgain>() => {}
+                result => return result,
+            }
+        }
+    }
+    /// The build `d` could not be prepared, for `error`. If `fresh` took the input of a
+    /// release after its last look in the queue, free the checkout and queue the release
+    /// again as `waiting`, its record from the claim: it then waits for the new build.
+    /// Gives the error that ends this attempt.
+    async fn not_prepared(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        mut waiting: Value,
+        error: anyhow::Error,
+    ) -> Result<anyhow::Error> {
+        if d.value["unit"] != "release"
+            || error.to_string() != MISSING_INPUT
+            || self.replaced_input(h, &d.value).await?.is_none()
+        {
+            return Ok(error);
+        }
+        ensure!(
+            self.free_owned(field(&d.value, "id")?).await?,
+            "an earlier command may still run in the checkout"
+        );
+        waiting["status"] = "queued".into();
+        d.value = waiting;
+        self.save(h, d).await?;
+        Ok(QueuedAgain.into())
+    }
+    async fn run_queued(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
         let Some(mut d) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
@@ -733,7 +771,13 @@ impl Worker {
         let r = &mut d.value;
         // One choice of the checks program for the whole build.
         let mut landed = self.landed_checks_for(h.as_ref(), r).await?;
-        let mut job = self.prepare(h.as_ref(), r, &landed, cancel).await?;
+        let mut job = match self.prepare(h.as_ref(), r, &landed, cancel).await {
+            Ok(job) => job,
+            Err(error) => {
+                let error = self.not_prepared(h.as_ref(), &mut d, waiting, error);
+                return Err(error.await?);
+            }
+        };
         let mut tree_key = job.tree_key.clone();
         if r["unit"] == "release" {
             r["packed"] = job.packed.clone();
@@ -826,7 +870,13 @@ impl Worker {
                 // The files of a program can have gone in the meantime. Then another one
                 // judges, and the inputs are no longer the same.
                 landed.retain(|program| self.lane.has_checks(program));
-                job = self.prepare(h.as_ref(), r, &landed, cancel).await?;
+                job = match self.prepare(h.as_ref(), r, &landed, cancel).await {
+                    Ok(job) => job,
+                    Err(error) => {
+                        let error = self.not_prepared(h.as_ref(), &mut d, waiting, error);
+                        return Err(error.await?);
+                    }
+                };
                 ensure!(
                     job.identity.key() == name,
                     "build inputs changed while waiting"

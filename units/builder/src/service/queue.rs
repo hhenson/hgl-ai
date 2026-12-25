@@ -196,22 +196,11 @@ impl Worker {
             if row.doc.value["unit"] == "release"
                 && let Some(input) = self.replaced_input(h, &row.doc.value).await?
             {
-                let mut updates = h.doc_watch(&key(&input)).await?;
-                let ended = async {
-                    loop {
-                        tokio::select! {
-                            () = stop.notified() => return Ok(()),
-                            row = updates.next() => {
-                                if !pending(&row.context("build stream ended")??.value) {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                };
+                let ended = self.replacement_changed(h, &input, &stop);
                 let why = format!(
-                    "waits for build {input}, which replaces one of its inputs: \
-                     `hgl-ai build list` shows it"
+                    "waits for build {}, which replaces one of its inputs: \
+                     `hgl-ai build list` shows it",
+                    input.id
                 );
                 self.wait_for(h, &mut row, &mut place, (For::Inputs, why), ended)
                     .await?;
