@@ -136,8 +136,10 @@ fn release_tests_run_each_program_after_its_tier() {
 #[test]
 fn cap_health_reports_match_health_v1_schema() {
     use hgl_ai_cap::health::{
-        MacOsStack, MethodProbe, SandboxProbe, SyscallProbe, check_settings, evaluate, report,
+        MacOsStack, MethodProbe, SandboxProbe, SyscallProbe, check_settings, evaluate,
+        evaluate_for_profile, report,
     };
+    use hgl_ai_cap::sandbox::Profile;
 
     let inputs = inputs::Inputs::new();
     let mut contracts = Contracts::open(&[inputs.contracts()]).unwrap();
@@ -218,4 +220,52 @@ fn cap_health_reports_match_health_v1_schema() {
     assert!(errors.is_empty(), "{errors:?}: {macos}");
     assert_eq!(macos["checks"][2]["name"], "seatbelt");
     assert_eq!(macos["checks"][2]["level"], "ok");
+
+    // Profile readiness checks (Linux ok, macOS confined fail) match health.v1.
+    let linux_profile = report(&evaluate_for_profile(
+        check_settings(Some(&host_file)),
+        MethodProbe::ScopeUnconfirmed,
+        SandboxProbe::Linux {
+            arch: "x86_64",
+            landlock_abi: Ok(6),
+            seccomp_arch: true,
+            seccomp_status: Some((2, Some(1))),
+            seccomp_install: SyscallProbe::ReachedKernel,
+            sockets_kernel: Ok(()),
+            sockets_listener: SyscallProbe::ReachedKernel,
+            sockets_unix: Ok(()),
+        },
+        Some(Profile::Source),
+    ));
+    let errors = contracts.check("health.v1", &linux_profile);
+    assert!(errors.is_empty(), "{errors:?}: {linux_profile}");
+    let lp = linux_profile["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "profile")
+        .unwrap();
+    assert_eq!(lp["level"], "ok");
+
+    let macos_confined_profile = report(&evaluate_for_profile(
+        check_settings(Some(&host_file)),
+        MethodProbe::MacOsRlimit,
+        SandboxProbe::MacOs {
+            exec_path: hgl_ai_cap::seatbelt::EXEC,
+            exec_ready: true,
+            confined: Ok(true),
+            stack: Err("unused when confined".into()),
+        },
+        Some(Profile::Build),
+    ));
+    let errors = contracts.check("health.v1", &macos_confined_profile);
+    assert!(errors.is_empty(), "{errors:?}: {macos_confined_profile}");
+    let mp = macos_confined_profile["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "profile")
+        .unwrap();
+    assert_eq!(mp["level"], "fail");
+    assert!(mp["fix"].is_string());
 }

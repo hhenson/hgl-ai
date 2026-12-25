@@ -1,8 +1,9 @@
-//! Diagnostic health checks (`hgl-ai cap health [--json]`, `health.v1`).
+//! Diagnostic health checks (`hgl-ai cap health [--json] [--profile NAME]`, `health.v1`).
 //!
 //! Reports active `[cap]` host settings, detected enforcement method, and platform
 //! sandbox readiness without spawning any external commands.
 
+use crate::sandbox::Profile;
 use crate::settings::{CapSettings, SettingsLoad, inspect};
 use hgl_ai_kit::way::{self, Check};
 use serde_json::Value;
@@ -526,17 +527,235 @@ fn probe_sandbox() -> SandboxProbe {
     SandboxProbe::Unsupported(std::env::consts::OS)
 }
 
+fn check_macos_profile(
+    name: &str,
+    exec_path: &str,
+    exec_ready: bool,
+    confined: &Result<bool, String>,
+    stack: &Result<MacOsStack, String>,
+) -> Check {
+    if !exec_ready {
+        return Check::fail(
+            "profile",
+            format!("profile {name} cannot run: {exec_path} not found or not executable"),
+            "verify /usr/bin/sandbox-exec is present and executable",
+        );
+    }
+    match confined {
+        Err(why) => Check::fail(
+            "profile",
+            format!("profile {name} cannot run: confinement query failed: {why}"),
+            "verify macOS Seatbelt sandbox_check availability",
+        ),
+        Ok(true) => Check::fail(
+            "profile",
+            format!(
+                "profile {name} cannot run: already confined (nested Seatbelt profiles refused)"
+            ),
+            "run outside a Seatbelt sandbox to launch sandboxed commands",
+        ),
+        Ok(false) => match stack {
+            Ok(MacOsStack::MultiUser) => Check::ok(
+                "profile",
+                format!("profile {name} ready (seatbelt, {exec_path}, unconfined, multi-user)"),
+            ),
+            Ok(MacOsStack::SingleUser { seat_port }) => Check::ok(
+                "profile",
+                format!(
+                    "profile {name} ready (seatbelt, {exec_path}, single-user, port={seat_port})"
+                ),
+            ),
+            Err(why) => Check::fail(
+                "profile",
+                format!("profile {name} cannot run: stack check failed: {why}"),
+                "check HOME, single-user and HGL_AI_NOTE_ENDPOINT",
+            ),
+        },
+    }
+}
+
+/// Evaluate whether `profile` is runnable from an already-collected [`SandboxProbe`].
+pub fn check_profile(profile: Profile, sandbox: &SandboxProbe) -> Check {
+    let name = profile.name();
+    let SandboxProbe::Linux {
+        arch,
+        landlock_abi,
+        seccomp_arch,
+        seccomp_status,
+        seccomp_install,
+        sockets_listener,
+        sockets_unix,
+        ..
+    } = sandbox
+    else {
+        let check = match sandbox {
+            SandboxProbe::MacOs {
+                exec_path,
+                exec_ready,
+                confined,
+                stack,
+            } => check_macos_profile(name, exec_path, *exec_ready, confined, stack),
+            SandboxProbe::Unsupported(os) => Check::fail(
+                "profile",
+                format!("profile {name} cannot run: no sandbox backend for {os}"),
+                "run on Linux (Landlock ABI 6) or macOS (Seatbelt)",
+            ),
+            SandboxProbe::Linux { .. } => unreachable!(),
+        };
+        return sanitize_check(check);
+    };
+
+    let mut failures = Vec::new();
+    let mut warnings = Vec::new();
+    let mut fail_fixes = Vec::new();
+    let mut warn_fixes = Vec::new();
+    let mut abi = 0;
+
+    match landlock_abi {
+        Ok(v) if *v >= REQUIRED_LANDLOCK_ABI => abi = *v,
+        Ok(v) => {
+            failures.push(format!(
+                "Landlock ABI {v} is below required ABI {REQUIRED_LANDLOCK_ABI}"
+            ));
+            fail_fixes.push("upgrade to Linux 6.12 or later (Landlock ABI 6)");
+        }
+        Err(why) => {
+            failures.push(format!("Landlock unavailable: {why}"));
+            fail_fixes.push("enable Landlock on Linux 6.12 or later (Landlock ABI 6)");
+        }
+    }
+
+    let seccomp_usable = if !*seccomp_arch {
+        failures.push(format!("no seccomp socket filter for architecture {arch}"));
+        fail_fixes.push("run on x86_64 or aarch64");
+        false
+    } else {
+        match (seccomp_status, seccomp_install) {
+            (Some((_, Some(_))), SyscallProbe::ReachedKernel) => true,
+            (Some((_, Some(_))), SyscallProbe::Inconclusive(why)) => {
+                warnings.push(format!("NULL SYS_seccomp probe inconclusive ({why})"));
+                warn_fixes
+                    .push("verify any enclosing seccomp policy allows SYS_seccomp filter install");
+                true
+            }
+            (Some((_, Some(_))), SyscallProbe::Denied(why)) => {
+                failures.push(format!("SYS_seccomp probe failed: {why}"));
+                fail_fixes
+                    .push("remove or relax any enclosing seccomp filter blocking SYS_seccomp");
+                false
+            }
+            (Some((mode, None)), _) => {
+                failures.push(format!(
+                    "CONFIG_SECCOMP_FILTER unavailable ({arch}, mode={mode})"
+                ));
+                fail_fixes.push("enable CONFIG_SECCOMP_FILTER in the kernel");
+                false
+            }
+            (None, _) => {
+                failures.push(format!("seccomp unavailable in /proc/self/status ({arch})"));
+                fail_fixes.push("enable CONFIG_SECCOMP and CONFIG_SECCOMP_FILTER in the kernel");
+                false
+            }
+        }
+    };
+
+    // The `source` profile installs a seccomp user-notification listener over an
+    // AF_UNIX stream socketpair to mediate file mode and timestamp updates (hgl-ai#3573).
+    if profile == Profile::Source && seccomp_usable {
+        match sockets_listener {
+            SyscallProbe::ReachedKernel => {}
+            SyscallProbe::Inconclusive(why) => {
+                warnings.push(format!("NULL seccomp listener probe inconclusive ({why})"));
+                warn_fixes.push(
+                    "verify enclosing seccomp policy allows SECCOMP_FILTER_FLAG_NEW_LISTENER",
+                );
+            }
+            SyscallProbe::Denied(why) => {
+                failures.push(format!("metadata seccomp listener refused ({why})"));
+                fail_fixes
+                    .push("run outside an enclosing sandbox that restricts seccomp listeners");
+            }
+        }
+    }
+    if profile == Profile::Source
+        && let Err(why) = sockets_unix
+    {
+        let msg = format!("AF_UNIX restricted ({why}); stream socketpair unconfirmed");
+        warnings.push(msg);
+        let fix = "verify enclosing policy allows AF_UNIX SOCK_STREAM socketpair";
+        warn_fixes.push(fix);
+    }
+
+    let check = if !failures.is_empty() {
+        let reasons = failures.join("; ");
+        Check::fail(
+            "profile",
+            format!("profile {name} cannot run: {reasons}"),
+            fail_fixes.join("; "),
+        )
+    } else if !warnings.is_empty() {
+        let reasons = warnings.join("; ");
+        Check::warn(
+            "profile",
+            format!("profile {name} prerequisites unconfirmed: {reasons}"),
+            warn_fixes.join("; "),
+        )
+    } else if profile == Profile::Source {
+        Check::ok(
+            "profile",
+            format!(
+                "profile {name} prerequisites met (linux/{arch}, landlock ABI {abi}, \
+                 seccomp + metadata listener; real install unconfirmed)"
+            ),
+        )
+    } else {
+        Check::ok(
+            "profile",
+            format!(
+                "profile {name} prerequisites met (linux/{arch}, landlock ABI {abi}, \
+                 seccomp; real install unconfirmed)"
+            ),
+        )
+    };
+    sanitize_check(check)
+}
+
 /// Evaluate health checks from supplied probe inputs without touching OS state.
 pub fn evaluate(settings: Check, method: MethodProbe, sandbox: SandboxProbe) -> Vec<Check> {
+    evaluate_for_profile(settings, method, sandbox, None)
+}
+
+/// Evaluate health checks from supplied probe inputs, optionally appending a
+/// `"profile"` readiness check for `profile`.
+pub fn evaluate_for_profile(
+    settings: Check,
+    method: MethodProbe,
+    sandbox: SandboxProbe,
+    profile: Option<Profile>,
+) -> Vec<Check> {
     let mut checks = vec![sanitize_check(settings)];
     checks.push(sanitize_check(check_method(&method)));
     checks.extend(check_sandbox(&sandbox).into_iter().map(sanitize_check));
+    if let Some(profile) = profile {
+        checks.push(check_profile(profile, &sandbox));
+    }
     checks
 }
 
 /// Collect live health checks without spawning external commands.
 pub fn collect(host_file: Option<&Path>) -> Vec<Check> {
-    evaluate(check_settings(host_file), probe_method(), probe_sandbox())
+    collect_for_profile(host_file, None)
+}
+
+/// Collect live health checks without spawning external commands, optionally
+/// evaluating readiness for a specific sandbox `profile`.
+pub fn collect_for_profile(host_file: Option<&Path>, profile: Option<Profile>) -> Vec<Check> {
+    evaluate_for_profile(
+        check_settings(host_file),
+        probe_method(),
+        probe_sandbox(),
+        profile,
+    )
 }
 
 /// Render `checks` as a `health.v1` JSON value.
@@ -851,5 +1070,304 @@ mod tests {
                  warn method: rlimit (sandboxed); fix: start user systemd"
             )
         );
+    }
+
+    struct LinuxFixture {
+        arch: &'static str,
+        landlock_abi: Result<u32, String>,
+        seccomp_arch: bool,
+        seccomp_status: Option<(u32, Option<u32>)>,
+        seccomp_install: SyscallProbe,
+        sockets_kernel: Result<(), String>,
+        sockets_listener: SyscallProbe,
+        sockets_unix: Result<(), String>,
+    }
+
+    impl LinuxFixture {
+        fn ready() -> Self {
+            Self {
+                arch: "x86_64",
+                landlock_abi: Ok(6),
+                seccomp_arch: true,
+                seccomp_status: Some((2, Some(1))),
+                seccomp_install: SyscallProbe::ReachedKernel,
+                sockets_kernel: Ok(()),
+                sockets_listener: SyscallProbe::ReachedKernel,
+                sockets_unix: Ok(()),
+            }
+        }
+
+        fn probe(self) -> SandboxProbe {
+            SandboxProbe::Linux {
+                arch: self.arch,
+                landlock_abi: self.landlock_abi,
+                seccomp_arch: self.seccomp_arch,
+                seccomp_status: self.seccomp_status,
+                seccomp_install: self.seccomp_install,
+                sockets_kernel: self.sockets_kernel,
+                sockets_listener: self.sockets_listener,
+                sockets_unix: self.sockets_unix,
+            }
+        }
+    }
+
+    #[test]
+    fn evaluate_for_profile_none_matches_evaluate_exactly() {
+        let probe = LinuxFixture::ready().probe();
+        let plain = evaluate(
+            Check::ok("settings", "defaults"),
+            MethodProbe::ScopeUnconfirmed,
+            probe.clone(),
+        );
+        let with_none = evaluate_for_profile(
+            Check::ok("settings", "defaults"),
+            MethodProbe::ScopeUnconfirmed,
+            probe,
+            None,
+        );
+        assert_eq!(with_none, plain);
+        assert!(with_none.iter().all(|c| c.name != "profile"));
+    }
+
+    #[test]
+    fn check_profile_linux_classifies_landlock_seccomp_and_source_listener() {
+        use clap::ValueEnum as _;
+
+        // All profiles pass on a ready Linux probe.
+        let ready = LinuxFixture::ready().probe();
+        for &profile in Profile::value_variants() {
+            let check = check_profile(profile, &ready);
+            assert_eq!(check.name, "profile");
+            assert_eq!(check.level, Level::Ok, "{profile:?}: {check:?}");
+            assert!(check.fix.is_none());
+            let d = &check.detail;
+            assert!(d.contains(profile.name()), "{d}");
+            if profile == Profile::Source {
+                assert!(d.contains("metadata listener"), "{d}");
+            }
+        }
+
+        // Denied seccomp listener fails `source` while leaving other profiles ready.
+        let no_listener = LinuxFixture {
+            sockets_listener: SyscallProbe::Denied("Permission denied (os error 13)".into()),
+            sockets_kernel: Err("--sockets needs Linux 6.9 or later".into()),
+            sockets_unix: Err("Permission denied (os error 13)".into()),
+            ..LinuxFixture::ready()
+        }
+        .probe();
+        let src_fail = check_profile(Profile::Source, &no_listener);
+        assert_eq!(src_fail.level, Level::Fail);
+        assert!(src_fail.detail.contains("metadata seccomp listener"));
+        assert!(src_fail.fix.is_some());
+        for profile in [
+            Profile::Seat,
+            Profile::Build,
+            Profile::Fetch,
+            Profile::Reviewer,
+        ] {
+            let ok = check_profile(profile, &no_listener);
+            assert_eq!(ok.level, Level::Ok, "{profile:?}: {ok:?}");
+        }
+
+        // Inconclusive seccomp listener warns `source` while leaving other profiles ready.
+        let maybe_listener = LinuxFixture {
+            sockets_listener: SyscallProbe::Inconclusive("unexpected return 0".into()),
+            ..LinuxFixture::ready()
+        }
+        .probe();
+        let src_warn = check_profile(Profile::Source, &maybe_listener);
+        assert_eq!(src_warn.level, Level::Warn);
+        assert!(src_warn.detail.contains("inconclusive"));
+        assert!(src_warn.fix.is_some());
+        let build_ok = check_profile(Profile::Build, &maybe_listener);
+        assert_eq!(build_ok.level, Level::Ok);
+
+        // Restricted AF_UNIX warns `source` independently of listener denial, since the
+        // datagram probe cannot distinguish datagram-only vs blanket AF_UNIX denial.
+        let unix_restricted = LinuxFixture {
+            sockets_unix: Err("Permission denied (os error 13)".into()),
+            ..LinuxFixture::ready()
+        }
+        .probe();
+        let src_unix = check_profile(Profile::Source, &unix_restricted);
+        assert_eq!(src_unix.level, Level::Warn);
+        assert!(src_unix.detail.contains("AF_UNIX"));
+        assert!(src_unix.detail.contains("socketpair"));
+        assert!(src_unix.fix.is_some());
+        for profile in [
+            Profile::Seat,
+            Profile::Build,
+            Profile::Fetch,
+            Profile::Reviewer,
+        ] {
+            let ok = check_profile(profile, &unix_restricted);
+            assert_eq!(ok.level, Level::Ok, "{profile:?}: {ok:?}");
+        }
+
+        // Missing or old Landlock ABI fails every profile with an actionable fix.
+        for bad_abi in [Ok(5), Err("Function not implemented".into())] {
+            let probe = LinuxFixture {
+                landlock_abi: bad_abi,
+                ..LinuxFixture::ready()
+            }
+            .probe();
+            let check = check_profile(Profile::Build, &probe);
+            assert_eq!(check.level, Level::Fail);
+            assert!(check.detail.contains("Landlock"), "{}", check.detail);
+            assert!(check.fix.is_some());
+        }
+
+        // Unsupported seccomp arch, missing kernel support, or denied SYS_seccomp fails.
+        let bad_arch = LinuxFixture {
+            arch: "riscv64",
+            seccomp_arch: false,
+            ..LinuxFixture::ready()
+        }
+        .probe();
+        let check = check_profile(Profile::Seat, &bad_arch);
+        assert_eq!(check.level, Level::Fail);
+
+        let no_filter = LinuxFixture {
+            seccomp_status: Some((0, None)),
+            ..LinuxFixture::ready()
+        }
+        .probe();
+        let check = check_profile(Profile::Fetch, &no_filter);
+        assert_eq!(check.level, Level::Fail);
+
+        let no_proc = LinuxFixture {
+            seccomp_status: None,
+            ..LinuxFixture::ready()
+        }
+        .probe();
+        let check = check_profile(Profile::Test, &no_proc);
+        assert_eq!(check.level, Level::Fail);
+
+        let denied_seccomp = LinuxFixture {
+            seccomp_install: SyscallProbe::Denied("Invalid argument\nforged".into()),
+            ..LinuxFixture::ready()
+        }
+        .probe();
+        let denied = check_profile(Profile::Implementor, &denied_seccomp);
+        assert_eq!(denied.level, Level::Fail);
+        assert!(denied.detail.contains("SYS_seccomp"));
+        assert!(!denied.detail.contains('\n'), "{}", denied.detail);
+        assert!(denied.fix.is_some());
+
+        // Inconclusive SYS_seccomp warns when Landlock is ready.
+        let maybe_seccomp = LinuxFixture {
+            seccomp_install: SyscallProbe::Inconclusive("unexpected return 0".into()),
+            ..LinuxFixture::ready()
+        }
+        .probe();
+        let warned = check_profile(Profile::Build, &maybe_seccomp);
+        assert_eq!(warned.level, Level::Warn);
+        assert!(warned.detail.contains("inconclusive"));
+        assert!(warned.fix.is_some());
+
+        // Multiple Linux failures are combined in one failing profile check.
+        let both = LinuxFixture {
+            landlock_abi: Ok(4),
+            seccomp_install: SyscallProbe::Denied("Operation not permitted".into()),
+            ..LinuxFixture::ready()
+        }
+        .probe();
+        let combined = check_profile(Profile::Build, &both);
+        assert_eq!(combined.level, Level::Fail);
+        assert!(combined.detail.contains("Landlock ABI 4"));
+        assert!(combined.detail.contains("SYS_seccomp"));
+        let fix = combined.fix.as_deref().unwrap();
+        assert!(fix.contains("Landlock ABI 6"), "{fix}");
+        assert!(fix.contains("SYS_seccomp"), "{fix}");
+    }
+
+    #[test]
+    fn check_profile_macos_and_unsupported_classify_readiness_and_confinement() {
+        let ready_multi = SandboxProbe::MacOs {
+            exec_path: crate::seatbelt::EXEC,
+            exec_ready: true,
+            confined: Ok(false),
+            stack: Ok(MacOsStack::MultiUser),
+        };
+        let ok = check_profile(Profile::Build, &ready_multi);
+        assert_eq!(ok.name, "profile");
+        assert_eq!(ok.level, Level::Ok);
+        assert!(ok.detail.contains("build"));
+        assert!(ok.detail.contains("multi-user"));
+        assert!(ok.fix.is_none());
+
+        let ready_single = SandboxProbe::MacOs {
+            exec_path: crate::seatbelt::EXEC,
+            exec_ready: true,
+            confined: Ok(false),
+            stack: Ok(MacOsStack::SingleUser { seat_port: 9443 }),
+        };
+        let ok_single = check_profile(Profile::Seat, &ready_single);
+        assert_eq!(ok_single.level, Level::Ok);
+        assert!(ok_single.detail.contains("port=9443"));
+
+        // Already confined macOS process fails `--profile` even though generic seatbelt warns.
+        let confined = SandboxProbe::MacOs {
+            exec_path: crate::seatbelt::EXEC,
+            exec_ready: true,
+            confined: Ok(true),
+            stack: Err("unused when confined".into()),
+        };
+        let checks = evaluate_for_profile(
+            Check::ok("settings", "defaults"),
+            MethodProbe::MacOsRlimit,
+            confined,
+            Some(Profile::Fetch),
+        );
+        assert!(way::any_fail(&checks));
+        let seatbelt = checks.iter().find(|c| c.name == "seatbelt").unwrap();
+        assert_eq!(seatbelt.level, Level::Warn);
+        let profile = checks.iter().find(|c| c.name == "profile").unwrap();
+        assert_eq!(profile.level, Level::Fail);
+        assert!(profile.detail.contains("nested Seatbelt"));
+        assert!(profile.fix.is_some());
+
+        // Missing sandbox-exec, confinement query failure, and stack error all fail.
+        let no_exec = SandboxProbe::MacOs {
+            exec_path: crate::seatbelt::EXEC,
+            exec_ready: false,
+            confined: Ok(false),
+            stack: Ok(MacOsStack::MultiUser),
+        };
+        let check = check_profile(Profile::Source, &no_exec);
+        assert_eq!(check.level, Level::Fail);
+
+        let bad_query = SandboxProbe::MacOs {
+            exec_path: crate::seatbelt::EXEC,
+            exec_ready: true,
+            confined: Err("sandbox_check failed".into()),
+            stack: Ok(MacOsStack::MultiUser),
+        };
+        let check = check_profile(Profile::Seat, &bad_query);
+        assert_eq!(check.level, Level::Fail);
+
+        let bad_stack = SandboxProbe::MacOs {
+            exec_path: crate::seatbelt::EXEC,
+            exec_ready: true,
+            confined: Ok(false),
+            stack: Err("service HOME is missing".into()),
+        };
+        let stack_fail = check_profile(Profile::Build, &bad_stack);
+        assert_eq!(stack_fail.level, Level::Fail);
+        assert!(stack_fail.detail.contains("stack check failed"));
+        assert!(stack_fail.fix.is_some());
+
+        // Unsupported OS fails every profile with an actionable fix.
+        let unsupported = evaluate_for_profile(
+            Check::ok("settings", "defaults"),
+            MethodProbe::OtherRlimit,
+            SandboxProbe::Unsupported("freebsd"),
+            Some(Profile::Source),
+        );
+        assert!(way::any_fail(&unsupported));
+        let profile = unsupported.iter().find(|c| c.name == "profile").unwrap();
+        assert_eq!(profile.level, Level::Fail);
+        assert!(profile.detail.contains("freebsd"));
+        assert!(profile.fix.is_some());
     }
 }
