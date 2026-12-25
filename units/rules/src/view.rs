@@ -39,10 +39,11 @@ pub fn schedules_lines(schedules: &Value) -> String {
     lines.join("\n")
 }
 
+fn str_field<'a>(m: &'a serde_json::Map<String, Value>, k: &str) -> &'a str {
+    m.get(k).and_then(Value::as_str).unwrap_or_default()
+}
+
 fn schedule_cadence(schedule: &Value) -> String {
-    let str_field = |m: &serde_json::Map<String, Value>, k: &str| {
-        m.get(k).and_then(Value::as_str).unwrap_or_default()
-    };
     if let Some(every) = schedule.get("every").and_then(Value::as_object) {
         let period = every.get("period").and_then(Value::as_i64).unwrap_or(0);
         let offset = every.get("offset").and_then(Value::as_i64).unwrap_or(0);
