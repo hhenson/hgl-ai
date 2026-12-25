@@ -117,7 +117,7 @@
               "life": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Added (hgl-ai#4531): the life of the task that the place is of, as cmd.tree.make `life` numbers it; 0 for the first, or where no request named one. Who asks for a removal takes it from here for `tree remove --life`. Absent: a main tree, v2's, or not stated."
+                "description": "Added (hgl-ai#4531): the life of the task that the place is of, as cmd.tree.make `life` numbers it; 0 for the first, or where no request named one. Only the service that carries out an operator's `tree-remove` takes `tree remove --life` from here, once, when it first takes the request. A caller at a task's end never does: the place can be of a later life by then, so it passes the life of the task that it ends, also where there is no row (cmd.tree.remove). Absent: a main tree, v2's, or not stated."
               },
               "families": {
                 "type": "array",
