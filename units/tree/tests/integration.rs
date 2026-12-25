@@ -13,6 +13,8 @@ use std::{
 
 #[path = "integration/kept.rs"]
 mod kept;
+#[path = "integration/life.rs"]
+mod life;
 #[path = "integration/recover.rs"]
 mod recover;
 #[path = "integration/submodules.rs"]

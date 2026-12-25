@@ -328,6 +328,10 @@ impl Trees {
                 file
             };
             result["file"] = json!(file);
+            let saved = p.earlier_saved()?;
+            if !saved.is_empty() {
+                result["saved"] = json!(saved);
+            }
         } else {
             self.main_tree(p, ask.at.as_deref(), reused)?;
             self.fill_place(p, Fill::Copy)?;

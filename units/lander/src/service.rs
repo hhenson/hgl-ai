@@ -514,16 +514,18 @@ fn renewed(done: Renewed) -> Changed {
     }
 }
 
-/// Where the saved queue cannot be read: why, with the operator's whole command past it.
-async fn renewable(repo: &str, remotes: &Remotes, e: anyhow::Error) -> anyhow::Error {
-    let Some(at) = e.downcast_ref::<Unread>().map(|unread| unread.at) else {
-        return e;
-    };
-    let why = cut(&format!("{e:#}"), LINE);
-    let (receiver, then) = match remotes.identity().await {
+fn renewable_error(
+    repo: &str,
+    at: u64,
+    why: &anyhow::Error,
+    identity: Result<String>,
+    receiver_error_chars: usize,
+) -> anyhow::Error {
+    let why = cut(&format!("{why:#}"), LINE);
+    let (receiver, then) = match identity {
         Ok(now) => (now, String::new()),
         Err(e) => {
-            let e = cut(&format!("{e:#}"), 100);
+            let e = cut(&format!("{e:#}"), receiver_error_chars);
             (
                 "ID".into(),
                 format!(" (the receiver's ID is not known: {e})"),
@@ -532,6 +534,20 @@ async fn renewable(repo: &str, remotes: &Remotes, e: anyhow::Error) -> anyhow::E
     };
     let command = overrides::renewal(repo, at, &receiver);
     anyhow::anyhow!("{why}. If the forge is no copy, renew the queue: {command}{then}")
+}
+
+/// Where the saved queue cannot be read: why, with the operator's whole command past it.
+async fn renewable(
+    repo: &str,
+    remotes: &Remotes,
+    e: anyhow::Error,
+    receiver_error_chars: usize,
+) -> anyhow::Error {
+    let Some(at) = e.downcast_ref::<Unread>().map(|unread| unread.at) else {
+        return e;
+    };
+    let identity = remotes.identity().await;
+    renewable_error(repo, at, &e, identity, receiver_error_chars)
 }
 
 fn wrong_task(task: u64) -> String {
@@ -557,7 +573,8 @@ async fn settle(
 impl Lander {
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
-        let history = History::open(hub.clone()).await?;
+        let figures = settings.current().figures;
+        let history = History::open(hub.clone(), &figures).await?;
         let mended = Arc::new(Mended::default());
         if let Some((name, how)) = history.mended() {
             mended.add(name, how);
@@ -702,6 +719,7 @@ impl Lander {
         }
         let journal = slot.journal.as_mut().expect("journal");
         journal.count_first(figures.attempts_counted, figures.attempts_reason_chars);
+        journal.compact_batch(figures.dispatch_compact_batch);
         Ok(journal)
     }
 
@@ -784,6 +802,7 @@ impl Lander {
         // The copy can be behind, so it alone refuses and ends nothing.
         let (task, made) = {
             let mut history = self.history.lock().await;
+            history.configure(&s.figures);
             (history.task_of(repo, pr).await, history.made())
         };
         let task = task.context(NotNow("the lander cannot read its evidence"))?;
@@ -891,6 +910,8 @@ impl Lander {
 
     /// The task that Forge names for this pull request, read to the EVT tail.
     async fn task_now(&self, repo: &str, pr: u64) -> Result<Option<u64>> {
+        let figures = self.settings.current().figures;
+        self.history.lock().await.configure(&figures);
         self.of_evt(history::task_now(self.hub.as_ref(), &self.history, repo, pr).await)
     }
 
@@ -906,6 +927,8 @@ impl Lander {
     /// The asker can have read further than this lander has.
     async fn came_back(&self, change: (&str, u64, &str), after: u64) -> Result<bool> {
         let (repo, pr, _) = change;
+        let figures = self.settings.current().figures;
+        self.history.lock().await.configure(&figures);
         let pulls = history::pulls_now(self.hub.as_ref(), &self.history, repo, pr).await;
         let pulls = self.of_evt(pulls)?;
         Ok(visits::came_back(pulls.iter(), change, after))
@@ -1323,7 +1346,11 @@ impl Lander {
             }
             let mut slot = match self.open_slot(&r, &lane.repo, &s.figures).await {
                 Ok(slot) => slot,
-                Err(e) => return Err(renewable(&lane.repo, remotes, e).await),
+                Err(e) => {
+                    return Err(
+                        renewable(&lane.repo, remotes, e, s.figures.receiver_error_chars).await,
+                    );
+                }
             };
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             let show = |j: &Journal| self.show_count(&lane.repo, j);
@@ -1377,8 +1404,9 @@ impl Lander {
                     // It can take long. A head pushed meanwhile is noted all the
                     // same, or its evidence would not count afterwards.
                     if waits
-                        && let Err(unseen) =
-                            self.see(&mut lane.visits, &lane.repo, remotes, &asks).await
+                        && let Err(unseen) = self
+                            .see(&mut lane.visits, &lane.repo, remotes, &asks, &s.figures)
+                            .await
                     {
                         let why = redact(&format!("{unseen:#}"));
                         tracing::warn!(repo = lane.repo, %why, "visits not known");
@@ -1445,7 +1473,9 @@ impl Lander {
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
-        let unseen = self.see(&mut lane.visits, &lane.repo, remotes, &asks).await;
+        let unseen = self
+            .see(&mut lane.visits, &lane.repo, remotes, &asks, &s.figures)
+            .await;
         // Before any landing of this round, so that the events keep the order of `main`.
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
             Ok(more) => (more, None),
@@ -1723,10 +1753,12 @@ impl Lander {
         repo: &str,
         remotes: &Remotes,
         asks: &[(LandAsk, (usize, usize))],
+        figures: &Figures,
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
             let mut history = self.history.lock().await;
+            history.configure(figures);
             (history.told(repo, &known).await?, history.through())
         };
         let known = self.visits(seen, repo).await?;
@@ -1855,6 +1887,7 @@ impl Lander {
         };
         let (view, task) = {
             let mut history = self.history.lock().await;
+            history.configure(&s.figures);
             let view = history.view_past(target, issues, turns.as_ref()).await?;
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
@@ -3060,7 +3093,10 @@ fn cut(why: &str, room: usize) -> String {
     if why.chars().count() <= room {
         return why;
     }
-    let kept: String = why.chars().take(room.saturating_sub(3)).collect();
+    if room <= 3 {
+        return why.chars().take(room).collect();
+    }
+    let kept: String = why.chars().take(room - 3).collect();
     kept + "..."
 }
 
@@ -3153,12 +3189,12 @@ impl Unit for Front {
         if let Err(e) = lander.same_evt().await {
             return Handled::Stuck(redact(&e.to_string()));
         }
-        let bytes = lander.settings.current().figures.page_bytes;
+        let figures = lander.settings.current().figures;
         let mut history = lander.history.lock().await;
-        let mut taken = history.take(msg, bytes).await;
+        let mut taken = history.take(msg, &figures).await;
         if taken.is_err() {
             // Another instance wrote first, or the write's outcome is lost.
-            match History::reload(lander.hub.clone()).await {
+            match History::reload(lander.hub.clone(), &figures).await {
                 Ok(saved) if saved.made() == history.made() => {
                     if let Some((name, how)) = saved.mended() {
                         lander.mended.add(name, how);
@@ -3171,7 +3207,7 @@ impl Unit for Front {
                 }
                 Err(e) => return Handled::Stuck(redact(&e.to_string())),
             }
-            taken = history.take(msg, bytes).await;
+            taken = history.take(msg, &figures).await;
         }
         drop(history);
         match taken {

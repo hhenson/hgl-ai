@@ -991,8 +991,9 @@ test("an active task matches its usual step duration by unit, falling back to th
       task(6, { name: "WAITING", for: "review", since: "20261223T114000Z" }),
       // Reported block uses raw state (WAITING, owner): 40 min > 30 min -> late.
       task(7, { name: "WAITING", for: "owner", detail: "blocked", since: "20261223T112000Z" }),
-      // Unit row with usual_s 0 gives no usual duration and does not fall back.
+      // Unit row with usual_s 0 is preserved (does not fall back); hour-old task is late, 0s is on time.
       task(8, { name: "BUILDING", since: "20261223T110000Z" }),
+      task(11, { name: "BUILDING", since: "20261223T120000Z" }),
       // Non-active tasks (queue, landed) get no usual duration and are never late.
       task(9, { name: "WAITING", for: "room", since: "20261223T100000Z" }),
       task(10, { name: "DONE", since: "20261223T100000Z" }, { landed: { place: 10 } }),
@@ -1004,6 +1005,7 @@ test("an active task matches its usual step duration by unit, falling back to th
     "doc.state.thread.demo.5": { issue_text: { title: "v3 console: review wait" } },
     "doc.state.thread.demo.6": { issue_text: { title: "v3 builder: review wait" } },
     "doc.state.thread.demo.8": { issue_text: { title: "v3 console: build fast" } },
+    "doc.state.thread.demo.11": { issue_text: { title: "v3 console: build just started" } },
   };
   const { active, queue, landed } = model.tasks(all, STATUS, NOW);
   const by = (rows) => Object.fromEntries(rows.map((r) => [r.name, [r.usual, r.usualMs, r.late]]));
@@ -1015,7 +1017,8 @@ test("an active task matches its usual step duration by unit, falling back to th
     "demo#5": ["20 min", 1_200_000, false],
     "demo#6": ["15 min", 900_000, true],
     "demo#7": ["30 min", 1_800_000, true],
-    "demo#8": ["", null, false],
+    "demo#8": ["less than a minute", 0, true],
+    "demo#11": ["less than a minute", 0, false],
   });
   assert.deepEqual(by(queue), { "demo#9": ["", null, false] });
   assert.deepEqual(by(landed), { "demo#10": ["", null, false] });

@@ -107,6 +107,9 @@ Missing in the documents, asked for on hgl-ai#3825:
   its own, with the issues that it waits for; and the text of a reported block (hgl-ai#4414).
   Until then the page names no such issue and says "Blocked by other work" of no task. A
   timeline has no detail: in a story a reported block that is over is a wait for a person.
+- `doc.state.task`: the issue's `unit:*` labels (hgl-ai#5383). Until then, matching an active
+  task against `doc.state.usual.<repo>` uses the single unit named in its issue title (`area`)
+  and falls back to the repository-wide row when the title names none or several.
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.

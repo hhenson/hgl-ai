@@ -240,7 +240,7 @@ function usualFor(docs, t, unit, asked = false) {
   const same = (r) => r.state === state.name && (r.for ?? null) === (state.for ?? null);
   const matched = (unit ? rows.find((r) => same(r) && r.unit === unit) : null)
     ?? rows.find((r) => same(r) && !r.unit);
-  return matched?.usual_s > 0 ? matched.usual_s : null;
+  return typeof matched?.usual_s === "number" && matched.usual_s >= 0 ? matched.usual_s : null;
 }
 
 /** `title` is the issue's, from the task's thread. `asked`: a question about it is open. */
@@ -253,7 +253,7 @@ export function row(key, t, status, title = "", asked = false, docs = null, now 
   // The title of a fault says what was wrong, so alone it reads as if that had landed.
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
   const usualSec = docs ? usualFor(docs, t, area, asked) : null;
-  const usualMs = usualSec ? usualSec * 1000 : null;
+  const usualMs = usualSec === null ? null : usualSec * 1000;
   const started = time(t.state?.since);
   return {
     key,
@@ -270,7 +270,7 @@ export function row(key, t, status, title = "", asked = false, docs = null, now 
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",
     since: t.state?.since ?? null,
-    usual: usualMs ? length(usualMs) : "",
+    usual: usualMs === null ? "" : length(usualMs),
     usualMs,
     late: Boolean(usualMs !== null && started !== null && now !== null && now - started > usualMs),
     workers: workers(t),

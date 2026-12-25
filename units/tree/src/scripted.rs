@@ -317,3 +317,27 @@ fn a_tree_gone_by_the_end_of_its_measure_has_no_row() {
         .collect();
     assert!(!paths.contains(&gone) && paths.contains(&kept), "{paths:?}");
 }
+
+#[test]
+fn a_listing_states_each_task_places_life() {
+    let f = fixture();
+    place(&f.trees, 1);
+    let second = place(&f.trees, 2);
+    std::fs::write(second.with_file_name("life.json"), r#"{"life":70}"#).unwrap();
+    let broken = place(&f.trees, 3);
+    std::fs::write(broken.with_file_name("life.json"), "{").unwrap();
+    let main = f.trees.layout.root().join(".main/demo/src");
+    std::fs::create_dir_all(&main).unwrap();
+    std::fs::write(main.join(".git"), "gitdir: /nowhere\n").unwrap();
+    let rows = f.trees.rows_measured(None, tree_sizes).unwrap();
+    let life_of = |key: &str| {
+        let rows = rows.as_array().unwrap();
+        let row = rows.iter().find(|r| r["key"] == key).unwrap();
+        row.get("life").cloned()
+    };
+    assert_eq!(life_of("test=demo=1"), Some(0.into()));
+    assert_eq!(life_of("test=demo=2"), Some(70.into()));
+    assert_eq!(life_of("test=demo=3"), None);
+    assert_eq!(life_of("test=demo"), None);
+    assert_eq!(life_of("test.worker.demo-7"), None);
+}

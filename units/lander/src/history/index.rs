@@ -13,10 +13,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 const NODES: &str = "doc.lander.evidence.index.";
-/// The most rows of one document. A row is a key and a small value.
-pub(super) const WIDE: usize = 256;
-/// Documents kept in memory after a read.
-const KEPT: usize = 64;
 
 /// What to set, or with `None` to take out.
 pub(super) type Changes = BTreeMap<String, Option<Value>>;
@@ -61,8 +57,18 @@ impl<T: Clone> Lately<T> {
     }
 
     pub fn put(&mut self, id: &str, value: T) {
+        if self.most == 0 {
+            return;
+        }
         self.all.push_back((id.into(), value));
-        if self.all.len() > self.most {
+        while self.all.len() > self.most {
+            self.all.pop_front();
+        }
+    }
+
+    pub fn resize(&mut self, most: usize) {
+        self.most = most;
+        while self.all.len() > self.most {
             self.all.pop_front();
         }
     }
@@ -98,12 +104,17 @@ fn change(rows: &mut BTreeMap<String, Value>, changes: Changes) {
 }
 
 impl Index {
-    pub fn new(hub: Arc<dyn Hub>, wide: usize) -> Self {
+    pub fn new(hub: Arc<dyn Hub>, wide: usize, cache: usize) -> Self {
         Self {
             hub,
-            wide,
-            read: Lately::new(KEPT),
+            wide: wide.max(2),
+            read: Lately::new(cache),
         }
+    }
+
+    pub fn configure(&mut self, wide: usize, cache: usize) {
+        self.wide = wide.max(2);
+        self.read.resize(cache);
     }
 
     async fn node(&mut self, at: &Ref) -> Result<(Arc<Node>, Revision)> {
@@ -299,7 +310,7 @@ mod tests {
     async fn rows_come_back_in_order_from_small_documents_and_old_ones_go() -> Result<()> {
         let (hub, _) = MemoryHub::scripted();
         let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
-        let mut index = Index::new(own.clone(), 4);
+        let mut index = Index::new(own.clone(), 4, 64);
         let mut root = None;
         let mut want = BTreeMap::new();
         for round in 0..20 {
@@ -317,7 +328,7 @@ mod tests {
             index.forget(old).await;
             root = new;
             // As after a restart.
-            index = Index::new(own.clone(), 4);
+            index = Index::new(own.clone(), 4, 64);
             for start in ["", "0#", "1#", "2#", "3#"] {
                 let found = index.under(root.as_ref(), start).await?;
                 let of = want.iter().filter(|(key, _)| key.starts_with(start));
@@ -359,7 +370,7 @@ mod tests {
             let (hub, _) = MemoryHub::scripted();
             let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
             let rows = (0..9).map(|n| (key(n), Some(json!(n)))).collect();
-            let (root, _) = Index::new(own.clone(), 4).update(None, rows).await?;
+            let (root, _) = Index::new(own.clone(), 4, 64).update(None, rows).await?;
             let name = own.doc_keys(NODES).await?.remove(0);
             let doc = own.doc_get(&name).await?.context("no document")?;
             if gone {
@@ -368,7 +379,7 @@ mod tests {
                 own.doc_update(&name, json!({"rows":{}}), doc.revision)
                     .await?;
             }
-            let mut index = Index::new(own, 4);
+            let mut index = Index::new(own, 4, 64);
             let e = index.under(root.as_ref(), "").await.unwrap_err();
             assert!(e.to_string().starts_with("lost evidence"), "{e}");
             let e = index.check(root.as_ref()).await.unwrap_err();
@@ -378,6 +389,43 @@ mod tests {
             let of_root = root.is_some_and(|root| name.ends_with(&root.id));
             assert_eq!(left, if of_root { 0 } else { 6 });
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wide_and_cache_capacity_can_be_configured() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let rows: Changes = (0..10).map(|n| (key(n), Some(json!(n)))).collect();
+        let mut index = Index::new(own, 3, 2);
+        let (root, _) = index.update(None, rows).await?;
+        assert!(index.read.len() <= 2);
+        for w in hub.writes() {
+            let rows = w.value["rows"].as_object().map(|r| r.len());
+            let parts = w.value["parts"].as_array().map(Vec::len);
+            assert!(rows.or(parts).is_some_and(|n| (1..=3).contains(&n)));
+        }
+        // Shrinking the cache evicts older nodes, and 0 disables caching.
+        index.configure(2, 1);
+        assert_eq!(index.read.len(), 1);
+        let found = index.under(root.as_ref(), "").await?;
+        assert_eq!(found.len(), 10);
+        assert_eq!(index.read.len(), 1);
+        index.configure(2, 0);
+        assert_eq!(index.read.len(), 0);
+        let found = index.under(root.as_ref(), "").await?;
+        assert_eq!(found.len(), 10);
+        assert_eq!(index.read.len(), 0);
+        // The updated fanout applies to subsequent writes.
+        let before = hub.writes().len();
+        let more: Changes = (10..16).map(|n| (key(n), Some(json!(n)))).collect();
+        let (root, _) = index.update(root.as_ref(), more).await?;
+        for w in hub.writes().into_iter().skip(before) {
+            let rows = w.value["rows"].as_object().map(|r| r.len());
+            let parts = w.value["parts"].as_array().map(Vec::len);
+            assert!(rows.or(parts).is_some_and(|n| (1..=2).contains(&n)));
+        }
+        assert_eq!(index.under(root.as_ref(), "").await?.len(), 16);
         Ok(())
     }
 }

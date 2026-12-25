@@ -206,7 +206,7 @@ impl Source {
         if self.until_ended && value["status"].as_str().is_some_and(|s| !live.contains(&s)) {
             return Ok(None);
         }
-        if !schema::accepts(self.contract, &value) {
+        if !accepts(self.contract, &value) {
             return Err(format!("not {}", self.contract));
         }
         let mut value = match self.fields {
@@ -219,9 +219,45 @@ impl Source {
     }
 }
 
+const USUAL_MOST_RECENT: usize = 50;
+
+/// Schema check plus contract reader checks that JSON Schema does not express.
+fn accepts(contract: &str, value: &Value) -> bool {
+    if !schema::accepts(contract, value) {
+        return false;
+    }
+    contract != "doc.state.usual.v1" || usual_ok(value)
+}
+
+/// Reader checks stated in `doc.state.usual.v1`: no duplicate `(state, for, unit)`
+/// keys, and at most `USUAL_MOST_RECENT` durations in `recent_s`.
+fn usual_ok(value: &Value) -> bool {
+    let Some(rows) = value["rows"].as_array() else {
+        return false;
+    };
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let key = (
+            row["state"].as_str(),
+            row.get("for").and_then(Value::as_str),
+            row.get("unit").and_then(Value::as_str),
+        );
+        if !seen.insert(key) {
+            return false;
+        }
+        let Some(recent) = row["recent_s"].as_array() else {
+            return false;
+        };
+        if recent.len() > USUAL_MOST_RECENT {
+            return false;
+        }
+    }
+    true
+}
+
 /// `value` as its contract has it, with known secrets masked.
 pub fn read(contract: &str, mut value: Value) -> Result<Value, String> {
-    if !schema::accepts(contract, &value) {
+    if !accepts(contract, &value) {
         return Err(format!("not {contract}"));
     }
     mask(&mut value);

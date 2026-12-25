@@ -496,3 +496,61 @@ async fn the_page_has_usual_step_durations() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn usual_step_durations_enforce_reader_checks() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let name = "doc.state.usual.demo";
+    let valid = example("state/doc.state.usual.v1.examples/ok/steps.json");
+    let at = state.doc_create(name, valid.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+
+        // Duplicate (state, for, unit) keys are refused.
+        let mut dup = valid.clone();
+        let extra = json!({
+            "state": "CODING",
+            "unit": "console",
+            "usual_s": 900,
+            "count": 1,
+            "recent_s": [900],
+        });
+        dup["rows"].as_array_mut().unwrap().push(extra);
+        let at = state.doc_update(name, dup, at).await.unwrap();
+        let update = reader
+            .until(|u| u["status"]["refused"] == json!([name]))
+            .await;
+        assert_eq!(update["docs"], json!({ name: null }));
+
+        // Exactly 50 recent durations is accepted.
+        let mut fifty = valid.clone();
+        fifty["rows"][0]["recent_s"] = json!(vec![600; 50]);
+        let at = state.doc_update(name, fifty, at).await.unwrap();
+        let update = reader.until(|u| u["docs"].get(name).is_some()).await;
+        assert!(update["docs"][name]["rows"].is_array());
+        assert_eq!(update["status"]["refused"], json!([]));
+
+        // More than 50 recent durations is refused.
+        let mut fifty_one = valid.clone();
+        fifty_one["rows"][0]["recent_s"] = json!(vec![600; 51]);
+        state.doc_update(name, fifty_one, at).await.unwrap();
+        let update = reader
+            .until(|u| u["status"]["refused"] == json!([name]))
+            .await;
+        assert_eq!(update["docs"], json!({ name: null }));
+
+        // Duplicate repo-wide rows (without unit) are refused too, also via feed::read.
+        let mut dup_repo = valid;
+        let extra = json!({
+            "state": "CODING",
+            "usual_s": 900,
+            "count": 1,
+            "recent_s": [900],
+        });
+        dup_repo["rows"].as_array_mut().unwrap().push(extra);
+        assert!(feed::read("doc.state.usual.v1", dup_repo).is_err());
+    })
+    .await;
+}
