@@ -59,6 +59,9 @@ fn command_with_policy(
     cargo_home: Option<&OsStr>,
     confined: bool,
 ) -> CmdSpec {
+    // Checked on agy 1.6.4 (1.5.x not checked): the CLI loads the checkout's AGENTS.md
+    // on its own and has no flag, setting or env var to turn that off without replacing
+    // the default agent (#5119).
     let mut a: Vec<OsString> = Vec::new();
     let s = |a: &mut Vec<OsString>, v: &[&str]| a.extend(v.iter().map(OsString::from));
     s(

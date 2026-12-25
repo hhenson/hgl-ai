@@ -560,6 +560,27 @@ async fn a_place_in_the_index_that_its_page_lacks_is_an_error() {
     }
 }
 
+/// hgl-ai#5255: an override goes on without a task that cannot be read, and not in another EVT.
+#[tokio::test]
+async fn a_lost_page_does_not_hide_that_evt_was_made_again() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let m = event(&hub, "evt.forge.pr", 1).await;
+    h.take(&m, 1).await.unwrap();
+    let first = format!("{PAGES}{}", h.head.pages[0]);
+    put_away_all(&hub, &mut h).await;
+    let own = hub.connect("lander");
+    let doc = own.doc_get(&first).await.unwrap().unwrap();
+    own.doc_delete(&first, doc.revision).await.unwrap();
+    let history = Mutex::new(load(&hub).await);
+    let e = task_now(&own, &history, "demo", 1).await.unwrap_err();
+    assert!(!e.is::<Remade>(), "{e:#}");
+    assert!(format!("{e:#}").contains("lost evidence page"), "{e:#}");
+    hub.remake_stream("EVT");
+    let e = task_now(&own, &history, "demo", 1).await.unwrap_err();
+    assert!(e.is::<Remade>(), "{e:#}");
+}
+
 #[tokio::test]
 async fn an_open_pull_request_is_found_in_the_index_until_it_is_over() {
     let (hub, _) = MemoryHub::scripted();
