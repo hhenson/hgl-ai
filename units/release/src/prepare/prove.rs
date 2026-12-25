@@ -17,9 +17,7 @@ use hgl_ai_kit::{
 };
 use serde_json::json;
 
-use super::{
-    Held, Preparer, question::withdraw_in_doc, rehearse::REHEARSAL, set_step,
-};
+use super::{Held, Preparer, question::withdraw_in_doc, rehearse::REHEARSAL, set_step};
 use crate::{
     ask::{self, Refused},
     cut,

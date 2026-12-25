@@ -313,7 +313,9 @@ impl Preparer {
             ask: Some(asked.id.clone()),
             ..About::default()
         };
-        let event = Draft::new(QUESTION_KIND, body).id(&withdraw.event).about(about);
+        let event = Draft::new(QUESTION_KIND, body)
+            .id(&withdraw.event)
+            .about(about);
         hub.publish(event).await?;
         if let Some(asked) = &mut w.waits.question
             && let Some(withdraw) = &mut asked.withdraw
@@ -456,7 +458,11 @@ impl Preparer {
                 }
                 remove_step(&mut held.value, QUESTION);
                 remove_step(&mut held.value, RECHECK);
-                set_step(&mut held.value, reopen, json!({ "state": "open", "at": at }));
+                set_step(
+                    &mut held.value,
+                    reopen,
+                    json!({ "state": "open", "at": at }),
+                );
                 self.save(held).await?;
                 self.flush_withdraw(&held.run).await?;
                 tracing::info!(repo = %r.repo, step = reopen, %reason, "recheck reopened step");
@@ -517,13 +523,18 @@ impl Preparer {
                     return Ok(Decided::Done);
                 }
                 if held.run.state == State::Asked
-                    && held.run.question.as_ref().is_some_and(|q| q.withdrawn.is_none())
+                    && held
+                        .run
+                        .question
+                        .as_ref()
+                        .is_some_and(|q| q.withdrawn.is_none())
                 {
                     if held.run.step(RECHECK).is_some() {
                         remove_step(&mut held.value, RECHECK);
                         self.save(held).await?;
                     }
-                    self.ensure_asked(r, &held.run, known_bugs, &missing).await?;
+                    self.ensure_asked(r, &held.run, known_bugs, &missing)
+                        .await?;
                     return Ok(Decided::Done);
                 }
                 self.flush_withdraw(&held.run).await?;
@@ -546,7 +557,8 @@ impl Preparer {
                 let open = json!({ "state": "open", "at": at });
                 set_step(&mut held.value, QUESTION, open);
                 self.save(held).await?;
-                self.ensure_asked(r, &held.run, known_bugs, &missing).await?;
+                self.ensure_asked(r, &held.run, known_bugs, &missing)
+                    .await?;
                 tracing::info!(repo = %r.repo, %qid, "asked the owner");
                 Ok(Decided::Done)
             }

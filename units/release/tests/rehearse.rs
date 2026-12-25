@@ -68,7 +68,12 @@ impl Case {
             unit,
             _services: [forge, builder],
         };
-        let msg = event(&case.bench, 1, landed(3, &cut, None), "evt.lander.landed.v1");
+        let msg = event(
+            &case.bench,
+            1,
+            landed(3, &cut, None),
+            "evt.lander.landed.v1",
+        );
         case.unit.landed(&msg).await.unwrap();
         case.bench.prepare("hgraph", "ask-1").await;
         case.proven().await;

@@ -678,7 +678,8 @@ async fn the_approval_setting_is_shown_in_status() {
                   hgl_jetbrains_plugin none, hgl_std none, hgl-ai none; every_days: hgraph 7";
     let done = show(vec![Check::ok("prepare", detail)]).await;
     assert!(
-        done.text.contains("hgraph: no run yet\n  approval: owner\n"),
+        done.text
+            .contains("hgraph: no run yet\n  approval: owner\n"),
         "{}",
         done.text
     );

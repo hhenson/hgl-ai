@@ -320,7 +320,11 @@ async fn until_a_table_is_read_well_once_no_release_goes_out() {
     )
     .unwrap();
     let unit = case.bench.preparer();
-    let check = unit.checks().into_iter().find(|c| c.name == "prepare").unwrap();
+    let check = unit
+        .checks()
+        .into_iter()
+        .find(|c| c.name == "prepare")
+        .unwrap();
     assert_eq!(check.level, Level::Warn);
     assert!(
         check.detail.contains("No table has been read yet"),
@@ -482,7 +486,9 @@ async fn row_4_override_publish_asks_with_missing_whatever_the_setting() {
         assert_eq!(rel["override"], override_id);
         let missing = rel["missing"].as_array().unwrap();
         assert!(
-            missing.iter().any(|m| m == "The proof on windows-x86_64 failed."),
+            missing
+                .iter()
+                .any(|m| m == "The proof on windows-x86_64 failed."),
             "{missing:?}"
         );
         if bugs_readable {
@@ -790,7 +796,10 @@ async fn proof_replaced_review_revoked_or_version_taken_withdraws_the_question()
     case.prepare().await;
     let run = case.all_pass().await;
     assert_eq!(run["state"], "asked");
-    let tests = row(&run, "linux-x86_64")["run"].as_str().unwrap().to_owned();
+    let tests = row(&run, "linux-x86_64")["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     case.fleet
         .change_run(&tests, |r| {
             r["replaced"] = json!({ "by": "20261224-060000-0000ff", "override": "fresh" });
@@ -832,7 +841,9 @@ async fn proof_replaced_review_revoked_or_version_taken_withdraws_the_question()
     let run = case.all_pass().await;
     assert_eq!(run["state"], "asked");
     let at = case.bench.now();
-    case.bench.world.publish("hgraph", "0.9.42", &case.first, at);
+    case.bench
+        .world
+        .publish("hgraph", "0.9.42", &case.first, at);
     let run = case.look().await;
     assert_eq!(run["stop"]["step"], "recheck");
     assert_eq!(run["stop"]["command"], "hgl-ai release withdraw hgraph");
@@ -859,7 +870,10 @@ async fn operator_withdraw_while_asked_publishes_withdrawal_once() {
         reason: Some("hold for next week"),
         act: Act::Withdraw,
     };
-    assert_eq!(case.bench.preparer().act(&asked).await.unwrap(), Started::Yes);
+    assert_eq!(
+        case.bench.preparer().act(&asked).await.unwrap(),
+        Started::Yes
+    );
     case.look().await;
     case.look().await;
     let qs = case.questions();
