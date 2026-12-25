@@ -9714,7 +9714,10 @@ fn state_health_checks_settings_credential_and_schemas_offline() {
     assert_eq!((code_b, &*err_b), (EXIT_OK, ""));
     assert_eq!(text_a, text_b);
     let version = env!("CARGO_PKG_VERSION");
-    assert!(text_a.starts_with(&format!("state {version}\n")), "{text_a}");
+    assert!(
+        text_a.starts_with(&format!("state {version}\n")),
+        "{text_a}"
+    );
     assert!(text_a.contains("ok   settings: [state.hub] nats://127.0.0.1:4222\n"));
     assert!(text_a.contains("ok   credential: readable\n"));
     assert!(text_a.contains("ok   schemas: "));
@@ -9743,7 +9746,10 @@ fn state_health_checks_settings_credential_and_schemas_offline() {
         assert_eq!(code, EXIT_FAIL, "{cmd:?}");
         assert_eq!(err, "state: a check failed\n");
         assert!(out.contains("ok   settings: "), "{out}");
-        assert!(out.contains("FAIL credential: ") && out.contains("; fix: "), "{out}");
+        assert!(
+            out.contains("FAIL credential: ") && out.contains("; fix: "),
+            "{out}"
+        );
         assert!(out.contains("ok   schemas: "), "{out}");
 
         plain_args.push("--json");
@@ -9794,7 +9800,11 @@ fn state_health_checks_settings_credential_and_schemas_offline() {
         assert_eq!(code, EXIT_FAIL, "{bad_toml:?}");
         let report: Value = serde_json::from_str(&out).unwrap();
         assert_health_v1(&mut schemas, &report);
-        assert_eq!(check_of(&report, "settings")["level"], "fail", "{bad_toml:?}");
+        assert_eq!(
+            check_of(&report, "settings")["level"],
+            "fail",
+            "{bad_toml:?}"
+        );
         assert_eq!(check_of(&report, "schemas")["level"], "ok", "{bad_toml:?}");
     }
 
