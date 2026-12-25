@@ -45,9 +45,11 @@ pub async fn run(
         tokio::time::sleep(auth.retry()).await;
         restored = restore(&auth, hub.as_ref()).await;
     };
+    let auth_write = auth.clone();
     let write = move |p| {
+        let auth = auth_write.clone();
         let hub = hub.clone();
-        async move { write(hub.as_ref(), p).await }
+        async move { write(auth.as_ref(), hub.as_ref(), p).await }
     };
     let retry = auth.clone();
     persist_loop(changes, key, write, move || retry.retry()).await;
@@ -59,7 +61,15 @@ fn key(p: &Persist) -> String {
     }
 }
 
-async fn write(hub: &dyn Hub, p: Persist) -> Result<(), HubError> {
+pub(super) async fn write(auth: &Auth, hub: &dyn Hub, p: Persist) -> Result<(), HubError> {
+    let p = match p {
+        Persist::Put(k, s) => match auth.holds(&k, &s) {
+            Ok(true) => Persist::Put(k, s),
+            Ok(false) => Persist::Del(k),
+            Err(e) => return Err(HubError::Invalid(e.to_string())),
+        },
+        Persist::Del(k) => Persist::Del(k),
+    };
     let now = hub.doc_get(&key(&p)).await?;
     match (p, now) {
         (Persist::Put(k, s), now) => {

@@ -224,34 +224,6 @@ async fn list(hub: &dyn Hub, all: bool) -> Result<Done> {
     Ok(Done::new(serde_json::to_value(&rows)?, text))
 }
 
-/// Record the sign-out in `dir` (when set) and delete `doc` from `hub`, retrying on a
-/// concurrent update and stopping cleanly if the document is already gone.
-async fn revoke_doc(
-    hub: &dyn Hub,
-    dir: Option<&Path>,
-    id: &str,
-    doc: Doc,
-    session: &Session,
-) -> Result<Row> {
-    let name = doc.name.clone();
-    // First, as in `Auth::sign_out`: a console that runs has the session in memory, and one
-    // that failed here is still on the hub to be revoked again.
-    if let Some(dir) = dir {
-        let now = hub.clock().now().timestamp();
-        store::sign_out(dir, &name, session.expires_at, now)?;
-    }
-    // The console may delete it at the same moment, once it sees the sign-out.
-    let mut found = Some(doc);
-    while let Some(doc) = found {
-        found = match hub.doc_delete(&name, doc.revision).await {
-            Ok(()) => None,
-            Err(HubError::Conflict { .. }) => hub.doc_get(&name).await?,
-            Err(e) => return Err(e.into()),
-        };
-    }
-    Ok(row(id, session, "revoked"))
-}
-
 async fn revoke(hub: &dyn Hub, live: &Live, id: &str) -> Result<Done> {
     let name = format!("{SESSIONS}{id}");
     let doc = hub
@@ -259,14 +231,44 @@ async fn revoke(hub: &dyn Hub, live: &Live, id: &str) -> Result<Done> {
         .await?
         .context("no such session; `hgl-ai console sessions --all` lists them")?;
     let value = doc.value.clone();
-    let session: Session =
+    let mut session: Session =
         serde_json::from_value(value).map_err(|_| anyhow!("the document is not a session"))?;
     let dir = live.now().sign_in.dir;
-    // Where others can change the file its `dir` was not taken: that is no success.
-    if dir.is_none() {
-        live.guarded()?;
+    // First, as in `Auth::sign_out`: a console that runs has the session in memory, and one
+    // that failed here is still on the hub to be revoked again.
+    match &dir {
+        Some(dir) => {
+            let now = hub.clock().now().timestamp();
+            store::sign_out(dir, &name, session.expires_at, now)?;
+        }
+        // Where others can change the file its `dir` was not taken: that is no success.
+        None => live.guarded()?,
     }
-    let row = revoke_doc(hub, dir.as_deref(), id, doc, &session).await?;
+    // The console may delete it at the same moment, once it sees the sign-out.
+    let mut found = Some(doc);
+    while let Some(doc) = found {
+        found = match hub.doc_delete(&name, doc.revision).await {
+            Ok(()) => None,
+            Err(HubError::Conflict { .. }) => match hub.doc_get(&name).await? {
+                None => None,
+                Some(next) => {
+                    let value = next.value.clone();
+                    let next_session: Session = serde_json::from_value(value)
+                        .map_err(|_| anyhow!("the document is not a session"))?;
+                    if let Some(dir) = dir.as_deref()
+                        && next_session.expires_at > session.expires_at
+                    {
+                        let now = hub.clock().now().timestamp();
+                        store::sign_out(dir, &name, next_session.expires_at, now)?;
+                    }
+                    session = next_session;
+                    Some(next)
+                }
+            },
+            Err(e) => return Err(e.into()),
+        };
+    }
+    let row = row(id, &session, "revoked");
     let mut text = format!("revoked {}  {}  {}\n", row.id, row.user, row.via);
     if dir.is_none() {
         text += "only on the hub: [console.sign_in] has no dir to keep the sign-out in\n";
@@ -276,11 +278,59 @@ async fn revoke(hub: &dyn Hub, live: &Live, id: &str) -> Result<Done> {
     Ok(Done::new(value, text))
 }
 
+/// Delete `doc` for bulk revocation, re-validating any replacement revision after a conflict
+/// against `target` before deleting it. Returns `None` if a replacement no longer matches.
+async fn revoke_matching(
+    hub: &dyn Hub,
+    dir: Option<&Path>,
+    id: &str,
+    doc: Doc,
+    mut session: Session,
+    target: Option<&str>,
+) -> Result<Option<Row>> {
+    let name = doc.name.clone();
+    let mut found = Some(doc);
+    while let Some(doc) = found {
+        found = match hub.doc_delete(&name, doc.revision).await {
+            Ok(()) => None,
+            Err(HubError::Conflict { .. }) => match hub.doc_get(&name).await? {
+                None => None,
+                Some(next) => {
+                    let value = next.value.clone();
+                    let Ok(next_session) = serde_json::from_value::<Session>(value) else {
+                        tracing::warn!("{name} is no longer a session");
+                        return Ok(None);
+                    };
+                    if let Some(target) = target
+                        && next_session.user.to_lowercase() != target
+                    {
+                        return Ok(None);
+                    }
+                    session = next_session;
+                    Some(next)
+                }
+            },
+            Err(e) => return Err(e.into()),
+        };
+    }
+    if let Some(dir) = dir {
+        let now = hub.clock().now().timestamp();
+        store::sign_out(dir, &name, session.expires_at, now)?;
+    }
+    Ok(Some(row(id, &session, "revoked")))
+}
+
 async fn revoke_many(hub: &dyn Hub, live: &Live, user: Option<&str>) -> Result<Done> {
     let dir = live.now().sign_in.dir;
-    // Where others can change the file its `dir` was not taken: that is no success.
-    if dir.is_none() {
-        live.guarded()?;
+    // First, record a scope cutoff in `dir` so a running console rejects matching in-memory
+    // sessions immediately even before their hub writes complete.
+    match &dir {
+        Some(dir) => {
+            let now = hub.clock().now().timestamp();
+            store::sign_out_scope(dir, user, now)?;
+        }
+        // Where others can change the file its `dir` was not taken: that is no success.
+        None => live.guarded()?,
     }
     let target = user.map(str::to_lowercase);
     let mut keys = hub.doc_keys(SESSIONS).await?;
@@ -302,7 +352,9 @@ async fn revoke_many(hub: &dyn Hub, live: &Live, user: Option<&str>) -> Result<D
         {
             continue;
         }
-        rows.push(revoke_doc(hub, dir.as_deref(), id, doc, &session).await?);
+        let target = target.as_deref();
+        let revoked = revoke_matching(hub, dir.as_deref(), id, doc, session, target).await?;
+        rows.extend(revoked);
     }
     let mut text = String::new();
     for r in &rows {
@@ -539,6 +591,7 @@ mod tests {
         assert!(hub.doc_get(&odd).await.unwrap().is_some());
 
         let out = signed_out_keys(dir.path());
+        assert!(out.contains(&"user:alice@example.com".to_owned()), "{out:?}");
         assert!(out.contains(&session_key(&alice_a.id)), "{out:?}");
         assert!(out.contains(&session_key(&alice_b.id)), "{out:?}");
         assert!(!out.contains(&session_key(&bob.id)), "{out:?}");
@@ -621,7 +674,9 @@ mod tests {
         assert_eq!(one.value["signed_out"], true);
         assert!(one.text.contains("revoked 1 session\n"), "{}", one.text);
         assert!(!one.text.contains("only on the hub"), "{}", one.text);
-        assert_eq!(signed_out_keys(dir.path()), vec![session_key(&single.id)]);
+        let out = signed_out_keys(dir.path());
+        assert!(out.contains(&"all".to_owned()), "{out:?}");
+        assert!(out.contains(&session_key(&single.id)), "{out:?}");
     }
 
     #[tokio::test]
@@ -629,38 +684,101 @@ mod tests {
         let memory = MemoryHub::scripted().0;
         let hub = memory.connect("console");
         let peer = memory.connect("console");
-        let live = Live::fixed(Settings::default());
+        let dir = private_dir();
+        let live = Live::fixed(Settings {
+            sign_in: SignIn {
+                dir: Some(dir.path().to_owned()),
+                ..SignIn::default()
+            },
+            ..Settings::default()
+        });
 
-        let raced_del = session("raced-del", "alice@example.com", hub.clock().now());
-        let raced_upd = session("raced-upd", "bob@example.com", hub.clock().now());
-        keep(&hub, &raced_del).await;
-        keep(&hub, &raced_upd).await;
+        let raced_del = session("raced-del", "bob@example.com", hub.clock().now());
+        let raced_same = session("raced-same", "bob@example.com", hub.clock().now());
+        let raced_other = session("raced-other", "bob@example.com", hub.clock().now());
+        let raced_bad = session("raced-bad", "bob@example.com", hub.clock().now());
+        for s in [&raced_del, &raced_same, &raced_other, &raced_bad] {
+            keep(&hub, s).await;
+        }
         let del_key = session_key(&raced_del.id);
-        let upd_key = session_key(&raced_upd.id);
+        let same_key = session_key(&raced_same.id);
+        let other_key = session_key(&raced_other.id);
+        let bad_key = session_key(&raced_bad.id);
         let del_rev = hub.doc_get(&del_key).await.unwrap().unwrap().revision;
-        let upd_doc = hub.doc_get(&upd_key).await.unwrap().unwrap();
+        let same_rev = hub.doc_get(&same_key).await.unwrap().unwrap().revision;
+        let other_rev = hub.doc_get(&other_key).await.unwrap().unwrap().revision;
+        let bad_rev = hub.doc_get(&bad_key).await.unwrap().unwrap().revision;
+
+        let mut same_next = raced_same.clone();
+        same_next.via = "passkey".into();
+        let same_next_val = serde_json::to_value(&same_next).unwrap();
+        let mut other_next = raced_other.clone();
+        other_next.user = "alice@example.com".into();
+        let other_next_val = serde_json::to_value(&other_next).unwrap();
 
         let del_gate = memory.gate(&format!("get:{del_key}"));
-        let upd_gate = memory.gate(&format!("get:{upd_key}"));
+        let same_gate = memory.gate(&format!("get:{same_key}"));
+        let other_gate = memory.gate(&format!("get:{other_key}"));
+        let bad_gate = memory.gate(&format!("get:{bad_key}"));
 
         let delete = async {
             del_gate.reached().await;
             peer.doc_delete(&del_key, del_rev).await.unwrap();
             del_gate.open();
         };
-        let update = async {
-            upd_gate.reached().await;
-            let value = upd_doc.value.clone();
-            peer.doc_update(&upd_key, value, upd_doc.revision)
+        let update_same = async {
+            same_gate.reached().await;
+            peer.doc_update(&same_key, same_next_val, same_rev)
                 .await
                 .unwrap();
-            upd_gate.open();
+            same_gate.open();
         };
-        let (done, (), ()) = tokio::join!(Ask::RevokeAll.run(&hub, &live), delete, update);
+        let update_other = async {
+            other_gate.reached().await;
+            peer.doc_update(&other_key, other_next_val, other_rev)
+                .await
+                .unwrap();
+            other_gate.open();
+        };
+        let update_bad = async {
+            bad_gate.reached().await;
+            peer.doc_update(&bad_key, serde_json::json!({}), bad_rev)
+                .await
+                .unwrap();
+            bad_gate.open();
+        };
+        let ask = Ask::RevokeUser("bob@example.com".into());
+        let (done, (), (), (), ()) = tokio::join!(
+            ask.run(&hub, &live),
+            delete,
+            update_same,
+            update_other,
+            update_bad
+        );
 
         let done = done.unwrap();
         assert_eq!(done.value["revoked"], 2);
+        let rows = done.value["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let same_id = raced_same.name();
+        let updated = rows.iter().find(|r| r["id"] == same_id).unwrap();
+        assert_eq!(updated["via"], "passkey");
+        assert!(!rows.iter().any(|r| r["id"] == raced_other.name()));
+        assert!(!rows.iter().any(|r| r["id"] == raced_bad.name()));
+
+        // Bob's deleted and matching-updated sessions are gone; Alice's replacement and the
+        // non-session replacement stay intact on the hub and out of `signed-out.json`.
         assert_eq!(hub.doc_get(&del_key).await.unwrap(), None);
-        assert_eq!(hub.doc_get(&upd_key).await.unwrap(), None);
+        assert_eq!(hub.doc_get(&same_key).await.unwrap(), None);
+        let kept = hub.doc_get(&other_key).await.unwrap().unwrap();
+        assert_eq!(kept.value["user"], "alice@example.com");
+        assert!(hub.doc_get(&bad_key).await.unwrap().is_some());
+
+        let out = signed_out_keys(dir.path());
+        assert!(out.contains(&"user:bob@example.com".to_owned()), "{out:?}");
+        assert!(out.contains(&del_key), "{out:?}");
+        assert!(out.contains(&same_key), "{out:?}");
+        assert!(!out.contains(&other_key), "{out:?}");
+        assert!(!out.contains(&bad_key), "{out:?}");
     }
 }

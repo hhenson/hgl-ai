@@ -481,12 +481,12 @@ impl Auth {
 
     /// Whether a session still lets its user in: neither over nor signed out, and both the
     /// user and the passkey are still known. An error: the files do not say.
-    fn holds(&self, key: &str, s: &Session) -> Result<bool, AuthError> {
+    pub(super) fn holds(&self, key: &str, s: &Session) -> Result<bool, AuthError> {
         if s.expires_at <= self.clock.now().timestamp() || self.member(&s.user).is_none() {
             return Ok(false);
         }
         let files = self.files()?;
-        Ok(!files.is_signed_out(key)? && files.store()?.has(&s.user, &s.passkey))
+        Ok(!files.is_signed_out(key, s)? && files.store()?.has(&s.user, &s.passkey))
     }
 
     /// Queue a write to the hub; nothing while the hub is not connected yet.
@@ -1600,12 +1600,79 @@ mod tests {
         let (_, b) = console(d.path());
         let files = b.files().unwrap();
         for s in [&lost, &other] {
-            assert!(files.is_signed_out(&session_key(&s.id)).unwrap());
+            assert!(files.is_signed_out(&session_key(&s.id), s).unwrap());
         }
         // What the session had asked for ends with it.
         assert!(a.enrolling(&ticket).is_some());
         revoke(&kept).await;
         assert_eq!(a.enrolling(&ticket), None);
+    }
+
+    #[tokio::test]
+    async fn bulk_revoke_rejects_pending_unpersisted_sessions_and_blocks_late_puts() {
+        use crate::signin::{keep, sessions};
+        use hgl_ai_kit::{Hub as _, hub::memory::MemoryHub};
+
+        let d = tempfile::tempdir().unwrap();
+        let other_email = "other@example.com";
+        let mut cfg = settings(d.path());
+        cfg.sign_in.users.push(Person {
+            email: other_email.into(),
+            handle: Some("Other".into()),
+            github: None,
+            apple: None,
+            google: None,
+        });
+        let (clock, a) = with(cfg.clone());
+        let hub = MemoryHub::new(Arc::new(clock.clone())).connect("console");
+        let live = Live::fixed(cfg);
+
+        // Both sign-ins exist in memory with pending Persist::Put writes not yet on the hub.
+        let (mut owner_dev, owner_pending) = device(&a);
+        let other_ticket = a.enrol_ticket(other_email.into(), &github());
+        let (_, other_pending) = enrol(&a, &other_ticket);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        a.attach(Vec::new(), tx);
+        assert!(hub.doc_keys(SESSIONS).await.unwrap().is_empty());
+        assert!(session(&a, &owner_pending).is_some());
+        assert!(session(&a, &other_pending).is_some());
+
+        // `--user` records a cutoff in `dir` even with 0 hub docs, rejecting Owner immediately.
+        let ask = sessions::parse(&["revoke", "--user", OWNER]).unwrap();
+        let done = ask.run(&hub, &live).await.unwrap();
+        assert_eq!(done.value["revoked"], 0);
+        assert_eq!(done.value["signed_out"], true);
+        assert_eq!(session(&a, &owner_pending), None);
+        assert!(session(&a, &other_pending).is_some());
+
+        // Delivering the queued writes must not publish Owner's revoked session, while Other's
+        // still reaches the hub.
+        while let Ok(p) = rx.try_recv() {
+            keep::write(&a, &hub, p).await.unwrap();
+        }
+        let owner_key = session_key(&owner_pending.id);
+        let other_key = session_key(&other_pending.id);
+        assert_eq!(hub.doc_get(&owner_key).await.unwrap(), None);
+        assert!(hub.doc_get(&other_key).await.unwrap().is_some());
+
+        // A later sign-in by Owner (after the cutoff second) is accepted again.
+        clock.advance(Duration::seconds(1));
+        let fresh = sign_in(&a, &mut owner_dev).unwrap();
+        assert!(session(&a, &fresh).is_some());
+
+        // `--all` revokes both the hub-stored session and Owner's pending put.
+        let all = sessions::parse(&["revoke", "--all"]).unwrap();
+        let done = all.run(&hub, &live).await.unwrap();
+        assert_eq!(done.value["revoked"], 1);
+        assert_eq!(done.value["signed_out"], true);
+        assert_eq!(session(&a, &fresh), None);
+        assert_eq!(session(&a, &other_pending), None);
+        while let Ok(p) = rx.try_recv() {
+            keep::write(&a, &hub, p).await.unwrap();
+        }
+        let fresh_key = session_key(&fresh.id);
+        assert_eq!(hub.doc_get(&fresh_key).await.unwrap(), None);
+        assert_eq!(hub.doc_get(&other_key).await.unwrap(), None);
     }
 
     #[test]

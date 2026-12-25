@@ -269,10 +269,10 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 - **Sign-ins:** `hgl-ai console sessions` lists those that the hub has, each with its
   ID, user, `via`, passkey, begin, end and state, and `--all` those too whose time is over.
   The state is by the time alone. `sessions revoke ID` ends one, `sessions revoke --user USER`
-  ends every stored sign-in of `USER`, and `sessions revoke --all` ends every stored sign-in:
-  each is written to `dir` as a sign-out, so a console that runs refuses its cookie from the
-  next request on, and its document is deleted. The passkey stays and can sign in again: for a
-  lost device remove that. Run both as `passkeys` above; they reach the hub by `[console.hub]`.
+  ends every sign-in of `USER`, and `sessions revoke --all` ends every sign-in: each is written
+  to `dir` as a sign-out (and a cutoff for `--user` or `--all`, covering sign-ins not yet on the
+  hub), so a console that runs refuses its cookie from the next request on, and its document is
+  deleted. The passkey stays and can sign in again: for a lost device remove that. Run both as `passkeys` above; they reach the hub by `[console.hub]`.
   The ID is the document's hash, which opens nothing. Without a `dir` only the document is
   deleted, and the answer says so (`signed_out` is false). `--json` gives the same fields
   (`revoked`, `signed_out` and `sessions` for `--user` and `--all`).
