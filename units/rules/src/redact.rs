@@ -53,6 +53,7 @@ pub fn escape_unplain(s: &str) -> String {
 /// preserving unmasked keys and disambiguating masked collisions with `#2`, `#3`, ...
 pub fn distinct_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> BTreeMap<&'a str, String> {
     let mut used = BTreeSet::new();
+    let mut next = BTreeMap::new();
     let mut out = BTreeMap::new();
     let mut masked = Vec::new();
     for key in keys {
@@ -68,13 +69,13 @@ pub fn distinct_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> BTreeMap<&'
         let name = if used.insert(base.clone()) {
             base
         } else {
-            let mut n = 2usize;
+            let n = next.entry(base.clone()).or_insert(2usize);
             loop {
                 let candidate = format!("{base}#{n}");
+                *n += 1;
                 if used.insert(candidate.clone()) {
                     break candidate;
                 }
-                n += 1;
             }
         };
         out.insert(key, name);
@@ -187,5 +188,21 @@ mod tests {
             escape_unplain("a\x1b[2J\u{9b}b\"c"),
             r#"a\u{1b}[2J\u{9b}b"c"#
         );
+    }
+
+    #[test]
+    fn distinct_keys_skips_reserved_suffixes_in_linear_passes() {
+        let mut keys: Vec<String> = (0..2000).map(|i| format!("token=k{i:04}")).collect();
+        keys.push("[redacted]#2".into());
+        keys.push("[redacted]#4".into());
+        let names = distinct_keys(keys.iter().map(String::as_str));
+        assert_eq!(names["[redacted]#2"], "[redacted]#2");
+        assert_eq!(names["[redacted]#4"], "[redacted]#4");
+        assert_eq!(names["token=k0000"], "[redacted]");
+        assert_eq!(names["token=k0001"], "[redacted]#3");
+        assert_eq!(names["token=k0002"], "[redacted]#5");
+        assert_eq!(names["token=k1999"], "[redacted]#2002");
+        let unique: BTreeSet<&str> = names.values().map(String::as_str).collect();
+        assert_eq!(unique.len(), keys.len());
     }
 }
