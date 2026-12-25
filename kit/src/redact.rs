@@ -3,7 +3,7 @@
 
 use regex::Regex;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -136,6 +136,16 @@ enum Step {
     /// Text in a shell's quote `open` around the field, of a value that has quotes of its
     /// own there, as in `sh -c 'TOKEN='\''a b'\'' x'`: whether it is `quoted` in those.
     Nested { open: usize, quoted: bool },
+}
+
+/// The text in the quotes around a whole field.
+struct Enclosed {
+    /// Its end, before the closing quote.
+    end: usize,
+    /// Whether it has more than one of a shell's fragments.
+    fragments: bool,
+    /// Whether each of its quotes can be read in one way only.
+    sure: bool,
 }
 
 /// The line of a name, with its quotes read once for all names on it. No value goes on after
@@ -376,8 +386,7 @@ impl Line {
         s[..self.quotes[quote].at].ends_with('$')
     }
 
-    /// The end of the text in the quote `open` around a whole field, before the closing
-    /// quote, and whether it has more than one of a shell's fragments. Text that stays open
+    /// The text in the quote `open` around a whole field. Text that stays open
     /// ends with its line. With `parameters`, a quote after `=` opens a parameter's value.
     /// `ends` has the end after each step that an earlier text went through, `context` what
     /// `around` depends on.
@@ -389,28 +398,35 @@ impl Line {
         around: impl Fn(Quote) -> bool,
         context: Context,
         ends: &mut Ends,
-    ) -> (usize, bool) {
-        let mut step = Step::Opens {
+    ) -> Enclosed {
+        let first = Step::Opens {
             open,
             after: open,
             unclosed: Unclosed::Line,
         };
-        let mut end = self.end;
+        // Each step, and whether it is after the first fragment.
+        let mut steps = vec![(first, false)];
+        let mut seen = HashSet::new();
+        let mut end = 0;
         let mut passed = Vec::new();
-        let mut fragments = false;
-        // What an earlier text had after the same steps, if in other quotes.
-        let mut least = 0;
-        loop {
+        let (mut fragments, mut sure) = (false, true);
+        // Where a quote can be read in two ways, the text has that of both.
+        while let Some((step, fragment)) = steps.pop() {
             if self.is_spent() {
                 end = self.end;
                 break;
             }
             self.read(1);
-            if fragments {
+            if !seen.insert((step, fragment)) {
+                continue;
+            }
+            if fragment {
+                fragments = true;
                 if let Some((known, read_in)) = ends.get(&step) {
-                    least = least.max(*known);
+                    // In other quotes the text can go on for longer.
+                    end = end.max(*known);
                     if *read_in == context {
-                        break;
+                        continue;
                     }
                 }
                 passed.push(step);
@@ -423,47 +439,68 @@ impl Line {
                 } => {
                     let literal = self.is_literal(s, open);
                     let quote = self.quotes[open].quote;
-                    let closed = |after| self.closed(after, quote, literal).map(|c| c.0);
-                    let Some(close) = closed(after) else {
-                        if unclosed == Unclosed::Line {
-                            end = self.end;
-                        }
-                        break;
-                    };
-                    let last = &self.quotes[close];
-                    if parameters && separates(&s[self.quotes[after].text()..last.at]) {
-                        let Some(after) = closed(close) else {
-                            end = self.end;
-                            break;
-                        };
-                        step = Step::Opens {
+                    let closed = |after| self.closed(after, quote, literal);
+                    let mut on = |after| {
+                        let step = Step::Opens {
                             open,
                             after,
                             unclosed,
                         };
+                        steps.push((step, fragment));
+                    };
+                    let Some((close, shell)) = closed(after) else {
+                        if unclosed == Unclosed::Line {
+                            end = self.end;
+                        }
                         continue;
+                    };
+                    if shell {
+                        sure = false;
+                        on(close);
                     }
-                    end = last.text() - 1 - quote.slashes.min(last.quote.slashes);
-                    step = Step::Closed { close, open: quote };
+                    let last = &self.quotes[close];
+                    if parameters && separates(&s[self.quotes[after].text()..last.at]) {
+                        let mut value = close;
+                        loop {
+                            let Some((after, shell)) = closed(value) else {
+                                end = self.end;
+                                break;
+                            };
+                            on(after);
+                            if !shell {
+                                break;
+                            }
+                            sure = false;
+                            value = after;
+                        }
+                        if !shell {
+                            continue;
+                        }
+                    }
+                    end = end.max(last.text() - 1 - quote.slashes.min(last.quote.slashes));
+                    steps.push((Step::Closed { close, open: quote }, fragment));
                 }
                 Step::Closed { close, open } => {
                     let Some(next) = self.joined(close) else {
-                        break;
+                        continue;
                     };
-                    step = self.next(s, next, Some(open), &around);
+                    let step = self.next(s, next, Some(open), &around);
                     match step {
-                        Step::Closed { close, .. } => end = self.quotes[close].text(),
+                        Step::Closed { close, .. } => end = end.max(self.quotes[close].text()),
                         Step::Opens { unclosed, .. } if unclosed != Unclosed::Apostrophe => {}
-                        _ => break,
+                        _ => continue,
                     }
-                    fragments = true;
+                    steps.push((step, true));
                 }
-                Step::Ends(_) | Step::Word(_) | Step::Stops(_) | Step::Nested { .. } => break,
+                Step::Ends(_) | Step::Word(_) | Step::Stops(_) | Step::Nested { .. } => {}
             }
         }
-        end = end.max(least);
         ends.extend(passed.into_iter().map(|step| (step, (end, context))));
-        (end, fragments)
+        Enclosed {
+            end,
+            fragments,
+            sure,
+        }
     }
 }
 
@@ -575,13 +612,14 @@ fn value_ends(s: &str, at: usize) -> bool {
 fn fields(s: &str) -> Vec<Range<usize>> {
     // Names can share a run of schemes and a value's end. These keep the search linear in
     // the text: the last two runs, before and in a quote, and whether `Digest` is in them,
-    // the last value of each reading, the last stretch without a quote, the end of the last `Digest` value,
-    // and what the names of the line share.
+    // the last value of each reading, the last stretch without a quote, the end of the last
+    // `Digest` value and whether it is sure, and what the names of the line share.
     let mut runs = [(0..0, false), (0..0, false)];
     let mut values: [Option<(Range<usize>, Context)>; 2] = [None, None];
     let mut plain = 0..0;
     let mut word_end = 0;
     let mut digest_end = 0;
+    let mut digest_sure = true;
     let mut line = Line::default();
     let mut shared = Shared::default();
     let mut found = Vec::new();
@@ -655,14 +693,21 @@ fn fields(s: &str) -> Vec<Range<usize>> {
         let word = first.is_none()
             && name.as_str().ends_with('=')
             && before_quote.is_some_and(|quote| open.iter().any(|o| o.places.contains_key(&quote)));
-        if named && digest && name.start() >= digest_end {
-            digest_end = header.map_or(line.end, |open| {
-                line.enclosed(s, open, true, around, context, &mut HashMap::new())
-                    .0
-            });
-            found.push(name.start()..digest_end);
-        } else if let Some(open) = before
-            && let (end, fragments) = line.enclosed(s, open, false, around, context, enclosed)
+        // A header inside the text of another one ends with it, if that end is sure.
+        let inside = name.start() < digest_end;
+        let header_text = named && digest && !(inside && digest_sure);
+        if header_text {
+            let text = header
+                .map(|open| line.enclosed(s, open, true, around, context, &mut HashMap::new()));
+            let (end, sure) = text.map_or((line.end, true), |text| (text.end, text.sure));
+            digest_end = digest_end.max(end);
+            digest_sure = sure && !inside || digest_end == line.end;
+            found.push(name.start()..end);
+        }
+        if (inside || !header_text)
+            && let Some(open) = before
+            && let Enclosed { end, fragments, .. } =
+                line.enclosed(s, open, false, around, context, enclosed)
             && (fragments || word)
         {
             found.push(name.start()..end);
