@@ -1046,7 +1046,15 @@ impl Ways {
         }
         let copy = format!("{BEFORE}{request}");
         let mut wrote = None;
+        // Another bridge of this host can have the seat, and run a turn of it that this one
+        // does not know of. Only the one that has its lock writes: until that is this one, the
+        // request is asked again. The document is read once the lock is held.
+        let mut lock = None;
         loop {
+            if lock.is_none() {
+                let locks = &self.bus.bound.locks;
+                lock = locks.share(&self.data, &seat::lock(&seat)?)?;
+            }
             let live = match self.bus.hub.doc_get(&key).await {
                 Err(error @ HubError::Invalid(_)) => {
                     let unread = seat::Unread::undecoded(&key, error);
@@ -1069,6 +1077,9 @@ impl Ways {
             if let Some(row) = row
                 && let Some(kept) = self.bus.hub.doc_get(&copy).await?
             {
+                if lock.is_none() {
+                    return Ok(None);
+                }
                 return self
                     .renewed(req, &doc, &seat, (row, kept.value), wrote)
                     .await;
@@ -1084,6 +1095,9 @@ impl Ways {
                     "{key} changed since it was read: look again, it is now --at {}",
                     at.0
                 ));
+            }
+            if lock.is_none() {
+                return Ok(None);
             }
             if self.waiting.runs(&self.bus, &name).await {
                 return refused(format!(
@@ -1192,6 +1206,7 @@ mod tests {
     /// One bridge with a worker's document, and the coordinator.
     struct R {
         p: kit::testing::player::Player,
+        data: tempfile::TempDir,
         ways: Ways,
     }
 
@@ -1207,13 +1222,15 @@ mod tests {
                 senders: Default::default(),
                 link: None,
             };
+            let data = tempfile::tempdir().unwrap();
             let ways = Ways {
                 bus,
+                data: data.path().into(),
                 tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
                 shown: Default::default(),
                 waiting: Default::default(),
             };
-            Self { p, ways }
+            Self { p, data, ways }
         }
 
         async fn state(&self, id: &str, body: Value) -> kit::Place {
@@ -1572,6 +1589,24 @@ mod tests {
         };
         assert_eq!(changed.set_aside, ["dropped: asks[0]"]);
         assert_eq!(list(&r.doc().await, "renewed").len(), 2);
+    }
+
+    /// Two bridges of one host: the one without the seat's lock writes nothing, and asks again.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_is_left_to_the_bridge_that_has_the_seats_lock() {
+        let r = R::new();
+        let other = lock::SeatLocks::default();
+        let name = seat::lock(&worker()).unwrap();
+        let held = other.share(r.data.path(), &name).unwrap().expect("free");
+        let at = r.write(&bad()).await;
+        assert!(r.go(at).await.is_none());
+        assert_eq!(r.doc().await, bad());
+        let copy = r.ways.bus.hub.doc_get("doc.bridge.before.r1").await;
+        assert!(copy.unwrap().is_none());
+        drop(held);
+        let outcome = r.go(at).await;
+        assert!(matches!(outcome, Some(WayOutcome::Done(_))), "{outcome:?}");
+        assert!(other.share(r.data.path(), &name).unwrap().is_some());
     }
 
     /// The row names this request, and no copy went before it.

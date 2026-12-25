@@ -3105,7 +3105,7 @@
           }
         },
         "gather_minutes": {
-          "description": "Events of one subject within so many minutes are one wake. Absent: 5.",
+          "description": "Events of one subject within so many minutes of the first are one wake; more than 1440 (a day) count as 1440. A full record of the notifier can end one early (`doc.notifier.wakes`). Absent: 5.",
           "type": "integer",
           "minimum": 0
         }
