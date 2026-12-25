@@ -224,7 +224,11 @@ pub async fn change(
     }
     match ask(&app, Draft::new(REQUEST, body).v(2), &CHANGE).await {
         Ok(_) => {
-            tracing::info!(way = redact(&id), by = handle, "a way of working is changed");
+            tracing::info!(
+                way = redact(&id),
+                by = handle,
+                "a way of working is changed"
+            );
             Json(json!({})).into_response()
         }
         Err(told) => told.into_response(),
