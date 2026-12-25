@@ -21,8 +21,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_LINES: usize = 200;
 const MAX_OUTPUT: u64 = 1 << 20;
 
-static ADDRESS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"https://[^\s<>\x22']+").expect("the address pattern"));
+static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"https://[^\s<>\x22'\x00-\x1f\x7f-\u{009f}]+").expect("the address pattern")
+});
 
 /// A refused login, with the contract's code where one says it; a failure of this
 /// host's settings or files has none.
@@ -255,5 +256,20 @@ mod tests {
             ADDRESS.find(line).unwrap().as_str(),
             "https://login.example/oauth/authorize?code=true&state=x"
         );
+    }
+
+    /// #2815: ANSI escape sequences and other control characters terminate the URL.
+    #[test]
+    fn the_address_excludes_ansi_and_control_characters() {
+        let expected = "https://login.example/oauth/authorize?code=true&state=x";
+        for line in [
+            format!("\x1b[36m{expected}\x1b[0m\n"),
+            format!("\x1b]8;;{expected}\x07Sign in\x1b]8;;\x07\n"),
+            format!("{expected}\x7ftrailing"),
+            format!("{expected}\u{009b}0m"),
+        ] {
+            let found = ADDRESS.find(&line).unwrap().as_str();
+            assert_eq!(found, expected, "{line:?}");
+        }
     }
 }

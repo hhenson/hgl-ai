@@ -1,4 +1,4 @@
-**Decision of the owner `dec-1`**, 2026-12-23 16:00 UTC, in [thread c-39680001](<https://console.example/t/c-39680001>).
+**Decision of the owner `dec-1`**, 2026-12-23 16:00 UTC, in [thread c-39680001](<https://console.example/#thread/c-39680001>).
 
 The thread's title:
 
