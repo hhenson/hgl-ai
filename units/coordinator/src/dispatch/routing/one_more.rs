@@ -51,7 +51,8 @@ pub(in crate::dispatch) struct OneMore {
     /// Kept until the worker's next turn starts.
     stalls: Vec<Stall>,
     given: Vec<Given>,
-    /// Where the implementor's last turn ended, and the EVT place that said so.
+    /// The implementor's last known head, and the EVT place that stated or
+    /// ended its turn.
     head: Option<String>,
     head_at: u64,
 }
@@ -67,11 +68,8 @@ impl OneMore {
         if implementor && self.head_at < m.place.seq {
             // Where the turn before it ended: the head of a turn that was given
             // while that could not be read.
-            let known = match b["phase"].as_str() {
-                Some("round-end-done") => &b["end_head"],
-                _ => &b["start_head"],
-            };
-            if let Some(known) = known.as_str() {
+            let known = b["start_head"].as_str().or_else(|| b["end_head"].as_str());
+            if let Some(known) = known {
                 let unread = |g: &&mut Given| g.role == "impl" && g.head.is_none();
                 for g in self.given.iter_mut().filter(unread) {
                     g.head = Some(known.to_owned());
@@ -81,18 +79,30 @@ impl OneMore {
         match b["phase"].as_str() {
             // A round end that runs alone takes up no note, and the worker
             // still stands.
-            Some("started") if b["notes"].as_array().is_some_and(|n| !n.is_empty()) => {
-                self.stalls
-                    .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
+            Some("started") => {
+                if b["notes"].as_array().is_some_and(|n| !n.is_empty()) {
+                    self.stalls
+                        .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
+                }
+                if implementor
+                    && self.head_at < m.place.seq
+                    && let Some(head) = b["start_head"].as_str()
+                {
+                    self.head_at = m.place.seq;
+                    self.head = Some(head.to_owned());
+                }
             }
-            // One that was not prepared moved nothing, and can state no head.
+            // A turn that states no `end_head` leaves any head already known in
+            // place; one that was not prepared moves nothing at all.
             Some("ended" | "failed" | "round-end-done")
                 if implementor
                     && self.head_at < m.place.seq
                     && !(not_run(b) && b["end_head"].is_null()) =>
             {
                 self.head_at = m.place.seq;
-                self.head = b["end_head"].as_str().map(str::to_owned);
+                if let Some(head) = b["end_head"].as_str().or_else(|| b["start_head"].as_str()) {
+                    self.head = Some(head.to_owned());
+                }
             }
             _ => (),
         }

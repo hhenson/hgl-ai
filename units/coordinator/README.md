@@ -913,11 +913,13 @@ It is refused, with the reason, if
 - the landing settings follow the repository. The controller is still told of a
   worker there, and the text names no command.
 
-An implementor's head is where its last turn ended, a reviewer's the one that it
-is asked to review. One that cannot be read counts as the same. If a turn was
-given at such a head, the next event that states where it started fills it in.
-An implementor that had such a turn and says that it is blocked can still move
-its head in that turn, so the escalation is judged and told at the turn's end.
+An implementor's head is the last head stated by its turns (a turn that ends
+with no `end_head` keeps the known head), a reviewer's the one that it is asked
+to review. One that cannot be read counts as the same. If a turn was given at
+such a head, the next event that states a head (`start_head`, or `end_head`
+where `start_head` is absent) fills it in. An implementor that had such a turn
+and says that it is blocked can still move its head in that turn, so the
+escalation is judged and told at the turn's end.
 
 After such a turn the next escalation of the worker at that head is the owner's:
 it is `applied`, its `to` is null, its reason starts with that, and no note goes
