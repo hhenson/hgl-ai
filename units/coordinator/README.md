@@ -969,6 +969,14 @@ spent allowance (`quota`) goes its own way and counts as no failure.
 A turn that the provider refused (`ending.kind` `refused`, `evt.bridge.turn.v3`)
 is a failed turn like any other. The escalation gives the provider's message.
 
+A review turn that fails twice for the same stated reason (`error`,
+`ending.why`, `ending.reason`, or `ending.limit`) since its reviewer's last
+clean turn stops at the second failure and gives the `turn-failed` escalation
+instead of asking again (#5302). The escalation names the `review` override
+step if the review is still owed. A bare crash or bridge restart with no stated
+reason is not matched as a repeated reason, and a clean turn that took in a
+note resets the per-reason counts.
+
 A turn that ended `prep-failed` did not run: the role could not prepare it, for
 example its checkout (#4419). It is treated as a failed turn, but the second one
 in a row gives the escalation, with the turn's `error`, and no further try. With
@@ -1384,8 +1392,8 @@ settled first: written or void. Its note then never goes out.
 | refused, with no value | the request cannot be read, or its outcome is not known: it can come again under its ID |
 
 The row keeps the first answer to each ID, through every life of U. A bind with
-no answer is not yet for its request. It is tried again by itself, and the next
-request then gets the review.
+no answer is not yet for its request: its open bind is settled without sending a
+note, and the next request asks anew.
 
 ## Ways out
 
