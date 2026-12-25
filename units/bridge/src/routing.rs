@@ -55,11 +55,12 @@ pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Route> {
     }
 }
 
-/// The document of the seat that has the turn `turn`.
+/// The document of the seat that has the turn `turn`, also by the id of the run alone
+/// that settles a turn cut short.
 async fn turn_of(bus: &Bus, turn: &Value) -> Result<Option<Doc>> {
     for key in bus.hub.doc_keys(seat::SEATS).await? {
         if let Some(doc) = bus.hub.doc_get(&key).await?
-            && doc.value["turn"]["id"] == *turn
+            && (doc.value["turn"]["id"] == *turn || doc.value["turn"]["first"]["id"] == *turn)
         {
             return Ok(Some(doc));
         }
@@ -194,6 +195,27 @@ pub(super) async fn respond(bus: &Bus, doc: &Doc, answer: Value) -> Result<()> {
 mod tests {
     use super::*;
     use kit::{Clock, testing::player::Player};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_is_found_by_its_own_id_and_by_that_of_its_run_alone() {
+        let path = PathBuf::from("../../contracts");
+        let p = Player::new(std::slice::from_ref(&path)).unwrap();
+        let bus = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let key = seat::document("worker.impl.demo.12");
+        let doc = json!({"turn":{"id":"cut","first":{"id":"alone"}}});
+        bus.hub.doc_create(&key, doc).await.unwrap();
+        for (turn, found) in [("cut", true), ("alone", true), ("gone", false)] {
+            let doc = turn_of(&bus, &json!(turn)).await.unwrap();
+            assert_eq!(doc.is_some_and(|d| d.name == key), found, "{turn}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_waiter_replaces_an_expired_slot_without_an_owner_write() {

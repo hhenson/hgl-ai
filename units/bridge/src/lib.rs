@@ -310,6 +310,21 @@ impl Record {
         Ok(())
     }
 
+    /// The live document of a worker or a topic, for a bridge without the seat's lock: it
+    /// writes nothing. The record follows it, but for an unresolved write's.
+    async fn observe(&mut self, bus: &Bus) -> Result<Option<Doc>> {
+        let live = bus.hub.doc_get(&self.name).await;
+        let live = live.map_err(|e| seat::Unread::undecoded(&self.name, e))?;
+        if let Some(live) = &live
+            && self.writing.is_none()
+            && Some(live.revision) > self.revision
+        {
+            self.revision = Some(live.revision);
+            self.value = live.value.clone();
+        }
+        Ok(live)
+    }
+
     /// The live value of a worker's or a topic's document, whoever holds it.
     async fn reload(&mut self, bus: &Bus) -> Result<()> {
         loop {
@@ -537,6 +552,7 @@ impl Bridge {
             late = start => late?,
         };
         let mut beat = clock.now() + chrono::Duration::seconds(30);
+        let mut workers = None;
         // Each call of a control seat below waits a short outage out, up to
         // `expiry`. A worker's fail alone, and are made again at a beat.
         let bus = self.bus.waiting();
@@ -565,6 +581,7 @@ impl Bridge {
                         );
                         self.beat_seats(&bus).await?;
                         self.beat_bound().await;
+                        self.discover(&mut workers).await;
                         self.tell_unreported().await;
                         self.retry_binds().await;
                         if !self.state.invalid {

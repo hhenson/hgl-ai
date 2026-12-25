@@ -22,6 +22,15 @@ fn finishing(h: &H) -> std::fs::File {
     file
 }
 
+/// The lock of a seat, as another bridge of this host has it.
+fn has_seat(h: &H, name: &str) -> std::fs::File {
+    let seats = h.opts.data_dir.join("seats");
+    std::fs::create_dir_all(&seats).unwrap();
+    let file = std::fs::File::create(seats.join(format!("{name}.lock"))).unwrap();
+    file.try_lock().unwrap();
+    file
+}
+
 /// A worker's turn that has prepared and waits for a word: its note and its document.
 async fn running_turn(w: &W) -> (Place, Value) {
     w.bind("impl", 1).await;
@@ -161,5 +170,87 @@ async fn two_bridges_answer_a_restart_hold_once() {
     // A loop that ended would be an error here.
     second.stop().await.unwrap();
     first.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_bound_at_the_other_bridge_is_served_here_once_its_lock_is_free() {
+    let mut w = W::new().await;
+    let mut running = w.start().await;
+    w.h.check_loop(&mut running).await;
+    let held = has_seat(&w.h, "worker.impl.demo.12");
+    let doc = json!({"seat":worker("impl"),"repo":"demo","issue":12,
+        "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+            "step":"dec-impl-1","request":"r"}]});
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    bridge.doc_create(DOC, doc.clone()).await.unwrap();
+    w.beats(1).await;
+    w.h.check_loop(&mut running).await;
+    assert!(w.seats("bound").is_empty());
+    assert_eq!(w.h.doc(DOC).await, doc);
+    drop(held);
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    let bound = |m: &Message| m.body["state"] == "bound" && m.body["seat"] == json!(worker("impl"));
+    w.h.p
+        .hub
+        .until(|hub| messages(hub, "evt.bridge.seat").iter().any(bound))
+        .await;
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The bind is written by the bridge that is asked. What it leaves to be said is said by
+/// the one that has the worker.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_bind_without_the_lock_publishes_nothing_of_the_turn_that_it_ends() {
+    let mut w = W::new().await;
+    let (turn, mut doc) = running_worker(&w, false).await;
+    // It prepared, so a bridge that has the worker states its start at once.
+    doc["turn"]["prepared"] = json!({});
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let at = bridge.doc_get(DOC).await.unwrap().unwrap().revision;
+    bridge.doc_update(DOC, doc, at).await.unwrap();
+    let held = has_seat(&w.h, "worker.impl.demo.12");
+    let mut running = w.start().await;
+    let mut over = here("impl", 2);
+    over["over"] = json!(true);
+    let reply = w.ask(over).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    w.h.check_loop(&mut running).await;
+    let doc = w.h.doc(DOC).await;
+    assert!(doc.get("turn").is_none());
+    assert_eq!(doc["bindings"][1]["number"], 2);
+    assert!(w.h.events("evt.bridge.turn").is_empty());
+    assert!(w.seats("bound").is_empty());
+    drop(held);
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.p
+        .hub
+        .until(|hub| messages(hub, "evt.bridge.turn").len() == 2)
+        .await;
+    let turns = w.h.events("evt.bridge.turn");
+    assert_eq!(turns[0].body["phase"], "started");
+    assert_eq!(turns[1].body["outcome"], "displaced");
+    assert!(turns.iter().all(|t| t.body["id"] == turn["id"]));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The other bridge read newer rules and wrote the hold that they have.
+#[tokio::test(start_paused = true)]
+async fn a_hold_of_newer_rules_is_not_answered_from_older_ones() {
+    let mut h = H::new(json!([])).await;
+    let now = kit::clock::utc_stamp(h.p.clock.now());
+    let row = json!({"id":"drain-seven","body":{"hold":7,"rules":999_999,"host":PLAYED_HOST,
+        "draining_since":now,"boot":now}});
+    let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.doc_create(&key, json!({"7":row})).await.unwrap();
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    assert!(h.events("evt.bridge.drain").is_empty());
+    assert!(h.doc(&key).await["7"]["body"].get("outcome").is_none());
+    running.stop().await.unwrap();
     h.check();
 }

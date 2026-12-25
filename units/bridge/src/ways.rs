@@ -454,6 +454,8 @@ fn closes(found: &Found) -> Option<String> {
 
 pub(super) struct Ways {
     bus: Bus,
+    /// Has the seats' lock files.
+    data: std::path::PathBuf,
     tree: Box<dyn Adaptor>,
     shown: tuning::Shown,
 }
@@ -466,6 +468,7 @@ impl Ways {
         };
         Self {
             bus: bus.clone(),
+            data: opts.data_dir.clone(),
             tree,
             shown: shown.clone(),
         }
@@ -955,6 +958,17 @@ impl Ways {
         let worker = Seat::Worker { role, repo, issue };
         let name = seat::key(&worker)?;
         let doc = self.bus.bound.open(&name);
+        // Of a worker bound here only the bridge that has its lock writes: where that is
+        // another one, the request is asked again, until it or a free lock takes it.
+        let mut lock = None;
+        let mut hold = |value: &Value| -> Result<bool> {
+            if lock.is_none() && bindings::host(value) == Some(self.bus.host()?) {
+                let locks = &self.bus.bound.locks;
+                lock = locks.share(&self.data, &seat::lock(&worker)?)?;
+                return Ok(lock.is_some());
+            }
+            Ok(true)
+        };
         let mut read = false;
         loop {
             let mut record = doc.lock().await;
@@ -978,6 +992,9 @@ impl Ways {
                 if !(pends(own) && over(&record.value)) {
                     return self.made(&record.value, own, &task, ov).await;
                 }
+                if !hold(&record.value)? {
+                    return Ok(None);
+                }
                 // Decided for good: the task can be opened again.
                 let mut next = record.value.clone();
                 refuse_ready(&mut next, OVER);
@@ -995,6 +1012,9 @@ impl Ways {
             }
             if let Some(why) = not_ready(&record.value, &name, &task) {
                 return refused(why);
+            }
+            if !hold(&record.value)? {
+                return Ok(None);
             }
             let mut next = record.value.clone();
             let mut asked = json!({"request":request,"way":READY,"head":head,
@@ -1483,6 +1503,8 @@ mod tests {
                             senders: senders.clone(),
                             link: None,
                         },
+                        // No way of these takes a seat's lock.
+                        data: Default::default(),
                         tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
                         shown: Default::default(),
                     })
@@ -2002,6 +2024,11 @@ mod tests {
 
     /// Ask `hub` for the `ready` r1 of demo#12, once.
     async fn asks_ready(hub: Arc<dyn Hub>) -> Option<WayOutcome> {
+        let data = tempfile::tempdir().unwrap();
+        asks_ready_in(hub, data.path()).await
+    }
+
+    async fn asks_ready_in(hub: Arc<dyn Hub>, data: &std::path::Path) -> Option<WayOutcome> {
         let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
         let ways = Ways {
             bus: Bus {
@@ -2012,6 +2039,7 @@ mod tests {
                 senders: Default::default(),
                 link: None,
             },
+            data: data.into(),
             tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
             shown: Default::default(),
         };
@@ -2053,6 +2081,27 @@ mod tests {
         for hub in [Fails(away, || Ok(None)), Fails(garbled, || Err(away()))] {
             assert!(asks_ready(Arc::new(hub)).await.is_none());
         }
+    }
+
+    /// Two bridges of one host: the one without the worker's lock asks again.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_is_left_to_the_bridge_that_has_the_workers_lock() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let hub = Arc::new(p.hub.connect("bridge.one"));
+        let doc = json!({"seat":seat::parts(NAME).unwrap(),"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+        let key = seat::document(NAME);
+        let at = hub.doc_create(&key, doc).await.unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let other = lock::SeatLocks::default();
+        let held = other.share(data.path(), NAME).unwrap().expect("free");
+        assert!(asks_ready_in(hub.clone(), data.path()).await.is_none());
+        assert_eq!(hub.doc_get(&key).await.unwrap().unwrap().revision, at);
+        drop(held);
+        asks_ready_in(hub.clone(), data.path()).await;
+        let live = hub.doc_get(&key).await.unwrap().unwrap().value;
+        assert_eq!(live["overrides"][0]["request"], "r1");
+        assert!(other.share(data.path(), NAME).unwrap().is_some());
     }
 
     /// The contract takes the document, and it is of another seat. Its row for this request

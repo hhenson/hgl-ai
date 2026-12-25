@@ -521,6 +521,12 @@ impl Bridge {
         let settled = self.settled_but_unread();
         for (id, row) in &mut self.drain.rows {
             if row["body"].get("outcome").is_none() && !self.state.invalid {
+                // The other bridge of this host can have read newer rules, whose hold these
+                // do not show yet.
+                let seen = row["body"]["rules"].as_u64();
+                if seen.is_some_and(|rules| rules > self.state.revision) {
+                    continue;
+                }
                 if !self
                     .state
                     .holds

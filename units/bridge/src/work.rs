@@ -851,8 +851,14 @@ pub(super) enum Cut {
 }
 
 /// Settle the document's turn for a bridge that takes it over: the turn's
-/// own after a restart, or another host's.
-pub(super) async fn cut(bus: &Bus, value: &Value, rules: &Value) -> Result<Option<Cut>> {
+/// own after a restart, or another host's. Without `state` its start is not published here:
+/// the turn's end keeps it for the bridge that has the seat.
+pub(super) async fn cut(
+    bus: &Bus,
+    value: &Value,
+    rules: &Value,
+    state: bool,
+) -> Result<Option<Cut>> {
     let Some(turn) = value.get("turn") else {
         return Ok(None);
     };
@@ -883,7 +889,7 @@ pub(super) async fn cut(bus: &Bus, value: &Value, rules: &Value) -> Result<Optio
     }
     // The start of a turn that prepared nothing goes out with its end: its
     // own bridge may still save a preparation, and one write decides.
-    if accepted(&turn) {
+    if state && accepted(&turn) {
         completion::publish_start(bus, &turn).await?;
     }
     Ok(Some(Cut::Admitted(turn)))
@@ -900,7 +906,7 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
         sweep_handoff(bus, &mut doc).await?;
         doc.value.clone()
     };
-    let Some(cut) = cut(bus, &value, rules).await? else {
+    let Some(cut) = cut(bus, &value, rules, true).await? else {
         return Ok(());
     };
     ensure!(bindings::host(&value) == Some(bus.host()?), "seat not held");

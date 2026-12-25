@@ -503,7 +503,7 @@ impl SeatRt {
                 seat::read(bus, &mut doc).await?;
                 doc.value.clone()
             };
-            let cut = work::cut(bus, &value, &rules.value).await?;
+            let cut = work::cut(bus, &value, &rules.value, true).await?;
             let at = rules.revision.0;
             let Some(next) = follow(&value, topic, &cfg, at, life, cut.as_ref(), now)? else {
                 return Ok(());

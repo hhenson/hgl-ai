@@ -220,6 +220,10 @@ pub(super) enum Tree {
 pub(super) struct Admission {
     seats: Vec<Document>,
     topics: Vec<Document>,
+    /// The control seats of this host that another bridge of it may serve. Their
+    /// documents, and those of their topics, are read as they are.
+    elsewhere: Vec<String>,
+    host: String,
     task: Value,
 }
 
@@ -261,7 +265,50 @@ impl Admission {
             }
             held.push(record);
         }
+        for desk in &self.elsewhere {
+            match self.waits_at(bus, desk).await {
+                Ok(false) => {}
+                Ok(true) => return None,
+                Err(error) => {
+                    tracing::warn!("{desk} is not read for an admission: {error:#}");
+                    return None;
+                }
+            }
+        }
         Some(held)
+    }
+
+    /// Whether a control seat that is not served by this bridge, or its topic of the task,
+    /// waits on the tree.
+    async fn waits_at(&self, bus: &Bus, desk: &str) -> Result<bool> {
+        let of =
+            |task: &Value| task["repo"] == self.task["repo"] && task["issue"] == self.task["issue"];
+        let Some(doc) = bus.hub.doc_get(&seat::document(desk)).await? else {
+            return Ok(false);
+        };
+        // The desk of another host waits on that host's tree.
+        let serving = doc.value["serving"].as_str();
+        if serving.is_some_and(|host| host != self.host) {
+            return Ok(false);
+        }
+        let mut asks = list(&doc.value, "asks").iter();
+        if asks.any(|a| dispatch::waiting(a) && of(&a["task"])) {
+            return Ok(true);
+        }
+        for topic in list(&doc.value, "topics") {
+            let topic: Seat = serde_json::from_value(topic.clone())?;
+            if !of(&seat::task(&topic)) {
+                continue;
+            }
+            let topic = bus
+                .hub
+                .doc_get(&seat::document(&seat::key(&topic)?))
+                .await?;
+            if topic.is_some_and(|d| list(&d.value, "asks").iter().any(dispatch::waiting)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -273,6 +320,8 @@ pub(super) struct Trees {
     uses: BTreeMap<String, Vec<(String, Tree)>>,
     seats: Vec<(String, Document)>,
     topics: Vec<(String, Value, Document)>,
+    /// As in [`Admission`].
+    elsewhere: Vec<String>,
 }
 
 impl Trees {
@@ -303,6 +352,8 @@ impl Trees {
         Admission {
             seats: seats.map(|(_, doc)| doc.clone()).collect(),
             topics: topics.map(|(_, _, doc)| doc.clone()).collect(),
+            elsewhere: self.elsewhere.clone(),
+            host: self.host.clone(),
             task: task.clone(),
         }
     }
@@ -314,6 +365,16 @@ impl Trees {
 fn topic_waits(doc: &Document, seen: Option<&Value>) -> bool {
     let waits = |value: &Value| list(value, "asks").iter().any(dispatch::waiting);
     doc.try_lock().map_or(true, |doc| waits(&doc.value)) || seen.is_some_and(waits)
+}
+
+/// Whether the document of a worker, or of a topic, gives `host` something to do.
+fn concerns(value: &Value, worker: bool, host: &str) -> bool {
+    let here = bindings::host(value) == Some(host);
+    (here && worker && !drained(value))
+        || (here && !worker && value.get("cleared_by").is_none())
+        || bindings::unreleased(value).any(|b| b["host"] == host)
+        || (value["cleared"] != true
+            && (bindings::owing(value, host).next().is_some() || bindings::unstated(value, host)))
 }
 
 /// A worker whose inbox was closed after its clearing. Its document says so.
@@ -394,12 +455,13 @@ impl Bound {
             // acknowledged here, once the turn's end is out.
             || !self.settling.is_empty()
             || (here && !self.pending.is_empty())
-            || (here && self.worker() && !drained(&self.seen))
-            || (here && !self.worker() && self.seen.get("cleared_by").is_none())
-            || bindings::unreleased(&self.seen).any(|b| b["host"] == host)
-            || (!self.cleared()
-                && (bindings::owing(&self.seen, host).next().is_some()
-                    || bindings::unstated(&self.seen, host)))
+            || (self.lock.is_some() && self.unresolved())
+            || concerns(&self.seen, self.worker(), host)
+    }
+
+    /// Whether a write of the document may still land, or one is on its way.
+    fn unresolved(&self) -> bool {
+        self.doc.try_lock().map_or(true, |d| d.writing.is_some())
     }
 
     fn worker(&self) -> bool {
@@ -432,6 +494,7 @@ impl Bound {
             && self.pending.is_empty()
             && self.settling.is_empty()
             && self.chore != chores::Chore::Runs
+            && !self.unresolved()
         {
             self.lock = None;
         }
@@ -574,9 +637,14 @@ impl Bound {
         if self.watch.is_none() {
             self.watch = Some(bus.hub.doc_watch(&seat::document(&self.name)).await?);
         }
-        self.look(bus).await?;
+        if self.lock.is_some() {
+            self.look(bus).await?;
+        } else {
+            self.observe(bus).await?;
+        }
         // Nothing here is to be settled.
         if !self.here(bus.host()?) && self.settling.is_empty() {
+            self.loosen();
             return Ok(());
         }
         if !self.hold(bus, opts)? {
@@ -631,7 +699,20 @@ impl Bound {
         self.resume(bus).await
     }
 
-    /// Read the document again after a write of this process.
+    /// Read the document without the seat's lock: nothing is written.
+    async fn observe(&mut self, bus: &Bus) -> Result<()> {
+        let live = self.doc.lock().await.observe(bus).await?;
+        if let Some(live) = live.filter(|live| live.revision > self.at) {
+            seat::check(bus, &self.name, Some(live.revision), &live.value)?;
+            self.at = live.revision;
+            self.seen = live.value;
+        }
+        self.unread = None;
+        Ok(())
+    }
+
+    /// Read the document again after a write of this process. It settles a write whose
+    /// outcome is not known, so the seat's lock is held.
     pub async fn look(&mut self, bus: &Bus) -> Result<()> {
         let mut doc = self.doc.lock().await;
         doc.reload(bus).await?;
@@ -1516,6 +1597,50 @@ impl Bridge {
         Ok(())
     }
 
+    /// Follow the workers that another bridge of this host bound or opened again since the
+    /// start. `held` is the copy of the seats' documents, which reads what was written.
+    pub(super) async fn discover(&mut self, held: &mut Option<kit::hub::Held>) {
+        if held.is_none() {
+            *held = self.bus.hub.doc_hold(seat::SEATS).await.ok();
+        }
+        let docs = match held {
+            Some(held) => held.newest().await.map(Some),
+            None => Ok(None),
+        };
+        let docs = match docs {
+            Ok(docs) => docs,
+            // One of them is no JSON: the others are looked at one by one.
+            Err(kit::HubError::Invalid(_)) => None,
+            Err(error) => {
+                tracing::warn!("new workers are looked for at the next beat: {error}");
+                return;
+            }
+        };
+        let keys: Vec<String> = match &docs {
+            Some(docs) => (docs.iter())
+                .filter(|(_, doc)| concerns(&doc.value, true, &self.opts.host))
+                .map(|(key, _)| key.clone())
+                .collect(),
+            None => match self.bus.hub.doc_keys(seat::SEATS).await {
+                Ok(keys) => keys,
+                Err(error) => {
+                    tracing::warn!("new workers are looked for at the next beat: {error}");
+                    return;
+                }
+            },
+        };
+        for key in keys {
+            // A topic is found by its control seat.
+            let name = seat::name_of(&key);
+            if matches!(seat::parts(name), Ok(Seat::Worker { .. }))
+                && !self.bound.contains_key(name)
+                && !self.astray.contains(name)
+            {
+                self.track(name).await;
+            }
+        }
+    }
+
     /// Follow a seat whose document gives this host something to do. One that
     /// cannot be read now is looked at again at the next beat.
     pub(super) async fn track(&mut self, name: &str) {
@@ -1634,6 +1759,23 @@ impl Bridge {
             .filter_map(|(name, doc)| Some((name, seat::task(&seat::parts(name).ok()?), doc)))
     }
 
+    /// The control seats of this host that another bridge of it may serve: those that
+    /// this one could not take, and those that left the rules while the other has them.
+    fn desks_elsewhere(&self) -> Vec<String> {
+        let state = &self.state;
+        let theirs = |name: &&str| {
+            let had = self.bus.bound.locks.elsewhere(&self.opts.data_dir, name);
+            had.unwrap_or(true)
+        };
+        let retiring = state.retiring_docs.iter().map(|key| seat::name_of(key));
+        let names: std::collections::BTreeSet<&str> = (state.unavailable.iter())
+            .map(|cfg| cfg.name.as_str())
+            .chain(retiring.filter(theirs))
+            .filter(|name| !self.seats.contains_key(*name) && !state.unread.contains_key(*name))
+            .collect();
+        names.into_iter().map(str::to_owned).collect()
+    }
+
     /// The tree of each worker here and what the others do to it, in one pass.
     pub(super) fn trees(&self) -> Trees {
         let host = self.opts.host.as_str();
@@ -1646,6 +1788,7 @@ impl Bridge {
             topics: topics
                 .map(|(n, of, d)| (n.clone(), of, d.clone()))
                 .collect(),
+            elsewhere: self.desks_elsewhere(),
         };
         for b in self.bound.values() {
             if let Some(tree) = seat::tree(&b.seat, host) {
@@ -1826,7 +1969,20 @@ impl Bridge {
         let void = body["void"] == true;
         let now = self.bus.hub.clock().now();
         let record = self.bus.bound.open(&name);
-        if body["again"] == true {
+        // Without the worker's lock only its document is written, by its revision. What
+        // is to be published then is left in it for the bridge that has the lock.
+        let locks = &self.bus.bound.locks;
+        let lock = locks.share(&self.opts.data_dir, &seat::lock(&worker)?)?;
+        let ours = lock.is_some();
+        if body["again"] == true && !ours {
+            let live = readable(&self.bus, &name).await?;
+            ensure!(
+                live.is_none_or(
+                    |d| d.value["cleared"] != true || d.value.get("cleared_by").is_some()
+                ),
+                "the bridge that has {name} is still to state its clearing"
+            );
+        } else if body["again"] == true {
             // What is left of the life before goes first: its clearing is
             // stated, and the notes that came for it here are dropped.
             {
@@ -1855,7 +2011,7 @@ impl Bridge {
                     bindings::Bind::Write(_)
                 ) && old.as_ref().is_some_and(|v| v.get("turn").is_some());
                 if displaces && let Some(value) = &mut old {
-                    match work::cut(&self.bus, value, &self.state.rules).await? {
+                    match work::cut(&self.bus, value, &self.state.rules, ours).await? {
                         Some(work::Cut::Admitted(turn)) => {
                             // The note ran: what it answered is settled here,
                             // and not what its turn asked since.
@@ -1884,7 +2040,7 @@ impl Bridge {
                     }
                 }
             }
-            if host != self.opts.host {
+            if host != self.opts.host && ours {
                 // Only a played host answers for another. Its bridge settles the rest.
                 if let Err(error) = work::publish_ends(&self.bus, &mut doc).await {
                     tracing::warn!("the ends of {name} are stated later: {error:#}");
@@ -2027,6 +2183,82 @@ mod tests {
             assert!(trees.others(&tree, &[]) == Tree::Busy);
             assert!(trees.others(&tree, &[name]) == Tree::Free);
         }
+    }
+
+    fn bus_of(p: kit::testing::player::Player) -> Bus {
+        Bus {
+            hub: p.connect("bridge.one"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        }
+    }
+
+    /// The other bridge of this host serves the desk: its waits are in its documents alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_desk_at_the_other_bridge_keeps_the_tree_that_it_or_its_topic_waits_on() {
+        let task = json!({"repo":"demo","issue":12});
+        let wait = json!([{"id":"req-0104-7c1e","kind":"build","task":task}]);
+        let other = json!([{"id":"req-0104-7c1e","kind":"build",
+            "task":{"repo":"demo","issue":13}}]);
+        let topic = json!([{"kind":"topic","name":"desk","repo":"demo","issue":12}]);
+        for (desk, asks, free) in [
+            (json!({"serving":"one","asks":wait}), json!([]), false),
+            (json!({"serving":"one","topics":topic}), wait.clone(), false),
+            (json!({"serving":"one","topics":topic}), json!([]), true),
+            (json!({"serving":"one","asks":other}), wait.clone(), true),
+            (json!({"serving":"two","asks":wait}), wait.clone(), true),
+        ] {
+            let contracts = std::path::PathBuf::from("../../contracts");
+            let p = kit::testing::player::Player::new(&[contracts]).unwrap();
+            let bus = bus_of(p);
+            for (name, value) in [("desk", desk), ("topic.desk.demo.12", json!({"asks":asks}))] {
+                let key = seat::document(name);
+                bus.hub.doc_create(&key, value).await.unwrap();
+            }
+            let trees = Trees {
+                host: "one".into(),
+                elsewhere: vec!["desk".into()],
+                ..Default::default()
+            };
+            let held = trees.admission(&task, &[]).hold(&bus).await;
+            assert_eq!(held.is_some(), free);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_may_still_land_is_settled_under_the_lock_alone() {
+        let contracts = std::path::PathBuf::from("../../contracts");
+        let bus = bus_of(kit::testing::player::Player::new(&[contracts]).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let name = "worker.impl.demo.12";
+        let value = json!({"seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},
+            "repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+        let key = seat::document(name);
+        let at = bus.hub.doc_create(&key, value.clone()).await.unwrap();
+        let mut bound = Bound::open(&bus, name, Value::Null, Revision(0));
+        bound.observe(&bus).await.unwrap();
+        assert_eq!(bound.seen, value);
+        bound.lock = bus.bound.locks.share(dir.path(), name).unwrap();
+        bound.doc.lock().await.writing = Some(PendingWrite {
+            value,
+            fence_pending: false,
+        });
+        // The seat's lock stays for it, and what only reads leaves it.
+        bound.loosen();
+        assert!(bound.lock.is_some());
+        bound.observe(&bus).await.unwrap();
+        assert!(bound.doc.lock().await.writing.is_some());
+        let live = bus.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(live.revision, at);
+        bound.look(&bus).await.unwrap();
+        let live = bus.hub.doc_get(&key).await.unwrap().unwrap();
+        assert!(live.revision > at);
+        bound.loosen();
+        assert!(bound.lock.is_none());
     }
 
     #[tokio::test(start_paused = true)]

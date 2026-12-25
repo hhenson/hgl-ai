@@ -55,14 +55,19 @@ file of a seat does (hgl-ai#4953): `DATA/seats/NAME.lock`, for a topic its contr
 seat's.
 
 - Without the lock a bridge only reads the seat: it opens no inbox, recovers no turn, and
-  writes and publishes nothing for it. It tries again at each beat. Only a
-  `req.bridge.bind` writes the worker's document without it, by its revision; the bridge
-  that runs the turn sees the change.
+  writes and publishes nothing for it. It tries again at each beat, and looks then for
+  workers that the other bridge bound. Only a `req.bridge.bind` writes the worker's
+  document without it, by its revision; what is to be published then is left in the
+  document for the bridge that has the lock. A `ready` override is asked again until that
+  bridge has it, or the lock is free.
+- A build or test wait of a control seat, or of a topic, that the other bridge serves is
+  read from its document before a turn starts in the task's tree.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
   `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
 - Both write the drain record. The one whose write came second reads it again and decides
-  from that. `stopped` is answered only while nobody holds `DATA/bridge.finishing`, the
-  lock of a bridge that ends its last turns.
+  from that, but never on a hold of newer rules than it has read. `stopped` is answered
+  only while nobody holds `DATA/bridge.finishing`, the lock of a bridge that ends its
+  last turns.
 
 ## The account report
 
