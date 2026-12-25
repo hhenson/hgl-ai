@@ -162,25 +162,39 @@ impl Request {
         Ok(out)
     }
 
-    fn write(&self, api: &Api) -> Result<Seen> {
-        let change = self.change.as_ref().context("no change")?;
-        let (old, now) = (&change.seen, self.look(api)?);
-        ensure!(
-            now == *old,
-            "the rule of {}, {0} itself, v3's mark, a right to write or a status changed after \
-             they were checked. Nothing was written",
-            self.main
-        );
+    /// Send the change, and say what the forge has then. Its first line says what is known of
+    /// the request itself: `unsent: WHY`, or `answered`. With neither it can still be on its
+    /// way, whatever the forge shows.
+    fn write(&self, sys: &dyn System) -> Result<Option<Seen>> {
+        let ready = || -> Result<_> {
+            let change = self.change.as_ref().context("no change")?;
+            let api = self.door.api(sys)?;
+            let now = self.look(&api)?;
+            ensure!(
+                now == change.seen,
+                "the rule of {}, {0} itself, v3's mark, a right to write or a status changed \
+                 after they were checked. Nothing was written",
+                self.main
+            );
+            Ok((change, api, now))
+        };
+        let (change, api, now) = match ready() {
+            Ok(ready) => ready,
+            Err(e) => {
+                report!("unsent: {e:#}");
+                return Ok(None);
+            }
+        };
         // The forge takes no condition with a write, so what holds others off is the lock of
-        // root's commands and that both stacks are stopped, their repairs too. An answer can
-        // be lost, so only what the forge has afterwards counts.
+        // root's commands and that both stacks are stopped, their repairs too.
         let sent = api.call("PATCH", &self.rule_path(), Some(&change.fields));
-        let after = self.look(api)?;
+        if matches!(sent, Ok((200..=499, _))) {
+            report!("answered");
+        }
+        let after = self.look(&api)?;
         if !holds(&after.rule, &change.fields) {
-            // With an answer the write is over, and the caller sees that it did nothing.
-            // Without one the forge could still apply it, which the caller has to remember.
             return match sent? {
-                (200..=499, _) => Ok(after),
+                (200..=499, _) => Ok(Some(after)),
                 (status, _) => bail!("the forge answered {status} to the change of the rule"),
             };
         }
@@ -197,18 +211,20 @@ impl Request {
              signing and file patterns there",
             self.main
         );
-        Ok(after)
+        Ok(Some(after))
     }
 
     pub fn run(&self, sys: &dyn System) -> Result<()> {
         let seen = match self.step {
             Step::Open => return self.door.open(sys, false),
             Step::Close => return self.door.close(sys),
-            Step::Look => self.look(&self.door.api(sys)?)?,
-            Step::Write => self.write(&self.door.api(sys)?)?,
+            Step::Look => Some(self.look(&self.door.api(sys)?)?),
+            Step::Write => self.write(sys)?,
         };
-        let said = serde_json::to_string(&seen)?;
-        report!("{said}");
+        if let Some(seen) = seen {
+            let said = serde_json::to_string(&seen)?;
+            report!("{said}");
+        }
         Ok(())
     }
 }
@@ -237,6 +253,8 @@ mod tests {
         may: Cell<&'static str>,
         gate: Cell<&'static str>,
         asked: RefCell<Vec<String>>,
+        /// Whether the last step said that its write had an answer.
+        answered: Cell<bool>,
     }
 
     fn sha(c: char) -> String {
@@ -346,6 +364,7 @@ mod tests {
             may: Cell::new("write"),
             gate: Cell::new("v2-bot"),
             asked: Default::default(),
+            answered: Default::default(),
         };
         let request = Request {
             step: Step::Look,
@@ -364,8 +383,12 @@ mod tests {
         let done = r.run(forge);
         let said = crate::MESSAGES.take().unwrap();
         done.map_err(|e| format!("{e:#}"))?;
-        assert!(!said[0].contains("admintoken"));
-        Ok(serde_json::from_str(&said[0]).unwrap())
+        assert!(!said.concat().contains("admintoken"));
+        forge.answered.set(said[0] == "answered");
+        if said[0].starts_with("unsent: ") {
+            return Err(said[0].clone());
+        }
+        Ok(serde_json::from_str(said.last().unwrap()).unwrap())
     }
 
     fn change(r: &Request, seen: Seen) -> Request {
@@ -429,6 +452,8 @@ mod tests {
         forge.lose.set(true);
         let seen = step(&forge, &r).unwrap();
         let after = step(&forge, &change(&r, seen.clone())).unwrap();
+        // That the forge shows it does not say that the request is over.
+        assert!(!forge.answered.get());
         assert_eq!(
             listed(&after.rule, "push_whitelist_usernames"),
             ["v3-lander"]
@@ -448,6 +473,7 @@ mod tests {
         // An answer without an effect is an end. The caller sees the rule as it was.
         let after = step(&forge, &change(&r, seen.clone())).unwrap();
         assert_eq!(after, seen);
+        assert!(forge.answered.get());
         forge.lose.set(true);
         let why = step(&forge, &change(&r, seen.clone())).unwrap_err();
         assert!(why.contains("answered 502"), "{why}");

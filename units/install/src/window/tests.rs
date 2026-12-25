@@ -11,7 +11,9 @@ struct World {
     v2: Halt,
     v3: Lander,
     guard: Result<&'static str, &'static str>,
-    forge_run: &'static str,
+    rules: Rules,
+    now: i64,
+    forge_since: i64,
     reconciled: Option<&'static str>,
     record: Record,
 }
@@ -20,7 +22,7 @@ fn rules() -> Rules {
     Rules {
         v2: Side {
             principal: "v2-bot".into(),
-            statuses: vec!["gate".into()],
+            statuses: vec![],
             status_writer: "v2-gate".into(),
             status_head: Some("h2".into()),
         },
@@ -89,7 +91,9 @@ impl World {
                 ..Lander::default()
             },
             guard: Ok("receiver-1"),
-            forge_run: "run1",
+            rules: rules(),
+            now: 7,
+            forge_since: 1,
             reconciled: Some("c1"),
             record: Record::new("o/one"),
         }
@@ -118,12 +122,13 @@ impl World {
         let look = Look {
             forge: &self.seen,
             guard: self.guard,
-            forge_run: self.forge_run,
+            forge_since: self.forge_since,
+            write_wait: 10,
             v2: &self.v2,
             v3: &self.v3,
             reconciled: self.reconciled,
         };
-        self.record.judge(&rules(), &look, to, 7)
+        self.record.judge(&self.rules, &look, to, self.now)
     }
 
     /// The forge stores the rule. The record went through its file before that.
@@ -134,7 +139,7 @@ impl World {
             self.seen.rule[key] = value.clone();
         }
         assert!(self.enabled().len() < 2);
-        self.record.sent = None;
+        self.record.late = None;
         self.restart();
     }
 
@@ -195,7 +200,7 @@ fn a_fix_of_v2_gets_the_window_and_v3_gets_it_back() {
     for (key, now) in [
         (PUSH, json!(["owner", "v2-bot"])),
         (MERGE, json!(["owner", "v2-bot"])),
-        (CONTEXTS, json!(["license", "gate"])),
+        (CONTEXTS, json!(["license"])),
         ("required_approvals", json!(2)),
         ("require_signed_commits", json!(true)),
     ] {
@@ -362,7 +367,11 @@ fn a_run_that_ends_at_any_write_is_finished_by_the_next() {
                 w.restart();
                 // It could still come, as long as the forge runs on.
                 says(&w.judge(V2), "Restart the forge's service");
-                w.forge_run = if holder == V2 { "run3" } else { "run2" };
+                // It may be sent late, so a restart before that is none.
+                w.forge_since = w.now + 10;
+                says(&w.judge(V2), "Wait 10 s");
+                w.now += 100;
+                w.forge_since = w.now;
                 assert_eq!(w.judge(V2).next, Next::Write(holder));
             }
             w.store(holder);
@@ -427,7 +436,13 @@ fn a_stale_repair_that_lets_both_push_is_named_and_undone() {
     w.v2 = Halt::default();
     w.v3.followed = true;
     says(&w.judge(V2), "states no result of its recovery yet");
-    assert_eq!(w.run(V3).0, [Holder::None, V3]);
+    // v2 could land beside it, so only v3's own statement says that v3 knows this main.
+    let (writes, verdict) = w.run(V3);
+    assert_eq!(writes, [Holder::None]);
+    says(&verdict, "whether v3's lander has recorded that main");
+    assert_eq!(w.record.place, Some(0));
+    w.v3.recorded = Some("c1".into());
+    assert_eq!(w.run(V3).0, [V3]);
     assert_eq!(w.seen.rule[PUSH], json!(["v3-lander"]));
 }
 
@@ -469,6 +484,9 @@ fn another_receiver_needs_another_mark() {
     assert_eq!(w.run(V3).1.next, Next::Done);
     // As after `renew`, or for another repository in its place.
     w.guard = Ok("receiver-2");
+    says(&w.judge(V2), "the receiver is another one than before");
+    // A run for v3 with that mark does not make it one of the new receiver.
+    assert_eq!(w.run(V3).1.next, Next::Done);
     says(&w.judge(V2), "the receiver is another one than before");
     w.seen.mark = mark("m2").map(|m| Mark {
         receiver: "r2".into(),
@@ -521,6 +539,8 @@ fn a_stack_that_could_not_write_or_whose_status_is_not_seen_gets_no_window() {
     says(&w.judge(V2), "v2-bot may not write");
     w.seen.may_write = vec!["V2-bot".into()];
     says(&w.judge(V3), "v3-lander may not write");
+    w.rules.v2.statuses = vec!["gate".into()];
+    w.seen.rule[CONTEXTS] = json!(["license", "gate"]);
     w.seen.statuses.clear();
     says(&w.judge(V2), "who writes the status gate of v2");
     w.seen.statuses = gate("stranger");
@@ -528,20 +548,25 @@ fn a_stack_that_could_not_write_or_whose_status_is_not_seen_gets_no_window() {
 }
 
 #[test]
-fn statuses_that_are_off_are_not_switched_on_by_others() {
+fn a_person_changes_the_statuses_and_no_write_has_them() {
     let mut w = World::stopped();
+    w.rules.v2.statuses = vec!["gate".into()];
+    says(&w.judge(V2), "does not require the status gate of v2");
+    w.seen.rule[CONTEXTS] = json!(["license", "gate"]);
     w.seen.rule["enable_status_check"] = json!(false);
-    says(&w.judge(V2), "switched off (license)");
+    says(&w.judge(V2), "does not require the status gate of v2");
     w.seen.rule["enable_status_check"] = json!(true);
-    w.seen.rule[CONTEXTS] = json!([]);
-    says(&w.judge(V2), "asks for statuses and names none");
-    // With none at all v2's come and go.
-    w.seen.rule["enable_status_check"] = json!(false);
     assert_eq!(w.run(V2).1.next, Next::Done);
-    assert_eq!(w.seen.rule["enable_status_check"], json!(true));
+    says(
+        &w.judge(V3),
+        "requires the status gate, which v3 does not write",
+    );
+    w.seen.rule[CONTEXTS] = json!(["license"]);
     assert_eq!(w.run(V3).1.next, Next::Done);
-    assert_eq!(w.seen.rule["enable_status_check"], json!(false));
-    assert_eq!(w.seen.rule[CONTEXTS], json!([]));
+    for holder in [V2, V3, Holder::None] {
+        let fields = w.rules.fields(holder, &w.seen.rule);
+        assert!(fields.get(CONTEXTS).is_none() && fields.get("enable_status_check").is_none());
+    }
 }
 
 #[test]
@@ -553,13 +578,8 @@ fn a_kept_user_gets_no_new_right_and_statuses_stay_while_neither_lands() {
     let none = rules().fields(Holder::None, &rule);
     assert_eq!((&none[PUSH], &none[MERGE]), (&json!(["Owner"]), &json!([])));
     assert!(none.get(CONTEXTS).is_none() && none.get("required_approvals").is_none());
-    // Where nothing has to change in the statuses, they are not sent at all.
-    let mut other = rule.clone();
-    other[CONTEXTS] = json!(["license"]);
-    assert!(rules().fields(V3, &other).get(CONTEXTS).is_none());
     let v3 = rules().fields(V3, &rule);
     assert_eq!(v3[MERGE], json!([]));
-    assert_eq!(v3["enable_status_check"], json!(false));
     // The forge's own order of names, and an empty list that it leaves out.
     let stored = json!({"a": ["V3-lander", "owner"], "b": true});
     let same = json!({"a": ["owner", "v3-lander"], "b": true, "c": [], "d": false});

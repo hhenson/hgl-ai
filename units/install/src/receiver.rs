@@ -55,6 +55,9 @@ pub struct Request {
     pub undo: bool,
     #[serde(default)]
     pub limits: Limits,
+    /// The home of the forge's Git, whose settings its pushes have too.
+    #[serde(default)]
+    pub git_home: Option<PathBuf>,
 }
 
 struct Repository {
@@ -424,6 +427,41 @@ fn private(path: &Path) -> Result<fs::File> {
         .open(path)?)
 }
 
+/// What `state N` says last where each push has ended and each ref is where it was left.
+const SETTLED: &str = "Nothing is stalled: the next push goes on.";
+
+/// Whether the forge's own hook runs what is in `pre-receive.d`, gives it the push and ends as
+/// it does. Its copy is tried on a hook that only notes what it gets. No repository has a part.
+fn dispatches(r: &Request, own: &Path) -> Result<bool> {
+    let dir = std::env::temp_dir().join(format!("hgl-hook-{}", new_id()));
+    drop(files::directory(&dir, true)?);
+    let done = (|| {
+        let hooks = dir.join("hooks");
+        fs::create_dir_all(hooks.join("pre-receive.d"))?;
+        let copy = hooks.join("pre-receive");
+        fs::copy(own, &copy)?;
+        let note = "#!/bin/sh\ncat >\"$GIT_DIR/said\"\nexit \"$(cat \"$GIT_DIR/ends\")\"\n";
+        let probe = hooks.join("pre-receive.d/receiver");
+        fs::write(&probe, note)?;
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o700))?;
+        for ends in ["0", "1"] {
+            fs::write(dir.join("ends"), ends)?;
+            fs::write(dir.join("said"), "")?;
+            let push = Cmd::new(copy.to_str().context("bad path")?)
+                .env("GIT_DIR", dir.to_str().context("bad path")?)
+                .secret("old new ref\n");
+            let ran = r.limits.system().run(&push)?;
+            let said = fs::read_to_string(dir.join("said"))?;
+            if ran.code.is_none() || ran.ok() != (ends == "0") || said.trim() != "old new ref" {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })();
+    fs::remove_dir_all(&dir)?;
+    done
+}
+
 /// Refuse unless the receiver guards each repository of the request as `install landing` set
 /// it up: the reviewed program, its settings with the lander's number, `main` and this hub, the
 /// two hooks as they were written, the forge's own hook that runs the first, and a record of
@@ -446,23 +484,36 @@ pub fn guards(r: &Request) -> Result<()> {
             "the receiver has no identity for {}",
             repo.name
         );
-        r.receive(&r.file(), &r.state, &["state", &repo.id.to_string()])?;
-        // Git takes the hooks from elsewhere if the repository says so.
-        let dir = repo.dir.to_str().context("bad path")?;
-        let git = Cmd::new("git").args(["--git-dir", dir, "config", "--local", "--get"]);
-        let hooks = r.limits.system().run(&git.arg("core.hooksPath"))?;
+        let said = r.receive(&r.file(), &r.state, &["state", &repo.id.to_string()])?;
+        let said = said.lines().last().unwrap_or("nothing");
         ensure!(
-            hooks.code == Some(1),
+            said == SETTLED,
+            "the receiver has not settled {}: {said}",
+            repo.name
+        );
+        // As Git finds them itself, by the settings of every scope that the forge's pushes have.
+        let mut git = Cmd::new("git")
+            .args(["rev-parse", "--git-path", "hooks"])
+            .env("GIT_DIR", repo.dir.to_str().context("bad path")?);
+        if let Some(home) = &r.git_home {
+            git = git.env("HOME", home.to_str().context("bad path")?);
+        }
+        let hooks = r.limits.system().run(&git)?;
+        let hooks_dir = repo.dir.join("hooks").canonicalize()?;
+        ensure!(
+            hooks.ok()
+                && repo
+                    .dir
+                    .join(hooks.stdout.trim())
+                    .canonicalize()
+                    .is_ok_and(|at| at == hooks_dir),
             "{} takes its hooks from another place, or its settings cannot be read",
             repo.name
         );
         let own = repo.dir.join("hooks/pre-receive");
-        let text = fs::read_to_string(&own)?;
         let m = own.symlink_metadata()?;
-        let runs =
-            |l: &str| !l.trim_start().starts_with('#') && l.contains("/hooks/${hookname}.d/");
         ensure!(
-            m.is_file() && m.mode() & 0o100 != 0 && text.lines().any(runs),
+            m.is_file() && m.mode() & 0o100 != 0 && dispatches(r, &own)?,
             "the forge's own hook pre-receive of {} does not run the others",
             repo.name
         );
@@ -617,7 +668,11 @@ case $8 in
   show) echo '{"schema":[305]}' ;;
   init|renew) echo "$8 $9" >>"$5/ids"
     (umask 077; echo "0123456789abcdef$8" >"$5/$9.id") ;;
-  state) [ -s "$5/$9.id" ] ;;
+  state)
+    [ -s "$5/$9.id" ] || exit 1
+    echo "refs/heads/main: now c1, last c1"
+    [ -f "$5/stalls" ] && echo "Push 7 has passed its check and has not ended." && exit 0
+    echo "Nothing is stalled: the next push goes on." ;;
   pre-receive|prepared|aborted)
     read -r old new ref
     [ -d "$GIT_DIR/objects" ] && [ "$new" != "$old" -o "$ref" = refs/heads/main ] || exit 2
@@ -626,6 +681,18 @@ case $8 in
     exit 0 ;;
   *) exit 2 ;;
 esac
+"#;
+
+    /// As the forge writes it: each hook of the directory gets the push, and one that refuses
+    /// it ends it.
+    const DISPATCHER: &str = r#"#!/bin/sh
+data=$(cat)
+hookname=$(basename $0)
+GIT_DIR=${GIT_DIR:-$(dirname $0)/..}
+for hook in ${GIT_DIR}/hooks/${hookname}.d/*; do
+  test -x "${hook}" && test -f "${hook}" || continue
+  echo "${data}" | "${hook}" || exit 1
+done
 "#;
 
     struct Forge {
@@ -688,11 +755,7 @@ esac
                 git(&["update-ref", "refs/heads/main", &first]);
                 let hooks = repo.join("hooks");
                 fs::create_dir_all(hooks.join("pre-receive.d")).unwrap();
-                fs::write(
-                    hooks.join("pre-receive"),
-                    "for hook in ${GIT_DIR}/hooks/${hookname}.d/*; do",
-                )
-                .unwrap();
+                fs::write(hooks.join("pre-receive"), DISPATCHER).unwrap();
                 fs::write(hooks.join("pre-receive.d/gitea"), "forge").unwrap();
             }
             let program = at("receiver");
@@ -713,6 +776,7 @@ esac
                 credential: None,
                 undo: false,
                 limits: Limits::default(),
+                git_home: Some(at("home")),
             };
             Self { dir, request }
         }
@@ -810,9 +874,31 @@ esac
         mode(0o755);
         guards(&forge.request).unwrap();
         let text = fs::read_to_string(&own).unwrap();
-        fs::write(&own, format!("# {text}")).unwrap();
-        guards(&forge.request).unwrap_err();
+        for other in [
+            // It names the directory, and runs nothing of it.
+            "#!/bin/sh\n: ${GIT_DIR}/hooks/${hookname}.d/*\n".to_owned(),
+            // It lets a push through that a hook refuses, or gives the hook no push.
+            text.replace("|| exit 1", "|| true"),
+            text.replace("echo \"${data}\"", "true"),
+        ] {
+            assert!(other != text && other.contains("/hooks/${hookname}.d/"));
+            fs::write(&own, other).unwrap();
+            guards(&forge.request).unwrap_err();
+        }
         fs::write(&own, text).unwrap();
+        // The home of the forge's Git can send every hook elsewhere.
+        let home = forge.dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join(".gitconfig"), "[core]\n\thooksPath = /none\n").unwrap();
+        let why = guards(&forge.request).unwrap_err().to_string();
+        assert!(why.contains("from another place"), "{why}");
+        fs::remove_dir_all(&home).unwrap();
+        // A push that is not over, or a ref that is not where it was left.
+        let stalls = forge.request.state.join("stalls");
+        fs::write(&stalls, "").unwrap();
+        let why = guards(&forge.request).unwrap_err().to_string();
+        assert!(why.contains("Push 7 has passed its check"), "{why}");
+        fs::remove_file(&stalls).unwrap();
         let mut other = forge.request.clone();
         other.url = "nats://192.0.2.1:4222".into();
         let why = guards(&other).unwrap_err().to_string();

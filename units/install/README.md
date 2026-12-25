@@ -1288,7 +1288,7 @@ moment at most one can land, and mostly none.
 4. Let that stack take `main` into its records, and refresh the checks that rest on an earlier
    one. Then run the command again with `--reconciled` and that commit. If `main` has moved
    since v3's last window, v3's lander has to have stated a landing with the actual `main` as
-   well. It does so for each merge of a pull request while it follows. After a push without one
+   well, and so it has where v2 had the right beside v3. It does so for each merge of a pull request while it follows. After a push without one
    v3 waits for the next merge.
 5. Switch the stack on: v2 by its own checks, v3 by taking `followed` out with `--policy`. As
    long as it is off, each run checks it again.
@@ -1298,23 +1298,26 @@ moment at most one can land, and mostly none.
   `main` too, as in step 4. A mark that is gone is never taken for one that has moved.
 - **The receiver** has to guard the mark, whichever stack gets the window: the reviewed
   program, its settings with the lander's number, `main` and this hub, and both hooks as
-  `install landing` wrote them, run by the forge's own hook. The forge's user looks, as its
-  service sees the files. After `renew`, or with another repository in its place, v3's lander
+  `install landing` wrote them, in the place where Git finds them by the settings of the
+  forge's own Git home. A copy of the forge's own hook is tried on a hook that takes and one
+  that refuses. The receiver's `state N` has to say that nothing is stalled. The forge's user
+  looks, as its service sees the files. After `renew`, or with another repository in its place, v3's lander
   has to make a new mark before v2 can get the window. The receiver tells its identity only to
   the lander, for a pull request, so #5425 has to state it.
-- **The rule.** It sends only v2's landing fields, and the statuses that FILE names. Approvals,
-  signing, file patterns and other statuses have to be the same afterwards. A name, team or
-  deploy key that FILE does not know stops the run. So does a rule whose statuses are switched
-  off or have no name, where those of FILE would change that for good. A user of `keep` gets no
-  right that it has not.
+- **The rule.** It sends only v2's landing fields. Approvals, signing, file patterns and
+  statuses have to be the same afterwards. A name, team or deploy key that FILE does not know
+  stops the run. A user of `keep` gets no right that it has not.
+- **The required statuses** are changed by a person on the forge, before the window is given:
+  those of the incoming stack in, those that only the other one writes out. A run names each.
+  The forge takes only a whole list, so a write of it could lose one that was just added.
 - **Other writers of the rule.** The forge takes no condition with a write. The lock of root's
   commands keeps `install landing` out, and v2's repair has to be stopped, with its schedule and
   its last run. Right before the write everything is read again, and a difference stops it.
-- **A write without an answer** could still be applied later. So no further one is made until
-  the forge shows it, or its service has started again, which ends it.
-- **A person** who changes the rule on the forge in the moment of a write is not held off. The
-  statuses are sent only where they have to change, but then as a whole list. Let nobody change
-  the rule while this runs.
+- **A write without an answer** could still be applied later, also where the forge already shows
+  it. So no further one is made until the forge's service has started again, after the time at
+  which the write could last be sent. A run that was killed counts as one, for `step_wait`.
+- **A person** who changes who may push or merge in the moment of a write is not held off. Let
+  nobody change the rule while this runs.
 - **`receiver.shared`** in the file of `install landing` has to name the repository. That
   command then never gives v3's lander the right to push there, and does all else. It does the
   same for a repository with a record of this command.

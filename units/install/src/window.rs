@@ -16,7 +16,6 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{EventStep, Hub, Place, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
 const PUSH: &str = "push_whitelist_usernames";
 const MERGE: &str = "merge_whitelist_usernames";
@@ -119,8 +118,10 @@ pub struct Look<'a> {
     pub forge: &'a Seen,
     /// What identifies the receiver that guards the mark, or why it is not known to.
     pub guard: Result<&'a str, &'a str>,
-    /// This start of the forge's service. What it has not answered ends with it.
-    pub forge_run: &'a str,
+    /// When the forge's process started. What an earlier one was asked is over.
+    pub forge_since: i64,
+    /// So many seconds after it was asked for, a write is on its way at most.
+    pub write_wait: i64,
     pub v2: &'a Halt,
     pub v3: &'a Lander,
     /// The `main` that the operator says the incoming stack's own records have.
@@ -144,8 +145,9 @@ pub struct Record {
     pub repository: String,
     /// The write that was asked for last, until its window is there.
     pub intent: Option<Holder>,
-    /// The start of the forge in which that write was sent, until its end is known.
-    pub sent: Option<String>,
+    /// Until when a write could have gone to the forge whose answer nobody has. What the forge
+    /// shows is no proof that it is over. Only a forge that started later is.
+    pub late: Option<i64>,
     /// v3 had the right, or may have had it, and its lander has not stated since then that
     /// nothing is left. No other change of the rule ends that.
     pub owes: bool,
@@ -251,7 +253,8 @@ impl Rules {
 
     /// The part of the rule that this command owns (v2's `landing_fields`), for this holder.
     /// The rest of the rule is somebody's policy and is never sent. Whoever is kept gets no
-    /// right that it has not. While neither lands the statuses stay as they are.
+    /// right that it has not. The list of statuses is not sent either: the forge takes only a
+    /// whole one, and one that somebody added meanwhile would be lost.
     pub fn fields(&self, holder: Holder, rule: &Value) -> Value {
         let kept = |key: &str| -> Vec<String> {
             let mut names = listed(rule, key);
@@ -265,7 +268,7 @@ impl Rules {
             // v3's lander merges by its push alone.
             merge.push(self.v2.principal.clone());
         }
-        let mut fields = json!({
+        json!({
             "enable_push": true,
             "enable_push_whitelist": true,
             PUSH: push,
@@ -275,47 +278,35 @@ impl Rules {
             MERGE: merge,
             "merge_whitelist_teams": [],
             "apply_to_admins": true,
-        });
-        if let Some(side) = side {
-            let old = listed(rule, CONTEXTS);
-            let on = rule["enable_status_check"] == true;
-            let mut new = old.clone();
-            new.retain(|c| !self.v2.statuses.contains(c) && !self.v3.statuses.contains(c));
-            new.extend(side.statuses.iter().cloned());
-            // [Self::unrepresentable] has the changes that would not come back.
-            let others = new.len() > side.statuses.len();
-            let on = !side.statuses.is_empty() || on && (others || old.is_empty());
-            // The list goes whole, so it goes only where it has to change.
-            let set = |all: &[String]| all.iter().cloned().collect::<BTreeSet<_>>();
-            if set(&new) != set(&old) || on != (rule["enable_status_check"] == true) {
-                fields["enable_status_check"] = on.into();
-                fields[CONTEXTS] = json!(new);
-            }
-        }
-        fields
+        })
     }
 
-    /// A change of the statuses that would bring others into force, or end what is in force,
-    /// with no way to tell afterwards.
-    fn unrepresentable(&self, holder: Holder, rule: &Value) -> Option<String> {
-        if self.side(holder).is_none_or(|s| s.statuses.is_empty()) {
-            return None;
+    /// What a person has to change in the required statuses before `holder` gets the window:
+    /// its own are required, and those that the other stack alone writes are not.
+    fn statuses(&self, holder: Holder, rule: &Value) -> Vec<String> {
+        let (own, other) = match holder {
+            V2 => (&self.v2.statuses, &self.v3.statuses),
+            V3 => (&self.v3.statuses, &self.v2.statuses),
+            Holder::None => return Vec::new(),
+        };
+        let mut now = listed(rule, CONTEXTS);
+        if rule["enable_status_check"] != true {
+            now.clear();
         }
-        let old = listed(rule, CONTEXTS);
-        let ours = |c: &String| self.v2.statuses.contains(c) || self.v3.statuses.contains(c);
-        let others: Vec<_> = old.iter().filter(|c| !ours(c)).cloned().collect();
-        match rule["enable_status_check"] == true {
-            false if !others.is_empty() => Some(format!(
-                "the rule of main names statuses that are switched off ({}). Those of {holder} \
-                 would switch them on. Take them out, or switch them on, first",
-                others.join(", ")
-            )),
-            true if old.is_empty() => Some(format!(
-                "the rule of main asks for statuses and names none. Those of {holder} would end \
-                 that. Name them, or switch it off, first"
-            )),
-            _ => None,
-        }
+        let missing = own.iter().filter(|c| !now.contains(c)).map(|c| {
+            format!(
+                "the rule of main does not require the status {c} of {holder}. Add it on the \
+                 forge. This command does not change the statuses"
+            )
+        });
+        let foreign = other.iter().filter(|c| now.contains(c) && !own.contains(c));
+        let foreign = foreign.map(|c| {
+            format!(
+                "the rule of main requires the status {c}, which {holder} does not write. Take \
+                 it out on the forge. This command does not change the statuses"
+            )
+        });
+        missing.chain(foreign).collect()
     }
 }
 
@@ -345,7 +336,7 @@ impl Record {
             v: 1,
             repository: repository.into(),
             intent: None,
-            sent: None,
+            late: None,
             owes: true,
             closed: None,
             mark: None,
@@ -469,37 +460,39 @@ impl Record {
                     .into(),
             );
         }
-        if let Some(sent) = &self.sent {
-            // One that shows on the forge is over, and so is one of an earlier start of it.
-            let shows = self
-                .intent
-                .is_some_and(|h| holds(rule, &rules.fields(h, rule)));
-            if shows || sent != look.forge_run {
-                self.sent = None;
+        if let Some(until) = self.late {
+            if look.forge_since > until {
+                self.late = None;
             } else {
-                verdict.act.push(
-                    "an earlier change of the rule had no answer, and the forge could still \
-                     apply it. Restart the forge's service, which ends it, and run this again"
-                        .into(),
-                );
+                let first = match until - now {
+                    left if left > 0 => {
+                        format!("Wait {left} s, until it cannot be sent any more. ")
+                    }
+                    _ => String::new(),
+                };
+                verdict.act.push(format!(
+                    "an earlier change of the rule had no answer, and the forge could still apply \
+                     it. {first}Restart the forge's service, which ends it, and run this again"
+                ));
             }
         }
         let named = mark.map_or("", |m| m.receiver.as_str());
-        match look.guard {
-            Err(why) => verdict.unknown.push(format!(
+        let old = self.guard.as_ref();
+        let stale = look
+            .guard
+            .is_ok_and(|is| old.is_some_and(|(was, mark)| was != is && mark == named));
+        if let Err(why) = look.guard {
+            verdict.unknown.push(format!(
                 "whether the receiver guards v3's mark: {why}. install landing FILE puts it in \
                  order"
-            )),
-            Ok(is) => {
-                let old = self.guard.as_ref();
-                if owes && old.is_some_and(|(was, mark)| was != is && mark == named) {
-                    verdict.act.push(
-                        "the receiver is another one than before, and v3's mark is from before. \
-                         Let v3's lander make a new mark while it serves the repository"
-                            .into(),
-                    );
-                }
-            }
+            ));
+        }
+        if owes && stale {
+            verdict.act.push(
+                "the receiver is another one than before, and v3's mark is from before. Let v3's \
+                 lander make a new mark while it serves the repository"
+                    .into(),
+            );
         }
         if mark.is_none() && self.mark.is_some() {
             verdict.act.push(
@@ -531,9 +524,7 @@ impl Record {
                 }
             }
         }
-        verdict
-            .act
-            .extend(rules.unrepresentable(to, rule).filter(|_| !there));
+        verdict.act.extend(rules.statuses(to, rule));
         let own = [&look.v2.unknown, &look.v3.unknown];
         for ((stack, halt), own) in [V2, V3].into_iter().zip(halts).zip(own) {
             // The holder of a window that is there runs. What is not known of it still counts.
@@ -583,7 +574,10 @@ impl Record {
             return verdict;
         }
         self.mark = mark.map(|m| m.at.clone());
-        self.guard = look.guard.ok().map(|is| (is.to_owned(), named.to_owned()));
+        if !stale {
+            // Else the mark stays one of the receiver before, also in v3's own window.
+            self.guard = look.guard.ok().map(|is| (is.to_owned(), named.to_owned()));
+        }
         // What the lander owed was just shown to be settled.
         self.owes &= !owes;
         if there {
@@ -596,10 +590,17 @@ impl Record {
         // First nobody, then the one. So no moment has two.
         let write = if closing { Holder::None } else { to };
         if closing && has[1] {
-            self.place = look.v3.tail;
-            self.left = Some(seen.main.clone());
+            if owes && !has[0] && last != Some(V2) {
+                // v3 alone could land up to here, and its lander has settled all of it.
+                self.place = look.v3.tail;
+                self.left = Some(seen.main.clone());
+            } else if self.place.is_none() {
+                // v2 could move main as well. Nothing says up to where v3 knows it, but its
+                // own statements, from the first one on.
+                self.place = Some(0);
+            }
         }
-        self.sent = Some(look.forge_run.into());
+        self.late = Some(now + look.write_wait);
         self.closed = Some(at);
         self.intent = Some(write);
         verdict.next = Next::Write(write);

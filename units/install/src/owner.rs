@@ -968,6 +968,7 @@ impl Owner<'_> {
                 credential: None,
                 undo: false,
                 limits: plan.limits,
+                git_home: Some(crate::forge::git_home(ini, &running.work)?),
             },
             user: running.user,
             pid: RefCell::new(running.pid),

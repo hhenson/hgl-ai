@@ -409,12 +409,13 @@ impl Owner<'_> {
                 let said = said.and_then(|all| all.last().cloned().context("it says nothing"));
                 said.map_err(|e| format!("{e:#}"))
             };
-            let forge_run = self.invocation(&plan.receiver.service)?;
+            let forge_since = self.started(&plan.receiver.service)?;
             let forge = seen(ask_forge(Step::Look, None)?)?;
             let look = Look {
                 forge: &forge,
                 guard: guarded.as_deref().map_err(String::as_str),
-                forge_run: &forge_run,
+                forge_since,
+                write_wait: limit.as_secs().try_into()?,
                 v2: &v2,
                 v3: &v3,
                 reconciled,
@@ -506,17 +507,33 @@ impl Owner<'_> {
                         seen: forge,
                         fields: fields.clone(),
                     };
-                    let written = ask_forge(Step::Write, Some(change)).and_then(seen);
-                    let written = written.with_context(|| {
+                    let said = ask_forge(Step::Write, Some(change));
+                    let first = said.as_ref().ok().and_then(|s| s.first().cloned());
+                    let first = first.unwrap_or_default();
+                    let unsent = first.strip_prefix("unsent: ");
+                    // Nothing of it can come later if it had an answer or was never sent. Else
+                    // it was sent before now, and what the forge shows says nothing of it.
+                    record.late = match unsent.is_some() || first == "answered" {
+                        true => None,
+                        false => Some(UtcClock.now().timestamp()),
+                    };
+                    self.note(&record_name(repo), &serde_json::to_string_pretty(&record)?)?;
+                    if let Some(why) = unsent {
+                        bail!("{why}. Run the same command again");
+                    }
+                    let written = said.and_then(seen).with_context(|| {
                         format!(
                             "the change of the rule of main in {repo} did not end well. Both \
                              stacks are stopped there and have to stay so. Run the same command \
-                             again: it reads the rule first"
+                             again: it says what to do first"
                         )
                     })?;
-                    // It had an answer, so nothing of it can come later.
-                    record.sent = None;
-                    self.note(&record_name(repo), &serde_json::to_string_pretty(&record)?)?;
+                    ensure!(
+                        record.late.is_none(),
+                        "the change of the rule of main in {repo} had no answer. Both stacks are \
+                         stopped there and have to stay so. Run the same command again: it says \
+                         what to do first"
+                    );
                     ensure!(
                         crate::window::holds(&written.rule, &fields),
                         "the forge did not take the change of the rule of main in {repo}. It is \
@@ -535,13 +552,14 @@ impl Owner<'_> {
         )
     }
 
-    /// This start of a service. Whatever it was asked before it started is over.
-    fn invocation(&self, service: &str) -> Result<String> {
-        let show = Cmd::new("systemctl").args(["show", "-p", "InvocationID", "--", service]);
+    /// When the process of a service started, in seconds since 1970.
+    fn started(&self, service: &str) -> Result<i64> {
+        let show = Cmd::new("systemctl").args(["show", "--timestamp=unix", "-p"]);
+        let show = show.args(["ExecMainStartTimestamp", "--", service]);
         let shown = self.finish(show, "reading the forge's service")?;
-        let id = shown_field(&shown, "InvocationID");
-        ensure!(!id.is_empty(), "{service} does not say since when it runs");
-        Ok(id)
+        let at = shown_field(&shown, "ExecMainStartTimestamp");
+        let at = at.strip_prefix('@').and_then(|s| s.parse().ok());
+        at.with_context(|| format!("{service} does not say since when it runs"))
     }
 
     /// What of v2 can still land in `repo`. Another repository that it serves is no matter.
@@ -554,6 +572,12 @@ impl Owner<'_> {
     ) -> Result<Halt> {
         let name = repo.rsplit('/').next().unwrap_or_default();
         let api = v2.api_base.as_deref().unwrap_or(api);
+        let plain = |s: &str| s.trim_end_matches('/').to_lowercase();
+        let site = plain(access::site(api)?);
+        ensure!(
+            bases.iter().any(|base| plain(base) == site),
+            "v2.api_base is {api}, which is no address of this forge"
+        );
         let mut halt = Halt::default();
         let mut on = false;
         let mut newest = 0;
@@ -721,11 +745,22 @@ impl Owner<'_> {
                 Err(e) if gone(&e) => continue,
                 fds => fds.context("cannot see what the processes have open")?,
             };
-            // A file that was closed meanwhile is no error.
-            let open: Vec<_> = fds
-                .filter_map(|fd| fs::metadata(fd.ok()?.path()).ok())
-                .map(|m| (m.dev(), m.ino()))
-                .collect();
+            let mut open = Vec::new();
+            let mut unseen = None;
+            for fd in fds {
+                // One that was closed meanwhile is gone. Any other could be the script.
+                match fd.and_then(|fd| fs::metadata(fd.path())) {
+                    Ok(m) => open.push((m.dev(), m.ino())),
+                    Err(e) if gone(&e) => (),
+                    Err(e) => unseen = Some(e),
+                }
+            }
+            if let Some(e) = unseen {
+                halt.unknown.push(format!(
+                    "v2: what process {} has open: {e}",
+                    pid.to_string_lossy()
+                ));
+            }
             for (script, name, is) in &known {
                 let named = line.windows(name.len()).any(|w| w == *name);
                 if named || open.contains(is) {
@@ -1056,6 +1091,28 @@ mod tests {
             std::os::unix::fs::symlink(at(host, "land.sh"), at(host, "proc/7/fd/255")).unwrap();
         };
         assert!(named(&alias, "or has it open").lands);
+        // A descriptor that cannot be looked at is not known to be another file.
+        let hidden = |host: &Host| {
+            let fd = at(host, "proc/7/fd/3");
+            std::os::unix::fs::symlink(&fd, &fd).unwrap();
+        };
+        named(&hidden, "what process 7 has open");
+        // One that was closed meanwhile is.
+        let closed = host();
+        std::os::unix::fs::symlink("/none/such", at(&closed, "proc/7/fd/4")).unwrap();
+        assert!(halt(&closed).unknown.is_empty());
+        // Another forge's API is none of this one, also where FILE says it.
+        let mut other = v2();
+        other.api_base = Some("http://127.0.0.1:4/api/v1".into());
+        let bases = ["http://127.0.0.1:3".to_owned()];
+        let limit = Duration::from_secs(9);
+        let found = owner(&closed).v2(&other, "o/one", (API, &bases), limit);
+        assert!(
+            found
+                .unwrap_err()
+                .to_string()
+                .contains("no address of this forge")
+        );
         for (answer, why) in [
             ("", "no whole answer"),
             ("[]", "no whole answer"),
@@ -1124,7 +1181,7 @@ mod tests {
         lose: Cell<Lost>,
         lander: RefCell<Lander>,
         /// The start of the forge's service.
-        started: Cell<u32>,
+        started: Cell<i64>,
         /// What the check of the receiver finds, as the forge's user.
         unguarded: Cell<Option<&'static str>>,
     }
@@ -1161,7 +1218,13 @@ mod tests {
                         }
                     }
                 }
-                serde_json::to_string(&*seen).unwrap()
+                let writes = request.step == Step::Write;
+                let mut said = vec![serde_json::to_string(&*seen).unwrap()];
+                if writes {
+                    said.insert(0, "answered".into());
+                }
+                let said = serde_json::json!({"ok": true, "messages": said});
+                return Ok(Output::success(said.to_string()));
             } else if line.ends_with(" install window-guard") {
                 assert!(line.starts_with("nsenter --target "), "{line}");
                 let Input::Secret(input) = &cmd.input else {
@@ -1175,9 +1238,9 @@ mod tests {
                     return Ok(Output::success(said.to_string()));
                 }
                 "receiver-1".into()
-            } else if line.starts_with("systemctl show -p InvocationID ") {
-                let id = format!("InvocationID=run{}\n", self.started.get());
-                return Ok(Output::success(id));
+            } else if line.contains(" -p ExecMainStartTimestamp ") {
+                let at = format!("ExecMainStartTimestamp=@{}\n", self.started.get());
+                return Ok(Output::success(at));
             } else if line.ends_with(" install window-lander") {
                 let Input::Secret(input) = &cmd.input else {
                     panic!("no request")
@@ -1332,7 +1395,7 @@ mod tests {
         let said = w.go(v2, Some(C1)).unwrap_err();
         assert!(said.contains("Restart the forge's service"), "{said}");
         assert!(w.writes.borrow().is_empty());
-        w.started.set(1);
+        w.started.set(i64::from(u32::MAX) * 9);
 
         w.lose.set(Lost::Answer);
         let said = w.go(v2, Some(C1)).unwrap_err();
