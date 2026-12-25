@@ -3948,10 +3948,16 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
     assert!(!marker.exists(), "dry-run must never execute CMD");
     let human = String::from_utf8(human_out.stdout).unwrap();
     assert!(human.contains("dry-run: hgl-ai cap"), "{human}");
-    assert!(human.contains("memory: 2G (2147483648 bytes, address-limit: off)"), "{human}");
+    assert!(
+        human.contains("memory: 2G (2147483648 bytes, address-limit: off)"),
+        "{human}"
+    );
     assert!(human.contains("time: 2m (kill-after: 15s)"), "{human}");
     assert!(human.contains("soft: memory=1G, time=30s"), "{human}");
-    assert!(human.contains("sandbox: profile=build role=builder-step"), "{human}");
+    assert!(
+        human.contains("sandbox: profile=build role=builder-step"),
+        "{human}"
+    );
     assert!(human.contains(work_s), "{human}");
     assert!(human.contains(src_s), "{human}");
     if cfg!(target_os = "linux") {

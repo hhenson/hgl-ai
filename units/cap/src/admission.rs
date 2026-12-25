@@ -228,11 +228,13 @@ pub(crate) fn preview_nested(
     };
     if !sliced {
         let table = std::fs::read("/proc/net/unix")?;
-        return Ok(if entries(parse_sockets(&table, PREFIX))?.contains(&outer) {
-            PreviewNested::Loose
-        } else {
-            PreviewNested::Outside
-        });
+        return Ok(
+            if entries(parse_sockets(&table, PREFIX))?.contains(&outer) {
+                PreviewNested::Loose
+            } else {
+                PreviewNested::Outside
+            },
+        );
     }
     let level = cap_level(&outer.id());
     let within = slice
@@ -242,11 +244,13 @@ pub(crate) fn preview_nested(
         return Ok(PreviewNested::Outside);
     }
     let table = std::fs::read("/proc/net/unix")?;
-    Ok(if entries(parse_sockets(&table, PREFIX))?.contains(&outer) {
-        PreviewNested::Inside
-    } else {
-        PreviewNested::Outside
-    })
+    Ok(
+        if entries(parse_sockets(&table, PREFIX))?.contains(&outer) {
+            PreviewNested::Inside
+        } else {
+            PreviewNested::Outside
+        },
+    )
 }
 
 /// Read `MemTotal` from `/proc/meminfo` without modifying any state.

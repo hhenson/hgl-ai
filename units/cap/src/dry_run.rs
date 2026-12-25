@@ -168,7 +168,9 @@ fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
         Some(format!("exceeds host cap total ({c} > {t})"))
     } else if admission::host_ram().is_ok_and(|ram| needed > ram) {
         let needed_str = format_size(needed);
-        Some(format!("needs {needed_str} available, which exceeds host RAM"))
+        Some(format!(
+            "needs {needed_str} available, which exceeds host RAM"
+        ))
     } else {
         settings_note
     };
@@ -473,11 +475,17 @@ mod tests {
         let human = plan.format_human();
         assert!(human.contains("dry-run: hgl-ai cap"), "{human}");
         assert!(human.contains("method: rlimit (test rlimit)"), "{human}");
-        assert!(human.contains("memory: 2G (2147483648 bytes, address-limit: off)"), "{human}");
+        assert!(
+            human.contains("memory: 2G (2147483648 bytes, address-limit: off)"),
+            "{human}"
+        );
         assert!(human.contains("time: 90s (kill-after: 15s)"), "{human}");
         assert!(human.contains("soft: memory=1G, time=1m"), "{human}");
         assert!(human.contains("sandbox: none"), "{human}");
-        assert!(human.contains(r#"command: /bin/sh ["sh", "-c", "true"]"#), "{human}");
+        assert!(
+            human.contains(r#"command: /bin/sh ["sh", "-c", "true"]"#),
+            "{human}"
+        );
 
         let val: Value = serde_json::from_str(&plan.to_json().unwrap()).unwrap();
         assert_eq!(val["dry_run"], true);
@@ -494,7 +502,10 @@ mod tests {
         assert_eq!(val["admission"]["mode"], "share");
         assert!(val["sandbox"].is_null());
         assert_eq!(val["command"]["executable"], "/bin/sh");
-        assert_eq!(val["command"]["argv"], serde_json::json!(["sh", "-c", "true"]));
+        assert_eq!(
+            val["command"]["argv"],
+            serde_json::json!(["sh", "-c", "true"])
+        );
     }
 
     #[test]
@@ -553,9 +564,15 @@ mod tests {
         assert_eq!(build_plan.profile, Profile::Build);
         assert_eq!(build_plan.role, "builder-step");
         assert_eq!(build_plan.writable.len(), 2);
-        assert_eq!(build_plan.readable, vec![src.to_string_lossy().into_owned()]);
+        assert_eq!(
+            build_plan.readable,
+            vec![src.to_string_lossy().into_owned()]
+        );
         #[cfg(target_os = "linux")]
-        assert_eq!(build_plan.sockets, Some(sock.to_string_lossy().into_owned()));
+        assert_eq!(
+            build_plan.sockets,
+            Some(sock.to_string_lossy().into_owned())
+        );
         #[cfg(not(target_os = "linux"))]
         assert_eq!(build_plan.sockets, None);
 
@@ -572,7 +589,10 @@ mod tests {
         let human = full.format_human();
         let work_str = work.to_string_lossy();
         let src_str = src.to_string_lossy();
-        assert!(human.contains("sandbox: profile=build role=builder-step"), "{human}");
+        assert!(
+            human.contains("sandbox: profile=build role=builder-step"),
+            "{human}"
+        );
         assert!(human.contains(work_str.as_ref()), "{human}");
         assert!(human.contains(src_str.as_ref()), "{human}");
         let json: Value = serde_json::from_str(&full.to_json().unwrap()).unwrap();
@@ -614,7 +634,10 @@ mod tests {
             &[],
         );
         let err = nested_read.unwrap_err().to_string();
-        assert!(err.contains("readable directory is inside a writable one"), "{err}");
+        assert!(
+            err.contains("readable directory is inside a writable one"),
+            "{err}"
+        );
 
         // fetch refuses any writable overlap with a readable checkout.
         let fetch_overlap = sandbox::plan(
@@ -668,11 +691,20 @@ mod tests {
 
     #[test]
     fn method_probe_and_admission_metrics_match_cap_rules() {
-        assert_eq!(method_from_probe(&MethodProbe::ScopeUnconfirmed).0, Method::Scope);
-        assert_eq!(method_from_probe(&MethodProbe::LinuxBusBusy).0, Method::Scope);
+        assert_eq!(
+            method_from_probe(&MethodProbe::ScopeUnconfirmed).0,
+            Method::Scope
+        );
+        assert_eq!(
+            method_from_probe(&MethodProbe::LinuxBusBusy).0,
+            Method::Scope
+        );
         let linux_rlimit = MethodProbe::LinuxRlimit("no bus".into());
         assert_eq!(method_from_probe(&linux_rlimit).0, Method::Rlimit);
-        assert_eq!(method_from_probe(&MethodProbe::MacOsRlimit).0, Method::Rlimit);
+        assert_eq!(
+            method_from_probe(&MethodProbe::MacOsRlimit).0,
+            Method::Rlimit
+        );
 
         let settings = CapSettings::default();
         let (counted, total, needed) = admission_metrics(10 << 30, settings);
