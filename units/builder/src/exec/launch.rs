@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::cap::{CapSpec, Method};
 use crate::container::{self, NONCE_ENV, SLICE_ENV};
 
+use super::memory::{Groups, Sampler};
 use super::record::{Container, Dead, Held, Record, Records};
 use super::{Cancel, StepRun};
 
@@ -51,6 +52,8 @@ impl Method {
 }
 
 /// How long a recorded command's leftovers have between TERM and KILL.
+/// Tells cap that the pool holds the memory of this step (units/cap, `POOLED_ENV`).
+const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
 const GRACE: Duration = Duration::from_secs(5);
 
 /// The most bytes of a piped child's output kept in its log.
@@ -163,6 +166,8 @@ pub struct Launch {
     config_dir: Option<PathBuf>,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
+    /// Where the launcher has its cgroups and its records.
+    places: Option<(PathBuf, PathBuf)>,
 }
 /// What a takeover found in the records of former holders.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -261,6 +266,10 @@ impl Launcher {
             config_dir: None,
             diagnostics: None,
             registration: None,
+            places: self.recorder.as_ref().and_then(|r| {
+                let cgroups = r.cgroups.clone()?;
+                Some((cgroups, r.records.dir().to_owned()))
+            }),
             profile: match what {
                 "fetch" | "toolchain" => Profile::Fetch,
                 "source" => Profile::Source,
@@ -671,6 +680,14 @@ impl Launch {
         self.recorded.as_ref()?.0.record().slice.as_deref()
     }
 
+    /// Samples a step of the pool, where it has cgroups.
+    fn sampler(&self) -> Option<Sampler> {
+        self.registration.as_ref()?;
+        let (root, records) = self.places.clone()?;
+        let groups = Groups::new(root, self.slice()?, self.nonce()?, records);
+        Sampler::start(groups)
+    }
+
     /// `cmd` carrying the nonce, and the slice for a cap: in its environment, and as the first assignment of an
     /// `env -i` command, whose own environment does not reach what it starts. A wrapper
     /// that does not carry the environment (a Seatbelt launch) wraps the tagged command.
@@ -847,6 +864,7 @@ impl Launch {
         if !spec.address_limit {
             command.arg("--no-address-limit");
         }
+        mark_pooled(&mut command, spec.pooled);
         for root in &self.roots {
             command.arg("--writable").arg(root);
         }
@@ -942,10 +960,12 @@ impl Launch {
                 return Err(e);
             }
             r.launched = Some(started);
+            let memory = self.sampler();
             // Sweep the session before reaping its leader.
             let exited = wait_for_exit(&child);
             r.ended = exited.is_ok().then(chrono::Utc::now);
             *pid.lock().unwrap() = None;
+            r.held = memory.and_then(Sampler::finish);
             self.finish(exited.is_ok().then_some(&child));
             let status = reap(&child);
             report.rewind()?;
@@ -968,33 +988,39 @@ impl Launch {
         }
         r
     }
+    /// Fetch with the account's Git configuration. Also returns the end of what Git wrote
+    /// to stderr, as it is: it can name an address with a credential.
     pub(super) fn fetch_git(
         mut self,
         cmd: &Command,
         remaining: Duration,
         cancel: &Cancel,
-    ) -> StepRun {
+    ) -> (StepRun, String) {
         self.profile = Profile::Fetch;
-        let (_config, cmd) = match self.configure_git(cmd, true) {
+        let (config, cmd) = match self.configure_git(cmd, true) {
             Ok(configured) => configured,
             Err(e) => {
-                return StepRun {
+                let run = StepRun {
                     error: Some(e.to_string()),
                     ..StepRun::default()
                 };
+                return (run, String::new());
             }
         };
+        let err = config.path().join("stderr");
+        self.diagnostics = Some(err.clone());
         let spec = CapSpec::new(CAPTURE_MEM)
             .with_address_limit(false)
             .with_time(remaining.min(Duration::from_secs(30 * 60)));
-        self.capped(
+        let run = self.capped(
             &cmd,
             spec,
             Stdio::null(),
             Box::new(io::sink()),
             cancel,
             StepRun::default(),
-        )
+        );
+        (run, last_lines(&err, 64 << 10).unwrap_or_default())
     }
 
     /// For small queries of job-controlled Git data. The child's cap does
@@ -1148,6 +1174,23 @@ impl Drop for Launch {
     fn drop(&mut self) {
         self.finish(None);
     }
+}
+
+/// The whole lines in the last `most` bytes of `file`. A part of a line is left out, since
+/// it could hold the end of a secret whose start is not there to tell it.
+fn last_lines(file: &Path, most: u64) -> io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(file)?;
+    let cut = file.metadata()?.len().saturating_sub(most);
+    file.seek(SeekFrom::Start(cut))?;
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let whole = match cut {
+        0 => text.as_ref(),
+        _ => text.split_once('\n').map_or("", |(_, rest)| rest),
+    };
+    Ok(whole.to_owned())
 }
 
 fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
@@ -1321,6 +1364,15 @@ fn leader_token(pid: u32) -> io::Result<u64> {
 /// becomes the command; on end of file (the owner gone) it runs nothing.
 const GATE: &str =
     r#"IFS= read -r go || exit 125; [ "$go" = go ] || exit 125; exec "$@" </dev/null"#;
+
+/// Set on cap alone: what a recipe or a checkout sets reaches only cap's child.
+fn mark_pooled(cap: &mut Command, pooled: bool) {
+    if pooled {
+        cap.env(POOLED_ENV, "1");
+    } else {
+        cap.env_remove(POOLED_ENV);
+    }
+}
 
 /// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
 fn gate(cmd: &Command) -> Command {
@@ -1525,6 +1577,30 @@ mod tests {
             } else {
                 assert_eq!(run.limit, Some("memory"))
             }
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_file_has_whole_lines_only() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let end = |text: &str| {
+            std::fs::write(file.path(), text).unwrap();
+            last_lines(file.path(), 8).unwrap()
+        };
+        assert_eq!(end("a\nb\n"), "a\nb\n");
+        assert_eq!(end("https://secret\nb\nc\n"), "b\nc\n");
+        assert_eq!(end("one long line"), "");
+    }
+
+    #[test]
+    fn only_a_pooled_step_tells_cap_so_and_the_gate_keeps_it() {
+        for (pooled, value) in [(true, Some("1")), (false, None)] {
+            let mut cap = Command::new("cap");
+            cap.env(POOLED_ENV, "forged");
+            mark_pooled(&mut cap, pooled);
+            let gated = gate(&cap);
+            let found = gated.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
+            assert_eq!(found.1.and_then(|v| v.to_str()), value);
         }
     }
 
@@ -2436,7 +2512,10 @@ mod tests {
         let nonce = new_nonce().unwrap();
         // The kernel hides the environment of a program that its user may not read.
         let helper = dir.path().join("cat");
-        std::fs::copy("/bin/cat", &helper).unwrap();
+        // Not copied here: a child that another test forks meanwhile would hold the file open
+        // for writing until its `exec`, and the helper could not start (ETXTBSY).
+        let copied = Command::new("cp").arg("/bin/cat").arg(&helper).status();
+        assert!(copied.unwrap().success());
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o111)).unwrap();
         let (hello, end) = (dir.path().join("hello"), dir.path().join("end"));
         std::fs::write(&hello, "x").unwrap();

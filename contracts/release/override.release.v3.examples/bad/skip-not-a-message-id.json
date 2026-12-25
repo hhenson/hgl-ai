@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFX498400000000000000009",
+    "kind": "req.release.override",
+    "v": 3,
+    "time": "20261218T120000Z",
+    "sender": "operator",
+    "until": "20261218T120500Z"
+  },
+  "body": {
+    "way": "skip",
+    "item": {
+      "id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "reason": "a skip names a message by its envelope id"
+  }
+}

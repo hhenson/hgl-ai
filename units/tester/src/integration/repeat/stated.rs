@@ -1,6 +1,7 @@
 //! A run's record alone tells what it waits for and which step it is on.
 use super::*;
 use hgl_ai_kit::Revisions;
+use tokio::{io::AsyncReadExt, net::unix::pipe};
 
 pub(super) const CHECK: &str = "artifacts/pack/tests/check";
 pub(super) const GATE_RUN: &str = "20261219-101502-3cb902";
@@ -8,9 +9,11 @@ pub(super) const GATE_RUN: &str = "20261219-101502-3cb902";
 /// Packed tests that each wait for one line of the test.
 pub(super) struct Gate {
     line: std::fs::File,
-    up: std::fs::File,
+    up: pipe::Receiver,
+    // Without it `up` has its end before a program opens it.
+    _up_here: std::fs::File,
     pub(super) program: Vec<u8>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Gate {
@@ -21,42 +24,74 @@ impl Gate {
             let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
             // SAFETY: a valid path that ends in NUL.
             assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-            // Open at both ends, so that neither side waits for the other to open.
-            let mut both = std::fs::OpenOptions::new();
-            let file = both.read(true).write(true).open(&pipe).unwrap();
-            (file, pipe)
+            pipe
         };
-        let ((line, gate), (up, at)) = (pipe("gate"), pipe("up"));
+        let (gate, at) = (pipe("gate"), pipe("up"));
+        // Open at both ends, so that neither side waits for the other to open.
+        let mut both = std::fs::OpenOptions::new();
+        let line = both.read(true).write(true).open(&gate).unwrap();
+        let up = pipe::OpenOptions::new().open_receiver(&at).unwrap();
+        let up_here = std::fs::OpenOptions::new().write(true).open(&at).unwrap();
+        // The program too opens both ends first: no open waits, also when a test that
+        // failed has closed its own. Then it keeps the reading end alone, so that its
+        // read ends once the test is gone.
         let program = format!(
-            "#!/bin/sh\nexec 3<'{}'\necho >'{}'\nread line <&3\necho 'test unit ... ok'\n",
-            gate.display(),
-            at.display()
+            "#!/bin/sh\nexec 3<>'{gate}' 4<'{gate}' 3>&- 5<>'{}'\necho >&5\nread line <&4\necho 'test unit ... ok'\n",
+            at.display(),
+            gate = gate.display()
         );
         Self {
             line,
             up,
+            _up_here: up_here,
             program: program.into_bytes(),
-            _dir: dir,
+            dir,
         }
     }
-    /// One of the tests has the gate open to read: it ends with this gate.
-    pub(super) async fn reached(&self) {
-        let mut up = self.up.try_clone().unwrap();
-        let read = move || std::io::Read::read_exact(&mut up, &mut [0]).unwrap();
-        tokio::task::spawn_blocking(read).await.unwrap();
+    /// One of the tests has the gate open to read. It fails if `ended` comes first: the
+    /// end of the run, whose program then never had it open.
+    pub(super) async fn reached(&mut self, ended: impl Future<Output = impl std::fmt::Debug>) {
+        let mut byte = [0];
+        tokio::select! {
+            biased;
+            read = self.up.read_exact(&mut byte) => { read.unwrap(); }
+            end = ended => panic!("the run ended before its program was at the gate: {end:?}"),
+        }
+    }
+    /// The directory that a program has to be granted.
+    pub(super) fn pipes(&self) -> std::path::PathBuf {
+        self.dir.path().into()
     }
     pub(super) fn open(&mut self) {
         std::io::Write::write_all(&mut self.line, b"go\n").unwrap();
     }
 }
 
-/// The record as it is once `is` holds.
+/// `start`, where the programs may open the pipes of `gates`, also under the real cap.
+pub(super) async fn start_gated(
+    p: &Player,
+    e: &Examples,
+    dir: &Path,
+    gates: &[&Gate],
+) -> (Worker, Running) {
+    let mut lane = lane(dir);
+    let pipes = gates.iter().map(|gate| gate.pipes());
+    lane.launcher.marks.extend(pipes);
+    let (w, h) = (Worker::new(lane), p.connect("tester"));
+    w.start(h.clone()).await.unwrap();
+    let service = serve(h, e, &w).await;
+    (w, service)
+}
+
+/// The record as it is once `is` holds. It fails if the run is over without that.
 pub(super) async fn until(record: &mut Revisions, is: impl Fn(&Value) -> bool) -> Value {
     loop {
         let doc = record.next().await.unwrap().unwrap();
         if is(&doc.value) {
             return doc.value;
         }
+        // Nothing follows the end that was told.
+        assert!(doc.value["published"] != true, "it ended: {}", doc.value);
     }
 }
 
@@ -104,7 +139,7 @@ async fn a_run_is_followed_from_queued_to_its_end_by_its_record() {
     let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
     let (built, server) = pack_with(&p, own).await;
     let h = p.connect("tester");
-    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let (w, mut service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
     deliver_build(&mut p, &mut service, &built).await;
     let first = format!("doc.tester.run.{GATE_RUN}");
     let mut first = h.doc_watch(&first).await.unwrap();
@@ -182,7 +217,7 @@ async fn a_run_names_the_one_whose_result_it_waits_for_and_an_end_leaves_no_step
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    // One each: cap's double leaves the program of an ended run at its gate.
+    // One each: no line for the second run can go to the one that is ended.
     let (never, mut gate) = (Gate::new(), Gate::new());
     let same = "20261219-090501-ab12cd";
     let own = BTreeMap::from([
@@ -191,7 +226,7 @@ async fn a_run_names_the_one_whose_result_it_waits_for_and_an_end_leaves_no_step
     ]);
     let (built, server) = pack_with(&p, own).await;
     let h = p.connect("tester");
-    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let (w, mut service) = start_gated(&p, &e, dir.path(), &[&never, &gate]).await;
     deliver_build(&mut p, &mut service, &built).await;
     let first = format!("doc.tester.run.{GATE_RUN}");
     let mut first = h.doc_watch(&first).await.unwrap();

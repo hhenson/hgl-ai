@@ -8,11 +8,14 @@ const WITHOUT_PR: &str = "unavailable-fact-no-pr";
 const FINDING: &str = "The builder is asked again. A login is missing: the operator has to add it.";
 
 impl Fixture {
-    fn controller() -> Self {
+    pub fn controller() -> Self {
+        Self::control("controller")
+    }
+
+    /// The run of a control seat without a checkout.
+    pub fn control(role: &str) -> Self {
         let f = Self::new();
-        script(
-            &f.root.join("bin/seat-claude"),
-            r#"
+        let text = r#"
 if [ "$1" = where ]; then
     session=$(cat session)
     mkdir -p "$session"
@@ -32,7 +35,10 @@ if [ -f capture ]; then
     exit
 fi
 exec run/program "$@"
-"#,
+"#;
+        script(
+            &f.root.join("bin/seat-claude"),
+            &text.replace("= controller ]", &format!("= {role} ]")),
         );
         f
     }
@@ -58,16 +64,20 @@ exec run/program "$@"
         req
     }
 
-    /// The adaptor's capture has the model's last words.
     fn finds(&self, req: &Value) {
-        let captures = self.root.join(session(req)).join("captures");
+        self.last_words(&session(req), FINDING);
+    }
+
+    /// The adaptor's capture has the model's last words.
+    pub fn last_words(&self, session: &str, words: &str) {
+        let captures = self.root.join(session).join("captures");
         fs::create_dir_all(&captures).unwrap();
         let file = captures.join("turn.json");
-        fs::write(&file, json!({"summary":FINDING}).to_string()).unwrap();
+        fs::write(&file, json!({"summary":words}).to_string()).unwrap();
         fs::write(self.root.join("capture"), json!(file).to_string()).unwrap();
     }
 
-    fn text(&self, name: &str) -> String {
+    pub fn text(&self, name: &str) -> String {
         fs::read_to_string(self.root.join(name)).unwrap()
     }
 
@@ -169,14 +179,13 @@ fn a_command_of_the_controller_passes_to_the_bridge() {
 }
 
 #[test]
-fn the_turn_sends_no_note_and_no_question_and_has_no_merge() {
+fn the_turn_sends_no_note_and_has_no_merge() {
     let f = Fixture::controller();
     let req = f.escalation(WITH_PR);
     let mut before = String::from("set -e\n");
     for (command, why) in [
         ("note send --kind blocked --body stuck", "sends no note"),
         ("note send --kind done --body settled", "sends no note"),
-        ("ask withdraw q-01234567", "no question"),
         ("roles merge-again", "only an implementor"),
     ] {
         before += &format!("if hgl-ai {command} >bad 2>&1; then exit 1; fi\n");

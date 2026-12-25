@@ -74,6 +74,7 @@ a search of the threads, which changes nothing.
   the hub's store stays, with its time and marked as old: a hub that is full refuses the
   record that would say so. A machine that states no `hub_store` has none shown.
 - **How you work**, `#ways`: the owner's ways of working (below).
+- **The deputy**, `#deputy`: what it may do and what it costs (below).
 - **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
   and when it is forecast to be spent.
 
@@ -223,6 +224,8 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   that its cookies name, and another user's if the page key came too. A session whose cookie
   the browser no longer has is not reached by that, nor by a sign-out: it lasts for its
   `session_days`, or until its passkey is removed.
+- **A sign-out ends its own session, on the server,** and leaves the cookie, which opens nothing
+  from then on (hgl-ai#5000). Clearing it could take a newer sign-in's, if the answer comes late.
 - **A route that acts for the user** calls `signin::poster` first. It gives the user, or
   refuses: without the cookie and its page key, or another page's request. One that only reads
   for the user calls `signin::session`. The page sends with `send(path, said)` of `session.js`,
@@ -333,6 +336,32 @@ takes one out, each with one tap.
 - A corrected line keeps its thread, also one that is added again after somebody took it out. A
   new one has none, since unit owner makes the act's thread only when it takes it. A line with a
   masked part cannot be sent from here.
+
+## The deputy
+
+`#deputy` (hgl-ai#3993; `design/v3/9-chat.md`, "How it becomes the operator"). It is only read.
+
+- **The table of powers** in words, from `powers` in `doc.rules` with the limits of a day: each act,
+  whether it is done at once, on a tap or never, and how its last cards did (`doc.owner.acts`). A way
+  of working always waits for a tap, so the page says that whatever the row has.
+  Without `powers` each act is never done, and the counts of the cards stay.
+- **"Enough to let it do this by itself"** stands on a row with unit owner's `offer`, where the act
+  still waits for a tap when the deputy does it unasked (`alone`) and its limit of a day is not 0.
+- **No button for it, nor to take it back.** The plain act of `req.owner.answer.v2` has no field for
+  the value that the page showed: `shown` is for `accept` alone. So unit owner refuses each plain act
+  for a rule. Until then the owner asks the deputy, whose card for a key of `powers` takes the new
+  touch ("The owner's tap"). Where the rules have no deputy, or `powers.rule` is never done when
+  asked, no card can come, and the page names the operator's command.
+- **Its turns by day,** in UTC, from `days` of `doc.usage.seat.control.<name>`: for messages (`said`),
+  for events (`wake`) and for all else, with what is known of the cost. The name is written as the
+  kit writes a seat in a key: `aide_1` is `aide_5f1`. "At least" stands where a turn has no full
+  figure or no price.
+- **What wakes it:** each row of `wakes` in words, with the times as notifier caps them (a day).
+- **How often each row counted,** by day in UTC, from `days` of `doc.notifier.wakes`: the row, its
+  stage, and the wakes, events and notes (units/notifier/README.md, "What wakes the deputy"). It is
+  what was counted, so a row that the rules no longer have is there too, and one at another stage is
+  another row. Rows counted together (`(rows)=others`) are shown as a sum, and a single row of that
+  day, event and stage as "at least".
 
 ## The owner's tap
 
@@ -459,7 +488,7 @@ those files join. What is left is two tables, so the page is plain files with no
 and the unit's gate needs no npm. The pages of hgl-ai#2403 that take input can bring v2's
 React sources when they move.
 
-From units: `redact.rs` and `schema.rs` from state; `build.rs`, `way.rs` and the shape of
+From units: `schema.rs` from state; `build.rs`, `way.rs` and the shape of
 `settings.rs` from the notifier.
 
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
@@ -468,7 +497,7 @@ on a live hub and the page's own tests, which need `node`.
 How the page moves, and the list of threads, are tested in a real Chrome, also by hand:
 `node --test tests/smooth.test.mjs tests/threads.test.mjs`. With `HGL_AI_TEST_PICTURES=DIR` they
 write pictures there, light, dark and on a phone, with invented text: the first of "How you
-work", the second of the list and of a thread.
+work" and "The deputy", the second of the list and of a thread.
 It takes the first Chrome on `PATH` that it may open, or `HGL_AI_TEST_BROWSER`. A host without
 one leaves these tests out and says so. A step of the browser that does not end is stopped
 after a minute and named. **v3's tester does not run them** (hgl-ai#4314): cap's

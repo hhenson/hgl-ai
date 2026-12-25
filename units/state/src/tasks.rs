@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 // The coordinator's rule for work that was not run (hgl-ai#3908).
 const NOT_RUN: &str = "not-run";
 
+/// The detail of `waits` while an `assign` waits behind its seat's unanswered
+/// ask (hgl-ai#4213). `state.detail` keeps the reason. No reason can read the
+/// same: `single_line` puts a backslash before each quote of one.
+pub(super) const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct LastNote {
     seq: u64,
@@ -1168,6 +1173,15 @@ impl Work {
             _ => {}
         }
     }
+    /// Whether an `assign` waits for a seat that the bridge calls `waiting`: it
+    /// has an ask for a build or a test run with no answer.
+    fn holds_assign(&self, t: &Task, fleet: &Fleet) -> bool {
+        self.waiting.iter().any(|(key, (on, kind))| {
+            on == "turn"
+                && kind == "assign"
+                && matches!(key, Wait::Note(_, address) if fleet.awaits(t, address))
+        })
+    }
     fn state(&self) -> (&str, &str, &str) {
         if self.done {
             return ("DONE", "", "");
@@ -1404,6 +1418,7 @@ impl Work {
             |k, _| !matches!(k, Wait::Request { key, .. } if fleet.requests.get(key).is_none()),
         );
         let (name, on, detail) = self.state();
+        let held = matches!(on, "build" | "test" | "turn") && self.holds_assign(t, fleet);
         let prev = &self.row["state"];
         let mut ended = None;
         let mut row = json!({"id":e.msg.env.id,"place":e.msg.place.seq,"kind":e.kind,"sender":e.msg.env.sender,"at":e.at,"state":name});
@@ -1444,14 +1459,18 @@ impl Work {
             if !detail.is_empty() {
                 state["detail"] = json!(detail);
             }
-            let wait = json!({"on":on,"since":state["since"]});
-            if name == "WAITING" {
-                self.row["waits"] = wait;
-                extend(&mut self.row["waits"], pick(&state, &["detail"]));
-            } else {
-                remove(&mut self.row, &["waits"]);
-            }
             self.row["state"] = state;
+        }
+        let state = &self.row["state"];
+        if state["name"] == "WAITING" {
+            let mut waits = json!({"on":text(&state["for"]),"since":state["since"]});
+            extend(&mut waits, pick(state, &["detail"]));
+            if held {
+                waits["detail"] = json!(HELD_ASSIGN);
+            }
+            self.row["waits"] = waits;
+        } else {
+            remove(&mut self.row, &["waits"]);
         }
         self.append(t, e, row, out);
         out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());

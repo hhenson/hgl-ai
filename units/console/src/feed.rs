@@ -10,12 +10,12 @@ use futures::StreamExt;
 use hgl_ai_kit::{
     Check, Doc, Hub, HubError, Time,
     clock::{parse_stamp, utc_stamp},
+    redact::{redact, single_line},
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::{
-    redact::{redact, single_line},
     schema,
     settings::{Live, Settings},
 };
@@ -69,7 +69,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 11] = [
+const SOURCES: [Source; 14] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -80,7 +80,16 @@ const SOURCES: [Source; 11] = [
     all(
         "doc.rules.rules",
         "doc.rules.v2",
-        &["queue_priority", "ways"],
+        &[
+            "queue_priority",
+            "ways",
+            "powers",
+            "wakes",
+            // It is there wherever there is a deputy.
+            "deputy.host",
+            "deputy.name",
+            "deputy.limits",
+        ],
     ),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
@@ -134,6 +143,13 @@ const SOURCES: [Source; 11] = [
         without: LOGIN,
         ..all(ASKED, "doc.owner.thread.v1", &[])
     },
+    // One document: how each act of the deputy did by its cards.
+    all("doc.owner.acts", "doc.owner.acts.v1", &["rows"]),
+    // One document: how often each row of the rules' `wakes` counted, by day. The rest of it is
+    // the notifier's own.
+    all("doc.notifier.wakes", "doc.notifier.wakes.v1", &["days"]),
+    // The turns of each day. The page shows the deputy's, whose name is in the rules.
+    all("doc.usage.seat.", "doc.usage.seat.v1", &["days"]),
     all(
         "doc.usage.account.",
         "doc.usage.account.v1",

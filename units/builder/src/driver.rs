@@ -236,7 +236,8 @@ pub struct Driven {
 }
 
 /// The commit that the kit compiles into a program (`BUILD_COMMIT`). The lane sets it
-/// for an artifact, and no recipe can.
+/// for an artifact, drops it from a recipe's `env` and refuses a script that names it.
+/// `pack` looks for the commit in the program of a service.
 pub const STAMP_ENV: &str = "HGL_AI_BUILD_COMMIT";
 
 /// The variables every step sees: `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR`,
@@ -417,10 +418,8 @@ fn local_repo_root(git: &impl Fn(&str, &[&str]) -> Option<String>, path: &str) -
 }
 
 /// Whether an origin URL names a local path rather than a remote.
+/// A line feed belongs to a local path, as any other byte of it does.
 pub fn is_local_origin(url: &str) -> bool {
-    if url.lines().count() != 1 {
-        return false;
-    }
     if url.starts_with("file://") {
         return true;
     }
@@ -448,9 +447,6 @@ fn scp_like(url: &str) -> bool {
 /// The path of a local-path origin URL, resolved against the checkout's directory.
 /// Remote URLs, including scp-like `host:path`, are not local paths.
 fn local_origin_path(url: &str, cwd: &str) -> Option<String> {
-    if url.lines().count() != 1 {
-        return None;
-    }
     if let Some(rest) = url.strip_prefix("file://") {
         let path = if rest.starts_with('/') {
             rest.to_owned()
@@ -911,6 +907,15 @@ fn drive_at_width<const WIDTH: usize>(
             opts,
             mirrors.get("HGL_AI_GIT_COMPILER").map(String::as_str),
             cancel,
+            // No step runs yet, so this reaches the build's record and no event.
+            &mut |wait| {
+                if let Some(wait) = &wait {
+                    tracing::info!(build = %s.id, "{}", crate::render::waiting(wait));
+                }
+                s.admission = wait;
+                s.wall_ms = started.elapsed().as_millis() as u64;
+                progress(&s);
+            },
         ) {
             Ok(selected) => selected_sdk = selected,
             Err(_) if cancel.is_cancelled() => {}
@@ -1445,6 +1450,35 @@ mod tests {
                 Some("https://forge.example.test/owner/hgl_core.git"),
             );
         assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl_core"));
+    }
+
+    /// hgl-ai#2266: any number of line feeds, in a path and in a `file://` URL.
+    #[test]
+    fn line_feeds_in_a_local_origin_path_are_preserved() {
+        for origin in [
+            "/work/core\n checkout\n\n\n",
+            "file:///work/core\n checkout\n\n\n",
+            "../core\n checkout\n\n\n",
+        ] {
+            let git = FakeGit::default()
+                .worktree("/work/review", Some(origin))
+                .worktree(
+                    "/work/core\n checkout\n\n",
+                    Some("https://forge.example.test/owner/hgl_core.git\n"),
+                )
+                .worktree(
+                    "/work/review/../core\n checkout\n\n",
+                    Some("https://forge.example.test/owner/hgl_core.git\n"),
+                );
+            assert_eq!(
+                git.resolve("/work/review").as_deref(),
+                Some("hgl_core"),
+                "{origin:?}"
+            );
+        }
+        assert!(!is_local_origin(""));
+        assert!(!is_local_origin("https://forge.example.test/a\nb/demo"));
+        assert_eq!(repo_from_url("https://forge.example.test/a\nb/demo"), None);
     }
 
     /// hgl-ai#2219: a backslash is part of a Unix filename, not a path separator.

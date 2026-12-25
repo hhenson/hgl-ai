@@ -196,6 +196,132 @@ async fn deliver_takes_one_note_of_a_topic_past_its_hold() {
     h.check();
 }
 
+/// A hold of the control seat keeps an old note while its task is closed, opened again
+/// and bound anew (hgl-ai#4612). `delivered`: the operator lets the closure and the new
+/// life's sign-off pass it. Else all three wait for the end of the hold.
+async fn old_note_held_into_the_next_life(delivered: bool) {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.live_and_clear(here("impl", 1), "closed").await;
+    w.h.ack(&w.h.send_task("open").await).await;
+    let mut held = worker_rules();
+    held["dispatch_hold"] = json!({"holds":[hold()]});
+    w.h.change(held).await;
+    w.h.state("held", None).await;
+    let ran = w.roles.runs().len();
+    let old = w.h.send_task("old").await;
+    let coordinator = w.h.p.connect("coordinator");
+    let send = async |kind: &str, id: &str| {
+        let note = Draft::new(kind, json!({"text":id})).id(id).about(demo());
+        coordinator.send_note("desk", note).await.unwrap().place
+    };
+    let closed = send("note.closed", "desk-closed").await;
+    w.h.state("held", Some(2)).await;
+    if delivered {
+        // The closure passes the hold and ends the topic, whose clearing drops it with
+        // no turn: a `deliver` with no turn is answered as refused.
+        let body = override_of("deliver", at("desk-closed", "none"));
+        let why = refused(&w.h, "r1", body).await;
+        assert!(why.contains("dropped before its turn"), "{why}");
+        w.h.ack(&closed).await;
+        assert_eq!(w.h.doc(TOPIC).await["cleared"], true);
+    }
+    let reply = w.ask(again(here("impl", 2))).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let sign = send("note.signoff", "sign").await;
+    if delivered {
+        let taken = |e: &Message| e.body["note"] == "sign" && e.body["state"] == "taken";
+        let hub = &w.h.p.hub;
+        hub.until(|hub| messages(hub, "evt.bridge.note").iter().any(taken))
+            .await;
+        done(&w.h, "r2", override_of("deliver", at("sign", "none"))).await;
+        w.h.ack(&sign).await;
+        assert!(!w.h.p.hub.events(&old).contains(&Ev::Ack));
+    } else {
+        w.h.state("held", Some(3)).await;
+        assert_eq!(w.roles.runs().len(), ran);
+    }
+    w.h.change(worker_rules()).await;
+    for place in [&old, &closed, &sign] {
+        w.h.ack(place).await;
+    }
+    // Only the sign-off is of the new life. The old note ran in its own, or not at all.
+    let mut runs = w.roles.runs().split_off(ran);
+    let last = runs.pop().unwrap();
+    assert_eq!(notes_of(std::slice::from_ref(&last)), ["sign"]);
+    assert_eq!(last["life"], LIFE);
+    assert_eq!(last["binding"]["number"], 2);
+    let end = w.h.doc(&note_doc("old")).await["end"].clone();
+    if delivered {
+        assert!(runs.is_empty(), "{runs:?}");
+        assert!(end["cleared"]["revision"].is_u64(), "{end}");
+    } else {
+        assert_eq!(notes_of(&runs), ["old"]);
+        assert!(runs[0].get("life").is_none());
+        assert_eq!(runs[0]["binding"]["number"], 1);
+        assert_eq!(end["kind"], "turn");
+    }
+    let doc = w.h.doc(TOPIC).await;
+    assert_eq!(doc["life"], LIFE);
+    assert!(doc.get("cleared").is_none() && doc.get("ended").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_note_ahead_of_a_held_closure_takes_no_later_life() {
+    old_note_held_into_the_next_life(false).await;
+}
+
+/// The topic was cleared before the hold, so the closure behind the note is of the new
+/// life, which the note opens. The implementor's own closure has not come yet.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_note_ahead_of_the_next_lifes_closure_opens_a_cleared_topic() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.live_and_clear(here("impl", 1), "closed").await;
+    let coordinator = w.h.p.connect("coordinator");
+    let send = async |kind: &str, id: &str| {
+        let note = Draft::new(kind, json!({"text":id})).id(id).about(demo());
+        coordinator.send_note("desk", note).await.unwrap().place
+    };
+    w.h.ack(&w.h.send_task("open").await).await;
+    w.h.ack(&send("note.closed", "desk-closed").await).await;
+    let reply = w.ask(again(here("impl", 2))).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let ran = w.roles.runs().len();
+    let mut held = worker_rules();
+    held["dispatch_hold"] = json!({"holds":[hold()]});
+    w.h.change(held).await;
+    w.h.state("held", None).await;
+    let next = w.h.send_task("next").await;
+    let closed = send("note.closed", "desk-closed-again").await;
+    w.h.state("held", Some(2)).await;
+    assert_eq!(w.roles.runs().len(), ran);
+    w.h.change(worker_rules()).await;
+    w.h.ack(&next).await;
+    w.h.ack(&closed).await;
+    let runs = w.roles.runs().split_off(ran);
+    assert_eq!(notes_of(&runs), ["next"]);
+    assert_eq!(runs[0]["life"], LIFE);
+    assert_eq!(runs[0]["binding"]["number"], 2);
+    // That closure ended the new life, and not the one before once more.
+    let doc = w.h.doc(TOPIC).await;
+    assert_eq!(doc["cleared"], true);
+    assert_eq!(doc["life"], LIFE);
+    assert_eq!(doc["ended"]["seq"], closed.seq);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_note_that_a_delivered_closure_passed_is_dropped_in_the_next_life() {
+    old_note_held_into_the_next_life(true).await;
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn deliver_takes_one_note_of_a_worker_past_its_hold() {
@@ -854,7 +980,7 @@ async fn a_way_acts_on_the_note_as_it_was_read_and_on_no_other() {
         (override_of("deliver", at("step", 9)), "it is now --at none"),
         (
             override_of("ready", json!({"repo":"demo","issue":12,"head":H1})),
-            "hgl-ai#4378",
+            "demo#12 has no implementor",
         ),
     ]
     .into_iter()
@@ -930,6 +1056,13 @@ async fn the_tree_ways_run_tree_on_its_host_once() {
     branch["value"] = json!("--force");
     let why = refused(&h, "r3", branch).await;
     assert!(why.contains("is no branch"), "{why}");
+    for (id, tail) in [("r5", ""), ("r6", "=12=gate")] {
+        let item = json!({"id":format!("{PLAYED_HOST}=demo{tail}"),"host":PLAYED_HOST});
+        let mut body = override_of("tree-set-branch", item);
+        body["value"] = json!("q12-fix");
+        let why = refused(&h, id, body).await;
+        assert!(why.contains("has no branch to set"), "{why}");
+    }
     let elsewhere = json!({"id":"second=demo=12","host":"second"});
     let why = refused(&h, "r4", override_of("tree-remove", elsewhere)).await;
     assert!(why.contains("the tree is on second"), "{why}");
@@ -953,7 +1086,8 @@ async fn a_tree_is_removed_only_after_the_turn_in_it() {
     let tree = format!("{PLAYED_HOST}=demo=12");
     let body = override_of("tree-remove", json!({"id":tree,"host":PLAYED_HOST}));
     let why = refused(&w.h, "r1", body.clone()).await;
-    assert!(why.contains(turn.as_str().unwrap()), "{why}");
+    let end = format!("`hgl-ai bridge end turn {} ", turn.as_str().unwrap());
+    assert!(why.contains(&end), "{why}");
     assert!(trees.asked().is_empty());
     w.end_turn(&turn).await;
     w.h.ack(&place).await;
@@ -1019,6 +1153,180 @@ async fn turns_publishes_the_ends_of_the_writing_turns_again() {
 }
 
 /// A hold of `scope` alone.
+/// State's row of pull request 44, which is of demo#12.
+async fn pull(h: &H, head: &str) {
+    let state = h.p.connect(&h.p.identity("state"));
+    let row = json!({"repo":"demo","number":44,"head":head,"task":{"repo":"demo","issue":12},
+        "folded":{"place":1,"id":"pr-44"}});
+    state.doc_create("doc.state.pr.demo.44", row).await.unwrap();
+}
+
+fn ready_at(head: &str, pr: Option<u64>) -> Value {
+    let mut item = json!({"repo":"demo","issue":12,"head":head});
+    if let Some(pr) = pr {
+        item["pr"] = json!(pr);
+    }
+    override_of("ready", item)
+}
+
+/// Ask for a `ready` at H1, and wait until the turn that it starts has ended. The turn is a
+/// real process: beats that go on meanwhile can use up the hour that the request waits.
+#[cfg(feature = "integration")]
+async fn ready_ran(w: &W, id: &str) -> Value {
+    let asked = ask(&w.h, id, ready_at(H1, Some(44)));
+    let decided = |doc: &Value| {
+        let mut rows = doc["overrides"].as_array().into_iter().flatten();
+        rows.any(|row| row["request"] == id && row["outcome"].is_string())
+    };
+    w.until(DOC, decided).await;
+    answer(&w.h, asked).await
+}
+
+/// The document of the task's implementor, bound to `host`.
+async fn implementor(h: &H, host: &str, asks: Value) {
+    let doc = json!({"seat":worker("impl"),"repo":"demo","issue":12,"asks":asks,
+        "bindings":[{"number":1,"host":host,"account":"login","model":"model-a",
+            "level":"task-only","proven":true,"step":"seeded"}]});
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.doc_create(DOC, doc).await.unwrap();
+}
+
+/// The work is pushed, and no release test passes, so no Ready goes out. The operator's
+/// `ready` starts a turn of the implementor that says so, though its seat is held.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn ready_publishes_the_ready_that_a_test_holds_back_under_a_hold() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let place = w.assign("first").await;
+    w.h.ack(&place).await;
+    pull(&w.h, H1).await;
+    w.h.change(held_workers()).await;
+    w.h.state("held", None).await;
+    // The first try finds the tree elsewhere, and its reason is the refusal.
+    w.roles.answer(2, failed(quiet()));
+    let reply = ready_ran(&w, "r1").await;
+    assert_eq!(reply["state"], "refused", "{reply}");
+    let why = reply["reason"].as_str().unwrap();
+    assert!(why.contains("made no Ready: push refused"), "{why}");
+    assert!(w.h.events("evt.roles.ready").is_empty());
+
+    let about = json!({"repo":"demo","issue":12,"head":H1});
+    let body = json!({"text":"[codex] Ready: demo#44\n","branch":"q12","override":"r2"});
+    // Roles names no pull request that no note named to it: the bridge does.
+    let ready = json!({"kind":"evt.roles.ready","about":about,"body":body});
+    w.roles
+        .answer(3, json!({"outcome":"clean","messages":[ready]}));
+    let reply = ready_ran(&w, "r2").await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let changed = record(&w.h, "r2").await;
+    let sent = w.h.events("evt.roles.ready");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body, body);
+    assert_eq!(sent[0].env.about.as_ref().unwrap().pr, Some(44));
+    assert_eq!(
+        sent[0].env.about.as_ref().unwrap().head.as_deref(),
+        Some(H1)
+    );
+    assert_eq!(sent[0].env.from_seat(), Some(worker("impl")));
+    assert_eq!(changed["after"]["ready"], sent[0].env.id);
+    let set_aside = format!("the release tests of demo#12 at {H1}");
+    assert_eq!(changed["set_aside"], json!([set_aside]));
+
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 3);
+    assert!(runs[2].get("notes").is_none());
+    let asked = json!({"request":"r2","way":"ready","repo":"demo","issue":12,"head":H1});
+    assert_eq!(runs[2]["override"], asked);
+    let turns = w.h.events("evt.bridge.turn").into_iter();
+    let turns: Vec<_> = turns.filter(|t| t.body["override"] == "r2").collect();
+    let phases: Vec<_> = turns.iter().map(|t| &t.body["phase"]).collect();
+    assert_eq!(phases, ["started", "ended"]);
+    // Asked again it is answered from its record.
+    done(&w.h, "r2", ready_at(H1, Some(44))).await;
+    assert_eq!(w.h.events("evt.roles.ready").len(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The operator read another pull request or head than the task has now, or nothing can
+/// start the turn. Each refusal says what to do.
+#[tokio::test(start_paused = true)]
+async fn ready_is_refused_for_another_pull_request_or_head_and_where_no_turn_can_start() {
+    let mut h = H::new(json!([])).await;
+    let running = h.start().await;
+    let why = refused(&h, "r1", ready_at(H1, None)).await;
+    assert!(why.contains("no implementor with a binding"), "{why}");
+    pull(&h, H1).await;
+    implementor(&h, "host-a", json!([build(ASK)])).await;
+    let wait = format!("`hgl-ai bridge end wait worker.impl.demo.12 {ASK} --reason REASON`");
+    for (id, body, says) in [
+        ("r2", ready_at(H1, None), "name it with --pr 44"),
+        ("r3", ready_at(H1, Some(45)), "45 is no open pull request"),
+        ("r4", ready_at(H2, Some(44)), "is at 1111"),
+        ("r5", ready_at(H1, Some(44)), wait.as_str()),
+    ] {
+        let why = refused(&h, id, body).await;
+        assert!(why.contains(says), "{why}");
+    }
+    assert!(!ever(&h, DOC, |d| d.get("overrides").is_some()));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The implementor's document cannot be read, so nothing is written on it.
+#[tokio::test(start_paused = true)]
+async fn ready_is_refused_where_the_implementors_document_cannot_be_read() {
+    let h = H::new(json!([])).await;
+    implementor(&h, "host-a", json!([{"id":"q-0123abcd"}])).await;
+    let running = h.start().await;
+    let why = refused(&h, "r1", ready_at(H1, None)).await;
+    assert!(why.contains("cannot be read"), "{why}");
+    assert!(why.contains("`seat-documents`"), "{why}");
+    assert!(!ever(&h, DOC, |d| d.get("overrides").is_some()));
+    running.stop().await.unwrap();
+}
+
+/// The task's closure waits under the hold. A `ready` that comes after it is refused, and
+/// opens the hold for neither.
+#[tokio::test(start_paused = true)]
+async fn a_ready_after_the_closure_of_its_task_is_refused_under_a_hold() {
+    let mut h = H::new(json!([hold_all()])).await;
+    implementor(&h, PLAYED_HOST, json!([])).await;
+    let running = h.start().await;
+    let closed = Draft::new("note.closed", json!({}))
+        .id("closed")
+        .about(demo());
+    let hub = h.p.connect("coordinator");
+    hub.send_note_to(&worker("impl"), closed).await.unwrap();
+    let taken = |hub: &MemoryHub| !messages(hub, "evt.bridge.note").is_empty();
+    h.p.hub.until(taken).await;
+    let why = refused(&h, "r1", ready_at(H1, None)).await;
+    assert!(why.contains("the task is over"), "{why}");
+    assert_eq!(h.doc(DOC).await["overrides"][0]["outcome"], "refused");
+    assert!(h.roles.runs().is_empty());
+    assert!(h.events("evt.bridge.turn").is_empty());
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// After its answer to a restart hold the implementor's bridge starts no turn in this
+/// boot, for a `ready` neither.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_bridge_refuses_a_ready() {
+    let mut h = H::new(json!([restart()])).await;
+    implementor(&h, PLAYED_HOST, json!([])).await;
+    let running = h.start().await;
+    h.state("stopped", None).await;
+    let why = refused(&h, "r1", ready_at(H1, None)).await;
+    assert!(why.contains("restart it, then ask anew"), "{why}");
+    assert!(h.roles.runs().is_empty());
+    assert!(h.events("evt.bridge.turn").is_empty());
+    running.stop().await.unwrap();
+    h.check();
+}
+
 fn hold_of(scope: Value) -> Value {
     json!({"id":7,"by":"operator","reason":"maintenance","at":"20261219T120000Z",
         "covers":{"kind":"seat","seat":scope}})
@@ -1111,6 +1419,98 @@ async fn a_dropped_closure_ends_no_topic_and_no_wait() {
         running.stop().await.unwrap();
         h.check();
     }
+}
+
+/// The drop comes once the seat's asks are gone and before the topic's end is written,
+/// and again after the seat retired with the topic ended and the note not.
+#[tokio::test(start_paused = true)]
+async fn a_closure_whose_close_has_begun_is_not_dropped() {
+    let mut h = H::new(json!([])).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let asks = json!([{"kind":"question","id":"q-0123abcd","task":{"repo":"demo","issue":12}}]);
+    let desk = json!({"seat":seat("desk"),"asks":asks});
+    bridge.doc_create(SEAT, desk).await.unwrap();
+    let ends = h.p.hub.gate(&format!("put:{TOPIC}"));
+    let running = h.start().await;
+    let closed = Draft::new("note.closed", json!({"text":"Closed"}))
+        .id("closed")
+        .about(demo());
+    let coordinator = h.p.connect("coordinator");
+    let place = coordinator.send_note("desk", closed).await.unwrap().place;
+    ends.reached().await;
+    let own = h.record().await;
+    assert!(own["asks"].as_array().is_none_or(Vec::is_empty), "{own}");
+    let key = note_doc("closed");
+    let now = bridge.doc_get(&key).await.unwrap().unwrap().revision.0;
+    // As the operator read it before the close began, and as it is now.
+    for (id, read) in [("r1", json!("none")), ("r2", json!(now))] {
+        let reply = ask(&h, id, override_of("drop", at("closed", read)));
+        let reply = reply.await.unwrap();
+        assert_eq!(reply["state"], "refused", "{reply}");
+        let why = reply["reason"].as_str().unwrap();
+        assert!(why.contains("has begun"), "{why}");
+    }
+    // The rules lose the seat in the same pass, so it takes the note no further.
+    let mut without = rules(json!([]));
+    without["seat"] = json!([]);
+    h.change(without).await;
+    ends.open();
+    let retired = |hub: &MemoryHub| {
+        let writes = hub.writes();
+        let last = writes.iter().rfind(|w| w.name == SEAT);
+        last.is_some_and(|w| w.value.get("serving").is_none())
+    };
+    h.p.hub.until(retired).await;
+    assert!(ever(&h, TOPIC, |d| d.get("ended").is_some()));
+    let left = bridge.doc_get(&key).await.unwrap().unwrap();
+    assert!(left.value.get("end").is_none(), "{}", left.value);
+    assert_eq!(left.revision.0, now);
+    let reply = ask(&h, "r3", override_of("drop", at("closed", now)));
+    let reply = reply.await.unwrap();
+    assert_eq!(reply["state"], "refused", "{reply}");
+    // The bridge that serves the seat next ends the note.
+    h.change(rules(json!([]))).await;
+    h.ack(&place).await;
+    let end = h.doc(&key).await["end"].clone();
+    assert!(end["cleared"].is_object(), "{end}");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The same for a close that has a last turn.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_closure_is_not_dropped_while_its_last_turn_is_admitted() {
+    let mut w = W::new().await;
+    let mut config = worker_rules();
+    config["context"] = json!({"distil":["designer"]});
+    w.h.change(config).await;
+    w.roles.answers(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[desk-demo#12]","result_ok":true}}));
+    let running = w.start().await;
+    let open = w.h.send_task("open").await;
+    w.h.ack(&open).await;
+    // The claim creates the document. The turn's admission is its first update.
+    let key = note_doc("closed");
+    let admits = w.h.p.hub.gate(&format!("put:{key}"));
+    let closed = Draft::new("note.closed", json!({"text":"Closed"}))
+        .id("closed")
+        .about(demo());
+    let coordinator = w.h.p.connect("coordinator");
+    let place = coordinator.send_note("desk", closed).await.unwrap().place;
+    admits.reached().await;
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let now = bridge.doc_get(&key).await.unwrap().unwrap().revision.0;
+    let reply = ask(&w.h, "r1", override_of("drop", at("closed", now)));
+    let reply = reply.await.unwrap();
+    assert_eq!(reply["state"], "refused", "{reply}");
+    admits.open();
+    w.h.ack(&place).await;
+    w.until(TOPIC, |d| d.get("cleared_by").is_some()).await;
+    assert_eq!(w.h.doc(&key).await["end"]["kind"], "turn");
+    assert_eq!(w.roles.runs().len(), 2);
+    running.stop().await.unwrap();
+    w.check();
 }
 
 /// The notice of the move goes out under the request's id, so the hub has to have no

@@ -1,7 +1,6 @@
 //! What a `req.forge.write` asks, and who may ask it.
 use crate::fact::digest;
-use crate::redact::redact;
-use hgl_ai_kit::{Message, Time, hub::is_host};
+use hgl_ai_kit::{Message, Time, hub::is_host, redact::redact};
 use serde_json::{Value, json};
 
 pub(super) enum Op {

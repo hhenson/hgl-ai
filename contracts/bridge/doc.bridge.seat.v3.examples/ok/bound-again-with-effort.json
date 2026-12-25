@@ -1,0 +1,40 @@
+{
+  "seat": {
+    "kind": "worker",
+    "role": "review-final",
+    "repo": "demo",
+    "issue": 12
+  },
+  "repo": "demo",
+  "issue": 12,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "codex-a",
+      "model": "gpt-6.2-sol",
+      "session": "gpt-6.2-sol-[review-final-demo#12]",
+      "level": "task-only",
+      "level_reason": "first binding: no session before it",
+      "proven": true,
+      "proven_by": "evt-0471-7c1e",
+      "step": "route-121100",
+      "request": "req-0470-7c1e",
+      "released": true
+    },
+    {
+      "number": 2,
+      "host": "host-b",
+      "account": "codex-b",
+      "model": "gpt-6.2-sol",
+      "effort": "xhigh",
+      "session": "gpt-6.2-sol-[review-final-demo#12]",
+      "level": "full",
+      "proven": true,
+      "proven_by": "20261219T113410Z-host-b-review-final-demo-12-2-1",
+      "step": "route-121300",
+      "request": "req-0480-7c1e",
+      "released": false
+    }
+  ]
+}

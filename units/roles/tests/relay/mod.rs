@@ -35,6 +35,18 @@ impl Taken {
     }
 }
 
+impl Taken {
+    /// The next request at `bridge`, with the bridge's own token.
+    pub fn next(bridge: &TcpListener) -> Self {
+        let (stream, _) = bridge.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["token"], TOKEN);
+        Self(stream, request)
+    }
+}
+
 impl Held {
     /// Give the endpoint one line, as a command does.
     fn give(&self, token: &str, asked: Value) -> TcpStream {
@@ -48,7 +60,7 @@ impl Held {
         self.give(&self.token, asked)
     }
     /// Start `hgl-ai issue new` as the run would, with its environment alone.
-    fn issue(&self, args: &[&str]) -> Child {
+    pub fn issue(&self, args: &[&str]) -> Child {
         let env = self.env.lines().filter_map(|l| l.split_once('='));
         Command::new(program())
             .args(["issue", "new"])
@@ -65,12 +77,7 @@ impl Held {
     }
     /// The next request that reaches the bridge, with the bridge's own token.
     pub fn taken(&self) -> Taken {
-        let (stream, _) = self.bridge.accept().unwrap();
-        let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line).unwrap();
-        let request: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(request["token"], TOKEN);
-        Taken(stream, request)
+        Taken::next(&self.bridge)
     }
 }
 
@@ -113,6 +120,22 @@ impl Fixture {
 
     /// The same with the arguments `args`. Only a bound turn prepares.
     pub fn held(&self, req: &Value, args: &[&str], test: impl FnOnce(Held)) -> Value {
+        let accepts = |bridge: &TcpListener| {
+            if args == ARGS {
+                assert!(serve(bridge, accept).is_some());
+            }
+        };
+        self.while_held_with(req, args, accepts, test)
+    }
+
+    /// The same, where `first` answers what the turn asks before its run.
+    pub fn while_held_with(
+        &self,
+        req: &Value,
+        args: &[&str],
+        first: impl FnOnce(&TcpListener),
+        test: impl FnOnce(Held),
+    ) -> Value {
         for name in ["held", "go"] {
             self.fifo(name);
         }
@@ -143,9 +166,7 @@ impl Fixture {
             drop(TcpStream::connect(address));
             output
         });
-        if args == ARGS {
-            assert!(serve(&bridge, accept).is_some());
-        }
+        first(&bridge);
         let mut line = String::new();
         BufReader::new(held).read_line(&mut line).unwrap();
         if line == "held\n" {
@@ -280,7 +301,7 @@ const PROPOSED: [&str; 7] = [
 ];
 
 /// The exit and the result of an `issue new --json` that has ended, as its contract has them.
-fn ended(command: Child, args: &[&str]) -> (i32, Value) {
+pub fn ended(command: Child, args: &[&str]) -> (i32, Value) {
     let output = command.wait_with_output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(!text.contains(TOKEN), "{text}");
@@ -357,6 +378,49 @@ fn a_worker_finds_and_proposes_issues_through_its_bridge() {
 }
 
 #[test]
+fn a_worker_reads_a_log_through_its_bridge() {
+    let logs = |held: Held| {
+        let bridge = held.bridge.local_addr().unwrap().to_string();
+        assert!(!held.env.contains(TOKEN) && !held.env.contains(&bridge));
+        let own = format!("HGL_AI_NOTE_ENDPOINT={}\n", held.address);
+        assert!(held.env.contains(&own), "{}", held.env);
+        let log = r#"{"ok":{"id":"req-1","state":"done","value":{"data":"b2sK"}}}"#;
+        // The service refuses a run of another task, and its reason comes back whole.
+        let foreign = r#"{"ok":{"id":"req-2","state":"refused","reason":"no run of your task"}}"#;
+        for kind in ["req.builder.log", "req.tester.log"] {
+            for reply in [log, foreign] {
+                let sent = held.ask(send(kind));
+                let taken = held.taken();
+                assert_eq!(taken.1["send"], send(kind)["send"]);
+                taken.answer(reply);
+                let got = answer(sent);
+                assert_eq!(got, format!("{reply}\n"));
+                assert!(!got.contains(TOKEN) && !got.contains(&bridge));
+            }
+        }
+    };
+    let f = Fixture::implementor();
+    let r = f.while_held(&assign(), logs);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    for command in ["hgl-ai build log BUILD", "hgl-ai test log RUN"] {
+        assert!(prompt.contains(command), "{command}: {prompt}");
+    }
+}
+
+#[test]
+fn a_worker_s_run_without_a_bridge_has_no_relay() {
+    let f = Fixture::implementor();
+    fs::write(f.root.join("before"), "env >run-env").unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let env = fs::read_to_string(f.root.join("run-env")).unwrap();
+    assert!(env.contains("HGL_AI_NOTE_ENDPOINT=") && !env.contains("HGL_AI_RELAY"));
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(!prompt.contains("hgl-ai test log") && !prompt.contains("hgl-ai build log"));
+}
+
+#[test]
 fn a_worker_is_told_why_no_issue_came_and_sends_nothing_else() {
     let f = Fixture::implementor();
     let r = f.while_held(&assign(), |held| {
@@ -365,7 +429,7 @@ fn a_worker_is_told_why_no_issue_came_and_sends_nothing_else() {
         for (asked, what) in [
             (read_doc(), "may not read"),
             (list, "may not list"),
-            (send("req.builder.log"), "may not send req.builder.log"),
+            (send("req.tester.run"), "may not send req.tester.run"),
             (send("req.rules.set"), "may not send req.rules.set"),
             (send("evt.roles.done"), "may not send evt.roles.done"),
         ] {

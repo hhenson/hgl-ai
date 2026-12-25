@@ -1,10 +1,8 @@
 //! Dispatch uses changes in host CPU counters and a fresh MemAvailable.
+use super::figures::Times;
 use crate::recipe::Step;
 use std::io;
 use std::time::Duration;
-
-/// Ignore tiny tick deltas when several builds dispatch together.
-const BURST: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct TickDelta<T> {
@@ -35,6 +33,7 @@ pub(super) struct CpuWindow<T = (u64, u64)> {
     average: TickDelta<T>,
     recent: TickDelta<T>,
     pub since: Option<Duration>,
+    pub times: Times,
 }
 
 impl<T: Copy> CpuWindow<T> {
@@ -47,19 +46,27 @@ impl<T: Copy> CpuWindow<T> {
         cores: usize,
         now: Duration,
         ticks: T,
-        minimum: Duration,
         idle: impl Fn(T, T) -> Option<usize>,
     ) -> usize {
-        self.average.observe(now, ticks, minimum, &idle);
+        let Times {
+            average,
+            recent,
+            poll,
+        } = self.times;
+        self.average.observe(now, ticks, average, &idle);
         // Missing the ledger wake can leave only a long average, even if
         // that average starts at launch. Require a recent observation
-        // before releasing any grants. Allow one burst of coalesced reads.
-        self.recent.observe(now, ticks, BURST, idle);
+        // before releasing any grants. Allow one burst of coalesced reads:
+        // tiny tick deltas are ignored when several runs dispatch together.
+        // A reading lasts until the next one, as in the builder (hgl-ai#3319): where a
+        // burst is longer than the poll, that is the first poll after it.
+        let spans = if recent > poll { recent + poll } else { poll };
+        self.recent.observe(now, ticks, recent, idle);
         self.since = self
             .recent
             .idle
             .map(|(_, since)| since)
-            .filter(|&since| now.saturating_sub(since) <= super::schedule::LEDGER_POLL + BURST);
+            .filter(|&since| now.saturating_sub(since) <= spans + recent);
         let average = self.average.idle.map_or(cores, |(n, _)| n);
         self.recent.idle.map_or(average, |(n, _)| n.min(average))
     }
@@ -86,7 +93,6 @@ impl CpuWindow {
             cores,
             now,
             (total, idle),
-            Duration::from_secs(2),
             |(before, prev_idle), (total, idle)| {
                 let elapsed = total.checked_sub(before)?;
                 let free = idle.checked_sub(prev_idle)?;
@@ -193,9 +199,20 @@ mod tests {
     use super::*;
     use crate::driver::compiler_recipe;
 
+    /// With the average of a Linux host, on each platform.
+    fn two_seconds() -> CpuWindow {
+        CpuWindow {
+            times: Times {
+                average: Duration::from_secs(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn cpu_uses_tick_deltas_over_an_interval() {
-        let mut cpu = CpuWindow::default();
+        let mut cpu = two_seconds();
         let read = |cpu: &mut CpuWindow, sec, line| {
             cpu.update(128, Duration::from_secs(sec), line).unwrap()
         };
@@ -209,7 +226,7 @@ mod tests {
 
     #[test]
     fn bursts_keep_the_recent_delta_and_its_launch_cutoff() {
-        let mut cpu = CpuWindow::default();
+        let mut cpu = two_seconds();
         let mut read = |ms, line| {
             let idle = cpu.update(32, Duration::from_millis(ms), line).unwrap();
             (idle, cpu.since)
@@ -223,6 +240,33 @@ mod tests {
             read(4000, "cpu 32 0 0 96"),
             (16, Some(Duration::from_secs(3)))
         );
+    }
+
+    /// Otherwise the running steps count as not yet started at most checks.
+    #[test]
+    fn a_reading_lasts_until_the_next_one_whatever_the_poll_and_the_burst() {
+        let ms = Duration::from_millis;
+        for (poll, burst) in [(100, 1000), (100, 250), (300, 1000), (1000, 250)] {
+            let mut cpu = CpuWindow {
+                times: Times {
+                    average: ms(2000),
+                    recent: ms(burst),
+                    poll: ms(poll),
+                },
+                ..Default::default()
+            };
+            let mut first = None;
+            for now in (0..=20 * burst).step_by(poll as usize) {
+                let stat = format!("cpu {now} 0 0 {now}");
+                cpu.update(32, ms(now), &stat).unwrap();
+                if cpu.since.is_some() {
+                    first.get_or_insert(now);
+                }
+                let known = (cpu.since.is_some(), first.is_some());
+                assert_eq!(known.0, known.1, "{poll} {burst}: {now}");
+            }
+            assert!(first.is_some_and(|at| at < burst + poll), "{poll} {burst}");
+        }
     }
 
     #[test]

@@ -65,18 +65,56 @@ pub(super) fn own(control: &str, value: &Value) -> bool {
     })
 }
 
+/// The task's life that the binding of its implementor names, and whether that
+/// worker's task still goes on. None: the first life, or no implementor is bound.
+async fn task_life(bus: &Bus, topic: &Seat) -> Result<Option<(u64, bool)>> {
+    let Seat::Topic { repo, issue, .. } = topic else {
+        return Ok(None);
+    };
+    let worker = Seat::Worker {
+        role: "impl".into(),
+        repo: repo.clone(),
+        issue: *issue,
+    };
+    let Some(doc) = bound::readable(bus, &seat::key(&worker)?).await? else {
+        return Ok(None);
+    };
+    let goes_on = doc.value["cleared"] != true && doc.value.get("ended").is_none();
+    Ok(bindings::task_life(&doc.value).map(|life| (life, goes_on)))
+}
+
+/// Whether the note at `seq` opens the cleared topic again, for the task's `life`.
+/// One from before the closure is of the life that ended.
+fn opens(value: &Value, life: u64, seq: u64) -> bool {
+    Some(life) > value["life"].as_u64() && Some(seq) > value["ended"]["seq"].as_u64()
+}
+
+/// The clearing that ended the life of the note at `seq`, where the topic was opened
+/// again since.
+fn outlived(value: &Value, seq: u64) -> Option<u64> {
+    let before = &value["before"];
+    (Some(seq) <= before["seq"].as_u64())
+        .then(|| before["revision"].as_u64())
+        .flatten()
+}
+
 /// Bind the topic as the control seat's row has it now. None: it is so already.
+/// `life`: the task's, where it is known. A cleared topic starts a later one anew.
 /// `cut`: what became of the turn that the document shows, whose bridge is gone.
 fn follow(
     value: &Value,
     topic: &Seat,
     cfg: &SeatConfig,
     rules: u64,
+    life: Option<u64>,
     cut: Option<&work::Cut>,
     now: Time,
 ) -> Result<Option<Value>> {
     let row = &cfg.binding;
-    if let Some(bound) = bindings::in_force(value)
+    let later = life.filter(|life| Some(*life) > value["life"].as_u64());
+    let again = later.is_some() && value["cleared"] == true;
+    if later.is_none()
+        && let Some(bound) = bindings::in_force(value)
         && ["host", "account", "model"]
             .iter()
             .all(|k| bound[*k] == row[*k])
@@ -103,15 +141,26 @@ fn follow(
             }
         }
     }
-    if let Some(bound) = bindings::in_force(&next)
+    if let Some(life) = later {
+        next["life"] = json!(life);
+    }
+    if again {
+        // A note from before this closure can still wait, and is of no later life.
+        next["before"] = json!({"seq":value["ended"]["seq"],
+            "revision":value["cleared_by"]["revision"]});
+        bindings::reopen(&mut next)?;
+    } else if let Some(bound) = bindings::in_force(&next)
         && ["host", "account", "model"]
             .iter()
             .all(|k| bound[*k] == row[*k])
     {
         return Ok(Some(next));
     }
-    let binding = json!({"number":bindings::next_number(&next),"host":row["host"],
+    let mut binding = json!({"number":bindings::next_number(&next),"host":row["host"],
         "account":row["account"],"model":row["model"],"rules":{"revision":rules}});
+    if again {
+        binding["again"] = json!(true);
+    }
     bindings::append(&mut next, binding)?;
     Ok(Some(next))
 }
@@ -157,9 +206,56 @@ async fn overridden(bus: &Bus, seat: &str, msg: &Message) -> Result<Option<Settl
     )
 }
 
+/// The bridge's own mark in a closure's document: the close of the task has begun
+/// with the note, so no override drops it any more.
+const CLOSES: &str = "closes";
+
+pub(super) fn close_begun(note: &Value) -> bool {
+    note[CLOSES] == true
+}
+
+/// Mark the closure `msg` at the revision at which nobody has dropped it: of a drop
+/// and this, one write wins. `Done`: the close goes on.
+async fn claim_close(bus: &Bus, seat: &str, msg: &Message) -> Result<Settled> {
+    let key = dispatch::note_key(&msg.env.id);
+    loop {
+        // Read first: a change after it fails the write below.
+        let old = bus.hub.doc_get(&key).await?;
+        if let Some(over) = overridden(bus, seat, msg).await? {
+            return Ok(over);
+        }
+        let (at, mut note) = match old {
+            Some(old) => (Some(old.revision), old.value),
+            None => {
+                let to = ways::addressee(seat, msg)?;
+                let note = json!({"seat":to,"note":msg.env.id,"seq":msg.place.seq});
+                (None, note)
+            }
+        };
+        if close_begun(&note) || note.get("end").is_some() {
+            return Ok(Settled::Done);
+        }
+        note[CLOSES] = json!(true);
+        bus.check("doc.bridge.note.v1", &note)?;
+        match bus.put(&key, note, at).await {
+            Err(kit::HubError::Conflict { .. }) => continue,
+            other => {
+                other?;
+                return Ok(Settled::Done);
+            }
+        }
+    }
+}
+
 /// Retire the seat's own asks that the note closes or is proven to answer,
 /// unless a send of one is being published. The caller holds the seat's record.
-pub(super) async fn settle_parent(bus: &Bus, doc: &mut Record, msg: &Message) -> Result<Settled> {
+/// `closing`: the close of the topic follows, so the note is claimed for it first.
+pub(super) async fn settle_parent(
+    bus: &Bus,
+    doc: &mut Record,
+    msg: &Message,
+    closing: bool,
+) -> Result<Settled> {
     if let Some(over) = overridden(bus, seat::name_of(&doc.name), msg).await? {
         return Ok(over);
     }
@@ -172,6 +268,12 @@ pub(super) async fn settle_parent(bus: &Bus, doc: &mut Record, msg: &Message) ->
         && let Some(ids) = ids.as_array_mut()
     {
         ids.push(found.ask["id"].clone());
+    }
+    if closing {
+        let claimed = claim_close(bus, seat::name_of(&doc.name), msg).await?;
+        if claimed != Settled::Done {
+            return Ok(claimed);
+        }
     }
     let mut next = doc.value.clone();
     dispatch::clear(&mut next, &ids);
@@ -261,7 +363,7 @@ impl SeatRt {
                 .any(|a| a.get("request").is_some())
         {
             let rules = rules_doc(bus, rules).await?.clone();
-            self.follow(bus, &doc, topic, &rules).await?;
+            self.follow(bus, &doc, topic, &rules, None).await?;
         }
         self.topics.insert(name, doc);
         Ok(())
@@ -384,7 +486,14 @@ impl SeatRt {
         Ok(())
     }
 
-    async fn follow(&mut self, bus: &Bus, doc: &Document, topic: &Seat, rules: &Doc) -> Result<()> {
+    async fn follow(
+        &mut self,
+        bus: &Bus,
+        doc: &Document,
+        topic: &Seat,
+        rules: &Doc,
+        life: Option<u64>,
+    ) -> Result<()> {
         self.settle_claim(bus, doc).await?;
         let now = bus.hub.clock().now();
         let cfg = self.cfg.clone();
@@ -395,8 +504,8 @@ impl SeatRt {
                 doc.value.clone()
             };
             let cut = work::cut(bus, &value, &rules.value).await?;
-            let Some(next) = follow(&value, topic, &cfg, rules.revision.0, cut.as_ref(), now)?
-            else {
+            let at = rules.revision.0;
+            let Some(next) = follow(&value, topic, &cfg, at, life, cut.as_ref(), now)? else {
                 return Ok(());
             };
             let mut doc = doc.lock().await;
@@ -455,7 +564,7 @@ impl SeatRt {
     /// the operator dropped ends none.
     pub(super) async fn answered(&mut self, bus: &Bus, msg: &Message) -> Result<bool> {
         let mut doc = bus.record(&self.doc).await?;
-        Ok(settle_parent(bus, &mut doc, msg).await? != Settled::Later)
+        Ok(settle_parent(bus, &mut doc, msg, false).await? != Settled::Later)
     }
 
     /// The pending note `i` is over: it is acknowledged and out of the queue.
@@ -521,10 +630,58 @@ impl SeatRt {
         let Some(mut value) = self.read_topic(bus, name, &doc).await? else {
             return Ok(Taken::Waits);
         };
-        if value["cleared"] == true {
+        let cleared = value["cleared"] == true;
+        let last = work::ends_task(&msg, &topic);
+        // A closure can be a late one, of the life before: it names none.
+        let found = if last {
+            Ok(None)
+        } else {
+            task_life(bus, &topic).await
+        };
+        let mut life = match found {
+            Ok(life) => life,
+            Err(error) if seat::Unread::of(&error).is_none() => return Err(error),
+            // Whether to drop the note, or which place its turn takes, is not known.
+            Err(error) if cleared || work::claims(&msg, &self.cfg.role, &topic) => {
+                tracing::warn!("{name} starts no turn: {error:#}");
+                self.known
+                    .because(&msg.env.id, format!("{name} starts no turn: {error:#}"));
+                return Ok(Taken::Waits);
+            }
+            // Any other turn takes no place.
+            Err(_) => None,
+        };
+        let seq = msg.place.seq;
+        if life.is_some_and(|(life, _)| Some(life) > value["life"].as_u64()) {
+            // A hold can keep a closure of the life before until now.
+            let closures: Vec<u64> = self
+                .pending
+                .iter()
+                .filter_map(|d| d.message.as_ref().ok())
+                .filter(|m| work::ends_task(m, &topic) && !self.known.stays(m))
+                .map(|m| m.place.seq)
+                .collect();
+            if closures.iter().any(|closure| *closure < seq) {
+                let why = format!("an earlier closure of the task waits for {name}");
+                self.known.because(&msg.env.id, why);
+                return Ok(Taken::Waits);
+            }
+            // The topic may still await the closure of the life before, and the note is
+            // of the life that the closure behind it ends. A cleared topic had that
+            // closure: the one behind is of the life that the note opens.
+            if !cleared && !closures.is_empty() {
+                life = None;
+            }
+        }
+        let mut over = outlived(&value, seq);
+        if cleared {
             let Some(at) = value["cleared_by"]["revision"].as_u64() else {
                 return Ok(Taken::Waits);
             };
+            let again = life.is_some_and(|(life, goes_on)| goes_on && opens(&value, life, seq));
+            over = (!again).then_some(at);
+        }
+        if let Some(at) = over {
             if !self.answered(bus, &msg).await? {
                 return Ok(Taken::Waits);
             }
@@ -532,6 +689,10 @@ impl SeatRt {
                 return Ok(Taken::Waits);
             }
             return self.over(i).await;
+        }
+        if cleared {
+            // The task was opened again: the topic follows into its new life below.
+            value = Value::Null;
         }
         if value.get("ended").is_some() {
             return Ok(Taken::Waits);
@@ -548,7 +709,6 @@ impl SeatRt {
             return Ok(Taken::Waits);
         }
         let now = bus.hub.clock().now();
-        let last = work::ends_task(&msg, &topic);
         let distils = list(&state.rules["context"], "distil").contains(&json!(self.cfg.role));
         if last {
             // Else a closure that was dropped would open a topic that none ends.
@@ -560,7 +720,8 @@ impl SeatRt {
         }
         self.list_topic(bus, name, &topic).await?;
         let rules = bus.hub.doc_get(RULES).await?.context("no rules")?;
-        self.follow(bus, &doc, &topic, &rules).await?;
+        let life = life.map(|(life, _)| life);
+        self.follow(bus, &doc, &topic, &rules, life).await?;
         if last && !(distils && !list(&value, "turns").is_empty()) {
             // The topic ends with no turn. Its clearing drops this note. A
             // send of the topic that closure would retire is confirmed first,
@@ -577,7 +738,7 @@ impl SeatRt {
                 // The seat's asks go first: a restart between the two writes
                 // then has no draft left for its replay to send.
                 let mut parent = bus.record(&self.doc).await?;
-                match settle_parent(bus, &mut parent, &msg).await? {
+                match settle_parent(bus, &mut parent, &msg, true).await? {
                     Settled::Done => {}
                     Settled::Later => return Ok(Taken::Waits),
                     Settled::Dropped => {
@@ -628,9 +789,9 @@ impl SeatRt {
             stays.insert(name.into(), Stays { value, kept });
             return Ok(Taken::Waits);
         }
-        // A sign-off waits, unspent, until nobody else has the task's tree. A
-        // closure that ends busy runs again by itself (`closing`).
-        let claims = work::claims(&msg)
+        // A sign-off or a contract read waits, unspent, until nobody else has the
+        // task's tree. A closure that ends busy runs again by itself (`closing`).
+        let claims = work::claims(&msg, &self.cfg.role, &topic)
             .then(|| seat::task_tree(&seat::task(&topic), &opts.host))
             .flatten();
         let mine = [self.cfg.name.as_str(), name];
@@ -639,17 +800,13 @@ impl SeatRt {
             return Ok(Taken::Waits);
         }
         let topics = own["topics"].clone();
-        let Some(msg) = held::whole(bus, &msg).await? else {
-            tracing::warn!("a note of {name} is gone from the hub");
-            self.pending.remove(i).unwrap().term().await?;
-            return Ok(Taken::Over);
-        };
         let order = work::Order {
             cfg: &cfg,
             value: &value,
             control: Some((&self.cfg, topics)),
             note: Some((&msg, delivered)),
             owing: None,
+            ready: None,
             again: false,
             rules: state.revision,
         };
@@ -664,7 +821,7 @@ impl SeatRt {
         // record held through it: a replay marks under that record.
         let mut parent = bus.record(&self.doc).await?;
         if work::closes(&msg) {
-            match settle_parent(bus, &mut parent, &msg).await? {
+            match settle_parent(bus, &mut parent, &msg, true).await? {
                 Settled::Done => {}
                 Settled::Later => return Ok(Taken::Waits),
                 Settled::Dropped => {
@@ -767,6 +924,7 @@ impl SeatRt {
                 control: Some((&self.cfg, topics)),
                 note: Some((&msg, 1)),
                 owing: None,
+                ready: None,
                 again: true,
                 rules: state.revision,
             };
@@ -840,5 +998,78 @@ impl SeatRt {
             }
         }
         self.resume_sends(bus).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIFE: u64 = 118204;
+
+    fn topic() -> Seat {
+        Seat::Topic {
+            name: "desk".into(),
+            repo: "demo".into(),
+            issue: 12,
+        }
+    }
+
+    fn followed(value: &Value, account: &str, life: Option<u64>) -> Option<Value> {
+        let cfg = SeatConfig {
+            name: "desk".into(),
+            role: "designer".into(),
+            binding: json!({"host":"one","account":account,"model":"model-a"}),
+            text: String::new(),
+        };
+        let now = kit::clock::parse_stamp("20261224T000000Z").unwrap();
+        follow(value, &topic(), &cfg, 3, life, None, now).unwrap()
+    }
+
+    #[test]
+    fn a_topic_keeps_the_life_of_its_task_through_a_new_binding() {
+        let first = followed(&Value::Null, "login", None).unwrap();
+        assert_eq!(bindings::task_life(&first), None);
+        // It was opened before the implementor was bound in the new life.
+        let named = followed(&first, "login", Some(LIFE)).unwrap();
+        assert_eq!(bindings::task_life(&named), Some(LIFE));
+        assert_eq!(named["bindings"], first["bindings"]);
+        for life in [None, Some(LIFE - 1), Some(LIFE)] {
+            assert!(followed(&named, "login", life).is_none(), "{life:?}");
+        }
+        let moved = followed(&named, "other", None).unwrap();
+        assert_eq!(moved["bindings"][1]["number"], 2);
+        assert_eq!(bindings::task_life(&moved), Some(LIFE));
+        assert_eq!(bindings::life(&moved), 0);
+    }
+
+    #[test]
+    fn a_cleared_topic_starts_only_a_later_life() {
+        let mut over = followed(&Value::Null, "login", None).unwrap();
+        over["ended"] = json!({"seq":9,"ended_at":"20261224T000000Z"});
+        over["cleared"] = json!(true);
+        over["cleared_by"] = json!({"revision":4});
+        over["asks"] = json!([{"id":"q-1","kind":"question"}]);
+        // A note from before the closure is of the life that ended.
+        assert!(!opens(&over, LIFE, 8));
+        assert!(opens(&over, LIFE, 10));
+        let next = followed(&over, "login", Some(LIFE)).unwrap();
+        for key in ["cleared", "cleared_by", "ended", "asks"] {
+            assert!(next.get(key).is_none(), "{key}");
+        }
+        assert_eq!(next["bindings"][0], over["bindings"][0]);
+        assert_eq!(bindings::life(&next), 2);
+        assert_eq!(next["bindings"][1]["level_reason"], bindings::REOPENED);
+        assert_eq!(bindings::task_life(&next), Some(LIFE));
+        // What came before the closure stays of the life that it ended.
+        assert_eq!(outlived(&over, 8), None);
+        assert_eq!(outlived(&next, 8), Some(4));
+        assert_eq!(outlived(&next, 9), Some(4));
+        assert_eq!(outlived(&next, 10), None);
+        // Cleared again, only a life after that one opens it.
+        let mut over = next;
+        over["ended"] = json!({"seq":20,"ended_at":"20261224T000000Z"});
+        assert!(!opens(&over, LIFE, 21));
+        assert!(opens(&over, LIFE + 1, 21));
     }
 }

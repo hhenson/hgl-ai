@@ -222,21 +222,31 @@ impl Remotes {
         t: Target<'_>,
         merge: &str,
     ) -> Result<BTreeSet<String>> {
-        let (_, mut paths) = carry::comparison(&self.ws, t.main, t.head).await?;
-        let tree = self
-            .ws
-            .merge_tree(t.main, t.head)
-            .await?
-            .context("the head conflicts with main")?;
+        let (tree, paths) = self.merged_paths(t.main, t.head).await?;
         ensure!(
             self.matches_merge(merge, t.main, t.head, &tree).await?,
             "staged merge changed"
         );
+        Ok(paths)
+    }
+
+    /// The tree of the head's merge with this main, and the paths that it changes.
+    pub(crate) async fn merged_paths(
+        &self,
+        main: &str,
+        head: &str,
+    ) -> Result<(String, BTreeSet<String>)> {
+        let (_, mut paths) = carry::comparison(&self.ws, main, head).await?;
+        let tree = self
+            .ws
+            .merge_tree(main, head)
+            .await?
+            .context("the head conflicts with main")?;
         // Main can rename a file edited on the branch. Preserve the original
         // name and include the edit's destination, excluding unrelated changes
         // already present on main.
-        paths.extend(carry::files(&self.ws, t.main, &tree, false).await?);
-        Ok(paths)
+        paths.extend(carry::files(&self.ws, main, &tree, false).await?);
+        Ok((tree, paths))
     }
 
     /// Call inside the repository lease, after staging the merge.

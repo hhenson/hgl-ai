@@ -33,7 +33,7 @@
             "seat",
             "number"
           ],
-          "description": "A binding: the seat it serves (a worker, or a control seat's topic) and its number. Its copy of a session is one binding's."
+          "description": "A binding: the seat it serves (a worker, a control seat's topic, or a control seat without a topic) and its number. Its copy of a session is one binding's."
         },
         "session": {
           "type": "string",

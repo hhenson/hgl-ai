@@ -14,14 +14,13 @@ use axum::{
     routing::{get, post},
 };
 use futures::Stream;
-use hgl_ai_kit::{Hub, HubError};
+use hgl_ai_kit::{Hub, HubError, redact::single_line};
 use serde_json::json;
 
 use crate::{
     answer,
     feed::{self, Feed},
     find,
-    redact::single_line,
     settings::Live,
     signin::{self, Auth},
     tap,

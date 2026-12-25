@@ -62,6 +62,12 @@ impl Order {
 impl Row {
     /// Whether this is a review request for the change as it is now.
     pub(super) fn reviews_now(&self, order: &Order) -> bool {
+        if let Some(landed) = &self.routing.landed {
+            let i = &order.intent;
+            return !self.work.ended
+                && i.action == "review"
+                && (i.pr, &i.head) == (landed.pr, &landed.head);
+        }
         let newest = self.review.newest_ready();
         order.intent.action == "review"
             && self.visits(order)
@@ -75,7 +81,14 @@ impl Row {
             return Ok(false);
         };
         let note = hub.fetch(&order.note_id()).await?;
-        Ok(note.is_some_and(|n| self.proofs.answers(&[n.place.seq], seat) > 0))
+        Ok(note.is_some_and(|n| self.answers(&order.intent, &[n.place.seq], seat) > 0))
+    }
+
+    /// How many receipts of the reviewer answer these notes of this request. The
+    /// review of a landed change ends by a receipt for that change alone.
+    fn answers(&self, i: &Intent, notes: &[u64], seat: &Seat) -> usize {
+        let target = self.routing.landed.is_some().then_some((i.pr, &*i.head));
+        self.proofs.answers(notes, seat, target)
     }
 }
 
@@ -103,7 +116,7 @@ impl Routing {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Whether the operator's step asks for a review that no request stands for
     /// yet, since a question to the owner held it back. Such a step that was cut
     /// is the same one again.
@@ -147,7 +160,7 @@ impl Dispatch {
         let tail = hub.events_tail().await?.seq;
         Box::pin(self.route(hub, &task, tail)).await?;
         let reads = self.tuning.get().history_reads;
-        let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
+        let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
         match j.row.routing.review_by(&request) {
             Some(true) => return Ok(Ok(set_aside)),
             Some(false) => {
@@ -189,19 +202,26 @@ impl Dispatch {
         by: AskedBy,
     ) -> Result<Result<Order, String>> {
         let refused = |why: String| Ok(Err(why));
-        let Some(now) = row.review.visit() else {
-            return refused("the task has no open pull request with a known head".into());
-        };
-        if now.pr != pr || now.head != head {
-            return refused(format!(
-                "the change is pull request {} at {} now",
-                now.pr, now.head
-            ));
-        }
-        if let Some((_, ready)) = row.review.newest_ready()
-            && ready != head
-        {
-            return refused(format!("the newest Ready is at another head: {ready}"));
+        if let Some(landed) = &row.routing.landed {
+            // Its pull request is none of the task's, and has no Ready here.
+            if (landed.pr, landed.head.as_str()) != (pr, head) {
+                return refused(landed.what());
+            }
+        } else {
+            let Some(now) = row.review.visit() else {
+                return refused("the task has no open pull request with a known head".into());
+            };
+            if now.pr != pr || now.head != head {
+                return refused(format!(
+                    "the change is pull request {} at {} now",
+                    now.pr, now.head
+                ));
+            }
+            if let Some((_, ready)) = row.review.newest_ready()
+                && ready != head
+            {
+                return refused(format!("the newest Ready is at another head: {ready}"));
+            }
         }
         let order = row.routing.review.as_ref();
         let Some(order) = order.filter(|o| row.reviews_now(o)) else {
@@ -238,11 +258,11 @@ impl Dispatch {
         let mut notes = order.again.as_ref().map_or(Vec::new(), |a| a.notes.clone());
         notes.extend(hub.fetch(&note).await?.map(|n| n.place.seq));
         let held = crate::dispatch::step::held(hub, worker, binding).await?;
-        let waits = crate::question::aside(&row.asks_owner(hub).await?);
+        let waits = crate::question::aside(&row.asks_owner(hub, &self.reading).await?);
         Ok(Ok(order.again(Again {
             by,
             set_aside: held.into_iter().chain(waits).collect(),
-            answers: row.proofs.answers(&notes, &worker.seat()),
+            answers: row.answers(&order.intent, &notes, &worker.seat()),
             notes,
         })))
     }
@@ -278,7 +298,7 @@ impl Dispatch {
             }
             // The receipt is folded before the route that judges it.
             if let (Some(a), Some(seat)) = (&order.again, &i.recipient)
-                && row.proofs.answers(&a.notes, seat) > a.answers
+                && row.answers(i, &a.notes, seat) > a.answers
             {
                 let why = "the reviewer has answered the request that it repeats";
                 return Ok(Handled::Refused(why.into()));

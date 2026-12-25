@@ -1,5 +1,5 @@
-//! `hgl-ai ask`, `ask reply` and `ask withdraw`: an implementor's words to the owner
-//! (hgl-ai#3860). They go the way of `note send`, to the turn's endpoint, and the bridge
+//! `hgl-ai ask`, `ask reply` and `ask withdraw`: the words of an implementor (hgl-ai#3860)
+//! or of a control seat (hgl-ai#3867) to the owner. They go the way of `note send`, to the turn's endpoint, and the bridge
 //! publishes them after the turn. One that it refuses there fails the whole turn, so all
 //! that can be known is checked here, where the asker still sees the reason.
 use crate::{
@@ -293,6 +293,11 @@ fn check_size(message: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Whether `message` has words to the owner.
+pub fn is_words(message: &Value) -> bool {
+    message["kind"] == KIND
+}
+
 /// The thread's words of this turn, by their type.
 fn said(out: &Outbox, thread: &str, kind: &str) -> bool {
     out.messages
@@ -300,13 +305,37 @@ fn said(out: &Outbox, thread: &str, kind: &str) -> bool {
         .any(|m| m["kind"] == KIND && m["about"]["ask"] == *thread && m["body"]["type"] == kind)
 }
 
-/// Whether `thread` is a question of this worker that still waits for the owner.
+/// Whether `messages` reply to the owner in `thread`, and with an `outcome` where that is
+/// asked for.
+pub fn replied(messages: &[Value], thread: &str, outcome: bool) -> bool {
+    messages.iter().any(|m| {
+        is_words(m)
+            && m["about"]["ask"] == *thread
+            && m["body"]["type"] == "message"
+            && (!outcome || m["body"]["outcome"] == true)
+    })
+}
+
+/// Whether `id` is a question's.
+pub fn names_question(id: &str) -> bool {
+    is_thread(id, "q-")
+}
+
+/// Whether `id` is a thread's: a question's, or a conversation's that the owner began.
+pub fn names_thread(id: &str) -> bool {
+    is_thread(id, "q-") || is_thread(id, "c-")
+}
+
+/// Whether `thread` is a question of this seat that still waits for the owner. Without a
+/// round end a control seat has no handoff, which lists them, so its word counts for an
+/// earlier one. The owner unit takes a withdrawal from the seat that asked alone.
 fn is_open(job: &Job, out: &Outbox, thread: &str) -> bool {
     let answered = job.items().iter().any(|i| {
         let env = &i.note["env"];
         env["kind"] == "note.answer" && env["sender"] == "owner" && env["about"]["ask"] == *thread
     });
-    let waits = job.asked().iter().any(|id| id == thread) && !answered;
+    let unlisted = job.control() && job.handoff.is_none();
+    let waits = (unlisted || job.asked().iter().any(|id| id == thread)) && !answered;
     (waits || said(out, thread, "ask")) && !said(out, thread, "withdraw")
 }
 
@@ -373,12 +402,14 @@ impl TurnHandler<'_> {
 
     fn to_owner(&self, words: Words) -> Result<Value> {
         let j = self.job;
-        ensure!(!j.escalated(), crate::escalate::NOTHING_SENT);
+        if let Some(why) = j.silent() {
+            anyhow::bail!(why);
+        }
         ensure!(j.triage.is_none(), crate::triage::COUNT_ALONE);
         ensure!(
-            j.review.is_none(),
-            "a review or a sign-off cannot ask the owner: its turn never gets the answer. Say it \
-             in your verdict"
+            j.review.is_none() || j.control(),
+            "a review cannot ask the owner: its turn never gets the answer. Say it in your \
+             verdict"
         );
         let Words { thread, mut body } = words;
         // First of all: a mask can be longer than what it hides, and the checks are of what
@@ -389,15 +420,16 @@ impl TurnHandler<'_> {
         let id = match (kind.as_str(), thread) {
             ("ask", None) => {
                 check_ask(&body)?;
-                if body["issue"].is_null() {
+                if body["issue"].is_null() && !j.inbox() {
                     body["issue"] = json!(format!("{}#{}", j.repo(), j.issue()));
                 }
                 format!("q-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
             }
             ("message" | "withdraw", Some(id)) => {
                 ensure!(
-                    is_thread(&id, "q-"),
-                    "thread {id}: a question has an id like q-0123abcd"
+                    is_thread(&id, "q-") || (kind == "message" && is_thread(&id, "c-")),
+                    "thread {id}: a question has an id like q-0123abcd. A conversation has one \
+                     like c-0123abcd, and takes a reply alone"
                 );
                 if kind == "withdraw" {
                     ensure!(

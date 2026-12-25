@@ -201,8 +201,6 @@ impl Proof<'_> {
 
     /// The same from the record of a build at that landing, kept before it is used.
     /// `None`: no record says.
-    /// Whether that build passed or was replaced does not matter, as the text is the
-    /// commit's.
     async fn built_file(
         &self,
         plan: &Plan,
@@ -210,6 +208,34 @@ impl Proof<'_> {
         version: &str,
         name: &str,
     ) -> Result<Option<String>> {
+        let Some((id, mut files)) = self.built_files(plan, unit, version).await? else {
+            return Ok(None);
+        };
+        let landing = plan.head(unit, version);
+        // The map is complete, so the archive cannot stand in for it.
+        let path = format!("units/{unit}/{name}");
+        let text = files
+            .remove(&path)
+            .with_context(|| format!("build {id} says that {landing} has no {path}"))?;
+        if self.files.keep {
+            let place = Path::new(landing).join(unit).join(name);
+            let copy = self.files.copy(&place)?.context("no `taken` for a copy")?;
+            keep(&copy, &text)
+                .with_context(|| format!("cannot keep {name} of {unit} {version}"))?;
+        }
+        Ok(Some(text))
+    }
+
+    /// All files in the record of a build at the landing of this version, with that build.
+    /// `None`: no record says.
+    /// Whether that build passed or was replaced does not matter, as the text is the
+    /// commit's.
+    pub(crate) async fn built_files(
+        &self,
+        plan: &Plan,
+        unit: &str,
+        version: &str,
+    ) -> Result<Option<(String, Map<String, String>)>> {
         let landing = plan.head(unit, version);
         let builds = plan.builds.iter();
         let mut builds: Vec<_> = builds
@@ -232,22 +258,12 @@ impl Proof<'_> {
                 continue;
             }
             self.schemas.check("doc.builder.build.v2", &d)?;
-            let files = d["files"].as_object().context("invalid files")?;
+            let files: Map<String, String> =
+                serde_json::from_value(d["files"].clone()).context("invalid files")?;
             if let Some(path) = files.keys().find(|path| !expected(unit, path)) {
                 bail!("build {id} of {unit} has a file that is not its own: {path}");
             }
-            // The map is complete, so the archive cannot stand in for it.
-            let path = format!("units/{unit}/{name}");
-            let text = files.get(&path).and_then(|text| text.as_str());
-            let text =
-                text.with_context(|| format!("build {id} says that {landing} has no {path}"))?;
-            if self.files.keep {
-                let place = Path::new(landing).join(unit).join(name);
-                let copy = self.files.copy(&place)?.context("no `taken` for a copy")?;
-                keep(&copy, text)
-                    .with_context(|| format!("cannot keep {name} of {unit} {version}"))?;
-            }
-            return Ok(Some(text.into()));
+            return Ok(Some((id.clone(), files)));
         }
         Ok(None)
     }

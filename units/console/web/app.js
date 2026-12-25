@@ -502,6 +502,100 @@ function waysView() {
   ];
 }
 
+// ---- The deputy
+
+/** How many days of its turns, and of what was counted, stand open. */
+const DAYS = 14;
+
+const powerRow = (r) =>
+  h("tr", { "data-row": r.act },
+    cell("", null, r.says),
+    cell("when you asked for it", null, r.asked),
+    cell("by itself", null, r.alone, r.note ? h("small", null, r.note) : null),
+    cell("last cards", null, r.cards, r.ready ? h("small", { class: "ready" }, "✓ Enough to let it do this by itself") : null));
+
+/** A day of the hub, which is one in UTC. */
+const dayName = (day) => new Date(`${day}T00:00:00Z`).toLocaleDateString([], { timeZone: "UTC", weekday: "short", day: "numeric", month: "short", year: "numeric" });
+
+const dayRow = (d) =>
+  h("tr", { "data-row": d.day },
+    cell("", { class: "nowrap", title: d.day }, dayName(d.day)),
+    cell("for your messages", null, String(d.said)),
+    cell("for events", null, String(d.woken)),
+    cell("for other things", null, String(d.other)),
+    cell("turns in all", null, String(d.turns)),
+    cell("cost", null, d.cost.says, d.cost.tokens ? h("small", null, d.cost.tokens) : null));
+
+const dayTable = (days) => table(["Day", "For your messages", "For events", "For other things", "Turns in all", "Cost"], days.map(dayRow), "turns");
+
+/** How the table is changed, where it can be, and what makes a row have enough. */
+const changing = ({ acts, there, asks }) => {
+  const ready = acts.find((r) => r.ready);
+  return h("p", { class: "quiet" },
+    asks ? "To change a row, or to take a change back, ask the deputy for it and tap the card that comes. That tap needs a new touch of your passkey."
+      : `${there ? "The deputy cannot propose a change of this table: it may never change a rule when you ask for it." : "The rules have no deputy, so none can propose a change of this table."} The operator can change it by command.`,
+    ready ? ` A row has enough when you took each of its last ${ready.sample} cards unchanged, none was undone within a week, and what came of each is known.` : "");
+};
+
+/** What one wake is, which the rows count and the notes are for. */
+const wakeSays = ({ gather, there }) => h("p", { class: "quiet" },
+  gather ? `Events of one subject within ${gather} min are one wake of a row.` : "Each event is a wake of its own.",
+  " Each row that an event matches counts it, but one note at most tells of it: one that already gathers its subject, or else that of the first row here with a note left for the day. A row counts on without a note.",
+  there ? "" : " The rules have no deputy, so no note is sent and no event waits.");
+
+const countRow = (day) => (r) =>
+  h("tr", { "data-row": r.key },
+    cell("", { class: "nowrap", title: day }, dayName(day)),
+    cell("", null, h("code", null, r.event), r.when ? ` where ${r.when}` : "", r.note ? h("small", null, r.note) : null),
+    cell("stage", null, h("code", null, r.stage), r.means ? h("small", null, r.means) : null),
+    cell("wakes", null, r.wakes),
+    cell("events", null, r.events),
+    cell("notes", null, r.notes));
+
+const countTable = (days) => table(["Day", "Row", "Stage", "Wakes", "Events", "Notes"], days.flatMap((d) => d.rows.map(countRow(d.day))), "counts");
+
+/** What the notifier counted, also for a row that the rules no longer have. */
+function countsPart() {
+  const { status } = state;
+  const wrong = status.sources[model.COUNTS] || (status.refused.includes(model.COUNTS) && "they are not what their contract says");
+  const days = model.counts(state.docs);
+  return h("section", { "data-part": "counts" }, h("h2", null, "How often each row counted ", h("small", null, "by day in UTC")),
+    wrong ? h("p", { class: "empty card" }, `The counts cannot be shown: ${wrong}`)
+      : !days.length ? h("p", { class: "empty card" }, "No wake is counted yet.") : [
+        h("p", { class: "quiet" }, "A wake is on the day of its first event. Events are how many the wakes gathered, notes how many were sent to the deputy. A row whose stage changed is counted as another row.",
+          days.some((d) => d.rows.some((r) => r.sum)) ? " Where rows were counted together, a single row of that event and stage has at least what it shows, and one that is missing can be in the sum." : "",
+          " An old day can be missing because it is no longer kept."),
+        countTable(days.slice(0, DAYS)),
+        days.length > DAYS ? fold("deputy counts", some(days.length - DAYS, "older day"), countTable(days.slice(DAYS))) : null]);
+}
+
+/** It has no button. To let an act through at once is a change of `powers`, and the plain act of
+ *  `req.owner.answer.v2` has no field for the value that the page showed, so unit owner refuses it
+ *  for a rule. A card of the deputy's does the same, with the touch of the passkey (tap.js). */
+function deputyView() {
+  const { status } = state;
+  const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
+  const all = model.deputy(state.docs);
+  const { acts, powers, days, wakes } = all;
+  const unread = () => h("p", { class: "empty card" }, `The rules cannot be shown: ${wrong}`);
+  return [
+    h("section", { "data-part": "powers" }, h("h2", null, "What the deputy may do"),
+      wrong ? unread() : [
+        powers ? null : h("p", null, "The rules have no table of powers, so the deputy may do none of its acts."),
+        table(["Act", "When you asked for it", "By itself", "Its last cards"], acts.map(powerRow), "powers"),
+        changing(all)]),
+    h("section", { "data-part": "turns" }, h("h2", null, "What it costs ", h("small", null, "turns of the deputy, by day in UTC")),
+      days.length ? [dayTable(days.slice(0, DAYS)), days.length > DAYS ? fold("deputy days", some(days.length - DAYS, "older day"), dayTable(days.slice(DAYS))) : null]
+        : h("p", { class: "empty card" }, "No turn of the deputy is counted yet.")),
+    h("section", { class: "cards", "data-part": "wakes" }, h("h2", null, "What wakes it"),
+      wrong ? unread() : !wakes.length ? h("p", { class: "empty card" }, "No event does.") : [
+        wakeSays(all),
+        h("ul", { class: "card list wakes" }, wakes.map((w) =>
+          h("li", { "data-row": w.key }, h("code", null, w.event), w.when ? ` where ${w.when}` : "", h("small", null, w.does))))]),
+    countsPart(),
+  ];
+}
+
 const allowance = (x) =>
   h("li", { class: "card", "data-row": x.id },
     h("div", { class: "ends" }, h("b", null, x.name), figure("strong", x.main ? `${Math.round(x.main.used)}%` : "")),
@@ -1081,7 +1175,7 @@ function threadView({ thread: id, message: goal }) {
 
 const VIEWS = {
   "#threads": threadsView,
-  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#ways": waysView,
+  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#ways": waysView, "#deputy": deputyView,
 };
 
 /** The view that the address names. */
@@ -1141,7 +1235,7 @@ function draw(own = false, ms = glide()) {
   const warned = above.textContent === wrong.join("");
   const warn = () => { if (!warned) above.replaceChildren(...wrong.map((text) => h("p", null, text))); };
   const page = threads.addressed(location.hash) ? "#threads"
-    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#ways"].includes(location.hash) ? location.hash : "#";
+    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");

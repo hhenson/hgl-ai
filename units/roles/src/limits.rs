@@ -135,7 +135,44 @@ pub const COMMENT_BYTES: Count = Count {
     least: 1 << 10,
     most: 8 << 20,
 };
-const COUNTS: [&Count; 3] = [&BUNDLE_LEAST, &BUNDLE_MOST, &COMMENT_BYTES];
+/// Between two looks at whether a run that outlived its role is gone, in milliseconds.
+pub const RUN_POLL_MS: Count = Count {
+    name: "run_poll_ms",
+    default: 50,
+    least: 10,
+    most: 1000,
+};
+/// How often a git program that another process has open for writing is started.
+pub const GIT_BUSY_TRIES: Count = Count {
+    name: "git_busy_tries",
+    default: 200,
+    least: 1,
+    most: 10_000,
+};
+/// The bytes that a message has at most of what git said of a failure.
+pub const DIAGNOSTIC_BYTES: Count = Count {
+    name: "diagnostic_bytes",
+    default: 300,
+    least: 100,
+    most: 2048,
+};
+/// The memory limit of a turn, in GiB. cap counts all of it as held for as long as the
+/// turn runs, against what every cap of the host may have together (cap's ADMISSION.md).
+pub const TURN_GIB: Count = Count {
+    name: "turn_gib",
+    default: 16,
+    least: 2,
+    most: 512,
+};
+const COUNTS: [&Count; 7] = [
+    &BUNDLE_LEAST,
+    &BUNDLE_MOST,
+    &COMMENT_BYTES,
+    &RUN_POLL_MS,
+    &GIT_BUSY_TRIES,
+    &DIAGNOSTIC_BYTES,
+    &TURN_GIB,
+];
 
 /// Counts that a kept file of an earlier version may have. The coordinator acts on them now
 /// (hgl-ai#4555), and the rest of the file still holds.
@@ -149,7 +186,15 @@ pub struct Switch {
 /// The role's own merge of main into the task's branch (hgl-ai#3793).
 pub const MERGE_MAIN: Switch = Switch { name: "merge_main" };
 
-/// Seconds of a wait, a count, or a switch's boolean.
+/// Where the forge has a repository, for the context layers (hgl-ai#3433). It has no default.
+const CLONE_URL: &str = "clone_url";
+
+/// An address without the repository's place would give one repository's text for every other's.
+fn names_repo(value: &Value) -> bool {
+    value.as_str().is_some_and(|url| url.contains("{repo}"))
+}
+
+/// Seconds of a wait, a count, a switch's boolean, or the forge's address.
 type Set = BTreeMap<String, Value>;
 
 /// The settings in force now.
@@ -192,6 +237,13 @@ impl Limits {
 
     pub fn count(&self, count: &Count) -> u64 {
         count.of(&self.set)
+    }
+
+    /// The address of `repo` on the forge, or why there is none.
+    pub fn clone_url(&self, repo: &str) -> Result<String, String> {
+        let url = self.set.get(CLONE_URL).and_then(Value::as_str);
+        url.map(|url| url.replace("{repo}", repo))
+            .ok_or_else(|| self.last_good(format!("[roles] {CLONE_URL} is not set")))
     }
 
     /// The numbers on bundles in force, for the prompt that has them.
@@ -263,9 +315,10 @@ pub fn host_table(env: &Env, unit: &str) -> Result<BTreeMap<String, Value>, Stri
     })
 }
 
-/// Nothing at the path may hold a turn up: a FIFO without a writer would.
+/// The whole file: a part of it could read as a good table that lacks settings. Nothing at
+/// the path may hold a turn up: a FIFO without a writer would.
 fn read_file(path: &Path) -> io::Result<String> {
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
@@ -273,7 +326,7 @@ fn read_file(path: &Path) -> io::Result<String> {
         return Err(io::Error::other("not a regular file"));
     }
     let mut text = String::new();
-    file.take(1 << 20).read_to_string(&mut text)?;
+    file.read_to_string(&mut text)?;
     Ok(text)
 }
 
@@ -284,6 +337,13 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
         if key == MERGE_MAIN.name {
             if !value.is_boolean() {
                 return Err(format!("{key} is not true or false"));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
+        if key == CLONE_URL {
+            if !names_repo(value) {
+                return Err(format!("{key} is not an address with {{repo}}"));
             }
             set.insert(key.clone(), value.clone());
             continue;
@@ -341,7 +401,10 @@ impl Kept {
                     .chain(counts)
                     .any(|(name, range)| name == key && range.contains(&n))
             }
-            None => key == MERGE_MAIN.name && value.is_boolean(),
+            None => {
+                key == MERGE_MAIN.name && value.is_boolean()
+                    || key == CLONE_URL && names_repo(value)
+            }
         };
         (set.iter().all(fits) && sizes(&set).is_ok()).then_some(set)
     }
@@ -412,6 +475,53 @@ mod tests {
         assert!(why.ends_with("merge_main is not true or false"), "{why}");
         std::fs::write(&file, "[roles]\nmerge_main = true\n").unwrap();
         assert_eq!(off(), None);
+    }
+
+    #[test]
+    fn a_table_behind_a_long_comment_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let long = format!("# {}\n[roles]\n", "x".repeat(1 << 20));
+        std::fs::write(&file, format!("{long}run_grace = \"2m\"\n")).unwrap();
+        assert_eq!(Limits::read(&env).get(&RUN_GRACE).as_secs(), 120);
+        std::fs::write(&file, format!("{long}run_grace = 1\n")).unwrap();
+        let text = Limits::read(&env).shown(&RUN_GRACE);
+        assert!(text.starts_with("[roles] run_grace is 120s, the last good value"));
+    }
+
+    #[test]
+    fn the_forge_s_address_has_a_place_for_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let now = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            Limits::read(&env).clone_url("demo")
+        };
+        let unset = "[roles] clone_url is not set";
+        // Another unit's table is not read.
+        let tree = "[tree]\nclone_url = \"https://s3cret.invalid/{repo}\"\n";
+        assert_eq!(now(tree).unwrap_err(), unset);
+        let fixed = "[roles]\nclone_url = \"https://s3cret.invalid/other\"\n";
+        assert_eq!(
+            now(fixed).unwrap_err(),
+            format!(
+                "{unset}, the last good value; the host file is refused: \
+                 clone_url is not an address with {{repo}}"
+            )
+        );
+        let good = "[roles]\nclone_url = \"https://forge.invalid/{repo}.git\"\n";
+        assert_eq!(now(good).unwrap(), "https://forge.invalid/demo.git");
+        assert_eq!(now(fixed).unwrap(), "https://forge.invalid/demo.git");
     }
 
     #[test]
@@ -502,6 +612,22 @@ mod tests {
         ] {
             now(set);
             assert_eq!(Limits::read(&env).count(&COMMENT_BYTES), bytes, "{set}");
+        }
+        for (count, default, good, bad) in [
+            (&RUN_POLL_MS, 50, 100, 9),
+            (&GIT_BUSY_TRIES, 200, 5, 0),
+            (&DIAGNOSTIC_BYTES, 300, 1000, 4096),
+            (&TURN_GIB, 16, 96, 1),
+        ] {
+            let name = count.name;
+            for (set, held) in [
+                (String::new(), default),
+                (format!("{name} = {good}"), good),
+                (format!("{name} = {bad}"), good),
+            ] {
+                now(&set);
+                assert_eq!(Limits::read(&env).count(count), held, "{set}");
+            }
         }
     }
 }

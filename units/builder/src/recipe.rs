@@ -62,6 +62,19 @@ pub enum RecipeError {
     MissingStep(String),
 }
 
+impl RecipeError {
+    /// It for a build's reason, event or log. The TOML parser quotes the line that it
+    /// refuses, with any environment value in it, so of its text only the place is told.
+    pub fn told(self) -> Self {
+        let Self::Parse(text) = self else { return self };
+        let place = text.lines().next().unwrap_or_default();
+        Self::Parse(match place.starts_with("TOML parse error at line ") {
+            true => place.to_owned(),
+            false => "TOML parse error".into(),
+        })
+    }
+}
+
 pub const DEFAULT_MEMCAP_GB: u64 = 32;
 pub const DEFAULT_TIME: &str = "60m";
 
@@ -520,6 +533,17 @@ impl Step {
 
     pub fn job_bytes(&self) -> u64 {
         u64::from(self.memory_per_job_mib.unwrap_or(1024)) << 20
+    }
+
+    /// Its commands for every platform.
+    pub(crate) fn scripts(&self) -> impl Iterator<Item = &str> {
+        let (one, more) = match &self.run {
+            Run::One(s) => (Some(s), None),
+            Run::PerPlatform(m) => (None, Some(m.values())),
+        };
+        one.into_iter()
+            .chain(more.into_iter().flatten())
+            .map(String::as_str)
     }
 
     /// The command on `p`, if the step has one there.

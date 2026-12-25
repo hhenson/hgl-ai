@@ -7721,6 +7721,348 @@ async fn a_workers_wait_says_that_its_build_was_not_run() {
     assert_eq!(get(&c, key).await["state"]["detail"], "the disk is full");
 }
 
+const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
+
+fn seat_seven(role: &str) -> Value {
+    json!({"kind":"worker","role":role,"repo":"demo","issue":7})
+}
+
+/// The operator's `assign` for a worker of demo#7 that is already bound.
+fn assign_seven(role: &str, id: &str, seq: u64) -> Value {
+    let mut v = example(
+        "evt.coordinator.decision.v2",
+        "v3-sendback-to-a-bound-worker",
+    );
+    v["env"]["id"] = json!(format!("route-{id}"));
+    v["env"]["about"] = json!({"repo":"demo","issue":7});
+    v["body"]["action"] = json!("assign");
+    v["body"]["worker"] = seat_seven(role);
+    v["body"]["note"]["id"] = json!(id);
+    v["body"]["note"]["seq"] = json!(seq);
+    v
+}
+
+/// The bridge's word on the implementor of demo#7.
+fn bridge_seven(state: &str) -> Value {
+    let mut v = example("evt.bridge.seat.v1", "idle");
+    v["env"]["id"] = json!(format!("seat-seven-{state}"));
+    v["body"]["seat"] = seat_seven("impl");
+    v["body"]["task"]["issue"] = json!(7);
+    v["body"]["state"] = json!(state);
+    v
+}
+
+/// The implementor's report of a test run or a build that was not run.
+fn not_run_seven(on: &str, reason: &str) -> Value {
+    let mut v = if on == "test" {
+        example("evt.tester.not_run.v1", "custom-topic")
+    } else {
+        example("evt.builder.not_run.v1", "ready-worker")
+    };
+    v["body"]["notify_parts"] = seat_seven("impl");
+    v["body"]["reason"] = json!(reason);
+    v
+}
+
+/// The start and the end of the turn that `assign-more` began.
+fn assign_turn_seven() -> [Value; 2] {
+    let [_, start, end] = worker_turn("assign", "coordinator");
+    [start, end].map(|mut v| {
+        v["env"]["about"] = json!({"repo":"demo","issue":7});
+        v["body"]["seat"] = seat_seven("impl");
+        v["body"]["target"]["issue"] = json!(7);
+        v["body"]["task"]["issue"] = json!(7);
+        v["body"]["notes"][0]["id"] = json!("assign-more");
+        v["body"]["notes"][0]["seq"] = json!(122);
+        if v["body"]["phase"] == "started" {
+            v["body"]["note"]["seq"] = json!(122);
+        } else {
+            v["body"]["trigger"][0]["seq"] = json!(122);
+            v["body"]["trigger"][0]["issue"] = json!(7);
+        }
+        v
+    })
+}
+
+async fn status_seven(c: &Ctx) -> String {
+    let shown = command::run(c.hub.as_ref(), &args(&["status"]))
+        .await
+        .unwrap();
+    let mut lines = shown.text.lines();
+    lines.find(|l| l.starts_with("demo#7 ")).unwrap().to_owned()
+}
+
+// hgl-ai#4213: only `WAITING test` was shown, and the operator's step was not.
+#[tokio::test]
+async fn an_assign_behind_an_unanswered_ask_is_shown() {
+    let key = "task.demo.7";
+    for on in ["test", "build"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, bridge_seven("waiting"), 1).await;
+        apply(&p, &c, not_run_seven(on, "no room"), 2).await;
+        let alone = get(&c, key).await;
+        let alone_line = status_seven(&c).await;
+        assert_eq!(alone["state"]["for"], on);
+        assert_eq!(alone["waits"]["detail"], "no room");
+        assert!(!alone_line.contains("assign"), "{alone_line}");
+        // The ask of one seat holds no note of another.
+        apply(&p, &c, assign_seven("review", "assign-other", 121), 3).await;
+        assert_eq!(get(&c, key).await["waits"], alone["waits"]);
+
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, assign_seven("impl", "assign-more", 122), 4).await;
+            let task = get(&c, key).await;
+            // The same wait goes on, with its reason.
+            assert_eq!(task["state"], alone["state"]);
+            assert_eq!(task["waits"]["detail"], HELD_ASSIGN);
+            assert_eq!(task["waits"]["on"], on);
+            assert_eq!(task["waits"]["since"], alone["waits"]["since"]);
+            let line = status_seven(&c).await;
+            assert!(line.contains(&format!(" {on} (assign waits)")), "{line}");
+        }
+
+        // With the note gone, the ask is shown as it was.
+        let mut dropped = example("evt.bridge.note.v1", "ended-drop-cleared");
+        dropped["env"]["about"]["issue"] = json!(7);
+        dropped["body"]["task"]["issue"] = json!(7);
+        dropped["body"]["seat"] = seat_seven("impl");
+        dropped["body"]["note"] = json!("assign-more");
+        dropped["body"]["kind"] = json!("note.assign");
+        apply(&p, &c, dropped, 5).await;
+        let task = get(&c, key).await;
+        assert_eq!(task["state"], alone["state"]);
+        assert_eq!(task["waits"], alone["waits"]);
+        assert_eq!(status_seven(&c).await, alone_line);
+    }
+}
+
+#[tokio::test]
+async fn an_assign_behind_an_ask_with_no_report_yet_is_shown() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.7";
+    apply(&p, &c, assign_seven("impl", "assign-more", 122), 1).await;
+    let before = get(&c, key).await;
+    assert_eq!(before["waits"]["detail"], "assign");
+    let line = status_seven(&c).await;
+    assert!(!line.contains("(assign waits)"), "{line}");
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, bridge_seven("waiting"), 2).await;
+        let task = get(&c, key).await;
+        assert_eq!(task["state"], before["state"]);
+        assert_eq!(task["waits"]["detail"], HELD_ASSIGN);
+        let line = status_seven(&c).await;
+        assert!(line.contains(" turn (assign waits)"), "{line}");
+    }
+    // The ask has its answer: the assign waits for its turn alone.
+    apply(&p, &c, bridge_seven("idle"), 3).await;
+    assert_eq!(get(&c, key).await["waits"], before["waits"]);
+}
+
+#[tokio::test]
+async fn an_admitted_assign_ends_the_asks_that_can_have_no_answer() {
+    for on in ["test", "build"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let key = "task.demo.7";
+        apply(&p, &c, bridge_seven("waiting"), 1).await;
+        apply(&p, &c, not_run_seven(on, "ended by operator"), 2).await;
+        apply(&p, &c, assign_seven("impl", "assign-more", 122), 3).await;
+        let [start, end] = assign_turn_seven();
+        apply(&p, &c, start, 4).await;
+        assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, end.clone(), 5).await;
+            let task = get(&c, key).await;
+            assert_ne!(task["state"]["for"], on, "{}", task["state"]);
+            assert!(task.get("waits").is_none(), "{}", task["waits"]);
+        }
+        // Nothing holds the next one.
+        apply(&p, &c, bridge_seven("idle"), 6).await;
+        apply(&p, &c, assign_seven("impl", "assign-again", 123), 7).await;
+        let task = get(&c, key).await;
+        assert_eq!(task["state"]["for"], "turn");
+        assert_eq!(task["waits"]["detail"], "assign");
+        let line = status_seven(&c).await;
+        assert!(!line.contains("(assign waits)"), "{line}");
+    }
+}
+
+/// A report of demo#7 with an ID of its own for the event, the work and the ask.
+fn report_seven(on: &str, work: &str, ask: &str) -> Value {
+    let mut v = not_run_seven(on, "no room");
+    v["env"]["id"] = json!(format!("report-{work}"));
+    v["env"]["about"]["ask"] = json!(ask);
+    v["body"]["id"] = json!(work);
+    v
+}
+
+// The bridge reads the record of the work, which is final before its event. The
+// time in an ID proves nothing: one is of the second in which the turn starts,
+// and the retry, which does not name what it retries, is from after it.
+#[tokio::test]
+async fn a_report_after_the_turn_that_ended_its_ask_starts_no_wait() {
+    let key = "task.demo.7";
+    for on in ["test", "build"] {
+        let first = report_seven(on, "20261219-083000-ab0001", "ended-ask");
+        let again = report_seven(on, "20261219-083001-ab0002", "ended-ask");
+        for reports in [[&first, &again], [&again, &first]] {
+            let [start, end] = assign_turn_seven();
+            let mut end_idle = end.clone();
+            end_idle["body"]["idle"] = json!({});
+            // The seat says `idle`, or the end of the turn does. Then the seat
+            // can state another cause, before that end or after it.
+            for says_idle in [
+                vec![end, bridge_seven("idle")],
+                vec![end_idle.clone()],
+                vec![end_idle.clone(), bridge_seven("stopped")],
+                vec![bridge_seven("stopped"), end_idle],
+            ] {
+                // How many of the reports come before the last of these.
+                for early in 0..=2 {
+                    let (_, c) = context();
+                    let p = Projector::default();
+                    let mut events = vec![
+                        bridge_seven("waiting"),
+                        assign_seven("impl", "assign-more", 122),
+                        start.clone(),
+                    ];
+                    let (last, before) = says_idle.split_last().unwrap();
+                    events.extend_from_slice(before);
+                    events.extend(reports[..early].iter().map(|v| (*v).clone()));
+                    events.push(last.clone());
+                    events.extend(reports[early..].iter().map(|v| (*v).clone()));
+                    let mut seq = 0;
+                    for event in events {
+                        seq += 1;
+                        apply(&p, &c, event, seq).await;
+                    }
+                    let task = get(&c, key).await;
+                    assert_eq!(task["state"]["name"], "QUEUED", "{}", task["state"]);
+                    assert!(task.get("waits").is_none(), "{}", task["waits"]);
+                    // The next assign inherits nothing, also after a restart.
+                    let next = assign_seven("impl", "assign-again", 123);
+                    apply(&Projector::default(), &c, next, seq + 1).await;
+                    let task = get(&c, key).await;
+                    assert_eq!(task["state"]["for"], "turn");
+                    assert_eq!(task["waits"]["detail"], "assign");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_ask_of_the_turn_that_an_assign_began_waits_for_its_answer() {
+    for on in ["test", "build"] {
+        // Its report comes during the turn, before the bridge says `waiting`,
+        // or after that.
+        for at in 3..=5 {
+            let (_, c) = context();
+            let p = Projector::default();
+            let [start, end] = assign_turn_seven();
+            let mut events = vec![
+                bridge_seven("idle"),
+                assign_seven("impl", "assign-more", 122),
+                start,
+                end,
+                bridge_seven("waiting"),
+            ];
+            let report = report_seven(on, "20261219-083000-ab0003", "asked-in-the-turn");
+            events.insert(at, report);
+            for (seq, event) in (1..).zip(events) {
+                apply(&p, &c, event, seq).await;
+            }
+            let task = get(&c, "task.demo.7").await;
+            assert_eq!(task["state"]["name"], "WAITING");
+            assert_eq!(task["state"]["for"], on);
+            assert_eq!(task["state"]["detail"], "no room");
+        }
+    }
+}
+
+// The contract has a reader refuse `idle` on any turn but a worker's clean end
+// that names a note.
+#[tokio::test]
+async fn an_idle_that_a_turn_cannot_state_is_refused_and_ends_no_wait() {
+    let [start, end] = assign_turn_seven();
+    let with = |event: &Value, field: &str, value: Value| {
+        let mut v = event.clone();
+        v["body"]["idle"] = json!({});
+        v["body"][field] = value;
+        v
+    };
+    let mut no_note = with(&end, "notes", json!([]));
+    no_note["body"]["trigger"] = json!([]);
+    let topic = json!({"kind":"topic","name":"designer","repo":"demo","issue":7});
+    let mut crashed = with(&end, "phase", json!("failed"));
+    crashed["body"]["outcome"] = json!("failed");
+    crashed["body"]["ending"] = json!({"kind":"crashed","exit":1});
+    for (case, mut bad) in [
+        ("blocked", with(&end, "outcome", json!("blocked"))),
+        ("failed", with(&end, "phase", json!("failed"))),
+        ("crashed", crashed),
+        ("started", with(&start, "phase", json!("started"))),
+        ("topic", with(&end, "seat", topic)),
+        ("no note", no_note),
+    ] {
+        bad["env"]["id"] = json!("bad-idle");
+        // It comes now, or an older build of this unit put it in the index.
+        for indexed in [false, true] {
+            let (_, c) = context();
+            let mut p = Projector::default();
+            let report = report_seven("test", "20261219-083000-ab0003", "asked-in-the-turn");
+            apply(&p, &c, assign_seven("impl", "assign-more", 122), 1).await;
+            apply(&p, &c, start.clone(), 2).await;
+            apply(&p, &c, report, 3).await;
+            if indexed {
+                c.hub
+                    .doc_create(
+                        "doc.state.event.00000000000000000004",
+                        json!({"message":msg(bad.clone(), 4).to_json()}),
+                    )
+                    .await
+                    .unwrap();
+                // It has no picture, so it reads the whole index.
+                p = Projector::default();
+            } else {
+                refuse(&p, &c, bad.clone(), 4, case).await;
+            }
+            apply(&p, &c, end.clone(), 5).await;
+            apply(&p, &c, bridge_seven("waiting"), 6).await;
+            let state = get(&c, "task.demo.7").await["state"].clone();
+            assert_eq!(state["for"], "test", "{case}, indexed {indexed}: {state}");
+            assert_eq!(state["detail"], "no room", "{case}, indexed {indexed}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reason_with_the_words_of_the_marker_neither_shows_nor_hides_it() {
+    for reason in [
+        HELD_ASSIGN.to_owned(),
+        HELD_ASSIGN.replace('"', ""),
+        format!("{HELD_ASSIGN}; see log"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let key = "task.demo.7";
+        apply(&p, &c, bridge_seven("waiting"), 1).await;
+        apply(&p, &c, not_run_seven("test", &reason), 2).await;
+        let shown = reason.replace('"', "\\\"");
+        assert_eq!(get(&c, key).await["state"]["detail"], shown);
+        let line = status_seven(&c).await;
+        assert!(!line.contains("(assign waits)"), "{line}");
+        apply(&p, &c, assign_seven("impl", "assign-more", 122), 3).await;
+        let task = get(&c, key).await;
+        assert_eq!(task["state"]["detail"], shown);
+        assert_eq!(task["waits"]["detail"], HELD_ASSIGN);
+        let line = status_seven(&c).await;
+        assert!(line.contains(" test (assign waits)"), "{line}");
+    }
+}
+
 #[tokio::test]
 async fn a_landing_says_that_its_gate_was_not_run() {
     for platform in [false, true] {
@@ -8512,4 +8854,111 @@ async fn a_day_whose_only_event_is_skipped_is_withdrawn_until_it_is_given_again(
     v["body"]["request"] = json!("give-again");
     apply(&p, &c, v, 3).await;
     assert_eq!(get(&c, "day.2026-12-18").await, good);
+}
+
+/// The same event as the bridge states it once it publishes v3 (hgl-ai#4656).
+fn in_v3(mut v: Value) -> Value {
+    if v["env"]["kind"] == "evt.bridge.turn" {
+        v["env"]["v"] = json!(3);
+    }
+    v
+}
+
+/// The picture of these events, which a replay of the last one keeps.
+async fn picture_of(events: &[Value]) -> BTreeMap<String, Value> {
+    let (_, c) = context();
+    let p = Projector::default();
+    for (event, seq) in events.iter().zip(1..) {
+        apply(&p, &c, event.clone(), seq).await;
+    }
+    let live = picture(&c).await;
+    let last = events.last().unwrap().clone();
+    apply(&Projector::default(), &c, last, events.len() as u64).await;
+    assert_eq!(picture(&c).await, live);
+    live
+}
+
+#[tokio::test]
+async fn a_v3_turn_gives_the_same_picture_as_the_same_v2_turn() {
+    let dir = "bridge/evt.bridge.turn.v2.examples/ok/";
+    let mut cases: Vec<Vec<Value>> = inputs::CONTRACTS
+        .iter()
+        .filter(|(name, _)| name.starts_with(dir) && name.ends_with(".json"))
+        .map(|(_, text)| vec![serde_json::from_str(text).unwrap()])
+        .collect();
+    assert!(!cases.is_empty());
+    for kind in ["assign", "sendback", "review"] {
+        cases.push(worker_turn(kind, "coordinator").into());
+    }
+    cases.push(refused_turn().into());
+    cases.push(vec![inbox_turn("started"), inbox_turn("ended")]);
+    let cut = example("evt.bridge.turn.v2", "failed-restart");
+    let done = cut_round_end_done(&cut);
+    cases.push(vec![cut, alone_after_restart(), done]);
+    let [start, mut end] = assign_turn_seven();
+    end["body"]["idle"] = json!({});
+    let report = report_seven("test", "20261219-083000-ab0001", "ended-ask");
+    let assign = assign_seven("impl", "assign-more", 122);
+    cases.push(vec![assign, start, report, end]);
+    for events in cases {
+        let v2 = picture_of(&events).await;
+        assert!(!v2.is_empty());
+        let v3: Vec<_> = events.iter().cloned().map(in_v3).collect();
+        assert_eq!(picture_of(&v3).await, v2);
+        // The bridge is rolled between a turn's start and its end.
+        let mut rolled = events;
+        let last = rolled.pop().unwrap();
+        rolled.push(in_v3(last));
+        assert_eq!(picture_of(&rolled).await, v2);
+    }
+}
+
+/// A refusal is a failed end as any other: no limit and no spent allowance.
+#[tokio::test]
+async fn a_turn_that_the_provider_refused_is_handled_as_any_failed_end() {
+    let why = "This content was flagged for possible cybersecurity risk.";
+    let key = "task.demo.12";
+    let failed = |kind: &str, forge_has: bool, committed: bool| {
+        let mut events = worker_turn("assign", "coordinator").map(in_v3);
+        let b = events[2]["body"].as_object_mut().unwrap();
+        b["phase"] = json!("failed");
+        b["outcome"] = json!("failed");
+        b["forge_has"] = json!(forge_has);
+        b.insert("ending".into(), json!({"kind":kind,"why":why}));
+        if !committed {
+            b.remove("end_head");
+        }
+        events
+    };
+    for (forge_has, committed, waits) in [
+        (true, true, None),
+        (false, true, Some(("push", "round end"))),
+        (false, false, Some(("change", why))),
+    ] {
+        let refused = picture_of(&failed("refused", forge_has, committed)).await;
+        let crashed = picture_of(&failed("crashed", forge_has, committed)).await;
+        assert_eq!(refused, crashed);
+        let task = &refused[&format!("doc.state.{key}")];
+        assert_ne!(task["state"]["for"], "allowance");
+        if let Some((on, detail)) = waits {
+            assert_waits(task, on, detail);
+        }
+    }
+    let spent = picture_of(&failed("allowance-spent", true, true)).await;
+    assert_waits(&spent[&format!("doc.state.{key}")], "allowance", "");
+
+    // After a restart, the round end that ran alone gives its reason.
+    let mut alone = alone_after_restart();
+    alone["body"]["phase"] = json!("failed");
+    alone["body"]["outcome"] = json!("failed");
+    alone["body"]["ending"] = json!({"kind":"refused","why":why});
+    let cut = example("evt.bridge.turn.v2", "failed-restart");
+    let shown = picture_of(&[cut, alone].map(in_v3)).await;
+    assert_waits(&shown["doc.state.task.demo.17"], "change", why);
+
+    // Only v3 has the kind.
+    let (_, c) = context();
+    let [.., mut old] = failed("refused", true, true);
+    old["env"]["v"] = json!(2);
+    refuse(&Projector::default(), &c, old, 1, "refused in v2").await;
 }

@@ -21,7 +21,7 @@ async fn begin(p: &Player, e: &Examples, dir: &Path) -> (Worker, Running) {
     cfg.host_file = Some(path);
     let w = Worker::new(Lane::new(cfg).unwrap());
     let h = p.connect("tester");
-    w.start(h.clone()).await.unwrap();
+    crate::cli::begin(&w, &h).await.unwrap();
     let service = serve(h, e, &w).await;
     (w, service)
 }
@@ -78,6 +78,47 @@ async fn a_later_run_reserves_what_the_records_show_also_after_a_restart() {
         let shown = crate::summary::render(&serde_json::from_value(run.clone()).unwrap());
         assert!(shown.contains(" reserved ") && shown.contains(" peak "));
     }
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// hgl-ai#3191: a figure holds a step back, and its change lets the step start in the same
+/// process.
+#[tokio::test]
+async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
+    const RULES: &str = "doc.rules.rules";
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let recipe = b"repo='demo'\nunit='builder'\n[[step]]\nname='unit'\nrun='tests/check'\n\
+        parser='cargo'\nmemcap_gb=2\n";
+    let own = BTreeMap::from([(RECIPE.to_owned(), recipe.to_vec())]);
+    let (built, server) = pack_with(&p, own).await;
+    let dir = tempfile::tempdir().unwrap();
+    settings(dir.path(), "step_pool_gib=2");
+    let (w, mut service) = begin(&p, &e, dir.path()).await;
+    let h = p.connect("tester");
+    let mut rows = h.doc_watch("doc.tester.resources.test-a").await.unwrap();
+    // The pool has taken steps with 2 GiB, so the step may wait for that size.
+    let rules = p.connect("rules");
+    let low = json!({"tester":{"step_pool_gib":{"test-a":1}}});
+    let low = rules.doc_create(RULES, low).await.unwrap();
+    while rows.next().await.unwrap().unwrap().value["in_force"]["rules_revision"] != low.0 {}
+
+    deliver_build(&mut p, &mut service, &built).await;
+    w.lane.pool().unwrap().blocked.notified().await;
+    assert!(events(&p, "evt.tester.verdict").is_empty());
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+
+    rules.doc_update(RULES, json!({}), low).await.unwrap();
+    w.drained().await;
+    let verdicts = events(&p, "evt.tester.verdict");
+    assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
+    assert_eq!(verdicts[0].body["status"], "pass");
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();

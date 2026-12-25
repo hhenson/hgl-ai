@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{Cancel, Local, Wait, read_file, release};
 use crate::exec::HgraphInventory;
@@ -13,6 +13,10 @@ use crate::lock::FileLock;
 const MARKER: &str = ".hgl-ai-complete";
 const MIGRATED: &str = ".hgl-ai-migrated";
 const PREFIX: &str = "hgraph-sdk-";
+/// What an install put into its SDK: each file's path and size. An SDK of before this list
+/// has none, and is served unchecked.
+const FILES: &str = ".hgl-ai-files";
+const FILES_LIMIT: u64 = 64 << 20;
 
 fn mark(dir: &Path, value: &str) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -23,6 +27,66 @@ fn mark(dir: &Path, value: &str) -> io::Result<()> {
 
 fn marked(dir: &Path, value: &str) -> bool {
     read_file(&dir.join(MARKER), 4096).is_ok_and(|s| s == value)
+}
+
+/// The size of each file and link below `dir`, by its path there. No link is followed. A
+/// path that is not UTF-8 is an error: the list could not name it.
+fn sizes(dir: &Path) -> io::Result<BTreeMap<String, u64>> {
+    let mut found = BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(next) = dirs.pop() {
+        for entry in next.read_dir()? {
+            let path = entry?.path();
+            let meta = path.symlink_metadata()?;
+            if meta.is_dir() {
+                dirs.push(path);
+            } else {
+                let name = path.strip_prefix(dir).ok().and_then(Path::to_str);
+                let name = name
+                    .ok_or_else(|| io::Error::other(format!("the path {path:?} is not UTF-8")))?;
+                found.insert(name.to_owned(), meta.len());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Write the list of `dir`, which a check must be able to read again: at most `limit` bytes.
+fn write_list(dir: &Path, limit: u64) -> io::Result<()> {
+    let list = serde_json::to_vec(&sizes(dir)?)?;
+    if list.len() as u64 > limit {
+        return Err(io::Error::other("too many files"));
+    }
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(&list)?;
+    file.persist(dir.join(FILES))?;
+    Ok(())
+}
+
+/// How the SDK in `dir` differs from the list of its install.
+fn damage(dir: &Path) -> Option<String> {
+    let list = match read_file(&dir.join(FILES), FILES_LIMIT) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        list => list.and_then(|text| {
+            serde_json::from_str::<BTreeMap<String, u64>>(&text).map_err(io::Error::from)
+        }),
+    };
+    let list = match list {
+        Ok(list) => list,
+        Err(e) => return Some(format!("its file list: {e}")),
+    };
+    list.iter()
+        .find_map(|(name, size)| match dir.join(name).symlink_metadata() {
+            Ok(meta) if !meta.is_dir() && meta.len() == *size => None,
+            Ok(meta) => Some(format!("{name} has {} bytes, not {size}", meta.len())),
+            Err(e) => Some(format!("{name}: {e}")),
+        })
+}
+
+/// Which directory is at `dir` now: another install puts another one there.
+fn identity(dir: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    dir.symlink_metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
 fn absent(path: &Path) -> bool {
@@ -111,9 +175,14 @@ fn entries(root: &Path, prefix: &'static str) -> io::Result<impl Iterator<Item =
     }))
 }
 
-/// In-memory counterparts of the first-start markers for a read-only installation.
+/// What this process knows of the installations beside their markers.
 #[derive(Clone, Default)]
-pub struct Adoption(Arc<OnceLock<Legacy>>);
+pub struct Adoption {
+    /// In-memory counterparts of the first-start markers for a read-only installation.
+    legacy: Arc<OnceLock<Legacy>>,
+    /// The SDKs that a check found damaged, each with its directory's identity.
+    damaged: Arc<Mutex<BTreeMap<PathBuf, (u64, u64)>>>,
+}
 
 struct Legacy {
     root: PathBuf,
@@ -196,6 +265,35 @@ impl Cache {
         marked(&dir, &commit).then_some(commit)
     }
 
+    /// Whether the installed SDK still has every file of its list. It reads the metadata
+    /// of each, so only a start and a selection ask; a heartbeat uses what they found. One
+    /// that is whole again is offered again.
+    pub fn whole(&self, tag: &str) -> bool {
+        let dir = self.sdk(tag);
+        let at = identity(&dir);
+        let why = damage(&dir);
+        let damaged = self.adoption.damaged.lock();
+        let mut damaged = damaged.unwrap_or_else(|e| e.into_inner());
+        let Some(why) = why else {
+            damaged.remove(&dir);
+            return true;
+        };
+        tracing::warn!(tag, "the installed SDK is damaged: {why}");
+        if let Some(at) = at {
+            damaged.insert(dir, at);
+        }
+        false
+    }
+
+    fn known_damaged(&self, tag: &str) -> bool {
+        let dir = self.sdk(tag);
+        let damaged = self.adoption.damaged.lock();
+        let damaged = damaged.unwrap_or_else(|e| e.into_inner());
+        damaged
+            .get(&dir)
+            .is_some_and(|at| identity(&dir) == Some(*at))
+    }
+
     pub fn inventory(&self) -> Option<BTreeMap<String, String>> {
         self.inspect().map(|sdk| sdk.commits)
     }
@@ -206,13 +304,14 @@ impl Cache {
             return None;
         }
         let commits = if !can_provision && self.unmanaged() {
-            let adopted = self.adoption.0.get()?;
+            let adopted = self.adoption.legacy.get()?;
             if adopted.root != self.root || adopted.deps != self.deps {
                 return None;
             }
             adopted
                 .commits
                 .iter()
+                .filter(|(tag, _)| !self.known_damaged(tag))
                 .filter(|(tag, sha)| self.legacy_stamp(tag).as_ref() == Some(*sha))
                 .map(|(tag, sha)| (tag.clone(), sha.clone()))
                 .collect()
@@ -238,6 +337,7 @@ impl Cache {
         Some(
             entries(&self.root, PREFIX)
                 .ok()?
+                .filter(|tag| !self.known_damaged(tag))
                 .filter_map(|tag| self.complete(&tag).map(|commit| (tag, commit)))
                 .collect(),
         )
@@ -258,16 +358,25 @@ impl Cache {
         (absent(&dir.join(MARKER)) && absent(&self.lock(tag))).then_some(sha)
     }
 
+    /// Adopt what is installed, and look once for damage in it.
+    pub fn startup(&self) -> io::Result<()> {
+        let adopted = self.adopt();
+        for tag in entries(&self.root, PREFIX).into_iter().flatten() {
+            self.whole(&tag);
+        }
+        adopted
+    }
+
     /// Only the startup migration may adopt existing stamps. Never adopt a
     /// later install that died between writing its stamp and publication.
-    pub fn startup(&self) -> io::Result<()> {
+    fn adopt(&self) -> io::Result<()> {
         if !self.validate_layout()? {
             if self.unmanaged() && self.existing_deps() {
                 let commits: BTreeMap<_, _> = entries(&self.root, PREFIX)?
                     .filter_map(|tag| self.legacy_stamp(&tag).map(|sha| (tag, sha)))
                     .collect();
                 if !commits.is_empty() {
-                    let _ = self.adoption.0.set(Legacy {
+                    let _ = self.adoption.legacy.set(Legacy {
                         root: self.root.clone(),
                         deps: self.deps.clone(),
                         commits,
@@ -327,7 +436,18 @@ impl Cache {
                 .path()
                 .join(path.file_name().ok_or("missing prefix name")?),
         )
-        .map_err(|e| format!("setting incomplete prefix aside: {e}"))?;
+        .map_err(|e| {
+            use std::os::unix::fs::MetadataExt as _;
+            let owner = path.symlink_metadata();
+            let owner = owner.map_or("an unknown owner".into(), |m| format!("uid {}", m.uid()));
+            // The name too: a path in a home is masked in a published reason.
+            let name = path.file_name().unwrap_or_default().display();
+            format!(
+                "cannot set the incomplete prefix {name} aside: {e}. It belongs to {owner}: \
+                 move it away, or give the builder's account the right to move it ({})",
+                path.display()
+            )
+        })?;
         let _ = backup.keep();
         Ok(())
     }
@@ -360,7 +480,7 @@ impl Cache {
         let deps = writable_dir_or_missing(&self.deps)?;
         // A live permission change must not let a writer set aside dependencies
         // adopted in memory. The next daemon start can migrate them on disk.
-        Ok(root && stage && deps && (self.adoption.0.get().is_none() || self.deps_ready()))
+        Ok(root && stage && deps && (self.adoption.legacy.get().is_none() || self.deps_ready()))
     }
 
     fn require_writable(&self) -> io::Result<()> {
@@ -408,7 +528,7 @@ impl Cache {
             .map_err(|e| e.to_string())?
             .join(format!(".provision-{tag}"));
         clean(&stage).map_err(|e| e.to_string())?;
-        if self.deps_ready() && self.complete(tag).is_some() {
+        if self.deps_ready() && self.complete(tag).is_some() && self.whole(tag) {
             return Ok(());
         }
         let writer = if self.deps_ready() {
@@ -468,6 +588,8 @@ impl Cache {
                 }
                 mark(&self.deps, &self.deps.to_string_lossy()).map_err(|e| e.to_string())?;
             }
+            write_list(&sdk, FILES_LIMIT)
+                .map_err(|e| format!("listing the files of SDK {tag}: {e}"))?;
             mark(&sdk, &commit).map_err(|e| e.to_string())?;
             fs::rename(sdk, &dest).map_err(|e| format!("publishing SDK {tag}: {e}"))?;
             if !self.deps_ready() || self.complete(tag).as_ref() != Some(&commit) {
@@ -633,6 +755,28 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_that_cannot_be_set_aside_is_told_with_its_owner_and_the_way_out() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (_tmp, c) = fixture();
+        c.startup().unwrap();
+        let sdk = c.sdk(TAG);
+        write(&c, &sdk); // stamp without the builder marker
+        // A move to another directory writes the moved one, which another login's refuses.
+        let set = |mode| fs::set_permissions(&sdk, fs::Permissions::from_mode(mode)).unwrap();
+        set(0o555);
+        let result = c.install(TAG, &Cancel::default(), |_, _, _| panic!("in the way"));
+        set(0o755);
+        let why = result.unwrap_err();
+        let uid = sdk.metadata().unwrap().uid();
+        let name = format!("the incomplete prefix {PREFIX}{TAG} aside: Permission denied");
+        let owner = format!("It belongs to uid {uid}: move it away, or give the builder's");
+        for part in [name, owner, sdk.display().to_string()] {
+            assert!(why.contains(&part), "{part}: {why}");
+        }
+        assert!(sdk.join("hgl-sdk.txt").is_file());
+    }
+
+    #[test]
     fn read_only_startup_adopts_only_whole_legacy_stamps_and_rechecks_them() {
         let (tmp, c) = fixture();
         tools(&c);
@@ -661,10 +805,31 @@ mod tests {
             crate::Recipe::parse("repo = 'demo'\n[[step]]\nname = 'sdk'\nrun = 'true'").unwrap();
         let select = |tag| {
             fs::write(tmp.path().join("HGRAPH_TAG"), tag).unwrap();
-            local.provision_hgraph_sdk(&ws, &recipe, &Default::default(), None, &Cancel::default())
+            let (opts, cancel) = (Default::default(), Cancel::default());
+            local.provision_hgraph_sdk(&ws, &recipe, &opts, None, &cancel, &mut |_| ())
         };
         assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
         assert!(select("2.3.4").unwrap_err().contains("read-only"));
+        // A copy of an SDK can have its list and no marker. A selection and a start check it.
+        let library = sdk.join("libhgraph.a");
+        fs::write(&library, "archive").unwrap();
+        write_list(&sdk, FILES_LIMIT).unwrap();
+        assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
+        fs::remove_file(&library).unwrap();
+        assert_eq!(local.hgraph_inventory().unwrap()[TAG], SHA);
+        let refused = crate::request::missing_tag_reason(TAG);
+        assert_eq!(select(TAG).unwrap_err(), refused);
+        assert!(local.hgraph_inventory().is_none());
+        let next = Cache {
+            root: c.root.clone(),
+            deps: c.deps.clone(),
+            adoption: Default::default(),
+        };
+        next.startup().unwrap();
+        assert!(next.inventory().is_none());
+        fs::write(&library, "archive").unwrap();
+        assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
+        assert_eq!(local.hgraph_inventory().unwrap()[TAG], SHA);
         assert!(cache.prepare().is_err());
         let file = sdk.join("hgl-sdk.txt");
         let text = fs::read_to_string(&file).unwrap();
@@ -801,6 +966,121 @@ mod tests {
         assert!(!stage.exists());
         c.install(TAG, &Cancel::default(), |_, _, _| panic!("warm"))
             .unwrap();
+    }
+
+    /// hgl-ai#2185: a start and a selection check the list of an install.
+    #[test]
+    fn a_damaged_sdk_is_not_served_and_is_installed_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, c) = fixture();
+        let install = |c: &Cache| {
+            c.install(TAG, &Cancel::default(), |stage, _, _| {
+                tools(c);
+                let sdk = stage.join("sdk");
+                write(c, &sdk);
+                fs::create_dir(sdk.join("lib")).unwrap();
+                fs::write(sdk.join("lib/libhgraph.a"), "archive").unwrap();
+                symlink("libhgraph.a", sdk.join("lib/link")).unwrap();
+                Ok(SHA.into())
+            })
+            .unwrap();
+        };
+        let warm = || {
+            c.install(TAG, &Cancel::default(), |_, _, _| panic!("warm"))
+                .unwrap()
+        };
+        let served = |c: &Cache| c.inventory().unwrap().contains_key(TAG);
+        install(&c);
+        c.startup().unwrap();
+        warm();
+        let file = c.sdk(TAG).join("lib/libhgraph.a");
+        let damages: [&dyn Fn(); 3] = [
+            &|| fs::write(&file, "arch").unwrap(),
+            &|| fs::remove_file(&file).unwrap(),
+            &|| fs::write(c.sdk(TAG).join(FILES), "{").unwrap(),
+        ];
+        for damage in damages {
+            damage();
+            assert!(served(&c), "a heartbeat does not read the files");
+            c.startup().unwrap();
+            assert!(!served(&c));
+            // The next build installs it again, and then it is served without a start.
+            install(&c);
+            assert!(served(&c));
+            assert_eq!(fs::read_to_string(&file).unwrap(), "archive");
+            warm();
+        }
+
+        // A selection finds what was damaged since the start. A lane that cannot install
+        // refuses the tag, and offers it no more.
+        let (local, ws) = step_fixture(&tmp, &c);
+        let recipe =
+            crate::Recipe::parse("repo = 'demo'\n[[step]]\nname = 'sdk'\nrun = 'true'").unwrap();
+        fs::write(tmp.path().join("HGRAPH_TAG"), TAG).unwrap();
+        let select = || {
+            let (opts, cancel) = (Default::default(), Cancel::default());
+            local.provision_hgraph_sdk(&ws, &recipe, &opts, None, &cancel, &mut |_| ())
+        };
+        let staging = c.stage_root().unwrap();
+        let original = staging.metadata().unwrap().permissions();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o000)).unwrap();
+        let whole = select();
+        fs::write(&file, "arch").unwrap();
+        let damaged = select();
+        let offered = local.hgraph_inventory();
+        // Repaired in place: the next selection sees it, without a start.
+        fs::write(&file, "archive").unwrap();
+        let repaired = select();
+        let again = local.hgraph_inventory();
+        fs::set_permissions(&staging, original).unwrap();
+        assert_eq!(repaired.unwrap(), Some((TAG.into(), SHA.into())));
+        assert!(again.unwrap().contains_key(TAG));
+        assert_eq!(whole.unwrap(), Some((TAG.into(), SHA.into())));
+        assert_eq!(
+            damaged.unwrap_err(),
+            crate::request::missing_tag_reason(TAG)
+        );
+        assert!(offered.is_none_or(|tags| tags.is_empty()));
+
+        // So does an install that finds nothing to do.
+        fs::write(&file, "arch").unwrap();
+        assert!(!c.whole(TAG) && !served(&c));
+        fs::write(&file, "archive").unwrap();
+        warm();
+        assert!(served(&c));
+
+        // An install of before the list is served as it is.
+        fs::write(&file, "arch").unwrap();
+        fs::remove_file(c.sdk(TAG).join(FILES)).unwrap();
+        let next = Cache {
+            root: c.root.clone(),
+            deps: c.deps.clone(),
+            adoption: Default::default(),
+        };
+        next.startup().unwrap();
+        assert!(served(&next));
+    }
+
+    #[test]
+    fn a_list_that_no_check_could_use_is_not_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("file"), "").unwrap();
+        let list = r#"{"file":0}"#;
+        assert!(write_list(tmp.path(), list.len() as u64 - 1).is_err());
+        assert!(!tmp.path().join(FILES).exists());
+        write_list(tmp.path(), list.len() as u64).unwrap();
+        assert_eq!(fs::read_to_string(tmp.path().join(FILES)).unwrap(), list);
+        assert_eq!(damage(tmp.path()), None);
+        // Apple's file system refuses such a name itself.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let name = std::ffi::OsStr::from_bytes(b"\xff");
+            fs::create_dir(tmp.path().join(name)).unwrap();
+            fs::write(tmp.path().join(name).join("inner"), "").unwrap();
+            let why = sizes(tmp.path()).unwrap_err().to_string();
+            assert!(why.contains("not UTF-8"), "{why}");
+        }
     }
 
     #[test]

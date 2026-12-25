@@ -1,0 +1,26 @@
+{
+  "seat": {
+    "kind": "control",
+    "name": "designer"
+  },
+  "topics": [
+    {
+      "kind": "topic",
+      "name": "designer",
+      "repo": "hgl-ai",
+      "issue": 2445
+    }
+  ],
+  "asks": [],
+  "renewed": [
+    {
+      "request": "ov-20261224-102",
+      "revision": 9041,
+      "turns_whole": true,
+      "lost": [
+        "asks[0]",
+        "handoff"
+      ]
+    }
+  ]
+}

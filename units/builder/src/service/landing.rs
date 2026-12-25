@@ -59,24 +59,79 @@ impl Worker {
         if producer["head"] == body["head"] {
             return Ok(true);
         }
+        // Missing comparison data is not proof of a different version.
+        let actual = self.version_of(h, producer, head, platform).await?;
+        Ok(actual.is_none_or(|actual| actual == version))
+    }
+
+    /// The version that `producer`, which has none yet, builds at `head`, where a
+    /// snapshot or the Git history tells it.
+    async fn version_of(
+        &self,
+        h: &dyn Hub,
+        producer: &Value,
+        head: &str,
+        platform: &str,
+    ) -> Result<Option<String>> {
+        let unit = field(producer, "unit")?;
         if let Some(index) = self.package_snapshot(h, head).await?
             && let Some(actual) = index[platform][unit].as_str()
         {
-            return Ok(actual == version);
+            return Ok(Some(actual.to_owned()));
         }
-        if let Some(src) = self.lane.cfg.placement_sources.get(field(body, "repo")?)
+        let sources = &self.lane.cfg.placement_sources;
+        if let Some(src) = sources.get(field(producer, "repo")?)
             && crate::recipe::unit_ok(unit)
         {
             let lane = self.lane.clone();
             let (src, dir, head) = (src.clone(), crate::unit::dir(unit), head.to_owned());
-            if let Ok(actual) =
-                tokio::task::spawn_blocking(move || lane.version_at(&src, &dir, &head)).await?
+            let found = tokio::task::spawn_blocking(move || lane.version_at(&src, &dir, &head));
+            return Ok(found.await?.ok());
+        }
+        Ok(None)
+    }
+
+    /// The pending builds of other commits that are known to make a package that
+    /// `packages`, the list of the commit of `body`, requires.
+    pub(super) async fn coming_packages(
+        &self,
+        h: &dyn Hub,
+        body: &Value,
+        packages: &Value,
+        rows: &[Value],
+    ) -> Result<BTreeSet<String>> {
+        let mut coming = BTreeSet::new();
+        for r in rows {
+            if !pending(r)
+                || r["purpose"] != "artifact"
+                || r["repo"] != body["repo"]
+                || r["head"] == body["head"]
+                || !r["without"].is_null()
             {
-                return Ok(actual == version);
+                continue;
+            }
+            let (Some(id), Some(unit), Some(os), Some(arch)) = (
+                r["id"].as_str(),
+                r["unit"].as_str(),
+                r["platform"].as_str(),
+                r["arch"].as_str(),
+            ) else {
+                continue;
+            };
+            let platform = format!("{os}-{arch}");
+            let Some(required) = packages[&platform][unit].as_str() else {
+                continue;
+            };
+            let version = match (r["version"].as_str(), r["head"].as_str()) {
+                (Some(version), _) => Some(version.to_owned()),
+                (None, Some(head)) => self.version_of(h, r, head, &platform).await?,
+                (None, None) => None,
+            };
+            if version.as_deref() == Some(required) {
+                coming.insert(id.to_owned());
             }
         }
-        // Missing comparison data is not proof of a different version.
-        Ok(true)
+        Ok(coming)
     }
 
     // Wait without holding the main tree, an execution slot or a queue
@@ -107,6 +162,58 @@ impl Worker {
             }
         }
         Ok(false)
+    }
+
+    /// A pending build of this host that replaces an input of the release `r`. The input
+    /// itself counts for nothing any more, so the release cannot be packed yet, unless
+    /// another package of the same version is here.
+    pub(super) async fn replaced_input(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+        let rows = records(h).await?;
+        let (os, arch) = (field(r, "platform")?, field(r, "arch")?);
+        let platform = format!("{os}-{arch}");
+        let packed = |unit: &Value, version: &Value| {
+            version.is_string()
+                && rows.iter().any(|v| {
+                    v["unit"] == *unit
+                        && v["version"] == *version
+                        && package_available(&rows, v, r, &self.lane.cfg.host, os, arch)
+                        && self.has_package(work(v))
+                })
+        };
+        let mut packages = None;
+        for old in rows.iter().filter(|v| v["host"] == r["host"]) {
+            let mut seen = BTreeSet::new();
+            let mut last = old;
+            while let Some(by) = last["replaced"]["by"].as_str()
+                && seen.insert(by)
+                && let Some(next) = rows.iter().find(|v| v["id"] == by)
+            {
+                last = next;
+            }
+            if seen.is_empty() || !pending(last) {
+                continue;
+            }
+            if packages.is_none() {
+                packages = Some(
+                    match self.placement_data(h, asked_body(&r["asked"])).await {
+                        Ok(data) => data.packages,
+                        Err(error) if is_away(&error) => return Err(error),
+                        // The checkout tells what is wrong with it.
+                        Err(_) => Value::Null,
+                    },
+                );
+            }
+            let packages = packages.as_ref().unwrap();
+            let needed = packages[&platform]
+                .get(field(old, "unit")?)
+                .unwrap_or(&old["version"]);
+            if self.can_supply(h, r, packages, &platform, old).await?
+                && !packed(&old["unit"], needed)
+            {
+                return Ok(Some(field(last, "id")?.to_owned()));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) async fn place_artifact(
@@ -360,6 +467,14 @@ impl Worker {
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
+        }
+    }
+
+    /// Resume the saved landings. A listing that fails is tried again, also at the start.
+    pub(super) async fn look_at_landings(&self, h: &dyn Hub) {
+        if let Err(error) = self.resume_landings(h).await {
+            tracing::warn!(%error, "listing the landings needs retry");
+            self.retry_landing.notify_one();
         }
     }
 

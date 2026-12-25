@@ -1,5 +1,6 @@
 //! Read-only placement. The kit pins the first decision. At the
-//! destination only eligibility matters, even if the load has changed.
+//! destination only eligibility matters, even if the load has changed, and
+//! for an artifact whether another builder has more of its packages by now.
 use super::*;
 use crate::{
     lane::{Peer, reserved_check},
@@ -12,6 +13,8 @@ enum Target<'a> {
     Request(Option<&'a str>),
     // An election is provisional until the owner commits the submission.
     Claim(&'a str),
+    // The kit passed the request to this builder. It stays unless another has more packages.
+    Passed(&'a str),
     // Any builder that is not retired, also one that takes no work now.
     Later,
     // The builder of this host alone, as if the operator had resumed it and it were up.
@@ -109,13 +112,19 @@ impl Worker {
                 continue;
             }
             let state = control(h, host).await?;
+            // Its successor is about to start. Until then it takes no work, and it is no
+            // builder that the platform lacks (hgl-ai#3219).
+            let handover = state == "handover" && !later;
             if state == "retired" && !resumed
-                || !later && !matches!(state.as_str(), "active" | "draining")
+                || !later && !handover && !matches!(state.as_str(), "active" | "draining")
             {
                 continue;
             }
-            let mut alive = here || resumed;
-            if !alive {
+            let mut alive = !handover && (here || resumed);
+            if handover {
+                let reason = format!("builder {host} is away: it hands over to its successor");
+                why.insert(host.clone(), reason);
+            } else if !alive {
                 let seen = alive::seen(h, host, now).await?;
                 alive = seen.runs;
                 why.insert(host.clone(), seen.reason(host));
@@ -327,25 +336,51 @@ impl Worker {
         {
             return Ok(Placement::Run(owner.to_owned()));
         }
+        if let Target::Passed(here) = target {
+            let Some(own) = rows.iter().find(|r| r.label == here).cloned() else {
+                return Ok(Placement::Run(here.to_owned()));
+            };
+            // The passer may know the recipe where this builder does not. Then only one that
+            // can run all that this one can is surely fit for the build.
+            if recipe.is_none() {
+                let sdks = own.sdks.unwrap_or_default();
+                rows.retain(|r| {
+                    r.label == here
+                        || r.platform == own.platform
+                            && r.arch == own.arch
+                            && r.sdks.as_ref().is_some_and(|has| has.is_superset(&sdks))
+                });
+            }
+        }
         let mut missing = false;
         // Only a choice among several candidates needs the saved load
         // and slot history. In particular, named validation is local.
         if rows.len() > 1 || b["unit"] == "release" {
             let saved = records(h).await?;
+            let none = BTreeSet::new();
             // A release is packed where its inputs are. Do not start one that
             // must fail while the only builder with all of them is away.
             if b["unit"] == "release" && !gone.is_empty() {
                 let mut all: Vec<_> = rows.iter().chain(&gone).cloned().collect();
-                if self.prefer_packages(b, &mut all, &saved, &packages)? && !all.iter().any(live) {
+                if self.prefer_packages(b, &mut all, &saved, &packages, &none, true)?
+                    && !all.iter().any(live)
+                {
                     return Ok(Placement::away(&all, &why));
                 }
             }
             if b["unit"] == "release" || b["purpose"] == "artifact" && pin.is_none() {
-                missing = !self.prefer_packages(b, &mut rows, &saved, &packages)?;
+                let coming = match b["unit"] == "release" {
+                    // It needs the files themselves.
+                    true => none,
+                    false => self.coming_packages(h, b, &packages, &saved).await?,
+                };
+                let affinity = !matches!(target, Target::Passed(_));
+                missing =
+                    !self.prefer_packages(b, &mut rows, &saved, &packages, &coming, affinity)?;
             }
             // Keep a still-eligible owner with the best package affinity.
             // Load changes alone must not bounce an election between peers.
-            if let Target::Claim(owner) = target
+            if let Target::Claim(owner) | Target::Passed(owner) = target
                 && rows.iter().any(|r| r.label == owner)
             {
                 if b["unit"] == "release"
@@ -403,12 +438,18 @@ impl Worker {
         })
     }
 
+    /// Keep the rows with the most of the packages. `coming`: the pending builds of other
+    /// commits that make one of them. Their builder counts as having it, so that one host
+    /// has all the packages of consecutive commits for the release. `affinity`: of rows with
+    /// equally many, keep those with the most built at the commit of `b` itself.
     fn prefer_packages(
         &self,
         b: &Value,
         rows: &mut Vec<BuilderRecord>,
         saved: &[Value],
         packages: &Value,
+        coming: &BTreeSet<String>,
+        affinity: bool,
     ) -> Result<bool> {
         let head = field(b, "head")?;
         // Keep artifacts together, but never guess a release's inputs
@@ -456,6 +497,12 @@ impl Worker {
                     && v["without"].is_null()
                 {
                     current.insert(unit);
+                } else if v["host"] == row.label
+                    && v["platform"] == os
+                    && v["arch"] == arch
+                    && v["id"].as_str().is_some_and(|id| coming.contains(id))
+                {
+                    available.insert(unit);
                 }
             }
             if release {
@@ -468,7 +515,9 @@ impl Worker {
                 // Unrelated historical artifacts must not override the load policy.
                 available.clear();
             }
-            scores.insert(row.label.clone(), (current.len(), available.len()));
+            let all = current.union(&available).count();
+            let same = if affinity { current.len() } else { 0 };
+            scores.insert(row.label.clone(), (all, same));
         }
         let Some(best) = scores.values().copied().max() else {
             return Ok(false);
@@ -549,6 +598,12 @@ impl Worker {
             )
             .await?;
         if matches!(local, Placement::Run(_)) {
+            if let Some(host) = self.better_host(h, m).await? {
+                bail!(
+                    "{host} has more of the packages of this commit by now: ask for a new \
+                     build, with `--host {host}` to name it"
+                );
+            }
             return Ok(());
         }
         // Do not turn a stale or misaddressed delivery into a durable
@@ -579,6 +634,26 @@ impl Worker {
             _ => bail!(NOT_ELIGIBLE),
         }
         Ok(())
+    }
+
+    /// The builder that now has more of the packages that the artifact request `m` goes
+    /// with, if the kit passed `m` here. A tie stays here, and so does a request whose asker
+    /// named this builder. The kit passes a request once, so the asker has to ask again. The
+    /// passer may choose by other data each time: only naming the host is sure to end that.
+    async fn better_host(&self, h: &dyn Hub, m: &Message) -> Result<Option<String>> {
+        let (b, here) = (&m.body, self.lane.cfg.host.as_str());
+        if b["purpose"] != "artifact" {
+            return Ok(None);
+        }
+        // The kit's record of where a shared request went (`kit/README.md`).
+        let route = format!("doc.builder.request-host.{}.{}", m.env.kind, m.env.id);
+        let route = h.doc_get(&route).await?;
+        if !route.is_some_and(|d| d.value["passed"] == true) {
+            return Ok(None);
+        }
+        let sender = Some(m.env.sender.as_str());
+        let plan = self.select_plan(h, b, sender, Target::Passed(here), None, None);
+        Ok(plan.await?.host().filter(|host| host != here))
     }
 
     /// [`unsupported`]. The reason names each builder that would do but is retired, with
