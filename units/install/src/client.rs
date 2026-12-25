@@ -872,6 +872,28 @@ impl Host {
         Ok(())
     }
 
+    /// Refuse while a stage that replaces files is cut off: its programs and settings can be
+    /// of two builds.
+    pub(crate) fn whole(&self, settings: &Settings) -> Result<()> {
+        launch::interrupted(self, settings, &[]).map(drop)
+    }
+
+    /// Root's guard watches the lock of these settings, and its helpers have fixed places. Once
+    /// they are there, a change of the settings leaves both.
+    fn keeps_places(&self, settings: &toml::Table) -> Result<()> {
+        let deploy = crate::hub::DEPLOY;
+        if !mac::handed_over(self, deploy)? {
+            return Ok(());
+        }
+        let new = toml::Table::from_iter([(deploy.to_owned(), settings.clone().into())]);
+        let old = launch::reader_settings(self, deploy)?;
+        ensure!(
+            crate::mac_pairs::lock(self, &new)? == crate::mac_pairs::lock(self, &old)?,
+            "agent.lock stays as it is: the guard that root installed watches it"
+        );
+        Ok(())
+    }
+
     /// The public key of a service that runs under a login of its own.
     pub fn apart(&self, role: &str) -> Result<Option<String>> {
         crate::hub::apart(&self.home, role)
@@ -1260,6 +1282,7 @@ impl Host {
                 self.credential(role, &identity)?;
                 if agent {
                     self.issued_for(role)?;
+                    self.keeps_places(&input.settings)?;
                 }
                 if self.role == Role::Build {
                     let tree = contracts.as_ref().context("missing contract tree")?;
@@ -1404,7 +1427,7 @@ impl Host {
         // launchd starts a job that was asked for once its program is there.
         let jobs: &[&str] = match self.role {
             Role::Hub => &[],
-            Role::Seat => &[crate::hub::DEPLOY],
+            Role::Seat => &["bridge", crate::hub::DEPLOY],
             Role::Build => &crate::requests::WORKERS,
         };
         for app in jobs {

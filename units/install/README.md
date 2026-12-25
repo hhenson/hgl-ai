@@ -331,8 +331,8 @@ key (#2777). Nothing here starts it.
    refuses a key that was issued for another part of deploy.
 2. As the seat login stage `[program."deploy-agent.<host>"]` with the archived manifests of its
    units. The entry point is the bootstrap's, `bin/deploy` without arguments, and it runs
-   `deploy agent`. Stage refuses while `queue-deploy` holds a request, since launchd
-   would start it. In `[….settings.agent]` `lock` is under this home, and `units` has these two
+   `deploy agent`. Stage refuses the agent while `queue-deploy` holds a request, and the
+   bridge while `queue-bridge` does, since launchd would start it. In `[….settings.agent]` `lock` is under this home, and `units` has these two
    and no other, with `UNITS` the directory `units` beside the home:
 
    | Unit | `helper` | `stage` | `binary` | `service` |
@@ -350,7 +350,7 @@ key (#2777). Nothing here starts it.
    bridge_exit_seconds = 86400         # the default: how long the bridge may end its work
    agent_exit_seconds = 300            # the default, for the agent
    manager_seconds = 540               # the default, for one step of the bridge's helper
-   verify_seconds = 60                 # the default: how often root asks for `ready to roll`
+   verify_seconds = 60                 # the default: how often root looks whether a job runs and is `ready to roll`
 
    [helper]                            # the reviewed hgl-ai-deploy-mac, readable to this login
    path = "/reviewed/hgl-ai-deploy-mac"
@@ -365,13 +365,16 @@ key (#2777). Nothing here starts it.
 
 The script disables the bootstrap's jobs `org.hgl-ai.v3.deploy` and `org.hgl-ai.v3.bridge`,
 empties their queues, asks them to stop, waits for their end however long the bridge works, and unloads
-them. Only then does it load `org.hgl-ai.v3.bridge-a` and `org.hgl-ai.v3.deploy-agent`. So
-no two of them run together, and there is a moment without a bridge. Cut off, also by a
+them. Only then does it load `org.hgl-ai.v3.bridge-a` and `org.hgl-ai.v3.deploy-agent`, or starts
+one that is there and idle, and sees that each keeps its process. So no two of them run together, and there is a moment without a bridge. Cut off, also by a
 restart of the host, the Mac may be without a bridge or an agent until the script runs
-again. It then goes on, and changes nothing that a roll has changed since. A wrong program, login,
-directory, ACL or an earlier file of another content stops it before any job is touched.
+again. It then goes on, and changes nothing that a roll has changed since. Before any job is
+touched it refuses another program, login or setting than when it was printed, a file or
+directory that is not root's alone, an earlier file of another content, a roll under way and a job of
+another definition under one of these names.
 
-Afterwards deploy alone replaces the two programs, and stage refuses to. The bootstrap's `verify`
+Afterwards deploy alone replaces the two programs, and stage refuses to. The agent's settings may
+change by a stage with `replace = true`, but not its `lock` or the places of its units. The bootstrap's `verify`
 no longer fits these two jobs. There is no automatic way back: root unloads the new jobs,
 removes their files in `LaunchDaemons`, the sudo rules and `UNITS`, and enables and loads the
 old jobs.

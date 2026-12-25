@@ -1151,25 +1151,35 @@ echo confined
         Ok(f)
     }
 
-    /// The program table of `role`, with what an agent of the bridge reads.
+    /// The program table of `role`, with the places that root makes for its two units.
     fn agent_table(f: &Fixture, role: &str, code: &str, replace: &str) -> Result<String> {
         let platform = platform();
-        let text = format!("name='bridge'\njob='x'\nplatforms=['{platform}']\n");
-        let manifest = f.home.dir.path().join("archived");
-        put(&manifest, &text, 0o600)?;
         let key = nkeys::KeyPair::new_user().public_key();
         let at = format!("program.'{role}'.settings");
-        let more = format!(
+        let lock = f.home.path.join("work/agent.lock");
+        let mut more = format!(
             "{replace}[{at}]\nrepo='example'\n[{at}.keys]\ninstall=['{key}']\n\
-             [{at}.agent]\nplatform='{platform}'\nlock='/fixture/lock'\nreboot='/fixture/reboot'\n\
-             [{at}.agent.units.bridge]\nhelper='/fixture/helper'\nstage='/fixture/stage'\n\
-             binary='/fixture/bridge'\nartifact='bin/bridge'\nservice=true\n\
-             [manifests.{}]\n'bridge/unit.toml'={{path='{}',sha256='{}'}}\n",
-            "a".repeat(40),
-            manifest.display(),
-            digest(text.as_bytes())
+             [{at}.agent]\nplatform='{platform}'\nlock='{}'\nreboot='/fixture/reboot'\n",
+            lock.display()
         );
-        f.table(role, code, &more)
+        let mut archive = format!("[manifests.{}]\n", "a".repeat(40));
+        for unit in ["bridge", "deploy"] {
+            let dir = units(&f.home.path)?.join(unit);
+            let (dir, service) = (dir.display(), unit == "bridge");
+            more += &format!(
+                "[{at}.agent.units.{unit}]\nhelper='{dir}/hgl-ai-deploy'\nstage='{dir}/stage'\n\
+                 binary='{dir}/bin/{unit}'\nartifact='bin/{unit}'\nservice={service}\n"
+            );
+            let text = format!("name='{unit}'\njob='x'\nplatforms=['{platform}']\n");
+            let manifest = f.home.dir.path().join(format!("archived-{unit}"));
+            put(&manifest, &text, 0o600)?;
+            archive += &format!(
+                "'{unit}/unit.toml'={{path='{}',sha256='{}'}}\n",
+                manifest.display(),
+                digest(text.as_bytes())
+            );
+        }
+        f.table(role, code, &(more + &archive))
     }
 
     #[test]
@@ -1219,6 +1229,15 @@ echo confined
             assert!(!home.join(file).exists(), "{file}");
         }
         fs::remove_file(&ready)?;
+        // Nor does the bridge start, if both come in one stage.
+        let ready = home.join("queue-bridge/ready");
+        put(&ready, "", 0o600)?;
+        let both = f.table("bridge.one", "#!/bin/sh\nexit 0\n", "")? + &first;
+        f.refused(&layout, &both, "queue-bridge holds a request")?;
+        for file in ["bin/bridge", "bin/deploy", "host.toml"] {
+            assert!(!home.join(file).exists(), "{file}");
+        }
+        fs::remove_file(&ready)?;
 
         f.stage(&layout, &first, false)?;
         let state = f.state()?;
@@ -1255,7 +1274,19 @@ echo confined
             "{e}"
         );
         assert_eq!(f.state()?, state);
+        // Between its files the new program has the old settings. Root gets no such pair.
+        INTERRUPT.set(Some("services/deploy.toml"));
+        let cut = f.stage(&layout, &next, true);
+        INTERRUPT.set(None);
+        assert!(cut.is_err());
+        let whole = || {
+            let host = f.home.open()?;
+            host.whole(&host.settings()?)
+        };
+        let e = whole().unwrap_err().to_string();
+        assert!(e.contains("a replacement was interrupted"), "{e}");
         f.stage(&layout, &next, true)?;
+        whole()?;
         // Once root has it, only a roll replaces the program.
         fs::create_dir_all(units(home)?.join("deploy"))?;
         let state = f.state()?;
@@ -1266,7 +1297,19 @@ echo confined
             "replace=true\n",
         )?;
         f.refused(&layout, &last, "runs from its protected directory")?;
+        // Settings alone may change, but for what root's guard and helpers rest on.
+        for (from, to, why) in [
+            ("work/agent.lock", "work/other.lock", "agent.lock stays"),
+            ("/deploy/stage", "/deploy/other", "agent.units.deploy.stage"),
+        ] {
+            assert!(next.contains(from));
+            f.refused(&layout, &next.replace(from, to), why)?;
+        }
         assert_eq!(f.state()?, state);
+        let other = next.replace("/fixture/reboot", "/fixture/other");
+        f.stage(&layout, &other, false)?;
+        let file = fs::read_to_string(home.join("services/deploy.toml"))?;
+        assert!(file.contains("/fixture/other"), "{file}");
         Ok(())
     }
 

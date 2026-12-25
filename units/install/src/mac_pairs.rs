@@ -62,6 +62,8 @@ struct Facts {
     units: String,
     /// `lock` of `[deploy.agent]`.
     lock: String,
+    /// The digest of the agent's settings, which name that lock.
+    settings: String,
     /// The digests of the staged programs.
     bridge: String,
     deploy: String,
@@ -125,12 +127,19 @@ fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<String>
     Ok(lock.into())
 }
 
+/// The same for the settings of the agent in the seat home of `host`.
+pub fn lock(host: &Host, settings: &toml::Table) -> Result<String> {
+    let units = mac::units(&host.home)?;
+    agent_lock(settings, text(&host.home)?, text(&units)?)
+}
+
 pub fn script(host: &Host, plan: &Plan) -> Result<String> {
     ensure!(
         host.role == Role::Seat,
         "mac-pairs is for the seat home of a Mac"
     );
     let settings = host.settings()?;
+    host.whole(&settings)?;
     let home = text(&host.home)?;
     let units = mac::units(&host.home)?;
     let units = text(&units)?;
@@ -145,7 +154,7 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
     let (bridge, deploy) = (staged(BRIDGE)?, staged(DEPLOY)?);
     let file = host.base.join("services").join(format!("{DEPLOY}.toml"));
     let file = host.managed.read(&file)?.context("missing service file")?;
-    let file = toml::from_str(&file).map_err(|_| anyhow::anyhow!("invalid service file"))?;
+    let table = toml::from_str(&file).map_err(|_| anyhow::anyhow!("invalid service file"))?;
     ensure!(
         !settings.user.is_empty()
             && settings
@@ -155,7 +164,8 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
         "invalid account"
     );
     plan.render(&Facts {
-        lock: agent_lock(&file, home, units)?,
+        lock: lock(host, &table)?,
+        settings: digest(file.as_bytes()),
         home: home.into(),
         units: units.into(),
         uid: unsafe { libc::geteuid() },
@@ -319,6 +329,7 @@ impl Plan {
             .replace("@UNITS@", units)
             .replace("@HELPER@", helper)
             .replace("@HELPER_SHA@", sha)
+            .replace("@SETTINGS_SHA@", &facts.settings)
             .replace("@BRIDGE_SHA@", &facts.bridge)
             .replace("@BRIDGE_RELEASE@", &self.bridge)
             .replace("@DEPLOY_SHA@", &facts.deploy)
@@ -348,6 +359,7 @@ mod tests {
             home: format!("{parent}/seat"),
             units: format!("{parent}/units"),
             lock: format!("{parent}/seat/work/agent.lock"),
+            settings: digest(b"lock"),
             bridge: digest(bridge.as_bytes()),
             deploy: digest(deploy.as_bytes()),
         }
@@ -524,7 +536,9 @@ stat)
     %Lp) real %a %Lp "$3" ;;
     *) echo "0 $(real '%a %h' '%Lp %l' "$3")" ;;
     esac ;;
-ls) echo listed ;;
+ls)
+    echo listed
+    if [ "$2" = "$(cat "$state/acl")" ]; then echo ' 0: user:other allow write'; fi ;;
 sudo)
     [ "$1 $2 $3 $4" = '-n -H -u #471' ]
     shift 4
@@ -542,20 +556,34 @@ launchctl)
         cat "$state/loaded.$label"
         exit 0 ;;
     kill) : > "$state/told" ;;
+    kickstart)
+        if [ ! -e "$state/refuse.$label" ]; then
+            { sed '$d' "$state/loaded.$label"; printf '\tpid = 8\n}\n'; } > "$state/new"
+            mv "$state/new" "$state/loaded.$label"
+        fi ;;
     bootout) rm "$state/loaded.$label" ;;
     bootstrap)
         label=$(sed -n 's|.*<key>Label</key><string>\(.*\)</string>.*|\1|p' "$3")
         [ ! -e "$state/refuse.$label" ] || exit 5
-        printf '\tpid = 7\n' > "$state/loaded.$label" ;;
+        program=$(sed -n 's|.*<array><string>\([^<]*\)</string>.*|\1|p' "$3")
+        printf 'system/%s = {\n\tpath = %s\n\tprogram = %s\n\tusername = _seat\n\tpid = 7\n}\n' \
+            "$label" "$3" "$program" > "$state/loaded.$label" ;;
     esac
     echo "$1 $label" >> "$state/calls" ;;
 *)
-    [ -e "$state/told" ] || exit 1
-    rm "$state/told"
-    : > "$state/loaded.org.hgl-ai.v3.bridge" ;;
+    # A script that waits for nothing ends here.
+    echo nap >> "$state/naps"
+    [ "$(wc -l < "$state/naps")" -lt 50 ]
+    if [ -e "$state/told" ]; then
+        rm "$state/told"
+        job=$state/loaded.org.hgl-ai.v3.bridge
+        grep -v pid "$job" > "$state/new"
+        mv "$state/new" "$job"
+    fi ;;
 esac
 "#;
-    const HELPER: &str = "#!/bin/sh\n[ \"$*\" = verify ] && echo 'ready to roll'\n";
+    const HELPER: &str = "#!/bin/sh\ncase \"$*\" in\nstatus) echo 'installed x' ;;\n\
+                          verify) echo 'ready to roll' ;;\n*) exit 1 ;;\nesac\n";
     /// A shell writes what is run, so that no other test's child holds it open.
     const SETUP: &str = r#"cd "$1"
 umask 022
@@ -569,9 +597,17 @@ done
 printf %s "$3" > helper
 printf 'bridge 1' > seat/services/bin/bridge
 printf 'deploy 1' > seat/services/bin/deploy
+printf lock > seat/services/deploy.toml
 echo staff > state/groups
-printf '\tpid = 5\n' > state/loaded.org.hgl-ai.v3.bridge
-: > state/loaded.org.hgl-ai.v3.deploy
+: > state/acl
+old() {
+    printf 'system/%s = {\n\tpath = %s\n\tprogram = %s\n\tusername = _seat\n%s}\n' "$1" \
+        "$PWD/Library/LaunchDaemons/org.hgl-ai.v3.$1.plist" "$PWD/launch-$1" "$2" \
+        > "state/loaded.org.hgl-ai.v3.$1"
+}
+old bridge '	pid = 5
+'
+old deploy ''
 : > seat/queue-bridge/ready
 "#;
 
@@ -685,7 +721,13 @@ printf '\tpid = 5\n' > state/loaded.org.hgl-ai.v3.bridge
         let slot = mac.read("units/bridge/b.plist");
         fs::write(root.join(boot), &slot).unwrap();
         mac.run().unwrap();
-        assert_eq!(mac.calls(), ["disable deploy", "disable bridge"]);
+        let again = [
+            "disable deploy",
+            "disable bridge",
+            "enable bridge-b",
+            "enable deploy-agent",
+        ];
+        assert_eq!(mac.calls(), again);
         assert_eq!(mac.read("units/bridge/bin/bridge"), "bridge 2");
         assert_eq!(mac.read(boot), slot);
     }
@@ -721,5 +763,146 @@ printf '\tpid = 5\n' > state/loaded.org.hgl-ai.v3.bridge
             2
         );
         assert!(!calls.iter().any(|c| c.starts_with("kill")));
+    }
+
+    /// A change of the Mac, and what the script says of it.
+    type Case<'a> = (&'a dyn Fn(), &'a str);
+
+    #[test]
+    fn what_is_not_roots_own_or_of_another_job_is_refused_before_a_job_is_touched() {
+        let mac = Mac::new();
+        let at = |path: &str| mac.root.join(path);
+        let refused = |why: &str| {
+            let e = mac.run().unwrap_err().to_string();
+            assert!(e.contains(why), "{why}: {e}");
+            assert_eq!(mac.calls(), Vec::<String>::new(), "{why}");
+            assert!(mac.there("seat/queue-bridge/ready"), "{why}");
+        };
+        let mode = |path: &str, bits| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(at(path), fs::Permissions::from_mode(bits)).unwrap();
+        };
+        // The settings that the script was made for.
+        fs::write(at("seat/services/deploy.toml"), "other lock").unwrap();
+        refused("is not the reviewed file");
+        fs::write(at("seat/services/deploy.toml"), "lock").unwrap();
+
+        // It makes the units, and then finds another guard.
+        let guard = "Library/LaunchDaemons/org.hgl-ai.v3.deploy-agent.plist";
+        fs::write(at(guard), "other").unwrap();
+        mode(guard, 0o644);
+        refused("another ");
+        fs::remove_file(at(guard)).unwrap();
+
+        let boot = "Library/LaunchDaemons/org.hgl-ai.v3.bridge-a.pair.plist";
+        let helper = "units/deploy/hgl-ai-deploy";
+        let (slot, files) = ("units/bridge/private/slot", "units/bridge/profile");
+        let foreign = |job: &str, from: &str, to: &str| {
+            let name = format!("state/loaded.org.hgl-ai.v3.{job}");
+            let text = mac.read("state/loaded.org.hgl-ai.v3.bridge");
+            assert!(text.contains(from));
+            fs::write(at(&name), text.replace(from, to)).unwrap();
+        };
+        let cases: [Case; 12] = [
+            (&|| mode(helper, 0o775), "is no file of root alone"),
+            (
+                &|| {
+                    fs::rename(at(helper), at("elsewhere")).unwrap();
+                    std::os::unix::fs::symlink(at("elsewhere"), at(helper)).unwrap();
+                },
+                "is no file of root alone",
+            ),
+            (
+                &|| fs::hard_link(at(helper), at("second")).unwrap(),
+                "is no file of root alone",
+            ),
+            (
+                &|| fs::write(at("state/acl"), at(helper).to_str().unwrap()).unwrap(),
+                "has an ACL",
+            ),
+            (
+                &|| fs::write(at("state/acl"), at(files).to_str().unwrap()).unwrap(),
+                "has an ACL",
+            ),
+            (&|| mode(files, 0o664), "is no file of root alone"),
+            (
+                &|| {
+                    fs::write(at(boot), mac.read("units/bridge/b.plist")).unwrap();
+                    mode(boot, 0o644);
+                },
+                "another ",
+            ),
+            (
+                &|| fs::write(at(slot), "start b\n").unwrap(),
+                "is under way",
+            ),
+            (&|| fs::write(at(slot), "b\n").unwrap(), "is gone"),
+            (
+                &|| foreign("bridge", "username = _seat", "username = _other"),
+                "of another definition",
+            ),
+            (
+                &|| foreign("bridge", "launch-bridge", "other"),
+                "of another definition",
+            ),
+            // The job of the bootstrap's bridge under the name of the guard.
+            (
+                &|| foreign("deploy-agent", "_seat", "_seat"),
+                "of another definition",
+            ),
+        ];
+        let kept = [helper, files, slot, "state/loaded.org.hgl-ai.v3.bridge"];
+        for (change, why) in cases {
+            let made = Command::new("/bin/sh")
+                .args([
+                    "-euc",
+                    "cd \"$1\"; shift; mkdir kept; cp -p \"$@\" kept",
+                    "keep",
+                ])
+                .arg(&mac.root)
+                .args(kept)
+                .status();
+            assert!(made.unwrap().success());
+            change();
+            refused(why);
+            for path in kept {
+                fs::remove_file(at(path)).unwrap();
+                let name = Path::new(path).file_name().unwrap();
+                fs::rename(at("kept").join(name), at(path)).unwrap();
+            }
+            fs::write(at("state/acl"), "").unwrap();
+            fs::remove_dir(at("kept")).unwrap();
+            let other = "state/loaded.org.hgl-ai.v3.deploy-agent";
+            for path in [boot, other, "elsewhere", "second"] {
+                if mac.there(path) {
+                    fs::remove_file(at(path)).unwrap();
+                }
+            }
+        }
+        mac.run().unwrap();
+    }
+
+    #[test]
+    fn a_job_that_is_there_and_idle_is_started_once_and_has_to_stay() {
+        let mac = Mac::new();
+        mac.run().unwrap();
+        mac.calls();
+        let job = mac.root.join("state/loaded.org.hgl-ai.v3.deploy-agent");
+        let idle = fs::read_to_string(&job).unwrap().replace("\tpid = 7\n", "");
+        fs::write(&job, &idle).unwrap();
+        mac.run().unwrap();
+        let count = |calls: &[String], what: &str| calls.iter().filter(|c| *c == what).count();
+        let calls = mac.calls();
+        assert_eq!(count(&calls, "kickstart deploy-agent"), 1, "{calls:?}");
+        assert!(
+            !calls.iter().any(|c| c.starts_with("bootstrap")),
+            "{calls:?}"
+        );
+
+        fs::write(&job, idle).unwrap();
+        fs::write(mac.root.join("state/refuse.org.hgl-ai.v3.deploy-agent"), "").unwrap();
+        let e = mac.run().unwrap_err().to_string();
+        assert!(e.contains("deploy-agent does not keep running"), "{e}");
+        assert_eq!(count(&mac.calls(), "kickstart deploy-agent"), 1);
     }
 }

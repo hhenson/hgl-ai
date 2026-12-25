@@ -38,7 +38,7 @@ fn location(cfg: &toml::Table) -> Option<&toml::Value> {
     cfg.get("deploy")?.get("manifests")
 }
 
-fn reader_settings(host: &Host, app: &str) -> Result<toml::Table> {
+pub(super) fn reader_settings(host: &Host, app: &str) -> Result<toml::Table> {
     let text = host
         .managed
         .read(&reader_file(host, app))?

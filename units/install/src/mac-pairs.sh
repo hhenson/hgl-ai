@@ -17,6 +17,7 @@ daemons=$library/LaunchDaemons
 rules=/private/etc/sudoers.d
 own=org.hgl-ai.v3
 boot=$daemons/$own.bridge-a.pair.plist
+guard=$daemons/$own.deploy-agent.plist
 tmp=
 
 # Each text that root keeps, by its name.
@@ -32,6 +33,11 @@ fail() {
     exit 1
 }
 
+no_acl() {
+    listing=$(ls -lde "$1") || fail "cannot read $1"
+    [ "$(printf '%s\n' "$listing" | wc -l)" -eq 1 ] || fail "$1 has an ACL"
+}
+
 protected_dir() {
     above=$1
     while [ -n "$above" ]; do
@@ -39,10 +45,16 @@ protected_dir() {
             fail "$above is no directory of root"
         bits=$(stat -f %Lp "$above")
         [ "$((0$bits & 022))" = 0 ] || fail "others can write to $above"
-        listing=$(ls -lde "$above")
-        [ "$(printf '%s\n' "$listing" | wc -l)" -eq 1 ] || fail "$above has an ACL"
+        no_acl "$above"
         above=${above%/*}
     done
+}
+
+# A file of root with this mode and no second name. Its directory is checked before.
+protected_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -f '%u %Lp %l' "$1")" = "0 $2 1" ] ||
+        fail "$1 is no file of root alone with mode $2"
+    no_acl "$1"
 }
 
 as_user() {
@@ -56,19 +68,19 @@ take() {
     [ "${sum%% *}" = "$3" ] || fail "$1 is not the reviewed file"
 }
 
-# Make this file of root from the standard input. One that is there must be the same.
+# Whether this text is there as this file, with this mode. Another file is an error.
+kept() {
+    if [ ! -e "$2" ] && [ ! -L "$2" ]; then return 1; fi
+    protected_file "$2" "$3"
+    text "$1" | cmp -s - "$2" || fail "another $2 is there"
+}
 keep() {
-    cat > "$tmp/text"
-    if [ -e "$1" ] || [ -L "$1" ]; then
-        [ -f "$1" ] && [ ! -L "$1" ] && cmp -s "$tmp/text" "$1" &&
-            [ "$(stat -f '%u %Lp %l' "$1")" = "0 $2 1" ] || fail "another $1 is there"
-    else
-        new=${1%/*}/.hgl-v3-new
-        rm -f "$new"
-        cp "$tmp/text" "$new"
-        chmod "$2" "$new"
-        mv "$new" "$1"
-    fi
+    if kept "$@"; then return 0; fi
+    fresh=${2%/*}/.hgl-v3-new
+    rm -f "$fresh"
+    text "$1" > "$fresh"
+    chmod "$3" "$fresh"
+    mv "$fresh" "$2"
 }
 
 # The directory of a unit appears whole. Later its program and journal are the helper's.
@@ -98,46 +110,102 @@ make_unit() {
         mv "$new" "$dir"
         echo "made $dir"
     fi
+    # Before a right to run it as root is given, and before root runs it here.
     protected_dir "$dir"
+    protected_dir "$dir/private"
+    protected_dir "$dir/bin"
+    protected_file "$dir/bin/$unit" 755
+    protected_file "$dir/hgl-ai-deploy" 755
     sum=$(shasum -a 256 < "$dir/hgl-ai-deploy")
     [ "${sum%% *}" = "$helper_sha" ] || fail "$dir has another helper"
-    for file in $files; do text "$unit/$file" | keep "$dir/$file" 644; done
+    for file in $files; do
+        kept "$unit/$file" "$dir/$file" 644 || fail "$dir/$file is gone"
+    done
 }
 
-# Whether launchd has this job. No answer is an error, and not a no.
-loaded() {
-    if info=$(launchctl print "system/$1" 2>/dev/null); then return 0; else status=$?; fi
+# What launchd has as job $1: `state` is absent, idle or running, that with its `pid`. The job
+# has to be of program $2, of this login, and loaded from one of the further files.
+look() {
+    label=$own.$1 program=$2 pid=
+    shift 2
+    if info=$(launchctl print "system/$label" 2>/dev/null); then
+        pid=$(printf '%s\n' "$info" | awk -v program="$program" -v user="$user" -v files="$*" '
+            $NF == "{" { depth++; next }
+            $1 == "}" { depth--; next }
+            depth != 1 || $2 != "=" { next }
+            seen[$1]++ { next }
+            $1 == "path" {
+                n = split(files, file, " ")
+                for (i = 1; i <= n; i++) if ($3 == file[i]) p = 1
+            }
+            $1 == "program" && $3 == program { e = 1 }
+            $1 == "username" && $3 == user { u = 1 }
+            $1 == "pid" && $3 + 0 > 0 { pid = $3 }
+            END { if (!(p && e && u)) exit 1; print pid }') ||
+            fail "$label is of another definition, program or login"
+        if [ -n "$pid" ]; then state=running; else state=idle; fi
+        return 0
+    else
+        status=$?
+    fi
+    # No answer is an error, and not a no.
     case "$status" in
-        3|113|125) return 1 ;;
-        *) fail "launchd does not say whether it has $1" ;;
+        3|113|125) state=absent ;;
+        *) fail "launchd does not say whether it has $label" ;;
     esac
 }
-running() {
-    loaded "$1" || return 1
-    printf '%s\n' "$info" | awk '$1 == "pid" && $3 + 0 > 0 { found = 1 } END { exit !found }'
+see() {
+    case "$1" in
+        bridge|deploy) look "$1" "${units%/*}/launch-$1" "$daemons/$own.$1.plist" ;;
+        bridge-a|bridge-b)
+            look "$1" "$units/bridge/bin/bridge" "$boot" "$units/bridge/${1#bridge-}.plist" ;;
+        deploy-agent) look "$1" "$units/deploy/hgl-ai-deploy" "$guard" ;;
+        *) exit 1 ;;
+    esac
 }
 
 # The job of the bootstrap ends its work and goes, before its successor is there at all. So
 # the two never run together, also after a restart of the host.
 retire() {
-    job=$own.$1
-    launchctl disable "system/$job"
+    launchctl disable "system/$own.$1"
     as_user /bin/rm -f "$home/queue-$1/ready"
-    if running "$job"; then
+    see "$1"
+    if [ "$state" = running ]; then
         echo "waiting for the end of $1. If this is cut off, run it again"
-        launchctl kill SIGTERM "system/$job" || :
-        while running "$job"; do sleep 1; done
+        launchctl kill SIGTERM "system/$own.$1" || :
+        while [ "$state" = running ]; do
+            sleep 1
+            see "$1"
+        done
     fi
-    if loaded "$job"; then launchctl bootout "system/$job" || :; fi
-    if loaded "$job"; then fail "launchd still has $job"; fi
+    if [ "$state" = idle ]; then
+        launchctl bootout "system/$own.$1" || :
+        see "$1"
+    fi
+    [ "$state" = absent ] || fail "launchd still has $own.$1"
 }
 
+# Load job $1 from $2, or start it once if it is there and idle. It has to keep its process.
 begin() {
-    if loaded "$1"; then return 0; fi
-    launchctl enable "system/$1"
-    # The reply can be lost after launchd has loaded the job.
-    launchctl bootstrap system "$2" || :
-    loaded "$1" || fail "launchd did not load $1"
+    launchctl enable "system/$own.$1"
+    see "$1"
+    # The reply can be lost after launchd has done it.
+    case "$state" in
+        absent) launchctl bootstrap system "$2" || : ;;
+        idle) launchctl kickstart "system/$own.$1" || : ;;
+    esac
+    same= count=0 tries=0
+    while [ "$count" -lt 3 ]; do
+        [ "$tries" -lt $((@VERIFY_SECONDS@ + 3)) ] || fail "$own.$1 does not keep running"
+        if [ "$tries" -gt 0 ]; then sleep 1; fi
+        tries=$((tries + 1))
+        see "$1"
+        case "$state" in
+            absent) fail "launchd did not load $own.$1" ;;
+            idle) same= count=0 ;;
+            *) if [ "$pid" = "$same" ]; then count=$((count + 1)); else same=$pid count=1; fi ;;
+        esac
+    done
 }
 
 proved() {
@@ -173,23 +241,34 @@ tmp=$(mktemp -d "$units/.tmp.XXXXXXXX")
 
 text rules > "$tmp/rules"
 visudo -cf "$tmp/rules" >/dev/null || fail 'sudo does not take the rules'
+if [ ! -e "$units/deploy" ]; then
+    # The guard below watches the lock that these settings name.
+    take "$home/services/deploy.toml" "$tmp/settings" @SETTINGS_SHA@
+fi
 make_unit bridge @BRIDGE_SHA@ @BRIDGE_RELEASE@ 'profile labels service-user manager_seconds a.plist b.plist'
 make_unit deploy @DEPLOY_SHA@ @DEPLOY_RELEASE@ 'profile'
-text rules | keep "$rules/hgl-v3-mac-units" 440
+keep rules "$rules/hgl-v3-mac-units" 440
+
+# All that can be refused is, before a job is touched. The helper reads its own journal.
+for unit in bridge deploy; do
+    said=$("$units/$unit/hgl-ai-deploy" status) || fail "the journal of $unit is not whole"
+    case "$said" in 'installed '*) ;; *) fail "a roll of $unit is under way" ;; esac
+done
+protected_file "$units/bridge/private/slot" 600
+slot=$(cat "$units/bridge/private/slot")
+case "$slot" in a|b) ;; *) fail 'a roll of the bridge is under way' ;; esac
+# From the first load on it is the helper's, and has the definition of the selected slot.
+kept "bridge/$slot.plist" "$boot" 644 || [ "$slot" = a ] || fail "$boot is gone"
+kept guard "$guard" 644 || :
+for job in bridge deploy bridge-a bridge-b deploy-agent; do see "$job"; done
 
 # Nothing rolls meanwhile.
 retire deploy
 retire bridge
-slot=$(cat "$units/bridge/private/slot")
-case "$slot" in a|b) ;; *) fail 'a roll of the bridge is under way' ;; esac
-# From here on it is the helper's, and has the definition of the selected slot.
-if [ ! -e "$boot" ]; then
-    [ "$slot" = a ] || fail "$boot is gone"
-    text bridge/a.plist | keep "$boot" 644
-fi
-begin "$own.bridge-$slot" "$boot"
+keep "bridge/$slot.plist" "$boot" 644
+begin "bridge-$slot" "$boot"
 proved bridge
-text guard | keep "$daemons/$own.deploy-agent.plist" 644
-begin "$own.deploy-agent" "$daemons/$own.deploy-agent.plist"
+keep guard "$guard" 644
+begin deploy-agent "$guard"
 proved deploy
 echo 'done. The jobs org.hgl-ai.v3.bridge and org.hgl-ai.v3.deploy of the bootstrap stay disabled'
