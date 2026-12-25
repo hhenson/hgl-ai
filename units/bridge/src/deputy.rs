@@ -729,10 +729,11 @@ pub(super) enum Died {
 /// not. `spoke` has the events of the turn that are out or still go, and `value`, the seat's
 /// document, the drafts among them.
 pub(super) fn died(value: &Value, turn: &Value, out: &TurnOut) -> Result<Option<Died>> {
-    let ended = out
-        .ending
-        .as_ref()
-        .is_some_and(|e| e["kind"] == "controller-ended");
+    let ended = turn.get(gather::ENDED_BY).is_some()
+        || out
+            .ending
+            .as_ref()
+            .is_some_and(|e| e["kind"] == "controller-ended");
     if turn["start"]["role"] != ROLE || out.outcome == "clean" || ended {
         return Ok(None);
     }
