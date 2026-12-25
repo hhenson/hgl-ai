@@ -2,15 +2,16 @@
 
 On Linux a cap starts only when the host can hold it (hgl-ai#3177; from v2's
 `crates/cap/src/admission.rs` of hgl-ai#3065, whose names it shares, so the caps of both
-count together). The sizes of all running caps, of every user, and its own are at most
-`total_gib`, and `MemAvailable` is at least `reserve_gib` plus `start_percent` of its size,
+count together). The sizes of all running caps, of every user, and its own, each counted at
+`count_percent`, are at most `total_gib`, and `MemAvailable` is at least `reserve_gib` plus `start_percent` of its size,
 rounded up to a byte.
 What other caps hold is never read. Else it waits, outside `--time`, and says for what in
 plain lines on stderr. `[cap]` of the host file, read again at each check:
 
 | Key | Default | |
 | --- | --- | --- |
-| `total_gib` | 400 | what all running caps may ask for together |
+| `total_gib` | 400 | what all running caps may hold together, |
+| `count_percent` | 40 | each counted at this part of its size, 1 to 100: 99 of 100 turns stay under 40% of their limit |
 | `reserve_gib` | 20 | what must be available when a cap starts, beside |
 | `start_percent` | 25 | this part of its size |
 | `block_for` | `"300s"` | how long a waiting cap keeps later ones from starting; `"0"` not at all |

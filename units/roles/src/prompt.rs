@@ -820,14 +820,23 @@ pub fn triage(j: &Job, limits: &Limits, commit: &str) -> String {
     s
 }
 
-/// The designer's read of a contract change (hgl-ai#2692).
+/// The designer's read of a change (hgl-ai#2692), with a text of its own for one that
+/// touches no contract (hgl-ai#5143).
 pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
+    let (what, items) = if scope.contract {
+        (
+            "contract change",
+            include_str!("../skills/read-contract.md"),
+        )
+    } else {
+        ("change", include_str!("../skills/read-change.md"))
+    };
     let mut s = String::new();
     owner_ways::told(j, &mut s);
     let _ = write!(
         s,
-        "You are seat `{}` (designer) on host `{}`, running {} with {} model `{}`.\nThe coordinator asks you to read the contract change {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
+        "You are seat `{}` (designer) on host `{}`, running {} with {} model `{}`.\nThe coordinator asks you to read the {what} {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
         j.serves(),
         b.host,
         b.runtime,
@@ -840,6 +849,7 @@ pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) ->
         r.head,
         scope.main
     );
+    s.push_str(items);
     s.push_str(include_str!("../skills/read.md"));
     let answer = json!({"kind":"contract-read","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});

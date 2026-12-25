@@ -873,6 +873,7 @@ fn shared_host(space: &str) -> hgl_ai_cap::admission::Host {
     let settings = Settings {
         total: 70 << 30,
         reserve: 0,
+        count_percent: 100,
         start_percent: 25,
         block_for: Duration::from_secs(300),
         recheck: Duration::from_secs(2),
