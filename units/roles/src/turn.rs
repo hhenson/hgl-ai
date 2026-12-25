@@ -1,7 +1,7 @@
 //! The lock, checkout, launch and completion of one task turn.
 use crate::pin::Want;
 use crate::{
-    Env, Git, TaskFile, TreeError, Trees, ask, check_head,
+    Env, Git, TaskFile, TreeError, Trees, ask, base, check_head,
     job::{Job, turn_id},
     launch::{self, Run},
     limits::{Limits, MERGE_MAIN},
@@ -983,6 +983,11 @@ async fn run_held(
         result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
         return Ok(result);
     }
+    // Only a read, so it waits for no leave, and an end meanwhile leaves no debt.
+    let base = base::start(env, j, control).await;
+    if control.ended().is_some() {
+        return Ok(ck.held_back(j, result, draft, &start, "", control));
+    }
     let next = Successor {
         turn: j.turn_id.clone(),
         start: start.clone(),
@@ -1019,7 +1024,7 @@ async fn run_held(
             ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
             let ready = Ask::of(&ck.trees, main.as_deref())?;
-            let prompt = prompt::build(prompt::Context {
+            let task = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
                 held: held.as_deref(),
@@ -1029,6 +1034,7 @@ async fn run_held(
                 limits: &limits,
                 relay: control.bridge.is_some(),
             });
+            let prompt = prompt::start(&base) + &task;
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };
         if let Err(e) = launched.await {
@@ -1080,6 +1086,7 @@ async fn run_held(
         previous.remove("refusal");
     }
     ck.keep_given(j, &run, control, &limits);
+    base.state(env, j, &mut result, &run);
     let mut events = handler.out.into_inner();
     if let Err(e) = ck.journal(|rec| ask::keep(j, &events, rec)) {
         tracing::warn!("a question for another issue will hold this task's Ready: {e}");
@@ -1299,6 +1306,8 @@ async fn review_turn(
         ))
         .await?;
     ensure!(control.ended().is_none(), "ended before the run");
+    let base = base::start(env, j, control).await;
+    ensure!(control.ended().is_none(), "ended before the run");
     let draft = record::Draft::new(j);
     let prepared = prepared::request(
         (&j.turn_id, j.binding.number),
@@ -1321,7 +1330,7 @@ async fn review_turn(
     };
     let limits = Limits::read(env);
     let relay = control.bridge.is_some();
-    let mut prompt = match review.kind {
+    let task = match review.kind {
         Kind::Review => {
             let given = prior.given.get(&j.session_name());
             prompt::review(j, review, &scope, given, &limits)
@@ -1329,6 +1338,7 @@ async fn review_turn(
         Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
         Kind::Read => prompt::read(j, review, &scope, &limits, relay),
     };
+    let mut prompt = prompt::start(&base) + &task;
     scope.append_diff(&ck.trees, review, &mut prompt)?;
     ck.forget_given(j)?;
     let mut run = Run::default();
@@ -1339,6 +1349,7 @@ async fn review_turn(
     }
     ck.keep_given(j, &run, control, &limits);
     let mut result = json!({"outcome":"clean","messages":[]});
+    base.state(env, j, &mut result, &run);
     let mut messages = handler.out.into_inner().messages;
     // An accepted draft is provisional until cap and the adaptor finish
     // successfully and the checkout is still the one reviewed.
