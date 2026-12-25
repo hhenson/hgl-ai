@@ -313,7 +313,7 @@ fn two_layers_in_one_repository_are_sorted_and_keyed_apart() {
         }
     });
     // Delivered out of layer order: reviewer, core, reviewer.
-    let req = batch(vec![
+    let mut req = batch(vec![
         note_of(
             115900,
             "note-rev-1",
@@ -330,6 +330,8 @@ fn two_layers_in_one_repository_are_sorted_and_keyed_apart() {
             json!({"layer":"role","role":"reviewer","lines":[{"line":"Rev line 2.","rests_on":"REV-2"}]}),
         ),
     ]);
+    // Do not pin the example's fake SHAs; read core and architect from wrapper's main.
+    req.as_object_mut().unwrap().remove("layers");
     let r = f.distilled(
         &req,
         |bridge| {
