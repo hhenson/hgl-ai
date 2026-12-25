@@ -1552,10 +1552,7 @@ echo both
     let custom_dir = root.join("custom");
     fs::create_dir(&custom_dir).unwrap();
     let custom_git = custom_dir.join("git");
-    let wrapper = format!(
-        "#!/bin/sh\nprintf 'custom:'\nexec '{}' \"$@\"\n",
-        real_git.display()
-    );
+    let wrapper = "#!/bin/sh\nprintf 'custom:'\nexec \"$REAL_GIT\" \"$@\"\n";
     fs::write(&custom_git, wrapper).unwrap();
     fs::set_permissions(&custom_git, fs::Permissions::from_mode(0o700)).unwrap();
     let custom_args = [
@@ -1580,6 +1577,7 @@ echo both
         let mut cmd = cap(&custom_args);
         cmd.current_dir(&root)
             .env("HOME", &session)
+            .env("REAL_GIT", &real_git)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GIT_CONFIG_GLOBAL")
             .env_remove("HGL_AI_HOST_FILE")
