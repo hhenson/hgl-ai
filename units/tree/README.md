@@ -171,6 +171,7 @@ on the host (hgl-ai#4780). An error that asking again may not end names the way.
 | `set-branch KEY BRANCH` | `hgl-ai bridge override tree set-branch KEY BRANCH --reason TEXT` |
 | a later `life` | close the issue and open it again |
 | `reopen KEY --reason TEXT` | on the host |
+| `override release KEY --at ID --reason TEXT` | on the host |
 
 `remove KEY --salvage` refuses a place with a user (`in-use`), one whose user's
 record cannot be read (`user-unknown`), one that is not there (`gone`, `no-place`), and one whose
@@ -207,10 +208,17 @@ what was saved is dealt with. A removed place's damaged mark is saved in
 `salvage/mark-<place>-*/`. The receipt of `remove --salvage` names it as `salvage`,
 or as `mark` where it belongs to a removal that was being finished.
 
-A tree's `user.json` that cannot be read may be that of a running build. No command
-clears it, nor the claim of a turn that its bridge has lost: if neither the bridge,
-the builder nor the tester of the host runs anything in the tree, move the file
-away on the host.
+`override release KEY --at ID --reason TEXT` ends a claim that stayed (hgl-ai#5042), such as
+that of a turn that its bridge has lost. First see that the turn, build or run has ended.
+`ID` is its id, as `list` shows it, or `unreadable` where `user.json` cannot be read, which
+may be the claim of a running build. Another claim than that stays. Only the claim goes. An
+unreadable one moves to `salvage/user-<tree>-*/`. The record, `released/<n>.json` in the
+place, is written first, and goes with the place.
+
+It is refused as `running` while a process has its working directory or an open file below
+the tree, and as `not-known` where tree cannot look: on Linux in a PID namespace of its own,
+on macOS without a whole answer of `lsof`. A process of another account, or one that hides
+its files from its own, is not seen.
 
 `remove SEAT REPO ISSUE` does the same for a tree that v2 made. A move that was cut
 short goes on to the same directory.

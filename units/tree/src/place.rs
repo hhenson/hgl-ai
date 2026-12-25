@@ -61,10 +61,12 @@ pub(crate) enum Actor {
         name: String,
     },
 }
-/// The way past a claim that no service will end. The bridge and the builder have no
-/// override for it yet (hgl-ai#4780).
-const RELEASE: &str = "if neither its bridge, its builder nor its tester runs anything in the \
-                       tree, move user.json out of that tree on the host";
+/// The way past a claim that no service will end (`release.rs`).
+fn release(key: &str, at: &str) -> String {
+    format!(
+        "`hgl-ai tree override release {key} --at {at} --reason TEXT` on the host ends the claim"
+    )
+}
 
 impl User {
     pub fn read(v: &Value) -> Result<Self> {
@@ -115,19 +117,42 @@ impl User {
     pub fn review(&self) -> bool {
         matches!(self, Self::Turn{seat:Actor::Worker{role,..},..} if role=="review"||role.starts_with("review-"))
     }
+    /// What `tree override release --at` names it by.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Turn { turn, .. } => turn,
+            Self::Build { build } => build,
+            Self::Run { run } => run,
+        }
+    }
+    pub fn named(&self) -> String {
+        let kind = match self {
+            Self::Turn { .. } => "turn",
+            Self::Build { .. } => "build",
+            Self::Run { .. } => "run",
+        };
+        format!("{kind} {}", self.id())
+    }
     pub fn busy(&self, key: &str) -> TreeError {
+        let release = release(key, self.id());
         let end = match self {
             Self::Turn { .. } => {
                 format!(
-                    "the end of the turn frees it, or the start of the bridge on its host. No command \
-                     does it by hand: {RELEASE}"
+                    "the end of the turn frees it, or the start of the bridge on its host. If the \
+                     turn has ended and the claim stays, {release}"
                 )
             }
             Self::Build { build } => {
-                format!("`hgl-ai build override end {build} --reason TEXT` ends it")
+                format!(
+                    "`hgl-ai build override end {build} --reason TEXT` ends it. If the build has \
+                     ended and the claim stays, {release}"
+                )
             }
             Self::Run { run } => {
-                format!("`hgl-ai test override end {run} --reason TEXT` ends it")
+                format!(
+                    "`hgl-ai test override end {run} --reason TEXT` ends it. If the run has ended \
+                     and the claim stays, {release}"
+                )
             }
         };
         TreeError::Refused("in-use", format!("{} has {key}: {end}", json!(self)))
@@ -277,6 +302,8 @@ impl Place {
                 ("build", true),
                 ("src", true),
                 (PUSHED_HEAD, false),
+                // Of a main tree, whose directory is the place.
+                (crate::release::RELEASED, true),
             ],
         )
         .map_err(|why| TreeError::Invalid(format!("{}: partial tree holds {why}", self.key)))?;
@@ -333,8 +360,11 @@ impl Place {
         }
         user_at(&self.dir).map_err(|e| {
             let key = &self.key;
-            let why =
-                format!("who uses {key} cannot be read ({e}). No command clears it: {RELEASE}");
+            let why = format!(
+                "who uses {key} cannot be read ({e}). If neither its bridge, its builder nor its \
+                 tester runs anything in the tree, {}",
+                release(key, "unreadable")
+            );
             TreeError::Refused("user-unknown", why)
         })
     }
