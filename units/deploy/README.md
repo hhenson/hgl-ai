@@ -41,7 +41,8 @@ pass for every platform in its landing. A package also needs a full
 release pass for each exact artifact it packs on that platform, including
 older versions. Deploy status keeps the last admission failure per unit
 in `stalled` while other units roll, and `ways` has the command that gets a unit past
-what holds it, where there is one. A unit whose order ended before the
+what holds it, where there is one. For a signed order that is the way to its version, also
+where the fleet wants another one. A unit whose order ended before the
 install, such as one whose builder is offline, is there too. It gets its next
 order after every other unit that can roll. A new build of it does not wait.
 

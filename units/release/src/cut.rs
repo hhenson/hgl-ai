@@ -8,7 +8,7 @@ use hgl_ai_kit::hub::is_head;
 
 use crate::{
     figures::Figures,
-    list::{Cut, Entry, How, List, Names, Scheme, Source},
+    list::{Cut, Entry, How, List, Names, Next, Scheme, Source},
     redact::line,
     run::{Change, Need, Run, Since},
     sources::{Forge, Github, Landing, Pin, Seen, Tagged, wrong, wrong_by},
@@ -454,6 +454,24 @@ pub async fn met(forge: &dyn Forge, github: &dyn Github, list: &List, need: &Nee
             Ok(seen.tags.contains(&needed.how.tag_of(&need.value)))
         }
     }
+}
+
+/// What has to land after a mend so that a new cut has it, in the words of a stop. `None`: the
+/// next cut is `main` as it is. By a version file it is where the version landed, so the same
+/// version gives the same cut again.
+pub fn moves(r: &Entry) -> Option<String> {
+    let files = r.how.files();
+    let file = files.first().filter(|_| r.how.next() == Next::File)?;
+    Some(match r.cut {
+        Cut::BeforeVersionLanding => format!(
+            ", and after it a landing that sets the next version in {file}, since the cut is just \
+             before that"
+        ),
+        Cut::Main | Cut::VersionLanding => format!(
+            ", with or before a landing that sets a new version in {file}, since the cut is where \
+             the version landed"
+        ),
+    })
 }
 
 /// The issue that asks an author for the version: title and body. Both are from the run and
