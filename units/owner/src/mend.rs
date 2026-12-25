@@ -139,7 +139,7 @@ pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Re
         for d in all.iter().filter(|d| d.message.as_ref() == Some(&id)) {
             let decided = places(hub, t, &|other| d.came_by(other), &|m| d.is_said_in(m)).await?;
             // Where that is in doubt, only the first message is surely from before it.
-            let decided = decided.map_or(Some(0), |all| all.into_iter().min());
+            let decided = decided.map_or(Some(0), |all| all.into_iter().map(|(n, _)| n).min());
             rests.push((d, decided));
         }
         let (others, again) = twins(t, &rests, &id, kept.as_ref(), place);

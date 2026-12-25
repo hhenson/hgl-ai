@@ -860,8 +860,8 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
 }
 
 /// Whether the message `m` of `t`, by the id that the decision `d` rests on, cannot be what it was made
-/// with, as the record was damaged: it was said after the decision, or its place or the decision's own
-/// message is in doubt.
+/// with, as the record was damaged: it was said after the decision, its place or the decision's own
+/// message is in doubt, or the decision was first told with another.
 async fn unfit(hub: &dyn Hub, t: &Thread, m: &model::Message, d: &Decision) -> Result<bool> {
     if m.at > d.at {
         return Ok(true);
@@ -870,32 +870,51 @@ async fn unfit(hub: &dyn Hub, t: &Thread, m: &model::Message, d: &Decision) -> R
     // Of one second, the places tell.
     let said = places(hub, t, &|other| other == id, &|_| true).await?;
     let decided = places(hub, t, &|other| d.came_by(other), &|m| d.is_said_in(m)).await?;
-    Ok(match (said.as_deref(), decided.as_deref()) {
-        // Any other has lost its own.
-        (Some([_]), Some([])) => {
-            d.id != answer_decision(&t.id) && !gate::has_decided(hub, &t.id, &d.id).await?
-        }
-        (Some([said]), Some([decided])) => said > decided,
-        _ => true,
-    })
+    let request = match (said.as_deref(), decided.as_deref()) {
+        // An import makes it of the answer, and names the message of that time.
+        (Some([_]), Some([])) if d.id == answer_decision(&t.id) => return Ok(m.at != d.at),
+        // The deputy's came by no message. Any other has lost its own.
+        (Some([_]), Some([])) => match gate::act_of(hub, &t.id, d).await? {
+            Some(act) => act,
+            None => return Ok(true),
+        },
+        (Some([(said, _)]), Some([(decided, own)])) if said <= decided => own.clone(),
+        _ => return Ok(true),
+    };
+    let told = match hub.fetch(&derived("event", &request)).await {
+        Ok(told) => told.filter(|told| told.env.kind == DECIDED),
+        Err(e @ HubError::Unreachable { .. }) => return Err(e.into()),
+        Err(_) => None,
+    };
+    // The hub drops an event in time. An imported decision has none, nor has an answer's.
+    Ok(told.is_some_and(|told| {
+        let first = &told.body["message"];
+        let text = first["text"].as_str().unwrap_or_default();
+        let same = match text.strip_suffix(model::CLIPPED) {
+            Some(start) => m.body.starts_with(start),
+            None => m.body == text,
+        };
+        first["id"] != *id || first["at"] != *m.at || !same
+    }))
 }
 
-/// The numbers in `t` of the messages whose id `is` the one: in the record, and where the record has
-/// dropped one. `None` where one is in doubt: it is not `fit` to be that message, or it is kept beside the
-/// record with no number of a dropped one, and is not the whole one of the record's either.
+/// The numbers in `t` of the messages whose id `is` the one, each with that id: in the record, and
+/// where the record has dropped one. `None` where one is in doubt: it is not `fit` to be that message,
+/// or it is kept beside the record with no number of a dropped one, and is not the whole one of the
+/// record's either.
 pub(crate) async fn places(
     hub: &dyn Hub,
     t: &Thread,
     is: &(dyn Fn(&str) -> bool + Send + Sync),
     fit: &(dyn Fn(&model::Message) -> bool + Send + Sync),
-) -> Result<Option<Vec<u64>>> {
+) -> Result<Option<Vec<(u64, String)>>> {
     let mut all = Vec::new();
     for (n, m) in (t.older..).zip(&t.messages) {
-        if m.id.as_deref().is_some_and(is) {
+        if let Some(id) = m.id.as_ref().filter(|id| is(id)) {
             if !fit(m) {
                 return Ok(None);
             }
-            all.push(n);
+            all.push((n, id.clone()));
         }
     }
     if t.older == 0 {
@@ -919,7 +938,7 @@ pub(crate) async fn places(
             return Ok(None);
         }
         match n.filter(|n| *n < t.older) {
-            Some(n) => all.push(n),
+            Some(n) => all.push((n, id.to_owned())),
             None => {
                 let mut there = t.messages.iter().filter(|m| m.id.as_deref() == Some(id));
                 if !there.any(|m| m.is_of(&message)) {

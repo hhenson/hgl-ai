@@ -158,12 +158,24 @@ pub(crate) fn act_id(thread: &str, proposal: &str) -> String {
     derived("act", &format!("{thread}.{proposal}"))
 }
 
-/// Whether the decision `id` is one that the deputy proposed in `thread`: it came by no message.
-pub(crate) async fn has_decided(hub: &dyn Hub, thread: &str, id: &str) -> Result<bool> {
+/// The id of the act by which the deputy made the decision `d` of `thread`; `None` where it proposed
+/// none such, or one that rests on another message.
+pub(crate) async fn act_of(hub: &dyn Hub, thread: &str, d: &Decision) -> Result<Option<String>> {
     let of = format!("{PROPOSED}{thread}.");
-    let names = hub.doc_keys(&of).await?;
-    let mut all = names.iter().filter_map(|name| name.strip_prefix(&of));
-    Ok(all.any(|proposal| decision_id(&act_id(thread, proposal)) == id))
+    for name in hub.doc_keys(&of).await? {
+        let act = act_id(thread, name.strip_prefix(&of).unwrap_or_default());
+        if decision_id(&act) != d.id {
+            continue;
+        }
+        let s = match read::<Proposed>(hub, &name).await {
+            Err(Error::Hub(HubError::Invalid(_))) => None,
+            s => s?,
+        };
+        let same =
+            |s: &Proposed| s.proposal.act == Act::Decision && s.proposal.message == d.message;
+        return Ok(s.is_some_and(|s| same(&s)).then_some(act));
+    }
+    Ok(None)
 }
 
 /// Whether `request` is one that this unit sent for a proposal of `thread`.

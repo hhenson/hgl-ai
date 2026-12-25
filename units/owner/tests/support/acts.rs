@@ -224,6 +224,37 @@ async fn a_struck_decision_is_undone() {
     );
 }
 
+/// The record names other words for the deputy's decision than its proposal did. It is not told with
+/// them, also where the hub no longer has the event that first told it.
+#[tokio::test]
+async fn a_decision_is_told_with_the_words_of_its_proposal_alone() {
+    for gone in [false, true] {
+        let mut gate = Gate::new().await;
+        let tap = json!({ "asked": "tap", "alone": "tap" });
+        gate.fleet.table(json!({ "decision": tap })).await;
+        gate.proposes(decision("p-1", "r-1")).await;
+        gate.accepts("t-1", "p-1").await;
+        gate.row("decision", [1, 1, 0, 0, 0]).await;
+        gate.fleet.said("r-3", say(&gate.thread, "Other.")).await;
+        let hub = gate.fleet.owner();
+        let name = format!("doc.owner.thread.{}", gate.thread);
+        let doc = hub.doc_get(&name).await.unwrap().unwrap();
+        let mut t = doc.value;
+        t["decisions"][0]["message"] = json!("r-3");
+        let id = t["decisions"][0]["id"].as_str().unwrap().to_owned();
+        hub.doc_update(&name, t, doc.revision).await.unwrap();
+        if gone {
+            let first = gate.fleet.decided().remove(0).0;
+            let first = hub.fetch(first["id"].as_str().unwrap()).await.unwrap();
+            gate.fleet.bus.remove(&first.unwrap().place);
+        }
+        gate.fleet.decides("r-2", strike(&gate.thread, &id)).await;
+        let told = gate.fleet.decided().pop().unwrap().1;
+        assert_eq!(told["what"], "struck");
+        assert!(told["message"].is_null(), "{gone}: {told}");
+    }
+}
+
 /// Within one second too.
 #[tokio::test]
 async fn a_priority_that_is_taken_off_again_is_undone() {

@@ -1192,14 +1192,48 @@ async fn a_decision_is_not_told_with_later_words() {
                 fleet.owner().doc_create(&name, whole).await.unwrap();
             }
         }
+        // The hub drops the event that first told it, in time.
+        let first = fleet.decided().remove(0).0;
+        let first = fleet.owner().fetch(first["id"].as_str().unwrap()).await;
+        fleet.bus.remove(&first.unwrap().unwrap().place);
         let line = json!({ "line": "Do it now." });
         fleet.decides("r-5", correct(Q, &decision, line)).await;
         fleet.decides("r-6", strike(Q, &decision)).await;
-        let told = fleet.decided().split_off(1);
+        let told = fleet.decided();
         let what: Vec<_> = told.iter().map(|(_, told)| &told["what"]).collect();
         assert_eq!(what, ["corrected", "struck"], "{case}");
         for (_, told) in &told {
             assert!(told["message"].is_null(), "{case}: {told}");
+        }
+    }
+}
+
+/// While the hub has the event that first told a decision, it is told again only with the same words:
+/// neither with those of another message from before it, nor with changed ones.
+#[tokio::test]
+async fn a_decision_is_told_again_with_the_same_words() {
+    for case in ["whole", "another message", "other words"] {
+        let fleet = Fleet::new().await;
+        let mut up = fleet.start().await;
+        fleet.question(&mut up).await;
+        fleet.said("r-1", say(Q, "First.")).await;
+        fleet.said("r-3", say(Q, "Other.")).await;
+        let mut rests = decide(Q, "Do it.");
+        rests["message"] = json!("r-1");
+        let decision = fleet.decides("r-2", rests).await;
+        let mut t = fleet.thread(Q).await;
+        match case {
+            "another message" => t["decisions"][0]["message"] = json!("r-3"),
+            "other words" => t["messages"][0]["body"] = json!("Never."),
+            _ => {}
+        }
+        fleet.breaks(&format!("doc.owner.thread.{Q}"), t).await;
+        fleet.decides("r-4", strike(Q, &decision)).await;
+        let told = fleet.decided().pop().unwrap().1;
+        assert_eq!(told["what"], "struck");
+        match case {
+            "whole" => assert_eq!(told["message"]["text"], "First."),
+            _ => assert!(told["message"].is_null(), "{case}: {told}"),
         }
     }
 }
