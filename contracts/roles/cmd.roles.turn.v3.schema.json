@@ -726,13 +726,62 @@
                   "text"
                 ]
               }
+            },
+            "since": {
+              "type": "object",
+              "properties": {
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "The revision of doc.rules whose lines the session was given last (doc.bridge.seat, the binding's `ways`). Absent: it was given none."
+                },
+                "changed": {
+                  "type": "array",
+                  "items": {
+                    "description": "The `id` of a line in `lines`.",
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$"
+                  },
+                  "description": "The lines that are new to the session or reworded. Empty: none is."
+                },
+                "gone": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "description": "The row of `ways` in doc.rules that the line was from.",
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$"
+                      },
+                      "text": {
+                        "description": "The line as the session was given it last.",
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "text"
+                    ]
+                  },
+                  "description": "The lines that the session was given and that hold no more: taken back, or no longer for this role. Empty: none is."
+                }
+              },
+              "required": [
+                "changed",
+                "gone"
+              ],
+              "description": "Added (hgl-ai#5065): what changed since the session was given its lines. Only for a session that goes on, and only where its lines changed; `lines` is whole all the same. A new session has none."
             }
           },
           "required": [
             "revision",
             "lines"
           ],
-          "description": "Added (hgl-ai#3983): the owner's ways of working that are for the role of this turn, or for all, whole. A running session gets a change with its next turn. Absent: there is none."
+          "description": "Added (hgl-ai#3983): the owner's ways of working that are for the role of this turn, or for all, whole. A running session gets a change with its next turn, and `since` says what changed. After the last line is taken back, `lines` is empty in one request, with `since`. Absent: there is none."
         }
       },
       "required": [

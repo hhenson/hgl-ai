@@ -51,6 +51,9 @@ a search of the threads, which changes nothing.
   way. What the table of powers let through at once has the same card, marked as the deputy's. The
   record does not say when an act began: "since" is there only for a tap in this tab, else the
   card has the time of the proposal. A signed-in reader decides on the card (below).
+  The same card stands in its thread (hgl-ai#4580), after the messages up to its time, and stays there
+  when it is older than a day. One from a time whose messages are not read yet comes with them. The
+  card of a way of working shows the line as "How you work" does.
 - **Threads**, `#threads`: every question and conversation, and what happened beside them (below).
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
@@ -541,12 +544,18 @@ From units: `schema.rs` from state; `build.rs`, `way.rs` and the shape of
 `settings.rs` from the notifier.
 
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
-on a live hub and the page's own tests, which need `node`.
+on a live hub and the page's own tests, which need `node`. The program takes no users from a
+host file below a directory that others can write, as a builder's work directory is (mode 775),
+and a step can write nowhere else. So the sign-in tests run `src/program.rs` in a process of
+the test program, which judges the test's own directory alone. The shipped program cannot be
+told to: one test runs it below such a directory, and it refuses the file. On a host whose sign-in
+is off for that reason, `hgl-ai console passkeys` names the directory in full, which the health
+check masks below a home.
 
 How the page moves, the chat, and the list of threads are tested in a real Chrome, also by hand:
 `node --test tests/smooth.test.mjs tests/talk.test.mjs tests/threads.test.mjs`. With `HGL_AI_TEST_PICTURES=DIR` they
 write pictures there, light, dark and on a phone, with invented text: the first of "How you
-work" and "The deputy", the second of the chat, the third of the list and of a thread.
+work" and "The deputy", the second of the chat and the cards in it, the third of the list and of a thread.
 It takes the first Chrome on `PATH` that it may open, or `HGL_AI_TEST_BROWSER`. A host without
 one leaves these tests out and says so. A step of the browser that does not end is stopped
 after a minute and named. **v3's tester does not run them** (hgl-ai#4314): cap's

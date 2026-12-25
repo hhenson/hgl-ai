@@ -47,8 +47,8 @@ the command line.
    `receiver` has a key and a bucket but is no service.
 2. On macOS use the verified homes and dormant launch jobs from #2663. In
    the seat home supply only that host's private 0600 bridge credential. The
-   Mac has no operator key. Remote deploy agents are deferred until each
-   agent has a separately revocable issuance. Builder and tester have a home
+   Mac has no operator key. A deploy agent is optional there and has a key of
+   its own, see "The deploy agent of a Mac". Builder and tester have a home
    of their own, see "The build home of a Mac".
 3. Feed `install stage` a separate TOML table. Set `machine` to the result of
    `uname -n`, `user` to the service login, `host` to the assigned hub label
@@ -157,8 +157,8 @@ the command line.
    and restart the role afterwards. Until then repeating the service's
    program leaves it unchanged, and the agent's is refused. If
    `manifests` was set by hand, stage the versions together with the
-   program and without that setting. The deploy agent on macOS remains
-   refused (#2777).
+   program and without that setting. On a Mac the same holds for
+   `program."deploy-agent.<host>"`, the one part of deploy there.
 
    The command tree is `.local/bin/v3` under the role home, inside cap's
    existing read grant. Only commands, manifests and reviewed skills go
@@ -263,7 +263,7 @@ directories of both is refused, and so is a host file of the other role.
 
 | | Seat home | Build home |
 | --- | --- | --- |
-| Services | `bridge.<host>` | `builder.<host>`, `tester.<host>` |
+| Services | `bridge.<host>`, `deploy-agent.<host>` | `builder.<host>`, `tester.<host>` |
 | Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
 | Refused | builder, tester, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `[load]`, `tree.shared_places` |
 
@@ -320,6 +320,93 @@ warning is right after staging: the job is dormant and its queue is empty. Leave
 it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
 worker that runs also reports on its own settings. Its health on the hub is
 asked on the hub's host, where the operator's key is.
+
+## The deploy agent of a Mac
+
+The seat home takes the agent of its own host, never the service, a signer or another host's
+key (#2777). Nothing here starts it.
+
+1. On the hub's host name the Mac in `deploy_agents`, see "Host changes". Put its
+   `deploy-agent.<host>.cred` in the seat home's `credentials/`, 0600, unchanged: stage
+   refuses a key that was issued for another part of deploy.
+2. As the seat login stage `[program."deploy-agent.<host>"]` with the archived manifests of its
+   units. The entry point is the bootstrap's, `bin/deploy` without arguments, and it runs
+   `deploy agent`. Stage refuses the agent while `queue-deploy` holds a request, and the
+   bridge while `queue-bridge` does, since launchd would start it. In `[….settings.agent]` `lock` is under this home,
+   `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has these two and no other, with `UNITS`
+   the directory `units` beside the home:
+
+   | Unit | `helper` | `stage` | `binary` | `service` |
+   | --- | --- | --- | --- | --- |
+   | `bridge` | `UNITS/bridge/hgl-ai-deploy` | `UNITS/bridge/stage` | `UNITS/bridge/bin/bridge` | `true` |
+   | `deploy` | `UNITS/deploy/hgl-ai-deploy` | `UNITS/deploy/stage` | `UNITS/deploy/bin/deploy` | `false` |
+
+3. Stage the bridge too, if it is not. Then print root's step as the seat login, with
+   `install mac-pairs < FILE`. It changes nothing and needs no right:
+
+   ```toml
+   git_dir = "/opt/git/bin"            # as in the bootstrap's profile
+   bridge = "COMMIT.BUILD"             # the releases that are staged now
+   deploy = "COMMIT.BUILD"
+   bridge_exit_seconds = 86400         # the default: how long the bridge may end its work
+   agent_exit_seconds = 300            # the default, for the agent
+   manager_seconds = 540               # the default, for one step of the bridge's helper
+   verify_seconds = 60                 # the default: how often root looks whether a job runs and is `ready to roll`
+
+   [helper]                            # the reviewed hgl-ai-deploy-mac, readable to this login
+   path = "/reviewed/hgl-ai-deploy-mac"
+   sha256 = "..."
+
+   [reboot]                            # the same for hgl-ai-reboot-mac
+   path = "/reviewed/hgl-ai-reboot-mac"
+   sha256 = "..."
+   ```
+
+4. **Once, by the operator:** review the script and run it as root, without arguments. It is
+   the only protected step. It takes the staged programs and the two helpers by their SHA-256 and
+   makes, with the texts that it shows, what units/deploy lists in "The helper of a Mac":
+   `UNITS/bridge` and `UNITS/deploy`, the sudo rules of the seat login's UID for exactly the
+   helper's command lines (`hgl-v3-mac-units`), the bridge's pair and the agent's guard.
+
+   For a planned restart (units/deploy, "The reboot helper of a Mac") it also puts
+   `hgl-ai-reboot-mac` at `UNITS/deploy/hgl-ai-reboot`, root's and 0755, and adds one line to
+   these rules, with `UID` the number of the seat login:
+
+   ```
+   #UID ALL=(root) NOPASSWD: NOSETENV: UNITS/deploy/hgl-ai-reboot reboot
+   ```
+
+The script disables the bootstrap's jobs `org.hgl-ai.v3.deploy` and `org.hgl-ai.v3.bridge`,
+empties their queues, asks them to stop, waits for their end however long the bridge works, and unloads
+them. Only then does it load `org.hgl-ai.v3.bridge-a` and `org.hgl-ai.v3.deploy-agent`, or starts
+one that is there and idle, and sees that each keeps its process. So no two of them run together, and there is a moment without a bridge. Cut off, also by a
+restart of the host, the Mac may be without a bridge or an agent until the script runs
+again. It then goes on, and changes nothing that a roll has changed since. Before any job is
+touched it refuses another program, login or setting than when it was printed, a file or
+directory that is not root's alone, an earlier file of another content, a stage, roll or `abandon`
+under way, a job of another definition under one of these names, and a bridge in the other slot,
+which may still have work: run it again once that has ended. If the agent's settings were staged
+again before the guard was there, print the script again.
+
+Afterwards deploy alone replaces the two programs, and stage refuses to. The agent's settings may
+change by a stage with `replace = true`, but not its `lock` or the places of its units. The bootstrap's `verify`
+no longer fits these two jobs. There is no automatic way back: root unloads the new jobs,
+removes their files in `LaunchDaemons`, the sudo rules and `UNITS`, and enables and loads the
+old jobs.
+
+A later stage may name another `reboot`, but sudo then refuses it and a planned restart fails.
+The proof of an automatic roll is #2636. The script has
+run on no Mac yet: its test plays launchd, sudo and root.
+
+From v2 at `75a88c90`:
+
+| v2 | Here |
+| --- | --- |
+| `Registry::issue`, `write_cred`, `remove`, `revoke` (`crates/install/src/users/registry.rs`) | The order: the key's file before the hub's, a retry keeps it, and it goes after the refusal. No registry file: the hub's configuration and the key's first line are the record. |
+| `finish_revocations` (`server.rs`) | `revoking-<host>` and its end in `src/plan.rs` |
+| `registry_issue_rotate_remove` (`users.rs`) | Issue, retry and removal in `src/tests/reload.rs`. Rotation is omitted: remove, then name it again. |
+| `write_plist_function` (`client/macos.rs`), `pair_config` (`client/macos-install.sh`) | The definitions and the unit directories, in `src/mac_pairs.rs` and `src/mac-pairs.sh` |
+| `macos-test.sh` | Its order of old and new jobs, retry and refusals, as fixtures in `src/mac_pairs.rs`. Its cases of v2's own services are omitted. |
 
 ## First start beside v2
 
@@ -1180,7 +1267,8 @@ added:
 | `memory_mib` or `file_mib` larger | By a reload |
 | `reply_age_seconds` | At once |
 | A right goes | Refused, and named. Only `install rights` knows which versions still use it |
-| A key, a unit or a host goes | Refused, and named |
+| The key of a remote deploy agent goes, by `remove_deploy_agents` | By a reload |
+| Any other key, a unit or a host goes | Refused, and named |
 | `memory_mib` or `file_mib` smaller, or another setting of the server | Refused, and named |
 | Another version of the NATS server | Refused. Stop the services, then the hub, then run apply |
 | Another address, port, home, user, machine or host | Refused, also with the services stopped: that is another hub |
@@ -1415,7 +1503,8 @@ pair`, which also takes its own two, the last ones, from there. Doctor shows the
 | `unready_seconds` | 3600 | How long a slot that did not get ready may take to end its work. Then `install pair` kills it. |
 
 Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and
-the agent's `reboot` helper, which nothing here supplies.
+the agent's `reboot` helper. On a Mac root's step places it, see "The deploy agent of a Mac"; on
+Linux nothing here supplies it.
 
 ## Host changes
 
@@ -1435,6 +1524,21 @@ effects and replies for the pending removals. Only then run
 `install recover-removal --quiesced --effects-settled` with the same profile.
 It requires a matching journal and the revoked generation already running.
 It can discard the reconciled deliveries without restoring the old grant.
+
+`deploy_agents` lists those of `other_hosts` whose deploy agent gets a key (#2777). A bridge
+alone brings none, and the hub's own host has its agent already. Apply writes
+`nats/credentials/deploy-agent.<host>.cred`: the identity `deploy` with its rights as in
+`contracts/deploy/hub.toml`, and a key pair of its own. Copy this file, and no other, to the
+host as "The deploy agent of a Mac" says. The hub's file stays, so a repeated apply gives
+the same key.
+
+To revoke one, move the host from `deploy_agents` to `remove_deploy_agents` and run apply. It
+is a reload: every service and every other key stays, the host's bridge too. A key that is
+only left out is refused. `nats/revoking-<host>` records the removal until the hub has
+refused the key and its file is gone. If apply is interrupted, repeat it with the same
+profile: until then every other one is refused. Afterwards `remove_deploy_agents` may go. A
+host in `remove_hosts` whose agent has a key also belongs in `remove_deploy_agents`.
+A host that is named again later gets a new key.
 
 Singleton wildcard durables can cause JetStream 10100 even after a stop.
 Doctor checks each staged singleton independently. A persistent worker

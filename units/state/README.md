@@ -46,7 +46,13 @@ When a build, a test run or a landing's gate was not run, the task's
 coordinator's `not-run` decision, whose `trigger` is the EVT place of the
 report. It stays as long as the wait that the report began. Until that
 decision comes, the report's own reason is shown. `status REPO#N` shows the
-decision's reason in its line.
+decision's reason in its line. The line of an `escalate`, `block` or `park` has
+its reason too (hgl-ai#5125).
+
+A control seat's turn whose `can_write` is false, such as the controller's on an
+escalation, is not work on the task: the task keeps its state, `waits` and
+reason until something else changes them. A wait for that turn itself, such as a
+sign-off, stands until the turn ends or its verdict comes (hgl-ai#5125).
 
 While the bridge calls a seat `waiting`, an ask of it for a build or a test run
 has no answer, and an `assign` for that seat waits. `waits.detail` then says `an

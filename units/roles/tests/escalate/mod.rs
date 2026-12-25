@@ -44,7 +44,7 @@ exec run/program "$@"
     }
 
     /// The request as the bridge writes it for the contract's example `name`.
-    fn escalation(&self, name: &str) -> Value {
+    pub fn escalation(&self, name: &str) -> Value {
         let note = contract(&format!("roles/note.escalate.v1.examples/ok/{name}.json"));
         let issue = note["env"]["about"]["issue"].clone();
         let topic = json!({"kind":"topic","name":"controller","repo":"demo","issue":issue});

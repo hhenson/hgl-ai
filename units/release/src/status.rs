@@ -9,7 +9,8 @@ use hgl_ai_kit::{
     Answer, Draft, Hub, HubError, Reply,
     clock::whole_second_up,
     command::{Done, WithValue},
-    way::{Check, Level},
+    hub::is_id,
+    way::{Check, Level, SKIP},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ use crate::{
     run::{self, Doc, Need, ProofState, Run, State, Step, StepState},
     sync::CHECK,
     waits::Waits,
+    way::typed,
 };
 
 /// What keeps a run from going on.
@@ -87,6 +89,11 @@ pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error) -> Stall {
          anew. A number that it says was abandoned and that cannot be read is not kept."
     );
     Stall::new("run", reason, Some(run::way_past(repo, value)))
+}
+
+/// That the settings do not name the repository.
+pub fn unnamed(repo: &str) -> String {
+    format!("`serves` of [release.prepare] does not name {repo}")
 }
 
 /// Every stop of a run: the one that it recorded, then what it waits for. A run that is
@@ -258,10 +265,35 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
     let steps = ["version", "needs", "proof", "reviews", "blockers"];
     let later = |step: &Step| !steps.contains(&step.name.as_str());
     if out.is_empty() && steps.iter().all(|step| run.done(step)) && !run.steps.iter().any(later) {
-        // Until the unit rehearses and publishes, a run comes no further.
-        let what = "Every check holds, and this version of the unit does not publish yet \
-                    (hgl-ai#4353 to hgl-ai#4356). Release it by the owner's own command \
-                    (hgl-ai#4340). The command then ends the run.";
+        // Until the unit rehearses and publishes, a run comes no further. Only the reviews are
+        // looked at again before hgl-ai#4354. The look that found the last of the three done
+        // looked at all three.
+        let looked = ["proof", "reviews", "blockers"].iter();
+        let looked = looked
+            .filter_map(|step| run.step(step)?.at.as_deref())
+            .max();
+        let repo = &run.repo;
+        // As `proof::by_status` and `is_p1` of the look have them.
+        let names = run.proofs.iter().filter_map(|p| p.status.as_ref());
+        let names: Vec<_> = names.map(|name| format!("`{name}`")).collect();
+        let statuses = match (&run.commit, names.is_empty()) {
+            (Some(cut), false) => format!(
+                " Each of these commit statuses of {} is `success`, set by a login that \
+                 `status_by` of [release.prepare] names: {}.",
+                short(cut),
+                names.join(", ")
+            ),
+            _ => String::new(),
+        };
+        let what = format!(
+            "Every check held at {}, and the unit has not looked at the proofs and the blockers \
+             since. This version does not publish yet (hgl-ai#4353 to hgl-ai#4356). First see \
+             that they hold now. No build or test run of the proofs was replaced or has failed \
+             since.{statuses} No open issue of {repo} has the label `release-blocker`, or the \
+             label `bug` and a title that starts with `[P1]`, or with `P1` and no letter or \
+             digit right after it. Then release it by the owner's own command (hgl-ai#4340). The command here then ends the run.",
+            looked.unwrap_or("a time that is not known"),
+        );
         let command = format!("hgl-ai release withdraw {}", run.repo);
         let alert = Alert::Other {
             cause: "not_served".into(),
@@ -413,6 +445,40 @@ fn started(repo: &str, open: bool, synced: &Synced) -> Vec<Stall> {
     checks.filter_map(of).collect()
 }
 
+/// Whether the service says that the settings do not name a repository with a run.
+fn is_idle(repo: &str, synced: &Synced) -> bool {
+    let mut checks = synced.iter().flatten();
+    checks.any(|c| c.level != Level::Ok && c.name.strip_prefix(IDLE) == Some(repo))
+}
+
+/// A message that the service cannot get past, which holds every later one.
+#[derive(Debug, Serialize)]
+struct Stuck {
+    /// Absent: `reason` is all that the service said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    reason: String,
+    command: String,
+}
+
+/// By the kit's check `messages`, whose `detail` alone has the id: "cannot get past ID: WHY".
+fn stuck(synced: &Synced) -> Option<Stuck> {
+    let mut checks = synced.iter().flatten();
+    let check = checks.find(|c| c.name == "messages" && c.level != Level::Ok)?;
+    let said = check.detail.strip_prefix("cannot get past ");
+    let said = said.and_then(|said| said.split_once(": "));
+    let (message, reason) = match said.filter(|(id, _)| is_id(id)) {
+        Some((id, why)) => (Some(id.to_owned()), why),
+        None => (None, check.detail.as_str()),
+    };
+    let id = message.as_deref().map_or("MESSAGE".into(), typed);
+    Some(Stuck {
+        command: format!("hgl-ai release override {SKIP} {id} --reason REASON"),
+        reason: line(reason),
+        message,
+    })
+}
+
 /// Every repository of the list, in its order, first those that are released, then any
 /// other that has a run. A run that cannot be read is named with the others shown, and the
 /// command fails.
@@ -439,7 +505,7 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
         let released = list.release(&repo).is_some();
         let listed = released || list.synced(&repo).is_some();
         let mut row = json!({ "repo": repo, "listed": listed, "run": Value::Null, "stops": [] });
-        let mut open = false;
+        let (mut open, mut unread_idle) = (false, false);
         write!(text, "{}: ", line(&repo)).unwrap();
         if !listed {
             text.push_str("(not in the release list) ");
@@ -473,14 +539,23 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
                 value, run: Err(e), ..
             }) => {
                 writeln!(text, "the run cannot be read: {e:#}").unwrap();
-                let stops = [unread_run(&repo, &value, &e)];
+                let mut stall = unread_run(&repo, &value, &e);
+                // One stop, by the document as it is now.
+                unread_idle = is_idle(&repo, synced);
+                if unread_idle {
+                    write!(stall.reason, " {} either.", unnamed(&repo)).unwrap();
+                }
+                let stops = [stall];
                 text.push_str(&render(&stops));
                 row["stops"] = json!(stops);
                 row["error"] = json!(format!("{e:#}"));
                 unread.push(repo.clone());
             }
         }
-        let stops = started(&repo, open, synced);
+        let mut stops = started(&repo, open, synced);
+        if unread_idle {
+            stops.retain(|stop| stop.step != "run");
+        }
         text.push_str(&render(&stops));
         let shown = row["stops"].as_array_mut().expect("an array");
         shown.extend(stops.iter().map(|stop| json!(stop)));
@@ -497,6 +572,17 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
         rows.push(row);
     }
     let mut value = json!({ "releases": rows });
+    if let Some(stuck) = stuck(synced) {
+        let id = stuck.message.as_deref().unwrap_or("a message");
+        let (reason, command) = (&stuck.reason, &stuck.command);
+        writeln!(
+            text,
+            "The service cannot get past {id}, which holds every later message: {reason}"
+        )
+        .unwrap();
+        writeln!(text, "    {command}").unwrap();
+        value["stuck"] = json!(stuck);
+    }
     if let Err(why) = synced {
         writeln!(text, "How the sync stands is not known: {why}").unwrap();
         value["sync_unknown"] = json!(why);

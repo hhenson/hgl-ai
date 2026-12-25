@@ -382,7 +382,7 @@ fn hgraph_windows_wheel_enters_the_msvc_environment() {
 #[test]
 fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
     use hgl_ai_builder::build::Platform;
-    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    use std::{fs, process::Command};
 
     let recipe = Recipe::parse(include_str!("fixtures/recipes/hgl-compiler.toml")).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -394,12 +394,10 @@ fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
     fs::write(root.join("hgraph-sdk-stub/hgl-sdk.txt"), "").unwrap();
     fs::create_dir(root.join("bin")).unwrap();
     let cargo = root.join("bin/cargo");
-    fs::write(
+    program::executable(
         &cargo,
         "#!/bin/sh\nprintf '%s' \"$OUTPUT\"\nexit \"$STATUS\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     for (platform, step) in [
         (Platform::Linux, "sdk-sanitize"),
@@ -2343,3 +2341,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
 
 #[path = "support/pathspec.rs"]
 mod pathspec;
+
+#[cfg(feature = "integration")]
+#[path = "support/program.rs"]
+mod program;

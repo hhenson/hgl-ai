@@ -1,14 +1,15 @@
 //! A Forgejo of its own, its users and one repository.
-use crate::{ok, private};
+use crate::{ok, output, private};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    io::{Seek, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 
 pub const MAIN: &str = "refs/heads/main";
 pub const MARK: &str = "refs/lander/mark";
@@ -45,8 +46,9 @@ impl Forge {
     pub async fn start(root: &Path) -> (Self, Child) {
         let at = address(1);
         let dir = root.display();
-        let user = ok(Command::new("id").arg("-un"));
-        let secret = |kind| ok(Command::new("forgejo").args(["generate", "secret", kind]));
+        let user = ok(Command::new("id").arg("-un")).await;
+        let secret =
+            async |kind| ok(Command::new("forgejo").args(["generate", "secret", kind])).await;
         let ini = format!(
             "RUN_USER = {user}\nRUN_MODE = prod\nWORK_PATH = {dir}\n\
              [server]\nHTTP_ADDR = {}\nHTTP_PORT = {}\nROOT_URL = http://{at}/\n\
@@ -60,12 +62,12 @@ impl Forge {
              [log]\nMODE = console\nLEVEL = warn\n",
             at.ip(),
             at.port(),
-            secret("SECRET_KEY"),
-            secret("INTERNAL_TOKEN"),
-            secret("JWT_SECRET"),
+            secret("SECRET_KEY").await,
+            secret("INTERNAL_TOKEN").await,
+            secret("JWT_SECRET").await,
         );
         private(&root.join("app.ini"), &ini);
-        ok(&mut admin(root, &["migrate"]));
+        ok(&mut admin(root, &["migrate"])).await;
         for name in ["owner", "lander", "writer"] {
             let mut create = admin(root, &["admin", "user", "create", "--username", name]);
             create.args(["--email", &format!("{name}@lab.invalid")]);
@@ -73,10 +75,10 @@ impl Forge {
             if name == "owner" {
                 create.arg("--admin");
             }
-            ok(&mut create);
+            ok(&mut create).await;
             let mut token = admin(root, &["admin", "user", "generate-access-token"]);
             token.args(["--username", name, "--token-name", "t", "--scopes", "all"]);
-            let token = ok(token.arg("--raw"));
+            let token = ok(token.arg("--raw")).await;
             private(&root.join(format!("{name}.token")), &token);
             private(
                 &root.join(format!("{name}.auth")),
@@ -99,10 +101,7 @@ impl Forge {
         web.env("NOTIFY_SOCKET", &at_ready)
             .stdout(log.try_clone().unwrap())
             .stderr(log);
-        let mut server = tokio::process::Command::from(web)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut server = web.kill_on_drop(true).spawn().unwrap();
         let mut buf = [0; 512];
         loop {
             tokio::select! {
@@ -144,69 +143,80 @@ impl Forge {
     }
 
     /// Git in a work repository beside the forge, as this user.
-    pub fn git(&self, who: &str, args: &[&str]) -> String {
-        self.git_with(who, args, "")
+    pub async fn git(&self, who: &str, args: &[&str]) -> String {
+        self.git_with(who, args, "").await
     }
 
-    pub fn git_with(&self, who: &str, args: &[&str], input: &str) -> String {
+    pub async fn git_with(&self, who: &str, args: &[&str], input: &str) -> String {
         let work = self.root.join("work");
         if !work.exists() {
-            ok(Command::new("git").args(["init", "-q"]).arg(&work));
+            ok(Command::new("git").args(["init", "-q"]).arg(&work)).await;
         }
-        // From a file: no writer can block on a full pipe.
-        let stdin = self.root.join("stdin");
-        std::fs::write(&stdin, input).unwrap();
+        // From a file: no writer can block on a full pipe. Its own: the played builder
+        // runs Git at the same time as a task.
+        let mut stdin = tempfile::tempfile_in(&self.root).unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        stdin.rewind().unwrap();
         let config = self.root.join(format!("{who}.gitconfig"));
-        ok(Command::new("git")
-            .args(args)
-            .current_dir(work)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", config)
-            .stdin(Stdio::from(std::fs::File::open(stdin).unwrap())))
+        output(
+            Command::new("git")
+                .args(args)
+                .current_dir(work)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", config)
+                .stdin(Stdio::from(stdin)),
+        )
+        .await
     }
 
     /// A commit that sets these files, by their whole paths, on top of `parent`.
-    pub fn commit(&self, who: &str, parent: Option<&str>, files: &[(&str, &str)]) -> String {
-        self.git(who, &["read-tree", parent.unwrap_or("--empty")]);
+    pub async fn commit(&self, who: &str, parent: Option<&str>, files: &[(&str, &str)]) -> String {
+        self.git(who, &["read-tree", parent.unwrap_or("--empty")])
+            .await;
         for (path, text) in files {
-            let blob = self.git_with(who, &["hash-object", "-w", "--stdin"], text);
+            let blob = self
+                .git_with(who, &["hash-object", "-w", "--stdin"], text)
+                .await;
             let entry = format!("100644,{blob},{path}");
-            self.git(who, &["update-index", "--add", "--cacheinfo", &entry]);
+            self.git(who, &["update-index", "--add", "--cacheinfo", &entry])
+                .await;
         }
-        let tree = self.git(who, &["write-tree"]);
+        let tree = self.git(who, &["write-tree"]).await;
         let mut args = vec!["commit-tree", &tree, "-m", "work"];
         args.extend(parent.iter().flat_map(|p| ["-p", p]));
-        self.git(who, &args)
+        self.git(who, &args).await
     }
 
-    pub fn tree(&self, commit: &str) -> String {
+    pub async fn tree(&self, commit: &str) -> String {
         self.git("writer", &["rev-parse", &format!("{commit}^{{tree}}")])
+            .await
     }
 
     /// The revision of the unit's `tests.toml` in this commit, as the lander has it.
-    pub fn recipe(&self, commit: &str, unit: &str) -> u64 {
+    pub async fn recipe(&self, commit: &str, unit: &str) -> u64 {
         let file = format!("{commit}:units/{unit}/tests.toml");
-        let blob = self.git("writer", &["show", &file]) + "\n";
+        let blob = self.git("writer", &["show", &file]).await + "\n";
         let digest = Sha256::digest(blob);
         u64::from_be_bytes(digest[..8].try_into().unwrap()) >> 1
     }
 
     /// Bring a ref of the forge into the work repository.
-    pub fn fetch(&self, who: &str, name: &str) {
+    pub async fn fetch(&self, who: &str, name: &str) {
         let url = format!("http://{}/owner/demo.git", self.at);
-        self.git(who, &["fetch", "-q", &url, name]);
+        self.git(who, &["fetch", "-q", &url, name]).await;
     }
 
-    pub fn push(&self, who: &str, commit: &str, name: &str) {
+    pub async fn push(&self, who: &str, commit: &str, name: &str) {
         let url = format!("http://{}/owner/demo.git", self.at);
-        self.git(who, &["push", "-q", &url, &format!("{commit}:{name}")]);
+        self.git(who, &["push", "-q", &url, &format!("{commit}:{name}")])
+            .await;
     }
 
     /// Wait until the forge has recorded every push. It does so from a queue. A
     /// branch recorded after its pull request never binds (hgl-ai#2980), and
     /// between a task's push and its Ready there are minutes, not a second.
-    pub fn recorded(&self) {
-        ok(&mut admin(&self.root, &["manager", "flush-queues"]));
+    pub async fn recorded(&self) {
+        ok(&mut admin(&self.root, &["manager", "flush-queues"])).await;
     }
 
     /// The repository as Forgejo stores it.

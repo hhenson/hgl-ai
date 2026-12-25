@@ -433,9 +433,9 @@ task has less to find out again.
 
 | Layer | Holds | Bound to | Lives |
 | --- | --- | --- | --- |
-| **Core** | What holds for all work: the working rules, the principles of the foundation. | The fleet. | The wrapper repository. Its working rules and its foundation page are the start. |
+| **Core** | What holds for all work: the working rules, the principles of the foundation. | The fleet. | The wrapper repository, `context/core.md`. Its working rules and its foundation page are the start. |
 | **Project** | One project's conventions, architecture, rulings and pitfalls. | A repository. | That repository, so that a member project can be used alone. Its `AGENTS.md` and its docs are the start. |
-| **Role** | A role's standing knowledge: rulings, past decisions with their reasons. | The role. The designer is a role of its own, so its layer is not the architect's. | One file for each role, in the place that a row of the rules document names. |
+| **Role** | A role's standing knowledge: rulings, past decisions with their reasons. | The role. The designer is a role of its own, so its layer is not the architect's. | One file for each role, beside the core in the wrapper: `context/roles/<role>.md`. A row of the rules document names the place. |
 | **Topic** | One issue: its thread, the handoff record, the findings. | The issue and the seat: `designer-hgl-ai#2445`, `impl-hgl-ai#2734`. | The forge and the hub, where it is held in documents, which do not expire as notes do. The bridge gives it to a new session with the turn request. It is of the task's level, and it ends when the issue closes. |
 | **Session** | The live session for that topic. | The model: `<model>-[designer-hgl-ai#2445]`. | With the vendor's CLI, under a login. It is of the model's level. |
 
@@ -457,28 +457,34 @@ task has less to find out again.
    document: the architect and the designer first (decision 12). For the others the
    closing note clears the topic with no model run. A worker's lines reach the architect
    seat as a `distil` note, and none is sent where the worker had no line. That note names
-   a layer and no task, so it opens no topic: its turn runs in a session of its own, from
-   the base, which is forgotten when the turn ends. The change is reviewed as any change
-   is: the architect signs off the designer's, and the operator checks the architect's.
-   Nothing is appended by a tool ([workflow
+   a layer and no task, so it opens no topic. The notes of a day go into one turn. Its
+   session is its own, starts from the base and is forgotten when the turn ends. The
+   change is reviewed as any change is: the architect signs off the designer's, and the
+   operator checks the architect's. Nothing is appended by a tool ([workflow
    13](4-workflows.md#13-a-topic-closes-and-a-layer-grows)).
 5. **A layer is a memory aid, not the record.** Decisions stay in issues and rulings.
    Where a layer and the record disagree, or two topics do, the record decides.
 6. **A layer stays small by its form** (decision 14). It is an index: one line for each
    topic, with a pointer, and the full text is read only when a task needs it, as a skill
-   is. The house style is terse: one fact on a line, tables and `key: value` before
-   prose, rule ids such as LIB-16 and FND-12, and a glossary that defines each term once.
+   is. The house style is terse: one fact on a line, rule ids such as LIB-16 and FND-12,
+   and a glossary that defines each term once. Its file holds nothing but [these
+   lines](#the-file-of-a-layer). A table or a command goes into a document that a line
+   points to.
    There is no special token format: a hosted model reads text only, invented shorthand
    takes more tokens and is understood worse, and a lossy compressor drops the exact
    wording that a rule needs.
-7. **A layer is measured.** Each has its own cap in tokens and its own owner, stated at
-   the head of its file: about 20,000 to 30,000 tokens for a role's layer. **checks**
-   refuses a change that takes a layer past its cap. A shorter version of a layer is
-   adopted only after a back-test, `hgl-ai backtest`, has replayed recorded questions
-   against the short and the full text.
-8. **A layer is kept fresh.** A line names the record that it rests on, by rule id or by
-   issue. A ruling that changes is followed by a change to the lines that name it. A
-   session that started under an older version is given the change with its next turn.
+7. **A layer is measured.** Each has its own cap in tokens and its own keeper, the role
+   that looks after it, both stated at the head of its file: about 20,000 to 30,000
+   tokens for a role's layer. **checks** refuses a change that takes a layer past its cap.
+   Lines go, or are merged or reworded, to save room only after a back-test, `hgl-ai
+   backtest`, has replayed recorded questions against the short and the full text. The
+   command is **roles**', which alone builds the start of a session. It is built when a
+   layer passes three quarters of its cap, and until then no layer is shortened for room.
+   A line whose record changed, was withdrawn or was wrong goes as in any change.
+8. **A layer is kept fresh.** A line names the record that it rests on: a rule id, an
+   issue or a path in the same repository. A ruling that changes is followed by a change
+   to the lines that name it. A session that started under an older version is given the
+   change with its next turn.
 9. **The deputy keeps no session.** A chat has no work in progress: its state is its thread.
    So each turn of the deputy starts from the base, as the turn of a `distil` note does, then
    takes the thread's record from the turn request, and its session is forgotten when the turn
@@ -510,6 +516,28 @@ handoff record. So every level keeps them, `task-only` as well, and only the ses
 carried as content. A new session, at `replay` or at `task-only`, starts with the layers
 in their order. A runtime that can fork a session which already holds the base may do so
 for each topic. That saves tokens and changes nothing else.
+
+#### The file of a layer
+
+```markdown
+<!-- hgl-ai:layer core; cap 6000; keeper architect -->
+# Core
+
+- Search the earlier rulings before you ask the owner. [WRK-1]
+- A unit test uses virtual time and starts no process. [WRK-12, hgl-ai#305]
+
+## Glossary
+
+- Ready: the author's statement that a head passes its checks.
+```
+
+- The first line names the layer (`core`, `project <repo>`, `role <role>`), its cap and its
+  keeper. The figures here are an example.
+- After it come headings, list items of one line, and blank lines. Anything else is refused,
+  since text without a record would get in.
+- An item is one fact, 400 characters at most, with its records in brackets at the end.
+  A line of the glossary has none, and a term stands there once.
+- The files are public: no host details, no credential, no local path.
 
 ### The fleet seen by task
 

@@ -98,8 +98,8 @@ impl Role {
             Role::Seat => {
                 ensure!(!worker, "{unit} belongs in the home of the build role");
                 ensure!(
-                    !service || unit == "bridge",
-                    "remote services including deploy agent need host-specific issuance"
+                    !service || unit == "bridge" || unit == crate::hub::DEPLOY,
+                    "{unit} runs on the hub's host: remote services need host-specific issuance"
                 );
             }
             Role::Build => {
@@ -421,6 +421,23 @@ fn job(sys: &dyn System, host: &Host, user: &str, name: &str) -> Job {
 /// Whether launchd will start `app` as soon as its program is there.
 pub(super) fn waits(host: &Host, app: &str) -> Result<bool> {
     requested(&host.managed.dir(&host.base)?, app)
+}
+
+/// Where root keeps what deploy rolls on this Mac, beside the homes (`install mac-pairs`).
+pub(crate) fn units(home: &Path) -> Result<PathBuf> {
+    Ok(home
+        .parent()
+        .context("no parent of this home")?
+        .join("units"))
+}
+
+/// Whether root's step has moved `app` there.
+pub(super) fn handed_over(host: &Host, app: &str) -> Result<bool> {
+    match units(&host.home)?.join(app).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Whether `app` runs on this Mac. A job that runs on after its request was
@@ -784,7 +801,10 @@ echo confined
         }
 
         fn table(&self, role: &str, code: &str, more: &str) -> Result<String> {
-            let unit = role.split('.').next().unwrap();
+            let unit = match role.split('.').next().unwrap() {
+                "deploy-agent" => "deploy",
+                unit => unit,
+            };
             let at = |name: String| self.home.dir.path().join(name);
             let (sha, manifest) = (digest(code.as_bytes()), at(format!("{unit}.toml")));
             let path = at(format!("{unit}-{}", &sha[..12]));
@@ -1114,6 +1134,182 @@ echo confined
             );
             f.launch(app, SYSTEM_PATH)?;
         }
+        Ok(())
+    }
+
+    const AGENT: &str = "#!/bin/sh\n[ \"$*\" = agent ] && \
+                         [ \"$HGL_AI_HOST_FILE\" = \"$HOME/services/deploy.toml\" ]\n";
+
+    /// A home with the key that the hub issued for the agent of host `one`.
+    fn agent_home() -> Result<Fixture> {
+        let f = Fixture::new(SEAT_DIRS)?;
+        for role in ["deploy-agent.one", "deploy"] {
+            let key = Credential::generate("deploy")?.render();
+            let file = f.home.path.join(format!("credentials/{role}.cred"));
+            put(&file, &format!("# issued by A for {role}\n{key}"), 0o600)?;
+        }
+        Ok(f)
+    }
+
+    /// The program table of `role`, with the places that root makes for its two units.
+    fn agent_table(f: &Fixture, role: &str, code: &str, replace: &str) -> Result<String> {
+        let platform = platform();
+        let key = nkeys::KeyPair::new_user().public_key();
+        let at = format!("program.'{role}'.settings");
+        let lock = f.home.path.join("work/agent.lock");
+        let mut more = format!(
+            "{replace}[{at}]\nrepo='example'\n[{at}.keys]\ninstall=['{key}']\n\
+             [{at}.agent]\nplatform='{platform}'\nlock='{}'\nreboot='/fixture/reboot'\n",
+            lock.display()
+        );
+        let mut archive = format!("[manifests.{}]\n", "a".repeat(40));
+        for unit in ["bridge", "deploy"] {
+            let dir = units(&f.home.path)?.join(unit);
+            let (dir, service) = (dir.display(), unit == "bridge");
+            more += &format!(
+                "[{at}.agent.units.{unit}]\nhelper='{dir}/hgl-ai-deploy'\nstage='{dir}/stage'\n\
+                 binary='{dir}/bin/{unit}'\nartifact='bin/{unit}'\nservice={service}\n"
+            );
+            let text = format!("name='{unit}'\njob='x'\nplatforms=['{platform}']\n");
+            let manifest = f.home.dir.path().join(format!("archived-{unit}"));
+            put(&manifest, &text, 0o600)?;
+            archive += &format!(
+                "'{unit}/unit.toml'={{path='{}',sha256='{}'}}\n",
+                manifest.display(),
+                digest(text.as_bytes())
+            );
+        }
+        f.table(role, code, &(more + &archive))
+    }
+
+    #[test]
+    fn a_seat_home_takes_the_agent_of_its_own_host_and_no_other_part_of_deploy() -> Result<()> {
+        let f = agent_home()?;
+        let layout = crate::hub::workers(true)?;
+        let table = agent_table(&f, "deploy-agent.one", AGENT, "")?;
+        for role in ["deploy", "deploy-agent", "deploy-agent.two"] {
+            let other = table.replace("deploy-agent.one", role);
+            f.refused(
+                &layout,
+                &other,
+                "runs the agent of deploy and not its service",
+            )?;
+        }
+        let signer = table.replace("repo='example'", "repo='example'\nsigner='/fixture/signer'");
+        f.refused(&layout, &signer, "agent cannot sign")?;
+        // Another key of deploy has the same identity, and is not this agent's.
+        let creds = f.home.path.join("credentials");
+        let own = creds.join("deploy-agent.one.cred");
+        let kept = fs::read_to_string(&own)?;
+        let service = fs::read_to_string(creds.join("deploy.cred"))?;
+        put(&own, &service, 0o600)?;
+        f.refused(&layout, &table, "issued for deploy-agent.one")?;
+        fs::remove_file(&own)?;
+        assert!(f.stage(&layout, &table, true).is_err());
+        put(&own, &kept, 0o600)?;
+        assert!(!f.home.path.join("bin/deploy").exists());
+
+        // The build home of the same Mac has none.
+        let build = Fixture::new(BUILD_DIRS)?;
+        let table = agent_table(&build, "deploy-agent.one", AGENT, "")?;
+        let why = "not belong in the home of the build role";
+        build.refused(&layout, &table, why)
+    }
+
+    #[test]
+    fn staging_the_agent_starts_nothing_and_root_takes_it_over_once() -> Result<()> {
+        let f = agent_home()?;
+        let layout = crate::hub::workers(true)?;
+        let home = &f.home.path;
+        let first = agent_table(&f, "deploy-agent.one", AGENT, "")?;
+        let ready = home.join("queue-deploy/ready");
+        put(&ready, "", 0o600)?;
+        f.refused(&layout, &first, "queue-deploy holds a request")?;
+        for file in ["bin/deploy", "services/bin/deploy", "services/deploy.toml"] {
+            assert!(!home.join(file).exists(), "{file}");
+        }
+        fs::remove_file(&ready)?;
+        // Nor does the bridge start, if both come in one stage.
+        let ready = home.join("queue-bridge/ready");
+        put(&ready, "", 0o600)?;
+        let both = f.table("bridge.one", "#!/bin/sh\nexit 0\n", "")? + &first;
+        f.refused(&layout, &both, "queue-bridge holds a request")?;
+        for file in ["bin/bridge", "bin/deploy", "host.toml"] {
+            assert!(!home.join(file).exists(), "{file}");
+        }
+        fs::remove_file(&ready)?;
+
+        f.stage(&layout, &first, false)?;
+        let state = f.state()?;
+        f.stage(&layout, &first, false)?;
+        assert_eq!(f.state()?, state);
+        for queue in ["queue-bridge", "queue-deploy"] {
+            assert_eq!(fs::read_dir(home.join(queue))?.count(), 0, "{queue}");
+        }
+        // The bootstrap's job calls this without arguments.
+        f.launch("deploy", SYSTEM_PATH)?;
+        assert!(!home.join("bin/deploy-agent").exists());
+        let file = fs::read_to_string(home.join("services/deploy.toml"))?;
+        let cfg: toml::Table = toml::from_str(&file)?;
+        let set = |key: &str| cfg["deploy"][key].as_str().unwrap().to_owned();
+        let key = home.join("credentials/deploy-agent.one.cred");
+        assert_eq!(set("credential"), key.display().to_string());
+        assert_eq!(set("host"), "one");
+        assert!(cfg["deploy"].get("signer").is_none());
+        // No path to the bridge's key, and no seed.
+        assert!(
+            !file.contains("bridge.one") && !file.contains("seed"),
+            "{file}"
+        );
+
+        let next = agent_table(
+            &f,
+            "deploy-agent.one",
+            &format!("{AGENT}exit 0\n"),
+            "replace=true\n",
+        )?;
+        let e = f.stage(&layout, &next, false).unwrap_err().to_string();
+        assert!(
+            e.contains("empty queue-deploy") && e.contains("org.hgl-ai.v3.deploy"),
+            "{e}"
+        );
+        assert_eq!(f.state()?, state);
+        // Between its files the new program has the old settings. Root gets no such pair.
+        INTERRUPT.set(Some("services/deploy.toml"));
+        let cut = f.stage(&layout, &next, true);
+        INTERRUPT.set(None);
+        assert!(cut.is_err());
+        let whole = || {
+            let host = f.home.open()?;
+            host.whole(&host.settings()?)
+        };
+        let e = whole().unwrap_err().to_string();
+        assert!(e.contains("a replacement was interrupted"), "{e}");
+        f.stage(&layout, &next, true)?;
+        whole()?;
+        // Once root has it, only a roll replaces the program.
+        fs::create_dir_all(units(home)?.join("deploy"))?;
+        let state = f.state()?;
+        let last = agent_table(
+            &f,
+            "deploy-agent.one",
+            &format!("{AGENT}exit 1\n"),
+            "replace=true\n",
+        )?;
+        f.refused(&layout, &last, "runs from its protected directory")?;
+        // Settings alone may change, but for what root's guard and helpers rest on.
+        for (from, to, why) in [
+            ("work/agent.lock", "work/other.lock", "agent.lock stays"),
+            ("/deploy/stage", "/deploy/other", "agent.units.deploy.stage"),
+        ] {
+            assert!(next.contains(from));
+            f.refused(&layout, &next.replace(from, to), why)?;
+        }
+        assert_eq!(f.state()?, state);
+        let other = next.replace("/fixture/reboot", "/fixture/other");
+        f.stage(&layout, &other, false)?;
+        let file = fs::read_to_string(home.join("services/deploy.toml"))?;
+        assert!(file.contains("/fixture/other"), "{file}");
         Ok(())
     }
 
