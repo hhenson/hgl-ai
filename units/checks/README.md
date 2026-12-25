@@ -13,7 +13,7 @@ one at a time and a layer near its cap only calls for a back-test.
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps` |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 
@@ -30,8 +30,27 @@ after: beside the reference, or in a choice or reference around it (`src/callers
 hgl-ai#3095). A caller that has `additionalProperties` there, or that cannot be read, names
 every property.
 
+`recipe` also enforces the page 5 platform and release-list rules when `recipe.toml` is
+valid (`design/v3/5-build-and-change.md`):
+- Each platform in a unit's `unit.toml` `platforms` (and each platform on which
+  `units/release/release.toml` carries that unit) must have a pull-request step in the
+  unit's `recipe.toml` that runs on that platform and architecture and is not omitted by
+  `left_out`, or be recorded in `left_out` (`what = "platform"`).
+- When `units/release/release.toml` has `[[release.platform]]` rows, each carried unit's
+  `recipe.toml` must have a step running on pull-request, main and release triggers with
+  `target` equal to the release target and a command that builds that target with every
+  option in `options`, or record the target (`what = "target"`) or platform
+  (`what = "platform"`) in `left_out`.
+- When `units/release/release.toml` has `[[release.package]]` rows,
+  `units/release/recipe.toml` must have a step running on pull-request, main and release
+  triggers on `made_on` with `package` equal to the package name, or record the package
+  (`what = "package"`) or `made_on` platform (`what = "platform"`) in `left_out`.
+
+`release-list` refuses a malformed `units/release/release.toml` or a `[[release.platform]]`
+row that carries a unit not present under `units/`.
+
 `recipe` also refuses the recipe of a unit with the feature `integration` where, on a platform
-of its `unit.toml`, no step of a pull request runs exactly
+of its `unit.toml` that is built (not left out), no step of a pull request runs exactly
 `cargo clippy --all-targets --all-features --locked -- -D warnings` and fails with it: a lint
 error in the integration tests would land (hgl-ai#4320, hgl-ai#4712). Such a step runs in the
 unit's directory, has no `target` or `package`, and holds only plain `cargo` commands, joined
@@ -164,9 +183,8 @@ of `crates/`.
 
 Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
 crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
-on real time and timer loops in tests (a later task of this unit). The platform
-and release list checks of page 5 come with the release unit; the level rule
-of `contracts` (hgl-ai#2445) comes as a later change.
+on real time and timer loops in tests (a later task of this unit). The level rule of
+`contracts` (hgl-ai#2445) comes as a later change.
 
 Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every
 example of the unit's contracts through the kit; `cargo test --features integration`
