@@ -90,18 +90,26 @@ impl command::Command for Owner {
                     }
                     Cmd::Find(order) => {
                         let wait = live.refresh().answer_wait();
-                        order.find(hub.as_ref(), wait, find::printed).await
+                        order
+                            .find(hub.as_ref(), wait, |v| {
+                                find::printed(v, live.forge().as_deref())
+                            })
+                            .await
                     }
                     Cmd::Since { start, limit } => {
                         let most = live.refresh().since_lines as usize;
-                        Ok(since(hub.as_ref(), &start, limit.unwrap_or(most)).await?)
+                        let (most, forge) = (limit.unwrap_or(most), live.forge());
+                        Ok(since(hub.as_ref(), &start, most, forge.as_deref()).await?)
                     }
                     Cmd::Import { rows, dry } => {
                         let tuning = live.refresh();
                         let dry = dry.then(|| tuning.limits());
                         old::bring(hub.as_ref(), rows, dry, tuning.answer_wait()).await
                     }
-                    cmd => read(hub.as_ref(), &cmd).await,
+                    cmd => {
+                        live.refresh();
+                        read(hub.as_ref(), &cmd, live.forge().as_deref()).await
+                    }
                 }
             })
     }
