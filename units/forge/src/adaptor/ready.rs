@@ -901,6 +901,8 @@ async fn publish(
             if let Some(own) = known.or(work.pr).filter(|own| *own != pr) {
                 return Err(other_pr(pr, own));
             }
+            // The answer to its creation can have been lost.
+            ingress.changed(name, pr);
         } else if let Some(own) = known {
             return Err(retry(format_args!(
                 "the forge does not show pull request #{own} yet. If it was deleted there, make \
@@ -1002,7 +1004,8 @@ async fn publish(
             r,
         ),
         prior => {
-            if again && existing.is_some() {
+            if again && let Some(pr) = existing {
+                ingress.changed(name, pr);
                 return Err(retry("the pull request has appeared on the forge just now"));
             }
             if let Some(pr) = existing {
@@ -1090,6 +1093,10 @@ async fn publish(
                     ingress.claims.remove(&key);
                     return Err(reason);
                 }
+            }
+            // Whatever becomes of this Ready, the forge has the pull request.
+            if let Some(pr) = intent.created {
+                ingress.changed(name, pr);
             }
             let saved = hub
                 .doc_update(&key, json!(intent), claim)

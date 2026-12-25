@@ -325,6 +325,7 @@ async fn the_release_unit_lands_while_its_list_packs_no_unit() -> Result<()> {
         running.stop().await?;
     }
     let packed = "no packed inputs for the release unit";
+    let large = "#".repeat((1 << 20) + 1);
     for (main, files, why) in [
         (Some(PACKS), vec![code], packed),
         (Some(NO_ROWS), vec![(LIST, PACKS)], packed),
@@ -334,6 +335,17 @@ async fn the_release_unit_lands_while_its_list_packs_no_unit() -> Result<()> {
             "release.toml is not a readable release list",
         ),
         (None, vec![code], "release.toml is missing"),
+        // Neither is read.
+        (
+            Some(NO_ROWS),
+            vec![(LIST, large.as_str())],
+            "release.toml has 1048577 bytes, and the lander reads 1048576 at most",
+        ),
+        (
+            Some(NO_ROWS),
+            vec![("units/release/tests.toml", large.as_str())],
+            "tests.toml has 1048577 bytes, and the lander reads 1048576 at most",
+        ),
     ] {
         let rig = rig_with(&release(main), &files).await?;
         let (fleet, hub) = set_up(rig, &rows_with_release(), Work::Pass).await?;
