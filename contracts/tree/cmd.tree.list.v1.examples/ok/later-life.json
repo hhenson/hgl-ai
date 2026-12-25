@@ -1,0 +1,27 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-a",
+      "key": "host-a=demo=12=gate",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": true,
+      "path": "work/demo-12-gate",
+      "branch": null,
+      "created_at": "20261219T101500Z",
+      "age_secs": 60,
+      "kind": "gate",
+      "user": {
+        "kind": "build",
+        "build": "20261219-090500-ab12cd"
+      },
+      "life": 118204
+    }
+  ]
+}

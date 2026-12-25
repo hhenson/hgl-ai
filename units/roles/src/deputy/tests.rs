@@ -226,23 +226,26 @@ fn a_record_can_have_lost_an_answer_with_its_message_or_with_a_link() {
 fn it_says_a_message_in_its_own_thread_and_states_no_outcome() {
     let j = Job::parse(&request()).unwrap();
     let message = json!({"type":"message","text":"Nothing broke."});
-    assert_eq!(refusal(&j, &[], Some(THREAD), &message), None);
-    let why = refusal(&j, &[], Some("c-39470002"), &message).unwrap();
+    assert_eq!(
+        refusal(&j, &Outbox::default(), Some(THREAD), &message),
+        None
+    );
+    let why = refusal(&j, &Outbox::default(), Some("c-39470002"), &message).unwrap();
     assert!(why.contains("in c-39470001 alone"), "{why}");
     for kind in ["ask", "withdraw"] {
-        let why = refusal(&j, &[], None, &json!({"type":kind})).unwrap();
+        let why = refusal(&j, &Outbox::default(), None, &json!({"type":kind})).unwrap();
         assert!(why.contains("--asks-back"), "{why}");
     }
     // The turn alone says what is answered. The thread itself can be a source.
     let mut linked = message.clone();
     linked["links"] = json!([{"to":format!("doc.owner.thread.{THREAD}")}]);
-    assert_eq!(refusal(&j, &[], Some(THREAD), &linked), None);
+    assert_eq!(refusal(&j, &Outbox::default(), Some(THREAD), &linked), None);
     linked["links"] = json!([{"to":"demo#12"},{"to":mark(THREAD, SECOND)}]);
-    let why = refusal(&j, &[], Some(THREAD), &linked).unwrap();
+    let why = refusal(&j, &Outbox::default(), Some(THREAD), &linked).unwrap();
     assert!(why.contains("the turn adds it"), "{why}");
     let mut done = message;
     done["outcome"] = json!(true);
-    let why = refusal(&j, &[], Some(THREAD), &done).unwrap();
+    let why = refusal(&j, &Outbox::default(), Some(THREAD), &done).unwrap();
     assert!(why.contains("without --outcome"), "{why}");
 }
 
@@ -528,19 +531,24 @@ fn a_wake_writes_in_the_thread_of_its_event_or_in_the_one_that_it_found() {
     let other = "c-39470002";
     let message = json!({"type":"message","text":"Nothing to do.","thread_only":true});
     let j = Job::parse(&wake_in_thread("beside")).unwrap();
-    assert_eq!(refusal(&j, &[], Some(THREAD), &message), None);
-    assert!(refusal(&j, &[], Some(other), &message).is_some());
+    assert_eq!(
+        refusal(&j, &Outbox::default(), Some(THREAD), &message),
+        None
+    );
+    assert!(refusal(&j, &Outbox::default(), Some(other), &message).is_some());
 
     let j = Job::parse(&wake("beside")).unwrap();
-    assert_eq!(refusal(&j, &[], Some(other), &message), None);
-    let sent = [json!({"kind":KIND,"about":{"ask":other},"body":message})];
-    assert_eq!(refusal(&j, &sent, Some(other), &message), None);
-    let why = refusal(&j, &sent, Some(THREAD), &message).unwrap();
-    assert!(why.contains("in c-39470002 alone"), "{why}");
-    assert!(refusal(&j, &[], None, &json!({"type":"ask"})).is_some());
+    let mut out = Outbox::default();
+    let why = refusal(&j, &out, Some(other), &message).unwrap();
+    assert!(why.contains("hgl-ai thread find WORDS"), "{why}");
+    out.found.insert(other.into());
+    assert_eq!(refusal(&j, &out, Some(other), &message), None);
+    assert!(refusal(&j, &out, Some(THREAD), &message).is_some());
+    assert!(refusal(&j, &out, None, &json!({"type":"ask"})).is_some());
     let mut done = message.clone();
     done["outcome"] = json!(true);
-    assert!(refusal(&j, &[], Some(other), &done).is_some());
+    let why = refusal(&j, &out, Some(other), &done).unwrap();
+    assert!(why.contains("without --outcome"), "{why}");
     // It answers no message of the owner, so it has no mark of one.
     let mut body = message.clone();
     stamp(&j, &mut body);
@@ -550,4 +558,53 @@ fn a_wake_writes_in_the_thread_of_its_event_or_in_the_one_that_it_found() {
     let mut result = quiet.clone();
     tell(&j, &mut result);
     assert_eq!(result, quiet);
+}
+
+#[test]
+fn an_event_gets_one_message_in_a_linked_thread_and_in_a_found_one() {
+    let message = json!({"type":"message","text":"Nothing to do.","thread_only":true});
+    for v in [wake_in_thread("beside"), wake("beside")] {
+        let j = Job::parse(&v).unwrap();
+        let mut out = Outbox::default();
+        out.found.insert(THREAD.into());
+        assert_eq!(refusal(&j, &out, Some(THREAD), &message), None);
+        out.messages
+            .push(json!({"kind":KIND,"about":{"ask":THREAD},"body":message}));
+        let why = refusal(&j, &out, Some(THREAD), &message).unwrap();
+        assert!(why.contains("one message"), "{why}");
+    }
+    // The owner's words can have more than one.
+    let j = Job::parse(&request()).unwrap();
+    let mut out = Outbox::default();
+    out.messages
+        .push(json!({"kind":KIND,"about":{"ask":THREAD},"body":message}));
+    assert_eq!(refusal(&j, &out, Some(THREAD), &message), None);
+}
+
+#[test]
+fn only_a_search_for_the_subject_of_the_event_finds_a_thread_to_write_in() {
+    // "The owner unit was rolled back on host-a", of the kind evt.deploy.rolled_back.
+    let j = Job::parse(&wake("beside")).unwrap();
+    let hit = json!({"ok":{"id":"req-1","state":"done",
+        "value":{"threads":[{"id":THREAD}],"days":[]}}});
+    let search = |words: &str| json!({"kind":THREADS,"body":{"words":words}});
+    let by = |send: &Value, reply: &Value| found(&j, send, reply.to_string().as_bytes());
+    for words in ["owner", "\"Owner unit\" rolled", "host-a"] {
+        assert_eq!(by(&search(words), &hit), [THREAD], "{words}");
+    }
+    for words in ["", "cadence", "owner cadence", "rolled back", "on", "own"] {
+        assert!(by(&search(words), &hit).is_empty(), "{words}");
+    }
+    let list = json!({"kind":THREADS,"body":{"from":"20261223T154500Z"}});
+    assert!(by(&list, &hit).is_empty());
+    let mut other = search("owner");
+    other["kind"] = json!("req.forge.find");
+    assert!(by(&other, &hit).is_empty());
+    let mut none = hit.clone();
+    none["ok"]["value"]["threads"] = json!([]);
+    for reply in [none, json!({"error":"not served"})] {
+        assert!(by(&search("owner"), &reply).is_empty(), "{reply}");
+    }
+    let said = Job::parse(&request()).unwrap();
+    assert!(found(&said, &search("owner"), hit.to_string().as_bytes()).is_empty());
 }

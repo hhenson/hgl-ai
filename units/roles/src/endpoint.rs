@@ -167,7 +167,13 @@ impl Endpoint {
             "ask" => handler.ask(given::<Words>(value)?)?,
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
             "read" | "list" | "send" => {
-                return relay::pass(bridge, handler.job, &name, &value).await;
+                let line = relay::pass(bridge, handler.job, &name, &value).await?;
+                if let Some(line) = &line {
+                    // Before the run has the answer, so that it can write there at once.
+                    let found = crate::deputy::found(handler.job, &value, line);
+                    handler.out.borrow_mut().found.extend(found);
+                }
+                return Ok(line);
             }
             _ => return Err(NO_REQUEST.into()),
         };

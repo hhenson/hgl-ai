@@ -33,8 +33,10 @@ const RULE: &str = "They come from the owner and hold for each message that you 
 
 impl Ways {
     pub fn check(&self) -> Result<()> {
+        // As the contract has it, and no stricter: the rules keep a row from before they
+        // looked at its characters, and `gone` repeats its text.
         let line = |l: &Line| {
-            !l.id.is_empty() && !l.text.trim().is_empty() && !l.text.contains(char::is_control)
+            !l.id.is_empty() && !l.text.trim().is_empty() && !l.text.contains(['\n', '\r'])
         };
         let gone = self.since.iter().flat_map(|s| &s.gone);
         ensure!(
@@ -60,8 +62,10 @@ fn writes(role: &str) -> bool {
 }
 
 fn list<'a>(lines: impl IntoIterator<Item = &'a Line>, s: &mut String) {
+    // A stored text can have such a character, and stays one line all the same.
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
     for line in lines {
-        let _ = writeln!(s, "- {}: {}", line.id, line.text);
+        let _ = writeln!(s, "- {}: {}", line.id, line.text.replace(breaks, " "));
     }
 }
 
@@ -216,6 +220,21 @@ mod tests {
         let order = ["- short-first: ", "You are seat", "do not hold here"];
         let at = order.map(|text| s.find(text).unwrap_or_else(|| panic!("{text}: {s}")));
         assert!(at.is_sorted(), "{at:?} {s}");
+    }
+
+    #[test]
+    fn a_stored_line_with_a_tab_stops_no_turn_also_when_it_is_taken_back() {
+        let odd = json!([{"id":"short","text":"Keep\tit\u{2028}short"}]);
+        let mut v = worker("ways-changed", false);
+        v["ways"] = json!({"revision":45,"lines":odd});
+        assert!(part(&v).contains("- short: Keep it short\n"));
+        let mut review = example("review-with-effort");
+        review["ways"] = v["ways"].clone();
+        assert_eq!(part(&review), "");
+        v["binding"]["session"] = json!("continued");
+        v["ways"] = json!({"revision":46,"lines":[],
+            "since":{"revision":45,"changed":[],"gone":odd}});
+        assert!(part(&v).contains("Taken back: these hold for you no more\n- short: Keep it"));
     }
 
     #[test]

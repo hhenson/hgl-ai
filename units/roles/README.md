@@ -747,7 +747,10 @@ that is nothing it says so with `--thread-only`.
 | The event's link | Where the run writes |
 | --- | --- |
 | a thread of the console (`/t/ID`) | there alone |
-| anything else | in the thread of the subject, which it finds with `hgl-ai thread find`, and then in no other. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
+| anything else | in a thread that the run found by `hgl-ai thread find` with words of the event's title or link, one of which at least is not of the event's kind. A reply elsewhere is refused. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
+
+One message goes out for a wake, and a second is refused. The words bind the search to the
+event. Whether a thread that has them is of its subject is the run's to judge.
 
 A run that writes nothing is `clean`, and the role says nothing in its place: the event goes
 to the owner by itself. A message of a wake has no link to a message answered, so it answers

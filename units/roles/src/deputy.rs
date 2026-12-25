@@ -10,6 +10,7 @@ use crate::{
     base,
     job::{Job, id},
     limits::Limits,
+    note_send::Outbox,
     prompt,
     relay::{self, THREADS},
     soft_limit::Control,
@@ -115,25 +116,72 @@ pub fn check(j: &Job) -> Result<()> {
     Ok(())
 }
 
-/// Why the deputy may not say `body` in `thread`, if it may not. `sent`: what the run gave to
-/// send before.
-pub fn refusal(j: &Job, sent: &[Value], thread: Option<&str>, body: &Value) -> Option<String> {
-    let before = || {
-        let mut words = sent.iter().filter(|m| ask::is_words(m));
-        words.find_map(|m| m["about"]["ask"].as_str())
-    };
-    // An event of no thread leaves it to the run to find the one of its subject.
-    let own = self::thread(j).or_else(before).or(thread);
-    let own = own.unwrap_or("ID");
+/// The words of `text`, each whole and in small letters.
+fn terms(text: &str) -> Vec<String> {
+    let part = |c: char| c.is_alphanumeric() || "_-.#".contains(c);
+    text.split(|c: char| !part(c))
+        .map(|word| word.trim_matches('.').to_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Whether a search for `words` is one for the subject of the event that woke the turn. Each
+/// word is of the event's title or link, and one of them at least names more than its kind.
+fn of_subject(j: &Job, words: &str) -> bool {
+    let event = &j.items()[0].note["body"]["event"];
+    let text = |key: &str| event[key].as_str().unwrap_or_default();
+    let known = [terms(text("title")), terms(text("link"))].concat();
+    let kind = terms(&text("kind").replace(['.', '_'], " "));
+    let asked = terms(words);
+    asked.iter().all(|word| known.contains(word))
+        && asked
+            .iter()
+            .any(|word| word.chars().count() > 2 && !kind.contains(word))
+}
+
+/// The threads that a woken run's request `send` found for the subject of its event, by the
+/// bridge's answer `line`. Only in one of them may it write, where the event names none.
+pub fn found(j: &Job, send: &Value, line: &[u8]) -> Vec<String> {
+    let words = send["body"]["words"].as_str().unwrap_or_default();
+    if !j.woken() || send["kind"] != THREADS || !of_subject(j, words) {
+        return Vec::new();
+    }
+    let answer = value(line).unwrap_or_default();
+    let threads = answer["threads"].as_array().into_iter().flatten();
+    let ids = threads.filter_map(|t| t["id"].as_str());
+    ids.filter(|id| ask::names_thread(id))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Why the deputy may not say `body` in `thread`, if it may not. `out`: what the run gave to
+/// send before, and what it found.
+pub fn refusal(j: &Job, out: &Outbox, thread: Option<&str>, body: &Value) -> Option<String> {
+    let given = self::thread(j);
     if body["type"] != "message" {
+        let own = given.unwrap_or("ID");
         return Some(format!(
             "the deputy opens and withdraws no question. Ask back in the thread: `hgl-ai ask \
              reply {own} --asks-back --body-file -`"
         ));
     }
-    if thread != Some(own) {
-        return Some(format!("this turn writes in {own} alone"));
+    if j.woken() && out.messages.iter().any(ask::is_words) {
+        return Some("an event gets one message, and this turn has sent it".into());
     }
+    match given {
+        Some(own) if thread != Some(own) => {
+            return Some(format!("this turn writes in {own} alone"));
+        }
+        None if !thread.is_some_and(|id| out.found.contains(id)) => {
+            let why = "this turn writes only in a thread that it found for the event's subject. \
+                       Search with `hgl-ai thread find WORDS`, where each word is of the event's \
+                       title or link and one at least names its subject. If none is found, write \
+                       nothing";
+            return Some(why.into());
+        }
+        _ => {}
+    }
+    let own = thread.unwrap_or_default();
     if body.get("outcome").is_some() {
         let why = "the deputy changes nothing, so it has no outcome to state. Say what you \
                    would propose, without --outcome";

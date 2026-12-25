@@ -523,7 +523,7 @@ fn woken(j: &Job, relay: bool, s: &mut String) {
         ),
         None if relay => writeln!(
             s,
-            "Its link names no thread. Find the one of its subject with `hgl-ai thread find WORDS`, by the unit, the task or the repository in the event, and write there: `hgl-ai ask reply ID --link TO=TEXT --body-file -{how} If no thread is of that subject, write in none: no command of this turn opens one. Then say in your last sentence what matters."
+            "Its link names no thread. Find the one of its subject with `hgl-ai thread find WORDS`, with words of its title that name the unit, the task or the repository, and write there: `hgl-ai ask reply ID --link TO=TEXT --body-file -{how} A reply in a thread that no such search found is refused. If no thread is of that subject, write in none: no command of this turn opens one. Then say in your last sentence what matters."
         ),
         None => writeln!(
             s,

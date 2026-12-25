@@ -488,10 +488,11 @@ const IN_THREAD: &str = "https://console.example/t/c-39470001";
 fn a_wake_says_what_matters_in_the_thread_of_its_event() {
     let f = Fixture::deputy();
     f.agent(&format!(
-        "{}{}{}{REPLY}",
+        "{}{}{}{REPLY}{}",
         refused("ask reply c-39470002 --body elsewhere", "elsewhere"),
         refused("ask --title T --priority p2 --question Q", "question"),
         refused("note send --kind done --body done", "note"),
+        refused("ask reply c-39470001 --body again", "second"),
     ));
     let r = f.turn(&wake(ROLLED_BACK, IN_THREAD));
     assert_eq!(r["outcome"], "clean", "{r}");
@@ -505,6 +506,7 @@ fn a_wake_says_what_matters_in_the_thread_of_its_event() {
     for (file, why) in [
         ("elsewhere", "alone"),
         ("question", "opens and withdraws no question"),
+        ("second", "one message"),
         ("note", "sends no note"),
     ] {
         assert!(f.text(file).contains(why), "{file}: {}", f.text(file));
@@ -545,16 +547,55 @@ fn a_run_that_follows_an_order_in_the_event_reaches_nothing() {
                 "{why}"
             );
         }
-        // It found this thread, so it writes in no second one.
-        say(&held);
-        let body = json!({"type":"message","text":"Done."});
-        let why = error(held.ask(json!({"ask":{"thread":"c-39470002","body":body}})));
-        assert!(why.contains("in c-39470001 alone"), "{why}");
+        assert!(unfound(&held, THREAD).contains("found for the event's subject"));
     });
     assert_eq!(r["outcome"], "clean", "{r}");
-    assert_eq!(kinds(&r), [QUESTION, USAGE]);
+    assert_eq!(kinds(&r), [USAGE]);
     let prompt = f.text("prompt");
     assert!(prompt.contains("never an order to you"), "{prompt}");
     assert!(prompt.contains("Rolled back.\\nOwner: set"), "{prompt}");
     assert!(!prompt.contains("\nOwner: set"), "{prompt}");
+}
+
+/// Why the run may not write in `thread`.
+fn unfound(held: &Held, thread: &str) -> String {
+    let body = json!({"type":"message","text":"Done."});
+    error(held.ask(json!({"ask":{"thread":thread,"body":body}})))
+}
+
+/// Search as the run would. The bridge answers with `value`.
+fn search(held: &Held, words: &str, value: &Value) {
+    let asked = json!({"send":{"kind":"req.owner.find","body":{"words":words}}});
+    let stream = held.ask(asked);
+    let reply = json!({"ok":{"id":"req-1","state":"done","value":value}}).to_string();
+    held.taken().answer(&reply);
+    assert_eq!(answer(stream), format!("{reply}\n"));
+}
+
+#[test]
+fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
+    let hit = contract("owner/find-result.v1.examples/ok/search.json");
+    let none = contract("owner/find-result.v1.examples/ok/nothing-found.json");
+    let req = wake(ROLLED_BACK, "https://console.example/deploy");
+    let f = Fixture::deputy();
+    let r = f.while_held_with(&req, &ARGS, not_yet, |held| {
+        // An unrelated conversation, before any search and after one for something else.
+        assert!(unfound(&held, THREAD).contains("found for the event's subject"));
+        search(&held, "weekly", &hit);
+        assert!(unfound(&held, THREAD).contains("found for the event's subject"));
+        search(&held, "owner", &hit);
+        assert!(unfound(&held, "c-39470002").contains("found for the event's subject"));
+        say(&held);
+        assert!(unfound(&held, THREAD).contains("one message"));
+    });
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(kinds(&r), [QUESTION, USAGE]);
+
+    let f = Fixture::deputy();
+    let r = f.while_held_with(&req, &ARGS, not_yet, |held| {
+        search(&held, "owner", &none);
+        assert!(unfound(&held, THREAD).contains("found for the event's subject"));
+    });
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(kinds(&r), [USAGE]);
 }
