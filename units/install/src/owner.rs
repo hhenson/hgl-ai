@@ -3330,12 +3330,19 @@ mod tests {
         );
         host.ini("loopback");
         type Change = fn(&mut toml::Table);
-        let bad: [(&str, Change); 13] = [
+        let bad: [(&str, Change); 15] = [
             ("not the reviewed file", |t| {
                 t["landing"]["sha256"] = "0".into();
             }),
-            ("receiver program", |t| {
+            ("receiver program is not the reviewed file", |t| {
+                t["receiver"]["sha256"] = "0".repeat(64).into();
+            }),
+            ("receiver.sha256 is no SHA-256", |t| {
                 t["receiver"]["sha256"] = "0".into();
+            }),
+            // A cut after 12 bytes would be inside a character.
+            ("receiver.sha256 is no SHA-256", |t| {
+                t["receiver"]["sha256"] = "0é".repeat(22).into();
             }),
             ("snapshot.dir", |t| {
                 t["snapshot"]["dir"] = "none".into();
