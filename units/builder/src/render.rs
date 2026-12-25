@@ -1149,7 +1149,10 @@ fn status_tests(out: &mut String, row: &Value) {
     if passed + failed + skipped == 0 {
         return;
     }
-    let _ = writeln!(out, "tests:    {passed} passed, {failed} failed, {skipped} skipped");
+    let _ = writeln!(
+        out,
+        "tests:    {passed} passed, {failed} failed, {skipped} skipped"
+    );
     let failures = tests
         .get("failures")
         .and_then(Value::as_array)
@@ -1415,18 +1418,33 @@ build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
             "way_out_if_builder_gone": gone
         });
         let out = super::status(&queued);
-        assert!(out.starts_with("build 20261218-171920-5d1a08  QUEUED\n"), "{out}");
+        assert!(
+            out.starts_with("build 20261218-171920-5d1a08  QUEUED\n"),
+            "{out}"
+        );
         assert!(out.contains("repo:     hgl-ai\n"), "{out}");
         assert!(out.contains("unit:     tester\n"), "{out}");
         assert!(out.contains("purpose:  artifact\n"), "{out}");
         assert!(out.contains("platform: linux-x86_64\n"), "{out}");
         assert!(out.contains("host:     lab1\n"), "{out}");
-        assert!(out.contains("commit:   5ac91cea6c8d36fde72f2f24a5641edb26dd49a1\n"), "{out}");
-        assert!(out.contains("base:     5ac91cea6c8d36fde72f2f24a5641edb26dd49a1\n"), "{out}");
+        assert!(
+            out.contains("commit:   5ac91cea6c8d36fde72f2f24a5641edb26dd49a1\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("base:     5ac91cea6c8d36fde72f2f24a5641edb26dd49a1\n"),
+            "{out}"
+        );
         assert!(out.contains("queue:    position 2\n"), "{out}");
-        assert!(out.contains("reason:   waiting for a place on lab1\n"), "{out}");
+        assert!(
+            out.contains("reason:   waiting for a place on lab1\n"),
+            "{out}"
+        );
         assert!(out.contains(&format!("way_out:  {end}\n")), "{out}");
-        assert!(out.contains(&format!("way_out (if builder gone): {gone}\n")), "{out}");
+        assert!(
+            out.contains(&format!("way_out (if builder gone): {gone}\n")),
+            "{out}"
+        );
 
         let mut many_steps: Vec<Value> = (1..=12)
             .map(|i| json!({"name": format!("step-{i:02}"), "status": "pass", "wall_ms": 1000}))
@@ -1454,14 +1472,20 @@ build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
             "way_out": "hgl-ai build override end 20261218-170511-b832fa --reason TEXT"
         });
         let out = super::status(&running);
-        assert!(out.starts_with("build 20261218-170511-b832fa  RUNNING\n"), "{out}");
+        assert!(
+            out.starts_with("build 20261218-170511-b832fa  RUNNING\n"),
+            "{out}"
+        );
         assert!(out.contains("purpose:  gate (#2420)\n"), "{out}");
         assert!(out.contains("host:     lab2 (via lab1)\n"), "{out}");
         assert!(
             out.contains("base:     main (dd89230b3cad6c215c3fa63ace259db25906413a)\n"),
             "{out}"
         );
-        assert!(out.contains("steps:    12 passed, 1 running, 3 pending (total 16)\n"), "{out}");
+        assert!(
+            out.contains("steps:    12 passed, 1 running, 3 pending (total 16)\n"),
+            "{out}"
+        );
         assert!(out.contains("  step-01  pass"), "{out}");
         assert!(out.contains("  step-12  pass"), "{out}");
         assert!(out.contains("  compile  running"), "{out}");
@@ -1500,14 +1524,20 @@ build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
             "files": {"units/builder/unit.toml": "name = \"builder\""}
         });
         let out = super::status(&pass);
-        assert!(out.starts_with("build 20261127-083000-3fa9c1  PASS (3m30s)\n"), "{out}");
+        assert!(
+            out.starts_with("build 20261127-083000-3fa9c1  PASS (3m30s)\n"),
+            "{out}"
+        );
         assert!(out.contains("details:  slot warm, recipe r41\n"), "{out}");
         assert!(out.contains("reserved 4G  peak 2G/8G"), "{out}");
         assert!(
             out.contains("compile-musl  skipped        -: left out by the landed recipe"),
             "{out}"
         );
-        assert!(out.contains("files:    1 (use --json for contents)\n"), "{out}");
+        assert!(
+            out.contains("files:    1 (use --json for contents)\n"),
+            "{out}"
+        );
         assert!(!out.contains("way_out"), "{out}");
 
         let mut fail: Value = serde_json::from_str(include_str!(
@@ -1517,13 +1547,19 @@ build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
         let fresh = "hgl-ai build override fresh 20261127-083000-7b4fa3 --reason TEXT";
         fail["way_out"] = json!(fresh);
         let out = super::status(&fail);
-        assert!(out.starts_with("build 20261127-083000-7b4fa3  FAIL\n"), "{out}");
+        assert!(
+            out.starts_with("build 20261127-083000-7b4fa3  FAIL\n"),
+            "{out}"
+        );
         assert!(out.contains("  test  fail         81s  exit 101"), "{out}");
         assert!(
             out.contains("src/lib.rs:10:5 [E0308] mismatched types  [test 1234-2345]"),
             "{out}"
         );
-        assert!(out.contains("warnings: 4 (unused_variables 3, dead_code 1)\n"), "{out}");
+        assert!(
+            out.contains("warnings: 4 (unused_variables 3, dead_code 1)\n"),
+            "{out}"
+        );
         assert!(out.contains(&format!("way_out:  {fresh}\n")), "{out}");
 
         let not_run = json!({

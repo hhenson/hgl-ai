@@ -2923,8 +2923,14 @@ mod tests {
 
             let (code, text, err) = run(&["build", "status", id]).await;
             assert_eq!(code, command::EXIT_OK, "{id}: {err}");
-            assert!(serde_json::from_str::<Value>(&text).is_err(), "{id}: {text}");
-            assert!(text.starts_with(&format!("build {id}  {want_status}")), "{text}");
+            assert!(
+                serde_json::from_str::<Value>(&text).is_err(),
+                "{id}: {text}"
+            );
+            assert!(
+                text.starts_with(&format!("build {id}  {want_status}")),
+                "{text}"
+            );
             assert!(text.contains("repo:     hgl-ai\n"), "{text}");
             assert!(text.contains("unit:     builder\n"), "{text}");
             assert!(text.contains("host:     host-a\n"), "{text}");
