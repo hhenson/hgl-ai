@@ -285,7 +285,12 @@ async fn a_report_covers_what_happened_since_the_last_one() {
     assert_eq!(doc["through"].as_i64().unwrap() - since, 3600);
     assert_eq!(
         doc["reports"],
-        json!([{ "seq": 1, "at": "20261218T010000Z", "body": "## Landed\n\nTwo." }])
+        json!([{
+            "seq": 1,
+            "at": "20261218T010000Z",
+            "sender": "seat-a",
+            "body": "## Landed\n\nTwo.",
+        }])
     );
     assert_eq!(
         (&doc["sender"], &doc["body"]),
@@ -360,6 +365,36 @@ async fn the_reports_are_listed_newest_first() {
     assert_eq!(absent.value["found"], false);
     let none = list(&["list", "--gate-speed"]).await;
     assert_eq!(none.text, "no gate-speed report yet\n");
+}
+
+#[tokio::test]
+async fn a_report_is_found_by_its_sender_and_its_place() {
+    let fleet = Fleet::new(&[]).await;
+    let hub = fleet.notifier();
+    let _up = fleet.start().await;
+    let run = async |args: &[&str]| {
+        let cmd = report::parse(args, None).unwrap();
+        report::list(&hub, &cmd).await
+    };
+    let none = run(&["show"]).await.unwrap_err();
+    assert_eq!(none.to_string(), "no report is held");
+    for (seat, body) in [("seat-a", "One."), ("seat-b", "Two."), ("seat-a", "Three.")] {
+        report::post(&hub, seat, body).await.unwrap();
+        fleet.after(60);
+    }
+    let of_b = run(&["list", "--from", "seat-b", "--max", "1"]).await;
+    let of_b = of_b.unwrap();
+    let reports = of_b.value["reports"].as_array().unwrap();
+    assert_eq!((reports.len(), &reports[0]["seq"]), (1, &json!(2)));
+    assert!(schema::accepts("doc.notifier.report.v1", &of_b.value));
+    let of_c = run(&["list", "--from", "seat-c"]).await.unwrap();
+    let first = "no report from seat-c in 7 day(s)\n";
+    assert!(of_c.text.starts_with(first), "{}", of_c.text);
+    let newest = run(&["show"]).await.unwrap();
+    let text = "--- 20261218T000200Z from seat-a (seq 3) ---\nThree.\n";
+    assert_eq!(newest.text, text);
+    let earlier = run(&["show", "2", "--from", "seat-a"]).await.unwrap();
+    assert_eq!(earlier.value["body"], "One.");
 }
 
 /// Two posts at once: the later takes the revision of the other, and none is lost.

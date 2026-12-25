@@ -925,7 +925,8 @@ impl Bridge {
                 continue;
             };
             let of_lines = |d: &Delivery| d.message.as_ref().is_ok_and(gather::is);
-            let kept = run.topic.is_none() && run.deliveries().any(of_lines);
+            let kept =
+                run.topic.is_none() && (deputy::is(&seat.cfg) || run.deliveries().any(of_lines));
             let decided = match run.decide(body, by) {
                 Ok(decided) => decided,
                 Err(reply) => return Ok(reply),

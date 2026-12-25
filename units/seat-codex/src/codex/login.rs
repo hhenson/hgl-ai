@@ -13,8 +13,14 @@ use super::{Config, VARIABLE, auth};
 use hgl_ai_kit::adaptor::binding::account_ok;
 use hgl_ai_kit::adaptor::{proc, unattended};
 
-/// The most time a sign-in may take, from the start of the CLI.
+/// The default most time a sign-in may take, from the start of the CLI.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The sign-in deadline from `cfg.login_timeout()`.
+pub fn deadline(cfg: &Config) -> tokio::time::Sleep {
+    tokio::time::sleep(cfg.login_timeout())
+}
+
 /// The most of the CLI's output read for the address, in lines and in all.
 const MAX_LINES: usize = 200;
 const MAX_OUTPUT: u64 = 1 << 20;

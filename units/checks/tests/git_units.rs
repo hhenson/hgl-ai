@@ -283,3 +283,54 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
     repo.commit();
     assert_output(repo.check("units", &[]), 0, &["units: pass"]);
 }
+
+/// `--rule` in each command that judges a change: the rule that finds something fails the
+/// run and is the only one reported, and another rule of the command passes.
+#[test]
+fn rule_reports_and_counts_only_the_named_rules() {
+    let repo = repo();
+    let base = repo.rev("HEAD");
+    repo.write("contracts/tree/evt.tree.changed.v1.schema.json", "{");
+    repo.write(
+        "units/tree/runtime.toml",
+        &format!(
+            "base = \"nats://{}:4222\"\n",
+            ["primary", "corp", "net"].join(".")
+        ),
+    );
+    repo.write("units/cap/README.md", "a unit with nothing else\n");
+    repo.commit();
+
+    let based = ["--base", base.as_str()];
+    for (command, options, found, other) in [
+        ("units", &[][..], "recipe", "lock-source"),
+        ("change", &based[..], "one-area", "unit-name"),
+        ("contracts", &[][..], "not-json", "level"),
+        ("literals", &[][..], "deployment-literal", "none"),
+    ] {
+        let with = |rules: &[&'static str]| -> Vec<&str> {
+            options
+                .iter()
+                .copied()
+                .chain(rules.iter().copied())
+                .collect()
+        };
+        let (stdout, _) = repo.assert_both_forms(
+            command,
+            &with(&["--json", "--rule", found, "--rule", other]),
+            3,
+            &[],
+        );
+        let result: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(result["rules"], serde_json::json!([found]), "{command}");
+
+        let (stdout, _) = repo.assert_both_forms(
+            command,
+            &with(&["--rule", other]),
+            0,
+            &[&format!("{command} (only {other}): pass")],
+        );
+        assert!(!stdout.contains(&format!("{found}: ")), "{stdout}");
+        repo.assert_both_forms(command, &with(&["--rule="]), 2, &["--rule needs"]);
+    }
+}

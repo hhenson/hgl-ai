@@ -115,6 +115,8 @@ struct Forge {
     fail_after_post: bool,
     oversize: bool,
     criss_cross: bool,
+    /// Additional older `main` boundary commits on the head merge, dominated by `BASE`.
+    merges: usize,
     /// Comparison reads get a proxy's page or lose their count, with HTTP 200.
     corrupt: bool,
     capped: bool,
@@ -182,6 +184,7 @@ impl Default for Forge {
             fail_after_post: false,
             oversize: false,
             criss_cross: false,
+            merges: 0,
             corrupt: false,
             capped: false,
             unavailable: false,
@@ -549,6 +552,21 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     json!([{"sha":BASE}])
                 } else {
                     json!([{"sha":head,"parents":[{"sha":BASE},{"sha":NEXT}]}])
+                }
+            }
+            _ if path.starts_with("commits?") && f.merges > 0 => {
+                if path.contains("&limit=1&") {
+                    if path.contains(&format!("&not={BASE}&")) {
+                        json!([])
+                    } else {
+                        json!([{"sha":BASE}])
+                    }
+                } else {
+                    let mut parents: Vec<Value> = (1..=f.merges)
+                        .map(|i| json!({"sha":format!("{i:040x}")}))
+                        .collect();
+                    parents.push(json!({"sha":BASE}));
+                    json!([{"sha":head,"parents":parents}])
                 }
             }
             _ if path.starts_with("commits?") => {

@@ -2,15 +2,18 @@
 //! `usage pr REPO#PR`, and `usage costs [--repo REPO] [--limit N]` on `MemoryHub` and
 //! `ScriptedClock` (hgl-ai#5447, hgl-ai#5501).
 
+use std::fs;
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use hgl_ai_kit::clock::parse_stamp;
-use hgl_ai_kit::command::{self as kit_cmd, WithValue, exit_code_for};
+use hgl_ai_kit::command::{self as kit_cmd, EXIT_FAIL, EXIT_USAGE, WithValue, exit_code_for};
 use hgl_ai_kit::hub::memory::MemoryHub;
+use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::{Hub, ScriptedClock, Seat};
 use hgl_ai_usage::task::{Bound, Change, Task, TaskUsage, Tokens};
-use hgl_ai_usage::{Runtime, command, cost, schema, usage_doc_name};
+use hgl_ai_usage::{Runtime, command, cost, program, schema, usage_doc_name};
 use serde_json::{Value, json};
 
 use super::tasks::inputs;
@@ -1157,4 +1160,256 @@ async fn usage_pr_and_costs_json_and_errors_through_kit() {
     let (code, out, err) = invoke_cli(hub, "usage costs --limit 0 --json").await;
     assert_eq!((code, out.as_str()), (2, ""));
     assert!(err.starts_with("usage: "), "{err}");
+}
+
+fn run_usage_health(host_file: &Path, args: &[&str], stdin: &str) -> (i32, String, String) {
+    let host_str = host_file.to_str().unwrap().to_owned();
+    let mut argv = vec!["--host-file".to_owned(), host_str];
+    argv.extend(args.iter().map(|s| (*s).to_owned()));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = kit_cmd::run(
+        &program::Usage,
+        &argv,
+        &mut stdin.as_bytes(),
+        &mut out,
+        &mut err,
+    );
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+#[test]
+fn usage_health_reports_healthy_config_plain_and_json() {
+    let dir = OwnedDir::new("usage-health-ok").unwrap();
+    let cred = dir.path().join("usage.nk");
+    fs::write(&cred, "SUAA-placeholder").unwrap();
+    let host = dir.path().join("host.toml");
+    fs::write(
+        &host,
+        format!(
+            "[usage]\nseat_days = 92\n[usage.hub]\nurl = \"nats://127.0.0.1:1\"\n\
+             credential = {cred:?}\n"
+        ),
+    )
+    .unwrap();
+
+    let (code_a, out_a, err_a) = run_usage_health(&host, &["health"], "");
+    let (code_b, out_b, err_b) = run_usage_health(&host, &["usage", "health"], "");
+    assert_eq!((code_a, err_a.as_str()), (0, ""), "{out_a}");
+    assert_eq!((code_b, err_b.as_str()), (0, ""), "{out_b}");
+    assert_eq!(out_a, out_b);
+    let lines: Vec<&str> = out_a.lines().collect();
+    assert_eq!(lines.len(), 4, "{out_a}");
+    assert_eq!(lines[0], format!("usage {}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(lines[1], "ok   settings: seat_days = 92");
+    assert_eq!(lines[2], "ok   credential: readable");
+    assert!(lines[3].starts_with("ok   schemas: "), "{out_a}");
+    assert!(!out_a.contains("SUAA-placeholder"));
+
+    fn check_name(c: &Value) -> &str {
+        c["name"].as_str().unwrap()
+    }
+
+    let mut json_outputs = Vec::new();
+    for args in [
+        &["health", "--json"][..],
+        &["usage", "health", "--json"][..],
+    ] {
+        let (code, out, err) = run_usage_health(&host, args, "");
+        assert_eq!((code, err.as_str()), (0, ""), "{args:?}: {out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["unit"], "usage");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        let checks = v["checks"].as_array().unwrap();
+        let names: Vec<&str> = checks.iter().map(check_name).collect();
+        assert_eq!(names, ["settings", "credential", "schemas"]);
+        assert!(checks.iter().all(|c| c["level"] == "ok"), "{v}");
+        json_outputs.push(v);
+    }
+    assert_eq!(json_outputs[0], json_outputs[1]);
+
+    // Default seat_days and boundary values 1 and 366 all pass.
+    let cases = [
+        ("", 92usize),
+        ("seat_days = 1\n", 1),
+        ("seat_days = 366\n", 366),
+    ];
+    for (setting, expected) in cases {
+        fs::write(
+            &host,
+            format!(
+                "[usage]\n{setting}[usage.hub]\nurl = \"nats://127.0.0.1:1\"\n\
+                 credential = {cred:?}\n"
+            ),
+        )
+        .unwrap();
+        let (code, out, err) = run_usage_health(&host, &["usage", "health", "--json"], "");
+        assert_eq!((code, err.as_str()), (0, ""), "{expected}: {out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["checks"][0]["level"], "ok");
+        assert_eq!(v["checks"][0]["detail"], format!("seat_days = {expected}"));
+    }
+}
+
+#[test]
+fn usage_health_detects_bad_settings_seat_days_credential_and_usage_errors() {
+    let dir = OwnedDir::new("usage-health-bad").unwrap();
+    let cred = dir.path().join("usage.nk");
+    fs::write(&cred, "SUAA-placeholder").unwrap();
+    let host = dir.path().join("host.toml");
+
+    // Out-of-range seat_days (0 and 367) fail settings while still reporting credential & schemas.
+    for bad_days in [0usize, 367] {
+        fs::write(
+            &host,
+            format!(
+                "[usage]\nseat_days = {bad_days}\n[usage.hub]\nurl = \"nats://127.0.0.1:1\"\n\
+                 credential = {cred:?}\n"
+            ),
+        )
+        .unwrap();
+        for args in [
+            &["health", "--json"][..],
+            &["usage", "health", "--json"][..],
+        ] {
+            let (code, out, err) = run_usage_health(&host, args, "");
+            assert_eq!(code, EXIT_FAIL, "{bad_days} {args:?}: {out}");
+            assert!(err.contains("a check failed"), "{err}");
+            let v: Value = serde_json::from_str(&out).unwrap();
+            let checks = v["checks"].as_array().unwrap();
+            assert_eq!(checks.len(), 3, "{v}");
+            assert_eq!(checks[0]["name"], "settings");
+            assert_eq!(checks[0]["level"], "fail");
+            assert!(checks[0]["detail"].as_str().unwrap().contains("1..=366"));
+            assert_eq!(checks[1]["name"], "credential");
+            assert_eq!(checks[1]["level"], "ok");
+            assert_eq!(checks[2]["name"], "schemas");
+            assert_eq!(checks[2]["level"], "ok");
+        }
+        let (code, out, err) = run_usage_health(&host, &["usage", "health"], "");
+        assert_eq!(code, EXIT_FAIL);
+        assert!(out.contains("FAIL settings:"), "{out}");
+        assert!(out.contains("ok   credential: readable"), "{out}");
+        assert!(out.contains("ok   schemas:"), "{out}");
+        assert!(err.contains("a check failed"), "{err}");
+    }
+
+    // Missing credential fails credential while settings and schemas pass.
+    let missing_cred = dir.path().join("missing.nk");
+    fs::write(
+        &host,
+        format!(
+            "[usage]\nseat_days = 30\n[usage.hub]\nurl = \"nats://127.0.0.1:1\"\n\
+             credential = {missing_cred:?}\n"
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["health", "--json"][..],
+        &["usage", "health", "--json"][..],
+    ] {
+        let (code, out, _) = run_usage_health(&host, args, "");
+        assert_eq!(code, EXIT_FAIL, "{args:?}: {out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let checks = v["checks"].as_array().unwrap();
+        assert_eq!(checks[0]["name"], "settings");
+        assert_eq!(checks[0]["level"], "ok");
+        assert_eq!(checks[1]["name"], "credential");
+        assert_eq!(checks[1]["level"], "fail");
+        assert!(checks[1]["fix"].as_str().is_some());
+        assert_eq!(checks[2]["name"], "schemas");
+        assert_eq!(checks[2]["level"], "ok");
+    }
+
+    // Directory as credential fails credential cleanly.
+    let cred_dir = dir.path().join("cred-dir");
+    fs::create_dir(&cred_dir).unwrap();
+    let dir_cfg = format!("[usage.hub]\nurl = \"nats://127.0.0.1:1\"\ncredential = {cred_dir:?}\n");
+    fs::write(&host, dir_cfg).unwrap();
+    let (code, out, _) = run_usage_health(&host, &["usage", "health", "--json"], "");
+    assert_eq!(code, EXIT_FAIL);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["checks"][1]["name"], "credential");
+    assert_eq!(v["checks"][1]["level"], "fail");
+    assert!(
+        v["checks"][1]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not a regular file")
+    );
+
+    // On Linux, a regular file that opens cleanly but fails on read must fail credential.
+    #[cfg(target_os = "linux")]
+    {
+        let proc_mem = Path::new("/proc/self/mem");
+        if std::fs::File::open(proc_mem).is_ok() {
+            let mem_cfg =
+                format!("[usage.hub]\nurl = \"nats://127.0.0.1:1\"\ncredential = {proc_mem:?}\n");
+            fs::write(&host, mem_cfg).unwrap();
+            let (code, out, _) = run_usage_health(&host, &["usage", "health", "--json"], "");
+            assert_eq!(code, EXIT_FAIL);
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["checks"][1]["name"], "credential");
+            assert_eq!(v["checks"][1]["level"], "fail");
+        }
+    }
+
+    // Missing host file and missing [usage.hub] fail settings while still reporting schemas.
+    let missing_host = dir.path().join("absent.toml");
+    let (code, out, _) = run_usage_health(&missing_host, &["usage", "health", "--json"], "");
+    assert_eq!(code, EXIT_FAIL);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let checks = v["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2, "{v}");
+    assert_eq!(checks[0]["name"], "settings");
+    assert_eq!(checks[0]["level"], "fail");
+    assert_eq!(checks[1]["name"], "schemas");
+    assert_eq!(checks[1]["level"], "ok");
+
+    fs::write(&host, "[usage]\nseat_days = 10\n").unwrap();
+    let (code, out, _) = run_usage_health(&host, &["usage", "health", "--json"], "");
+    assert_eq!(code, EXIT_FAIL);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["checks"][0]["name"], "settings");
+    assert_eq!(v["checks"][0]["level"], "fail");
+    assert_eq!(v["checks"][1]["name"], "schemas");
+    assert_eq!(v["checks"][1]["level"], "ok");
+
+    // Extra positional argument and --request return EXIT_USAGE (2) without reading payload.
+    let (code, out, err) = run_usage_health(&host, &["usage", "health", "unexpected"], "");
+    assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
+    assert!(err.contains("usage: hgl-ai usage health [--json]"), "{err}");
+
+    let (code, out, err) = run_usage_health(&host, &["usage", "health", "--request", "-"], "{}");
+    assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
+    assert!(err.contains("usage: hgl-ai usage health [--json]"), "{err}");
+
+    let h = host.to_str().unwrap();
+    for raw in [
+        &["--host-file", h, "health", "unexpected"][..],
+        &["--host-file", h, "health", "--request", "-"][..],
+        &["--host-file", h, "usage", "health", "unexpected"][..],
+        &["--host-file", h, "usage", "health", "--request", "-"][..],
+    ] {
+        let raw_args: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
+        let mut bad_json = b"{not valid json".as_slice();
+        let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+        let code = program::run_args(
+            &raw_args,
+            kit_cmd::parse,
+            &mut bad_json,
+            &mut out_buf,
+            &mut err_buf,
+        );
+        assert_eq!(code, EXIT_USAGE, "{raw:?}");
+        assert!(out_buf.is_empty(), "{raw:?}");
+        let err = String::from_utf8(err_buf).unwrap();
+        assert!(
+            err.contains("usage: hgl-ai usage health [--json]"),
+            "{raw:?}: {err}"
+        );
+    }
 }

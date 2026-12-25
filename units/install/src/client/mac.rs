@@ -258,6 +258,347 @@ pub(super) fn single_path(home: &Path) -> String {
     format!("{h}/.local/bin/v3/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/toolchain/bin:{h}/.cargo/bin")
 }
 
+/// 512-byte sectors per GiB, as `hdiutil attach -nomount ram://<sectors>` expects.
+const SECTORS_PER_GIB: u64 = 1 << 21;
+
+/// What a Mac tester launcher should do for `[tester] scratch` before `exec`.
+enum ScratchPlan<'a> {
+    None,
+    Volume {
+        path: &'a str,
+        name: &'a str,
+        sectors: u64,
+        bytes: u64,
+    },
+    Unsupported {
+        path: &'a str,
+    },
+}
+
+/// Inspect `[tester]` settings to decide whether a Mac launcher should make an APFS
+/// disk in memory (`scratch` set and `scratch_memory_gib > 0`). Any absolute path the
+/// tester accepts is accepted here too; unsupported layouts warn at launch rather than
+/// failing staging or stopping the tester (hgl-ai#5563).
+fn scratch_plan(settings: &toml::Table) -> Result<ScratchPlan<'_>> {
+    let scratch = match settings.get("scratch") {
+        None => None,
+        Some(value) => {
+            let path = value
+                .as_str()
+                .context("tester.scratch must be an absolute path")?;
+            ensure!(
+                Path::new(path).is_absolute(),
+                "tester.scratch must be an absolute path"
+            );
+            Some(path)
+        }
+    };
+    let gib = match settings.get("scratch_memory_gib") {
+        None => 0u32,
+        Some(value) => value
+            .as_integer()
+            .and_then(|n| u32::try_from(n).ok())
+            .context("tester.scratch_memory_gib must be a non-negative integer")?,
+    };
+    let Some(path) = scratch else {
+        return Ok(ScratchPlan::None);
+    };
+    if gib == 0 {
+        return Ok(ScratchPlan::None);
+    }
+    let valid_name = |name: &&str| {
+        let ok = |b: u8| b.is_ascii_alphanumeric() || b"._- ".contains(&b);
+        let len = (1..=255).contains(&name.len());
+        len && !name.starts_with(['.', '-', ' ']) && !name.ends_with(' ') && name.bytes().all(ok)
+    };
+    Ok(match path.strip_prefix("/Volumes/").filter(valid_name) {
+        Some(name) => ScratchPlan::Volume {
+            path,
+            name,
+            sectors: u64::from(gib) * SECTORS_PER_GIB,
+            bytes: u64::from(gib) << 30,
+        },
+        None => ScratchPlan::Unsupported { path },
+    })
+}
+
+/// Shell step for a Mac tester launcher: make an APFS disk in memory at `path` when
+/// nothing is mounted there, mode 0700. A failure warns on stderr, cleans up any newly
+/// attached disk, and never stops the tester from starting (hgl-ai#5563).
+fn render_scratch_disk(path: &str, name: &str, sectors: u64, bytes: u64) -> String {
+    let path = shell_quote(path);
+    let name = shell_quote(name);
+    format!(
+        r#"(
+    scratch={path}
+    mounted_dev() {{
+        [ -d "$1" ] && [ ! -L "$1" ] || return 1
+        line=$(df -P "$1" 2>/dev/null | awk 'NR == 2 {{ print }}') || return 1
+        [ -n "$line" ] || return 1
+        mp=$(printf '%s\n' "$line" | awk '{{ sub(/^.*[[:space:]][0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+([0-9]+%|-)[[:space:]]+/, ""); print }}')
+        [ "$mp" = "$1" ] || return 1
+        printf '%s\n' "$line" | awk '{{ print $1 }}'
+    }}
+    warn() {{
+        printf 'warning: tester scratch %s: %s\n' "$scratch" "$1" >&2
+    }}
+    detach() {{
+        hdiutil detach "$1" >/dev/null 2>&1 || hdiutil detach -force "$1" >/dev/null 2>&1 || :
+    }}
+    is_store_of() {{
+        base=$1
+        cand=$2
+        case "$cand" in
+            "$base") return 0 ;;
+            "${{base}}s"[0-9]*)
+                case "${{cand#"${{base}}s"}}" in
+                    *[!0-9]*) return 1 ;;
+                    *) return 0 ;;
+                esac ;;
+            *) return 1 ;;
+        esac
+    }}
+    owns_volume() {{
+        base=${{1#/dev/}}
+        vol=$2
+        case "$vol" in
+            /dev/*)
+                if is_store_of "$base" "${{vol#/dev/}}"; then
+                    return 0
+                fi ;;
+            *) return 1 ;;
+        esac
+        info=$(diskutil info "$vol" 2>/dev/null) || return 1
+        store=$(printf '%s\n' "$info" | awk -F: '
+            /^[[:space:]]*APFS Physical Store:/ {{
+                v = $2
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                print v
+                exit
+            }}
+        ')
+        if [ -z "$store" ]; then
+            container=$(printf '%s\n' "$info" | awk -F: '
+                /^[[:space:]]*(APFS Container|Part of Whole):/ {{
+                    v = $2
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                    print v
+                    exit
+                }}
+            ')
+            case "$container" in
+                disk[0-9]*)
+                    case "${{container#disk}}" in
+                        *[!0-9]*) container= ;;
+                    esac ;;
+                *) container= ;;
+            esac
+            if [ -n "$container" ]; then
+                cinfo=$(diskutil info "/dev/$container" 2>/dev/null) || return 1
+                store=$(printf '%s\n' "$cinfo" | awk -F: '
+                    /^[[:space:]]*APFS Physical Store:/ {{
+                        v = $2
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                        print v
+                        exit
+                    }}
+                ')
+            fi
+        fi
+        [ -n "$store" ] && is_store_of "$base" "$store"
+    }}
+    find_volume() {{
+        base=${{1#/dev/}}
+        out=$2
+        vol=$(diskutil apfs list 2>/dev/null | awk -v base="$base" '
+            /Container disk[0-9]+|APFS Container Reference:/ {{ in_ours = 0 }}
+            /APFS Physical Store Disk:/ {{
+                s = $NF
+                in_ours = (s == base || (index(s, base "s") == 1 && substr(s, length(base) + 2) ~ /^[0-9]+$/))
+            }}
+            in_ours && /APFS Volume Disk/ {{
+                for (i = 1; i <= NF; i++) {{
+                    if ($i ~ /^disk[0-9]+s[0-9]+$/) {{
+                        print "/dev/" $i
+                        exit
+                    }}
+                }}
+            }}
+        ')
+        if [ -z "$vol" ]; then
+            vol=$(printf '%s\n' "$out" | awk '
+                /Formatting disk[0-9]+s[0-9]+ / {{
+                    for (i = 1; i <= NF; i++) {{
+                        if ($i ~ /^disk[0-9]+s[0-9]+$/) {{
+                            print "/dev/" $i
+                            exit
+                        }}
+                    }}
+                }}
+            ')
+        fi
+        [ -n "$vol" ] && owns_volume "$1" "$vol" && printf '%s\n' "$vol"
+    }}
+    if mounted_dev "$scratch" >/dev/null; then
+        exit 0
+    fi
+    existing_empty=0
+    if [ -d "$scratch" ] && [ ! -L "$scratch" ]; then
+        rmdir "$scratch" 2>/dev/null || :
+    fi
+    if [ -e "$scratch" ] || [ -L "$scratch" ]; then
+        if [ -d "$scratch" ] && [ ! -L "$scratch" ]; then
+            if ! entries=$(ls -A "$scratch" 2>/dev/null); then
+                warn 'exists and cannot be read'
+                exit 0
+            fi
+            if [ -n "$entries" ]; then
+                warn 'exists, is not empty, and nothing is mounted there'
+                exit 0
+            fi
+            existing_empty=1
+        else
+            warn 'exists and nothing is mounted there'
+            exit 0
+        fi
+    fi
+    before_ok=0
+    before_disks=
+    if before_raw=$(diskutil list 2>/dev/null); then
+        before_disks=$(printf '%s\n' "$before_raw" | awk '/^\/dev\/disk[0-9]+[[:space:]]/ {{ printf " %s", $1 }}')
+        if [ -n "$before_disks" ]; then
+            before_ok=1
+        fi
+    fi
+    if ! raw=$(hdiutil attach -nomount ram://{sectors}); then
+        warn 'hdiutil attach failed'
+        exit 0
+    fi
+    dev=$(printf '%s\n' "$raw" | awk '
+        NF == 0 {{ next }}
+        {{
+            lines++
+            if (lines == 1 && NF == 1 && $1 ~ /^\/dev\/disk[0-9]+$/) {{
+                ok = $1
+            }} else {{
+                bad = 1
+            }}
+        }}
+        END {{ if (lines == 1 && !bad) print ok }}
+    ')
+    if [ -z "$dev" ]; then
+        cand=$(printf '%s\n' "$raw" | awk '
+            {{
+                for (i = 1; i <= NF; i++) {{
+                    if ($i ~ /^\/dev\/r?disk[0-9]+(s[0-9]+)?$/) {{
+                        d = $i
+                        sub(/^\/dev\/r?disk/, "/dev/disk", d)
+                        sub(/s[0-9]+$/, "", d)
+                        if (!seen[d]++) {{
+                            count++
+                            only = d
+                        }}
+                    }}
+                }}
+            }}
+            END {{ if (count == 1) print only }}
+        ')
+        identified=0
+        if [ -n "$cand" ] && [ "$before_ok" = 1 ]; then
+            case "$before_disks " in
+                *" $cand "*) ;;
+                *)
+                    if cinfo=$(diskutil info "$cand" 2>/dev/null) && printf '%s\n' "$cinfo" | awk -v bytes={bytes} '
+                        /^[[:space:]]*Whole:[[:space:]]*Yes[[:space:]]*$/ {{ whole = 1 }}
+                        /^[[:space:]]*Protocol:[[:space:]]*Disk Image[[:space:]]*$/ {{ proto = 1 }}
+                        /^[[:space:]]*Disk Size:/ && index($0, "(" bytes " Bytes)") > 0 {{ size = 1 }}
+                        /^[[:space:]]*Mounted:[[:space:]]*(No|Not applicable( \([^)]*\))?)[[:space:]]*$/ {{ unmounted = 1 }}
+                        END {{ exit !(whole && proto && size && unmounted) }}
+                    '; then
+                        identified=1
+                    fi ;;
+            esac
+        fi
+        if [ "$identified" = 1 ]; then
+            if hdiutil detach "$cand" >/dev/null 2>&1; then
+                warn "unexpected hdiutil output (detached $cand)"
+            else
+                warn "unexpected hdiutil output; failed to detach $cand (memory disk may remain attached)"
+            fi
+        else
+            warn 'unexpected hdiutil output; memory disk may remain attached'
+        fi
+        exit 0
+    fi
+    if ! erase_out=$(diskutil erasevolume APFS {name} "$dev"); then
+        detach "$dev"
+        warn 'diskutil erasevolume failed'
+        exit 0
+    fi
+    if [ "$existing_empty" = 1 ]; then
+        new_vol=$(find_volume "$dev" "$erase_out") || new_vol=
+        if [ -z "$new_vol" ] || ! diskutil unmount "$new_vol" >/dev/null || ! diskutil mount -mountPoint "$scratch" "$new_vol" >/dev/null; then
+            detach "$dev"
+            warn 'could not mount volume on existing empty scratch directory'
+            exit 0
+        fi
+    fi
+    if ! vol=$(mounted_dev "$scratch"); then
+        detach "$dev"
+        warn 'volume did not mount there'
+        exit 0
+    fi
+    if ! owns_volume "$dev" "$vol"; then
+        detach "$dev"
+        warn 'volume at scratch does not belong to the new memory disk'
+        exit 0
+    fi
+    if ! chmod 700 "$scratch"; then
+        detach "$dev"
+        warn 'chmod 700 failed'
+        exit 0
+    fi
+) || :
+"#
+    )
+}
+
+/// Shell step when `[tester]` requests an in-memory disk at a path that cannot be mounted
+/// directly by `diskutil erasevolume APFS`: warn if nothing is mounted there and still
+/// start the tester (hgl-ai#5563).
+fn render_unsupported_scratch(path: &str) -> String {
+    let path = shell_quote(path);
+    format!(
+        r#"(
+    scratch={path}
+    mounted() {{
+        [ -d "$1" ] && [ ! -L "$1" ] || return 1
+        mp=$(df -P "$1" 2>/dev/null | awk 'NR == 2 {{ sub(/^.*[[:space:]][0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+([0-9]+%|-)[[:space:]]+/, ""); print }}') || return 1
+        [ "$mp" = "$1" ]
+    }}
+    if ! mounted "$scratch"; then
+        printf 'warning: tester scratch %s: automatic memory disk requires /Volumes/<name>\n' "$scratch" >&2
+    fi
+) || :
+"#
+    )
+}
+
+/// Optional shell block before `exec` in a Mac tester's launcher, when `[tester]` sets
+/// `scratch` and a non-zero `scratch_memory_gib` (hgl-ai#5563).
+pub(super) fn scratch_disk(settings: &toml::Table) -> Result<String> {
+    Ok(match scratch_plan(settings)? {
+        ScratchPlan::None => String::new(),
+        ScratchPlan::Volume {
+            path,
+            name,
+            sectors,
+            bytes,
+        } => render_scratch_disk(path, name, sectors, bytes),
+        ScratchPlan::Unsupported { path } => render_unsupported_scratch(path),
+    })
+}
+
 /// The files of a contract tree by their path in it. An installed one is
 /// private. The reviewed digest covers the bytes read here, and only those are
 /// published, so the modes of a source do not matter.
@@ -788,6 +1129,77 @@ mod tests {
             for app in WORKERS {
                 assert_eq!(local(&mac, &host, "_v3b", app).2, Local::Unsure);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tester_memory_scratch_validates_settings_and_computes_sectors() -> Result<()> {
+        let parse = |text: &str| -> Result<String> {
+            let table: toml::Table = toml::from_str(text)?;
+            scratch_disk(&table)
+        };
+        for empty in [
+            "",
+            "scratch_memory_gib = 32",
+            "scratch = '/srv/scratch'",
+            "scratch = '/srv/scratch'\nscratch_memory_gib = 0",
+            "scratch = '/Volumes/hgl-scratch'\nscratch_memory_gib = 0",
+        ] {
+            assert_eq!(parse(empty)?, "", "{empty}");
+        }
+        let script = parse("scratch = '/Volumes/hgl-scratch'\nscratch_memory_gib = 32")?;
+        for part in [
+            "scratch=/Volumes/hgl-scratch",
+            "ram://67108864",
+            "diskutil erasevolume APFS hgl-scratch \"$dev\"",
+            "chmod 700 \"$scratch\"",
+            ") || :\n",
+        ] {
+            assert!(script.contains(part), "{part}\n{script}");
+        }
+        assert!(!script.contains("<<"), "{script}");
+        let one = parse("scratch = '/Volumes/HGL_Scratch.1'\nscratch_memory_gib = 1")?;
+        assert!(one.contains("ram://2097152"), "{one}");
+        assert!(one.contains("APFS HGL_Scratch.1"), "{one}");
+        let spaced = parse("scratch = '/Volumes/Build Scratch'\nscratch_memory_gib = 16")?;
+        assert!(spaced.contains("ram://33554432"), "{spaced}");
+        assert!(
+            spaced.contains("scratch='/Volumes/Build Scratch'"),
+            "{spaced}"
+        );
+        assert!(
+            spaced.contains("diskutil erasevolume APFS 'Build Scratch' \"$dev\""),
+            "{spaced}"
+        );
+        for (bad, why) in [
+            ("scratch = 123", "absolute path"),
+            ("scratch = ''", "absolute path"),
+            ("scratch = 'Volumes/hgl-scratch'", "absolute path"),
+            ("scratch_memory_gib = -1", "non-negative integer"),
+            ("scratch_memory_gib = '32'", "non-negative integer"),
+            ("scratch_memory_gib = 4294967296", "non-negative integer"),
+        ] {
+            let err = parse(bad).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        // Unsupported layouts warn at launch rather than failing staging.
+        for unsupported in [
+            "/srv/scratch",
+            "/Volumes/",
+            "/Volumes/build/scratch",
+            "/Volumes/hgl-scratch/",
+            "/Volumes/.hidden",
+            "/Volumes/-flag",
+            "/Volumes/bad;cmd",
+        ] {
+            let text = format!("scratch = '{unsupported}'\nscratch_memory_gib = 16");
+            let script = parse(&text)?;
+            assert!(
+                script.contains("automatic memory disk requires /Volumes/<name>"),
+                "{unsupported}: {script}"
+            );
+            assert!(!script.contains("hdiutil"), "{unsupported}: {script}");
         }
         Ok(())
     }
@@ -1624,6 +2036,523 @@ echo confined
         // Nor does a job run that launchd does not know.
         stage(old, &Output::failure(113, ""))?;
         assert_eq!(program()?, old);
+        Ok(())
+    }
+
+    #[test]
+    fn tester_launcher_makes_the_scratch_disk_and_never_stops_on_failure() -> Result<()> {
+        let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("scratch-disk")?;
+        let root = dir.path().canonicalize()?;
+        let bin = root.join("bin");
+        let state = root.join("state");
+        let vols = root.join("Volumes");
+        let target = vols.join("hgl-scratch");
+        let df_stub = r#"#!/bin/sh
+set -eu
+state=${0%/bin/*}/state
+[ "$1" = -P ] && [ "$#" = 2 ]
+if [ -f "$state/mounted" ]; then
+    dev=$(awk 'NR == 1 { print $1 }' "$state/mounted")
+    mp=$(awk 'NR == 1 { sub(/^[^ ]+ /, ""); print }' "$state/mounted")
+    if [ "$mp" = "$2" ]; then
+        printf 'Filesystem 512-blocks Used Available Capacity Mounted on\n'
+        printf '%s 67108864 1234 67096519 1%% %s\n' "$dev" "$2"
+        exit 0
+    fi
+fi
+printf 'Filesystem 512-blocks Used Available Capacity Mounted on\n'
+printf '/dev/disk3s1s1 965595304 21474832 412345678 5%% /\n'
+"#;
+        let hdiutil_stub = r#"#!/bin/sh
+set -eu
+state=${0%/bin/*}/state
+printf 'hdiutil %s\n' "$*" >> "$state/calls"
+case "$1" in
+attach)
+    if [ -e "$state/hdiutil_fail" ]; then exit 1; fi
+    if [ -e "$state/attach_orphan" ]; then
+        printf '/dev/disk9 (disk image)\n' > "$state/extra_disk"
+    fi
+    if [ -f "$state/hdiutil_out" ]; then
+        cat "$state/hdiutil_out"
+    else
+        printf '/dev/disk9          \n'
+    fi ;;
+detach)
+    if [ -e "$state/detach_first_fail" ] && [ "$2" != -force ]; then exit 1; fi
+    rm -f "$state/extra_disk"
+    if [ ! -e "$state/keep_foreign_mount" ]; then
+        rm -f "$state/mounted"
+    fi ;;
+*) exit 1 ;;
+esac
+"#;
+        let diskutil_stub = r#"#!/bin/sh
+set -eu
+state=${0%/bin/*}/state
+vols=${0%/bin/*}/Volumes
+case "$1" in
+list)
+    if [ -e "$state/diskutil_list_fail" ]; then exit 1; fi
+    printf '/dev/disk0 (internal, physical):\n'
+    if [ -f "$state/preexisting_disk" ]; then
+        cat "$state/preexisting_disk"
+    fi
+    if [ -f "$state/extra_disk" ]; then
+        cat "$state/extra_disk"
+    fi ;;
+info)
+    case "$2" in
+    /dev/disk10s1)
+        printf '   Device Identifier:         disk10s1\n'
+        printf '   APFS Container:            disk10\n'
+        if [ ! -e "$state/container_only_store" ]; then
+            printf '   APFS Physical Store:       disk9s1\n'
+        fi ;;
+    /dev/disk10)
+        printf '   Device Identifier:         disk10\n'
+        printf '   APFS Physical Store:       disk9s1\n' ;;
+    /dev/disk4s1)
+        printf '   Device Identifier:         disk4s1\n'
+        printf '   APFS Container:            disk4\n'
+        printf '   APFS Physical Store:       disk0s2\n' ;;
+    /dev/disk9)
+        printf '   Device Identifier:         disk9\n'
+        printf '   Whole:                     Yes\n'
+        printf '   Protocol:                  Disk Image\n'
+        printf '   Disk Size:                 34.4 GB (34359738368 Bytes)\n'
+        if [ ! -e "$state/omit_mounted" ]; then
+            printf '   Mounted:                   Not applicable (no file system)\n'
+        fi ;;
+    /dev/disk7|/dev/disk8)
+        printf '   Device Identifier:         %s\n' "${2#/dev/}"
+        printf '   Whole:                     Yes\n'
+        printf '   Protocol:                  Disk Image\n'
+        printf '   Disk Size:                 34.4 GB (34359738368 Bytes)\n'
+        printf '   Mounted:                   No\n' ;;
+    *) exit 1 ;;
+    esac ;;
+apfs)
+    [ "$2" = list ]
+    printf 'APFS Containers (1 found)\n'
+    printf '+-- Container disk10\n'
+    printf '    APFS Physical Store Disk:   disk9s1\n'
+    printf '    APFS Volume Disk (Role):   disk10s1 (No specific role)\n' ;;
+erasevolume)
+    printf 'diskutil %s\n' "$*" >> "$state/calls"
+    [ "$2" = APFS ] && [ "$#" = 4 ]
+    if [ -e "$state/diskutil_fail" ]; then exit 1; fi
+    if [ -e "$state/diskutil_nomount" ]; then
+        echo 'Mounted elsewhere'
+        exit 0
+    fi
+    if [ -e "$state/race_foreign" ]; then
+        mkdir -m 755 "$vols/$3"
+        printf '/dev/disk4s1 %s\n' "$vols/$3" > "$state/mounted"
+        echo 'Formatting disk10s1 as APFS with name' "$3"
+        exit 0
+    fi
+    if [ -d "$vols/$3" ]; then
+        echo 'Formatting disk10s1 as APFS with name' "$3"
+        exit 0
+    fi
+    mkdir -m 755 "$vols/$3"
+    printf '/dev/disk10s1 %s\n' "$vols/$3" > "$state/mounted"
+    echo 'Formatting disk10s1 as APFS with name' "$3" ;;
+unmount)
+    printf 'diskutil %s\n' "$*" >> "$state/calls"
+    [ "$#" = 2 ] ;;
+mount)
+    printf 'diskutil %s\n' "$*" >> "$state/calls"
+    [ "$2" = -mountPoint ] && [ "$#" = 4 ]
+    printf '%s %s\n' "$4" "$3" > "$state/mounted" ;;
+*) exit 1 ;;
+esac
+"#;
+        let chmod_stub = r#"#!/bin/sh
+set -eu
+state=${0%/bin/*}/state
+if [ -e "$state/chmod_fail" ]; then exit 1; fi
+if [ -x /bin/chmod ]; then exec /bin/chmod "$@"; fi
+exec /usr/bin/chmod "$@"
+"#;
+        let rmdir_stub = r#"#!/bin/sh
+set -eu
+state=${0%/bin/*}/state
+if [ -e "$state/rmdir_fail" ]; then exit 1; fi
+if [ -x /bin/rmdir ]; then exec /bin/rmdir "$@"; fi
+exec /usr/bin/rmdir "$@"
+"#;
+        let setup = r#"cd "$1"
+umask 022
+mkdir bin state Volumes
+printf %s "$2" > bin/df
+printf %s "$3" > bin/hdiutil
+printf %s "$4" > bin/diskutil
+printf %s "$5" > bin/chmod
+printf %s "$6" > bin/rmdir
+chmod 755 bin/df bin/hdiutil bin/diskutil bin/chmod bin/rmdir
+"#;
+        let made = Command::new("/bin/sh")
+            .args(["-euc", setup, "setup"])
+            .arg(&root)
+            .args([df_stub, hdiutil_stub, diskutil_stub, chmod_stub, rmdir_stub])
+            .run()?;
+        assert!(made.success());
+
+        let target_str = target.to_str().context("target")?;
+        let step = render_scratch_disk(target_str, "hgl-scratch", 32 << 21, 32 << 30);
+        let script = format!(
+            "set -eu\nexport PATH={}:{SYSTEM_PATH}\n{step}echo started\n",
+            shell_quote(bin.to_str().context("bin")?)
+        );
+        let run = || -> Result<(String, String, Vec<String>)> {
+            let _ = fs::remove_file(state.join("calls"));
+            let out = Command::new("/bin/sh")
+                .env_clear()
+                .args(["-c", &script])
+                .output()?;
+            ensure!(out.status.success(), "launcher stopped the tester");
+            let stdout = String::from_utf8(out.stdout)?;
+            let stderr = String::from_utf8(out.stderr)?;
+            let calls = fs::read_to_string(state.join("calls")).unwrap_or_default();
+            let calls = calls.lines().map(str::to_owned).collect();
+            Ok((stdout, stderr, calls))
+        };
+
+        // 1. Nothing mounted: creates the APFS disk in memory with mode 700.
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert_eq!(stderr, "");
+        assert_eq!(
+            calls,
+            [
+                "hdiutil attach -nomount ram://67108864",
+                "diskutil erasevolume APFS hgl-scratch /dev/disk9",
+            ]
+        );
+        assert_eq!(target.metadata()?.mode() & 0o777, 0o700);
+
+        // 2. Already mounted: does nothing.
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert_eq!(stderr, "");
+        assert!(calls.is_empty(), "{calls:?}");
+
+        // 3. Stale empty unmounted directory: removed and replaced with a mounted RAM disk.
+        fs::remove_file(state.join("mounted"))?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert_eq!(stderr, "");
+        assert_eq!(
+            calls,
+            [
+                "hdiutil attach -nomount ram://67108864",
+                "diskutil erasevolume APFS hgl-scratch /dev/disk9",
+            ]
+        );
+        assert_eq!(target.metadata()?.mode() & 0o777, 0o700);
+
+        // 4. Stale empty directory whose parent denies rmdir: mounts onto it directly.
+        fs::remove_file(state.join("mounted"))?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+        fs::write(state.join("rmdir_fail"), "")?;
+        fs::write(state.join("container_only_store"), "")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert_eq!(stderr, "");
+        let mount_call = format!("diskutil mount -mountPoint {target_str} /dev/disk10s1");
+        assert_eq!(
+            calls,
+            [
+                "hdiutil attach -nomount ram://67108864",
+                "diskutil erasevolume APFS hgl-scratch /dev/disk9",
+                "diskutil unmount /dev/disk10s1",
+                mount_call.as_str(),
+            ]
+        );
+        assert_eq!(target.metadata()?.mode() & 0o777, 0o700);
+        fs::remove_file(state.join("rmdir_fail"))?;
+        fs::remove_file(state.join("container_only_store"))?;
+
+        // 5. Non-empty unmounted directory: warns, preserves contents, does nothing.
+        fs::remove_file(state.join("mounted"))?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+        fs::write(target.join("keep"), "data")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(
+            stderr.contains("exists, is not empty, and nothing is mounted there"),
+            "{stderr}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(target.metadata()?.mode() & 0o777, 0o755);
+        assert_eq!(fs::read_to_string(target.join("keep"))?, "data");
+        fs::remove_file(target.join("keep"))?;
+        fs::remove_dir(&target)?;
+
+        // 6. Exists as a symlink: warns and does nothing.
+        let other = vols.join("other");
+        fs::create_dir(&other)?;
+        let mounted = format!("/dev/disk10s1 {target_str}");
+        fs::write(state.join("mounted"), mounted)?;
+        std::os::unix::fs::symlink(&other, &target)?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(
+            stderr.contains("exists and nothing is mounted there"),
+            "{stderr}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+        fs::remove_file(&target)?;
+        fs::remove_file(state.join("mounted"))?;
+
+        // 7. Another volume takes scratch during setup: detaches RAM disk, skips chmod.
+        fs::write(state.join("race_foreign"), "")?;
+        fs::write(state.join("keep_foreign_mount"), "")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(
+            stderr.contains("volume at scratch does not belong to the new memory disk"),
+            "{stderr}"
+        );
+        assert_eq!(
+            calls,
+            [
+                "hdiutil attach -nomount ram://67108864",
+                "diskutil erasevolume APFS hgl-scratch /dev/disk9",
+                "hdiutil detach /dev/disk9",
+            ]
+        );
+        assert_eq!(target.metadata()?.mode() & 0o777, 0o755);
+        fs::remove_dir(&target)?;
+        fs::remove_file(state.join("race_foreign"))?;
+        fs::remove_file(state.join("keep_foreign_mount"))?;
+        fs::remove_file(state.join("mounted"))?;
+
+        // 8. hdiutil attach fails: warns, skips diskutil, starts the tester.
+        fs::write(state.join("hdiutil_fail"), "")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("hdiutil attach failed"), "{stderr}");
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
+        fs::remove_file(state.join("hdiutil_fail"))?;
+
+        // 9. Unexpected hdiutil output naming one newly attached disk: non-forced detach,
+        //    reporting either clean release or the failed detach with the device name.
+        let remain = "memory disk may remain attached";
+        fs::write(state.join("hdiutil_out"), "notice\n/dev/disk9s1\n")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("detached /dev/disk9"), "{stderr}");
+        assert!(!stderr.contains(remain), "{stderr}");
+        assert_eq!(
+            calls,
+            [
+                "hdiutil attach -nomount ram://67108864",
+                "hdiutil detach /dev/disk9",
+            ]
+        );
+        fs::write(state.join("detach_first_fail"), "")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("failed to detach /dev/disk9"), "{stderr}");
+        assert!(stderr.contains(remain), "{stderr}");
+        assert_eq!(
+            calls,
+            [
+                "hdiutil attach -nomount ram://67108864",
+                "hdiutil detach /dev/disk9",
+            ]
+        );
+        fs::remove_file(state.join("detach_first_fail"))?;
+
+        // 10. Ambiguous output naming two disks: detaches neither and warns disk may remain.
+        let both = "notice /dev/disk8\n/dev/disk9s1\n";
+        fs::write(state.join("hdiutil_out"), both)?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
+        assert!(stderr.contains(remain), "{stderr}");
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
+
+        // 11. Unexpected output naming a pre-existing same-size disk image: detaches nothing.
+        let old = "/dev/disk7 (disk image)\n";
+        fs::write(state.join("preexisting_disk"), old)?;
+        fs::write(state.join("hdiutil_out"), "notice /dev/disk7\n")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
+        assert!(stderr.contains(remain), "{stderr}");
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
+        fs::remove_file(state.join("preexisting_disk"))?;
+
+        // 12. Failed baseline diskutil list: refuses to guess or detach on unexpected output.
+        fs::write(state.join("diskutil_list_fail"), "")?;
+        fs::write(state.join("hdiutil_out"), "notice\n/dev/disk9s1\n")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
+        assert!(stderr.contains(remain), "{stderr}");
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
+        fs::remove_file(state.join("diskutil_list_fail"))?;
+
+        // 13. Missing Mounted field in diskutil info: refuses to detach on unexpected output.
+        fs::write(state.join("omit_mounted"), "")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
+        assert!(stderr.contains(remain), "{stderr}");
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
+        fs::remove_file(state.join("omit_mounted"))?;
+
+        // 14. Unrecognized stdout with no device token: never detaches concurrent disk images,
+        //     and warns that a memory disk may remain attached.
+        fs::write(state.join("hdiutil_out"), "not-a-device\n")?;
+        fs::write(state.join("attach_orphan"), "")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
+        assert!(stderr.contains(remain), "{stderr}");
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
+        fs::remove_file(state.join("hdiutil_out"))?;
+        fs::remove_file(state.join("attach_orphan"))?;
+        let _ = fs::remove_file(state.join("extra_disk"));
+
+        // 15. diskutil erasevolume fails: detaches (with -force fallback), warns, starts tester.
+        fs::write(state.join("diskutil_fail"), "")?;
+        fs::write(state.join("detach_first_fail"), "")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("diskutil erasevolume failed"), "{stderr}");
+        assert_eq!(
+            calls,
+            [
+                "hdiutil attach -nomount ram://67108864",
+                "diskutil erasevolume APFS hgl-scratch /dev/disk9",
+                "hdiutil detach /dev/disk9",
+                "hdiutil detach -force /dev/disk9",
+            ]
+        );
+        fs::remove_file(state.join("diskutil_fail"))?;
+        fs::remove_file(state.join("detach_first_fail"))?;
+
+        // 16. Volume did not mount at scratch: detaches, warns, starts the tester.
+        fs::write(state.join("diskutil_nomount"), "")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("volume did not mount there"), "{stderr}");
+        assert_eq!(
+            calls,
+            [
+                "hdiutil attach -nomount ram://67108864",
+                "diskutil erasevolume APFS hgl-scratch /dev/disk9",
+                "hdiutil detach /dev/disk9",
+            ]
+        );
+        fs::remove_file(state.join("diskutil_nomount"))?;
+
+        // 17. chmod 700 fails: detaches, warns, starts the tester.
+        fs::write(state.join("chmod_fail"), "")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("chmod 700 failed"), "{stderr}");
+        assert_eq!(
+            calls,
+            [
+                "hdiutil attach -nomount ram://67108864",
+                "diskutil erasevolume APFS hgl-scratch /dev/disk9",
+                "hdiutil detach /dev/disk9",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn staging_a_mac_tester_with_memory_scratch_writes_the_disk_step() -> Result<()> {
+        let layout = crate::hub::workers(true)?;
+        let vol = "/Volumes/hgl-v3-test-scratch-5563";
+        for dirs in [BUILD_DIRS, SINGLE_DIRS] {
+            let f = Fixture::new(dirs)?;
+            let home = &f.home.path;
+            let tester = |settings: &str, replace: &str| -> Result<String> {
+                let head = format!("includes=['hgl-ai#3193']\n{replace}");
+                let more = format!("{head}[program.'tester.one'.settings]\n{settings}");
+                Ok(f.tools()? + &f.table("tester.one", TESTER, &more)? + &f.shared()?)
+            };
+            // Relative scratch path is refused, as the tester itself refuses it.
+            let bad = tester("scratch='relative/scratch'\nscratch_memory_gib=16\n", "")?;
+            f.refused(&layout, &bad, "absolute path")?;
+            assert!(!home.join("bin/tester").exists());
+
+            // Unsupported disk layout stages cleanly, warns at launch, and starts tester.
+            let nested = tester(
+                "scratch='/Volumes/build/scratch'\nscratch_memory_gib=16\n",
+                "",
+            )?;
+            f.stage(&layout, &nested, true)?;
+            let err_file = f.home.dir.path().join("err");
+            let mut cmd = Command::new(home.join("bin/tester"));
+            cmd.env_clear()
+                .env("HOME", home)
+                .env("PATH", SYSTEM_PATH)
+                .stderr(File::create(&err_file)?);
+            assert!(cmd.run()?.success());
+            let stderr = fs::read_to_string(&err_file)?;
+            assert!(
+                stderr.contains("automatic memory disk requires /Volumes/<name>"),
+                "{stderr}"
+            );
+
+            // Volume name with a space stages cleanly and quotes the volume name.
+            let spaced = tester(
+                "scratch='/Volumes/Build Scratch'\nscratch_memory_gib=16\n",
+                "replace=true\n",
+            )?;
+            f.stage(&layout, &spaced, true)?;
+            let launcher = fs::read_to_string(home.join("bin/tester"))?;
+            assert!(launcher.contains("ram://33554432"), "{launcher}");
+            let erase = "diskutil erasevolume APFS 'Build Scratch'";
+            assert!(launcher.contains(erase), "{launcher}");
+
+            let with = tester(
+                &format!("scratch='{vol}'\nscratch_memory_gib=32\n"),
+                "replace=true\n",
+            )?;
+            f.stage(&layout, &with, true)?;
+            let cfg_text = fs::read_to_string(home.join("services/tester.toml"))?;
+            let cfg: toml::Table = toml::from_str(&cfg_text)?;
+            assert_eq!(cfg["tester"]["scratch"].as_str(), Some(vol));
+            assert_eq!(cfg["tester"]["scratch_memory_gib"].as_integer(), Some(32));
+            let launcher = fs::read_to_string(home.join("bin/tester"))?;
+            assert!(launcher.contains("ram://67108864"), "{launcher}");
+            let erase = "diskutil erasevolume APFS hgl-v3-test-scratch-5563";
+            assert!(launcher.contains(erase), "{launcher}");
+
+            // A failing hdiutil warns on stderr and still executes the tester.
+            let fail = "printf '#!/bin/sh\nexit 1\n' > \"$1\"\nchmod 755 \"$1\"\n";
+            let made = Command::new("/bin/sh")
+                .args(["-euc", fail, "setup"])
+                .arg(home.join("toolchain/bin/hdiutil"))
+                .run()?;
+            assert!(made.success());
+            let mut cmd = Command::new(home.join("bin/tester"));
+            cmd.env_clear()
+                .env("HOME", home)
+                .env("PATH", SYSTEM_PATH)
+                .stderr(File::create(&err_file)?);
+            assert!(cmd.run()?.success());
+            let stderr = fs::read_to_string(&err_file)?;
+            assert!(stderr.contains("hdiutil attach failed"), "{stderr}");
+
+            // Setting scratch_memory_gib to 0 removes the disk step from the launcher.
+            let off_cfg = format!("scratch='{vol}'\nscratch_memory_gib=0\n");
+            let off = tester(&off_cfg, "replace=true\n")?;
+            f.stage(&layout, &off, true)?;
+            let launcher = fs::read_to_string(home.join("bin/tester"))?;
+            assert!(!launcher.contains("hdiutil"), "{launcher}");
+        }
         Ok(())
     }
 }

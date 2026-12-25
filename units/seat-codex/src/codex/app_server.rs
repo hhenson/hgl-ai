@@ -38,7 +38,7 @@ pub(super) async fn rate_limits(cfg: &Config, home: &Path) -> Result<Value, Stri
     let stdout = cli.child.stdout.take().expect("piped");
     // Boxed, so that a call given up closes the server's input with it.
     let mut asked = Box::pin(ask(stdin, stdout));
-    let answer = tokio::time::timeout(cfg.usage_timeout.min(LIMIT), async {
+    let answer = tokio::time::timeout(cfg.usage_timeout().min(LIMIT), async {
         tokio::select! {
             biased;
             answer = &mut asked => Some(answer),

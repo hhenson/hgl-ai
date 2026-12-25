@@ -953,7 +953,7 @@ impl Bound {
     pub async fn finish(&mut self, bus: &Bus, out: Result<TurnOut>) -> Result<()> {
         let out = out.unwrap_or_else(|error| {
             tracing::warn!("a turn of {} gave no result: {error}", self.name);
-            TurnOut::failed("crashed")
+            TurnOut::crashed(&error)
         });
         self.done = Some(out);
         self.end(bus).await

@@ -435,12 +435,14 @@ const ASK: &str = concat!("Ask the owner\n", include_str!("../skills/ask-control
 /// A question in a turn that owes the coordinator an answer.
 const BESIDE_AN_ANSWER: &str = "A question to the owner is not that answer. If yours rests on one, send the question and then the blocked note, which names its ID. The turn that brings the owner's answer takes no sign-off and no agreement.\n";
 
-/// The debugger's turn for one build or test run (hgl-ai#5371). `build` is the build output
+/// The debugger's turn for one build or test run (hgl-ai#5371), or for the answer to a build
+/// of its own edits (hgl-ai#5394). `build` is the build output
 /// that tree gave the copy, where it has some.
 pub fn debug(
     j: &Job,
     asked: &crate::debug::Asked,
     head: &str,
+    trial: &crate::debug::Trial<'_>,
     build: Option<&std::path::Path>,
     limits: &Limits,
 ) -> String {
@@ -450,8 +452,13 @@ pub fn debug(
         "run" => ("test run", "test"),
         _ => ("build", "build"),
     };
+    let at = if trial.edited {
+        "which has your edits so far on top of what was built"
+    } else {
+        "which is what was built"
+    };
     let mut s = format!(
-        "You are seat `{}` (debugger) on host `{}`, running {} with {} model `{}`.\nFind why {what} {work} of task {}#{} failed, for the seat that asked in the note below (ask {}). The current directory is the task's debug tree, a copy of your own at commit {head}, which is what was built. Git is not available in this turn.\n",
+        "You are seat `{}` (debugger) on host `{}`, running {} with {} model `{}`.\nFind why {what} {work} of task {}#{} failed, for the seat that asked in the note below (ask {}). The current directory is the task's debug tree, a copy of your own at commit {head}, {at}. Git is not available in this turn.\nThe role commits your edits and pushes them to the probe branch `{}` at turn end. {HYGIENE} Return a JSON handoff with done, next, open, found and a layer array of {{layer, line, rests_on}}.\n",
         j.serves(),
         b.host,
         b.runtime,
@@ -459,12 +466,25 @@ pub fn debug(
         b.model,
         j.repo(),
         j.issue(),
-        asked.ask
+        asked.ask,
+        trial.branch
     );
     let _ = write!(
         s,
         "Find the cause\n- Start with the log: `hgl-ai {group} log {work}` prints the end of the first step that failed.\n"
     );
+    if let Some(run) = trial.run {
+        let _ = writeln!(
+            s,
+            "- The last build that you asked for is {run}. A result of another build is not of your edits."
+        );
+    }
+    if let Some(why) = trial.dropped {
+        let _ = writeln!(
+            s,
+            "- Files of your last turn were refused. They are gone, and the probe branch lacks them: {why}"
+        );
+    }
     if let Some(dir) = build {
         let _ = writeln!(
             s,

@@ -534,7 +534,10 @@ async fn undo(bus: &Bus, doc: &mut Record) -> Result<bool> {
 
 impl SeatRt {
     pub async fn finish(&mut self, bus: &Bus, out: Result<TurnOut>) -> Result<()> {
-        self.done = Some(out.unwrap_or_else(|_| TurnOut::failed("crashed")));
+        self.done = Some(out.unwrap_or_else(|error| {
+            tracing::warn!("a turn of {} gave no result: {error}", self.cfg.name);
+            TurnOut::crashed(&error)
+        }));
         self.end(bus).await
     }
 

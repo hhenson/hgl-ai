@@ -52,11 +52,18 @@ const H3: &str = "3333333333333333333333333333333333333333";
 /// the prior link, and that is no checkpoint (review 12329 item 10).
 const SCRIPT: &str = r#"#!/usr/bin/env bash
 cd "DIR" || exit 1
-file=$3
+# A failed test prints it: the bridge drops the stderr of its commands.
+exec 2>> stderr
+IFS= read -r -d '' request < "$3"
 # Each run takes its own slot, created exclusively (O_EXCL) with its input:
-# a directory made at once by two runs can be given to both.
-for ((n = 1; n < 999; n++)); do (set -C; cat "$file" > "run.$n") 2>/dev/null && break; done
-request=$(cat "$file")
+# a directory made at once by two runs can be given to both. Only a slot that is
+# there sends it to the next one.
+set -C
+for ((n = 1; ; n++)); do
+  { printf '%s' "$request" > "run.$n"; } 2>/dev/null && break
+  [ -e "run.$n" ] || { echo "cannot write run.$n" >&2; exit 1; }
+done
+set +C
 # With `claims`, a run claims the tree as roles does, and a second ends busy.
 if [ -f claims ]; then
   mkdir claim 2>/dev/null || { echo '{"outcome":"busy","why":"in-use","messages":[]}'; exit 0; }
@@ -148,7 +155,12 @@ if [ -f "sends.$n" ]; then
   IFS= read -r reply <&3
   exec 3>&-
 fi
-if [ -p "gate.$n" ]; then read -r _ < "gate.$n"; fi
+if [ -f "gate.$n" ]; then
+  IFS= read -r gate < "gate.$n"
+  exec 3<> "/dev/tcp/$gate" || exit 1
+  IFS= read -r _ <&3
+  exec 3>&-
+fi
 if [ -f "hold.$n" ]; then read -r line || exit 1; fi
 out=$(fill "$answer")
 echo "$out"
@@ -164,7 +176,10 @@ fi
 /// The task's base: the head of a first writer's tree.
 const H0: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-struct Script(PathBuf);
+struct Script(
+    PathBuf,
+    std::sync::Mutex<BTreeMap<usize, std::net::TcpListener>>,
+);
 
 impl Script {
     fn new(dir: PathBuf, head: PathBuf, answer: Value) -> Self {
@@ -177,7 +192,7 @@ impl Script {
         std::fs::write(dir.join("program"), text).unwrap();
         let mode = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(dir.join("program"), mode).unwrap();
-        let script = Self(dir);
+        let script = Self(dir, Default::default());
         script.answers(answer);
         script
     }
@@ -215,27 +230,63 @@ impl Script {
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     }
     /// The reply to what run N prepared, while that run still goes on: this waits until the
-    /// run has written it. Opening the pipe waits for the run, so another thread does it.
-    async fn replied(&self, run: usize) -> Value {
-        let script = Self(self.0.clone());
-        let read = tokio::task::spawn_blocking(move || script.reply(run));
-        read.await.unwrap()
+    /// run has written it, and fails at once if a turn crashes without a result.
+    async fn replied(&self, hub: &MemoryHub, run: usize) -> Value {
+        use tokio::{
+            io::{AsyncBufReadExt, BufReader},
+            net::unix::pipe,
+        };
+        let path = self.0.join(format!("reply.{run}"));
+        let rx = pipe::OpenOptions::new().open_receiver(&path).unwrap();
+        // Keep a write handle open so reading waits instead of seeing EOF before the run opens it.
+        let _keep = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut reader = BufReader::new(rx);
+        let mut line = String::new();
+        tokio::select! {
+            biased;
+            read = reader.read_line(&mut line) => {
+                read.unwrap();
+                serde_json::from_str(&line).unwrap()
+            }
+            () = hub.until(|h| turn_crashed(h).is_some()) => {
+                panic!("{}", turn_crashed(hub).unwrap());
+            }
+        }
     }
     fn hold(&self, run: usize) {
         std::fs::write(self.0.join(format!("hold.{run}")), "").unwrap();
     }
     /// Hold run N after preparation until [`Self::release`] opens its gate.
     fn gate(&self, run: usize) {
-        let path = self.0.join(format!("gate.{run}"));
-        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-        // SAFETY: `path` is a C string that lives through the call.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::fs::write(
+            self.0.join(format!("gate.{run}")),
+            format!("{}/{}\n", addr.ip(), addr.port()),
+        )
+        .unwrap();
+        self.1.lock().unwrap().insert(run, listener);
     }
-    async fn release(&self, run: usize) {
-        let path = self.0.join(format!("gate.{run}"));
-        tokio::task::spawn_blocking(move || std::fs::write(path, "\n").unwrap())
-            .await
-            .unwrap();
+    async fn release(&self, hub: &MemoryHub, run: usize) {
+        use tokio::io::AsyncWriteExt;
+        let listener = self
+            .1
+            .lock()
+            .unwrap()
+            .remove(&run)
+            .expect("missing gate listener");
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        tokio::select! {
+            biased;
+            accepted = listener.accept() => {
+                let (mut stream, _) = accepted.unwrap();
+                let _ = stream.write_all(b"\n").await;
+            }
+            () = hub.until(|h| turn_crashed(h).is_some()) => {
+                panic!("{}", turn_crashed(hub).unwrap());
+            }
+        }
     }
     /// Run N has the bridge send `message` while it runs.
     fn sends(&self, run: usize, message: Value) {
@@ -490,7 +541,11 @@ impl W {
         for _ in 0..n {
             let seen = self.h.p.hub.writes().len();
             self.h.p.clock.advance(chrono::Duration::seconds(31));
-            self.h.p.hub.until(|hub| hub.writes().len() > seen).await;
+            let wrote = |hub: &MemoryHub| {
+                all_started(hub);
+                hub.writes().len() > seen
+            };
+            self.h.p.hub.until(wrote).await;
         }
     }
 
@@ -500,6 +555,7 @@ impl W {
             .p
             .hub
             .until(|hub| {
+                all_started(hub);
                 hub.writes()
                     .iter()
                     .rev()
@@ -514,7 +570,11 @@ impl W {
     /// inboxes are separate durables.
     async fn acked_by(&self, place: &Place, hosts: usize) {
         let acks = |hub: &MemoryHub| hub.events(place).iter().filter(|e| **e == Ev::Ack).count();
-        self.h.p.hub.until(|hub| acks(hub) >= hosts).await;
+        let done = |hub: &MemoryHub| {
+            all_started(hub);
+            acks(hub) >= hosts
+        };
+        self.h.p.hub.until(done).await;
         assert_eq!(acks(&self.h.p.hub), hosts);
     }
 
@@ -1825,7 +1885,6 @@ async fn a_clearing_names_the_copy_that_another_host_still_has() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
-    use futures::StreamExt;
     let mut w = W::new().await;
     let builder = w.h.p.connect(&w.h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
@@ -1838,7 +1897,7 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
         "test":{"release":true}}}]);
     w.roles.answer(1, asks);
     w.assign("asks").await;
-    let lost = requests.next().await.unwrap().unwrap();
+    let lost = w.h.next_delivery(&mut requests).await;
     let sent = lost.message.clone().unwrap();
     assert_eq!(sent.env.from_seat(), Some(worker("impl")));
     assert!(sent.env.seat.is_none() && sent.body.get("notify").is_none());
@@ -1857,7 +1916,7 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
     w.roles.answer(2, alone);
     w.roles.answers(quiet());
     let running = w.start().await;
-    let again = requests.next().await.unwrap().unwrap();
+    let again = w.h.next_delivery(&mut requests).await;
     let m = again.message.as_ref().unwrap();
     assert_eq!(m.env.fixed(), sent.env.fixed());
     assert_eq!(m.body, sent.body);
@@ -1927,7 +1986,6 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn the_handoff_names_every_ask_that_the_seat_still_waits_on() {
-    use futures::StreamExt;
     let mut w = W::new().await;
     let builder = w.h.p.connect(&w.h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
@@ -1940,7 +1998,7 @@ async fn the_handoff_names_every_ask_that_the_seat_still_waits_on() {
         "test":{"release":true}}}]);
     w.roles.answer(1, asks);
     w.assign("asks").await;
-    let taken = requests.next().await.unwrap().unwrap();
+    let taken = w.h.next_delivery(&mut requests).await;
     let m = taken.message.as_ref().unwrap();
     let reply = json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}});
     builder.answer(m, reply).await.unwrap();
@@ -2308,7 +2366,6 @@ fn with_usage(head: &str) -> Value {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
-    use futures::StreamExt;
     let mut w = W::new().await;
     let builder = w.h.p.connect(&w.h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
@@ -2316,7 +2373,7 @@ async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
     w.bind("impl", 1).await;
     w.roles.answers(with_usage(H1));
     w.assign("work").await;
-    let asked = requests.next().await.unwrap().unwrap();
+    let asked = w.h.next_delivery(&mut requests).await;
     let m = asked.message.clone().unwrap();
     let reply = json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}});
     builder.answer(&m, reply).await.unwrap();
@@ -5106,7 +5163,7 @@ async fn a_close_run_again_that_a_restart_cuts_ends_and_runs_once_more() {
     };
     w.until(DOC, |d| d["closing"].is_object()).await;
     w.h.p.clock.advance(chrono::Duration::seconds(31));
-    w.h.p.hub.until(|hub| again(hub).is_some()).await;
+    w.h.until(|hub| again(hub).is_some()).await;
     let start = again(&w.h.p.hub).unwrap();
     assert_eq!(start["notes"], json!([]));
     assert_eq!(start["can_write"], false);
@@ -5160,12 +5217,12 @@ async fn notes_given_before_a_restart_keep_their_order_and_a_reply_passes_them()
             noted.filter(|t| t.body["phase"] != "started").count() == n
         }
     };
-    w.h.p.hub.until(ended(1)).await;
+    w.h.until(ended(1)).await;
     assert_eq!(notes_of(&w.roles.runs()), [json!("built")]);
     w.h.p
         .clock
         .advance(chrono::Duration::from_std(later).unwrap());
-    w.h.p.hub.until(ended(3)).await;
+    w.h.until(ended(3)).await;
     assert_eq!(
         notes_of(&w.roles.runs()),
         ["built", "old", "new"].map(|id| json!(id))
@@ -5343,7 +5400,6 @@ async fn a_refused_ending_is_published_once_as_v3_and_kept_in_the_seat_record() 
     running.stop().await.unwrap();
     w.check();
 }
-
 /// Review turns targeting two PRs that share the same head stamp each admitted
 /// note's `about.repo`, `about.issue`, and `about.pr` onto both `started` and
 /// `ended` `evt.bridge.turn` envelopes, including across a restart before the
@@ -5419,4 +5475,44 @@ async fn review_turns_stamp_admitted_about_pr_across_restart_for_shared_head_prs
     assert_eq!(ended[1].env.about.as_ref(), Some(&expected_41));
     running.stop().await.unwrap();
     w.check();
+}
+
+/// Waiting on a turn's reply pipe fails at once when the turn's command cannot start,
+/// instead of blocking on a FIFO with no writer (hgl-ai#5183).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn waiting_on_a_reply_pipe_fails_when_the_command_does_not_start() {
+    let mut w = W::new().await;
+    w.h.opts.roles = w.h.opts.data_dir.join("absent");
+    let _running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.hold(1);
+    w.roles.pipes_reply(1);
+    w.assign("long").await;
+    w.roles.replied(&w.h.p.hub, 1).await;
+}
+
+/// Releasing a turn's gate fails at once when the turn's command cannot start,
+/// even when the gate wait is already pending before the failed spawn runs (hgl-ai#5183).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn releasing_a_gate_fails_when_the_command_does_not_start() {
+    let mut w = W::new().await;
+    w.h.opts.roles = w.h.opts.data_dir.join("absent");
+    let _running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.gate(1);
+    let admit = w.h.p.hub.gate(&format!("put:{DOC}"));
+    w.assign("gated").await;
+    admit.reached().await;
+    let mut releasing = std::pin::pin!(w.roles.release(&w.h.p.hub, 1));
+    tokio::select! {
+        biased;
+        () = &mut releasing => panic!("release returned before the turn spawned"),
+        () = std::future::ready(()) => {}
+    }
+    admit.open();
+    releasing.await;
 }

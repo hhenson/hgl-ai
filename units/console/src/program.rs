@@ -219,7 +219,7 @@ impl command::Command for Console {
             [] | ["serve"] => Task::Serve,
             _ => {
                 let text = "usage: hgl-ai console serve | health | passkeys [remove ID] \
-                    | sessions [--all] | sessions revoke ID | override";
+                    | sessions [--all] | sessions revoke <ID | --user USER | --all> | override";
                 return Err(command::Usage(text.into()).into());
             }
         };
@@ -286,7 +286,13 @@ mod tests {
         let said = refused(&["sessions", "revoke", &id], request);
         assert_eq!(said, "sessions takes no --request");
         refused(&["console", "sessions", "revoke", ""], None);
-        assert!(refused(&["unknown"], None).contains("sessions revoke ID"));
+        refused(
+            &["sessions", "revoke", "--all", "--user", "owner@example.com"],
+            None,
+        );
+        refused(&["console", "sessions", "revoke", "--user", ""], None);
+        let usage = refused(&["unknown"], None);
+        assert!(usage.contains("sessions revoke <ID | --user USER | --all>"));
     }
 
     #[test]

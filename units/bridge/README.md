@@ -339,7 +339,7 @@ hgl-ai bridge override turns REPO#N --reason TEXT ...
 hgl-ai bridge override skip|unskip MESSAGE --reason TEXT ...
 hgl-ai bridge end turn TURN --reason TEXT [--id ID]
 hgl-ai bridge end wait SEAT ASK [--task REPO#N] --reason TEXT [--id ID]
-hgl-ai bridge status [--json]
+hgl-ai bridge status [--host HOST] [--seat SEAT] [--waiting] [--json]
 ```
 
 `bridge end` sends `req.bridge.run` (`src/ending.rs`, #4388): it ends one running turn, or
@@ -364,6 +364,11 @@ the command that gets past it.
   admission. Where the records do not prove it, the text says so and names `bridge end wait`.
   A control seat's or a topic's wait keeps its task's tree until the reply is taken.
 - A note for which the hub shows no cause is `busy`, and its text says so.
+- `--host HOST` keeps only that host and the seats and notes served by it; `--seat SEAT`
+  keeps only matching seats and waiting notes (control, worker, or topic seat key);
+  `--waiting` keeps only waiting notes and hosts that are away or have a waiting note or
+  non-idle seat. `--host` and `--seat` take either `--flag VALUE` or `--flag=VALUE`;
+  `--waiting` is a bare flag.
 
 A note's way acts on its document at the revision `--at` (`none`: it has no document
 yet), and a refusal states the one that it has now. `notes` is the health check of that
@@ -622,7 +627,9 @@ and writes no handoff.
   the turn before. A thread that is not there, or is not by its contract, is left out.
 - **A turn that dies** has any outcome but `clean`, unless a person ended it. Where it had
   published nothing, its end leaves a row for the note in `again` of the document, and the
-  note has one more turn, in its place. The note's own end stays the first turn. Otherwise
+  note has one more turn, in its place. The note's own end stays the first turn, and the
+  second turn's start does not state it again. A person's end is in `ended_by` of the turn
+  before it is answered, so a restart runs no such turn again (as for workers' lines). Otherwise
   the row of the end has `died`, an `evt.bridge.note` that is published with it: `ended` by
   that turn, with a `reason`. `spoke` in the turn has the ids of its events that are out or
   still go: each is written with the event's draft, which a restart sends, and taken out if
@@ -638,11 +645,12 @@ and writes no handoff.
   the turn's note into it as `note`, and refuses one in which the role wrote a `note`, or that
   names another thread than that note's. It is staged and sent again as a message is.
 - **It may read,** beside what every role reads, `doc.usage.account.*`, `doc.usage.seat.*`,
-  `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes` and
-  `doc.coordinator.accounts`. Every other document of these units is private: among them
-  `doc.deploy.set`, which holds the pending requests, and `doc.notifier.item.*`, whose failures
-  can quote the servers and addresses of the owner's channels. `doc.usage.cost.*`, `model.*`
-  and `host.*` and `doc.notifier.report` are to be added once a unit writes them.
+  `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes`,
+  `doc.coordinator.accounts` and `doc.coordinator.blocked.*`. Every other document of these
+  units is private: among them `doc.deploy.set`, which holds the pending requests, and
+  `doc.notifier.item.*`, whose failures can quote the servers and addresses of the owner's
+  channels. `doc.usage.cost.*`, `model.*` and `host.*` and `doc.notifier.report` are to be
+  added once a unit writes them.
 
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
@@ -668,6 +676,9 @@ the start is published, the ownership is read again, and the reply is
 two steps. `refused` is said only where the document shows that nothing was
 saved for the turn. Every other failure is an `error`, which grants nothing.
 The bridge guesses no head.
+
+A turn whose command could not start, as the host has no process or descriptor left or
+the program is not there, ends as `crashed` with that reason in `error`.
 
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both

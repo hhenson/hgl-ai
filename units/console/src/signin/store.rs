@@ -14,11 +14,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use webauthn_rs::prelude::{CredentialID, Passkey, Uuid};
 
-use super::auth::{AuthError, random_hex};
+use super::auth::{AuthError, SESSIONS, Session, random_hex};
 
 const PASSKEYS: &str = "passkeys.json";
 const SIGNED_OUT: &str = "signed-out.json";
 const COOKIE_KEY: &str = "cookie.key";
+const SIGNED_OUT_GEN: &str = "gen";
+const SIGNED_OUT_ALL: &str = "all";
+const SIGNED_OUT_USER: &str = "user:";
+
+fn user_cutoff_key(user: &str) -> String {
+    format!("{SIGNED_OUT_USER}{}", user.to_lowercase())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StoredPasskey {
@@ -255,6 +262,10 @@ fn turn(dir: &Path) -> Result<std::fs::File, AuthError> {
 }
 
 /// Each session that was signed out, by its key on the hub, until it would have ended.
+/// Bulk revocations (`--user`, `--all`) also advance a monotonic generation `gen` and record
+/// `user:<email>` or `all` at that generation: any session whose `rev_gen` is below that
+/// cutoff is signed out, including one not yet written to the hub, while logins after the
+/// revocation get the new `gen` even in the same second.
 type SignedOut = BTreeMap<String, i64>;
 
 fn signed_out(path: &Path, text: &str) -> Result<SignedOut, AuthError> {
@@ -271,10 +282,38 @@ pub(super) fn sign_out(dir: &Path, session: &str, until: i64, now: i64) -> Resul
     private(dir)?;
     let path = dir.join(SIGNED_OUT);
     let mut out = signed_out(&path, &text_of(&path)?)?;
-    out.retain(|_, until| *until > now);
+    out.retain(|k, until| !k.starts_with(SESSIONS) || *until > now);
     out.insert(session.to_owned(), until);
     let text = serde_json::to_vec_pretty(&out).map_err(|e| setup(&path, e))?;
     write_private(&path, &text).map_err(|e| setup(&path, e))
+}
+
+/// Record a bulk revocation cutoff generation in `dir` for `user` (or all users when `None`),
+/// so a running console rejects matching in-memory sessions created before this revocation
+/// even before they are written to the hub, while later logins proceed in the same second.
+/// Returns the recorded cutoff generation. It makes no `dir`.
+pub(super) fn sign_out_scope(dir: &Path, user: Option<&str>, now: i64) -> Result<i64, AuthError> {
+    let _turn = turn(dir)?;
+    private(dir)?;
+    let path = dir.join(SIGNED_OUT);
+    let mut out = signed_out(&path, &text_of(&path)?)?;
+    out.retain(|k, until| !k.starts_with(SESSIONS) || *until > now);
+    let current = out
+        .iter()
+        .filter(|(k, _)| !k.starts_with(SESSIONS))
+        .map(|(_, &v)| v)
+        .max()
+        .unwrap_or(0);
+    let next = current.saturating_add(1);
+    out.insert(SIGNED_OUT_GEN.to_owned(), next);
+    let key = match user {
+        Some(user) => user_cutoff_key(user),
+        None => SIGNED_OUT_ALL.to_owned(),
+    };
+    out.insert(key, next);
+    let text = serde_json::to_vec_pretty(&out).map_err(|e| setup(&path, e))?;
+    write_private(&path, &text).map_err(|e| setup(&path, e))?;
+    Ok(next)
 }
 
 /// The passkeys, with the text that they were read from.
@@ -399,9 +438,25 @@ impl Files {
         Ok(out)
     }
 
-    /// Whether `session` was signed out, by the service or by a command beside it.
-    pub fn is_signed_out(&self, session: &str) -> Result<bool, AuthError> {
-        Ok(self.signed_out()?.1.contains_key(session))
+    /// The current bulk revocation generation, stamped on each new session.
+    pub fn revocation_gen(&self) -> Result<i64, AuthError> {
+        let out = self.signed_out()?;
+        Ok(out.1.get(SIGNED_OUT_GEN).copied().unwrap_or(0))
+    }
+
+    /// Whether `session` (at `key`) was signed out directly or by a `--user` / `--all` cutoff.
+    pub fn is_signed_out(&self, key: &str, session: &Session) -> Result<bool, AuthError> {
+        let out = self.signed_out()?;
+        if out.1.contains_key(key) {
+            return Ok(true);
+        }
+        let at = out.1.get(SIGNED_OUT_ALL).copied();
+        if at.is_some_and(|at| session.rev_gen < at) {
+            return Ok(true);
+        }
+        let user_key = user_cutoff_key(&session.user);
+        let at = out.1.get(&user_key).copied();
+        Ok(at.is_some_and(|at| session.rev_gen < at))
     }
 
     /// [`sign_out`] in this directory.

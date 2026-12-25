@@ -1,4 +1,4 @@
-//! `doc.notifier.report`: the owner's report, and `hgl-ai report post` and `list` (v2's
+//! `doc.notifier.report`: the owner's report, and `hgl-ai report post`, `list` and `show` (v2's
 //! `status_post`, `statuses` and `periodic_status` of `crates/owner/src/lib.rs`, and the
 //! digest's shape of `crates/owner/src/digest.rs`).
 //!
@@ -52,6 +52,9 @@ const UNKNOWN: &str = "unknown";
 pub struct Entry {
     pub seq: u64,
     pub at: String,
+    /// The unit's own: the seat that posted it. A report from before this was kept has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
     pub body: String,
 }
 
@@ -153,8 +156,10 @@ fn absent() -> HubError {
 }
 
 fn parsed(value: serde_json::Value) -> hub::Result<Report> {
-    serde_json::from_value(value)
-        .map_err(|e| HubError::Invalid(format!("{NAME} is not readable: {e}")))
+    let mut report: Report = serde_json::from_value(value)
+        .map_err(|e| HubError::Invalid(format!("{NAME} is not readable: {e}")))?;
+    report.name_newest();
+    Ok(report)
 }
 
 pub async fn read(hub: &dyn Hub) -> hub::Result<Report> {
@@ -322,6 +327,7 @@ pub async fn post(hub: &dyn Hub, sender: &str, body: &str) -> hub::Result<Report
         reports.push(Entry {
             seq: reports.last().map_or(1, |r| r.seq + 1),
             at: at.clone(),
+            sender: Some(sender.to_owned()),
             body: body.to_owned(),
         });
         let most = kept(&reports);
@@ -370,7 +376,55 @@ fn is_periodic_for(body: &str, interval: &str) -> bool {
         .is_some_and(|line| line.trim() == format!("Periodic status for {interval}"))
 }
 
+impl Entry {
+    fn is_from(&self, seat: Option<&str>) -> bool {
+        seat.is_none_or(|seat| self.sender.as_deref() == Some(seat))
+    }
+
+    fn text(&self) -> String {
+        let from = self.sender.as_ref().map(|s| format!(" from {s}"));
+        let from = from.unwrap_or_default();
+        let body = self.body.trim_end();
+        format!("--- {}{from} (seq {}) ---\n{body}\n", self.at, self.seq)
+    }
+}
+
 impl Report {
+    /// A document from before each report had its sender names that of the newest only.
+    fn name_newest(&mut self) {
+        if let Some(newest) = self.reports.last_mut()
+            && newest.sender.is_none()
+            && self.at.as_ref() == Some(&newest.at)
+        {
+            newest.sender.clone_from(&self.sender);
+        }
+    }
+
+    /// What a search by sender has to add: the reports that it could not judge.
+    fn unnamed(&self) -> String {
+        match self.reports.iter().filter(|r| r.sender.is_none()).count() {
+            0 => String::new(),
+            n => format!(" ({n} held without a sender)"),
+        }
+    }
+
+    /// The `n`th newest of the reports held, counted from 1, or of those from `seat`.
+    fn nth_newest(&self, n: u32, seat: Option<&str>) -> Result<&Entry, String> {
+        let mut of = self.reports.iter().rev().filter(|r| r.is_from(seat));
+        if let Some(found) = of.nth(n.saturating_sub(1) as usize) {
+            return Ok(found);
+        }
+        let held = self.reports.iter().filter(|r| r.is_from(seat)).count();
+        let (from, unnamed) = match seat {
+            Some(seat) => (format!(" from {seat}"), self.unnamed()),
+            None => Default::default(),
+        };
+        Err(match held {
+            0 => format!("no report{from} is held{unnamed}"),
+            _ => format!("no report {n}{from}: {held} held{unnamed}"),
+        })
+    }
+
     /// The periodic report for the interval that began at `start`. `Ok(None)` says that
     /// there is none, and only where the document still holds every report since then, less a
     /// minute for clocks that differ: no second one is posted on a guess.
@@ -390,12 +444,12 @@ impl Report {
         }
     }
 
-    /// The document as `list` prints it: its reports since `from`, at most `max`, the newest
-    /// first, without what is the unit's own.
-    fn listed(mut self, from: Time, max: usize) -> Self {
+    /// The document as `list` prints it: its reports since `since`, of `seat` where one is
+    /// given, at most `max`, the newest first, without the unit's own parts but the senders.
+    fn listed(mut self, since: Time, seat: Option<&str>, max: usize) -> Self {
         self.reports.reverse();
         self.reports
-            .retain(|r| parse_stamp(&r.at).is_some_and(|at| at >= from));
+            .retain(|r| r.is_from(seat) && parse_stamp(&r.at).is_some_and(|at| at >= since));
         self.reports.truncate(max);
         self.questions.iter_mut().for_each(|q| q.seat = None);
         self.read = None;
@@ -403,19 +457,11 @@ impl Report {
     }
 
     fn text(&self) -> String {
-        let mut out = String::new();
+        let mut out: String = self.reports.iter().map(Entry::text).collect();
         let mut line = |text: String| {
             out.push_str(&text);
             out.push('\n');
         };
-        for (n, r) in self.reports.iter().enumerate() {
-            let from = match (&self.sender, n) {
-                (Some(sender), 0) => format!(" from {sender}"),
-                _ => String::new(),
-            };
-            let body = r.body.trim_end();
-            line(format!("--- {}{from} (seq {}) ---\n{body}", r.at, r.seq));
-        }
         let more = |n: u64| match n {
             0 => String::new(),
             n => format!(", and {n} more"),
@@ -453,10 +499,12 @@ impl Report {
 }
 
 const TEXT: &str = "usage: hgl-ai report post --from SEAT (--body TEXT | --body-file FILE)
-       hgl-ai report list [--days N] [--max N]
+       hgl-ai report list [--days N] [--max N] [--from SEAT]
        hgl-ai report list --periodic YYYYMMDDTHHMMSSZ
        hgl-ai report list --gate-speed
-FILE can be - for standard input. SEAT is HGL_AI_SEAT where --from is not given.";
+       hgl-ai report show [N] [--from SEAT]
+FILE can be - for standard input. For post, SEAT is HGL_AI_SEAT where --from is not given.
+N of show counts from the newest report, which is 1 and the default.";
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
     Usage(format!("{why}\n{TEXT}")).into()
@@ -471,25 +519,49 @@ pub enum Body {
 /// One command as it was typed, checked and not run.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
-    Post { from: String, body: Body },
-    List { days: u32, max: u32 },
+    Post {
+        from: String,
+        body: Body,
+    },
+    List {
+        days: u32,
+        max: u32,
+        from: Option<String>,
+    },
+    Show {
+        /// From 1, the newest.
+        n: u32,
+        from: Option<String>,
+    },
     Periodic(Time),
     GateSpeed,
 }
 
-/// Read the arguments after `report`. `seat` is the caller's own, for `--from`.
+/// Read the arguments after `report`. `seat` is the caller's own, for `post`
+/// without `--from`.
 pub fn parse(args: &[&str], seat: Option<&str>) -> anyhow::Result<Cmd> {
     let [verb, options @ ..] = args else {
-        return Err(usage("report needs post or list"));
+        return Err(usage("report needs post, list or show"));
     };
     let known: &[&str] = match *verb {
         "post" => &["--from", "--body", "--body-file"],
-        "list" => &["--days", "--max", "--periodic", "--gate-speed"],
-        _ => return Err(usage(format!("{verb:?} is neither post nor list"))),
+        "list" => &["--days", "--max", "--from", "--periodic", "--gate-speed"],
+        "show" => &["--from"],
+        _ => return Err(usage(format!("{verb:?} is none of post, list and show"))),
     };
     let mut given = BTreeMap::new();
+    let mut index = None;
     let mut rest = options;
     while let [flag, tail @ ..] = rest {
+        if *verb == "show" && !flag.starts_with('-') {
+            let n = flag.parse::<u32>().ok().filter(|n| *n > 0);
+            let n = n.ok_or_else(|| usage(format!("{flag:?} is not a number from 1")))?;
+            if index.replace(n).is_some() {
+                return Err(usage("show takes one number"));
+            }
+            rest = tail;
+            continue;
+        }
         if !known.contains(flag) {
             return Err(usage(format!("unexpected argument {flag:?}")));
         }
@@ -519,6 +591,14 @@ pub fn parse(args: &[&str], seat: Option<&str>) -> anyhow::Result<Cmd> {
     if given.len() > 1 && (given.contains_key("--periodic") || given.contains_key("--gate-speed")) {
         return Err(usage("--periodic and --gate-speed each go alone"));
     }
+    let from = get("--from");
+    if let Some(from) = from.as_ref().filter(|s| !is_seat(s)) {
+        return Err(usage(format!("--from: {from:?} is not a seat")));
+    }
+    if *verb == "show" {
+        let n = index.unwrap_or(1);
+        return Ok(Cmd::Show { n, from });
+    }
     if given.contains_key("--gate-speed") {
         return Ok(Cmd::GateSpeed);
     }
@@ -537,17 +617,33 @@ pub fn parse(args: &[&str], seat: Option<&str>) -> anyhow::Result<Cmd> {
     Ok(Cmd::List {
         days: number("--days", 7)?,
         max: number("--max", 20)?,
+        from,
     })
 }
 
-/// `hgl-ai report list`, in each of its forms.
+/// One report for `show`: the object itself, or its heading and its body.
+fn one(report: &Report, n: u32, seat: Option<&str>) -> anyhow::Result<Done> {
+    let found = report.nth_newest(n, seat).map_err(anyhow::Error::msg)?;
+    Ok(Done::new(to_value(found)?, found.text()))
+}
+
+/// `hgl-ai report list`, in each of its forms, and `report show`.
 pub async fn list(hub: &dyn Hub, cmd: &Cmd) -> anyhow::Result<Done> {
     match cmd {
-        Cmd::Post { .. } => Err(usage("post is not list")),
-        Cmd::List { days, max } => {
-            let from = hub.clock().now() - Duration::days((*days).into());
-            let listed = read(hub).await?.listed(from, *max as usize);
-            let mut text = listed.text();
+        Cmd::Post { .. } => Err(usage("post is neither list nor show")),
+        Cmd::Show { n, from } => one(&read(hub).await?, *n, from.as_deref()),
+        Cmd::List { days, max, from } => {
+            let since = hub.clock().now() - Duration::days((*days).into());
+            let report = read(hub).await?;
+            let unnamed = report.unnamed();
+            let listed = report.listed(since, from.as_deref(), *max as usize);
+            let mut text = match from {
+                Some(seat) if listed.reports.is_empty() => {
+                    format!("no report from {seat} in {days} day(s){unnamed}\n")
+                }
+                _ => String::new(),
+            };
+            text.push_str(&listed.text());
             text.push_str(&appended(hub).await);
             Ok(Done::new(to_value(&listed)?, text))
         }
@@ -1165,8 +1261,111 @@ mod tests {
         Entry {
             seq,
             at: at.into(),
+            sender: None,
             body: body.into(),
         }
+    }
+
+    /// Four reports, the newest last. The first is from before each had its sender.
+    fn held() -> Report {
+        let of = |seq, day: &str, seat: &str, body| Entry {
+            sender: Some(seat.into()),
+            ..entry(seq, &format!("202612{day}T000000Z"), body)
+        };
+        Report {
+            v: VERSION,
+            reports: vec![
+                entry(1, "20261201T000000Z", "One."),
+                of(2, "02", "seat-a", "Two."),
+                of(3, "03", "seat-b", "Three."),
+                of(4, "04", "seat-a", "## Four\n\nWhole.\n"),
+            ],
+            ..Report::default()
+        }
+    }
+
+    #[test]
+    fn a_list_by_sender_is_filtered_before_it_is_cut() {
+        let seqs = |since: &str, seat, max| -> Vec<u64> {
+            let listed = held().listed(at(since), seat, max);
+            listed.reports.iter().map(|r| r.seq).collect()
+        };
+        let all = "20261201T000000Z";
+        assert_eq!(seqs(all, None, 20), [4, 3, 2, 1]);
+        assert_eq!(seqs(all, Some("seat-a"), 20), [4, 2]);
+        assert_eq!(seqs(all, Some("seat-b"), 1), [3]);
+        assert_eq!(seqs("20261203T000000Z", Some("seat-a"), 20), [4]);
+        assert!(seqs(all, Some("seat-c"), 20).is_empty());
+        let text = held().listed(at(all), Some("seat-b"), 20).text();
+        let first = "--- 20261203T000000Z from seat-b (seq 3) ---\nThree.\n";
+        assert!(text.starts_with(first), "{text}");
+    }
+
+    #[test]
+    fn show_gives_one_report_whole() {
+        let newest = one(&held(), 1, None).unwrap();
+        assert_eq!(
+            newest.text,
+            "--- 20261204T000000Z from seat-a (seq 4) ---\n## Four\n\nWhole.\n"
+        );
+        assert_eq!(
+            newest.value,
+            serde_json::json!({
+                "seq": 4,
+                "at": "20261204T000000Z",
+                "sender": "seat-a",
+                "body": "## Four\n\nWhole.\n",
+            })
+        );
+        let seq = |n, seat| one(&held(), n, seat).unwrap().value["seq"].clone();
+        assert_eq!(seq(2, None), 3);
+        assert_eq!(seq(4, None), 1);
+        assert_eq!(seq(1, Some("seat-b")), 3);
+        assert_eq!(seq(2, Some("seat-a")), 2);
+        let unnamed = one(&held(), 4, None).unwrap();
+        assert_eq!(unnamed.text, "--- 20261201T000000Z (seq 1) ---\nOne.\n");
+        assert_eq!(unnamed.value.get("sender"), None);
+    }
+
+    #[test]
+    fn show_says_what_is_not_held() {
+        let why = |report: &Report, n, seat| one(report, n, seat).unwrap_err().to_string();
+        assert_eq!(why(&held(), 5, None), "no report 5: 4 held");
+        assert_eq!(
+            why(&held(), 3, Some("seat-a")),
+            "no report 3 from seat-a: 2 held (1 held without a sender)"
+        );
+        assert_eq!(
+            why(&held(), 1, Some("seat-c")),
+            "no report from seat-c is held (1 held without a sender)"
+        );
+        let empty = Report::default();
+        assert_eq!(why(&empty, 1, None), "no report is held");
+        assert_eq!(
+            why(&empty, 1, Some("seat-a")),
+            "no report from seat-a is held"
+        );
+    }
+
+    /// The document of an earlier version has only the sender of its newest report.
+    #[test]
+    fn an_earlier_document_names_the_sender_of_its_newest_report() {
+        let old = |at: &str| {
+            let report = Report {
+                reports: vec![
+                    entry(1, "20261201T000000Z", "One."),
+                    entry(2, "20261202T000000Z", "Two."),
+                ],
+                sender: Some("seat-a".into()),
+                at: Some(at.into()),
+                ..Report::default()
+            };
+            let read = parsed(to_value(report).unwrap()).unwrap();
+            let senders = read.reports.into_iter().map(|r| r.sender);
+            senders.map(Option::unwrap_or_default).collect::<Vec<_>>()
+        };
+        assert_eq!(old("20261202T000000Z"), ["", "seat-a"]);
+        assert_eq!(old("20261203T000000Z"), ["", ""]);
     }
 
     /// v2's test of this name (`crates/proto/src/runbook.rs`).
@@ -1232,19 +1431,54 @@ mod tests {
             ok(&["post", "--body-file", "-"], Some("controller")),
             post("controller", Body::File("-".into()))
         );
-        assert_eq!(ok(&["list"], None), Cmd::List { days: 7, max: 20 });
+        let list = |days, max, from: Option<&str>| Cmd::List {
+            days,
+            max,
+            from: from.map(str::to_owned),
+        };
+        // The caller's own seat is for `post` alone.
+        assert_eq!(ok(&["list"], Some("seat-a")), list(7, 20, None));
         assert_eq!(
             ok(&["list", "--max", "1", "--days", "2"], None),
-            Cmd::List { days: 2, max: 1 }
+            list(2, 1, None)
         );
+        assert_eq!(
+            ok(&["list", "--from", "seat-a", "--max", "1"], None),
+            list(7, 1, Some("seat-a"))
+        );
+        let show = |n, from: Option<&str>| Cmd::Show {
+            n,
+            from: from.map(str::to_owned),
+        };
+        assert_eq!(ok(&["show"], Some("seat-a")), show(1, None));
+        assert_eq!(ok(&["show", "3"], None), show(3, None));
+        for args in [
+            ["show", "2", "--from", "seat-a"],
+            ["show", "--from", "seat-a", "2"],
+        ] {
+            assert_eq!(ok(&args, None), show(2, Some("seat-a")));
+        }
         assert_eq!(
             ok(&["list", "--periodic", "20261202T030000Z"], None),
             Cmd::Periodic(at("20261202T030000Z"))
         );
         assert_eq!(ok(&["list", "--gate-speed"], None), Cmd::GateSpeed);
         for bad in [
-            &["show"][..],
+            &["print"][..],
             &[],
+            &["show", "0"],
+            &["show", "-1"],
+            &["show", "last"],
+            &["show", "1", "2"],
+            &["show", "--from"],
+            &["show", "--from", "Seat A"],
+            &["show", "--from", "a", "--from", "a"],
+            &["show", "--max", "1"],
+            &["list", "1"],
+            &["list", "--from", "Seat A"],
+            &["list", "--from", "a", "--from", "b"],
+            &["list", "--from", "a", "--periodic", "20261202T030000Z"],
+            &["list", "--gate-speed", "--from", "a"],
             &["post", "--body", "b"],
             &["post", "--from", "Seat A", "--body", "b"],
             &["post", "--from", "a"],

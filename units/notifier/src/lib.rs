@@ -5,6 +5,7 @@ pub mod channel;
 pub mod gate_speed;
 pub mod item;
 pub mod notify;
+pub mod program;
 pub mod redact;
 pub mod release;
 pub mod report;

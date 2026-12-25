@@ -3,6 +3,7 @@ pub mod command;
 pub mod dispatch_hold;
 mod edit;
 mod fleet;
+pub mod health;
 mod hold;
 mod redact;
 mod review_policy;

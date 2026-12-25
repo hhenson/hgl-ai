@@ -1,7 +1,6 @@
 //! The workers' lines for the context layers wait for the tick of the schedule `distil`, and
 //! one turn takes them (hgl-ai#5111). The desk plays the seat that they are for.
 use super::*;
-use futures::StreamExt;
 
 /// The rules with the schedule. What fires it is the test's own.
 fn gathering() -> Value {
@@ -415,7 +414,7 @@ async fn a_turn_that_dies_after_its_first_write_does_not_run_again() {
     w.wait_with(&["one"]).await;
     w.later(1);
     w.ticks("tick").await;
-    let given = requests.next().await.unwrap().unwrap();
+    let given = w.h.next_delivery(&mut requests).await;
     let asked = given.message.clone().unwrap();
     // It is in the document before it is on the hub.
     assert_eq!(w.h.doc(SEAT).await["turn"]["spoke"], json!([asked.env.id]));
@@ -733,7 +732,7 @@ async fn a_turn_of_a_held_seat_is_not_ended_until_that_can_be_kept() {
     w.later(31_000);
     w.end_turn(&turn).await;
     assert_eq!(w.h.doc(SEAT).await["turn"]["ended_by"], "operator");
-    w.roles.release(1).await;
+    w.roles.release(&w.h.p.hub, 1).await;
     w.h.ack(&one).await;
     assert_eq!(w.roles.runs().len(), 1);
     assert!(w.h.doc(SEAT).await.get("again").is_none());
@@ -820,7 +819,7 @@ async fn an_end_that_was_kept_is_accepted_though_the_hubs_answer_is_lost() {
     };
     tokio::join!(w.end_turn(&turn), back);
     assert_eq!(w.h.doc(SEAT).await["turn"]["ended_by"], "operator");
-    w.roles.release(1).await;
+    w.roles.release(&w.h.p.hub, 1).await;
     w.h.ack(&one).await;
     assert_eq!(w.roles.runs().len(), 1);
     assert!(w.h.doc(SEAT).await.get("again").is_none());

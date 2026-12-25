@@ -67,7 +67,7 @@ pub struct Job {
     pub role: String,
     #[serde(skip)]
     pub review: Option<crate::review::Review>,
-    /// The one ask of a debugger's turn.
+    /// The ask of a debugger's `note.debug`.
     #[serde(skip)]
     pub debug: Option<crate::debug::Asked>,
     /// Each `note.pin` of a pin updater's turn, in delivery order.

@@ -3,6 +3,7 @@
 pub mod agent;
 mod end;
 mod files;
+pub mod health;
 pub mod limits;
 pub mod local;
 pub mod mac;

@@ -56,6 +56,9 @@ struct LogFilter {
     /// `ways.short`, but not `wakes`, and `ways.short` does not match `ways`.
     #[arg(long, value_name = "KEY", value_parser = NonEmptyStringValueParser::new())]
     key: Option<String>,
+    /// Only changes by this actor.
+    #[arg(long, value_name = "ACTOR", value_parser = NonEmptyStringValueParser::new())]
+    by: Option<String>,
     /// Only this revision and later ones.
     #[arg(long, value_name = "REV")]
     from: Option<u64>,
@@ -75,8 +78,10 @@ impl LogFilter {
 
     fn matches(&self, event: &Value) -> bool {
         let revision = event["revision"].as_u64();
+        let by = event["by"].as_str();
         self.from.is_none_or(|n| revision.is_some_and(|r| r >= n))
             && self.to.is_none_or(|n| revision.is_some_and(|r| r <= n))
+            && self.by.as_deref().is_none_or(|actor| by == Some(actor))
             && self.key.as_deref().is_none_or(|key| {
                 event["keys"].as_array().is_some_and(|keys| {
                     keys.iter()
@@ -96,7 +101,7 @@ impl LogFilter {
     }
 
     fn is_filtered(&self) -> bool {
-        self.key.is_some() || self.from.is_some() || self.to.is_some()
+        self.key.is_some() || self.by.is_some() || self.from.is_some() || self.to.is_some()
     }
 }
 

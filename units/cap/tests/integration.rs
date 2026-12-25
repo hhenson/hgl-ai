@@ -3718,6 +3718,58 @@ fn cap_health_cli_matches_health_v1_contract() {
     assert!(usage.stdout.is_empty());
     let usage_err = err(&usage);
     assert!(usage_err.starts_with("hgl-ai cap: "), "{usage_err}");
+
+    // Without `--profile`, no `profile` check is emitted.
+    assert!(checks.iter().all(|c| c["name"] != "profile"));
+
+    // `--profile NAME` (before or after `health`) adds a `profile` check in health.v1.
+    for (argv, expected_name) in [
+        (
+            &["cap", "health", "--json", "--profile", "build"][..],
+            "build",
+        ),
+        (
+            &["cap", "--profile=source", "health", "--json"][..],
+            "source",
+        ),
+    ] {
+        let out = Command::new(binary())
+            .args(argv)
+            .arg("--host-file")
+            .arg(&valid_file)
+            .output()
+            .unwrap();
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let errors = schemas.check("health.v1", &val);
+        assert!(errors.is_empty(), "{argv:?}: {errors:?}: {val}");
+        let list = val["checks"].as_array().unwrap();
+        let any_fail = list.iter().any(|c| c["level"] == "fail");
+        assert_eq!(
+            out.status.code(),
+            Some(if any_fail { 1 } else { 0 }),
+            "{argv:?}: stdout={val} stderr={}",
+            err(&out)
+        );
+        let profile_check = list.iter().find(|c| c["name"] == "profile").unwrap();
+        let detail = profile_check["detail"].as_str().unwrap();
+        assert!(detail.contains(expected_name), "{profile_check}");
+        #[cfg(target_os = "macos")]
+        if hgl_ai_cap::seatbelt::probe::is_confined().unwrap_or(false) {
+            assert_eq!(profile_check["level"], "fail", "{profile_check}");
+            assert_eq!(out.status.code(), Some(1));
+        }
+    }
+
+    // Invalid `--profile` name returns usage exit 2.
+    for argv in [
+        &["cap", "health", "--profile", "no-such-profile"][..],
+        &["cap", "--profile=no-such-profile", "health"][..],
+    ] {
+        let bad = Command::new(binary()).args(argv).output().unwrap();
+        assert_eq!(bad.status.code(), Some(2), "{argv:?}: {}", err(&bad));
+        assert!(bad.stdout.is_empty(), "{argv:?}");
+        assert!(err(&bad).starts_with("hgl-ai cap: "), "{argv:?}");
+    }
 }
 
 #[test]

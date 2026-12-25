@@ -70,6 +70,9 @@ pub enum Cmd {
         /// Exclude holds whose `until` timestamp has passed.
         #[arg(long)]
         active: bool,
+        /// Print only the count of matching holds.
+        #[arg(long)]
+        count: bool,
     },
 }
 
@@ -745,10 +748,15 @@ pub async fn run(h: &dyn Hub, cmd: Cmd) -> anyhow::Result<Done> {
             seat,
             role,
             active,
+            count,
         } => {
             let filter = ListFilter::new(host, seat, role, active)?;
             let hs = edit::holds(&rules(h).await?.value)?;
             let holds = filter_holds(&hs.holds, &filter, h.clock().now());
+            if count {
+                let n = holds.len();
+                return Ok(Done::new(json!({"count": n}), n.to_string()));
+            }
             let text = format_table(&holds, filter.is_filtered());
             Ok(Done::new(json!({"holds": holds}), text))
         }
@@ -1302,5 +1310,126 @@ mod tests {
         assert_eq!(code, EXIT_USAGE);
         assert!(out.is_empty(), "{out}");
         assert!(!err.is_empty());
+
+        let (code, out, err) = invoke(&["hold", "list", "--count"]);
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "3\n");
+
+        let (code, out, err) = invoke(&["hold", "list", "--count", "--json"]);
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed, json!({"count": 3}));
+
+        let args = ["hold", "list", "--host", "h1", "--active", "--count"];
+        let (code, out, err) = invoke(&args);
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "1\n");
+
+        let args = [
+            "hold", "list", "--host", "h1", "--active", "--count", "--json",
+        ];
+        let (code, out, err) = invoke(&args);
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed, json!({"count": 1}));
+
+        let args = ["hold", "list", "--role", "triage", "--count"];
+        let (code, out, err) = invoke(&args);
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "0\n");
+
+        let args = ["hold", "list", "--role", "triage", "--count", "--json"];
+        let (code, out, err) = invoke(&args);
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed, json!({"count": 0}));
+
+        let (code, out, err) = invoke(&["hold", "list", "--count", "--count"]);
+        assert_eq!(code, EXIT_USAGE);
+        assert!(out.is_empty(), "{out}");
+        assert!(!err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hold_list_count_applies_all_filters_and_handles_empty() {
+        let (bus, clock) = hub::memory::MemoryHub::scripted();
+        let rules_hub = bus.connect("rules");
+        let op = bus.connect("operator");
+
+        rules_hub.doc_create(RULES, json!({})).await.unwrap();
+        for args in [&["--count"][..], &["--count", "--active"]] {
+            let done = list_cmd(&op, args).await.unwrap();
+            assert_eq!(done.text, "0", "{args:?}");
+            assert_eq!(done.value, json!({"count": 0}), "{args:?}");
+        }
+
+        let worker = json!({
+            "kind": "seat",
+            "seat": {"kind": "worker", "role": "impl", "repo": "hgl-ai", "issue": 7}
+        });
+        let h1 = mk_hold(Some("h1"), &[], "expired");
+        let h1 = until_hold(h1, "20261217T235959Z");
+        let h2 = mk_hold(Some("h1"), &["w1"], "h1 w1");
+        let h2 = until_hold(h2, "20261218T000500Z");
+        let h3 = mk_hold(None, &["w1"], "seat only");
+        let role_impl = json!({"kind": "role", "role": "impl"});
+        let h4 = covers_hold(role_impl, "pause impl");
+        let h4 = until_hold(h4, "20261218T000100Z");
+        let h5 = covers_hold(json!({"kind": "fleet"}), "fleet");
+        let h6 = covers_hold(worker, "worker seat");
+        let mut hs = Holds::default();
+        for h in [h1, h2, h3, h4, h5, h6] {
+            hs.add(h).unwrap();
+        }
+        let doc = rules_hub.doc_get(RULES).await.unwrap().unwrap();
+        rules_hub
+            .doc_update(RULES, json!({"dispatch_hold": hs}), doc.revision)
+            .await
+            .unwrap();
+
+        let combo = ["--count", "--host", "h1", "--seat", "w1", "--active"];
+        let checks: [(&[&str], usize); 11] = [
+            (&["--count"], 6),
+            (&["--count", "--active"], 5),
+            (&["--count", "--host", "h1"], 4),
+            (&["--count", "--host", "h1", "--active"], 3),
+            (&["--count", "--host", "h2"], 2),
+            (&["--count", "--seat", "w1"], 2),
+            (&["--count", "--seat", "impl-hgl-ai#7"], 1),
+            (&combo, 2),
+            (&["--count", "--role", "impl"], 1),
+            (&["--count", "--role", "impl", "--active"], 1),
+            (&["--count", "--role", "triage"], 0),
+        ];
+        for (args, want) in checks {
+            let done = list_cmd(&op, args).await.unwrap();
+            assert_eq!(done.text, want.to_string(), "{args:?}");
+            assert_eq!(done.value, json!({"count": want}), "{args:?}");
+        }
+
+        clock.advance(chrono::Duration::minutes(2));
+        let active = list_cmd(&op, &["--count", "--active"]).await.unwrap();
+        assert_eq!(active.text, "4");
+        assert_eq!(active.value, json!({"count": 4}));
+
+        let args = ["--count", "--role", "impl", "--active"];
+        let role_active = list_cmd(&op, &args).await.unwrap();
+        assert_eq!(role_active.text, "0");
+        assert_eq!(role_active.value, json!({"count": 0}));
+
+        let args = ["--count", "--role", "impl"];
+        let role_all = list_cmd(&op, &args).await.unwrap();
+        assert_eq!(role_all.text, "1");
+        assert_eq!(role_all.value, json!({"count": 1}));
+
+        let args = ["--count", "--seat", "Bad.Seat"];
+        let bad = list_cmd(&op, &args).await.unwrap_err();
+        assert!(bad.is::<hgl_ai_kit::command::Usage>());
     }
 }

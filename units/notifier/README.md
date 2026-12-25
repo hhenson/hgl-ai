@@ -15,8 +15,8 @@ report ("The report") and times the gates ("Gate speed"). The digest and stalls 
   (`override-record.v1`) and `doc.rules.v2`. For the report `evt.owner.answer.v1`,
   `doc.state.task.v1`, `doc.state.host.v1` and `doc.state.day.v1`, and for the
   gate speed `evt.scheduler.tick.v1`, `doc.builder.build.v2` and `doc.tester.run.v2`.
-- Commands: `hgl-ai notifier serve`, `health`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
-  `hgl-ai report post`, `report list`.
+- Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
+  `hgl-ai report post`, `report list`, `report show`.
 
 ## What is sent
 
@@ -183,9 +183,11 @@ A report covers the time since the one before it, or since the service's first s
 - `train` and `conflicts` are not written. A `review_checkpoint` that is there stays.
 
 The events are read by their places on the hub, so a restart loses and repeats nothing. `read`,
-and the `seat` of a question, are the notifier's own parts of the document.
+the `seat` of a question and the `sender` of each of `reports` are the notifier's own parts of the
+document. Of the reports posted before each had its `sender`, only the newest has one, from the
+document's own.
 
-`hgl-ai report list [--days N] [--max N]` shows the reports of 7 days, at most 20, the newest
+`hgl-ai report list [--days N] [--max N] [--from SEAT]` shows the reports of 7 days, at most 20, the newest
 first, and what the newest covers. In its text view it appends the task table from
 `doc.state.task.*` (one row per task, deriving nothing of its own), paused hosts and active
 dispatch holds from `doc.state.host.*` and `doc.rules.rules`, and yesterday's landings from
@@ -193,6 +195,15 @@ dispatch holds from `doc.state.host.*` and `doc.rules.rules`, and yesterday's la
 own section, and secrets and home paths are masked. `--periodic YYYYMMDDTHHMMSSZ` looks for the
 report whose first line is `Periodic status for` that time. It says `absent` only where the
 document still holds each report since then, and fails otherwise.
+
+`--from SEAT` lists only that seat's reports, chosen before `--max` cuts them. It does not go with
+`--periodic` or `--gate-speed`. The rest of the document stays that of the newest report, whoever
+posted it. A report without a `sender` is no seat's.
+
+`hgl-ai report show [N] [--from SEAT]` prints one report whole, with its time, sender and `seq`, and
+with `--json` as one object. `N` counts from the newest, which is 1 and the default, over all the
+reports held or over those of `SEAT`. Where there is no such report it fails and says how many are
+held. In both commands `HGL_AI_SEAT` does not stand in for `--from`.
 
 ## Gate speed
 
@@ -219,8 +230,8 @@ hour before it. `hgl-ai report list --gate-speed` shows the last 24 hours' repor
 
 `[notifier]` of the host file. It is read again before each message, each attempt and each
 health check, so no change needs a restart. A bad value keeps the last good one of its key.
-The health check `settings` shows the values in force and what is wrong. `hgl-ai notifier
-health` after a change tries waiting items on new channels at once.
+The health check `settings` shows the values in force and what is wrong. `req.notifier.health`
+on the running service after a change tries waiting items on new channels at once.
 
 ```toml
 [notifier]
@@ -267,6 +278,22 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `keep_days` | 30 | 15 to 3650 | Records of items that are over, deleted at a start; and the days of `wakes` |
 | `first_start_minutes` | 60 | 0 to 20160 | See "Delivery" |
 | `release_headlines` | 5 | 1 to 20 | Headlines in the message of a release |
+
+## Health of a host
+
+`hgl-ai notifier health [--json]` (and `hgl-ai-notifier health [--json]`) checks what the
+notifier needs of its host offline. It asks no hub, writes nothing, and masks ntfy topics and
+secrets. The running service answers `req.notifier.health` with its own state. `--json` emits
+`health.v1`. It exits with 1 if a check fails, 0 if checks only pass or warn, and 2 on extra
+arguments or `--request`.
+
+| Check | Warns | Fails |
+| --- | --- | --- |
+| `settings` | A value of `[notifier]`, a channel, or `[notifier.tuning]` is invalid | The host file cannot be read or parsed, or `[notifier]` is not a table |
+| `channels` | No `[[notifier.notify]]` channel is in force (omitted when one is set) | |
+| `credential` | | `[notifier.hub]` is missing or invalid, its `url` is empty, or its `credential` is not a readable regular file |
+
+Without a readable host file, `channels` and `credential` are omitted.
 
 ## Source in v2
 

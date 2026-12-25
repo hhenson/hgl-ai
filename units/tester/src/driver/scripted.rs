@@ -582,6 +582,176 @@ fn retry_limit_before_launch_appends_reason_and_preserves_first_ranges() {
     assert_eq!(s.steps[0].log_bytes, log.len() as u64);
 }
 
+struct VerifyScript<F, V> {
+    run: Script<F>,
+    verify: V,
+}
+
+impl<F, V> Executor for VerifyScript<F, V>
+where
+    F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync,
+    V: Fn() -> bool + Send + Sync,
+{
+    fn platform(&self) -> Platform {
+        self.run.platform()
+    }
+    fn kind(&self) -> &'static str {
+        self.run.kind()
+    }
+    fn sdk_names(&self) -> Vec<String> {
+        self.run.sdk_names()
+    }
+    fn sdk(&self, name: &str) -> Option<String> {
+        self.run.sdk(name)
+    }
+    fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
+        self.run.has_tool(tool)
+    }
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        self.run.run_step(ws, step, log, cancel)
+    }
+    fn collect(
+        &self,
+        ws: &Workspace,
+        cwd: &str,
+        patterns: &[String],
+        env: &[(String, String)],
+        target: crate::exec::ArtifactTarget<'_>,
+        cancel: &Cancel,
+    ) -> crate::exec::Collected {
+        self.run.collect(ws, cwd, patterns, env, target, cancel)
+    }
+    fn verify_retry(&self) -> bool {
+        (self.verify)()
+    }
+}
+
+#[test]
+fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Tracked inputs verified unchanged, but retry verification exhausted the time budget.
+    let mut build = Build::new(&[("unit", &[])]);
+    build.recipe.steps[0].time = Some("0s".into());
+    let calls = AtomicUsize::new(0);
+    let verified_calls = AtomicUsize::new(0);
+    let exec = VerifyScript {
+        run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(log, "error: first").unwrap();
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }),
+        verify: || {
+            verified_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    };
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(verified_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s.steps[0].status, StepStatus::Fail);
+    assert_eq!(s.steps[0].exit, Some(1));
+    assert_eq!(s.steps[0].limit.as_deref(), Some("time"));
+    assert_eq!(s.steps[0].reason, None);
+    assert!(s.steps[0].first_attempt.is_none());
+    assert!(!s.steps[0].flaky);
+    let slice = crate::log::read(&build.opts.log_dir, &s, Some("unit"), Some("0-12")).unwrap();
+    assert_eq!(slice, b"error: first");
+    let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+    assert_eq!(
+        log,
+        b"error: first\nhgl-ai tester: step stopped: reached its 0s time limit\n"
+    );
+    assert_eq!(s.steps[0].log_bytes, log.len() as u64);
+
+    // Fallback test-failure parsing still stays inside the first attempt's child bytes.
+    let mut build = Build::new(&[("suite", &[])]);
+    build.recipe.steps[0].time = Some("0s".into());
+    let pytest = b"=== FAILURES ===\n___ test_x ___\nassert 1 == 2\n";
+    let exec = VerifyScript {
+        run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            std::fs::write(log, pytest).unwrap();
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }),
+        verify: || true,
+    };
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.steps[0].limit.as_deref(), Some("time"));
+    assert_eq!(s.steps[0].reason, None);
+    assert_eq!(s.tests.failures.len(), 1);
+    let f = &s.tests.failures[0];
+    assert_eq!(f.name, "test_x");
+    assert!(f.end <= pytest.len() as u64, "{f:?}");
+    assert!(!f.message.contains("hgl-ai tester"), "{}", f.message);
+    let log = std::fs::read_to_string(build.opts.log_dir.join("suite.log")).unwrap();
+    assert!(log.ends_with("hgl-ai tester: step stopped: reached its 0s time limit\n"));
+
+    // Changed/unverified inputs still report verification failure even with zero budget left.
+    let mut build = Build::new(&[("unit", &[])]);
+    build.recipe.steps[0].time = Some("0s".into());
+    let calls = AtomicUsize::new(0);
+    let exec = VerifyScript {
+        run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(log, "error: first").unwrap();
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }),
+        verify: || false,
+    };
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s.steps[0].status, StepStatus::Fail);
+    assert_eq!(s.steps[0].limit, None);
+    assert_eq!(
+        s.steps[0].reason.as_deref(),
+        Some("retry refused: tracked inputs changed or could not be verified")
+    );
+    let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+    assert_eq!(log, b"error: first");
+    assert_eq!(s.steps[0].log_bytes, log.len() as u64);
+
+    // Cancellation arriving during verify_retry still takes precedence over time expiry.
+    let mut build = Build::new(&[("unit", &[])]);
+    build.recipe.steps[0].time = Some("0s".into());
+    let external = Cancel::default();
+    let cancel_in_verify = external.clone();
+    let calls = AtomicUsize::new(0);
+    let exec = VerifyScript {
+        run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(log, "error: first").unwrap();
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }),
+        verify: move || {
+            cancel_in_verify.cancel();
+            true
+        },
+    };
+    let s = build.run::<1>(&exec, &external, |_| {}).summary;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s.steps[0].status, StepStatus::Stopped);
+    assert_eq!(s.steps[0].limit, None);
+    assert_eq!(s.steps[0].reason.as_deref(), Some("the retry was stopped"));
+    let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+    assert_eq!(
+        log,
+        b"error: first\nhgl-ai tester: step stopped: cancelled\n"
+    );
+    assert_eq!(s.steps[0].log_bytes, log.len() as u64);
+}
+
 #[test]
 fn stop_diagnostic_stays_outside_parsed_child_output() {
     use crate::cap::CapSpec;

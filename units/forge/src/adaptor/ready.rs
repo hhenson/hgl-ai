@@ -1232,19 +1232,29 @@ async fn publish(
         ready.live(None, &[]).await?
     };
 
+    let comparison = ingress.comparison.now();
     let files = repo
-        .compare_files(name, &base, head)
+        .compare_files(name, &base, head, comparison)
         .await
         .map_err(|err| match err {
-            crate::Error::PageLimit(_) => refuse(
+            crate::Error::PageLimit(why) => refuse(
                 Cause::Comparison,
-                "Ready comparison exceeds the page limit: put the change on a newer main",
+                format!(
+                    "Ready comparison exceeds the page limit ({why}; [forge.comparison] max_pages = {})",
+                    comparison.max_pages
+                ),
             ),
-            crate::Error::IncompleteComparison(_)
-            | crate::Error::Invalid(_)
-            | crate::Error::ResponseTooLarge => refuse(
+            crate::Error::IncompleteComparison(why) | crate::Error::Invalid(why) => refuse(
                 Cause::Comparison,
-                "cannot prove a whole Ready comparison: put the change on main without merges",
+                format!("cannot prove a whole Ready comparison: {why}"),
+            ),
+            crate::Error::ResponseTooLarge => refuse(
+                Cause::Comparison,
+                format!(
+                    "cannot prove a whole Ready comparison: response exceeds the size limit \
+                     ([forge.comparison] max_page_bytes = {}, max_bytes = {})",
+                    comparison.max_page_bytes, comparison.max_bytes
+                ),
             ),
             _ => unread("the comparison with main"),
         })?;

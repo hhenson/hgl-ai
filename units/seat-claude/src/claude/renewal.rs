@@ -627,7 +627,8 @@ fn sources<'a>(cfg: &'a Config, dir: &'a Path) -> Sources<'a> {
         claude: &cfg.program,
         env: &cfg.env,
         dir,
-        timeout: cfg.usage_timeout,
+        timeout: cfg.usage_timeout(),
+        cleanup: cfg.cleanup(),
     }
 }
 
@@ -672,7 +673,7 @@ async fn exchange(cfg: &Config, sign_in: &SignIn, dir: &Path) -> io::Result<Resu
         .env("CLAUDE_CODE_OAUTH_SCOPES", scopes)
         .args(["auth", "login"])
         .stderr(OpenOptions::new().append(true).open(&said)?);
-    let ran = output(cmd, LIMIT, cfg.usage_timeout).await;
+    let ran = output(cmd, LIMIT, cfg.usage_timeout(), cfg.cleanup()).await;
     // Never relayed: it can hold a credential.
     let mut text = auth::read_with(&said, libc::O_NOFOLLOW).unwrap_or_default();
     remove(&said)?;

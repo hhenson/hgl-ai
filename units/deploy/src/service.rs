@@ -46,7 +46,13 @@ pub struct Options {
 
 impl Options {
     pub fn load(path: &std::path::Path) -> Result<Self> {
+        Ok(Self::load_checked(path)?.0)
+    }
+
+    pub(crate) fn load_checked(path: &std::path::Path) -> Result<(Self, bool, bool)> {
         let mut options: Self = hgl_ai_kit::settings::load_from(path, "deploy")?;
+        let explicit_taken = options.taken.is_some();
+        let explicit_installer = options.installer.is_some();
         // The agent may have selected a different file with --host-file.
         if let Some(agent) = &mut options.agent {
             for local in agent.units.values_mut() {
@@ -67,7 +73,7 @@ impl Options {
             options.installer = home.map(|home| home.join(INSTALLER));
         }
         options.file = Some(path.to_owned());
-        Ok(options)
+        Ok((options, explicit_taken, explicit_installer))
     }
 
     pub(crate) fn files(&self) -> files::Files<'_> {
