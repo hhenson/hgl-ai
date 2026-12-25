@@ -314,22 +314,9 @@ async fn news(j: &Job, control: &mut Control<'_>) -> Option<News> {
     Some(found.and_then(|value| rows(&value)))
 }
 
-/// The layers that the rules place for the core and the role, or why the rules were not
-/// read. A fault holds up no answer.
-async fn layers(env: &Env, j: &Job, control: &mut Control<'_>) -> Result<Vec<base::Layer>, String> {
-    let rules = crate::lines::rules(j, control).await.map_err(|e| {
-        tracing::warn!("the deputy goes without its layers: {e}");
-        e.to_string()
-    })?;
-    if rules.is_null() {
-        return Err("there is no `doc.rules`".into());
-    }
-    Ok(base::load(env, j, &rules, None, control).await)
-}
-
 /// What the role read for the run, for its prompt.
 pub struct Read {
-    pub base: Result<Vec<base::Layer>, String>,
+    pub base: base::Base,
     pub news: Option<News>,
     /// Why it is not known whether what waits has an answer already.
     pub unsure: Option<String>,
@@ -393,7 +380,7 @@ pub async fn turn(
         return Ok(result);
     }
     let read = Read {
-        base: layers(env, j, control).await,
+        base: base::start(env, j, control).await,
         news: news(j, control).await,
         unsure,
     };
@@ -408,9 +395,7 @@ pub async fn turn(
     let relay = control.bridge.is_some();
     let prompt = prompt::deputy(j, &read, &Limits::read(env), relay);
     let (mut result, run) = bare.run(env, j, prompt, idle, out, control).await;
-    if run.launched {
-        result["layers"] = base::versions(read.base.as_deref().unwrap_or_default());
-    }
+    read.base.state(env, j, &mut result, &run);
     tell(j, &mut result);
     Ok(bare.finish(j, result, Some(&run)))
 }
