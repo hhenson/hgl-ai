@@ -31,7 +31,23 @@ pub struct Proc {
 /// Every process visible to this one. An error proves nothing about any process: neither
 /// that one is gone nor that one is there.
 pub fn list() -> io::Result<Vec<Proc>> {
-    Ok(imp::pids()?.into_iter().filter_map(imp::get).collect())
+    let found = imp::pids()?.into_iter().filter_map(imp::get).collect();
+    #[cfg(target_os = "macos")]
+    let found = with_self(found, std::process::id())?;
+    Ok(found)
+}
+
+/// `found`, if this process is in it. The single-user Seatbelt rules let a confined
+/// process list the pids and read none of them, itself included (hgl-ai#5423): that is
+/// a list that failed, not an empty one.
+#[cfg(any(target_os = "macos", test))]
+fn with_self(found: Vec<Proc>, me: u32) -> io::Result<Vec<Proc>> {
+    if found.iter().any(|p| p.pid == me) {
+        return Ok(found);
+    }
+    Err(io::Error::other(
+        "cannot list processes: this process cannot read its own entry",
+    ))
 }
 
 /// Bound on the macOS pid list: far above `kern.maxproc`.
@@ -623,6 +639,20 @@ mod pid_list {
     fn a_list_holds_the_live_pids_and_not_the_absent() {
         let (list, _) = read(&[(3, &[]), (3, &[0, 41, 42])]);
         assert_eq!(list.unwrap(), [41, 42]);
+    }
+
+    #[test]
+    fn a_list_without_this_process_is_an_error() {
+        let proc = |pid| Proc {
+            pid,
+            ppid: 1,
+            pgid: pid,
+            zombie: false,
+            rss: 1,
+        };
+        assert!(with_self(Vec::new(), 42).is_err());
+        assert!(with_self(vec![proc(41)], 42).is_err());
+        assert_eq!(with_self(vec![proc(41), proc(42)], 42).unwrap().len(), 2);
     }
 
     #[test]
