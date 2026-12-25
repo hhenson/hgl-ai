@@ -52,13 +52,20 @@ fn kit_building(hub: &MemoryHub, pr: u64, main: &str) -> bool {
 }
 
 async fn finish_unit(run: &Run, pr: u64, unit: &str) -> Result<()> {
+    finish_matching(run, pr, unit, None).await
+}
+
+async fn finish_matching(run: &Run, pr: u64, unit: &str, platform: Option<&str>) -> Result<()> {
     let main = run.fleet.on(MAIN).await?;
     let mut seen = std::collections::BTreeSet::new();
     let matching: Vec<_> = stated(&run.hub, GATE)
         .into_iter()
         .filter(|m| seen.insert(m.env.id.clone()))
         .filter(|m| {
-            m.body["issue"] == pr && m.body["unit"] == unit && m.body["base"] == json!(main)
+            m.body["issue"] == pr
+                && m.body["unit"] == unit
+                && m.body["base"] == json!(main)
+                && platform.is_none_or(|p| m.body["platform"] == p)
         })
         .collect();
     assert!(!matching.is_empty(), "no gate for #{pr} {unit} on {main}");
@@ -417,6 +424,110 @@ async fn partial_untaken_running_wide_gate_blocks_late_ask_and_retries_past_hour
     let until_next = "wait until 20261219T010000Z (wide.hours is 01:00-07:00 UTC)";
     run.until(|hub| gates_of(hub, 35) > before_35 && says_line5(hub, 34, until_next))
         .await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// With `stack_ahead > 0`, #34 lacks review while #35 is ready; the wide window closes
+/// during `journal.ask_gates` for #35. The post-save filter drops #35's saved gate rows so
+/// once #34 becomes ready, restarting and reopening the window preserves queue order (#34
+/// lands before #35).
+#[tokio::test]
+async fn post_save_wide_filter_preserves_queue_order_with_stack_ahead() -> Result<()> {
+    let files = ["kit/src/a.rs", "kit/src/b.rs"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let late = "evt.forge.review";
+    let at = "20261218T065955Z";
+    let (run, facts) = start_wide(at, Work::Pass, &files, wide, late).await?;
+    let lease = 3 * RETRY;
+    run.fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
+    ))?;
+
+    let point = format!("wrote:{KEY}");
+    let wait_35 = "wait until 20261219T010000Z (wide.hours is 01:00-07:00 UTC)";
+    let close_on_save = async {
+        loop {
+            let wrote = run.hub.gate(&point);
+            wrote.reached().await;
+            let saved_gates = run
+                .hub
+                .writes()
+                .into_iter()
+                .rfind(|w| w.name == KEY)
+                .is_some_and(|w| w.value["gates"].is_array());
+            if saved_gates {
+                run.fleet.clock.set(stamp("20261218T070000Z"));
+                wrote.open();
+                break;
+            }
+            wrote.open();
+        }
+        std::future::pending::<Result<()>>().await
+    };
+    tokio::select! {
+        biased;
+        ended = close_on_save => ended?,
+        ended = run.until(|hub| says_line5(hub, 35, wait_35)) => ended?,
+    }
+    assert_eq!(gates_of(&run.hub, 35), 0);
+    assert_eq!(gates_of(&run.hub, 34), 0);
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    assert!(saved["gates"].is_null(), "{saved}");
+
+    let missing: Vec<_> = facts.into_iter().filter(|m| m.env.kind == late).collect();
+    run.fleet.publish(&missing).await?;
+    run.fleet.clock.set(stamp("20261219T010000Z"));
+    let run = run.restarted().await?;
+    run.until(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// #35 passes `kit linux-x86_64` (and all other targets) while `kit macos-arm64` stays in
+/// retry backoff (`running == false`, `untaken == true`, `open` empty). Its passed proofs
+/// still count as begun and reserve the wide slot so a newly ready #34 waits for #35 even
+/// across retry cycles.
+#[tokio::test]
+async fn passed_proof_in_retry_backoff_still_reserves_wide_slot() -> Result<()> {
+    let files = ["kit/src/a.rs", "kit/src/b.rs"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let late = "evt.forge.review";
+    let at = "20261218T020000Z";
+    let work = Work::LateAndLost("kit");
+    let (run, facts) = start_wide(at, work, &files, wide, late).await?;
+    let main = run.fleet.rig.staged.main.clone();
+    let building_linux = |hub: &MemoryHub| {
+        told(hub, 35).iter().any(|m| {
+            let (_, rec) = row(m, 5);
+            m.body["main"] == json!(main)
+                && rec.contains("kit linux-x86_64: build ")
+                && rec.contains("kit macos-arm64: no build yet")
+        })
+    };
+    run.until(building_linux).await?;
+
+    // Finish only `kit linux`: now 6 of 7 proofs passed, nothing is running, and macOS is
+    // in retry backoff (`State::Held`).
+    finish_matching(&run, 35, "kit", Some("linux")).await?;
+    let backoff = "1 of 7 proofs missing: kit macos-arm64: no build yet";
+    run.until(|hub| says_line5(hub, 35, backoff)).await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+
+    // #34 becomes ready while #35 has no running builds and macOS is in backoff.
+    let missing: Vec<_> = facts.into_iter().filter(|m| m.env.kind == late).collect();
+    run.fleet.publish(&missing).await?;
+    let wait = "wait for #35 to land (wide.at_once is 1)";
+    run.until(|hub| says_line5(hub, 34, wait)).await?;
+    assert_eq!(gates_of(&run.hub, 34), 0);
+
+    // Even after #35 retries macOS, #34 still has no gate.
+    let before_35 = gates_of(&run.hub, 35);
+    run.until(|hub| gates_of(hub, 35) > before_35).await?;
     assert_eq!(gates_of(&run.hub, 34), 0);
     assert!(stated(&run.hub, REFUSED).is_empty());
     run.running.stop().await?;

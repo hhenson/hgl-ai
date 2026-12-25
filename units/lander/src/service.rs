@@ -1770,8 +1770,9 @@ impl Lander {
         let requests: Vec<_> = asks.iter().map(|(ask, _)| ask.request.as_str()).collect();
         let mut live = BTreeSet::new();
         for request in &requests {
-            // One that no builder takes is not under way.
-            let mut counts = !lane.untaken.contains(*request);
+            // One that no builder takes, or a wide ask that did not start, is not under way.
+            let idle = lane.untaken.contains(*request) || lane.wide_idle.contains(*request);
+            let mut counts = !idle;
             for row in lane.gates.iter().filter(|row| row.request == *request) {
                 // What it would be asked for on now: `main` with those under it that are
                 // still to land. One that landed is in `main`.
@@ -2110,8 +2111,7 @@ impl Lander {
         let gates = placed || lacks_gate && untaken;
         ahead.wide_seen.insert(ask.request.clone());
         if wide && end.is_none() {
-            let active = judged.running
-                || judged.standing.holds()
+            let active = (begun && (judged.running || judged.standing.holds() || lacks_gate))
                 || (gates && (!untaken || !judged.open.is_empty()));
             if active {
                 lane.wide_idle.remove(&ask.request);
@@ -2809,21 +2809,22 @@ impl Lander {
 
     /// Recheck fresh wide asks against live `[lander.wide]`, the clock and begun wide asks of
     /// this round before saving or sending. Retries of already-begun wide gates stay.
+    /// Returns the request IDs of any fresh wide asks dropped.
     fn filter_fresh_wide(
         &self,
         lane: &mut Lane,
         open: &mut Vec<Asking>,
         wide_begun: usize,
-    ) -> bool {
+    ) -> Vec<String> {
         if !open.iter().any(|asking| asking.fresh_wide) {
-            return false;
+            return Vec::new();
         }
         let wide = self.settings.current().wide;
         let mut room = match wide.allows(self.now()) {
             true => (wide.at_once as usize).saturating_sub(wide_begun),
             false => 0,
         };
-        let mut dropped = false;
+        let mut dropped = Vec::new();
         open.retain(|asking| {
             if !asking.fresh_wide {
                 return true;
@@ -2833,7 +2834,7 @@ impl Lander {
                 return true;
             }
             lane.wide_idle.insert(asking.ask.request.clone());
-            dropped = true;
+            dropped.push(asking.ask.request.clone());
             false
         });
         dropped
@@ -2853,16 +2854,17 @@ impl Lander {
         wide_begun: usize,
     ) -> Result<bool> {
         let mut unkept = self.keep_bases(lane, &mut open).await;
-        let mut dropped = self.filter_fresh_wide(lane, &mut open, wide_begun);
+        let dropped = self.filter_fresh_wide(lane, &mut open, wide_begun);
+        let mut dropped = !dropped.is_empty();
         if open.is_empty() {
             return unkept.map_or(Ok(dropped), Err);
         }
-        if !self.save_gates(lane, r, s, &mut open, &mut unkept).await? {
+        let (has_open, saved_dropped) = self
+            .save_gates(lane, r, s, &mut open, &mut unkept, wide_begun)
+            .await?;
+        dropped |= saved_dropped;
+        if !has_open {
             return unkept.map_or(Ok(true), Err);
-        }
-        dropped |= self.filter_fresh_wide(lane, &mut open, wide_begun);
-        if open.is_empty() {
-            return unkept.map_or(Ok(dropped), Err);
         }
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
         let answers = join_all(open.into_iter().map(|asking| async move {
@@ -2913,7 +2915,7 @@ impl Lander {
     /// Save the main of each of these gates, as a restart has to ask by the same one.
     /// Entries that left meanwhile are dropped from `open`. So are requests on a staged base
     /// under a lease that has not moved the fence: an earlier holder could still delete it.
-    /// `false`: none is left.
+    /// Returns `(has_open, dropped_wide)`.
     async fn save_gates(
         &self,
         lane: &mut Lane,
@@ -2921,7 +2923,8 @@ impl Lander {
         s: &Settings,
         open: &mut Vec<Asking>,
         unkept: &mut Option<anyhow::Error>,
-    ) -> Result<bool> {
+        wide_begun: usize,
+    ) -> Result<(bool, bool)> {
         let mut slot = r.slot.lock().await;
         self.journal(&mut slot, &lane.repo, &s.figures).await?;
         let fenced = slot.held_fence().is_some();
@@ -2939,9 +2942,11 @@ impl Lander {
             }
             open.retain(|asking| !asking.requests.is_empty());
         }
+        let mut dropped = false;
         let saved = async {
             journal.refresh().await?;
             open.retain(|asking| journal.queue().asks().contains(&asking.ask));
+            dropped |= !self.filter_fresh_wide(lane, open, wide_begun).is_empty();
             let mut gates = Vec::new();
             for Asking {
                 ask,
@@ -2955,14 +2960,22 @@ impl Lander {
                     gates.push(plan::asked_on(ask, request, saved, base.as_ref())?);
                 }
             }
-            journal.ask_gates(gates).await
+            journal.ask_gates(gates).await?;
+            // Recheck after the save: if the window closed or `wide.at_once` fell during it,
+            // drop the saved rows so `in_order` preserves queue order (also across restart).
+            let after = self.filter_fresh_wide(lane, open, wide_begun);
+            if !after.is_empty() {
+                dropped = true;
+                journal.drop_gates(&after).await?;
+            }
+            Ok::<_, anyhow::Error>(())
         };
         if let Err(e) = saved.await {
             self.let_go(&lane.repo, &mut slot).await;
             return Err(e);
         }
         lane.gates = journal.gates().to_vec();
-        Ok(!open.is_empty())
+        Ok((!open.is_empty(), dropped))
     }
 
     async fn send(&self, s: &Settings, request: Draft, until: Time) -> Result<(String, Told)> {
