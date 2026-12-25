@@ -1,6 +1,7 @@
 //! One real local run against played neighbours.
 use crate::{
     lane::Lane,
+    program::executable,
     service::{Builder, Worker},
 };
 use hgl_ai_kit::{
@@ -919,8 +920,7 @@ impl LinkedFixture {
              exec git-upload-pack \"$@\"\n",
             self.root.display()
         );
-        fs::write(&server, script).unwrap();
-        fs::set_permissions(&server, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        executable(&server, &script);
         let key = "remote.origin.uploadpack";
         git(&self.common, &["config", key, server.to_str().unwrap()]);
         // Open for both, so that neither end waits for the other.
@@ -1490,11 +1490,12 @@ if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
     let build = "20261218-163500-4c2a60";
     let packed = root.join("service/artifacts").join(build).join("pack/bin");
     fs::create_dir_all(&packed).unwrap();
-    fs::copy(
-        real_program("checks", "hgl-ai-checks"),
-        packed.join("hgl-ai-checks"),
-    )
-    .unwrap();
+    // Not copied here, for the reason that `executable` gives.
+    let copied = Command::new("cp")
+        .arg(real_program("checks", "hgl-ai-checks"))
+        .arg(packed.join("hgl-ai-checks"))
+        .status();
+    assert!(copied.unwrap().success());
     let row = json!({"repo":"hgl-ai","unit":"checks","version":version});
     let landed = [fixture.lane.landed_checks(&row, build).unwrap()];
     fixture.use_real_cap();
@@ -1969,7 +1970,6 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
         cap::Method,
         exec::local::{FetchChild, Local},
     };
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let home = root.join("home");
@@ -1991,8 +1991,7 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
         toolchain.display(),
         home.display()
     );
-    fs::write(&cargo, script).unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&cargo, &script);
 
     let local = Local::new(
         root.join("service"),

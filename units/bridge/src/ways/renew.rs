@@ -868,8 +868,8 @@ impl<'a> Draw<'a> {
     }
 
     /// No number up to `highest` is given again: `voided` gets each that no binding has.
-    /// Where no document could hold the list, or `list_all` is false as this one cannot, one
-    /// void binding on `host` stands for it.
+    /// Where the list has no room, which is what `list_all` false says, one void binding on
+    /// `host`, the one that answers, stands for it. Its readers take only its number.
     fn void_unbound(next: &mut Value, highest: u64, host: &str, list_all: bool) -> Result<()> {
         let bindings = list(next, "bindings").iter();
         let kept: BTreeSet<_> = bindings.filter_map(|b| b["number"].as_u64()).collect();
@@ -958,11 +958,14 @@ impl<'a> Draw<'a> {
         let renewed = |whole: bool, lost: &[String]| json!({"request":request,"revision":at.0,"turns_whole":whole,"lost":lost});
         let host = self.bus.host()?;
         let fits = |next: &Value| recovery::seat_write_fits(next, at);
-        let mut next = self.next.clone();
-        Self::void_unbound(&mut next, used, host, true)?;
-        push(&mut next, "renewed", renewed(whole, &self.lost))?;
-        if self.reads(&next) && fits(&next)? {
-            return Ok(next);
+        // No part that reads goes to make room for the list of numbers.
+        for list_all in [true, false] {
+            let mut next = self.next.clone();
+            Self::void_unbound(&mut next, used, host, list_all)?;
+            push(&mut next, "renewed", renewed(whole, &self.lost))?;
+            if fits(&next)? && self.reads(&next) {
+                return Ok(next);
+            }
         }
         // Too large, or its parts do not read together: this always gets past.
         // A field that is lost whole is named once, without its rows.
@@ -1417,9 +1420,37 @@ mod tests {
         let r = R::new();
         let mut raw = bad();
         raw["bindings"] = json!([{"number":175_000}]);
+        raw["pad"] = json!("");
+        let room = MAX_DOC_BYTES - 60 - raw.to_string().len();
+        raw["pad"] = json!("x".repeat(room));
         let doc = r.renews(raw).await;
         assert!(recovery::seat_write_fits(&doc, Revision(1)).unwrap());
         assert_eq!(doc["bindings"][0]["number"], 175_000);
+        assert!(doc.get("pad").is_none());
+    }
+
+    /// The list of numbers would fit in the least document alone, without what reads.
+    #[tokio::test(start_paused = true)]
+    async fn no_part_that_reads_goes_to_make_room_for_the_numbers() {
+        let r = R::new();
+        let mut raw = bad();
+        raw["asks"] = json!([{"id":"req-1","kind":"build","turn":T2}]);
+        raw["turns"] = json!([{"id":"end-1","body":ended(T1),"model_ran":true,
+            "published":true}]);
+        raw["bindings"] = json!([{"number":1,"host":"one"},{"number":10_002}]);
+        raw["pad"] = json!("");
+        let room = MAX_DOC_BYTES - 2_000 - raw.to_string().len();
+        raw["pad"] = json!("x".repeat(room));
+        let doc = r.renews(raw.clone()).await;
+        for kept in ["asks", "turns", "pad"] {
+            assert!(doc[kept] == raw[kept], "{kept}");
+        }
+        assert!(doc.get("voided").is_none());
+        let row = json!({"number":10_002,"host":"one","void":true});
+        assert_eq!(doc["bindings"][1], row);
+        assert_eq!(bindings::next_number(&doc), 10_003);
+        assert_eq!(doc["renewed"][0]["lost"], json!(["bindings[1]"]));
+        assert_eq!(doc["renewed"][0]["turns_whole"], true);
     }
 
     #[tokio::test(start_paused = true)]
