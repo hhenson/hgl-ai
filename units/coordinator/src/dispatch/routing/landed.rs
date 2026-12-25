@@ -920,7 +920,7 @@ impl Handling<'_> {
         let Some(plan) = self.plan_now(hub, j, rev, at).await? else {
             return Ok(true);
         };
-        let same = |(want, bind)| want == order.intent && (!bind || order.bind);
+        let same = |(want, bind): (Intent, bool)| want == order.intent && (!bind || order.bind);
         if plan.pick.is_ok_and(same) {
             if order.revision != plan.revision {
                 j.row.routing.review = Some(Order {
