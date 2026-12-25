@@ -14,7 +14,7 @@ use crate::{
     import::answer_decision,
     model::{
         Answer, Change, Decision, Message, OWNER, Thread, ThreadKind, ThreadState, decision_id,
-        derived,
+        decision_message, derived,
     },
     schema,
     store::{
@@ -239,11 +239,13 @@ async fn beside_as(hub: &dyn Hub, name: &str) -> Result<Option<Option<(Message, 
 
 /// The messages of `t` with this `id` that need another one, and those that are there again.
 /// `decisions` are those of `t`, also the dropped ones. The owner's message keeps the id before a
-/// seat's, as a decision, the answer's note and the owner's words that a note carries go by it. Of
-/// several it is the answer itself, where the answer's decision names it, as both have one time. Then
-/// the one that is `kept` whole by it, then one from before each decision that rests on it, then the
-/// answer where no decision does, and then the first. With `gone` the record has dropped the one that
-/// is `kept`, which is one of them then, and has the number after the last message.
+/// seat's, as a decision, the answer's note and the owner's words that a note carries go by it. One
+/// that was said after a decision which rests on that id does not: then a seat's keeps it, whose words
+/// are never told as the decision's. Of several it is the answer itself, where the answer's decision
+/// names it, as both have one time. Then the one that is `kept` whole by it, then one from before the
+/// time of each decision that rests on it, then the answer where no decision does, and then the first.
+/// With `gone` the record has dropped the one that is `kept`, which is one of them then, and has the
+/// number after the last message.
 fn twins(
     t: &Thread,
     decisions: &[Decision],
@@ -266,11 +268,29 @@ fn twins(
     if let Some(kept) = kept.filter(|_| gone) {
         all.insert(0, (end, kept));
     }
+    // By their places, where they are known: of what the record still has, all is later than what it
+    // dropped.
+    let after = |i: usize, m: &Message, d: &Decision| {
+        let says = |m: &Message| {
+            let id = m.id.as_deref();
+            id.is_some_and(|id| decision_id(id) == d.id || id == decision_message(&d.id))
+        };
+        let later = m.at > d.at;
+        match t.messages.iter().position(says) {
+            _ if i == end => later,
+            Some(decided) => i > decided,
+            None => later || t.older > 0,
+        }
+    };
     // The first of those with the least.
-    let own = all.iter().min_by_key(|(_, m)| {
+    let own = all.iter().min_by_key(|(i, m)| {
+        let owners = m.sender == OWNER;
+        let answers = of_answer.iter().any(|d| d.at == m.at);
+        let fits = answers || !of_others.iter().any(|d| after(*i, m, d));
         (
-            m.sender != OWNER,
-            !of_answer.iter().any(|d| d.at == m.at),
+            !(owners && fits),
+            owners && !fits,
+            !answers,
             !kept.is_some_and(|kept| m.is_of(kept)),
             of_others.iter().any(|d| m.at >= d.at),
             answer.is_none_or(|a| a.at != m.at),
@@ -589,6 +609,8 @@ mod tests {
         };
         let (own, one, two) = (message("m-1"), seats("One."), seats("Two."));
         let then = later(own.clone());
+        let mut last = own.clone();
+        last["at"] = json!("20261224T120000Z");
         let (cites, answers) = ("d-1".to_owned(), decision_id("m-1"));
         for (id, all, kept, others, again) in [
             (
@@ -600,6 +622,8 @@ mod tests {
             ),
             (&cites, vec![&one, &two], Some(&two), vec![0], vec![]),
             (&cites, vec![&one, &two, &two], None, vec![1], vec![2]),
+            // The owner said it after the decision, so it is not what that one rests on.
+            (&cites, vec![&last, &one], None, vec![0], vec![]),
             // A decision rests on what was said before it. The answer's is of the same time.
             (&cites, vec![&own, &then], Some(&own), vec![1], vec![]),
             (&cites, vec![&then, &own], None, vec![0], vec![]),

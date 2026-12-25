@@ -895,7 +895,8 @@ pub(crate) async fn decided(
         return Ok(Some(b));
     };
     match self::message(hub, base, message).await? {
-        Some(m) if m.sender == OWNER => {
+        // What was said after the decision is not what it was made with: its record was damaged.
+        Some(m) if m.sender == OWNER && (what == "decided" || m.at <= d.at) => {
             b["message"] = json!({ "id": message, "text": m.body, "at": m.at });
             if let Some(handle) = &m.handle {
                 b["message"]["handle"] = json!(handle);

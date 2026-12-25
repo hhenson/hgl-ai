@@ -290,10 +290,13 @@ Each state in which the unit refuses, waits or stops, against the card in
 - **To mend** (`src/mend.rs`) is to write the record anew from each part that can be read. The record
   of the override has the one before. A record that names another thread gives nothing: the question
   comes from `doc.owner.opened`, and no word of the owner is moved. Where two messages have one id,
-  the owner's keeps it, as decisions go by it: of several the answer that its own decision names,
-  then the one that is kept beside the record by it, then one from before the decisions that rest on
-  it, then the first. What the record has dropped counts too, messages and decisions. The other gets
-  an id that nothing else has.
+  the owner's keeps it, as decisions go by it, but not one said after a decision that rests on that
+  id: then a seat's keeps it, and the decision is told without its message. Of several it is the
+  answer that its own decision names, then the one that is kept beside the record by it, then one
+  from before the decisions that rest on it, then the first. What the record has dropped counts too,
+  messages and decisions. The other gets an id that nothing else has.
+- **A decision is never told again with words that the owner said after it:** its event then has no
+  message.
 - **To mend what is beside a record** is to keep a message or a decision that can be read whole, and
   to remove anything else: a part of it could say something else. One that is not of its key, or
   that is not what the record has or shortened, is removed too, and no other write takes words from
