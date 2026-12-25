@@ -191,6 +191,11 @@ for tool in RemoteTrigger ListAgents Workflow; do
 done
 # hgl-ai#3728: without these a file of the checkout defines the agents of a run.
 [ -n "$agents" ] || die "no --agents"
+# hgl-ai#5118: roles gives the project's layer; the CLI loads no project instructions.
+case $settings in
+  *'"instructionFiles":"managed-only"'*) ;;
+  *) die "project instructions are on" ;;
+esac
 [ -n "${CLAUDE_CONFIG_DIR:-}" ] || die "no CLAUDE_CONFIG_DIR"
 prompt=$(cat)
 # `hang`: the run never ends by itself, as one that cap ends from outside; its process

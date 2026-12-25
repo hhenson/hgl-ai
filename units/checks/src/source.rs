@@ -131,7 +131,10 @@ impl<'a> Replay<'a> {
 /// word, from `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot
 /// be listed, is an error (the check could not judge), never an absence.
 fn at_bytes(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
-    let listed = git(root, &["ls-tree", "-z", commit, "--", path])?;
+    let listed = git(
+        root,
+        &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path],
+    )?;
     let Some(entry) = nul_fields(&listed).next() else {
         return Ok(None);
     };
@@ -206,7 +209,7 @@ impl Source for Checkout {
                     return Ok(None);
                 }
                 let target = fs::read_link(&here).with_context(|| format!("read {path}"))?;
-                return Ok(Some(target.to_string_lossy().into_owned().into_bytes()));
+                return Ok(Some(target.into_os_string().into_encoded_bytes()));
             }
             if last && !meta.is_file() {
                 // A tracked directory (a submodule) is no file.
@@ -303,7 +306,17 @@ impl Source for Rev {
         if !usable(path) || has_git_metadata(path) {
             return Ok(false);
         }
-        let listed = git(&self.root, &["ls-tree", "-z", &self.commit, "--", path])?;
+        let listed = git(
+            &self.root,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                &self.commit,
+                "--",
+                path,
+            ],
+        )?;
         let Some(entry) = nul_fields(&listed).next() else {
             return Ok(false);
         };
@@ -361,10 +374,16 @@ impl Source for Mem {
     }
 
     fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        if has_git_metadata(path) {
+            return Ok(None);
+        }
         Ok(self.0.get(path).map(|s| s.as_bytes().to_vec()))
     }
 
     fn read(&self, path: &str) -> Result<Option<String>> {
+        if has_git_metadata(path) {
+            return Ok(None);
+        }
         Ok(self.0.get(path).cloned())
     }
 

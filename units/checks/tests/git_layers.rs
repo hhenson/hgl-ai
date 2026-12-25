@@ -201,6 +201,24 @@ fn invalid_utf8_layer_file_is_refused_without_inflating_tokens() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_symlink_target_preserves_raw_bytes_and_is_refused() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = Fixture::new();
+    repo.init();
+    std::fs::create_dir_all(repo.root().join("context")).unwrap();
+    let target = OsStr::from_bytes(b"bad-\xff-target");
+    std::os::unix::fs::symlink(target, repo.root().join("context/core.md")).unwrap();
+    assert_output(
+        repo.check(COMMAND, &["context/core.md"]),
+        1,
+        &["not valid UTF-8"],
+    );
+}
+
 #[test]
 fn rev_exists_checks_committed_files_and_dirs_without_git_metadata() {
     use hgl_ai_checks::source::{Rev, Source};
@@ -208,6 +226,7 @@ fn rev_exists_checks_committed_files_and_dirs_without_git_metadata() {
     let repo = Fixture::new();
     repo.init();
     repo.write("docs/roles.md", "# Roles\n");
+    repo.write(":name", "colon\n");
     repo.commit();
     let rev = Rev {
         root: repo.root().to_path_buf(),
@@ -216,6 +235,11 @@ fn rev_exists_checks_committed_files_and_dirs_without_git_metadata() {
     assert!(rev.exists("docs/roles.md").unwrap());
     assert!(rev.exists("docs").unwrap());
     assert!(rev.exists("docs/").unwrap());
+    assert!(rev.exists(":name").unwrap());
+    assert_eq!(
+        rev.read_bytes(":name").unwrap().as_deref(),
+        Some(&b"colon\n"[..])
+    );
     assert!(!rev.exists("docs/roles.md/").unwrap());
     assert!(!rev.exists("docs/missing.md").unwrap());
     assert!(!rev.exists(".git/HEAD").unwrap());

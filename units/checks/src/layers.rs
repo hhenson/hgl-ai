@@ -227,7 +227,7 @@ fn check_file(
                 continue;
             }
             if in_glossary {
-                check_glossary_item(file, line_no, item, &mut glossary_terms, report);
+                check_glossary_item(source, file, line_no, item, &mut glossary_terms, report)?;
             } else {
                 check_record_item(source, file, line_no, item, report)?;
             }
@@ -412,7 +412,7 @@ fn valid_issue(record: &str) -> bool {
 }
 
 fn split_record(item: &str) -> Option<(&str, &str)> {
-    let without_close = item.strip_suffix(']')?;
+    let without_close = item.trim_end().strip_suffix(']')?;
     let open = without_close.rfind('[')?;
     let inside = &without_close[open + 1..];
     if inside.contains(']') {
@@ -420,6 +420,21 @@ fn split_record(item: &str) -> Option<(&str, &str)> {
     }
     let body = without_close[..open].strip_suffix(' ')?;
     Some((body, inside))
+}
+
+fn is_record_list(source: &dyn Source, inside: &str) -> Result<bool> {
+    let mut any = false;
+    for part in inside.split(',') {
+        let record = part.trim();
+        if record.is_empty() {
+            return Ok(false);
+        }
+        if !(valid_rule_id(record) || valid_issue(record) || source.exists(record)?) {
+            return Ok(false);
+        }
+        any = true;
+    }
+    Ok(any)
 }
 
 fn check_record_item(
@@ -468,42 +483,55 @@ fn check_record_item(
     Ok(())
 }
 
-/// Unicode case folding using `char` case mappings (lower -> upper -> lower) so
-/// case-equivalent forms such as `Σ`/`σ`/`ς` and `ß`/`ẞ`/`ss` share a key.
+/// Unicode default case folding (C + F): leaves U+0131 (`ı`) unchanged per
+/// `CaseFolding.txt` (Turkic `T` mappings are separate), and folds every other character
+/// via `char` lower -> upper -> lower so case-equivalent forms (`Σ`/`σ`/`ς`, `ß`/`ẞ`/`ss`)
+/// share the same key.
 fn case_fold(s: &str) -> String {
-    s.chars()
-        .flat_map(char::to_lowercase)
-        .flat_map(char::to_uppercase)
-        .flat_map(char::to_lowercase)
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '\u{0131}' {
+            out.push(c);
+        } else {
+            for lo in c.to_lowercase() {
+                for up in lo.to_uppercase() {
+                    out.extend(up.to_lowercase());
+                }
+            }
+        }
+    }
+    out
 }
 
 fn check_glossary_item(
+    source: &dyn Source,
     file: &str,
     line_no: usize,
     item: &str,
     terms: &mut BTreeMap<String, usize>,
     report: &mut Report,
-) {
+) -> Result<()> {
     let chars = item.chars().count();
     if chars > MAX_LINE_CHARS {
         let msg = format!("item is {chars} characters, over the {MAX_LINE_CHARS} limit");
         report.push(Finding::new("layer-line", file, msg).at(line_no));
     }
-    if split_record(item).is_some() {
+    if let Some((_, inside)) = split_record(item)
+        && is_record_list(source, inside)?
+    {
         let msg = "glossary item must not have a record";
         report.push(Finding::new("layer-glossary", file, msg).at(line_no));
     }
     let Some((term, meaning)) = item.split_once(": ") else {
         let msg = "glossary item must be `Term: meaning`";
         report.push(Finding::new("layer-glossary", file, msg).at(line_no));
-        return;
+        return Ok(());
     };
     let term = term.trim();
     if term.is_empty() || meaning.trim().is_empty() {
         let msg = "glossary item must be `Term: meaning`";
         report.push(Finding::new("layer-glossary", file, msg).at(line_no));
-        return;
+        return Ok(());
     }
     let key = case_fold(term);
     if let Some(first) = terms.get(&key) {
@@ -512,6 +540,7 @@ fn check_glossary_item(
     } else {
         terms.insert(key, line_no);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -622,6 +651,11 @@ mod tests {
         let value = &err.downcast_ref::<WithValue>().unwrap().value;
         assert_eq!(value["files"], json!(["b.md"]));
         assert_eq!(value["layers"].as_array().unwrap().len(), 2);
+
+        // Git metadata paths in a request tree are not readable as layers.
+        let err = run_mem(&[(".git/HEAD", proj)], &[".git/HEAD"]).unwrap_err();
+        assert_eq!(exit_code_for(&err), EXIT_NOT_READY);
+        assert_eq!(rules_of(&err), ["layer-head"]);
     }
 
     #[test]
@@ -707,6 +741,7 @@ mod tests {
 - Existing dir. [docs]
 - Multiple. [WRK-1, hgl-ai#305, docs/roles.md]
 - Brackets [a, b] in text. [WRK-2]
+- Trailing spaces after record. [WRK-3]  
 "
         );
         let tree = [("a.md", good.as_str()), ("docs/roles.md", "# Roles\n")];
@@ -766,7 +801,10 @@ mod tests {
         let ok = format!(
             "{head}## Glossary\n\n\
 - Ready: the author's statement that a head passes its checks.\n\
-- Gate: the checks a change must pass.\n\n\
+- Gate: the checks a change must pass.\n\
+- Range: the inclusive range [0, 1]\n\
+- i: Latin small letter i.\n\
+- ı: Latin small letter dotless i.\n\n\
 ## Rules\n\n\
 - Outside glossary needs a record. [WRK-1]\n"
         );
@@ -778,9 +816,13 @@ mod tests {
             "- EmptyMeaning: ",
             "- : missing term",
             "- Ready: a passed head. [WRK-1]",
+            "- Ready: a passed head. [WRK-1] ",
+            "- Ready: a passed head. [hgl-ai#305]",
+            "- Ready: a passed head. [docs/roles.md]",
         ] {
             let text = format!("{head}## Glossary\n\n{bad_item}\n");
-            let err = run_mem(&[("a.md", &text)], &["a.md"]).unwrap_err();
+            let tree = [("a.md", text.as_str()), ("docs/roles.md", "# Roles\n")];
+            let err = run_mem(&tree, &["a.md"]).unwrap_err();
             assert_eq!(exit_code_for(&err), EXIT_NOT_READY, "{bad_item}");
             assert_eq!(rules_of(&err), ["layer-glossary"], "{bad_item}");
         }
