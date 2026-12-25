@@ -479,6 +479,7 @@ mod tests {
                 mem_bytes: 0,
                 time: std::time::Duration::ZERO,
                 address_limit: false,
+                pooled: false,
                 sockets: false,
                 terminal: false,
                 sdks: vec![],

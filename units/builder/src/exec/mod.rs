@@ -312,6 +312,8 @@ pub struct StepSpec {
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
     pub address_limit: bool,
+    /// The pool admitted this step, so its cap takes no share of the host.
+    pub pooled: bool,
     /// Allow debugging within the same sandbox for a profiled macOS step.
     pub macos_debug: bool,
 }

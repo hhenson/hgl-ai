@@ -32,14 +32,15 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
+use crate::hub::held::{HeldCopy, Source};
 use crate::hub::nats::{bucket, check_under};
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
-    HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
-    Seat, SendReceipt, StreamState, bucket_made_again, check_durable, check_event_filters,
-    check_inbox_filters, check_kv_key, check_message_stream, check_name, control_inbox_filters,
-    covers, event_step, first_after, gap_before, is_host, is_token, matches, reply_kind,
-    stream_and_subject, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
+    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision,
+    Revisions, Seat, SendReceipt, StreamState, bucket_made_again, check_durable,
+    check_event_filters, check_inbox_filters, check_kv_key, check_message_stream, check_name,
+    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
+    reply_kind, stream_and_subject, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -179,6 +180,7 @@ struct State {
 /// update before it is written, and
 /// `wrote:<doc>`, after it is written and before it returns;
 /// `answer:<reply subject>`, a reply before it is stored;
+/// `newest:<prefix>`, before a held set ([`Hub::doc_hold`]) looks at the hub;
 /// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(watch::Sender<bool>, tokio::sync::Notify)>);
@@ -399,7 +401,8 @@ impl MemoryHub {
     /// The write of the document, subject, reply kind or `ack:<place>` after `after`
     /// more of them fails, as
     /// the hub's going away would: where a test stops a unit between two of its writes.
-    /// `stream:<stream>` is a read of [`Hub::stream_state`], as `stream:KV_doc_rules`.
+    /// `stream:<stream>` is a read of [`Hub::stream_state`], as `stream:KV_doc_rules`, and
+    /// `newest:<prefix>` one of a held set, as `newest:doc.state.task.`.
     pub fn cut(&self, name: &str, after: usize) {
         self.lock().cuts.push((name.to_owned(), after));
     }
@@ -1299,6 +1302,37 @@ impl MemoryClient {
     }
 }
 
+/// The documents under `prefix`, for [`Hub::doc_hold`].
+struct HeldHere {
+    client: MemoryClient,
+    prefix: String,
+}
+
+#[async_trait]
+impl Source for HeldHere {
+    async fn catch_up(&mut self, copy: &mut HeldCopy) -> Result<()> {
+        let (hub, prefix) = (&self.client.hub, &self.prefix);
+        let point = format!("newest:{prefix}");
+        hub.pass(&point).await;
+        self.client.check_read(&format!("{prefix}>"))?;
+        hub.take_cut(&point)?;
+        let state = hub.lock();
+        let gone = |name: &&String| !state.docs.contains_key(*name);
+        let gone: Vec<String> = copy.docs().keys().filter(gone).cloned().collect();
+        for name in gone {
+            copy.set(&name, Ok(None));
+        }
+        let held = state.docs.range(prefix.clone()..);
+        for (name, at) in held.take_while(|(name, _)| name.starts_with(prefix)) {
+            let doc = doc_of(&state.writes[*at]);
+            if copy.docs().get(name).is_none_or(|had| **had != doc) {
+                copy.set(name, Ok(Some(doc)));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Hub for MemoryClient {
     fn identity(&self) -> &str {
@@ -1622,6 +1656,14 @@ impl Hub for MemoryClient {
         Ok(self.watch(unit, prefix, move |n| n.starts_with(&of)))
     }
 
+    async fn doc_hold(&self, prefix: &str) -> Result<Held> {
+        check_under(prefix)?;
+        Ok(Held::new(HeldHere {
+            client: self.clone(),
+            prefix: prefix.to_owned(),
+        }))
+    }
+
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         // What is listed is `prefix` and more: the names under it, as a filter. A prefix
         // that ends inside a token also reaches its siblings, so the whole of what
@@ -1653,6 +1695,33 @@ mod tests {
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    /// Held back or cut off, a held set gives nothing old, and then all.
+    #[tokio::test]
+    async fn a_held_set_waits_or_fails_and_never_gives_what_it_had() {
+        let (hub, _) = MemoryHub::scripted();
+        let docs = hub.connect("docs");
+        let held = docs.doc_hold("doc.docs.a.").await.unwrap();
+        let first = docs.doc_create("doc.docs.a.x", json!(1)).await.unwrap();
+        assert_eq!(held.newest().await.unwrap()["doc.docs.a.x"].value, json!(1));
+
+        let gate = hub.gate("newest:doc.docs.a.");
+        let mut asked = Box::pin(held.newest());
+        assert!(futures::poll!(&mut asked).is_pending());
+        gate.reached().await;
+        let write = docs.doc_update("doc.docs.a.x", json!(2), first);
+        let second = write.await.unwrap();
+        gate.open();
+        assert_eq!(asked.await.unwrap()["doc.docs.a.x"].value, json!(2));
+
+        hub.cut("newest:doc.docs.a.", 0);
+        docs.doc_update("doc.docs.a.x", json!(3), second)
+            .await
+            .unwrap();
+        let cut = held.newest().await;
+        assert!(matches!(cut, Err(HubError::Unreachable { .. })), "{cut:?}");
+        assert_eq!(held.newest().await.unwrap()["doc.docs.a.x"].value, json!(3));
     }
 
     #[tokio::test]

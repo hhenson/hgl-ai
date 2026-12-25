@@ -549,6 +549,7 @@ impl Bridge {
         let bus = self.bus.waiting();
         self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
+        self.forget_sessions().await;
         let retiring: Vec<_> = self
             .seats
             .values()
@@ -633,6 +634,9 @@ impl Bridge {
         };
         if live.value["serving"] != self.opts.host {
             return Ok(());
+        }
+        if !deputy::sessions_on(&live.value, &self.opts.host).is_empty() {
+            self.state.left_behind.insert(doc.name.clone());
         }
         let name = &seat.cfg.name;
         if let Err(error) = seat::check(&bus, name, Some(live.revision), &live.value) {

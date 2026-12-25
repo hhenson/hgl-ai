@@ -1,0 +1,35 @@
+{
+  "seat": {
+    "kind": "topic",
+    "name": "designer",
+    "repo": "hgl-ai",
+    "issue": 2445
+  },
+  "repo": "hgl-ai",
+  "issue": 2445,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a",
+      "model": "claude-opus-5-5",
+      "level": "task-only",
+      "level_reason": "first binding: no session before it; proven by its first turn that ends with a result of its model",
+      "proven": false,
+      "released": false,
+      "rules": {
+        "revision": 12
+      }
+    }
+  ],
+  "turns": [],
+  "turn": {
+    "id": "20261219T080000Z-host-a-designer-hgl-ai-2445-1-1",
+    "started_at": "20261219T080000Z",
+    "notes": [
+      "note-0600-7c1e"
+    ],
+    "end_id": "evt-0611-7c1e",
+    "binding": 1
+  }
+}

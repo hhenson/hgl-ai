@@ -52,6 +52,8 @@ impl Method {
 }
 
 /// How long a recorded command's leftovers have between TERM and KILL.
+/// Tells cap that the pool holds the memory of this step (units/cap, `POOLED_ENV`).
+const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
 const GRACE: Duration = Duration::from_secs(5);
 
 /// The most bytes of a piped child's output kept in its log.
@@ -944,6 +946,7 @@ impl Launch {
         if !spec.address_limit {
             command.arg("--no-address-limit");
         }
+        mark_pooled(&mut command, spec.pooled);
         for root in &self.roots {
             command.arg("--writable").arg(root);
         }
@@ -1502,6 +1505,15 @@ pub(super) fn past_gate(mut report: impl io::Read) -> io::Result<(Gate, impl io:
     Ok((gate, io::Cursor::new(rest).chain(report)))
 }
 
+/// Set on cap alone: what a recipe or a checkout sets reaches only cap's child.
+fn mark_pooled(cap: &mut Command, pooled: bool) {
+    if pooled {
+        cap.env(POOLED_ENV, "1");
+    } else {
+        cap.env_remove(POOLED_ENV);
+    }
+}
+
 /// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
 fn gate(cmd: &Command) -> Command {
     let mut g = Command::new("/bin/sh");
@@ -1718,6 +1730,18 @@ mod tests {
         assert_eq!(end("a\nb\n"), "a\nb\n");
         assert_eq!(end("https://secret\nb\nc\n"), "b\nc\n");
         assert_eq!(end("one long line"), "");
+    }
+
+    #[test]
+    fn only_a_pooled_step_tells_cap_so_and_the_gate_keeps_it() {
+        for (pooled, value) in [(true, Some("1")), (false, None)] {
+            let mut cap = Command::new("cap");
+            cap.env(POOLED_ENV, "forged");
+            mark_pooled(&mut cap, pooled);
+            let gated = gate(&cap);
+            let found = gated.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
+            assert_eq!(found.1.and_then(|v| v.to_str()), value);
+        }
     }
 
     #[cfg(feature = "integration")]
