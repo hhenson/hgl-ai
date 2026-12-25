@@ -632,7 +632,9 @@ async fn mixed_fresh_wide_and_release_batch_preserves_order_with_stack_ahead() -
     let head_35 = with_text(ws, &s.main, "units/release/src/a", "35\n").await?;
     ws.run_checked(&["update-ref", "refs/pull/35/head", &head_35], None, None)
         .await?;
-    fleet.publish(&for_other(&facts, &s.head, &head_35, 1)).await?;
+    fleet
+        .publish(&for_other(&facts, &s.head, &head_35, 1))
+        .await?;
     let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
     ask_35.about.as_mut().unwrap().issue = Some(13);
 
