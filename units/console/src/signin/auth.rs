@@ -1727,6 +1727,73 @@ mod tests {
         assert!(session(&a, &after_all).is_some());
     }
 
+    #[tokio::test]
+    async fn post_write_compensation_preserves_a_changed_owner_after_conflict() {
+        use crate::signin::{keep, sessions};
+        use hgl_ai_kit::{Hub as _, hub::memory::MemoryHub};
+
+        let d = tempfile::tempdir().unwrap();
+        let alice = "alice@example.com";
+        let bob = "bob@example.com";
+        let mut cfg = settings(d.path());
+        cfg.sign_in.users = vec![
+            Person {
+                email: alice.into(),
+                handle: Some("Alice".into()),
+                github: None,
+                apple: None,
+                google: None,
+            },
+            Person {
+                email: bob.into(),
+                handle: Some("Bob".into()),
+                github: None,
+                apple: None,
+                google: None,
+            },
+        ];
+        let (clock, a) = with(cfg.clone());
+        let memory = MemoryHub::new(Arc::new(clock.clone()));
+        let hub = memory.connect("console");
+        let peer = memory.connect("console");
+        let live = Live::fixed(cfg);
+
+        let bob_ticket = a.enrol_ticket(bob.into(), &github());
+        let (_, bob_session) = enrol(&a, &bob_ticket);
+        let key = session_key(&bob_session.id);
+
+        // Seed an earlier version of the document so `keep::write` takes `doc_update` and hits
+        // `wrote:<key>` after committing Bob's revision.
+        let mut seed = bob_session.clone();
+        seed.via = "passkey".into();
+        let seed_val = serde_json::to_value(&seed).unwrap();
+        hub.doc_create(&key, seed_val).await.unwrap();
+
+        let mut alice_doc = bob_session.clone();
+        alice_doc.user = alice.into();
+        let alice_val = serde_json::to_value(&alice_doc).unwrap();
+
+        let wrote_gate = memory.gate(&format!("wrote:{key}"));
+        let race = async {
+            wrote_gate.reached().await;
+            let current = peer.doc_get(&key).await.unwrap().unwrap();
+            peer.doc_update(&key, alice_val, current.revision)
+                .await
+                .unwrap();
+            let ask = sessions::parse(&["revoke", "--user", bob]).unwrap();
+            let done = ask.run(&hub, &live).await.unwrap();
+            wrote_gate.open();
+            done
+        };
+        let put = Persist::Put(key.clone(), bob_session.clone());
+        let (wrote, done) = tokio::join!(keep::write(&a, &hub, put), race);
+        wrote.unwrap();
+        assert_eq!(done.value["revoked"], 0);
+        assert_eq!(session(&a, &bob_session), None);
+        let kept = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(kept.value["user"], alice);
+    }
+
     #[test]
     fn sign_outs_that_cannot_be_read_let_nobody_in_and_are_named() {
         let d = tempfile::tempdir().unwrap();

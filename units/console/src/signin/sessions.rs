@@ -278,15 +278,37 @@ async fn revoke(hub: &dyn Hub, live: &Live, id: &str) -> Result<Done> {
     Ok(Done::new(value, text))
 }
 
+/// Selector for a bulk revocation: optional lower-cased user and optional generation cutoff.
+struct Scope<'a> {
+    user: Option<&'a str>,
+    cutoff: Option<i64>,
+}
+
+impl Scope<'_> {
+    fn matches(&self, session: &Session) -> bool {
+        if let Some(user) = self.user
+            && session.user.to_lowercase() != user
+        {
+            return false;
+        }
+        if let Some(cutoff) = self.cutoff
+            && session.rev_gen >= cutoff
+        {
+            return false;
+        }
+        true
+    }
+}
+
 /// Delete `doc` for bulk revocation, re-validating any replacement revision after a conflict
-/// against `target` before deleting it. Returns `None` if a replacement no longer matches.
+/// against `scope` before deleting it. Returns `None` if a replacement no longer matches.
 async fn revoke_matching(
     hub: &dyn Hub,
     dir: Option<&Path>,
     id: &str,
     doc: Doc,
     mut session: Session,
-    target: Option<&str>,
+    scope: &Scope<'_>,
 ) -> Result<Option<Row>> {
     let name = doc.name.clone();
     let mut found = Some(doc);
@@ -301,9 +323,7 @@ async fn revoke_matching(
                         tracing::warn!("{name} is no longer a session");
                         return Ok(None);
                     };
-                    if let Some(target) = target
-                        && next_session.user.to_lowercase() != target
-                    {
+                    if !scope.matches(&next_session) {
                         return Ok(None);
                     }
                     session = next_session;
@@ -324,15 +344,22 @@ async fn revoke_many(hub: &dyn Hub, live: &Live, user: Option<&str>) -> Result<D
     let dir = live.now().sign_in.dir;
     // First, record a scope cutoff in `dir` so a running console rejects matching in-memory
     // sessions immediately even before their hub writes complete.
-    match &dir {
+    let cutoff = match &dir {
         Some(dir) => {
             let now = hub.clock().now().timestamp();
-            store::sign_out_scope(dir, user, now)?;
+            Some(store::sign_out_scope(dir, user, now)?)
         }
         // Where others can change the file its `dir` was not taken: that is no success.
-        None => live.guarded()?,
-    }
+        None => {
+            live.guarded()?;
+            None
+        }
+    };
     let target = user.map(str::to_lowercase);
+    let scope = Scope {
+        user: target.as_deref(),
+        cutoff,
+    };
     let mut keys = hub.doc_keys(SESSIONS).await?;
     keys.sort();
     let mut rows = Vec::new();
@@ -347,13 +374,10 @@ async fn revoke_many(hub: &dyn Hub, live: &Live, user: Option<&str>) -> Result<D
             tracing::warn!("{name} is not a session");
             continue;
         };
-        if let Some(target) = &target
-            && session.user.to_lowercase() != *target
-        {
+        if !scope.matches(&session) {
             continue;
         }
-        let target = target.as_deref();
-        let revoked = revoke_matching(hub, dir.as_deref(), id, doc, session, target).await?;
+        let revoked = revoke_matching(hub, dir.as_deref(), id, doc, session, &scope).await?;
         rows.extend(revoked);
     }
     let mut text = String::new();
@@ -824,5 +848,57 @@ mod tests {
         assert!(out.contains(&same_key), "{out:?}");
         assert!(!out.contains(&other_key), "{out:?}");
         assert!(!out.contains(&bad_key), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn bulk_revoke_skips_sessions_stamped_at_or_after_its_cutoff() {
+        let memory = MemoryHub::scripted().0;
+        let hub = memory.connect("console");
+        let peer = memory.connect("console");
+        let dir = private_dir();
+        let live = Live::fixed(Settings {
+            sign_in: SignIn {
+                dir: Some(dir.path().to_owned()),
+                ..SignIn::default()
+            },
+            ..Settings::default()
+        });
+
+        // The first bulk revoke records cutoff generation 1.
+        let old = session("bob-old", "bob@example.com", hub.clock().now());
+        let mut post_initial = session("bob-post-init", "bob@example.com", hub.clock().now());
+        post_initial.rev_gen = 1;
+        let raced_to_fresh = session("bob-raced-fresh", "bob@example.com", hub.clock().now());
+        for s in [&old, &post_initial, &raced_to_fresh] {
+            keep(&hub, s).await;
+        }
+        let old_key = session_key(&old.id);
+        let post_key = session_key(&post_initial.id);
+        let raced_key = session_key(&raced_to_fresh.id);
+        let raced_rev = hub.doc_get(&raced_key).await.unwrap().unwrap().revision;
+
+        let mut replacement = raced_to_fresh.clone();
+        replacement.rev_gen = 1;
+        let replacement_val = serde_json::to_value(&replacement).unwrap();
+        let raced_gate = memory.gate(&format!("get:{raced_key}"));
+        let replace = async {
+            raced_gate.reached().await;
+            peer.doc_update(&raced_key, replacement_val, raced_rev)
+                .await
+                .unwrap();
+            raced_gate.open();
+        };
+        let ask = Ask::RevokeUser("bob@example.com".into());
+        let (done, ()) = tokio::join!(ask.run(&hub, &live), replace);
+        let done = done.unwrap();
+        assert_eq!(done.value["revoked"], 1);
+        assert_eq!(hub.doc_get(&old_key).await.unwrap(), None);
+        assert!(hub.doc_get(&post_key).await.unwrap().is_some());
+        assert!(hub.doc_get(&raced_key).await.unwrap().is_some());
+
+        let out = signed_out_keys(dir.path());
+        assert!(out.contains(&old_key), "{out:?}");
+        assert!(!out.contains(&post_key), "{out:?}");
+        assert!(!out.contains(&raced_key), "{out:?}");
     }
 }

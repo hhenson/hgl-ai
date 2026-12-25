@@ -291,8 +291,8 @@ pub(super) fn sign_out(dir: &Path, session: &str, until: i64, now: i64) -> Resul
 /// Record a bulk revocation cutoff generation in `dir` for `user` (or all users when `None`),
 /// so a running console rejects matching in-memory sessions created before this revocation
 /// even before they are written to the hub, while later logins proceed in the same second.
-/// It makes no `dir`.
-pub(super) fn sign_out_scope(dir: &Path, user: Option<&str>, now: i64) -> Result<(), AuthError> {
+/// Returns the recorded cutoff generation. It makes no `dir`.
+pub(super) fn sign_out_scope(dir: &Path, user: Option<&str>, now: i64) -> Result<i64, AuthError> {
     let _turn = turn(dir)?;
     private(dir)?;
     let path = dir.join(SIGNED_OUT);
@@ -312,7 +312,8 @@ pub(super) fn sign_out_scope(dir: &Path, user: Option<&str>, now: i64) -> Result
     };
     out.insert(key, next);
     let text = serde_json::to_vec_pretty(&out).map_err(|e| setup(&path, e))?;
-    write_private(&path, &text).map_err(|e| setup(&path, e))
+    write_private(&path, &text).map_err(|e| setup(&path, e))?;
+    Ok(next)
 }
 
 /// The passkeys, with the text that they were read from.

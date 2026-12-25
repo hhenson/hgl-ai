@@ -80,21 +80,14 @@ pub(super) async fn write(auth: &Auth, hub: &dyn Hub, p: Persist) -> Result<(), 
                 None => hub.doc_create(&k, value).await?,
             };
             // Re-check after writing: if a concurrent sign-out or bulk cutoff landed while the
-            // put was in flight, delete the document we just wrote (retrying on conflict).
+            // put was in flight, delete only the revision we wrote (a conflict means it was
+            // already deleted or replaced by a newer write).
             match auth.holds(&k, &s) {
                 Ok(true) => {}
-                Ok(false) => {
-                    let mut current = Some(rev);
-                    while let Some(r) = current {
-                        current = match hub.doc_delete(&k, r).await {
-                            Ok(()) => None,
-                            Err(HubError::Conflict { .. }) => {
-                                hub.doc_get(&k).await?.map(|doc| doc.revision)
-                            }
-                            Err(e) => return Err(e),
-                        };
-                    }
-                }
+                Ok(false) => match hub.doc_delete(&k, rev).await {
+                    Ok(()) | Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e),
+                },
                 Err(e) => return Err(HubError::Invalid(e.to_string())),
             }
         }
