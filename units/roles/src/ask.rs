@@ -419,7 +419,18 @@ pub fn refusal(ids: &[String]) -> String {
 }
 
 impl TurnHandler<'_> {
-    pub fn ask(&self, words: Words) -> Result<Value, String> {
+    /// `gone` ends when the command that asked does: what it no longer waits for is not sent.
+    pub async fn ask(&self, words: Words, gone: impl Future<Output = ()>) -> Result<Value, String> {
+        let j = self.job;
+        if j.deputy() {
+            if let Some(why) = crate::deputy::refusal(j, words.thread.as_deref(), &words.body) {
+                return Err(why);
+            }
+            tokio::select! {
+                checked = crate::links::check(j, &self.trees.git.stop, &words.body) => checked?,
+                () = gone => return Err("the command that asked is gone".into()),
+            }
+        }
         self.to_owner(words).map_err(|e| e.to_string())
     }
 
@@ -435,11 +446,6 @@ impl TurnHandler<'_> {
              verdict"
         );
         let Words { thread, mut body } = words;
-        if j.deputy()
-            && let Some(why) = crate::deputy::refusal(j, thread.as_deref(), &body)
-        {
-            bail!(why);
-        }
         // First of all: a mask can be longer than what it hides, and the checks are of what
         // goes out (hgl-ai#3574).
         masked(&mut body);

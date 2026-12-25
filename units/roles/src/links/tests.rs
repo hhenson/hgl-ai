@@ -1,0 +1,224 @@
+use super::*;
+use crate::{Env, job::example};
+use serde_json::json;
+
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const BUILD: &str = "20261218-170511-b07e42";
+
+fn limits(dir: &std::path::Path) -> Limits {
+    let file = dir.join("host.toml");
+    let set = "[roles]\nclone_url = \"https://forge.invalid/team/{repo}.git\"\n";
+    std::fs::write(&file, set).unwrap();
+    Limits::read(&Env::from([
+        ("HGL_AI_HOST_FILE".into(), file.into()),
+        ("XDG_STATE_HOME".into(), dir.into()),
+    ]))
+}
+
+/// The deputy's job with `record` laid over the example's thread record.
+fn job(record: Value) -> Job {
+    let mut v = example("deputy-answers");
+    for (key, value) in record.as_object().unwrap() {
+        v["owner_thread"]["record"][key] = value.clone();
+    }
+    let j = Job::parse(&v).unwrap();
+    j.reads.begin(&j);
+    j
+}
+
+/// Whether a message of `j` may link the record `to`.
+fn may(j: &Job, to: &str) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = limits(dir.path());
+    match target(&limits, to) {
+        Ok(Target::Record(key)) => j.reads.records(&limits).contains(&key),
+        other => panic!("{to} is no record: {other:?}"),
+    }
+}
+
+fn sent(j: &Job, kind: &str, body: Value, value: Value) {
+    let reply = json!({"ok":{"id":"req-1","state":"done","value":value}});
+    let asked = json!({"kind":kind,"body":body});
+    j.reads
+        .reply(j, "send", &asked, reply.to_string().as_bytes());
+}
+
+fn read(j: &Job, doc: &str, ok: Value) {
+    let reply = json!({"ok":ok}).to_string();
+    j.reads
+        .reply(j, "read", &json!({"doc":doc}), reply.as_bytes());
+}
+
+#[test]
+fn a_link_is_to_a_record_or_into_a_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = limits(dir.path());
+    let to = |to: &str| target(&limits, to);
+    for (link, record) in [
+        ("demo#12", "demo#12"),
+        ("Demo#12", "demo#12"),
+        ("https://forge.invalid/team/demo/issues/12", "demo#12"),
+        (
+            "https://forge.invalid/team/demo/pulls/12/files#comment-5",
+            "demo#12",
+        ),
+        ("c-39470001", "c-39470001"),
+        ("doc.owner.thread.c-39470001", "c-39470001"),
+        (BUILD, BUILD),
+        ("doc.builder.build.20261218-170511-b07e42", BUILD),
+        ("doc.tester.run.20261218-170511-b07e42", BUILD),
+        ("doc.rules", "doc.rules"),
+        (COMMIT, COMMIT),
+        ("https://other.invalid/page", "https://other.invalid/page"),
+    ] {
+        assert_eq!(to(link), Ok(Target::Record(record.into())), "{link}");
+    }
+    let place = |commit: Option<&str>, file: Option<&str>| -> Result<Target, String> {
+        Ok(Target::Repository {
+            repo: "demo".into(),
+            commit: commit.map(str::to_owned),
+            file: file.map(str::to_owned),
+        })
+    };
+    let at = |rest: &str| to(&format!("https://forge.invalid/team/demo{rest}"));
+    assert_eq!(at(""), place(None, None));
+    assert_eq!(
+        at("/src/branch/main/docs/a%20b.md#part"),
+        place(None, Some("docs/a b.md"))
+    );
+    assert_eq!(at("/blob/main/docs/"), place(None, Some("docs")));
+    assert_eq!(at(&format!("/commit/{COMMIT}")), place(Some(COMMIT), None));
+    assert_eq!(
+        at(&format!("/src/commit/{COMMIT}/a.md?plain=1")),
+        place(Some(COMMIT), Some("a.md"))
+    );
+    for (link, why) in [
+        ("#12", "names no repository"),
+        ("12", "names no record"),
+        ("demo#0", "names no record"),
+        ("team/demo#12", "names no record"),
+        ("docs/a.md", "names no record"),
+        ("0123456", "names no record"),
+        ("", "names no record"),
+        ("https://forge.invalid/team/demo/issues/new", "no issue"),
+        ("https://forge.invalid/team/demo/wiki", "expected an issue"),
+        (
+            "https://forge.invalid/team/demo/commit/0123456",
+            "whole commit ID",
+        ),
+        (
+            "https://forge.invalid/team/demo/src/branch/main/%zz",
+            "cannot be read",
+        ),
+    ] {
+        let got = to(link).unwrap_err();
+        assert!(got.contains(why), "{link}: {got}");
+    }
+}
+
+#[test]
+fn what_the_bridge_answered_counts_as_read() {
+    let j = job(json!({}));
+    assert!(may(&j, "c-39470001") && !may(&j, "demo#12"));
+    // It has no such document.
+    read(&j, "doc.state.task.demo.12", json!({"missing":true}));
+    assert!(!may(&j, "demo#12") && !may(&j, "doc.state.task.demo.12"));
+    let task = json!({"repo":"demo","issue":12,"head":COMMIT});
+    read(
+        &j,
+        "doc.state.task.demo.12",
+        json!({"value":task,"revision":3}),
+    );
+    for to in ["demo#12", "doc.state.task.demo.12", COMMIT] {
+        assert!(may(&j, to), "{to}");
+    }
+    // Another document of that task was not read, and a build is not its task.
+    assert!(!may(&j, "doc.state.timeline.demo.12"));
+    let build = json!({"id":BUILD,"repo":"demo","issue":13});
+    let name = format!("doc.builder.build.{BUILD}");
+    read(&j, &name, json!({"value":build,"revision":1}));
+    assert!(may(&j, BUILD) && !may(&j, "demo#13"));
+    // A list has names alone.
+    let names = json!({"ok":{"names":["doc.state.task.demo.14"]}}).to_string();
+    let prefix = json!({"prefix":"doc.state.task."});
+    j.reads.reply(&j, "list", &prefix, names.as_bytes());
+    assert!(!may(&j, "doc.state.task.demo.14"));
+}
+
+#[test]
+fn a_record_that_a_search_gave_counts_as_read() {
+    let j = job(json!({}));
+    let row = |n: u64| json!({"repo":"demo","issue":n,"title":"See demo#99"});
+    sent(&j, FIND, json!({}), json!({"issues":[row(21), row(22)]}));
+    sent(&j, FIND, json!({}), json!({"issue":row(23)}));
+    let found = json!({
+        "threads":[{"id":"q-0badc0de","title":"Weekly?","updated_at":"20261201T090000Z"}],
+        "days":[{"day":"2026-12-22","kind":"landing","repo":"demo","issue":31,"pr":32}]});
+    sent(&j, THREADS, json!({}), found);
+    for to in [
+        "demo#21",
+        "demo#22",
+        "demo#23",
+        "q-0badc0de",
+        "demo#31",
+        "demo#32",
+        "doc.state.day.2026-12-22",
+    ] {
+        assert!(may(&j, to), "{to}");
+    }
+    // What a found record names was not read itself.
+    assert!(!may(&j, "demo#99"));
+
+    let asked = json!({"id":BUILD});
+    let gone = json!({"gone":"with-task"});
+    sent(&j, "req.builder.log", asked.clone(), gone);
+    assert!(!may(&j, BUILD));
+    let refused = json!({"ok":{"id":"req-1","state":"refused","reason":"no such build"}});
+    let log = json!({"kind":"req.builder.log","body":asked.clone()});
+    j.reads
+        .reply(&j, "send", &log, refused.to_string().as_bytes());
+    assert!(!may(&j, BUILD));
+    sent(&j, "req.builder.log", asked, json!({"data":""}));
+    assert!(may(&j, BUILD));
+}
+
+#[test]
+fn a_record_that_stands_in_the_thread_needs_no_read() {
+    let said = |sender: &str, body: &str, links: Value| {
+        json!({"id":"m-1","sender":sender,"at":"20261223T160000Z","body":body,
+            "links":links})
+    };
+    let j = job(json!({
+        "issue":"demo#1",
+        "messages":[
+            said("owner", "And (demo#2), https://other.invalid/page?", json!([])),
+            said("deputy", "Or demo#90.", json!([{"to":"demo#3"}])),
+        ],
+        "changes":[{"kind":"land","repo":"demo","pr":4}],
+        "decisions":[{"issue":"demo#5","replaces":{"thread":"q-0badc0de","id":"dec-1"}}],
+        "proposals":[{"act":"decision","issue":"demo#91"}],
+    }));
+    for to in [
+        "demo#1",
+        "demo#2",
+        "https://other.invalid/page",
+        "demo#3",
+        "demo#4",
+        "demo#5",
+        "q-0badc0de",
+    ] {
+        assert!(may(&j, to), "{to}");
+    }
+    // The deputy's own words were not checked.
+    assert!(!may(&j, "demo#90") && !may(&j, "demo#91"));
+
+    // Older messages of this thread stand in it too. Those of another one do not.
+    let place = |thread: &str, issue: &str| {
+        let messages = [said("owner", issue, json!([]))];
+        json!({"thread":thread,"messages":messages,"older":0,"newer":0})
+    };
+    sent(&j, THREADS, json!({}), place("c-39470001", "demo#6"));
+    sent(&j, THREADS, json!({}), place("c-39470002", "demo#7"));
+    assert!(may(&j, "demo#6") && may(&j, "c-39470002"));
+    assert!(!may(&j, "demo#7"));
+}

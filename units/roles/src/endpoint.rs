@@ -22,8 +22,9 @@ pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = MAX_NOTE_BYTES * 7 + 64 * 1024;
 const MAX_REPLY: usize = MAX_NOTE_BYTES * 7 + 128 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
-/// For a command that waits while Git merges. Once it is gone, no merge begins for it.
-const MERGE_TIMEOUT: Duration = Duration::from_secs(600);
+/// For a command that waits while Git merges, or looks up a link of the deputy on the forge.
+/// Once it is gone, no merge begins for it and no message is sent.
+const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize)]
 struct Request {
@@ -164,10 +165,14 @@ impl Endpoint {
         let (name, value) = operation(request.asked).ok_or(NO_REQUEST)?;
         let sent = match name.as_str() {
             "draft" => handler.send(given::<Draft>(value)?)?,
-            "ask" => handler.ask(given::<Words>(value)?)?,
+            "ask" => handler.ask(given::<Words>(value)?, gone).await?,
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
             "read" | "list" | "send" => {
-                return relay::pass(bridge, handler.job, &name, &value).await;
+                let line = relay::pass(bridge, handler.job, &name, &value).await?;
+                if let Some(line) = line.as_ref().filter(|_| handler.job.deputy()) {
+                    handler.job.reads.reply(handler.job, &name, &value, line);
+                }
+                return Ok(line);
             }
             _ => return Err(NO_REQUEST.into()),
         };
@@ -217,7 +222,7 @@ pub async fn submit(
         }
     };
     let longest = match name {
-        "merge_again" => MERGE_TIMEOUT,
+        "merge_again" | "ask" => GIT_TIMEOUT,
         _ => EXCHANGE_TIMEOUT,
     };
     timeout(longest, exchange).await?
