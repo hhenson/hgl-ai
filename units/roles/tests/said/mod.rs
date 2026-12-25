@@ -8,7 +8,8 @@ const USAGE: &str = "evt.roles.run";
 const CONVERSATION: &str = "c-39470001";
 /// A question of an earlier turn of the seat.
 const EARLIER: &str = "q-89ab4567";
-const ASK: &str = "hgl-ai ask --title Wording --priority p2 --question 'Keep it?' >asked\n";
+const ASK: &str = "hgl-ai ask --title Wording --priority p2 --question 'Keep it?' \
+    --option 'a:Keep it' --option 'b:Change it' --suggest a >asked\n";
 
 pub fn kinds(r: &Value) -> Vec<&str> {
     let sent = r["messages"].as_array().unwrap().iter();

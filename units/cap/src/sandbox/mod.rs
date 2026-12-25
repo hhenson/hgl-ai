@@ -643,6 +643,9 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     let mine = root.join("sessions/mine");
     for path in [
         &gitdir,
+        &gitdir.join("logs"),
+        &gitdir.join("modules"),
+        &gitdir.join("refs"),
         &other_gitdir,
         &common.join("objects"),
         &common.join("refs"),
@@ -666,6 +669,18 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     std::fs::write(gitdir.join("HEAD"), head).unwrap();
     std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
     std::fs::write(gitdir.join("gitdir"), format!("{}\n", dot_git.display())).unwrap();
+    std::fs::write(gitdir.join("index"), "DIRC").unwrap();
+    std::fs::write(gitdir.join("shallow"), head).unwrap();
+    std::fs::write(
+        gitdir.join("FETCH_HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\t\tbranch of https://u:secret@forge.invalid/\n",
+    )
+    .unwrap();
+    std::fs::write(
+        gitdir.join("config.worktree"),
+        "[http]\n\textraHeader = Authorization: Bearer secret\n",
+    )
+    .unwrap();
     std::fs::write(&dot_git, format!("gitdir: {}\n", gitdir.display())).unwrap();
     let program = root.join("seat-agy");
     std::fs::write(&program, []).unwrap();
@@ -713,10 +728,12 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     };
     for subpath in [
         view_root.as_path(),
-        gitdir.as_path(),
         common.join("objects").as_path(),
         common.join("refs").as_path(),
         common.join("info").as_path(),
+        gitdir.join("logs").as_path(),
+        gitdir.join("modules").as_path(),
+        gitdir.join("refs").as_path(),
     ] {
         let keys = key_for(subpath);
         assert_eq!(keys.len(), 1, "{subpath:?}");
@@ -728,6 +745,8 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
         common.join("packed-refs"),
         common.join("HEAD"),
         common.join("shallow"),
+        gitdir.join("index"),
+        gitdir.join("shallow"),
     ] {
         let keys = key_for(&literal);
         assert_eq!(keys.len(), 1, "{literal:?}");
@@ -741,12 +760,19 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     let deny_rule = format!(r#"(deny file-read* file-write* (subpath (param "{deny_key}")))"#);
     let last_allow = profile.rfind("(allow file-read*").unwrap();
     assert!(profile.rfind(&deny_rule).unwrap() > last_allow);
-    // Neither `<common>/config` nor any forbidden sibling/credential has a grant.
+    // Neither `<common>/config`, `<gitdir>` itself, `<gitdir>/FETCH_HEAD`,
+    // nor any forbidden sibling/credential has a grant.
     for forbidden in [
         work.join("clones"),
         common.clone(),
         common.join("config"),
         common.join("worktrees"),
+        gitdir.clone(),
+        gitdir.join("FETCH_HEAD"),
+        gitdir.join("config.worktree"),
+        gitdir.join("HEAD"),
+        gitdir.join("commondir"),
+        gitdir.join("gitdir"),
         other_gitdir,
         work.join("clones/other"),
         common.join("credential"),

@@ -1378,6 +1378,18 @@ fn reviewer_reads_linked_worktree_git_history_without_store_writes() {
     fs::write(common.join("credential"), "secret-fixture").unwrap();
     fs::write(other_clone.join("secret"), "other-clone-secret").unwrap();
     fs::write(login.join("service.key"), "login-secret").unwrap();
+    fs::write(
+        gitdir.join("FETCH_HEAD"),
+        format!("{rev_b}\t\tbranch 'topic' of https://user:secret@forge.invalid/demo.git\n"),
+    )
+    .unwrap();
+    fs::write(
+        gitdir.join("config.worktree"),
+        "[http]\n\textraHeader = Authorization: Bearer worktree-secret\n",
+    )
+    .unwrap();
+    fs::create_dir_all(gitdir.join("refs/bisect")).unwrap();
+    fs::write(gitdir.join("refs/bisect/bad"), format!("{rev_b}\n")).unwrap();
 
     let script = r#"set -eu
 export HOME="$SESSION"
@@ -1387,6 +1399,11 @@ diff_out=$(git -C "$SRC" diff "$REV_A" "$REV_B")
 printf '%s\n' "$diff_out" | grep -q -- '-first'
 printf '%s\n' "$diff_out" | grep -q -- '+second'
 test "$(git -C "$SRC" rev-parse refs/heads/topic)" = "$REV_B"
+test "$(git -C "$SRC" rev-parse refs/bisect/bad)" = "$REV_B"
+test "$(git -C "$SRC" ls-files)" = "file.txt"
+status_out=$(git -C "$SRC" status --porcelain)
+test -z "$status_out"
+if git -C "$SRC" rev-parse --verify FETCH_HEAD >/dev/null 2>&1; then exit 25; fi
 if git -C "$SESSION" log -1 >/dev/null 2>&1; then exit 10; fi
 test "$(git -C "$STANDALONE" log -1 --format=%H)" = "$STANDALONE_REV"
 if printf 'forbidden-store-write-canary\n' | git -C "$SRC" hash-object -w --stdin >/dev/null 2>&1; then exit 11; fi
@@ -1396,10 +1413,10 @@ if (echo no > "$COMMON/objects/forbidden") 2>/dev/null; then exit 14; fi
 if (echo no > "$COMMON/refs/forbidden") 2>/dev/null; then exit 15; fi
 if (echo no > "$GITDIR/forbidden") 2>/dev/null; then exit 16; fi
 if (echo no > "$SRC/forbidden") 2>/dev/null; then exit 17; fi
-for file in "$COMMON/config" "$LOCKS/demo.lock" "$WORK/clones/credential" "$COMMON/credential" "$OTHER_GITDIR/HEAD" "$OTHER_CLONE/secret" "$LOGIN/service.key"; do
+for file in "$COMMON/config" "$LOCKS/demo.lock" "$WORK/clones/credential" "$COMMON/credential" "$GITDIR/FETCH_HEAD" "$GITDIR/config.worktree" "$GITDIR/HEAD" "$GITDIR/commondir" "$GITDIR/gitdir" "$OTHER_GITDIR/HEAD" "$OTHER_CLONE/secret" "$LOGIN/service.key"; do
     if cat "$file" >/dev/null 2>&1; then exit 18; fi
 done
-for d in "$WORK/clones" "$LOCKS" "$COMMON/worktrees"; do
+for d in "$WORK/clones" "$LOCKS" "$COMMON/worktrees" "$GITDIR"; do
     if ls "$d" >/dev/null 2>&1; then exit 19; fi
 done
 printf '%s' "$head_log"
