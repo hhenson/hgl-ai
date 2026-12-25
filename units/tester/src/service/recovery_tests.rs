@@ -530,8 +530,8 @@ async fn an_outcome_that_lost_the_race_publishes_the_one_that_won() {
     check_ended(&p, h.as_ref(), id).await;
     let saved = get(h.as_ref(), id).await.unwrap().value;
     assert_eq!(saved["steps"], json!([]));
-    let rates = crate::flakes::rates(vec![saved], h.clock().now()).unwrap();
-    assert_eq!(rates, json!({}));
+    let rates = crate::flakes::rates(vec![saved], h.clock().now(), |_| true).unwrap();
+    assert!(rates.is_empty(), "{rates:?}");
 }
 
 #[tokio::test]

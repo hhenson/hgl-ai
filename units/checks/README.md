@@ -73,7 +73,8 @@ entries (`version` with `scheme` and `tag`, `trigger` with `kind`), `sync` entri
 `unit-read` (hgl-ai#4751, hgl-ai#5470) scans each unit's `Cargo.toml`, `build.rs`,
 `src/**/*.rs`, and `tests/**/*.rs` for path references reaching into another unit's
 directory (`include_str!`/`include_bytes!`/`include!`, `#[path = ...]`, Cargo path entries,
-and relative `../...` filesystem/path calls; ignoring `contracts/`, `kit/`, and comments),
+direct filesystem calls, anchored path chains, `OpenOptions::new()...open(...)`, and
+`Command::new(...)...arg(...)`; ignoring `contracts/`, `kit/`, and comments),
 and refuses any cross-unit read not declared in `units/checks/unit-reads.tsv`. It also
 refuses rows in `unit-reads.tsv` that are malformed, duplicate, name a nonexistent unit, or
 declare a self-read. Keep `units/lander/src/past.rs` in step when changing `unit-reads.tsv`.
