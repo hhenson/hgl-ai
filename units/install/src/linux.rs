@@ -565,7 +565,12 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
         let mut p: Profile = toml::from_str(&old).unwrap();
         assert_eq!(p.stream_consumers, 10_000);
         p.validate().unwrap();
-        for (limit, good) in [(999, false), (1000, true), (100_000, true), (100_001, false)] {
+        for (limit, good) in [
+            (999, false),
+            (1000, true),
+            (100_000, true),
+            (100_001, false),
+        ] {
             p.stream_consumers = limit;
             match p.validate() {
                 Ok(()) => assert!(good, "{limit}"),
