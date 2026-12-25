@@ -19,7 +19,7 @@ use crate::{
     schema,
     store::{
         ANSWERED, CHANGE, DECISION, Dropped, ENVELOPE_ROOM, Opened, Result, WHOLE, Whole, encode,
-        write_down, written,
+        places, write_down, written,
     },
 };
 
@@ -135,7 +135,14 @@ pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Re
         }
         let kept = kept.map(|(kept, _)| kept);
         let all = decisions.as_deref().unwrap_or_default();
-        let (others, again) = twins(t, all, &id, kept.as_ref(), place.is_some());
+        let mut rests = Vec::new();
+        for d in all.iter().filter(|d| d.message.as_ref() == Some(&id)) {
+            let decided = places(hub, t, &|other| d.came_by(other)).await?;
+            // Where that is in doubt, only the first message is surely from before it.
+            let decided = decided.map_or(Some(0), |all| all.into_iter().min());
+            rests.push((d, decided));
+        }
+        let (others, again) = twins(t, &rests, &id, kept.as_ref(), place);
         let mut tries = 0;
         for i in others {
             let Some(m) = t.messages.get(i) else {
@@ -238,58 +245,49 @@ async fn beside_as(hub: &dyn Hub, name: &str) -> Result<Option<Option<(Message, 
 }
 
 /// The messages of `t` with this `id` that need another one, and those that are there again.
-/// `decisions` are those of `t`, also the dropped ones. The owner's message keeps the id before a
-/// seat's, as a decision, the answer's note and the owner's words that a note carries go by it. One
-/// that was said after a decision which rests on that id does not: then a seat's keeps it, whose words
-/// are never told as the decision's. Of several it is the answer itself, where the answer's decision
+/// `rests` are the decisions that rest on it, also the dropped ones, each with the number of its own
+/// message where it has one. The owner's message keeps the id before a seat's, as a decision, the
+/// answer's note and the owner's words that a note carries go by it. One that was said after a decision
+/// which rests on that id does not: then a seat's keeps it, whose words are never told as the
+/// decision's. Of several it is the answer itself, where the answer's decision
 /// names it, as both have one time. Then the one that is `kept` whole by it, then one from before the
 /// time of each decision that rests on it, then the answer where no decision does, and then the first.
-/// With `gone` the record has dropped the one that is `kept`, which is one of them then, and has the
-/// number after the last message.
+/// `gone` is the number in the thread of the one that is `kept`, where the record has dropped it. Then
+/// it is one of them, and is given as the one after the last message.
 fn twins(
     t: &Thread,
-    decisions: &[Decision],
+    rests: &[(&Decision, Option<u64>)],
     id: &str,
     kept: Option<&Message>,
-    gone: bool,
+    gone: Option<u64>,
 ) -> (Vec<usize>, Vec<usize>) {
     // Any other decision has its own time, and its message was said before.
     let answers = [decision_id(id), answer_decision(&t.id)];
-    let rests = decisions
-        .iter()
-        .filter(|d| d.message.as_deref() == Some(id));
-    let (of_answer, of_others): (Vec<&Decision>, Vec<&Decision>) =
-        rests.partition(|d| answers.contains(&d.id));
+    let (of_answer, of_others): (Vec<_>, Vec<_>) =
+        rests.iter().partition(|(d, _)| answers.contains(&d.id));
     let none = of_answer.is_empty() && of_others.is_empty();
     let answer = t.answer.as_ref().filter(|_| none);
     let mut all: Vec<_> = t.messages.iter().enumerate().collect();
     all.retain(|(_, m)| m.id.as_deref() == Some(id));
     let end = t.messages.len();
-    if let Some(kept) = kept.filter(|_| gone) {
+    if let Some(kept) = kept.filter(|_| gone.is_some()) {
         all.insert(0, (end, kept));
     }
-    // By their places, where they are known: of what the record still has, all is later than what it
-    // dropped.
-    let after = |i: usize, m: &Message, d: &Decision| {
-        let says = |m: &Message| m.id.as_deref().is_some_and(|id| d.came_by(id));
-        let later = m.at > d.at;
-        match t.messages.iter().position(says) {
-            _ if i == end => later,
-            Some(decided) => i > decided,
-            None => later || t.older > 0,
-        }
+    let after = |i: usize, m: &Message, d: &Decision, decided: Option<u64>| {
+        let place = gone.filter(|_| i == end).unwrap_or(t.older + i as u64);
+        decided.is_some_and(|decided| place > decided) || m.at > d.at
     };
     // The first of those with the least.
     let own = all.iter().min_by_key(|(i, m)| {
         let owners = m.sender == OWNER;
-        let answers = of_answer.iter().any(|d| d.at == m.at);
-        let fits = answers || !of_others.iter().any(|d| after(*i, m, d));
+        let answers = of_answer.iter().any(|(d, _)| d.at == m.at);
+        let fits = answers || !of_others.iter().any(|(d, at)| after(*i, m, d, *at));
         (
             !(owners && fits),
             owners && !fits,
             !answers,
             !kept.is_some_and(|kept| m.is_of(kept)),
-            of_others.iter().any(|d| m.at >= d.at),
+            of_others.iter().any(|(d, _)| m.at >= d.at),
             answer.is_none_or(|a| a.at != m.at),
         )
     });
@@ -638,9 +636,10 @@ mod tests {
             let raw = json!({ "messages": all, "decisions": decision });
             let t = mended(ID, &raw, None, AT).unwrap();
             assert_eq!(t.messages.len(), all.len());
+            let rests: Vec<_> = t.decisions.iter().map(|d| (d, None)).collect();
             let kept: Option<Message> = kept.map(|m| serde_json::from_value(m.clone()).unwrap());
             assert_eq!(
-                twins(&t, &t.decisions, "m-1", kept.as_ref(), false),
+                twins(&t, &rests, "m-1", kept.as_ref(), None),
                 (others, again),
                 "{raw}"
             );

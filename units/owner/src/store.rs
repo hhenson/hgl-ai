@@ -860,52 +860,57 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
 }
 
 /// Whether the message `m` of `t`, by the id that the decision `d` rests on, cannot be what it was made
-/// with, as the record was damaged: it was said after the decision, or it is not alone with that id.
+/// with, as the record was damaged: it was said after the decision, or its place or that of the
+/// decision's own message is in doubt.
 async fn unfit(hub: &dyn Hub, t: &Thread, m: &model::Message, d: &Decision) -> Result<bool> {
-    let id = m.id.as_deref().unwrap_or_default();
-    if m.at > d.at
-        || t.messages
-            .iter()
-            .filter(|m| m.id.as_deref() == Some(id))
-            .count()
-            > 1
-    {
+    if m.at > d.at {
         return Ok(true);
     }
+    let id = m.id.as_deref().unwrap_or_default();
     // Of one second, the places tell.
-    let said = place(hub, t, &|other| other == id).await?;
-    let decided = place(hub, t, &|other| d.came_by(other)).await?;
-    Ok(said
-        .zip(decided)
-        .is_some_and(|(said, decided)| said > decided))
+    let said = places(hub, t, &|other| other == id).await?;
+    let decided = places(hub, t, &|other| d.came_by(other)).await?;
+    Ok(match (said.as_deref(), decided.as_deref()) {
+        // The deputy's decision and that of an imported answer came by no message.
+        (Some([_]), Some([])) => false,
+        (Some([said]), Some([decided])) => said > decided,
+        _ => true,
+    })
 }
 
-/// The number in `t` of the first message whose id `is` the one, also where the record has dropped it.
-async fn place(
+/// The numbers in `t` of the messages whose id `is` the one: in the record, and where the record has
+/// dropped one. `None` where one that was dropped has no number that can be read.
+pub(crate) async fn places(
     hub: &dyn Hub,
     t: &Thread,
     is: &(dyn Fn(&str) -> bool + Send + Sync),
-) -> Result<Option<u64>> {
-    let mut all = (t.older..).zip(&t.messages);
-    if let Some((n, _)) = all.find(|(_, m)| m.id.as_deref().is_some_and(is)) {
-        return Ok(Some(n));
-    }
+) -> Result<Option<Vec<u64>>> {
+    let kept = (t.older..).zip(&t.messages);
+    let kept = kept.filter(|(_, m)| m.id.as_deref().is_some_and(is));
+    let mut all: Vec<u64> = kept.map(|(n, _)| n).collect();
     if t.older == 0 {
-        return Ok(None);
+        return Ok(Some(all));
     }
+    let in_record = !all.is_empty();
     let of = format!("{WHOLE}{}.", t.id);
-    let names = hub.doc_keys(&of).await?;
-    let Some(name) = names
-        .iter()
-        .find(|name| name.strip_prefix(&of).is_some_and(is))
-    else {
-        return Ok(None);
-    };
-    match hub.doc_get(name).await {
-        Ok(doc) => Ok(doc.and_then(|doc| doc.value["n"].as_u64().filter(|n| *n < t.older))),
-        Err(HubError::Invalid(_)) => Ok(None),
-        Err(e) => Err(e.into()),
+    for name in hub.doc_keys(&of).await? {
+        if !name.strip_prefix(&of).is_some_and(is) {
+            continue;
+        }
+        let n = match hub.doc_get(&name).await {
+            Ok(None) => continue,
+            Ok(Some(doc)) => doc.value["n"].as_u64().filter(|n| *n < t.older),
+            Err(HubError::Invalid(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        match n {
+            Some(n) => all.push(n),
+            // It is the whole one of the record's.
+            None if in_record => {}
+            None => return Ok(None),
+        }
     }
+    Ok(Some(all))
 }
 
 /// The body of `evt.owner.decided` for `ev`, which makes `after` of `base`; `None` where

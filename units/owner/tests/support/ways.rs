@@ -1132,11 +1132,13 @@ async fn a_dropped_message_and_one_of_the_record_both_stay() {
 
 /// The record has other words of the owner, said later, by the id that a decision rests on, and
 /// nothing tells what was there. The decision is told without them, also where they are of the same
-/// second, and where the record has dropped both.
+/// second, and where the record has dropped both. A message of the record with the id of the
+/// decision's own, or a lost place of that one, does not hide the order.
 #[tokio::test]
 async fn a_decision_is_not_told_with_later_words() {
-    for (seconds, dropped) in [(30, false), (0, false), (0, true)] {
-        let case = format!("{seconds} {dropped}");
+    for case in ["later", "at once", "dropped", "twice", "no place"] {
+        let seconds = if case == "later" { 30 } else { 0 };
+        let dropped = !["later", "at once"].contains(&case);
         let fleet = Fleet::new().await;
         let mut up = fleet.start().await;
         fleet.question(&mut up).await;
@@ -1148,7 +1150,10 @@ async fn a_decision_is_not_told_with_later_words() {
         fleet.said("r-3", say(Q, "Other.")).await;
         fleet.said("r-4", say(Q, "Last.")).await;
         let t = fleet.thread(Q).await;
-        let (decided, last) = (&t["messages"][1], &t["messages"][3]);
+        let (decided, mut last) = (&t["messages"][1], t["messages"][3].clone());
+        if case == "twice" {
+            last["id"] = json!("r-2");
+        }
         let mut other = t["messages"][2].clone();
         assert_eq!(other["at"] == t["decisions"][0]["at"], seconds == 0);
         other["id"] = json!("r-1");
@@ -1160,7 +1165,10 @@ async fn a_decision_is_not_told_with_later_words() {
         if dropped {
             for (n, message) in [decided, &other].into_iter().enumerate() {
                 let name = format!("doc.owner.whole.{Q}.{}", message["id"].as_str().unwrap());
-                let whole = json!({ "message": message, "n": n });
+                let mut whole = json!({ "message": message, "n": n });
+                if case == "no place" && n == 0 {
+                    whole["n"] = json!("?");
+                }
                 fleet.owner().doc_create(&name, whole).await.unwrap();
             }
         }

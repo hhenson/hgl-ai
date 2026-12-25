@@ -296,7 +296,7 @@ Each state in which the unit refuses, waits or stops, against the card in
   from before the decisions that rest on it, then the first. What the record has dropped counts too,
   messages and decisions. The other gets an id that nothing else has.
 - **A decision is never told again with words that the owner said after it,** by their time or their
-  place in the thread, or where two messages have their id: its event then has no message.
+  place in the thread, or where a place is in doubt: its event then has no message.
 - **To mend what is beside a record** is to keep a message or a decision that can be read whole, and
   to remove anything else: a part of it could say something else. One that is not of its key, or
   that is not what the record has or shortened, is removed too, and no other write takes words from
