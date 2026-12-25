@@ -59,6 +59,8 @@ fn reviewed_plans() {
         include_str!("../plans/hgl-ai/scheduler/tests.toml"),
         include_str!("../plans/hgl-ai/slack/recipe.toml"),
         include_str!("../plans/hgl-ai/slack/tests.toml"),
+        include_str!("../plans/hgl-ai/seat-kimi/recipe.toml"),
+        include_str!("../plans/hgl-ai/seat-kimi/tests.toml"),
     ] {
         let plan: serde_json::Value = toml::from_str(text).unwrap();
         let errors = c.check_value("file.builder.recipe.v1", &plan);
@@ -74,6 +76,7 @@ fn reviewed_manifests() {
     for text in [
         include_str!("../plans/hgl-ai/scheduler/unit.toml"),
         include_str!("../plans/hgl-ai/slack/unit.toml"),
+        include_str!("../plans/hgl-ai/seat-kimi/unit.toml"),
     ] {
         let unit: serde_json::Value = toml::from_str(text).unwrap();
         let errors = c.check_value("file.unit.v1", &unit);
