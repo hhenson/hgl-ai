@@ -9260,10 +9260,56 @@ async fn state_list_leaves_out_a_timeline_that_state_get_refuses() {
     assert_eq!(listed(&c, &["timeline"]).await.unwrap().text, key);
     clock.advance(chrono::Duration::minutes(5));
     assert_eq!(listed(&c, &["timeline"]).await.unwrap().text, "");
+    let count = listed(&c, &["timeline", "--count"]).await.unwrap();
+    assert_eq!(count.text, "0\n");
     assert_eq!(
         listed(&c, &["task"]).await.unwrap().text,
         "task.hgl-ai.2385\n"
     );
+}
+
+#[tokio::test]
+async fn state_list_limits_and_counts_what_it_lists() {
+    let (_, c) = context();
+    for (key, value) in [
+        ("thread.demo.1", json!({"withdrawn":true})),
+        ("thread.demo.2", json!({"parts":2})),
+        ("thread.demo.2.2", json!({"part":2})),
+        ("thread.demo.3", json!({})),
+        ("thread.other.4", json!({})),
+    ] {
+        store(&c, key, value).await;
+    }
+    let all = ["thread.demo.2", "thread.demo.3", "thread.other.4"];
+    let cases: [(&[&str], &[&str]); 6] = [
+        (&["--limit", "1"], &all[..1]),
+        (&["--limit", "2"], &all[..2]),
+        (&["--limit", "9"], &all),
+        (&["--prefix", "demo.", "--limit", "1"], &all[..1]),
+        (&["--limit", "9", "--prefix", "demo."], &all[..2]),
+        (&["--prefix", "other.", "--limit", "1"], &all[2..]),
+    ];
+    for (options, wanted) in cases {
+        let args = [&["thread"][..], options].concat();
+        let shown = listed(&c, &args).await.unwrap();
+        assert_eq!(shown.text.lines().collect::<Vec<_>>(), wanted, "{args:?}");
+        let rows = shown.value.as_array().unwrap();
+        let keys: Vec<_> = rows.iter().map(|r| r["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, wanted, "{args:?}");
+    }
+    let cases: [(&[&str], &str, u64); 4] = [
+        (&["--count"], "", 3),
+        (&["--prefix", "demo.", "--count"], "demo.", 2),
+        (&["--count", "--prefix", "other."], "other.", 1),
+        (&["--count", "--prefix", "none"], "none", 0),
+    ];
+    for (options, prefix, count) in cases {
+        let args = [&["thread"][..], options].concat();
+        let shown = listed(&c, &args).await.unwrap();
+        assert_eq!(shown.text, format!("{count}\n"), "{args:?}");
+        let wanted = json!({"kind":"thread","prefix":prefix,"count":count});
+        assert_eq!(shown.value, wanted, "{args:?}");
+    }
 }
 
 #[tokio::test]
@@ -9283,7 +9329,7 @@ async fn state_list_masks_secrets() {
 #[tokio::test]
 async fn state_list_refuses_unknown_kinds_and_malformed_flags_as_usage() {
     let (_, c) = context();
-    let malformed: [&[&str]; 9] = [
+    let malformed: [&[&str]; 19] = [
         &[],
         &["event"],
         &["tasks"],
@@ -9293,6 +9339,16 @@ async fn state_list_refuses_unknown_kinds_and_malformed_flags_as_usage() {
         &["task", "--prefix", "a", "--prefix", "b"],
         &["task", "--other", "a"],
         &["task", "demo"],
+        &["task", "--limit"],
+        &["task", "--limit", "0"],
+        &["task", "--limit", "-1"],
+        &["task", "--limit", "+1"],
+        &["task", "--limit", "abc"],
+        &["task", "--limit", "1", "--limit", "2"],
+        &["task", "--count", "--count"],
+        &["task", "--count", "1"],
+        &["task", "--count", "--limit", "1"],
+        &["task", "--limit", "1", "--count"],
     ];
     for args in malformed {
         let e = listed(&c, args).await.unwrap_err();
