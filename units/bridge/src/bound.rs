@@ -1632,6 +1632,10 @@ impl Bridge {
                 Err(_) => trees.add(format!("{host}={ANY_TREE}=0"), name, Tree::Busy),
             }
         }
+        // A turn cut short may still have it for tree.
+        for tree in self.claims.held() {
+            trees.add(tree.clone(), "", Tree::Busy);
+        }
         // A seat whose document could not be read may run or owe there: its
         // tree is reserved until the next beat reads it.
         for name in &self.astray {

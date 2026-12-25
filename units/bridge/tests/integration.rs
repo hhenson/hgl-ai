@@ -97,11 +97,19 @@ esac
 "#;
 
 /// The front, as the bridge finds it on the PATH: `tree list` of a host with one
-/// tree. It waits while the pipe `trees` is there and not written to.
+/// tree. It waits while the pipe `trees` is there and not written to. The file `user`
+/// has the user of the tree. The pipe `freed` is given what `tree free` is asked.
 const FRONT: &str = r#"#!/usr/bin/env bash
+if [ "$1 $2 $3" = "tree free --request" ] && [ -p "DIR/freed" ]; then
+  cat "$4" > "DIR/freed"
+  echo '{"key":"HOST=demo=12","freed":true}'
+  exit
+fi
 [ "$*" = "tree list --local --json" ] || exit 2
 if [ -p "DIR/trees" ]; then read -r _ < "DIR/trees"; fi
-echo '[{"host":"HOST","key":"HOST=demo=12","kind":"task","task":{"repo":"demo","issue":12},"path":"DIR/work/demo-12","branch":null,"created_at":"20261217T000000Z","size_bytes":912,"build_bytes":null,"age_secs":60}]'
+user=
+if [ -f "DIR/user" ]; then user="\"user\":$(cat "DIR/user"),"; fi
+echo '[{'"$user"'"host":"HOST","key":"HOST=demo=12","kind":"task","task":{"repo":"demo","issue":12},"path":"DIR/work/demo-12","branch":null,"created_at":"20261217T000000Z","size_bytes":912,"build_bytes":null,"age_secs":60}]'
 "#;
 
 /// The pack's program, one level above this test, else the one that Cargo
@@ -437,7 +445,7 @@ impl Drop for Rig {
         let mut open = fs::OpenOptions::new();
         let open = open.write(true).custom_flags(libc::O_NONBLOCK);
         // The test itself can be at the pipe `gated`, on a thread of its own.
-        for name in ["go", "trees", "gated"] {
+        for name in ["go", "trees", "gated", "freed"] {
             if let Ok(mut pipe) = open.open(self.dir.path().join(name)) {
                 let _ = pipe.write_all(b"go\n");
             }
@@ -606,6 +614,23 @@ async fn a_listing_that_does_not_end_delays_no_turn() {
     fs::write(&trees, "go\n").unwrap();
     let room = next(&mut rooms, |_| true).await;
     assert_eq!(room.body["trees"][0]["key"], format!("{HOST}=demo=12"));
+    rig.bind().await;
+    assert!(running.stop().success());
+}
+
+/// No document names the turn that has the tree any more: the first listing does
+/// (hgl-ai#5032).
+#[tokio::test]
+async fn a_start_frees_the_tree_of_a_turn_that_only_the_listing_names() {
+    let rig = Rig::new().await;
+    let user = json!({"kind":"turn","seat":worker(),
+        "turn":format!("20261216T220800Z-{HOST}-impl-demo-12-1-1")});
+    fs::write(rig.dir.path().join("user"), user.to_string()).unwrap();
+    let pipe = rig.pipe("freed");
+    let freed = tokio::task::spawn_blocking(move || fs::read_to_string(pipe).unwrap());
+    let running = Program::start(&rig);
+    let asked: Value = serde_json::from_str(&freed.await.unwrap()).unwrap();
+    assert_eq!(asked, json!({"key":format!("{HOST}=demo=12"),"user":user}));
     rig.bind().await;
     assert!(running.stop().success());
 }

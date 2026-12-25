@@ -341,6 +341,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: service::Drain::load(
                 &bus,
                 PLAYED_HOST,

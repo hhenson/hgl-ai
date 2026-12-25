@@ -1318,6 +1318,56 @@ async fn a_restart_runs_the_cut_turns_round_end_before_it_states_the_failure() {
     w.check();
 }
 
+/// The turn that a stop cut short still has the tree, and its round end runs under
+/// another id: that waits until tree has freed it (hgl-ai#5032).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_restart_frees_the_cut_turns_tree_before_its_round_end_runs() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.hold(1);
+    w.assign("cut").await;
+    let doc = w.until(DOC, |d| d.get("turn").is_some()).await;
+    let cut = doc["turn"]["id"].clone();
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    running.stop().await.unwrap();
+
+    // A command of tree is at the place when it is first asked.
+    let (asked, mut asks) = tokio::sync::watch::channel(Vec::<Value>::new());
+    let tree: hgl_ai_bridge::PlayedTree = std::sync::Arc::new(move |words| {
+        let request = freeing(words);
+        let key = request["key"].clone();
+        asked.send_modify(|all| all.push(request));
+        if asked.borrow().len() == 1 {
+            return (1, json!({"error":"tree is at it","code":"in-use"}));
+        }
+        (0, json!({"key":key,"freed":true}))
+    });
+    w.h.opts.played_tree = Some(tree);
+    std::fs::remove_file(w.roles.0.join("hold.1")).unwrap();
+    for run in [1, 2] {
+        w.roles.answer(run, alone(H1));
+    }
+    let running = w.start().await;
+    asks.wait_for(|all| all.len() == 1).await.unwrap();
+    // The loop goes on meanwhile, and nothing starts in the tree.
+    w.bind("review", 1).await;
+    assert!(w.h.doc(DOC).await["turn"].get("first").is_none());
+    w.beats(1).await;
+    asks.wait_for(|all| all.len() == 2).await.unwrap();
+    w.until(DOC, |d| d["turns"][0]["owed"]["done"]["published"] == true)
+        .await;
+    let user = json!({"kind":"turn","seat":worker("impl"),"turn":cut});
+    let request = json!({"key":format!("{PLAYED_HOST}=demo=12"),"user":user});
+    assert_eq!(*asks.borrow(), [request.clone(), request]);
+    running.stop().await.unwrap();
+    w.check();
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_over_a_silent_host_displaces_its_turn_once() {

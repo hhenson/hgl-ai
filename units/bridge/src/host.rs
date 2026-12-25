@@ -104,8 +104,15 @@ impl Drop for Room {
 }
 
 impl Room {
-    pub fn start(bus: &Bus, host: &str, file: Option<PathBuf>, tuning: &tuning::Shown) -> Self {
-        Self::of(bus, host, file, tuning, Arc::new(Here))
+    /// `first` is given the trees of the first listing.
+    pub fn start(
+        bus: &Bus,
+        host: &str,
+        file: Option<PathBuf>,
+        tuning: &tuning::Shown,
+        first: oneshot::Sender<Vec<Value>>,
+    ) -> Self {
+        Self::of(bus, host, file, tuning, Arc::new(Here), first)
     }
 
     fn of(
@@ -114,6 +121,7 @@ impl Room {
         file: Option<PathBuf>,
         tuning: &tuning::Shown,
         look: Arc<dyn Look>,
+        first: oneshot::Sender<Vec<Value>>,
     ) -> Self {
         let shown = Shown::default();
         let reporter = Reporter {
@@ -123,7 +131,7 @@ impl Room {
             look,
             shown: shown.clone(),
         };
-        let task = tokio::spawn(reporter.run(tuning.follow()));
+        let task = tokio::spawn(reporter.run(tuning.follow(), first));
         Self { task, shown }
     }
 
@@ -148,7 +156,12 @@ struct Reporter {
 }
 
 impl Reporter {
-    async fn run(self, mut tuning: watch::Receiver<tuning::InForce>) {
+    async fn run(
+        self,
+        mut tuning: watch::Receiver<tuning::InForce>,
+        first: oneshot::Sender<Vec<Value>>,
+    ) {
+        let mut first = Some(first);
         let clock = self.bus.hub.clock();
         let mut unsent: Option<Report> = None;
         loop {
@@ -159,6 +172,11 @@ impl Reporter {
                 Some(report) => Ok(report),
                 None => self.read(every).await,
             };
+            if let Ok(report) = &report
+                && let Some(first) = first.take()
+            {
+                let _ = first.send(bindings::list(&report.body, "trees").to_vec());
+            }
             let mut again = true;
             match report {
                 Err(why) => self.shown.set(None, Some(why)),

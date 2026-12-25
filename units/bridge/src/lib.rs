@@ -7,6 +7,7 @@ mod aside;
 mod bindings;
 mod bound;
 mod chores;
+mod claims;
 mod command;
 mod completion;
 mod deputy;
@@ -461,6 +462,8 @@ pub struct Bridge {
     shown: tuning::Shown,
     waiting: passed::Waiting,
     accounts: accounts::Accounts,
+    /// The claims on trees that turns cut short left here.
+    claims: claims::Claims,
 }
 
 impl Bridge {
@@ -505,6 +508,8 @@ impl Bridge {
             .await?;
         // A stop during the start ends it, as a crash does.
         let start = async {
+            // Before anything recovers a turn: its document names it only until then.
+            self.free_cut().await?;
             // A host can restart before the rules document exists. Recover
             // saved decisions without inferring that a pending hold was cleared.
             let ruled = self.bus.hub.doc_get(RULES).await?.is_some();
@@ -567,6 +572,7 @@ impl Bridge {
                         self.beat_bound().await;
                         self.tell_unreported().await;
                         self.retry_binds().await;
+                        self.claims.again(&self.bus);
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);
                             self.take_seats(waiting).await?;
@@ -598,6 +604,7 @@ impl Bridge {
                         let (name, done) = done?;
                         self.finish_chore(&name, done).await;
                     }
+                    step = self.claims.next() => self.claim_step(step?),
                     Some(retired) = self.state.retirements.join_next() => {
                         let (key, result) = retired?;
                         if let Err(error) = result {

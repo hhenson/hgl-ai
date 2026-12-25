@@ -452,21 +452,25 @@ fn closes(found: &Found) -> Option<String> {
     ))
 }
 
+/// `hgl-ai tree`, or what a test plays for it.
+pub(super) fn tree(opts: &Options) -> Arc<dyn Adaptor> {
+    match &opts.played_tree {
+        Some(played) => Arc::new(ScriptedTree(played.clone())),
+        None => Arc::new(Program("hgl-ai".into(), vec!["tree".into()])),
+    }
+}
+
 pub(super) struct Ways {
     bus: Bus,
-    tree: Box<dyn Adaptor>,
+    tree: Arc<dyn Adaptor>,
     shown: tuning::Shown,
 }
 
 impl Ways {
     pub fn new(bus: &Bus, opts: &Options, shown: &tuning::Shown) -> Self {
-        let tree: Box<dyn Adaptor> = match &opts.played_tree {
-            Some(played) => Box::new(ScriptedTree(played.clone())),
-            None => Box::new(Program("hgl-ai".into(), vec!["tree".into()])),
-        };
         Self {
             bus: bus.clone(),
-            tree,
+            tree: tree(opts),
             shown: shown.clone(),
         }
     }

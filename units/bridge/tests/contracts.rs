@@ -132,6 +132,20 @@ fn on(opts: &Options, host: &str) -> Options {
     }
 }
 
+/// `hgl-ai tree`, played: no turn has a tree, and nothing else works.
+fn no_claims(words: &[&str]) -> (i32, Value) {
+    if words[0] != "free" {
+        return (1, json!({"error":"not played","code":"tree"}));
+    }
+    (0, json!({"key":freeing(words)["key"],"freed":false}))
+}
+
+/// The request of a `tree free`.
+fn freeing(words: &[&str]) -> Value {
+    assert_eq!((words[1], words[3]), ("--request", "--json"));
+    serde_json::from_slice(&std::fs::read(words[2]).unwrap()).unwrap()
+}
+
 fn options(dir: &Path, roles: PathBuf) -> Options {
     Options {
         host: PLAYED_HOST.into(),
@@ -149,7 +163,7 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         logins: logins(),
         file: None,
         played: Some(reads(dir.into())),
-        played_tree: None,
+        played_tree: Some(std::sync::Arc::new(no_claims)),
     }
 }
 

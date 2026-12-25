@@ -203,7 +203,9 @@ pub(super) async fn start(
     let ways = ways::Ways::new(&bus, &opts, &shown);
     let waiting = passed::Waiting::default();
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
-    let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
+    let (first, listed) = oneshot::channel();
+    let room = host::Room::start(&bus, &host, opts.file.clone(), &shown, first);
+    let claims = claims::Claims::new(&opts, &shown, listed);
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::default();
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
@@ -224,6 +226,7 @@ pub(super) async fn start(
         shown: shown.clone(),
         waiting: waiting.clone(),
         accounts: reports,
+        claims,
     };
     let rebuilt = bridge.drain.rebuilt.clone();
     let replay_bus = bus.clone();
@@ -1038,6 +1041,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1147,6 +1151,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1342,6 +1347,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, host, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1599,6 +1605,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),

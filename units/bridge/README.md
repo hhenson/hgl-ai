@@ -421,6 +421,13 @@ read, and every write is guarded by its revision.
   document decides: a note with an end is acknowledged and not run, once a
   fresh read shows that end published. Each host settles its own copy, also
   one whose binding is void and released, and holds it through a failed read.
+- `claims.rs`: the claims on trees that turns cut short left (#5032). Tree clears a claim
+  for its own user alone, and a round end alone runs under another id, so the start asks
+  `hgl-ai tree free` for the turn that each document here names, before any recovery.
+  Nothing starts in that tree until tree has answered. While the tree is in use the
+  bridge asks again at each beat, at most ten times. A free that fails otherwise is asked
+  again as often and holds nothing. Then the first good listing of the trees names the
+  claims that no document does: each of a turn that does not run here is freed too.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
   next beat. The adaptor is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
