@@ -224,7 +224,7 @@ impl Job {
             );
         }
         bus.check(
-            "evt.bridge.turn.v2",
+            "evt.bridge.turn.v3",
             &out.end_event(&self.turn, bus.hub.clock().now())?,
         )?;
         Ok(out)
@@ -301,7 +301,7 @@ async fn run_command(
     let result = result.context("no result")?;
     let args = [&["--request", "turn.json"], flags].concat();
     handler.bus.check(
-        "cmd.roles.turn.v2",
+        "cmd.roles.turn.v3",
         &json!({"args":args,"request":job.request,"exit":0,"result":result}),
     )?;
     Ok(result)
@@ -392,6 +392,62 @@ mod tests {
         assert_eq!(end["can_write"], false);
         blocked["record"]["files_changed"] = json!(-1);
         assert!(job.outcome(&bus, &blocked).is_err());
+    }
+
+    #[test]
+    fn a_refused_ending_is_checked_and_carries_its_message() {
+        let paths = [PathBuf::from("../../contracts")];
+        let p = kit::testing::player::Player::new(&paths).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let cfg = SeatConfig {
+            name: "desk".into(),
+            role: "designer".into(),
+            binding: json!({
+                "host":"host-a","runtime":"codex","family":"gpt","account":"login","model":"model-a"
+            }),
+            text: String::new(),
+        };
+        let clock = bus.hub.clock();
+        let (env, body) = Draft::new("note.assign", json!({})).stamp("coordinator", clock.as_ref());
+        let msg = Message {
+            env,
+            body,
+            place: kit::Place::new("notes", 1),
+        };
+        let job = Job::new(&cfg, &Value::Null, 1, &msg, 1, clock.now());
+        let why = "provider refused: content policy";
+        let ending = json!({"kind":"refused","why":why});
+        let record = json!({"phase":"failed","id":job.id,"host":"host-a","seat":cfg.seat(),
+            "started_at":job.turn["started_at"],"ended_at":utc_stamp(clock.now()),"notes":[],
+            "family":"gpt","can_write":false,"outcome":"failed","ending":ending});
+        let mut result = json!({"outcome":"failed","messages":[],"record":record,
+            "failure":{"turn_id":job.id,"why":why,"ending":ending}});
+        let args = ["--request", "turn.json", "--json"];
+        bus.check(
+            "cmd.roles.turn.v3",
+            &json!({"args":args,"request":job.request,"exit":0,"result":result}),
+        )
+        .unwrap();
+        let end = job
+            .outcome(&bus, &result)
+            .unwrap()
+            .end_event(&job.turn, clock.now())
+            .unwrap();
+        assert_eq!(end["phase"], "failed");
+        assert_eq!(end["outcome"], "failed");
+        assert_eq!(end["ending"], ending);
+        assert_eq!(end["error"], why);
+        for bad in [json!({"kind":"refused"}), json!({"kind":"refused","why":""})] {
+            result["failure"]["ending"] = bad;
+            assert!(job.outcome(&bus, &result).is_err());
+        }
     }
 
     #[tokio::test(start_paused = true)]

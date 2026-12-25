@@ -5221,3 +5221,97 @@ async fn a_stop_returns_every_held_note() {
     }
     assert!(w.roles.runs().is_empty());
 }
+
+/// A worker's unpublished end and round-end-done that an earlier bridge already published
+/// as v2 are not published a second time as v3 after a restart.
+#[tokio::test(start_paused = true)]
+async fn a_workers_v2_end_and_round_end_done_are_not_published_again_as_v3() {
+    for prior in [None, Some(2), Some(3)] {
+        let mut w = W::new().await;
+        let hub = w.h.p.connect(&w.h.p.identity("bridge"));
+        let id = format!("20261219T120000Z-{PLAYED_HOST}-impl-demo-12-1-1");
+        let seat = json!(worker("impl"));
+        let task = json!({"repo":"demo","issue":12});
+        let end = json!({"phase":"failed","id":id,"host":PLAYED_HOST,"seat":seat,
+            "role":"implementor","task":task,"binding":1,"family":"gpt","model":"model-a",
+            "runtime":"codex","account":"login","can_write":true,"start_head":H0,"end_head":H1,
+            "forge_has":false,"owed_host":PLAYED_HOST,"notes":[{"id":"work"}],
+            "started_at":"20261219T120000Z","ended_at":"20261219T120100Z","duration_ms":60000,
+            "outcome":"failed","ending":{"kind":"crashed","why":"push refused"}});
+        let done = json!({"phase":"round-end-done","id":id,"host":PLAYED_HOST,"seat":seat,
+            "task":task,"binding":1,"family":"gpt","end_head":H1,"forge_has":true,
+            "from_turn":"evt-end"});
+        let doc = json!({"seat":seat,"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+                "level":"task-only","proven":true,"step":"seeded"}],
+            "turns":[{"id":"evt-end","body":end,"model_ran":true,"published":false,
+                "owed":{"host":PLAYED_HOST,"committed":H1,
+                    "done":{"id":"evt-done","body":done,"published":false}}}]});
+        hub.doc_create(DOC, doc).await.unwrap();
+        if let Some(v) = prior {
+            for (event_id, body) in [("evt-end", &end), ("evt-done", &done)] {
+                let draft = Draft::new("evt.bridge.turn", body.clone()).v(v).id(event_id);
+                hub.publish(draft).await.unwrap();
+            }
+        }
+        let running = w.start().await;
+        let published = |d: &Value| {
+            let t = &d["turns"][0];
+            t["published"] == true && t["owed"]["done"]["published"] == true
+        };
+        w.until(DOC, published).await;
+        running.stop().await.unwrap();
+
+        let running = w.start().await;
+        w.beats(1).await;
+        let events = w.h.events("evt.bridge.turn");
+        assert_eq!(events.len(), 2, "{prior:?}");
+        for event in &events {
+            assert_eq!(event.env.v, prior.unwrap_or(3), "{prior:?}");
+        }
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
+/// A `refused` ending from `roles` is published once as a v3 end with the provider's
+/// message and kept in the seat's record, including across a restart between deciding and
+/// publishing.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_refused_ending_is_published_once_as_v3_and_kept_in_the_seat_record() {
+    let why = "provider refused: content policy";
+    let ending = json!({"kind":"refused","why":why});
+    let mut w = W::new().await;
+    let failure = json!({"turn_id":"TURN_ID","why":why,"ending":ending});
+    let answer = json!({"outcome":"failed","messages":[],"failure":failure,
+        "round_end":{"head":"START_HEAD","branch":"task","pushed":true,"commits":[]}});
+    w.roles.answers(answer);
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    // The start goes out; the first publish of the end fails before the bridge stops.
+    w.h.p.hub.cut("evt.bridge.turn", 1);
+    let place = w.assign("refused").await;
+    let decided = |d: &Value| d.get("turn").is_none() && d["turns"][0]["published"] == false;
+    let doc = w.until(DOC, decided).await;
+    let row = doc["turns"][0].clone();
+    assert_eq!(row["body"]["ending"], ending);
+    assert_eq!(row["body"]["error"], why);
+    running.stop().await.unwrap();
+    assert!(w.turns("failed").is_empty());
+
+    let running = w.start().await;
+    w.h.ack(&place).await;
+    let doc = w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+    assert_eq!(doc["turns"][0]["body"]["ending"], ending);
+    assert_eq!(w.roles.runs().len(), 1);
+    let starts = w.turns("started");
+    let failed = w.turns("failed");
+    assert_eq!((starts.len(), failed.len()), (1, 1));
+    assert_eq!((starts[0].env.v, failed[0].env.v), (3, 3));
+    assert_eq!(failed[0].env.id, row["id"]);
+    assert_eq!(failed[0].body["ending"], ending);
+    assert_eq!(failed[0].body["error"], why);
+    running.stop().await.unwrap();
+    w.check();
+}

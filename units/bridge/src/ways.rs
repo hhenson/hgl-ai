@@ -960,7 +960,7 @@ impl Ways {
         if doc.value.get("serving").is_some() && now - doc.created < activity::GAP {
             return Ok(false);
         }
-        self.bus.check("doc.bridge.seat.v2", &next)?;
+        self.bus.check("doc.bridge.seat.v3", &next)?;
         if !replies::stands(&self.bus, (&key, &doc.value), None, msg, &found).await? {
             return Ok(false);
         }
@@ -1238,7 +1238,7 @@ impl Ways {
                 continue;
             };
             if doc.value["seat"] != json!(seat)
-                || self.bus.check("doc.bridge.seat.v2", &doc.value).is_err()
+                || self.bus.check("doc.bridge.seat.v3", &doc.value).is_err()
             {
                 left_out.push(name);
                 continue;
@@ -1280,7 +1280,7 @@ impl Ways {
         found.sort_by(|a, b| a.0.cmp(&b.0));
         let mut ids = Vec::new();
         for (_, id, body) in found {
-            let draft = Draft::new("evt.bridge.turn", body).v(2).id(&id);
+            let draft = Draft::new("evt.bridge.turn", body).v(3).id(&id);
             self.bus.hub.publish(draft).await?;
             ids.push(id);
         }
