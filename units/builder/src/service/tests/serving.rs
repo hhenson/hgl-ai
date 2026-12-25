@@ -215,7 +215,7 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     let h = site.h.as_ref();
     let serve = || {
         let cfg = site.fixture.lane.cfg.clone();
-        crate::cli::administer(site.h.clone(), cfg, "serve", &[])
+        crate::cli::serve(site.h.clone(), cfg, futures::stream::pending())
     };
     let reserved = |row: &Value| {
         assert_eq!(row["status"], "pass", "{row}");
@@ -252,11 +252,19 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     second["replaces"] = FIRST.into();
     h.doc_create(&key(SECOND), second).await.unwrap();
 
-    // The successor comes too early. It takes neither the lane nor the handover.
+    // The successor comes too early. It is up, and takes neither the lane nor the handover.
     let owner = owner::owner_doc("host-a");
     let before = h.doc_get(&owner).await.unwrap().unwrap().revision;
-    let refused = serve().await.err().unwrap();
-    assert_eq!(refused.to_string(), "already serving");
+    let mut successor = std::pin::pin!(serve());
+    let ups = |h: &MemoryHub| {
+        let stored = h.stored().into_iter();
+        stored.filter(|s| s.subject == "evt.builder.up").count()
+    };
+    tokio::select! {
+        ended = &mut outgoing => panic!("{:?}", ended.err()),
+        ended = &mut successor => panic!("{:?}", ended.err()),
+        () = site.memory.until(|h| ups(h) == 2) => {}
+    }
     assert_eq!(h.doc_get(&owner).await.unwrap().unwrap().revision, before);
     let control = h.doc_get(CONTROL).await.unwrap().unwrap();
     assert_eq!(control.value, handover);
@@ -284,7 +292,6 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     assert_eq!(reserved(&site.saved(FIRST).await), 1024 * MIB);
     assert_eq!(site.saved(SECOND).await["status"], "queued");
 
-    let mut successor = std::pin::pin!(serve());
     let row = tokio::select! {
         ended = &mut successor => panic!("{:?}", ended.err()),
         row = site.ended(SECOND) => row,
@@ -296,6 +303,107 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     assert_eq!(control.value, json!({"state":"active"}));
     owner::replace(h, CONTROL, handover).await.unwrap();
     successor.await.unwrap();
+}
+
+/// hgl-ai#4090: the first stop would leave the running build to its end.
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_ends_the_running_build_and_leaves_the_queued_one() {
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    // Open for both ends, so that a step left by a failed test does not wait for one.
+    let [_up, _go] = ["up", "go"].map(|name| {
+        let path = dir.path().join(name);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let both = fs::File::options().read(true).write(true).open(path);
+        both.unwrap()
+    });
+    let recipe = format!(
+        "[[step]]\nname='lint'\nrun='echo up > {0}/up; read -r _ < {0}/go'\n",
+        dir.path().display()
+    );
+    let site = Site::new(&recipe).await;
+    let h = site.h.as_ref();
+    for id in [FIRST, SECOND] {
+        h.doc_create(&key(id), site.ask(id)).await.unwrap();
+    }
+    let (stop, stops) = futures::channel::mpsc::unbounded();
+    let cfg = site.fixture.lane.cfg.clone();
+    let mut served = std::pin::pin!(crate::cli::serve(site.h.clone(), cfg, stops));
+    let up = dir.path().join("up");
+    let up = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        let mut up = std::io::BufReader::new(fs::File::open(up).unwrap());
+        up.read_line(&mut line).unwrap();
+    });
+    tokio::select! {
+        ended = &mut served => panic!("{:?}", ended.err()),
+        line = up => line.unwrap(),
+    }
+    // Either of them can have the one place.
+    let mut ids = [FIRST, SECOND];
+    if site.saved(FIRST).await["status"] != "running" {
+        ids.reverse();
+    }
+    for _ in 0..2 {
+        stop.unbounded_send(()).unwrap();
+    }
+    served.await.unwrap();
+    let [ended, left] = [site.saved(ids[0]).await, site.saved(ids[1]).await];
+    assert_eq!(ended["status"], "not-run", "{ended}");
+    assert_eq!(ended["reason"], "ended", "{ended}");
+    assert_eq!(left["status"], "queued", "{left}");
+    // A stop is no order to a later builder.
+    let control = h.doc_get("doc.builder.control.host-a").await.unwrap();
+    assert!(control.is_none(), "{control:?}");
+}
+
+/// The start fails at the second record, once the build of the first one runs.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_fails_lets_the_build_that_it_began_finish() {
+    use std::io::{BufRead, Write};
+    let dir = tempfile::tempdir().unwrap();
+    // Open for both ends, so that a step left by a failed test does not wait for one.
+    let [_up, mut go] = ["up", "go"].map(|name| {
+        let path = dir.path().join(name);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let both = fs::File::options().read(true).write(true).open(path);
+        both.unwrap()
+    });
+    let recipe = format!(
+        "[[step]]\nname='lint'\nrun='echo up > {0}/up; read -r _ < {0}/go'\n",
+        dir.path().display()
+    );
+    let site = Site::new(&recipe).await;
+    for id in [FIRST, SECOND] {
+        let ask = site.ask(id);
+        site.h.doc_create(&key(id), ask).await.unwrap();
+    }
+    let second = site.memory.gate(&format!("put:{}", key(SECOND)));
+    site.memory.cut(&key(SECOND), 0);
+    let cfg = site.fixture.lane.cfg.clone();
+    let lock = cfg.root.join("builder.lock");
+    let served = crate::cli::serve(site.h.clone(), cfg, futures::stream::pending());
+    let mut served = std::pin::pin!(served);
+    let up = dir.path().join("up");
+    let up = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        let mut up = std::io::BufReader::new(fs::File::open(up).unwrap());
+        up.read_line(&mut line).unwrap();
+    });
+    tokio::select! {
+        ended = &mut served => panic!("{:?}", ended.err()),
+        (up, ()) = async { tokio::join!(up, second.reached()) } => up.unwrap(),
+    }
+    assert!(crate::lock::FileLock::try_lock(&lock).unwrap().is_none());
+
+    second.open();
+    go.write_all(b"go\n").unwrap();
+    assert!(served.await.is_err());
+    let [first, left] = [site.saved(FIRST).await, site.saved(SECOND).await];
+    assert_eq!(first["status"], "pass", "{first}");
+    assert_eq!(left["status"], "queued", "{left}");
 }
 
 /// hgl-ai#4399: a builder that starts with an empty disk knows from the hub's records what

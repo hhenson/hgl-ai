@@ -167,14 +167,6 @@ pub(super) fn config(
     })
 }
 
-/// Whether the note is a reviewer's first round, a retry of it too: roles starts that anew
-/// beside a saved session (roles, `Job::resume`). A review that states no round is a first.
-fn first_round(role: &str, msg: &Message) -> bool {
-    role == "reviewer"
-        && msg.env.kind == "note.review"
-        && msg.body["review"]["round"].as_u64().unwrap_or(1) == 1
-}
-
 /// The versions of the context layers that the session of the binding in force has. None
 /// where the turn starts a new session: roles then reads `main` (page 2, context in layers).
 fn layers(value: &Value) -> Option<&Value> {
@@ -198,6 +190,8 @@ pub(super) struct Order<'a> {
     /// again, with no admission of its own.
     pub again: bool,
     pub rules: u64,
+    /// The owner's ways of working, the section of the rules at that revision.
+    pub ways: &'a Value,
 }
 
 /// The task's text. A long thread is kept in parts, all of one fold. A session
@@ -312,6 +306,13 @@ async fn history(bus: &Bus, value: &Value) -> Result<Vec<Value>> {
 }
 
 impl Order<'_> {
+    /// Whether it is a reviewer's first round, or that again: roles starts a new session for
+    /// it beside a saved one (`Job::resume`). A note that names no round is of the first.
+    fn first_review(&self) -> bool {
+        let round = |msg: &Message| msg.body["review"]["round"].as_u64().unwrap_or(1);
+        self.cfg.role == "reviewer" && self.note.is_some_and(|(msg, _)| round(msg) == 1)
+    }
+
     /// None while a required input is not there yet: the task's text for a
     /// new session, or the handoff record that the document names.
     pub async fn job(&self, bus: &Bus) -> Result<Option<Job>> {
@@ -373,10 +374,7 @@ impl Order<'_> {
         if let Some(life) = bindings::task_life(value) {
             request["life"] = json!(life);
         }
-        let anew = self
-            .note
-            .is_some_and(|(msg, _)| first_round(&cfg.role, msg));
-        if let Some(layers) = layers(value).filter(|_| !anew) {
+        if let Some(layers) = layers(value).filter(|_| !self.first_review()) {
             request["layers"] = layers.clone();
         }
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
@@ -453,6 +451,14 @@ impl Order<'_> {
             request["topics"] = topics.clone();
             if control.role == "controller" {
                 request["rules"] = json!({"revision":self.rules,"text":control.text});
+            }
+        }
+        if models {
+            let binding = bindings::in_force(value).filter(|_| !self.first_review());
+            let given = owner_ways::given(self.ways, self.rules, &cfg.role, binding);
+            if let Some(ways) = given {
+                turn["ways"] = owner_ways::kept(&ways);
+                request["ways"] = ways;
             }
         }
         turn["start"] = start;
@@ -985,6 +991,8 @@ pub(super) async fn first(
         ready: None,
         again: false,
         rules,
+        // It runs no model.
+        ways: &Value::Null,
     };
     let Some(mut job) = order.job(bus).await? else {
         tracing::warn!("the run alone of {} waits for its inputs", cfg.name);
@@ -1490,6 +1498,17 @@ pub(super) fn ended(
     {
         if let Some(session) = result["run"].get("session") {
             bound["session"] = session.clone();
+            // A turn that ran no model gave its session nothing: the next one says it again.
+            // A new session that was given none knows nothing of the one before.
+            match (turn.get("ways"), bound.as_object_mut()) {
+                (Some(ways), Some(bound)) => {
+                    bound.insert("ways".into(), ways.clone());
+                }
+                (None, Some(bound)) => {
+                    bound.remove("ways");
+                }
+                _ => {}
+            }
         }
         if let Some(layers) = result.get("layers") {
             bound["layers"] = layers.clone();

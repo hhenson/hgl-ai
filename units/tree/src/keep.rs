@@ -100,6 +100,30 @@ impl Trees {
         })
     }
 
+    /// Name the files of the salvage beside the error `e` that leaves the place where it was,
+    /// with the way past it. A retired place has a journal that lists them. Only a root that
+    /// is surely gone is retired: one that cannot be looked at may still be there.
+    pub(crate) fn name_written(&self, p: &Place, e: TreeError, written: &[PathBuf]) -> TreeError {
+        let root = p.root.symlink_metadata();
+        if written.is_empty() || root.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return e;
+        }
+        // From the work root: a home path is masked in an error.
+        let names: Vec<_> = written
+            .iter()
+            .map(|path| path.strip_prefix(self.layout.root()).unwrap_or(path))
+            .map(|path| path.display().to_string())
+            .collect();
+        let mut way = format!(
+            "The place was not removed, and part of its work is also in {}",
+            names.join(" and ")
+        );
+        if let Some(past) = p.way(&e) {
+            way = format!("{way}. {past}");
+        }
+        TreeError::Stalled(Box::new(e), way)
+    }
+
     /// Remove the place by keeping it whole, because `why` stops every other salvage. As in
     /// each removal, one rename commits it. Requires the place and clone locks.
     /// The mark and the note list what the salvage that stopped had `written` by then: the
