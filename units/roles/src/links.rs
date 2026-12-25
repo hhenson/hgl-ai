@@ -8,7 +8,7 @@ use crate::{
     child::Stop,
     job::Job,
     limits::Limits,
-    redact::single_line,
+    redact::{escape, redact, single_line},
     relay::{FIND, THREADS},
 };
 use regex::Regex;
@@ -32,8 +32,14 @@ const TEST: &str = "doc.tester.run.";
 const FORMS: &str = "TO is `repo#n`, the name of a document, the ID of a thread, a build or a \
      test run, a whole commit ID, or an address on the forge";
 
-/// Bytes of what is wrong with the links, of the 1024 that a refusal may have.
-const REFUSAL: usize = 900;
+/// Bytes of a refusal as the endpoint shows it, which cuts it at 1024. The rest is for the
+/// count of what is left out.
+const REFUSAL: usize = 960;
+/// What a repository's address has first where it is to an issue, a commit or a file. Another
+/// page of it is none that can be checked.
+const CHECKED: [&str; 10] = [
+    "issues", "pulls", "pull", "commit", "src", "raw", "blob", "tree", "blame", "media",
+];
 
 /// Each is asked of every word of a thread, so it is compiled once.
 fn pattern(pattern: &str) -> Regex {
@@ -111,6 +117,11 @@ fn target(limits: &Limits, to: &str) -> Result<Target, String> {
         return Ok(Target::Record(key));
     }
     let plain = to.split(['?', '#']).next().unwrap_or_default();
+    // A browser goes elsewhere than such an address says, wherever it stands.
+    let leads = |part: &str| matches!(decoded(part).as_deref(), Some("." | ".."));
+    if address(to) && (plain.contains('\\') || plain.split('/').any(leads)) {
+        return Err("its path has a `.`, a `..` or a backslash. Write the address in full".into());
+    }
     let Some((repo, rest)) = limits.placed(plain).filter(|(repo, _)| REPO.is_match(repo)) else {
         if address(to) {
             // No read brings a page of another place: only the thread can have it.
@@ -136,6 +147,10 @@ fn target(limits: &Limits, to: &str) -> Result<Target, String> {
         ["src", "branch", "main", ..] => (None, &parts[3..]),
         ["src", "commit", commit, ..] => (Some(commit), &parts[3..]),
         ["commit", commit] => (Some(commit), &[][..]),
+        [first, ..] if !first.is_empty() && !CHECKED.contains(&first) => {
+            // Such as a page of its wiki: only the thread can have it.
+            return Ok(Target::Record(to.into()));
+        }
         _ => {
             return Err(
                 "expected `issues/N`, `pulls/N`, `commit/ID`, `src/branch/main/PATH` or \
@@ -336,11 +351,6 @@ impl Reads {
         });
         records.collect()
     }
-
-    /// Whether the address `to` stands in the thread, as it is written. No read gives one.
-    fn has_address(&self, to: &str) -> bool {
-        address(to) && self.0.borrow().contains(to)
-    }
 }
 
 /// Whether each link of `body` may stand, or why which of them may not.
@@ -368,23 +378,19 @@ pub async fn check(j: &Job, stop: &Stop, body: &Value) -> Result<(), String> {
                     fetched.insert(at.clone(), got);
                 }
                 match (&fetched[&at], file) {
-                    (Err(why), _) => Err(format!(
-                        "its target was not found: {}",
-                        single_line(why, 200)
-                    )),
+                    (Err(why), _) => Err(format!("its target was not found: {why}")),
                     (Ok(got), Some(file)) => match got.has(&file) {
                         Ok(true) => Ok(()),
                         Ok(false) => Err(format!("there is no `{file}` at {}", got.commit)),
-                        Err(e) => Err(single_line(&e.to_string(), 200)),
+                        Err(e) => Err(e.to_string()),
                     },
                     (Ok(_), None) => Ok(()),
                 }
             }
-            Err(_) if j.reads.has_address(to) => Ok(()),
             Err(why) => Err(why),
         };
         if let Err(why) = checked {
-            let (to, why) = (single_line(to, 120), single_line(&why, 240));
+            let (to, why) = (clip(to, 120), clip(&why, 240));
             bad.push(format!("--link {to}: {why}."));
         }
     }
@@ -394,18 +400,33 @@ pub async fn check(j: &Job, stop: &Stop, body: &Value) -> Result<(), String> {
     Err(refusal(&bad))
 }
 
+/// `text` masked, and cut so that it has at most `most` bytes and a mark once the endpoint
+/// has escaped it. It is not escaped here: twice would double each backslash again.
+fn clip(text: &str, most: usize) -> String {
+    let text = redact(text);
+    let mut size = 0;
+    let over = text.char_indices().find(|(_, c)| {
+        size += escape(&c.to_string()).len();
+        size > most
+    });
+    match over {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
 /// What to do comes first, and then as many of the bad links as fit.
 fn refusal(bad: &[String]) -> String {
     let mut text = "nothing was sent. Read each record with a command of this turn or leave its \
                     link out, and send the message again."
         .to_owned();
     for (i, one) in bad.iter().enumerate() {
-        if i > 0 && text.len() + one.len() > REFUSAL {
+        let longer = format!("{text} {one}");
+        if i > 0 && single_line(&longer, usize::MAX).len() > REFUSAL {
             text += &format!(" {} more links are refused.", bad.len() - i);
             break;
         }
-        text += " ";
-        text += one;
+        text = longer;
     }
     text
 }

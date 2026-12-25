@@ -261,7 +261,11 @@ impl Limits {
         if !matches!(after, "" | "/" | ".git" | ".git/") {
             return None;
         }
-        let rest = to.strip_prefix(before)?;
+        // The cases of a host's name are one.
+        let (start, rest) = to.split_at_checked(before.len())?;
+        if !start.eq_ignore_ascii_case(before) {
+            return None;
+        }
         Some(rest.split_once('/').unwrap_or((rest, "")))
     }
 

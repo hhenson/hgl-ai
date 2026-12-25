@@ -103,6 +103,12 @@ fn a_link_is_to_a_record_or_into_a_repository() {
         "/src/branch/main/docs%2Fa.md",
         "/src/branch/v3/a.md",
         "/issues/12/anything",
+        "/raw/branch/main/a.md",
+        "/blob/main/a.md",
+        "/tree/main",
+        "/pull/12",
+        "/wiki/../src/branch/main/a.md",
+        "/src/branch/main/docs\\..\\a.md",
         "/pulls/12/",
         "//issues/12",
     ] {
@@ -122,10 +128,6 @@ fn a_link_is_to_a_record_or_into_a_repository() {
         ("0123456", "names no record"),
         ("", "names no record"),
         ("https://forge.invalid/team/demo/issues/new", "no issue"),
-        (
-            "https://forge.invalid/team/demo/wiki",
-            "expected `issues/N`",
-        ),
         (
             "https://forge.invalid/team/demo/commit/0123456",
             "whole commit ID",
@@ -286,9 +288,22 @@ async fn a_page_of_the_forge_that_stands_in_the_thread_may_be_linked() {
     let j = job(json!({"messages":[{"id":"m-1","sender":"owner","body":format!("See {wiki}.")}]}));
     let link = |to: &str| json!({"links":[{"to":to}]});
     assert_eq!(check(&j, &stop, &link(wiki)).await, Ok(()));
+    // The thread is no way past the check of what can be checked.
+    for bad in [
+        "https://forge.invalid/team/demo/src/branch/main/docs/../missing.md",
+        "https://FORGE.invalid/team/demo/src/branch/main/docs//missing.md",
+        "https://forge.invalid/team/x/../demo/src/branch/main/missing.md",
+        "https://forge.invalid/team/demo/wiki/%2e%2e/src/branch/main/missing.md",
+        "https://forge.invalid/team/demo/issues/12/anything",
+        "https://other.invalid/a/../b",
+    ] {
+        let j =
+            job(json!({"messages":[{"id":"m-1","sender":"owner","body":format!("See {bad}")}]}));
+        assert!(check(&j, &stop, &link(bad)).await.is_err(), "{bad}");
+    }
     let other = "https://forge.invalid/team/demo/wiki/Other";
     let why = check(&j, &stop, &link(other)).await.unwrap_err();
-    assert!(why.contains("expected `issues/N`"), "{why}");
+    assert!(why.contains("does not stand in the thread"), "{why}");
 }
 
 #[tokio::test]
@@ -299,6 +314,17 @@ async fn a_refusal_that_does_not_fit_says_how_much_is_missing() {
     let stop = Stop::new(&Env::new());
     let why = check(&j, &stop, &json!({"links":links})).await.unwrap_err();
     assert!(why.len() < 1024 && why.contains("--link #12"), "{why}");
+    // As the endpoint shows it, which doubles each backslash.
+    let slashes: Vec<_> = (0..12)
+        .map(|_| json!({"to":format!("#{}", "\\".repeat(59))}))
+        .collect();
+    let why = check(&j, &stop, &json!({"links":slashes}))
+        .await
+        .unwrap_err();
+    let shown = single_line(&why, 1024);
+    let listed = shown.matches("--link").count();
+    let rest = format!(" {} more links are refused.", 12 - listed);
+    assert!(listed > 0 && shown.ends_with(&rest), "{shown}");
     links.extend((0..50).map(|n| json!({"to":format!("demo#{}", n + 100)})));
     let why = check(&j, &stop, &json!({"links":links})).await.unwrap_err();
     assert!(why.len() < 1024, "{why}");

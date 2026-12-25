@@ -185,7 +185,9 @@ which cap does not grant. For a conflict that a `note.sendback` names in
 merges exactly it before launch, without a commit. The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a
-file that `.gitattributes` keeps out of the diff, under any name. A conflict without markers takes the file as it stands, or its deletion.
+file that `.gitattributes` keeps out of the diff, under any name and with any
+marker size (#4997). A marker is a `<<<`, `|||` or `>>>` line. A `===` line left
+alone is not told from a heading's, and passes (#5056). A conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.
@@ -700,8 +702,9 @@ so. The bridge refuses `req.owner.find` until #3960, so until then that list is 
 **It only answers.** `ask reply` is taken for its own thread alone and without `--outcome`.
 `ask`, `ask withdraw` and `note send` are refused, and so is every write through the relay.
 
-**A statement has its link** (#3962, `src/links.rs`). `ask reply` is refused without a
-`--link`, `--unknown` or `--asks-back`. Each link is checked before the message is queued.
+**A message has a link, or says why it has none** (#3962, `src/links.rs`). `ask reply` is
+refused without a `--link`, `--unknown` or `--asks-back`. A link need not be of something
+that was read: the table says what each one shows. Each link is checked before the message is queued.
 The refusal names each bad one, and the run can send the message again in the same turn. A
 text that was refused goes nowhere.
 
@@ -711,7 +714,7 @@ text that was refused goes nowhere.
 | a document's name, or the ID of a thread, a build or a test run | the turn read that document, or the log of that build or run, or a search gave it; or it stands in the thread. A build is not read by its test run's record, nor a run by its build's |
 | a whole commit ID | a document that the turn read has it, but for another thread's; or it stands in the thread |
 | an address under `clone_url` of a repository, or in it `commit/ID`, `src/branch/main/PATH` or `src/commit/ID/PATH` | the forge has it. Without `clone_url` it is refused |
-| another address, also of another page of the forge | it stands in the thread |
+| another address, also of a page of the forge that is none of these, such as a wiki's | it stands in the thread. One with a `.` or `..` part or a backslash is refused, and so is a path to an issue, a commit or a file in another form |
 
 The links are checked as they go out, with their masks. Read is what the run got through
 its endpoint, once it has the answer, and what the role found of the time since
