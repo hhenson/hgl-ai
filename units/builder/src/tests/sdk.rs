@@ -103,30 +103,27 @@ pub fn keys(sdk: &Path) -> BTreeMap<String, String> {
     .into()
 }
 
-/// hgl-ai#3810: cap grants no directory that is absent, and gives a fetch no program of
-/// the account's home.
+/// A builder in `root` whose SDK folder, `sdk`, is empty, and a job of it.
 #[cfg(target_os = "linux")]
-#[test]
-fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
-    use crate::{
-        driver::{Options, SdkAuthority},
-        exec::{Executor, Workspace, local::Local},
-    };
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+fn empty_folder(
+    root: &Path,
+) -> (
+    Upstream,
+    crate::exec::local::Local,
+    crate::exec::Workspace,
+    crate::driver::Options,
+) {
     let service = root.join("service");
     let upstream = Upstream::new(&root.join("upstream"), &service);
-    // The installer starts two levels below this directory (tests/support/cap).
-    fs::write(root.join("real-cap"), super::real_cap()).unwrap();
     let sdk = root.join("sdk");
     fs::create_dir(&sdk).unwrap();
-    let local = Local::new(service, keys(&sdk), Default::default());
+    let local = crate::exec::local::Local::new(service, keys(&sdk), Default::default());
     let dir = |name: &str| {
         let dir = root.join("job").join(name);
         fs::create_dir_all(&dir).unwrap();
         dir
     };
-    let ws = Workspace {
+    let ws = crate::exec::Workspace {
         src: dir("src").display().to_string(),
         build: dir("build").display().to_string(),
         tmp: dir("tmp").display().to_string(),
@@ -135,12 +132,56 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
         base_sha: None,
         slot: false,
     };
-    let opts = Options {
-        sdk_authority: SdkAuthority::Current,
+    let opts = crate::driver::Options {
+        sdk_authority: crate::driver::SdkAuthority::Current,
         git_urls: upstream.urls.clone(),
         log_dir: dir("logs"),
         ..Default::default()
     };
+    (upstream, local, ws, opts)
+}
+
+/// hgl-ai#5015: an installation holds its memory in the pool, so cap must not ask its own
+/// ledger for it again. Without a pool, cap asks.
+#[cfg(target_os = "linux")]
+#[test]
+fn both_installer_runs_tell_cap_whether_the_pool_holds_their_memory() {
+    use crate::{driver::admission::Host, exec::Executor};
+    for (pool, told) in [
+        (Some(Host::new(64 << 30, 8, true)), "1\n1\n"),
+        (None, "unset\nunset\n"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        // The cap of tests/support notes here what each installer run tells it.
+        fs::write(root.join("pooled"), "").unwrap();
+        let (upstream, local, ws, mut opts) = empty_folder(&root);
+        opts.admission = pool.map(|host| host.build());
+        let recipe = format!(
+            "repo='demo'\n{}[[step]]\nname='sdk'\nrun='true'\n",
+            upstream.release(TAG, "first")
+        );
+        let recipe = crate::Recipe::parse(&recipe).unwrap();
+        let compiler = Some(upstream.urls["hgl-compiler"].as_str());
+        let cancel = Default::default();
+        let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &cancel, &mut |_| ());
+        assert_eq!(made.unwrap().unwrap().0, TAG);
+        assert_eq!(fs::read_to_string(root.join("pooled")).unwrap(), told);
+    }
+}
+
+/// hgl-ai#3810: cap grants no directory that is absent, and gives a fetch no program of
+/// the account's home.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
+    use crate::exec::Executor;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    // The installer starts two levels below this directory (tests/support/cap).
+    fs::write(root.join("real-cap"), super::real_cap()).unwrap();
+    let sdk = root.join("sdk");
+    let (upstream, local, ws, opts) = empty_folder(&root);
     // The second release finds the dependencies of the first.
     for (tag, installer) in [(TAG, "first"), ("2.3.4", "second")] {
         let recipe = format!(

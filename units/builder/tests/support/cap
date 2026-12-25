@@ -9,6 +9,12 @@ fi
 for dir in . ../.. "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
   if [ -f "$dir/real-cap" ]; then exec "$(cat "$dir/real-cap")" cap "$@"; fi
 done
+# What an SDK installer's cap is told of the pool, for a test that asks (hgl-ai#5015).
+if [ -f ../../pooled ]; then
+  case "$*" in
+    */provision-hgraph-sdk.sh*) printf '%s\n' "${HGL_AI_STEP_POOLED-unset}" >> ../../pooled ;;
+  esac
+fi
 # Exercise actual children in the integration tier. The cap boundary supplies
 # the command result as cmd.cap.run would.
 common=

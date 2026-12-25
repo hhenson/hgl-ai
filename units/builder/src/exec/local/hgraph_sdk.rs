@@ -556,7 +556,9 @@ impl Provision<'_> {
                 .arg(tag)
                 .arg(stage.join("sdk"));
             let time = crate::driver::SDK_BUILD.saturating_sub(started.elapsed());
-            let cap = crate::cap::CapSpec::new(MEM).with_time(time);
+            let cap = crate::cap::CapSpec::new(MEM)
+                .with_time(time)
+                .with_pooled(reservation.is_some());
             let result = local
                 .launcher
                 .start(what, writable, readable)
