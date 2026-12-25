@@ -20,7 +20,7 @@ use super::session::{self, Tag};
 use super::{Config, SECRET_KEYS, UNATTENDED, auth, renewal};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::{Capture, Captured};
-use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
+use hgl_ai_kit::adaptor::login::{LoginError, binding_dir};
 use hgl_ai_kit::adaptor::proc::{self, Ended, Run, TreeId};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
@@ -474,11 +474,32 @@ fn fail(parsed: &mut Parsed, why: &str) {
 
 /// The capture of one run, as v2's `Captured`: `<binding dir>/captures/<uuid>.json`.
 fn write_capture(dir: &Path, c: &Captured) -> std::io::Result<PathBuf> {
-    let captures = dir.join("captures");
-    private_dir(&captures)?;
-    let file = captures.join(format!("{}.json", uuid::Uuid::new_v4()));
-    std::fs::write(&file, serde_json::to_vec(c)?)?;
-    Ok(file)
+    use std::io::Write as _;
+
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, unlinkat};
+
+    let bytes = serde_json::to_vec(c)?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = openat(CWD, dir, dir_flags, Mode::empty())?;
+    match mkdirat(&root, "captures", Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(e.into()),
+    }
+    // The CLI could have replaced captures during the run. Pin it without following a link.
+    let parent = openat(&root, "captures", dir_flags, Mode::empty())?;
+    let name = format!("{}.json", uuid::Uuid::new_v4());
+    let fd = openat(
+        &parent,
+        name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let mut file = std::fs::File::from(fd);
+    if let Err(e) = file.write_all(&bytes) {
+        let _ = unlinkat(&parent, name.as_str(), AtFlags::empty());
+        return Err(e);
+    }
+    Ok(dir.join("captures").join(name))
 }
 
 #[cfg(test)]
@@ -676,5 +697,35 @@ mod tests {
             assert!(error.starts_with("a process of the run may still be running"));
             assert!(error.chars().count() <= 500);
         }
+    }
+
+    #[test]
+    fn write_capture_creates_private_files_and_refuses_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let d = tempfile::tempdir().unwrap();
+        let captured = Captured {
+            summary: Some("done".into()),
+            ..Captured::default()
+        };
+        let file = write_capture(d.path(), &captured).unwrap();
+        assert_eq!(file.parent().unwrap(), d.path().join("captures"));
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let dir_meta = std::fs::symlink_metadata(d.path().join("captures")).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        let expected = serde_json::to_vec(&captured).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+
+        let outside = tempfile::tempdir().unwrap();
+        let binding_with_link = tempfile::tempdir().unwrap();
+        symlink(outside.path(), binding_with_link.path().join("captures")).unwrap();
+        assert!(write_capture(binding_with_link.path(), &captured).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+
+        let dir_link = d.path().join("binding-link");
+        symlink(outside.path(), &dir_link).unwrap();
+        assert!(write_capture(&dir_link, &captured).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

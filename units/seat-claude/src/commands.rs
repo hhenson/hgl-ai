@@ -562,16 +562,7 @@ fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 }
 
 fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let mut buf = Vec::new();
-    f.take(session::MAX_BUNDLE + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
-    if buf.len() as u64 > session::MAX_BUNDLE {
-        return Err(format!("{} is too large for a bundle", p.display()));
-    }
-    Ok(buf)
+    session::read_regular(p, session::MAX_BUNDLE).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// The binding's directory, made ready: cap is given it before the run.
@@ -854,5 +845,88 @@ mod tests {
         assert_eq!(code(&import(&cfg, &req).unwrap_err()), "not-accepted");
         req["tags"]["runtime"] = "claude".into();
         assert_eq!(code(&import(&cfg, &req).unwrap_err()), "bad-bundle");
+    }
+
+    #[test]
+    fn read_bundle_refuses_symlinks_fifos_and_directories() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        cfg.logins.create("claude-b").unwrap();
+
+        let regular = d.path().join("bundle.jsonl");
+        std::fs::write(&regular, b"{\"sessionId\":\"id-1\"}\n").unwrap();
+        assert_eq!(read_bundle(&regular).unwrap(), b"{\"sessionId\":\"id-1\"}\n");
+
+        let link = d.path().join("link.jsonl");
+        symlink(&regular, &link).unwrap();
+        assert!(read_bundle(&link).is_err());
+
+        let fifo = d.path().join("bundle.fifo");
+        let raw = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `raw` is a live NUL-terminated path in the test's temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        assert!(read_bundle(&fifo).is_err());
+
+        let dir = d.path().join("bundle.dir");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(read_bundle(&dir).is_err());
+
+        for bad in [&link, &fifo, &dir] {
+            let req = json!({
+                "account": "claude-b",
+                "binding": worker(),
+                "level": "full",
+                "in": bad.to_string_lossy(),
+                "tags": {
+                    "runtime": "claude",
+                    "runtime_version": "2.1.0",
+                    "model": "claude-opus-5-5",
+                    "account": "claude-a",
+                },
+            });
+            assert_eq!(code(&import(&cfg, &req).unwrap_err()), "bad-bundle");
+        }
+    }
+
+    #[test]
+    fn oversized_bundle_import_preserves_prior_binding() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let login = cfg.logins.create("claude-b").unwrap();
+        let b = Binding::from_value(&worker()).unwrap();
+        let original = "{\"type\":\"user\",\"sessionId\":\"id-1\"}\n";
+        let prior = session::import(
+            &login,
+            &b,
+            original.as_bytes(),
+            Level::Full,
+            "claude-opus-5-5",
+            "2.1.0",
+            "claude-opus-5-5",
+        )
+        .unwrap();
+        let dir = binding_dir(&login, &b);
+        let huge = d.path().join("huge.jsonl");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(session::MAX_BUNDLE + 1).unwrap();
+        let req = json!({
+            "account": "claude-b",
+            "binding": worker(),
+            "level": "full",
+            "in": huge.to_string_lossy(),
+            "tags": {
+                "runtime": "claude",
+                "runtime_version": "2.1.0",
+                "model": "claude-opus-5-5",
+                "account": "claude-a",
+            },
+        });
+        assert_eq!(code(&import(&cfg, &req).unwrap_err()), "bad-bundle");
+        assert_eq!(session::read_tag(&dir), Some(prior));
+        let kept = session::find(&dir, "id-1").unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), original);
     }
 }

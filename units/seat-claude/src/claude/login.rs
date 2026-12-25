@@ -29,7 +29,7 @@ const MAX_LINES: usize = 200;
 const MAX_OUTPUT: u64 = 1 << 20;
 
 static ADDRESS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"https://[^\s<>\x22']+").expect("the address pattern"));
+    LazyLock::new(|| Regex::new(r"https://[^\s<>\x22'\p{Cc}]+").expect("the address pattern"));
 
 /// A refused login, with the contract's code where one says it; a failure of this
 /// host's settings or files has none.
@@ -235,6 +235,22 @@ mod tests {
             ADDRESS.find(line).unwrap().as_str(),
             "https://claude.ai/oauth/authorize?code=true&state=x"
         );
+    }
+
+    #[test]
+    fn the_address_stops_before_ansi_and_control_characters() {
+        let url = "https://claude.ai/oauth/authorize?code=true&state=x";
+        for line in [
+            format!("Open {url}\x1b[0m\n"),
+            format!("\x1b[36m{url}\x1b[0m"),
+            format!("\x1b]8;;{url}\x07Sign in\x1b]8;;\x07"),
+            format!("\x1b]8;;{url}\x1b\\Sign in\x1b]8;;\x1b\\"),
+            format!("{url}\u{9b}0m"),
+            format!("{url}\x7f"),
+        ] {
+            assert_eq!(ADDRESS.find(&line).unwrap().as_str(), url, "{line:?}");
+        }
+        assert!(ADDRESS.find("https://\x1b[0m").is_none());
     }
 
     #[tokio::test]
