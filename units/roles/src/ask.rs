@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::BufRead};
 
-const KIND: &str = "evt.roles.question";
+pub const KIND: &str = "evt.roles.question";
 /// Characters of a title at most (`evt.roles.question.v1`).
 const TITLE_MAX: usize = 200;
 /// Bytes for what the bridge puts around the message: its ids, time, sender and seat. The
@@ -45,6 +45,9 @@ pub async fn send_in_turn(
     Ok(Done::new(json!({"id":id}), text))
 }
 
+/// The flags that take no value.
+const SWITCHES: [&str; 4] = ["--outcome", "--unknown", "--asks-back", "--thread-only"];
+
 /// The value of each flag, and the text of the one that may come from a file.
 pub struct Flags<'a, 'i> {
     pairs: Vec<(&'a str, String)>,
@@ -71,8 +74,10 @@ impl<'a, 'i> Flags<'a, 'i> {
                 "{name} is given twice"
             );
             let value = match (name, value) {
-                ("--outcome", None) => String::new(),
-                ("--outcome", Some(_)) => bail!("--outcome takes no value"),
+                (switch, None) if SWITCHES.contains(&switch) => String::new(),
+                (switch, Some(_)) if SWITCHES.contains(&switch) => {
+                    bail!("{switch} takes no value")
+                }
                 (_, Some(value)) => value,
                 _ => it
                     .next()
@@ -117,17 +122,35 @@ fn thread(args: &[String]) -> Result<(String, &[String])> {
     Ok((id.clone(), rest))
 }
 
+/// A record that a message rests on, as `TO` or `TO=TEXT`.
+fn link(given: &str) -> Result<Value> {
+    let (to, text) = given.split_once('=').unwrap_or((given, ""));
+    let (to, text) = (to.trim(), text.trim());
+    ensure!(!to.is_empty(), "--link {given:?}: expected TO or TO=TEXT");
+    let mut link = json!({"to":to});
+    if !text.is_empty() {
+        link["text"] = json!(text);
+    }
+    Ok(link)
+}
+
 fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Words> {
     match args.first().map(String::as_str) {
         Some("reply") => {
             let (id, rest) = thread(&args[1..])?;
-            let known = ["--body", "--body-file", "--outcome"];
-            let mut flags = Flags::read(rest, &known, &[], input)?;
+            let known = [&["--body", "--body-file", "--link"][..], &SWITCHES].concat();
+            let mut flags = Flags::read(rest, &known, &["--link"], input)?;
             let text = flags.text("--body", "--body-file")?;
             let text = text.context("give one of --body and --body-file")?;
             let mut body = json!({"type":"message","text":text});
-            if flags.get("--outcome").is_some() {
-                body["outcome"] = json!(true);
+            for switch in SWITCHES {
+                if flags.get(switch).is_some() {
+                    body[switch[2..].replace('-', "_")] = json!(true);
+                }
+            }
+            let links: Vec<_> = flags.all("--link").map(link).collect::<Result<_>>()?;
+            if !links.is_empty() {
+                body["links"] = json!(links);
             }
             Ok(Words {
                 thread: Some(id),
@@ -412,6 +435,11 @@ impl TurnHandler<'_> {
              verdict"
         );
         let Words { thread, mut body } = words;
+        if j.deputy()
+            && let Some(why) = crate::deputy::refusal(j, thread.as_deref(), &body)
+        {
+            bail!(why);
+        }
         // First of all: a mask can be longer than what it hides, and the checks are of what
         // goes out (hgl-ai#3574).
         masked(&mut body);
@@ -511,6 +539,38 @@ mod tests {
             reply.body,
             json!({"type":"message","text":"from the input","outcome":true})
         );
+    }
+
+    #[test]
+    fn a_reply_carries_its_links_and_what_stands_in_their_place() {
+        let reply = |more: &[&str]| {
+            let args = [&["reply", "c-39470001", "--body", "Nothing broke."], more].concat();
+            words(&args).map(|w| w.body)
+        };
+        let body = reply(&[
+            "--link",
+            "demo#12=The plan = B",
+            "--link=doc.state.task.demo.12",
+            "--thread-only",
+        ]);
+        assert_eq!(
+            body.unwrap(),
+            json!({"type":"message","text":"Nothing broke.","thread_only":true,
+                "links":[{"to":"demo#12","text":"The plan = B"},{"to":"doc.state.task.demo.12"}]})
+        );
+        let body = reply(&["--unknown", "--asks-back"]).unwrap();
+        assert!(body["unknown"] == true && body["asks_back"] == true);
+        assert!(body.get("links").is_none() && body.get("outcome").is_none());
+        for (more, why) in [
+            (&["--link", "=The plan"][..], "expected TO or TO=TEXT"),
+            (&["--link"], "needs a value"),
+            (&["--unknown=yes"], "takes no value"),
+            (&["--unknown", "--unknown"], "given twice"),
+            (&["--note", "note-1"], "unexpected argument"),
+        ] {
+            let e = reply(more).unwrap_err().to_string();
+            assert!(e.contains(why), "{more:?}: {e}");
+        }
     }
 
     /// The mask is longer than the short value that it hides (hgl-ai#3574).

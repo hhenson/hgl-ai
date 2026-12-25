@@ -99,6 +99,11 @@ pub struct Job {
     pub hold: Option<String>,
     /// The controller's text rules. No other role is given them.
     pub rules: Option<TextRules>,
+    /// This and the next two are the deputy's.
+    pub owner_thread: Option<crate::deputy::Thread>,
+    /// When the seat's last turn started.
+    pub since: Option<String>,
+    pub ways: Option<crate::deputy::Ways>,
     pub mode: Option<String>,
 }
 
@@ -153,13 +158,19 @@ impl Job {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let reviewer = j.role == "reviewer";
         let triage = j.role == "triage";
-        let control = triage || matches!(j.role.as_str(), "architect" | "designer" | "controller");
+        let deputy = j.deputy();
+        let control =
+            triage || deputy || matches!(j.role.as_str(), "architect" | "designer" | "controller");
         let pins = j.role == "pin-updater";
         let lines = crate::lines::is(v);
         if triage {
             j.triage = Some(crate::triage::Pass::parse(&j, v)?);
         } else if lines {
             j.take_seat(v)?;
+        } else if deputy {
+            j.take_seat(v)?;
+            // The number under which the bridge has the session forgotten after each turn.
+            j.binding.number = 1;
         } else if control {
             if v["topic"].is_null() && j.owners_words() {
                 j.take_seat(v)?;
@@ -266,6 +277,10 @@ impl Job {
             return Ok(j);
         }
         if triage {
+            return Ok(j);
+        }
+        if deputy {
+            crate::deputy::check(&j)?;
             return Ok(j);
         }
         if reviewer || control {
@@ -421,11 +436,17 @@ impl Job {
     /// Whether a control seat's turn brings the owner's words (hgl-ai#3867). It has no
     /// checkout. A worker gets them in its task's tree, as any other note.
     pub fn owners_words(&self) -> bool {
-        matches!(self.role.as_str(), "architect" | "designer" | "controller")
-            && self.items().iter().any(|i| {
-                let kind = &i.note["env"]["kind"];
-                kind == "note.answer" || kind == "note.said"
-            })
+        matches!(
+            self.role.as_str(),
+            "architect" | "designer" | "controller" | crate::deputy::ROLE
+        ) && self.items().iter().any(|i| {
+            let kind = &i.note["env"]["kind"];
+            kind == "note.answer" || kind == "note.said"
+        })
+    }
+    /// Whether the deputy runs the turn, which answers the owner in one thread.
+    pub fn deputy(&self) -> bool {
+        self.role == crate::deputy::ROLE
     }
     /// Whether the architect runs the turn, for one `note.distil`.
     pub fn has_lines(&self) -> bool {
