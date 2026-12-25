@@ -338,6 +338,41 @@ fn a_moved_conflict_with_long_markers_is_refused_beside_a_quote() {
     assert_eq!((f.head(), f.merges()), (before, 0));
 }
 
+/// hgl-ai#4997: Git adds one to the size where both sides renamed the file, and here a filter
+/// hides the markers in the checkout.
+#[test]
+fn a_moved_conflict_of_a_file_that_both_sides_renamed_is_refused() {
+    let f = Fixture::new();
+    for (name, tr) in [("smudge", "tr '<>' '()'"), ("clean", "tr '()' '<>'")] {
+        f.at(&["config", &format!("filter.signs.{name}"), tr]);
+    }
+    let attributes = "*.txt filter=signs conflict-marker-size=8\n\
+        both.txt conflict-marker-size=7\nmoved.txt conflict-marker-size=7\n";
+    let text = |side: &str| format!("1\n2\n3\n4\n5\n{side}\n6\n7\n8\n9\n10\n");
+    f.shared(&[(".gitattributes", attributes), ("both.txt", &text("base"))]);
+    f.at(&["mv", "both.txt", "left.txt"]);
+    f.commit_files(&[("left.txt", &text("task"))]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    f.land(&[("more", "more\n")]);
+    let other = f.root.join("other");
+    f.git.run(&other, ["mv", "both.txt", "right.txt"]).unwrap();
+    f.land(&[("right.txt", &text("main"))]);
+    let before = f.head();
+    f.model(&format!(
+        "cp left.txt ../../../seen; mv left.txt moved.txt; rm right.txt; {READY}"
+    ));
+    let r = f.turn(&findings());
+    let seen = fs::read_to_string(f.root.join("seen")).unwrap();
+    assert!(seen.contains("\n(((((((( HEAD:left.txt\n"), "{seen}");
+    let refusal = r["round_end"]["refusal"].as_str().unwrap();
+    assert!(
+        refusal.contains("unresolved conflict: moved.txt:6"),
+        "{refusal}"
+    );
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    assert_eq!((f.head(), f.merges()), (before, 0));
+}
+
 #[test]
 fn a_failed_run_leaves_no_half_merge() {
     let f = Fixture::new();

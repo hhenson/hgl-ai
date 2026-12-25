@@ -1,6 +1,7 @@
 //! A thin runner over the `git` command line (docs/design.md §1: no git library).
 
 use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -110,6 +111,47 @@ impl Git {
         if let Some(script) = &self.script {
             return Ok(script.next(&args));
         }
+        self.when_free(|| self.command(cwd, &args, env).output())
+    }
+
+    /// Give what a command prints to `read` as it comes: it can be more than the memory
+    /// holds. An error where the command fails, whatever `read` made of it.
+    pub(crate) fn read_env<T>(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        env: &[(&str, &OsStr)],
+        read: impl FnOnce(&mut dyn BufRead) -> std::io::Result<T>,
+    ) -> Result<T> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            let out = script.next(args).stdout;
+            return read(&mut out.as_slice()).map_err(|e| TreeError::io(&self.program, e));
+        }
+        let mut child = self.when_free(|| {
+            self.command(cwd, args, env)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })?;
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped above"));
+        let value = read(&mut stdout);
+        // Closed before the wait: a command that still prints ends.
+        drop(stdout);
+        let out = child
+            .wait_with_output()
+            .map_err(|e| TreeError::io(&self.program, e))?;
+        let value = value.map_err(|e| TreeError::io(&self.program, e))?;
+        if out.status.success() {
+            Ok(value)
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(failed(args, out.status.code(), &stderr))
+        }
+    }
+
+    /// Start a command, again where its program was busy.
+    fn when_free<T>(&self, start: impl Fn() -> std::io::Result<T>) -> Result<T> {
         // A program exec'd while it is open for writing fails with ETXTBSY before it
         // runs (hgl-ai#1083: on a busy build host a just-written test `git` wrapper is
         // opened for writing again by another process between its write and its first
@@ -117,7 +159,7 @@ impl Git {
         // busy fails as before. No sleep: the failed spawn and a yield are the pacing.
         let mut tries = 0;
         loop {
-            match self.command(cwd, &args, env).output() {
+            match start() {
                 Ok(out) => return Ok(out),
                 Err(e)
                     if e.kind() == std::io::ErrorKind::ExecutableFileBusy
@@ -426,6 +468,21 @@ impl TreeGit {
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
         self.git.run_env(cwd, args, &vars)
+    }
+
+    /// [`Git::read_env`] in the checkout at `cwd`.
+    pub(crate) fn read<T>(
+        &self,
+        cwd: &Path,
+        args: &[String],
+        read: impl FnOnce(&mut dyn BufRead) -> std::io::Result<T>,
+    ) -> Result<T> {
+        let (args, vars) = self.args_env(cwd, args, &[])?;
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        self.git.read_env(cwd, &args, &vars, read)
     }
 
     pub(crate) fn run_bytes_env<I, S>(

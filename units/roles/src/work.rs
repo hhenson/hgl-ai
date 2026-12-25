@@ -1921,9 +1921,9 @@ impl Trees {
         })
     }
 
-    /// The sizes of the markers that the merge of `base` just wrote in the work tree, which
-    /// `tree` holds. Where a file shows none, Git wrote none if the file is still a side's own.
-    /// Else a filter changed them, and the size is the one of the path.
+    /// The sizes of the markers that the merge of `base` just wrote, from the files with
+    /// conflicts in `tree`, the work tree as it would be committed: no filter or encoding of
+    /// the work tree hides a marker there.
     fn written_sizes(
         &self,
         src: &Path,
@@ -1935,46 +1935,25 @@ impl Trees {
             bases: vec![],
             sizes: None,
         };
-        let out = self
-            .git
-            .run_bytes_env(src, args(&["ls-files", "-u", "-z"]), &[])?;
-        // `<mode> <object> <stage>\t<path>`
-        let mut sides = BTreeMap::<&[u8], Vec<&[u8]>>::new();
-        for entry in crate::nul_paths(&out) {
-            if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
-                let object = entry[..tab].split(|b| *b == b' ').nth(1);
-                sides.entry(&entry[tab + 1..]).or_default().extend(object);
-            }
-        }
         let mut sizes = std::collections::BTreeSet::new();
-        let mut filtered: Vec<&[u8]> = vec![];
-        for (path, objects) in &sides {
-            let file = src.join(os_path(path));
-            if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
-                continue;
-            }
-            let read =
-                std::fs::File::open(&file).and_then(|f| labels.written(std::io::BufReader::new(f)));
-            if let Ok(found) = read
-                && !found.is_empty()
-            {
-                sizes.extend(found);
-                continue;
-            }
+        for paths in self.unmerged(src)?.chunks(200) {
             let mut list: Vec<std::ffi::OsString> =
                 args(&["--literal-pathspecs", "ls-tree", "-z", tree, "--"])
                     .into_iter()
                     .map(Into::into)
                     .collect();
-            list.push(os_path(path).into_os_string());
-            // `<mode> <type> <object>\t<path>`
+            list.extend(paths.iter().map(|p| os_path(p).into_os_string()));
             let listed = self.git.run_bytes_env(src, list, &[])?;
-            let object = listed.split(|b| b" \t".contains(b)).nth(2);
-            if !object.is_some_and(|object| objects.contains(&object)) {
-                filtered.push(path);
+            // `<mode> <type> <object>\t<path>`. A file that the merge removed is not there.
+            for entry in crate::nul_paths(&listed) {
+                let entry = String::from_utf8_lossy(entry);
+                let mut meta = entry.split([' ', '\t']).skip(1);
+                if let (Some("blob"), Some(object)) = (meta.next(), meta.next()) {
+                    let blob = args(&["cat-file", "blob", object]);
+                    sizes.extend(self.git.read(src, &blob, |text| labels.written(text))?);
+                }
             }
         }
-        sizes.extend(self.marker_sizes(src, &filtered, &[])?.into_values());
         Ok(sizes)
     }
 
@@ -3148,8 +3127,7 @@ struct Labels {
 
 impl Labels {
     /// The sizes in `text` of the conflicts: of a line that opens one and a later line that
-    /// closes it. The text is not held, and a marker can have any length. The bytes that
-    /// UTF-16 and UTF-32 add to plain letters are passed over.
+    /// closes it. The text is not held, and a marker can have any length.
     fn written(
         &self,
         text: impl std::io::BufRead,
@@ -3166,9 +3144,6 @@ impl Labels {
         // The last line can lack its end.
         for byte in text.bytes().chain([Ok(b'\n')]) {
             let byte = byte?;
-            if [0, 0xfe, 0xff].contains(&byte) {
-                continue;
-            }
             if byte == b'\n' {
                 if let (Some(c), Some(label)) = (sign, label.take())
                     && self.names(char::from(c), &String::from_utf8_lossy(&label))

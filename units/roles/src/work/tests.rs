@@ -972,11 +972,6 @@ fn the_sizes_of_a_merge_are_those_of_its_whole_conflicts() {
         // A quote of the merged commit closes nothing, and the last line needs no end.
         let quoted = format!("> {main}\n{}\r\nx\n{}", open(n), end(n));
         assert_eq!(sizes(quoted.as_bytes()), BTreeSet::from([n]));
-        let wide: Vec<u8> = quoted.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_eq!(
-            sizes(&[&[0xff, 0xfe][..], &wide].concat()),
-            BTreeSet::from([n])
-        );
     }
     let path = "name ".repeat(1000);
     let two = [
@@ -1020,7 +1015,7 @@ fn a_merge_journals_the_sizes_of_its_markers() {
             "c.txt -merge conflict-marker-size=1\n",
             Some(BTreeSet::new()),
         ),
-        // The file has the markers in another form.
+        // The work tree has the markers in another form.
         (
             "c.txt filter=signs conflict-marker-size=10\n",
             Some(BTreeSet::from([10])),
