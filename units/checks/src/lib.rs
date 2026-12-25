@@ -269,7 +269,11 @@ mod tests {
         let grouped_json = call(&stub, &["checks", "health", "--json"], "");
         assert_eq!(grouped_json, direct_json);
         assert_eq!(direct_json.0, EXIT_FAIL);
-        assert!(direct_json.2.contains("a check failed"), "{}", direct_json.2);
+        assert!(
+            direct_json.2.contains("a check failed"),
+            "{}",
+            direct_json.2
+        );
         let parsed: Value = serde_json::from_str(&direct_json.1).unwrap();
         assert_health_v1(&parsed);
         assert_eq!(parsed["checks"][0]["level"], "fail");
@@ -283,7 +287,11 @@ mod tests {
         assert_eq!(direct_text.0, EXIT_FAIL);
         assert!(direct_text.1.contains("FAIL git:"), "{}", direct_text.1);
         assert!(direct_text.1.contains("; fix: "), "{}", direct_text.1);
-        assert!(direct_text.1.contains("ok   one-area:"), "{}", direct_text.1);
+        assert!(
+            direct_text.1.contains("ok   one-area:"),
+            "{}",
+            direct_text.1
+        );
         assert!(direct_text.1.contains("ok   schemas:"), "{}", direct_text.1);
     }
 
