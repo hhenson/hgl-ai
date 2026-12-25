@@ -31,7 +31,7 @@ pub mod units;
 
 use anyhow::bail;
 use hgl_ai_kit::{
-    command::{Command, Ctx, Done},
+    command::{Command, Ctx, Done, run_parsed},
     way::Check,
 };
 
@@ -43,6 +43,34 @@ const USAGE: &str = concat!(
     "       hgl-ai checks layers [--root DIR] FILE...\n",
     "       hgl-ai checks health [--json]",
 );
+
+/// Run `cmd` through `health` argument pre-validation and the kit's dispatcher.
+pub fn dispatch(
+    cmd: &dyn Command,
+    args: &[String],
+    parse: impl FnOnce(&[String], &mut dyn std::io::Read) -> anyhow::Result<Ctx>,
+    stdin: &mut dyn std::io::Read,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    let parsed = health::precheck(args).and_then(|()| parse(args, stdin));
+    run_parsed(cmd, args, parsed, stdin, out, err)
+}
+
+impl Checks {
+    fn run_with(cmd: &dyn Command, ctx: &Ctx) -> anyhow::Result<Done> {
+        match options::command_args(ctx).first().map(String::as_str) {
+            Some("change") => change::run(ctx),
+            Some("contracts") => contracts::run(ctx),
+            Some("units") => units::run(ctx),
+            Some("literals") => literals::run(ctx),
+            Some("layers") => layers::run(ctx),
+            Some("health") => health::run(cmd, ctx),
+            Some(other) => bail!("unknown command {other}; {USAGE}"),
+            None => bail!("{USAGE}"),
+        }
+    }
+}
 
 impl Command for Checks {
     fn unit(&self) -> &str {
@@ -58,32 +86,41 @@ impl Command for Checks {
     }
 
     fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
-        match options::command_args(ctx).first().map(String::as_str) {
-            Some("change") => change::run(ctx),
-            Some("contracts") => contracts::run(ctx),
-            Some("units") => units::run(ctx),
-            Some("literals") => literals::run(ctx),
-            Some("layers") => layers::run(ctx),
-            Some("health") => health::run(self, ctx),
-            Some(other) => bail!("unknown command {other}; {USAGE}"),
-            None => bail!("{USAGE}"),
-        }
+        Self::run_with(self, ctx)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::ffi::OsString;
     use std::io;
 
     use super::*;
     use hgl_ai_kit::command::{
         EXIT_FAIL, EXIT_NOT_READY, EXIT_OK, EXIT_USAGE, WithValue, exit_code_for, parse,
-        run as exec,
     };
     use hgl_ai_kit::testing::player::Contracts;
     use serde_json::{Value, json};
+
+    /// `Checks` with an injected `git` probe outcome so unit tests spawn no processes.
+    struct StubChecks(fn() -> Result<String, String>);
+
+    impl Command for StubChecks {
+        fn unit(&self) -> &str {
+            "checks"
+        }
+
+        fn version(&self) -> &str {
+            env!("CARGO_PKG_VERSION")
+        }
+
+        fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
+            health::checks_with_git((self.0)())
+        }
+
+        fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
+            Checks::run_with(self, ctx)
+        }
+    }
 
     fn ctx(args: &[&str]) -> Ctx {
         Ctx {
@@ -100,11 +137,11 @@ mod tests {
         }
     }
 
-    fn call(args: &[&str], stdin: &str) -> (i32, String, String) {
+    fn call(cmd: &dyn Command, args: &[&str], stdin: &str) -> (i32, String, String) {
         let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-        let mut input = stdin.as_bytes();
+        let mut r = stdin.as_bytes();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = exec(&Checks, &args, &mut input, &mut out, &mut err);
+        let code = dispatch(cmd, &args, parse, &mut r, &mut out, &mut err);
         let stdout = String::from_utf8(out).unwrap();
         let stderr = String::from_utf8(err).unwrap();
         (code, stdout, stderr)
@@ -122,17 +159,6 @@ mod tests {
         }
         let names: Vec<&str> = checks.iter().map(name).collect();
         assert_eq!(names, ["git", "one-area", "schemas"]);
-    }
-
-    fn health_outcome(result: anyhow::Result<Done>) -> (i32, Value, String) {
-        match result {
-            Ok(done) => (EXIT_OK, done.value, done.text),
-            Err(err) => {
-                let code = exit_code_for(&err);
-                let with = err.downcast_ref::<WithValue>().unwrap();
-                (code, with.value.clone(), with.text.clone())
-            }
-        }
     }
 
     #[test]
@@ -203,68 +229,62 @@ mod tests {
 
     #[test]
     fn health_matches_with_or_without_leading_checks_group_and_validates_schema() {
-        let direct_run = health_outcome(Checks.run(&ctx(&["health"])));
-        let grouped_run = health_outcome(Checks.run(&ctx(&["checks", "health"])));
+        let stub = StubChecks(|| Ok("git version 2.47.0".into()));
+        let direct_run = stub.run(&ctx(&["health"])).unwrap();
+        let grouped_run = stub.run(&ctx(&["checks", "health"])).unwrap();
         assert_eq!(grouped_run, direct_run);
 
-        let (code, value, text) = direct_run;
-        assert_health_v1(&value);
-        let checks = value["checks"].as_array().unwrap();
+        assert_health_v1(&direct_run.value);
+        let checks = direct_run.value["checks"].as_array().unwrap();
+        assert_eq!(checks[0]["level"], "ok");
         assert_eq!(checks[1]["level"], "ok");
         assert_eq!(checks[2]["level"], "ok");
-        if code == EXIT_OK {
-            assert_eq!(checks[0]["level"], "ok");
-        } else {
-            assert_eq!(code, EXIT_FAIL);
-            assert_eq!(checks[0]["level"], "fail");
-            assert!(checks[0]["fix"].is_string());
-        }
         let header = format!("checks {}\n", env!("CARGO_PKG_VERSION"));
-        assert!(text.starts_with(&header), "{text}");
-        assert!(text.contains("ok   one-area:"), "{text}");
-        assert!(text.contains("ok   schemas:"), "{text}");
+        assert!(direct_run.text.starts_with(&header), "{}", direct_run.text);
+        assert!(direct_run.text.contains("ok   git: git version 2.47.0"));
+        assert!(direct_run.text.contains("ok   one-area:"));
+        assert!(direct_run.text.contains("ok   schemas:"));
 
         // Kit dispatch for `health` and `Checks::run` for `checks health` agree byte-for-byte.
-        let direct_json = call(&["health", "--json"], "");
-        let grouped_json = call(&["checks", "health", "--json"], "");
+        let direct_json = call(&stub, &["health", "--json"], "");
+        let grouped_json = call(&stub, &["checks", "health", "--json"], "");
         assert_eq!(grouped_json, direct_json);
+        assert_eq!(direct_json.0, EXIT_OK);
+        assert!(direct_json.2.is_empty(), "{}", direct_json.2);
         let parsed: Value = serde_json::from_str(&direct_json.1).unwrap();
         assert_health_v1(&parsed);
 
-        let direct_text = call(&["health"], "");
-        let grouped_text = call(&["checks", "health"], "");
+        let direct_text = call(&stub, &["health"], "");
+        let grouped_text = call(&stub, &["checks", "health"], "");
         assert_eq!(grouped_text, direct_text);
-        assert_eq!(direct_text.1, format!("{text}\n"));
+        assert_eq!(direct_text.0, EXIT_OK);
+        assert_eq!(direct_text.1, format!("{}\n", direct_run.text));
+        assert!(direct_text.2.is_empty(), "{}", direct_text.2);
     }
 
     #[test]
-    fn health_reports_git_failure_when_git_is_missing_from_path() {
-        let empty_dir = tempfile::tempdir().unwrap();
-        let path_val = empty_dir.path().as_os_str().to_owned();
-        let env = BTreeMap::from([(OsString::from("PATH"), path_val)]);
-        let mut missing = ctx(&["checks", "health"]);
-        missing.env = env.clone();
-        let err = Checks.run(&missing).unwrap_err();
-        assert_eq!(exit_code_for(&err), EXIT_FAIL);
-        let with = err.downcast_ref::<WithValue>().unwrap();
-        assert_health_v1(&with.value);
-        assert_eq!(with.value["checks"][0]["level"], "fail");
-        assert!(with.value["checks"][0]["fix"].is_string());
-        assert_eq!(with.value["checks"][1]["level"], "ok");
-        assert_eq!(with.value["checks"][2]["level"], "ok");
-        assert!(with.text.contains("FAIL git:"), "{}", with.text);
-        assert!(with.text.contains("; fix: "), "{}", with.text);
+    fn health_reports_git_failure_identically_in_both_forms() {
+        let stub = StubChecks(|| Err("cannot run git: not found".into()));
+        let direct_json = call(&stub, &["health", "--json"], "");
+        let grouped_json = call(&stub, &["checks", "health", "--json"], "");
+        assert_eq!(grouped_json, direct_json);
+        assert_eq!(direct_json.0, EXIT_FAIL);
+        assert!(direct_json.2.contains("a check failed"), "{}", direct_json.2);
+        let parsed: Value = serde_json::from_str(&direct_json.1).unwrap();
+        assert_health_v1(&parsed);
+        assert_eq!(parsed["checks"][0]["level"], "fail");
+        assert!(parsed["checks"][0]["fix"].is_string());
+        assert_eq!(parsed["checks"][1]["level"], "ok");
+        assert_eq!(parsed["checks"][2]["level"], "ok");
 
-        // `Command::checks` receives the same `Ctx` and reports the same checks.
-        let direct = Ctx {
-            args: vec!["health".into()],
-            env,
-            ..Ctx::default()
-        };
-        let rendered = health::render(&Checks, &Checks.checks(&direct)).unwrap_err();
-        let direct_with = rendered.downcast_ref::<WithValue>().unwrap();
-        assert_eq!(direct_with.value, with.value);
-        assert_eq!(direct_with.text, with.text);
+        let direct_text = call(&stub, &["health"], "");
+        let grouped_text = call(&stub, &["checks", "health"], "");
+        assert_eq!(grouped_text, direct_text);
+        assert_eq!(direct_text.0, EXIT_FAIL);
+        assert!(direct_text.1.contains("FAIL git:"), "{}", direct_text.1);
+        assert!(direct_text.1.contains("; fix: "), "{}", direct_text.1);
+        assert!(direct_text.1.contains("ok   one-area:"), "{}", direct_text.1);
+        assert!(direct_text.1.contains("ok   schemas:"), "{}", direct_text.1);
     }
 
     #[test]
@@ -327,14 +347,21 @@ mod tests {
         for args in [
             &["health", "extra"][..],
             &["checks", "health", "extra"][..],
+            &["health", "--root", "dir"][..],
             &["checks", "health", "--root", "dir"][..],
             &["checks", "health", "--base", "main"][..],
             &["health", "--unknown"][..],
+            &["health", "--json=true"][..],
+            &["checks", "health", "--json=true"][..],
         ] {
             let err = Checks.run(&ctx(args)).unwrap_err();
             assert_eq!(exit_code_for(&err), EXIT_USAGE, "{args:?}: {err:#}");
             let msg = err.to_string();
             assert!(msg.contains("usage: hgl-ai checks health"), "{msg}");
+
+            let (code, out, err) = call(&Checks, args, "");
+            assert_eq!((code, out.as_str()), (EXIT_USAGE, ""), "{args:?}");
+            assert!(err.contains("usage: hgl-ai checks health"), "{err}");
         }
 
         for args in [&["health"][..], &["checks", "health"][..]] {
@@ -344,15 +371,24 @@ mod tests {
             assert!(msg.contains("takes no --request"), "{msg}");
         }
 
-        let (code, out, err) = call(&["checks", "health", "extra"], "");
-        assert_eq!(code, EXIT_USAGE);
-        assert!(out.is_empty(), "{out}");
-        assert!(err.contains("usage: hgl-ai checks health"), "{err}");
+        for (args, stdin) in [
+            (&["health", "--request", "-"][..], "{}"),
+            (&["health", "--request", "-"], "{"),
+            (&["checks", "health", "--request", "-"], "{}"),
+            (&["checks", "health", "--request", "-"], "{"),
+            (&["health", "--request=-", "--json"], "{"),
+            (&["checks", "health", "--request", "missing.json"], ""),
+            (&["--request", "missing.json", "health"], ""),
+            (&["health", "--request"], ""),
+        ] {
+            let (code, out, err) = call(&Checks, args, stdin);
+            assert_eq!((code, out.as_str()), (EXIT_USAGE, ""), "{args:?}");
+            assert!(err.contains("takes no --request"), "{err}");
+        }
 
-        let (code, out, err) = call(&["checks", "health", "--request", "-"], "{}");
-        assert_eq!(code, EXIT_USAGE);
-        assert!(out.is_empty(), "{out}");
-        assert!(err.contains("takes no --request"), "{err}");
+        let (code, out, err) = call(&Checks, &["checks", "health", "--host-file"], "");
+        assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
+        assert!(err.contains("--host-file needs a file"), "{err}");
 
         let raw = ["checks".into(), "health".into()];
         let parsed = parse(&raw, &mut io::empty()).unwrap();

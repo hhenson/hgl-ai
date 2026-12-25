@@ -175,12 +175,59 @@ pub(crate) fn evaluate(
         .collect()
 }
 
-/// Collect live health checks for the `checks` unit.
-pub fn checks(ctx: &Ctx) -> Vec<Check> {
-    let git = probe_git(ctx);
+/// Collect health checks using a supplied `git` probe outcome.
+pub(crate) fn checks_with_git(git: Result<String, String>) -> Vec<Check> {
     let one_area = parse_one_area(ONE_AREA_TSV);
     let schemas = probe_schemas(PROTOCOL_TSV);
     evaluate(git, one_area, schemas)
+}
+
+/// Collect live health checks for the `checks` unit.
+pub fn checks(ctx: &Ctx) -> Vec<Check> {
+    checks_with_git(probe_git(ctx))
+}
+
+/// Pre-validate raw CLI arguments for `health` before `kit::command::parse` opens
+/// `--request` or `run_parsed` intercepts bare `health`.
+pub fn precheck(args: &[String]) -> anyhow::Result<()> {
+    let mut saw_request = false;
+    let mut words: Vec<&str> = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--json" if inline.is_none() => {}
+            "--host-file" => {
+                if inline.is_none() {
+                    it.next();
+                }
+            }
+            "--request" => {
+                saw_request = true;
+                if inline.is_none() {
+                    it.next();
+                }
+            }
+            _ => words.push(arg.as_str()),
+        }
+    }
+    let rest = match words.as_slice() {
+        ["checks", tail @ ..] => tail,
+        other => other,
+    };
+    if let ["health", extra @ ..] = rest {
+        if saw_request {
+            let msg = format!("health takes no --request; {HEALTH_USAGE}");
+            return Err(Usage(msg).into());
+        }
+        if let Some(arg) = extra.first() {
+            let msg = format!("unexpected argument {arg:?}; {HEALTH_USAGE}");
+            return Err(Usage(msg).into());
+        }
+    }
+    Ok(())
 }
 
 /// Render `checks` into a `Done` or `WithValue` matching `hgl_ai_kit::command`'s `health`.
