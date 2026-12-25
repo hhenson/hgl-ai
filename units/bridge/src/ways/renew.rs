@@ -652,6 +652,9 @@ impl<'a> Draw<'a> {
                 turn[key] = value.clone();
             }
         }
+        if let Some(about) = completion::turn_about(began, &start["task"]) {
+            turn["about"] = json!(about);
+        }
         let Some(note) = notes.first().and_then(Value::as_str) else {
             return Ok(turn);
         };
@@ -1160,7 +1163,10 @@ impl Ways {
             for end in list(&doc.value, "turns") {
                 if end["published"] == false {
                     let id = end["id"].as_str().context("no end id")?;
-                    self.bus.publish_once(TURN, 3, id, &end["body"]).await?;
+                    let about = completion::stored_about(end)?;
+                    self.bus
+                        .publish_about(TURN, 3, id, &end["body"], about.as_ref())
+                        .await?;
                 }
             }
         }
@@ -2011,5 +2017,66 @@ mod tests {
         assert_eq!(ends.len(), 1);
         assert_eq!(ends[0].env.id, "end-desk");
         assert_eq!(ends[0].env.v, 3);
+    }
+
+    /// A renewed turn keeps the `about` of its published start, and a pending control end keeps
+    /// its own `about`, so re-publishing matches the retained start and stamps the end.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewed_turn_keeps_the_about_of_its_start_and_end() {
+        let with_pr = About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(44),
+            ..Default::default()
+        };
+        let task_only = About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            ..Default::default()
+        };
+
+        // Worker: start on hub carries `about`; publishing the end also checks the start's `about`.
+        let r = R::new();
+        let start = Draft::new(TURN, began(T2))
+            .v(3)
+            .id(T2)
+            .about(with_pr.clone());
+        r.ways.bus.hub.publish(start).await.unwrap();
+        let mut raw = bad();
+        raw["asks"] = json!([]);
+        raw["turn"] = json!({ "id": T2 });
+        let doc = r.renews(raw).await;
+        assert_eq!(doc["turns"][0]["about"], json!(with_pr));
+        let ends = r.ends(T2);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].env.about.as_ref(), Some(&with_pr));
+
+        // Control seat: both a pending kept end and a damaged turn preserve their `about`.
+        let r = R::new();
+        let desk = Seat::from_key("control.desk").unwrap();
+        let start = Draft::new(TURN, of_desk(began(T2), &desk, "designer"))
+            .v(3)
+            .id(T2)
+            .about(task_only.clone());
+        r.ways.bus.hub.publish(start).await.unwrap();
+        let kept = json!({"id":"end-desk","body":of_desk(ended(T1), &desk, "designer"),
+            "about":with_pr,"model_ran":true,"published":false});
+        let raw = json!({"seat":desk,"serving":"one","turns":[kept],"turn":{"id":T2}});
+        let key = "doc.bridge.seat.control.desk";
+        let at = r.ways.bus.hub.doc_create(key, raw).await.unwrap();
+        let body = json!({"way":SEAT_RENEW,"reason":"it stands still",
+            "item":{"id":"control.desk","at":at.0,"host":"one"}});
+        let ov: Override = serde_json::from_value(body.clone()).unwrap();
+        let draft = Draft::new("req.bridge.override", body).v(2).id("r1");
+        let (env, body) = draft.stamp("operator", &kit::ScriptedClock::at_epoch());
+        let place = kit::Place::new("requests", 1);
+        let outcome = r.ways.go(&Message { env, body, place }, &ov).await;
+        assert!(matches!(outcome, Some(WayOutcome::Done(_))), "{outcome:?}");
+        let kept_ends = r.ends(T1);
+        assert_eq!(kept_ends.len(), 1);
+        assert_eq!(kept_ends[0].env.about.as_ref(), Some(&with_pr));
+        let cut_ends = r.ends(T2);
+        assert_eq!(cut_ends.len(), 1);
+        assert_eq!(cut_ends[0].env.about.as_ref(), Some(&task_only));
     }
 }
