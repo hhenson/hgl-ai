@@ -49,7 +49,7 @@ struct V2 {
     runners: Vec<Unit>,
     /// What lands in this repository alone or repairs its protection by a schedule.
     stopped: Vec<Unit>,
-    /// Programs that land without a lease.
+    /// Programs that land without a lease. Each stays where it is, with no right to it.
     scripts: Vec<PathBuf>,
     #[serde(default)]
     statuses: Vec<String>,
@@ -76,6 +76,8 @@ struct Unit {
     unit: String,
     /// The login whose own manager has it. Absent: the system's.
     user: Option<String>,
+    /// What a timer starts, where its manager does not say it, as for a masked one.
+    starts: Option<String>,
 }
 
 /// What a manager says of a unit.
@@ -157,14 +159,26 @@ impl File {
                 .any(|k| both.iter().any(|n| access::same(k, n))),
             "keep names a lander"
         );
-        let side = |principal: &str, statuses: &[String], writer: &str| Side {
-            principal: principal.into(),
-            statuses: statuses.to_vec(),
-            status_writer: writer.into(),
-        };
+        let side =
+            |principal: &str, statuses: &[String], writer: &str, head: &Option<String>| Side {
+                principal: principal.into(),
+                statuses: statuses.to_vec(),
+                status_writer: writer.into(),
+                status_head: head.clone(),
+            };
         Ok(Rules {
-            v2: side(both[0], &self.v2.statuses, &self.v2.status_writer),
-            v3: side(both[1], &self.v3.statuses, &self.v3.status_writer),
+            v2: side(
+                both[0],
+                &self.v2.statuses,
+                &self.v2.status_writer,
+                &self.v2.status_head,
+            ),
+            v3: side(
+                both[1],
+                &self.v3.statuses,
+                &self.v3.status_writer,
+                &self.v3.status_head,
+            ),
             keep: self.keep.clone(),
         })
     }
@@ -177,18 +191,37 @@ fn is_commit(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Whether v2's settings have `repo`, `owner/name`, on the forge at `api`.
-fn same_forge(settings: &toml::Table, repo: &str, api: &str) -> bool {
+/// Whether a Git address is that of `repo` on the forge that has one of these addresses.
+fn on_forge(url: &str, bases: &[String], repo: &str) -> bool {
+    let plain = |s: &str| s.trim_end_matches('/').to_lowercase();
+    let url = plain(url);
+    let url = url.strip_suffix(".git").unwrap_or(&url);
+    bases
+        .iter()
+        .any(|base| *url == format!("{}/{}", plain(base), repo.to_lowercase()))
+}
+
+/// Whether v2's settings have `repo`, `owner/name`, on the forge at `api`: by the profile and
+/// the owner that they give this repository, as v2 resolves them, and by where it pushes.
+fn same_forge(settings: &toml::Table, repo: &str, api: &str, bases: &[String]) -> bool {
     let Some((owner, name)) = repo.split_once('/') else {
         return false;
     };
     let forge = settings.get("forge");
-    let own = forge.and_then(|f| f.get("repos")?.get(name)?.get("profile"));
-    let id = own.or_else(|| forge.and_then(|f| f.get("default_profile")));
+    let own = forge.and_then(|f| f.get("repos")?.get(name));
+    let id = own.and_then(|o| o.get("profile"));
+    let id = id.or_else(|| forge.and_then(|f| f.get("default_profile")));
     let profile = id.and_then(|id| forge?.get("profiles")?.get(id.as_str()?));
     let word = |key: &str| profile.and_then(|p| p.get(key)?.as_str());
-    word("owner").is_some_and(|o| access::same(o, owner))
+    let is = own.and_then(|o| o.get("owner")?.as_str());
+    let Some(is) = is.or_else(|| word("owner")) else {
+        return false;
+    };
+    let url = word("clone_url").unwrap_or_default();
+    let url = url.replace("{owner}", is).replace("{repo}", name);
+    access::same(is, owner)
         && word("api_base").is_some_and(|a| a.trim_end_matches('/') == api.trim_end_matches('/'))
+        && on_forge(&url, bases, repo)
 }
 
 /// The record's file in [STATE]. No name on the forge has a `~`.
@@ -279,16 +312,20 @@ impl Owner<'_> {
         );
         let api = plan.word("forge", &["api_base"])?;
         let lander_url = plan.word("lander", &["forge", "url"])?;
-        let place = lander_url.replace("{repo}", name).to_lowercase();
-        ensure!(
-            place
-                .trim_end_matches(".git")
-                .ends_with(&format!("/{}", repo.to_lowercase())),
-            "v3's lander does not land in {repo}: its address is {lander_url}"
-        );
         let installed =
             Path::new(LIBEXEC).join(format!("receiver-{}", &plan.receiver.sha256[..12]));
         let forge = self.forge(plan, hub.url(), installed, [false; 3], true)?;
+        ensure!(
+            forge.access.main == "main",
+            "receiver.settings.main is {}, and both landers move main alone",
+            forge.access.main
+        );
+        let mut bases = vec![access::site(api)?.to_owned()];
+        bases.extend(crate::forge::root_url(&self.settings(&forge)?.0)?);
+        ensure!(
+            on_forge(&lander_url.replace("{repo}", name), &bases, repo),
+            "v3's lander does not land in {repo} of this forge: its address is {lander_url}"
+        );
         let guard = receiver::Request {
             repositories: vec![repo.into()],
             ..forge.request.clone()
@@ -299,11 +336,17 @@ impl Owner<'_> {
             repo: repo.into(),
             main: forge.access.main.clone(),
             landers: vec![file.v2.principal.clone(), plan.receiver.lander.clone()],
-            status_head: match to {
-                Some(Holder::V2) => file.v2.status_head.clone(),
-                Some(Holder::V3) => file.v3.status_head.clone(),
-                _ => None,
-            },
+            // A look does not know yet whose window it is.
+            status_heads: match to {
+                Some(Holder::V2) => vec![&file.v2.status_head],
+                Some(Holder::V3) => vec![&file.v3.status_head],
+                Some(Holder::None) => vec![],
+                None => vec![&file.v2.status_head, &file.v3.status_head],
+            }
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect(),
             change: None,
         };
         let ask_forge = |step: Step, change: Option<Change>| -> Result<Vec<String>> {
@@ -340,7 +383,7 @@ impl Owner<'_> {
             self.go_on()?;
             // The stacks first: what they do after this shows in the forge's answer, and the
             // write is refused if that has changed by then.
-            let v2 = self.v2(&file.v2, repo, api, limit)?;
+            let v2 = self.v2(&file.v2, repo, (api, &bases), limit)?;
             let v3 = self.v3(&plan.policy, |policy| {
                 let ask = Ask {
                     repository: repo.into(),
@@ -358,17 +401,20 @@ impl Owner<'_> {
                 )
             });
             // As the forge's user, in the view of the files that its hooks have.
-            let unguarded = {
+            let guarded = {
                 let pid = forge.pid.borrow();
                 let git = self.as_user(&forge.user, Some(&pid), "/").arg(this);
                 let ask = serde_json::to_string(&guard)?;
                 let said = self.ask(git, &["window-guard"], ask, limit);
-                said.err().map(|e| format!("{e:#}"))
+                let said = said.and_then(|all| all.last().cloned().context("it says nothing"));
+                said.map_err(|e| format!("{e:#}"))
             };
+            let forge_run = self.invocation(&plan.receiver.service)?;
             let forge = seen(ask_forge(Step::Look, None)?)?;
             let look = Look {
                 forge: &forge,
-                unguarded: unguarded.as_deref(),
+                guard: guarded.as_deref().map_err(String::as_str),
+                forge_run: &forge_run,
                 v2: &v2,
                 v3: &v3,
                 reconciled,
@@ -408,6 +454,14 @@ impl Owner<'_> {
                     shown(&verdict.rights),
                     shown(&verdict.enabled)
                 );
+                // That v3 was seen with the right is kept, also from a look.
+                if record.owes && !before.owes {
+                    let kept = Record {
+                        owes: true,
+                        ..before
+                    };
+                    self.note(&record_name(repo), &serde_json::to_string_pretty(&kept)?)?;
+                }
                 if verdict.rights.is_empty() {
                     report!("DO: give the window to a stack with --to v2 or --to v3");
                 }
@@ -450,16 +504,24 @@ impl Owner<'_> {
                     let fields = rules.fields(who, &forge.rule);
                     let change = Change {
                         seen: forge,
-                        fields,
+                        fields: fields.clone(),
                     };
                     let written = ask_forge(Step::Write, Some(change)).and_then(seen);
-                    written.with_context(|| {
+                    let written = written.with_context(|| {
                         format!(
                             "the change of the rule of main in {repo} did not end well. Both \
                              stacks are stopped there and have to stay so. Run the same command \
                              again: it reads the rule first"
                         )
                     })?;
+                    // It had an answer, so nothing of it can come later.
+                    record.sent = None;
+                    self.note(&record_name(repo), &serde_json::to_string_pretty(&record)?)?;
+                    ensure!(
+                        crate::window::holds(&written.rule, &fields),
+                        "the forge did not take the change of the rule of main in {repo}. It is \
+                         as it was"
+                    );
                     match who {
                         Holder::None => report!("main of {repo}: neither stack may move it now"),
                         _ => report!("main of {repo}: {who} may move it now, and no other stack"),
@@ -473,8 +535,23 @@ impl Owner<'_> {
         )
     }
 
+    /// This start of a service. Whatever it was asked before it started is over.
+    fn invocation(&self, service: &str) -> Result<String> {
+        let show = Cmd::new("systemctl").args(["show", "-p", "InvocationID", "--", service]);
+        let shown = self.finish(show, "reading the forge's service")?;
+        let id = shown_field(&shown, "InvocationID");
+        ensure!(!id.is_empty(), "{service} does not say since when it runs");
+        Ok(id)
+    }
+
     /// What of v2 can still land in `repo`. Another repository that it serves is no matter.
-    fn v2(&self, v2: &V2, repo: &str, api: &str, limit: Duration) -> Result<Halt> {
+    fn v2(
+        &self,
+        v2: &V2,
+        repo: &str,
+        (api, bases): (&str, &[String]),
+        limit: Duration,
+    ) -> Result<Halt> {
         let name = repo.rsplit('/').next().unwrap_or_default();
         let api = v2.api_base.as_deref().unwrap_or(api);
         let mut halt = Halt::default();
@@ -492,7 +569,7 @@ impl Owner<'_> {
                 continue;
             };
             newest = newest.max(changed);
-            if !same_forge(&settings, repo, api) {
+            if !same_forge(&settings, repo, api, bases) {
                 halt.unknown.push(format!(
                     "v2: whether {shown} means {repo} at {api}. Its forge profile says otherwise"
                 ));
@@ -537,9 +614,7 @@ impl Owner<'_> {
         for unit in &v2.stopped {
             self.is_down(unit, &mut halt);
         }
-        for script in &v2.scripts {
-            self.drained(script, &mut halt)?;
-        }
+        self.drained(&v2.scripts, &mut halt)?;
         // It refuses while a mode is on, and its list of asks alone proves nothing.
         if !on {
             let home = self.home(&v2.user)?;
@@ -571,10 +646,18 @@ impl Owner<'_> {
                 state.file
             ));
         }
-        for started in state.triggers {
+        let mut starts = state.triggers;
+        starts.extend(unit.starts.clone());
+        if name.ends_with(".timer") && starts.is_empty() {
+            halt.unknown.push(format!(
+                "v2: what {name} starts, so whether a run of it goes on. Name it with starts"
+            ));
+        }
+        for started in starts {
             let started = Unit {
                 unit: started,
                 user: unit.user.clone(),
+                starts: None,
             };
             match self.unit(&started) {
                 Err(e) => halt
@@ -592,31 +675,69 @@ impl Owner<'_> {
         }
     }
 
-    /// A program that takes no lease: nobody can start it, and none runs, by whatever path.
-    fn drained(&self, script: &Path, halt: &mut Halt) -> Result<()> {
-        let shown = script.display();
-        match self.at(script).metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => halt
-                .unknown
-                .push(format!("v2: whether {shown} can be started: {e}")),
-            Ok(m) if m.mode() & 0o111 != 0 => halt.act.push(format!(
-                "v2: {shown} takes no lease. Make it not executable"
-            )),
-            Ok(_) => (),
-        }
-        let name = script.file_name().context("a script has no name")?;
-        let name = regex::escape(name.to_str().context("a path is not UTF-8")?);
-        let found = self.sys.run(&Cmd::new("pgrep").args(["-f", "--", &name]))?;
-        match found.code {
-            Some(1) => (),
-            Some(0) => {
-                halt.lands = true;
-                halt.act.push(format!(
-                    "v2: a process names {shown}. If it is a run of it, let it end"
-                ));
+    /// The programs that take no lease. Nobody but root can read or start one, and no process
+    /// has one open or names it. A shell keeps its script open while it runs it, by whatever
+    /// name it was started. So each has to be there, to be compared with what is open.
+    fn drained(&self, scripts: &[PathBuf], halt: &mut Halt) -> Result<()> {
+        let mut known = Vec::new();
+        for script in scripts {
+            let shown = script.display();
+            match self.at(script).metadata() {
+                Err(e) => halt.unknown.push(format!(
+                    "v2: whether a run of {shown} goes on ({e}). Leave it where it is, with no \
+                     right to it (chmod 0)"
+                )),
+                Ok(m) => {
+                    if m.mode() & 0o777 != 0 {
+                        halt.act.push(format!(
+                            "v2: {shown} takes no lease, and a shell needs only to read it. \
+                             Take every right to it away (chmod 0)"
+                        ));
+                    }
+                    let name = script.file_name().context("a script has no name")?;
+                    known.push((script, name.as_encoded_bytes(), (m.dev(), m.ino())));
+                }
             }
-            _ => halt.unknown.push(format!("v2: whether {shown} runs")),
+        }
+        if known.is_empty() {
+            return Ok(());
+        }
+        // One that has ended meanwhile is gone.
+        let gone = |e: &std::io::Error| {
+            e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+        };
+        let mut runs = BTreeSet::new();
+        for entry in fs::read_dir(self.at(Path::new("/proc")))? {
+            let entry = entry?;
+            let pid = entry.file_name();
+            if !pid.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+                continue;
+            }
+            let line = match fs::read(entry.path().join("cmdline")) {
+                Err(e) if gone(&e) => continue,
+                line => line.context("cannot see what runs on this host")?,
+            };
+            let fds = match fs::read_dir(entry.path().join("fd")) {
+                Err(e) if gone(&e) => continue,
+                fds => fds.context("cannot see what the processes have open")?,
+            };
+            // A file that was closed meanwhile is no error.
+            let open: Vec<_> = fds
+                .filter_map(|fd| fs::metadata(fd.ok()?.path()).ok())
+                .map(|m| (m.dev(), m.ino()))
+                .collect();
+            for (script, name, is) in &known {
+                let named = line.windows(name.len()).any(|w| w == *name);
+                if named || open.contains(is) {
+                    runs.insert(script.display().to_string());
+                }
+            }
+        }
+        for script in runs {
+            halt.lands = true;
+            halt.act.push(format!(
+                "v2: a process names {script} or has it open. Let it end"
+            ));
         }
         Ok(())
     }
@@ -723,7 +844,6 @@ mod tests {
         dir: OwnedDir,
         units: RefCell<BTreeMap<&'static str, &'static str>>,
         answer: Cell<&'static str>,
-        script: Cell<i32>,
         checked: Cell<u32>,
     }
 
@@ -740,15 +860,6 @@ mod tests {
                     );
                     Output::success(self.units.borrow()[unit])
                 }
-                "pgrep" if self.script.get() == 9 => Output {
-                    // A run by a relative path has the name alone.
-                    code: Some(i32::from(!line.ends_with(" land\\.sh"))),
-                    ..Output::default()
-                },
-                "pgrep" => Output {
-                    code: Some(self.script.get()),
-                    ..Output::default()
-                },
                 _ => {
                     assert!(line.starts_with("runuser -u v2 -- "), "{line}");
                     let ask = " v2 --config /v2.toml --json doctor --landing-released one";
@@ -762,7 +873,8 @@ mod tests {
 
     /// As v2's settings have a forge, for the owner `o`.
     const FORGE: &str = "[forge]\ndefault_profile = 'f'\n[forge.profiles.f]\nowner = 'O'\n\
-                         api_base = 'http://127.0.0.1:3/api/v1/'\n";
+                         api_base = 'http://127.0.0.1:3/api/v1/'\n\
+                         clone_url = 'http://127.0.0.1:3/{owner}/{repo}.git'\n";
     const OFF: &str = "[github]\nrepos = ['one', 'two']\n[github.gate.one]\ntrain = false\n\
                        [github.gate.two]\nlander_serves = true\n";
 
@@ -783,10 +895,16 @@ mod tests {
                 .into(),
             ),
             answer: Cell::new(GOOD),
-            script: Cell::new(1),
             checked: Cell::new(0),
         };
         fs::write(host.dir.path().join("v2.toml"), OFF.to_owned() + FORGE).unwrap();
+        // Its script is there, with no right to it, and one process runs.
+        let script = host.dir.path().join("land.sh");
+        fs::write(&script, "").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0)).unwrap();
+        fs::create_dir_all(host.dir.path().join("proc/7/fd")).unwrap();
+        fs::create_dir_all(host.dir.path().join("proc/sys")).unwrap();
+        fs::write(host.dir.path().join("proc/7/cmdline"), "sh\0other.sh\0").unwrap();
         host
     }
 
@@ -811,7 +929,10 @@ mod tests {
 
     fn halt(host: &Host) -> Halt {
         let limit = Duration::from_secs(9);
-        owner(host).v2(&v2(), "o/one", API, limit).unwrap()
+        let bases = ["http://127.0.0.1:3".to_owned()];
+        owner(host)
+            .v2(&v2(), "o/one", (API, &bases), limit)
+            .unwrap()
     }
 
     #[test]
@@ -850,7 +971,16 @@ mod tests {
         named(&gone, "does not list one");
         named(&settings("[".into()), "cannot read");
         // The same name at another owner or forge.
-        for (from, to) in [("owner = 'O'", "owner = 'x'"), (":3/", ":4/")] {
+        for (from, to) in [
+            ("owner = 'O'", "owner = 'x'"),
+            ("/api/v1/", "/other/api/v1/"),
+            (":3/{owner}", ":4/{owner}"),
+            // What v2 has for this repository alone goes before its profile.
+            (
+                "[forge.profiles.f]",
+                "[forge.repos.one]\nowner = 'x'\n[forge.profiles.f]",
+            ),
+        ] {
             let other = |host: &Host| {
                 let text = OFF.to_owned() + &FORGE.replace(from, to);
                 fs::write(host.dir.path().join("v2.toml"), text).unwrap();
@@ -889,6 +1019,11 @@ mod tests {
                 "LoadState=loaded\nActiveState=active\nUnitFileState=disabled\n",
                 "stop and disable train.timer",
             ),
+            (
+                "repair.timer",
+                "LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n",
+                "what repair.timer starts",
+            ),
             // The timer is off, and what it has started goes on.
             (
                 "repair.service",
@@ -899,20 +1034,28 @@ mod tests {
         ] {
             named(&unit(name, shown), why);
         }
-        let script = |host: &Host| {
-            let path = host.dir.path().join("land.sh");
-            fs::write(&path, "").unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let at = |host: &Host, name: &str| host.dir.path().join(name);
+        // A shell needs no right to execute it.
+        for mode in [0o644, 0o755, 0o400] {
+            let open = |host: &Host| {
+                let mode = fs::Permissions::from_mode(mode);
+                fs::set_permissions(at(host, "land.sh"), mode).unwrap();
+            };
+            named(&open, "a shell needs only to read it");
+        }
+        named(
+            &|host| fs::remove_file(at(host, "land.sh")).unwrap(),
+            "whether a run of /land.sh goes on",
+        );
+        named(
+            &|host| fs::write(at(host, "proc/7/cmdline"), "sh\0./land.sh\0").unwrap(),
+            "a process names /land.sh",
+        );
+        // Started by another name, it is still the file that the shell has open.
+        let alias = |host: &Host| {
+            std::os::unix::fs::symlink(at(host, "land.sh"), at(host, "proc/7/fd/255")).unwrap();
         };
-        named(&script, "takes no lease");
-        named(&|host| host.script.set(0), "a process names /land.sh");
-        named(&|host| host.script.set(9), "a process names /land.sh");
-        let looped = |host: &Host| {
-            let path = host.dir.path().join("land.sh");
-            std::os::unix::fs::symlink(&path, &path).unwrap();
-        };
-        named(&looped, "whether /land.sh can be started");
-        named(&|host| host.script.set(3), "whether /land.sh runs");
+        assert!(named(&alias, "or has it open").lands);
         for (answer, why) in [
             ("", "no whole answer"),
             ("[]", "no whole answer"),
@@ -959,6 +1102,16 @@ mod tests {
         assert!(why.contains("cannot be read"), "{why}");
     }
 
+    #[derive(Clone, Copy, Default, PartialEq)]
+    enum Lost {
+        #[default]
+        Nothing,
+        /// The write is done, and its answer is lost.
+        Answer,
+        /// Nothing shows that the forge has the write.
+        Request,
+    }
+
     /// The host of `install landing` with a forge and both stacks, for whole runs.
     struct Whole {
         host: Shared,
@@ -968,8 +1121,10 @@ mod tests {
         writes: RefCell<Vec<Vec<String>>>,
         administrators: Cell<i32>,
         /// The answer to the next write is lost.
-        lose: Cell<bool>,
+        lose: Cell<Lost>,
         lander: RefCell<Lander>,
+        /// The start of the forge's service.
+        started: Cell<u32>,
         /// What the check of the receiver finds, as the forge's user.
         unguarded: Cell<Option<&'static str>>,
     }
@@ -993,12 +1148,15 @@ mod tests {
                     Step::Write => {
                         let change = request.change.unwrap();
                         assert_eq!(change.seen, *seen);
+                        if self.lose.get() == Lost::Request {
+                            return Ok(Output::success(""));
+                        }
                         for (key, value) in change.fields.as_object().unwrap() {
                             seen.rule[key] = value.clone();
                         }
                         let push = access::listed(&seen.rule, "push_whitelist_usernames");
                         self.writes.borrow_mut().push(push);
-                        if self.lose.take() {
+                        if self.lose.take() == Lost::Answer {
                             return Ok(Output::success(""));
                         }
                     }
@@ -1016,7 +1174,10 @@ mod tests {
                     let said = serde_json::json!({"ok": false, "error": why});
                     return Ok(Output::success(said.to_string()));
                 }
-                "fine".into()
+                "receiver-1".into()
+            } else if line.starts_with("systemctl show -p InvocationID ") {
+                let id = format!("InvocationID=run{}\n", self.started.get());
+                return Ok(Output::success(id));
             } else if line.ends_with(" install window-lander") {
                 let Input::Secret(input) = &cmd.input else {
                     panic!("no request")
@@ -1051,7 +1212,7 @@ mod tests {
                 let shared = receiver["repositories"].clone();
                 receiver.insert("shared".into(), shared);
                 let forge = plan["program"]["lander"]["settings"]["forge"].as_table_mut();
-                let url = "http://f/o/{repo}.git".to_owned();
+                let url = "http://127.0.0.1:3/o/{repo}.git".to_owned();
                 forge.unwrap().insert("url".into(), url.into());
             });
             let landing = host.file("plan.toml");
@@ -1088,6 +1249,7 @@ mod tests {
                 administrators: Default::default(),
                 lose: Default::default(),
                 unguarded: Default::default(),
+                started: Default::default(),
                 lander: RefCell::new(Lander {
                     running: true,
                     asks: Some(0),
@@ -1163,7 +1325,16 @@ mod tests {
         w.unguarded.set(None);
         assert!(w.writes.borrow().is_empty());
 
-        w.lose.set(true);
+        // One that may still come holds every further write back, until the forge is new.
+        w.lose.set(Lost::Request);
+        w.go(v2, Some(C1)).unwrap_err();
+        w.lose.set(Lost::Nothing);
+        let said = w.go(v2, Some(C1)).unwrap_err();
+        assert!(said.contains("Restart the forge's service"), "{said}");
+        assert!(w.writes.borrow().is_empty());
+        w.started.set(1);
+
+        w.lose.set(Lost::Answer);
         let said = w.go(v2, Some(C1)).unwrap_err();
         assert!(said.contains("did not end well"), "{said}");
         assert_eq!(*w.writes.borrow(), [Vec::<String>::new()]);
@@ -1184,8 +1355,10 @@ mod tests {
         );
         assert!(w.writes.borrow().is_empty());
 
-        // v3 had this main in its own window, so nothing is to be reconciled.
-        w.go(v3, None).unwrap();
+        // v3 left this main itself. Its checks have to be known to be fresh all the same.
+        let said = w.go(v3, None).unwrap_err();
+        assert!(said.contains("--reconciled c1c1"), "{said}");
+        w.go(v3, Some(C1)).unwrap();
         w.follow(false);
         let said = w.go(None, None).unwrap();
         assert!(said.contains("Can land now: v3"), "{said}");

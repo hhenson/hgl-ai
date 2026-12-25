@@ -28,8 +28,8 @@ pub struct Request {
     pub main: String,
     /// The two landers' users. Each needs the right to write besides its place in the rule.
     pub landers: Vec<String>,
-    /// A commit that the incoming stack has judged, which shows who writes its statuses.
-    pub status_head: Option<String>,
+    /// Commits that a stack has judged, which show who writes its statuses.
+    pub status_heads: Vec<String>,
     pub change: Option<Change>,
 }
 
@@ -50,8 +50,8 @@ pub struct Seen {
     pub mark: Option<Mark>,
     /// Those of the landers that may write in the repository.
     pub may_write: Vec<String>,
-    /// The newest writer of each status at `status_head`.
-    pub statuses: BTreeMap<String, String>,
+    /// The newest writer of each status, for each of `status_heads`.
+    pub statuses: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -97,7 +97,10 @@ impl Request {
                 may_write.push(lander.clone());
             }
         }
-        let statuses = self.statuses(api)?;
+        let mut statuses = BTreeMap::new();
+        for head in &self.status_heads {
+            statuses.insert(head.clone(), self.statuses(api, head)?);
+        }
         ensure!(self.mark(api)? == mark, "v3's mark moves right now");
         Ok(Seen {
             rule,
@@ -137,11 +140,8 @@ impl Request {
         }))
     }
 
-    fn statuses(&self, api: &Api) -> Result<BTreeMap<String, String>> {
+    fn statuses(&self, api: &Api, head: &str) -> Result<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
-        let Some(head) = &self.status_head else {
-            return Ok(out);
-        };
         for page in 1.. {
             let path = format!(
                 "/repos/{}/commits/{head}/statuses?sort=recentupdate&limit=50&page={page}",
@@ -151,7 +151,8 @@ impl Request {
             let all = all.as_array().context("the forge lists no statuses")?;
             for status in all {
                 let name = status["context"].as_str().context("a status has no name")?;
-                let by = status["creator"]["login"].as_str().unwrap_or("nobody");
+                let by = status["creator"]["login"].as_str();
+                let by = by.with_context(|| format!("the forge does not say who wrote {name}"))?;
                 out.entry(name.to_owned()).or_insert_with(|| by.to_owned());
             }
             if all.is_empty() {
@@ -173,11 +174,15 @@ impl Request {
         // The forge takes no condition with a write, so what holds others off is the lock of
         // root's commands and that both stacks are stopped, their repairs too. An answer can
         // be lost, so only what the forge has afterwards counts.
-        let sent = api.send("PATCH", &self.rule_path(), &change.fields);
+        let sent = api.call("PATCH", &self.rule_path(), Some(&change.fields));
         let after = self.look(api)?;
         if !holds(&after.rule, &change.fields) {
-            sent?;
-            bail!("the forge did not store the rule of {}", self.main);
+            // With an answer the write is over, and the caller sees that it did nothing.
+            // Without one the forge could still apply it, which the caller has to remember.
+            return match sent? {
+                (200..=499, _) => Ok(after),
+                (status, _) => bail!("the forge answered {status} to the change of the rule"),
+            };
         }
         let own = |key: &String| change.fields.get(key).is_some();
         let rest = |rule: &Value| -> BTreeMap<String, Value> {
@@ -348,7 +353,7 @@ mod tests {
             repo: "o/one".into(),
             main: "main".into(),
             landers: vec!["v2-bot".into(), "v3-lander".into()],
-            status_head: Some(sha('b')),
+            status_heads: vec![sha('b')],
             change: None,
         };
         (dir, forge, request)
@@ -383,7 +388,7 @@ mod tests {
         let asked = forge.asked.borrow().clone();
         let first = |what: &str| asked.iter().position(|p| p.contains(what)).unwrap();
         assert!(first("lander/mark") < first("branches/main"));
-        assert_eq!(seen.statuses["gate"], "v2-bot");
+        assert_eq!(seen.statuses[&sha('b')]["gate"], "v2-bot");
         let fence = seen.mark.unwrap();
         assert_eq!((fence.at, fence.lands), (sha('e'), false));
         assert_eq!(fence.receiver, "d".repeat(32));
@@ -440,8 +445,9 @@ mod tests {
         let (_dir, forge, r) = setup();
         let seen = step(&forge, &r).unwrap();
         forge.drop.set(true);
-        let why = step(&forge, &change(&r, seen.clone())).unwrap_err();
-        assert!(why.contains("did not store"), "{why}");
+        // An answer without an effect is an end. The caller sees the rule as it was.
+        let after = step(&forge, &change(&r, seen.clone())).unwrap();
+        assert_eq!(after, seen);
         forge.lose.set(true);
         let why = step(&forge, &change(&r, seen.clone())).unwrap_err();
         assert!(why.contains("answered 502"), "{why}");

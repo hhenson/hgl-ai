@@ -426,7 +426,9 @@ fn private(path: &Path) -> Result<fs::File> {
 
 /// Refuse unless the receiver guards each repository of the request as `install landing` set
 /// it up: the reviewed program, its settings with the lander's number, `main` and this hub, the
-/// two hooks as they were written, and a record of the repository. It changes nothing.
+/// two hooks as they were written, the forge's own hook that runs the first, and a record of
+/// the repository. It changes nothing. It says what identifies the receiver of the one
+/// repository: another seed, as after `renew`, or another directory is another receiver.
 pub fn guards(r: &Request) -> Result<()> {
     let facts = r.facts()?;
     let state = Managed::new(&r.state, unsafe { libc::geteuid() });
@@ -437,11 +439,36 @@ pub fn guards(r: &Request) -> Result<()> {
     ensure!(state.read(&r.key())?.is_some(), "the receiver has no key");
     r.receive(&r.file(), &r.state, &["show"])?;
     for repo in &facts.repositories {
+        let seed = state.read(&r.state.join(format!("{}.id", repo.id)))?;
+        let seed = seed.unwrap_or_default();
         ensure!(
-            r.state.join(format!("{}.id", repo.id)).is_file(),
-            "the receiver does not know {}",
+            seed.trim().len() >= 16,
+            "the receiver has no identity for {}",
             repo.name
         );
+        r.receive(&r.file(), &r.state, &["state", &repo.id.to_string()])?;
+        // Git takes the hooks from elsewhere if the repository says so.
+        let dir = repo.dir.to_str().context("bad path")?;
+        let git = Cmd::new("git").args(["--git-dir", dir, "config", "--local", "--get"]);
+        let hooks = r.limits.system().run(&git.arg("core.hooksPath"))?;
+        ensure!(
+            hooks.code == Some(1),
+            "{} takes its hooks from another place, or its settings cannot be read",
+            repo.name
+        );
+        let own = repo.dir.join("hooks/pre-receive");
+        let text = fs::read_to_string(&own)?;
+        let m = own.symlink_metadata()?;
+        let runs =
+            |l: &str| !l.trim_start().starts_with('#') && l.contains("/hooks/${hookname}.d/");
+        ensure!(
+            m.is_file() && m.mode() & 0o100 != 0 && text.lines().any(runs),
+            "the forge's own hook pre-receive of {} does not run the others",
+            repo.name
+        );
+        let inode = repo.dir.metadata()?.ino();
+        let is = digest(format!("{}\n{}\n{inode}", repo.id, seed.trim()).as_bytes());
+        report!("{is}");
         for (hook, phase) in HOOKS {
             let path = repo.dir.join("hooks").join(hook);
             let text = r.old_hook(&path)?;
@@ -588,7 +615,9 @@ mod fixtures {
 grep -q unknown "$3" && exit 1
 case $8 in
   show) echo '{"schema":[305]}' ;;
-  init|renew) echo "$8 $9" >>"$5/ids"; : >"$5/$9.id" ;;
+  init|renew) echo "$8 $9" >>"$5/ids"
+    (umask 077; echo "0123456789abcdef$8" >"$5/$9.id") ;;
+  state) [ -s "$5/$9.id" ] ;;
   pre-receive|prepared|aborted)
     read -r old new ref
     [ -d "$GIT_DIR/objects" ] && [ "$new" != "$old" -o "$ref" = refs/heads/main ] || exit 2
@@ -768,7 +797,22 @@ esac
         assert_eq!(forge.files(), installed);
 
         // hgl-ai#2674: only what this set-up has put there guards the mark.
+        let own = forge.hook("pre-receive");
+        let before = own.metadata().unwrap().permissions();
+        let mode = |mode| fs::set_permissions(&own, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o644);
+        let why = guards(&forge.request).unwrap_err().to_string();
+        assert!(why.contains("does not run the others"), "{why}");
+        // The second repository of the request.
+        let two = forge.dir.path().join("repos/o/two.git/hooks/pre-receive");
+        let two_before = two.metadata().unwrap().permissions();
+        fs::set_permissions(&two, fs::Permissions::from_mode(0o755)).unwrap();
+        mode(0o755);
         guards(&forge.request).unwrap();
+        let text = fs::read_to_string(&own).unwrap();
+        fs::write(&own, format!("# {text}")).unwrap();
+        guards(&forge.request).unwrap_err();
+        fs::write(&own, text).unwrap();
         let mut other = forge.request.clone();
         other.url = "nats://192.0.2.1:4222".into();
         let why = guards(&other).unwrap_err().to_string();
@@ -790,6 +834,14 @@ esac
             }
             fs::write(&hook, text).unwrap();
         }
+        // An identity that is empty is none.
+        let id = forge.request.state.join("11.id");
+        let seed = fs::read_to_string(&id).unwrap();
+        fs::write(&id, "").unwrap();
+        guards(&forge.request).unwrap_err();
+        fs::write(&id, seed).unwrap();
+        fs::set_permissions(&own, before).unwrap();
+        fs::set_permissions(&two, two_before).unwrap();
         assert_eq!(forge.files(), installed);
 
         // A newer reviewed program replaces only this command's own hooks.

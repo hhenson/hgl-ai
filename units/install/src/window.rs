@@ -16,10 +16,12 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{EventStep, Hub, Place, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 const PUSH: &str = "push_whitelist_usernames";
 const MERGE: &str = "merge_whitelist_usernames";
 const CONTEXTS: &str = "status_check_contexts";
+const LANDED: &str = "evt.lander.landed";
 /// So many of the last windows stay in the record.
 const WINDOWS: usize = 50;
 
@@ -63,6 +65,8 @@ pub struct Side {
     /// The statuses that the rule of `main` requires in its window, and who writes them.
     pub statuses: Vec<String>,
     pub status_writer: String,
+    /// A commit that it has judged, which shows that writer.
+    pub status_head: Option<String>,
 }
 
 /// What the owner's file says.
@@ -113,8 +117,10 @@ pub struct Lander {
 
 pub struct Look<'a> {
     pub forge: &'a Seen,
-    /// Why the receiver is not known to guard the mark.
-    pub unguarded: Option<&'a str>,
+    /// What identifies the receiver that guards the mark, or why it is not known to.
+    pub guard: Result<&'a str, &'a str>,
+    /// This start of the forge's service. What it has not answered ends with it.
+    pub forge_run: &'a str,
     pub v2: &'a Halt,
     pub v3: &'a Lander,
     /// The `main` that the operator says the incoming stack's own records have.
@@ -138,13 +144,24 @@ pub struct Record {
     pub repository: String,
     /// The write that was asked for last, until its window is there.
     pub intent: Option<Holder>,
+    /// The start of the forge in which that write was sent, until its end is known.
+    pub sent: Option<String>,
+    /// v3 had the right, or may have had it, and its lander has not stated since then that
+    /// nothing is left. No other change of the rule ends that.
+    pub owes: bool,
     /// `main` and the mark when both were found stopped, until the window is there.
     pub closed: Option<(String, String)>,
     /// The last mark that was seen. One that is gone is no fence.
     pub mark: Option<String>,
-    /// `main` as each stack last had it in a window of its own.
+    /// What identified the receiver, and the one that the mark named then.
+    pub guard: Option<(String, String)>,
+    /// `main` as the last run that ended well saw it.
+    pub main: Option<String>,
+    /// `main` up to which each stack's records and checks were known to be.
     pub v2_main: Option<String>,
     pub v3_main: Option<String>,
+    /// `main` when v3's last window was closed.
+    pub left: Option<String>,
     /// The place of the hub's events when v3's last window was closed.
     pub place: Option<u64>,
     pub windows: Vec<Window>,
@@ -268,8 +285,12 @@ impl Rules {
             // [Self::unrepresentable] has the changes that would not come back.
             let others = new.len() > side.statuses.len();
             let on = !side.statuses.is_empty() || on && (others || old.is_empty());
-            fields["enable_status_check"] = on.into();
-            fields[CONTEXTS] = json!(new);
+            // The list goes whole, so it goes only where it has to change.
+            let set = |all: &[String]| all.iter().cloned().collect::<BTreeSet<_>>();
+            if set(&new) != set(&old) || on != (rule["enable_status_check"] == true) {
+                fields["enable_status_check"] = on.into();
+                fields[CONTEXTS] = json!(new);
+            }
         }
         fields
     }
@@ -324,18 +345,23 @@ impl Record {
             v: 1,
             repository: repository.into(),
             intent: None,
+            sent: None,
+            owes: true,
             closed: None,
             mark: None,
+            guard: None,
+            main: None,
             v2_main: None,
             v3_main: None,
+            left: None,
             place: None,
             windows: Vec::new(),
         }
     }
 
-    /// What keeps v3 from being stopped for the repository. `loses`: it has the right, and
-    /// this change would take it. Only then can a push of it be left behind.
-    fn v3_halt(&self, v3: &Lander, loses: bool, mark: Option<&Mark>) -> Halt {
+    /// What keeps v3 from being stopped for the repository. `owes`: a push of its lander can
+    /// be left, and this change would let another land, or nobody.
+    fn v3_halt(&self, v3: &Lander, owes: bool, mark: Option<&Mark>) -> Halt {
         let mut halt = Halt {
             lands: v3.running && !v3.followed,
             act: Vec::new(),
@@ -346,9 +372,9 @@ impl Record {
             Some(n) => halt.act.push(format!(
                 "v3 has {n} open land asks here. Stop new ones, and let these end or drop them"
             )),
-            None if loses || self.v3_main.is_some() => halt
+            None if owes => halt
                 .unknown
-                .push("v3's lander served this repository, and the hub has no queue of it".into()),
+                .push("the hub has no queue of this repository from v3's lander".into()),
             None => (),
         }
         if !v3.followed {
@@ -358,7 +384,7 @@ impl Record {
                     .into(),
             );
         }
-        if !loses {
+        if !owes {
             return halt;
         }
         match (&v3.recovery, mark) {
@@ -377,17 +403,20 @@ impl Record {
         halt
     }
 
-    /// Whether the records of `holder` are known to have this `main`.
+    /// Whether the records and the checks of `holder` are known to be at this `main`. The
+    /// operator says so. Where v3 has left another `main`, its lander's own statement has to
+    /// be there too.
     fn reconciled(&self, holder: Holder, look: &Look) -> bool {
-        let main = look.forge.main.as_str();
-        let own = match holder {
-            V2 => self.v2_main.as_deref() == Some(main),
-            V3 => [&self.v3_main, &look.v3.recorded]
-                .iter()
-                .any(|m| m.as_deref() == Some(main)),
+        let main = Some(look.forge.main.as_str());
+        let v3_has = self.place.is_none()
+            || self.left.as_deref() == main
+            || look.v3.recorded.as_deref() == main;
+        let said = look.reconciled == main;
+        match holder {
+            V2 => said || self.v2_main.as_deref() == main,
+            V3 => said && v3_has || self.v3_main.as_deref() == main,
             Holder::None => true,
-        };
-        own || look.reconciled == Some(main)
+        }
     }
 
     fn has_main(&mut self, holder: Holder, main: &str) {
@@ -405,13 +434,10 @@ impl Record {
         let mark = seen.mark.as_ref();
         let has = [V2, V3].map(|stack| rules.may(stack, rule));
         let there = holds(rule, &rules.fields(to, rule));
-        // From another window, or from a change that has not ended.
         let last = self.windows.last().map(|w| w.holder);
-        let moving = !there || self.intent.is_some() || last.is_some_and(|h| h != to);
-        let halts = [
-            look.v2.clone(),
-            self.v3_halt(look.v3, has[1] && !there, mark),
-        ];
+        self.owes |= has[1];
+        let owes = self.owes && to != V3;
+        let halts = [look.v2.clone(), self.v3_halt(look.v3, owes, mark)];
         let mut verdict = Verdict {
             next: Next::Wait,
             rights: Vec::new(),
@@ -423,24 +449,57 @@ impl Record {
         for (i, stack) in [V2, V3].into_iter().enumerate() {
             if has[i] {
                 verdict.rights.push(stack);
-                if halts[i].lands {
+                let user = rules.side(stack).map_or("", |s| s.principal.as_str());
+                if halts[i].lands && seen.may_write.iter().any(|n| same(n, user)) {
                     verdict.enabled.push(stack);
                 }
             }
         }
+        // A change from another window, one that has not ended, or a holder that does not run:
+        // what follows may switch it on, so nothing of it is passed over.
+        let moving = !there
+            || self.intent.is_some()
+            || last.is_some_and(|h| h != to)
+            || to != Holder::None && !verdict.enabled.contains(&to);
         if has[0] && has[1] {
-            verdict.act.insert(
-                0,
-                "BOTH v2 AND v3 HAVE THE RIGHT TO MOVE main. Stop both here, then give the \
-                 window to one with --to"
+            // No reason to wait: with both stopped, the next write takes it from both.
+            verdict.notes.push(
+                "BOTH v2 AND v3 HAVE THE RIGHT TO MOVE main. Stop both here, then run this with \
+                 --to v3. With --to v2 v3's lander has to state first that nothing is left"
                     .into(),
             );
         }
-        if let Some(why) = look.unguarded {
-            verdict.unknown.push(format!(
+        if let Some(sent) = &self.sent {
+            // One that shows on the forge is over, and so is one of an earlier start of it.
+            let shows = self
+                .intent
+                .is_some_and(|h| holds(rule, &rules.fields(h, rule)));
+            if shows || sent != look.forge_run {
+                self.sent = None;
+            } else {
+                verdict.act.push(
+                    "an earlier change of the rule had no answer, and the forge could still \
+                     apply it. Restart the forge's service, which ends it, and run this again"
+                        .into(),
+                );
+            }
+        }
+        let named = mark.map_or("", |m| m.receiver.as_str());
+        match look.guard {
+            Err(why) => verdict.unknown.push(format!(
                 "whether the receiver guards v3's mark: {why}. install landing FILE puts it in \
                  order"
-            ));
+            )),
+            Ok(is) => {
+                let old = self.guard.as_ref();
+                if owes && old.is_some_and(|(was, mark)| was != is && mark == named) {
+                    verdict.act.push(
+                        "the receiver is another one than before, and v3's mark is from before. \
+                         Let v3's lander make a new mark while it serves the repository"
+                            .into(),
+                    );
+                }
+            }
         }
         if mark.is_none() && self.mark.is_some() {
             verdict.act.push(
@@ -458,7 +517,8 @@ impl Record {
                 ));
             }
             for name in &side.statuses {
-                match seen.statuses.get(name) {
+                let head = side.status_head.as_ref();
+                match head.and_then(|h| seen.statuses.get(h)?.get(name)) {
                     Some(by) if same(by, &side.status_writer) => (),
                     Some(by) => verdict.act.push(format!(
                         "the status {name} at status_head is by {by}, not by {}",
@@ -511,28 +571,35 @@ impl Record {
                  --reconciled {0}",
                 seen.main
             ));
+            if to == V3 && look.reconciled == Some(seen.main.as_str()) {
+                verdict.unknown.push(
+                    "whether v3's lander has recorded that main: it has stated no landing with \
+                     it since its last window"
+                        .into(),
+                );
+            }
         }
         if !verdict.clear() {
             return verdict;
         }
         self.mark = mark.map(|m| m.at.clone());
+        self.guard = look.guard.ok().map(|is| (is.to_owned(), named.to_owned()));
+        // What the lander owed was just shown to be settled.
+        self.owes &= !owes;
         if there {
+            if moving {
+                self.has_main(to, &seen.main);
+            }
             self.end(to, &seen.main, now, &mut verdict);
             return verdict;
         }
         // First nobody, then the one. So no moment has two.
         let write = if closing { Holder::None } else { to };
-        if closing {
-            // Both are stopped with nothing left, so who had it knows this main.
-            for (i, stack) in [V2, V3].into_iter().enumerate() {
-                if has[i] {
-                    self.has_main(stack, &seen.main);
-                }
-            }
-            if has[1] {
-                self.place = look.v3.tail;
-            }
+        if closing && has[1] {
+            self.place = look.v3.tail;
+            self.left = Some(seen.main.clone());
         }
+        self.sent = Some(look.forge_run.into());
         self.closed = Some(at);
         self.intent = Some(write);
         verdict.next = Next::Write(write);
@@ -541,11 +608,7 @@ impl Record {
 
     fn end(&mut self, holder: Holder, main: &str, now: i64, verdict: &mut Verdict) {
         let same_window = self.windows.last().is_some_and(|w| w.holder == holder);
-        let before = match holder {
-            V2 => self.v2_main.as_deref(),
-            V3 => self.v3_main.as_deref(),
-            Holder::None => None,
-        };
+        let before = self.main.as_deref();
         if let Some(before) = before.filter(|m| same_window && *m != main) {
             let note = format!("main went from {before} to {main} in the window of {holder}");
             verdict.notes.push(note);
@@ -559,7 +622,7 @@ impl Record {
             let over = self.windows.len().saturating_sub(WINDOWS);
             self.windows.drain(..over);
         }
-        self.has_main(holder, main);
+        self.main = Some(main.into());
         (self.intent, self.closed) = (None, None);
         verdict.next = Next::Done;
     }
@@ -584,10 +647,19 @@ pub struct Ask {
 /// `install window-lander`, as the v3 user: what v3's lander shows of the repository.
 pub async fn lander(host: &Host, ask: &Ask) -> Result<()> {
     let label = pair::label(&host.home, "lander");
-    let mut out = Lander {
-        running: linux::control(&host.home, &["is-active", &label]).is_ok_and(|s| s == "active"),
-        ..Lander::default()
-    };
+    let mut out = Lander::default();
+    // Its manager says what it is. That it does not answer is no state.
+    match linux::control(
+        &host.home,
+        &["show", "-p", "ActiveState", "--value", &label],
+    ) {
+        Ok(state) if !state.is_empty() => {
+            out.running = !matches!(state.as_str(), "inactive" | "failed");
+        }
+        _ => out
+            .unknown
+            .push("v3's lander: its service manager does not say whether it runs".into()),
+    }
     if let Err(e) = shown(host, ask, &mut out).await {
         out.unknown.push(format!("v3's lander: {e:#}"));
     }
@@ -633,6 +705,10 @@ async fn shown(host: &Host, ask: &Ask, out: &mut Lander) -> Result<()> {
             && watched.is_some_and(|all| all.iter().any(|r| r.as_str() == Some(name))),
         "the forge adaptor watches another forge, owner or repository"
     );
+    ensure!(
+        doctor::main_branch(&adaptor) == "main",
+        "the forge adaptor reads another branch than main"
+    );
     let rules: toml::Table = toml::from_str(&std::fs::read_to_string(&pin.path)?)
         .map_err(|_| anyhow::anyhow!("invalid landing rules"))?;
     let gate = rules.get("github").and_then(|g| g.get("gate")?.get(name));
@@ -659,29 +735,34 @@ fn queue(value: &Value, name: &str) -> Result<usize> {
     Ok(asks.context("its queue cannot be read")?.len())
 }
 
-/// `main` after the newest landing of the repository that v3's lander stated after `at`.
+/// `main` after the newest landing of the repository that v3's lander stated after `at`. What
+/// cannot be read could be a newer one, so nothing older counts past it.
 async fn recorded(
     hub: &dyn Hub,
     name: &str,
     mut at: Place,
     tail: &Place,
 ) -> Result<Option<String>> {
-    let landed = ["evt.lander.landed".to_owned()];
+    let landed = [LANDED.to_owned()];
     let mut main = None;
     loop {
         let step = hub.event_next(&landed, &at, tail).await?;
-        if let EventStep::Event(m) = &step
-            && m.env.sender == "lander"
-            && m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(name)
-        {
-            main = m.body["merge"]["resulting_main"]
-                .as_str()
-                .map(str::to_owned);
+        match &step {
+            EventStep::Event(m) => {
+                let about = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
+                if about == Some(name) {
+                    let good = m.env.sender == "lander"
+                        && m.env.v == 1
+                        && reader::accepts("evt.lander.landed.v1", &m.body);
+                    let is = m.body["merge"]["resulting_main"].as_str();
+                    main = is.filter(|_| good).map(str::to_owned);
+                }
+            }
+            EventStep::Unread(_) | EventStep::Gap { .. } => main = None,
+            EventStep::Passed(_) => (),
+            EventStep::End => return Ok(main),
         }
-        match step.place() {
-            Some(place) => at = place.clone(),
-            None => return Ok(main),
-        }
+        at = step.place().context("the hub gives no place")?.clone();
     }
 }
 

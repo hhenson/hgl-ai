@@ -1265,11 +1265,12 @@ With `--to` it changes one thing: the protection of `main`. It stops and starts 
 moves no mark. What an operator has to do first is a `DO:` line, and what it could not find
 out a `NOT KNOWN:` line. Either one holds every write back.
 
-**It cannot take the right from v3 yet.** For that v3's lander has to state, under its lease,
-that nothing is left to settle at the mark on the forge. No contract has that result (#5425).
-An empty queue, a healthy service and `followed` do not show it: an override that is under way
-has no ask. Until then `--to v2` and `--to none` say so while v3 has the right. A look works,
-and so does the way from v2 to v3.
+**It cannot give v2 the window yet.** For that v3's lander has to state, under its lease, that
+nothing is left to settle at the mark on the forge. No contract has that result (#5425). An
+empty queue, a healthy service and `followed` do not show it: an override that is under way has
+no ask. Until then `--to v2` and `--to none` say so. That v3's lander owes this is kept in the
+record, whoever is on the lists of `main` later, and holds without a record too. A look works,
+and so does `--to v3`, also where both have the right: v3's lander settles its own first.
 
 **No write is made unless both stacks are stopped for the repository.** First the right goes
 from the stack that has it, then the other one gets it. So a run can end anywhere: at each
@@ -1277,25 +1278,30 @@ moment at most one can land, and mostly none.
 
 | Stopped | Means |
 | --- | --- |
-| v2 | Each copy in `settings` has the repository on this forge, lists it, and has `lander_serves`, `train` and `coordinator_lands` off. Each of `runners` is down, or started after those files last changed, so it can go on for other repositories. Each of `stopped` is down and disabled, and what such a timer starts is over. No file of `scripts` can be started, and no process names one. v2's own `doctor --landing-released` says that no lease is held and nothing is left to recover, on the hub that `hub` names. |
-| v3 | `followed = true` for the repository in the landing rules that v3 has pinned, no open ask, and, where it has the right, the result of its lander (above). |
+| v2 | Each copy in `settings` has the repository on this forge, lists it, and has `lander_serves`, `train` and `coordinator_lands` off. Each of `runners` is down, or started after those files last changed, so it can go on for other repositories. Each of `stopped` is down and disabled, and what such a timer starts is over. Each of `scripts` is where it was, with no right to it (`chmod 0`), and no process names it or has it open. v2's own `doctor --landing-released` says that no lease is held and nothing is left to recover, on the hub that `hub` names. |
+| v3 | `followed = true` for the repository in the landing rules that v3 has pinned, no open ask, and for `--to v2` and `--to none` the result of its lander (above). |
 
 1. Stop new asks for the stack that has the window, and let the open ones end or drop them.
 2. Stop both for the repository, as in the table. In v2 it stays listed.
 3. Run `install window FILE --to STACK`. It takes the right away. If the incoming stack is not
    known to have the actual `main`, it stops there.
 4. Let that stack take `main` into its records, and refresh the checks that rest on an earlier
-   one. Then run the command again with `--reconciled` and that commit. v3 needs no such word
-   where its lander has stated a landing with that `main` since v3's last window: it does so
-   for each merge while it follows.
-5. Switch the stack on: v2 by its own checks, v3 by taking `followed` out with `--policy`.
+   one. Then run the command again with `--reconciled` and that commit. If `main` has moved
+   since v3's last window, v3's lander has to have stated a landing with the actual `main` as
+   well. It does so for each merge of a pull request while it follows. After a push without one
+   v3 waits for the next merge.
+5. Switch the stack on: v2 by its own checks, v3 by taking `followed` out with `--policy`. As
+   long as it is off, each run checks it again.
 
 - **`main` or the mark moved** while both were stopped, also during the last write: the run
   stops and names both commits. See whose push it was. The incoming stack then needs the new
   `main` too, as in step 4. A mark that is gone is never taken for one that has moved.
 - **The receiver** has to guard the mark, whichever stack gets the window: the reviewed
   program, its settings with the lander's number, `main` and this hub, and both hooks as
-  `install landing` wrote them. The forge's user looks, as its service sees the files.
+  `install landing` wrote them, run by the forge's own hook. The forge's user looks, as its
+  service sees the files. After `renew`, or with another repository in its place, v3's lander
+  has to make a new mark before v2 can get the window. The receiver tells its identity only to
+  the lander, for a pull request, so #5425 has to state it.
 - **The rule.** It sends only v2's landing fields, and the statuses that FILE names. Approvals,
   signing, file patterns and other statuses have to be the same afterwards. A name, team or
   deploy key that FILE does not know stops the run. So does a rule whose statuses are switched
@@ -1304,9 +1310,11 @@ moment at most one can land, and mostly none.
 - **Other writers of the rule.** The forge takes no condition with a write. The lock of root's
   commands keeps `install landing` out, and v2's repair has to be stopped, with its schedule and
   its last run. Right before the write everything is read again, and a difference stops it.
-  After it, also without an answer, only what the forge has then counts. Each write has the
-  whole lists, so also one that arrives late leaves one holder or none. A person who changes
-  the rule on the forge in that moment is not held off: the next look shows it.
+- **A write without an answer** could still be applied later. So no further one is made until
+  the forge shows it, or its service has started again, which ends it.
+- **A person** who changes the rule on the forge in the moment of a write is not held off. The
+  statuses are sent only where they have to change, but then as a whole list. Let nobody change
+  the rule while this runs.
 - **`receiver.shared`** in the file of `install landing` has to name the repository. That
   command then never gives v3's lander the right to push there, and does all else. It does the
   same for a repository with a record of this command.
@@ -1328,7 +1336,8 @@ api_base = "https://forge.example/api/v1" # default that of v3's forge adaptor
 settings = ["/etc/example/landing.toml"] # every copy from which something lands
 runners = [{ unit = "example-lander.service" }]
 stopped = [{ unit = "example-train@name.timer", user = "controller" }]
-                                    # also what repairs the protection by a schedule
+                                    # also what repairs the protection by a schedule. A
+                                    # masked timer needs `starts = "NAME.service"`
 scripts = ["/opt/example/land.sh"]
 statuses = ["gate"]                 # required in its window alone, default none
 status_writer = "v2-gate"
@@ -1337,10 +1346,11 @@ status_head = "..."                 # a commit that v2 has judged, which shows t
 [v3]                                # statuses, status_writer and status_head, default none
 ```
 
-**Limits.** It knows of v2 only what FILE names, and on this host alone.
+**Limits.** It knows of v2 only what FILE names, and on this host alone. A process that has read
+its script to the end and closed it, as Python does, is known by its command line only.
 
-From v2 at `4813c0b98df09c01da4606d898ff7290cdee6224`, the `main` that this change was last
-merged with (#2674 names `564092ab`). No crate is linked:
+From v2 at `4813c0b98df09c01da4606d898ff7290cdee6224`, the `main` at which the
+source was read for this port (#2674 names `564092ab`). No crate is linked:
 
 | v2, in `crates/` | Here |
 | --- | --- |

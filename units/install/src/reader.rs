@@ -17,6 +17,9 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         "doc.lander.queue.v1" => {
             include_str!("../../../contracts/lander/doc.lander.queue.v1.schema.json")
         }
+        "evt.lander.landed.v1" => {
+            include_str!("../../../contracts/lander/evt.lander.landed.v1.schema.json")
+        }
         "landing-attempt.v1" => {
             include_str!("../../../contracts/lander/landing-attempt.v1.schema.json")
         }
@@ -48,6 +51,17 @@ fn matches(s: &Value, v: &Value) -> bool {
     };
     words.iter().all(|(key, rule)| match key.as_str() {
         "$schema" | "description" => true,
+        // The one schema that another of these refers to.
+        "$ref" => {
+            rule == "../bridge/seat-parts.v1.schema.json"
+                && matches(
+                    &serde_json::from_str(include_str!(
+                        "../../../contracts/bridge/seat-parts.v1.schema.json"
+                    ))
+                    .expect("embedded schema"),
+                    v,
+                )
+        }
         "type" => match rule.as_str() {
             Some("object") => v.is_object(),
             Some("array") => v.is_array(),

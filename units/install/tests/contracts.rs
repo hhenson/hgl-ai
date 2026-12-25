@@ -24,6 +24,7 @@ fn installed_contracts() {
                 | "file.lander.landing.v1"
                 | "doc.lander.queue.v1"
                 | "landing-attempt.v1"
+                | "evt.lander.landed.v1"
                 | "health.v1"
         );
         for example in good {

@@ -461,6 +461,11 @@ impl Plan {
             !plan.receiver.repositories.is_empty(),
             "receiver.repositories is empty"
         );
+        let sha256 = &plan.receiver.sha256;
+        ensure!(
+            sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "receiver.sha256 is no SHA-256"
+        );
         for repo in &plan.receiver.shared {
             ensure!(
                 plan.receiver.repositories.contains(repo),

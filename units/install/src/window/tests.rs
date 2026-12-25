@@ -1,5 +1,7 @@
 //! The forge and both stacks, played. Every step looks who can land.
 use super::*;
+use hgl_ai_kit::{About, Draft, hub::memory::MemoryHub};
+use std::collections::BTreeMap;
 
 /// The shared repository. `late` is a push of v3 that is still on its way, with the mark
 /// that it names.
@@ -8,7 +10,8 @@ struct World {
     late: Option<String>,
     v2: Halt,
     v3: Lander,
-    guard: Option<&'static str>,
+    guard: Result<&'static str, &'static str>,
+    forge_run: &'static str,
     reconciled: Option<&'static str>,
     record: Record,
 }
@@ -19,6 +22,7 @@ fn rules() -> Rules {
             principal: "v2-bot".into(),
             statuses: vec!["gate".into()],
             status_writer: "v2-gate".into(),
+            status_head: Some("h2".into()),
         },
         v3: Side {
             principal: "v3-lander".into(),
@@ -43,6 +47,10 @@ fn on() -> Halt {
         act: vec!["v2: switch it off".into()],
         unknown: vec![],
     }
+}
+
+fn gate(by: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+    [("h2".into(), [("gate".into(), by.into())].into())].into()
 }
 
 fn recovered(at: &str) -> Option<Recovery> {
@@ -70,7 +78,7 @@ impl World {
                 main: "c1".into(),
                 mark: mark("m1"),
                 may_write: vec!["v2-bot".into(), "v3-lander".into()],
-                statuses: [("gate".to_owned(), "v2-gate".to_owned())].into(),
+                statuses: gate("v2-gate"),
             },
             late: None,
             v2: Halt::default(),
@@ -80,7 +88,8 @@ impl World {
                 tail: Some(4),
                 ..Lander::default()
             },
-            guard: None,
+            guard: Ok("receiver-1"),
+            forge_run: "run1",
             reconciled: Some("c1"),
             record: Record::new("o/one"),
         }
@@ -108,7 +117,8 @@ impl World {
     fn judge(&mut self, to: Holder) -> Verdict {
         let look = Look {
             forge: &self.seen,
-            unguarded: self.guard,
+            guard: self.guard,
+            forge_run: self.forge_run,
             v2: &self.v2,
             v3: &self.v3,
             reconciled: self.reconciled,
@@ -124,6 +134,7 @@ impl World {
             self.seen.rule[key] = value.clone();
         }
         assert!(self.enabled().len() < 2);
+        self.record.sent = None;
         self.restart();
     }
 
@@ -213,7 +224,13 @@ fn a_fix_of_v2_gets_the_window_and_v3_gets_it_back() {
     assert_eq!(w.record.place, Some(4));
     w.v3.recorded = Some("c1".into());
     says(&w.judge(V3), "--reconciled c2");
+    // Its operator's word is not enough where v2 has moved main, nor is a landing alone.
+    w.reconciled = Some("c2");
+    says(&w.judge(V3), "whether v3's lander has recorded that main");
     w.v3.recorded = Some("c2".into());
+    w.reconciled = None;
+    says(&w.judge(V3), "--reconciled c2");
+    w.reconciled = Some("c2");
     let (writes, verdict) = w.run(V3);
     assert_eq!((writes, verdict.next), (vec![V3], Next::Done));
     assert_eq!(w.seen.rule[PUSH], json!(["owner", "v3-lander"]));
@@ -248,7 +265,7 @@ fn v3_keeps_its_right_until_its_lander_states_that_nothing_is_left() {
     w.v3.asks = Some(1);
     says(&w.judge(V2), "1 open land asks");
     w.v3.asks = None;
-    says(&w.judge(V2), "has no queue of it");
+    says(&w.judge(V2), "has no queue of this repository");
     w.v3.asks = Some(0);
     assert_eq!(w.run(V2).1.next, Next::Done);
 }
@@ -317,8 +334,18 @@ fn a_change_that_has_not_ended_needs_both_still_stopped() {
     // The rule is there. An error of the stack that gets it counts all the same.
     w.v2.unknown = vec!["v2: cannot read its settings".into()];
     says(&w.judge(V2), "cannot read its settings");
+    // So does a recovery that v2's own check finds unfinished.
+    w.v2 = Halt {
+        act: vec!["v2: lander recovery: unfinished work".into()],
+        ..Halt::default()
+    };
+    says(&w.judge(V2), "unfinished work");
     w.v2 = Halt::default();
     assert_eq!(w.judge(V2).next, Next::Done);
+    // While it stays stopped, the next step is to switch it on.
+    w.v2.act = vec!["v2: lander recovery: unfinished work".into()];
+    says(&w.judge(V2), "unfinished work");
+    w.v2.act.clear();
     // And what is not known of a holder is shown later too.
     w.v2.unknown = vec!["v2: cannot read its settings".into()];
     says(&w.judge(V2), "cannot read its settings");
@@ -333,6 +360,9 @@ fn a_run_that_ends_at_any_write_is_finished_by_the_next() {
             assert_eq!(w.judge(V2).next, Next::Write(holder));
             if !stored {
                 w.restart();
+                // It could still come, as long as the forge runs on.
+                says(&w.judge(V2), "Restart the forge's service");
+                w.forge_run = if holder == V2 { "run3" } else { "run2" };
                 assert_eq!(w.judge(V2).next, Next::Write(holder));
             }
             w.store(holder);
@@ -382,12 +412,23 @@ fn a_stale_repair_that_lets_both_push_is_named_and_undone() {
     w.seen.rule[PUSH] = json!(["v2-bot", "v3-lander"]);
     let verdict = w.judge(V3);
     // Also while v2 runs nowhere.
-    says(&verdict, "BOTH v2 AND v3 HAVE THE RIGHT");
+    assert!(verdict.notes[0].contains("BOTH v2 AND v3 HAVE THE RIGHT"));
+    says(&verdict, "set `followed = true`");
     assert_eq!((verdict.rights, verdict.enabled), (vec![V2, V3], vec![V3]));
     w.v2 = on();
     assert_eq!(w.judge(V3).enabled, [V2, V3]);
     w.v3.running = false;
     assert_eq!(w.judge(V3).enabled, [V2]);
+    // Who may not write in the repository lands nothing, whatever the rule says.
+    w.seen.may_write = vec!["v3-lander".into()];
+    assert!(w.judge(V3).enabled.is_empty());
+    w.seen.may_write.push("v2-bot".into());
+    // With both stopped v3 gets it back. What its lander owes stays its own.
+    w.v2 = Halt::default();
+    w.v3.followed = true;
+    says(&w.judge(V2), "states no result of its recovery yet");
+    assert_eq!(w.run(V3).0, [Holder::None, V3]);
+    assert_eq!(w.seen.rule[PUSH], json!(["v3-lander"]));
 }
 
 #[test]
@@ -400,7 +441,44 @@ fn a_repair_that_took_the_window_for_v2_alone_is_closed_first() {
     w.v3.unknown = vec!["v3's lander: no answer".into()];
     says(&w.judge(V2), "no answer");
     w.v3.unknown.clear();
-    assert_eq!(w.run(V3).0, [Holder::None, V3]);
+    // Nor does it settle what v3's lander owes: v3 is on no list, and followed and quiet.
+    w.v3.recovery = None;
+    for push in [json!(["owner", "v2-bot"]), json!(["owner"])] {
+        w.seen.rule[PUSH] = push;
+        for to in [V2, Holder::None] {
+            says(&w.judge(to), "states no result of its recovery yet");
+        }
+    }
+    assert_eq!(w.run(V3).0, [V3]);
+}
+
+#[test]
+fn without_a_record_nobody_knows_that_v3_owes_nothing() {
+    let mut w = World::stopped();
+    w.seen.rule[PUSH] = json!(["owner"]);
+    (w.v3.recovery, w.v3.asks) = (None, None);
+    says(&w.judge(V2), "states no result of its recovery yet");
+    says(&w.judge(V2), "has no queue of this repository");
+    assert_eq!(w.run(V3).1.next, Next::Done);
+}
+
+#[test]
+fn another_receiver_needs_another_mark() {
+    let mut w = World::stopped();
+    assert_eq!(w.run(V2).1.next, Next::Done);
+    assert_eq!(w.run(V3).1.next, Next::Done);
+    // As after `renew`, or for another repository in its place.
+    w.guard = Ok("receiver-2");
+    says(&w.judge(V2), "the receiver is another one than before");
+    w.seen.mark = mark("m2").map(|m| Mark {
+        receiver: "r2".into(),
+        ..m
+    });
+    w.v3.recovery = Some(Recovery {
+        receiver: "r2".into(),
+        mark: "m2".into(),
+    });
+    assert_eq!(w.run(V2).1.next, Next::Done);
 }
 
 #[test]
@@ -412,7 +490,7 @@ fn neither_gets_the_window_from_what_is_not_known() {
             w.v3.unknown = vec!["v3's lander: the hub does not answer".into()];
             says(&w.judge(to), "the hub does not answer");
             w.v3.unknown.clear();
-            w.guard = Some("the hook is another");
+            w.guard = Err("the hook is another");
             says(&w.judge(to), "the hook is another");
         }
     }
@@ -445,7 +523,7 @@ fn a_stack_that_could_not_write_or_whose_status_is_not_seen_gets_no_window() {
     says(&w.judge(V3), "v3-lander may not write");
     w.seen.statuses.clear();
     says(&w.judge(V2), "who writes the status gate of v2");
-    w.seen.statuses.insert("gate".into(), "stranger".into());
+    w.seen.statuses = gate("stranger");
     says(&w.judge(V2), "is by stranger, not by v2-gate");
 }
 
@@ -475,6 +553,10 @@ fn a_kept_user_gets_no_new_right_and_statuses_stay_while_neither_lands() {
     let none = rules().fields(Holder::None, &rule);
     assert_eq!((&none[PUSH], &none[MERGE]), (&json!(["Owner"]), &json!([])));
     assert!(none.get(CONTEXTS).is_none() && none.get("required_approvals").is_none());
+    // Where nothing has to change in the statuses, they are not sent at all.
+    let mut other = rule.clone();
+    other[CONTEXTS] = json!(["license"]);
+    assert!(rules().fields(V3, &other).get(CONTEXTS).is_none());
     let v3 = rules().fields(V3, &rule);
     assert_eq!(v3[MERGE], json!([]));
     assert_eq!(v3["enable_status_check"], json!(false));
@@ -504,4 +586,46 @@ fn a_queue_that_breaks_its_contract_is_not_an_empty_one() {
     }
     // As the lander names the document of such a repository.
     assert_eq!(key_token("hgl_std").unwrap(), "hgl_5fstd");
+}
+
+#[tokio::test]
+async fn only_a_whole_read_says_which_landing_is_the_newest() {
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("lander");
+    let sha = |c: char| c.to_string().repeat(40);
+    let landed = |repo: &str, main: char| {
+        let body = json!({
+            "merge": {"merge_commit": sha(main), "resulting_main": sha(main)},
+            "units": [], "mark": "followed",
+        });
+        Draft::new(LANDED, body).about(About {
+            repo: Some(repo.into()),
+            ..About::default()
+        })
+    };
+    let read = async |after: u64| {
+        let tail = hub.events_tail().await.unwrap();
+        let after = Place::new(&tail.stream, after);
+        recorded(&hub, "one", after, &tail).await.unwrap()
+    };
+    assert_eq!(read(0).await, None);
+    hub.publish(landed("one", 'a')).await.unwrap();
+    hub.publish(landed("one", 'b')).await.unwrap();
+    hub.publish(landed("two", 'c')).await.unwrap();
+    assert_eq!(read(0).await, Some(sha('b')));
+    // Nothing of the repository came after its last window.
+    assert_eq!(read(2).await, None);
+    // One that breaks its contract is the newest all the same, and says nothing.
+    let mut bad = landed("one", 'd');
+    bad.body["units"] = json!("x");
+    hub.publish(bad).await.unwrap();
+    assert_eq!(read(0).await, None);
+    hub.publish(landed("one", 'e')).await.unwrap();
+    assert_eq!(read(0).await, Some(sha('e')));
+    // What cannot be read could be a newer one, and so could what is gone.
+    let place = memory.inject(LANDED, b"no envelope".to_vec());
+    assert_eq!(read(0).await, None);
+    hub.publish(landed("two", 'f')).await.unwrap();
+    memory.remove(&place);
+    assert_eq!(read(0).await, None);
 }
