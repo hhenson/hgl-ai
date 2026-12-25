@@ -912,19 +912,21 @@ impl Handling<'_> {
             self.retire_unsent(hub, j, rev).await?;
             return Ok(false);
         }
-        let now = hub.doc_get(RULES).await?.context("missing rules")?.revision;
-        if order.revision == now || hub.fetch(&order.id).await?.is_some() {
+        if hub.fetch(&order.id).await?.is_some() {
             return Ok(true);
         }
         let Some(plan) = self.plan_now(hub, j, rev, at).await? else {
             return Ok(true);
         };
-        if plan.pick.is_ok_and(|(want, _)| want == order.intent) {
-            j.row.routing.review = Some(Order {
-                revision: plan.revision,
-                ..order
-            });
-            *rev = j.save(hub, Some(*rev)).await?;
+        let same = |(want, bind)| want == order.intent && (!bind || order.bind);
+        if plan.pick.is_ok_and(same) {
+            if order.revision != plan.revision {
+                j.row.routing.review = Some(Order {
+                    revision: plan.revision,
+                    ..order
+                });
+                *rev = j.save(hub, Some(*rev)).await?;
+            }
             return Ok(true);
         }
         self.retire_unsent(hub, j, rev).await?;
