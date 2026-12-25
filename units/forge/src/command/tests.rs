@@ -601,3 +601,257 @@ async fn count_and_sort_work_through_ask() {
     let (_, err) = asked_with(&["find", "x", "--label", "a", "--count"], v1).await;
     assert!(err.unwrap_err().to_string().contains("not filtered"));
 }
+
+#[test]
+fn show_tail_and_comments_only_parse_without_changing_the_request() {
+    let base = json!({"issue": {"repo": "demo", "number": 12}});
+    let check = |extra: &[&str], view: View, expected: &Value| {
+        let parsed = asked(&[&["show", "demo#12"], extra].concat()).unwrap();
+        assert_eq!((parsed.kind, parsed.v, parsed.view), (FIND, 2, view));
+        assert_eq!(&parsed.body, expected, "{extra:?}");
+    };
+    check(&[], View::Default, &base);
+    check(&["--tail", "3"], View::Show(Some(3), false), &base);
+    check(&["--comments-only"], View::Show(None, true), &base);
+    check(
+        &["--tail", "2", "--comments-only"],
+        View::Show(Some(2), true),
+        &base,
+    );
+    check(
+        &["--comments-only", "--tail", "2"],
+        View::Show(Some(2), true),
+        &base,
+    );
+    let paged = json!({"issue": {"repo": "demo", "number": 12}, "after": "p-1"});
+    check(
+        &["--comments-only", "--after", "p-1"],
+        View::Show(None, true),
+        &paged,
+    );
+
+    assert!(TEXT.contains("--tail N"));
+    assert!(TEXT.contains("--comments-only"));
+}
+
+#[test]
+fn show_tail_and_comments_only_reject_invalid_arguments_as_usage() {
+    for args in [
+        &["show", "demo#1", "--tail"][..],
+        &["show", "demo#1", "--tail", ""],
+        &["show", "demo#1", "--tail", "0"],
+        &["show", "demo#1", "--tail", "-1"],
+        &["show", "demo#1", "--tail", "+2"],
+        &["show", "demo#1", "--tail", "many"],
+        &["show", "demo#1", "--tail", "1", "--tail", "2"],
+        &["show", "demo#1", "--comments-only", "--comments-only"],
+        &["show", "demo#1", "--tail", "2", "--after", "p-1"],
+        &["show", "demo#1", "--after", "p-1", "--tail", "2"],
+        &[
+            "show",
+            "demo#1",
+            "--tail",
+            "2",
+            "--after",
+            "p-1",
+            "--comments-only",
+        ],
+        &["show", "--tail", "2"],
+        &["show", "--comments-only"],
+        &["find", "x", "--tail", "2"],
+        &["find", "x", "--comments-only"],
+        &["list", "--repo", "demo", "--tail", "2"],
+        &["list", "--repo", "demo", "--comments-only"],
+    ] {
+        let err = asked(args).err().unwrap();
+        assert!(err.is::<Usage>(), "{args:?}");
+        let code = command::exit_code_for(&err);
+        assert_eq!(code, command::EXIT_USAGE, "{args:?}");
+    }
+    for args in [
+        &["issues", "show", "demo#1", "--tail", "0", "--json"][..],
+        &[
+            "issues",
+            "show",
+            "demo#1",
+            "--tail",
+            "1",
+            "--after",
+            "p-1",
+            "--json",
+        ],
+    ] {
+        let raw: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let (mut empty, mut out, mut err) = (std::io::empty(), Vec::new(), Vec::new());
+        let code = command::run(&Issues, &raw, &mut empty, &mut out, &mut err);
+        assert_eq!(code, command::EXIT_USAGE, "{args:?}");
+        assert!(out.is_empty(), "{args:?}");
+    }
+}
+
+fn show_reply(texts: Value, next: Option<&str>) -> Value {
+    let mut value = json!({
+        "issue": {
+            "repo": "demo",
+            "issue": 12,
+            "title": "Sample",
+            "state": "open",
+            "labels": ["ready"],
+            "created_at": "20261220T090000Z",
+            "updated_at": "20261223T160500Z",
+            "texts": texts,
+        },
+        "as_of": "20261223T165900Z",
+    });
+    if let Some(cursor) = next {
+        value["next"] = json!(cursor);
+    }
+    value
+}
+
+#[test]
+fn show_tail_and_comments_only_render_text_and_json() {
+    let body = json!({"by": "ada", "at": "20261220T090000Z", "text": "Issue body."});
+    let c1 = json!({"comment": 101, "by": "bob", "at": "20261221T100000Z", "text": "First."});
+    let c2 = json!({"comment": 102, "by": "carol", "at": "20261222T110000Z", "text": "Second."});
+    let c3 = json!({"comment": 103, "by": "dave", "at": "20261223T120000Z", "text": "Third."});
+    let full = show_reply(json!([body, c1, c2, c3]), None);
+
+    let tail = rendered(full.clone(), View::Show(Some(2), false));
+    assert!(schema::accepts("forge-find-result.v2", &tail.value));
+    assert_eq!(tail.value["issue"]["texts"], json!([body, c2, c3]));
+    assert!(tail.text.contains("demo#12  open  Sample  [ready]"));
+    assert!(tail.text.contains("text by ada"));
+    assert!(!tail.text.contains("comment 101"));
+    assert!(tail.text.contains("comment 102 by carol"));
+    assert!(tail.text.contains("comment 103 by dave"));
+
+    let only = rendered(full.clone(), View::Show(None, true));
+    assert!(schema::accepts("forge-find-result.v2", &only.value));
+    assert_eq!(only.value["issue"]["texts"], json!([c1, c2, c3]));
+    assert!(only.text.contains("demo#12  open  Sample  [ready]"));
+    assert!(!only.text.contains("text by ada"));
+    assert!(!only.text.contains("Issue body."));
+    assert!(only.text.contains("comment 101 by bob"));
+    assert!(only.text.contains("comment 103 by dave"));
+
+    let both = rendered(full.clone(), View::Show(Some(2), true));
+    assert!(schema::accepts("forge-find-result.v2", &both.value));
+    assert_eq!(both.value["issue"]["texts"], json!([c2, c3]));
+    assert!(!both.text.contains("Issue body."));
+    assert!(!both.text.contains("comment 101"));
+    assert!(both.text.contains("comment 102 by carol"));
+    assert!(both.text.contains("comment 103 by dave"));
+
+    let all = rendered(full, View::Show(Some(10), false));
+    assert_eq!(all.value["issue"]["texts"], json!([body, c1, c2, c3]));
+
+    let empty = show_reply(json!([body]), None);
+    let none = rendered(empty.clone(), View::Show(None, true));
+    assert!(schema::accepts("forge-find-result.v2", &none.value));
+    assert_eq!(none.value["issue"]["texts"], json!([]));
+    assert!(none.text.contains("demo#12  open  Sample  [ready]"));
+    assert!(!none.text.contains("Issue body."));
+    assert!(!none.text.contains("nothing found"));
+
+    let tail_empty = rendered(empty.clone(), View::Show(Some(2), false));
+    assert_eq!(tail_empty.value["issue"]["texts"], json!([body]));
+    let both_empty = rendered(empty, View::Show(Some(2), true));
+    assert_eq!(both_empty.value["issue"]["texts"], json!([]));
+
+    let paged = show_reply(json!([body, c1]), Some("p-2"));
+    let paged_only = rendered(paged, View::Show(None, true));
+    assert_eq!(paged_only.value["issue"]["texts"], json!([c1]));
+    assert_eq!(paged_only.value["next"], json!("p-2"));
+    assert!(paged_only.text.contains("with --after p-2"));
+}
+
+/// Ask `args` against a scripted hub answering with `replies` in sequence, returning every
+/// request body sent and the command's outcome.
+async fn asked_pages(args: &[&str], replies: Vec<Value>) -> (Vec<Value>, Result<Done>) {
+    let (bus, _) = MemoryHub::scripted();
+    bus.only(FIND, &["operator"]);
+    let forge = bus.connect("forge");
+    let mut requests = forge.requests("forge").await.unwrap();
+    let operator = bus.connect("operator");
+    let asked = asked(args).unwrap();
+    let caller = Caller::default();
+    let mut err = std::io::sink();
+    let served = async {
+        let mut sent = Vec::new();
+        for reply in replies {
+            let given = requests.next().await.unwrap().unwrap();
+            let msg = given.message.clone().unwrap();
+            sent.push(msg.body.clone());
+            let reply = Reply::value(reply);
+            forge.answer(&msg, reply.body(&msg.env.id)).await.unwrap();
+        }
+        sent
+    };
+    let (done, sent) = tokio::join!(ask(&operator, asked, &caller, &mut err), served);
+    (sent, done)
+}
+
+#[tokio::test(start_paused = true)]
+async fn show_tail_and_comments_only_work_through_ask() {
+    let body = json!({"by": "ada", "at": "20261220T090000Z", "text": "Issue body."});
+    let c1 = json!({"comment": 101, "by": "bob", "at": "20261221T100000Z", "text": "First."});
+    let c2 = json!({"comment": 102, "by": "carol", "at": "20261222T110000Z", "text": "Second."});
+    let c3 = json!({"comment": 103, "by": "dave", "at": "20261223T120000Z", "text": "Third."});
+    let single = show_reply(json!([body, c1, c2]), None);
+
+    let (req, done) = asked_with(&["show", "demo#12", "--tail", "1"], single).await;
+    assert_eq!(req, json!({"issue": {"repo": "demo", "number": 12}}));
+    let done = done.unwrap();
+    assert_eq!(done.value["issue"]["texts"], json!([body, c2]));
+
+    let page2 = show_reply(json!([body, c2]), Some("p-2"));
+    let args = ["show", "demo#12", "--comments-only", "--after", "p-1"];
+    let (req, done) = asked_with(&args, page2).await;
+    assert_eq!(
+        req,
+        json!({"issue": {"repo": "demo", "number": 12}, "after": "p-1"})
+    );
+    let done = done.unwrap();
+    assert_eq!(done.value["issue"]["texts"], json!([c2]));
+    assert_eq!(done.value["next"], json!("p-2"));
+
+    // Multi-page `--tail` follows `next`, reassembles split texts, and drops older comments.
+    let b1 = json!({"by": "ada", "at": "20261220T090000Z", "text": "Body 1 ", "goes_on": true});
+    let b2 = json!({"by": "ada", "at": "20261220T090000Z", "text": "Body 2"});
+    let c2a = json!({"comment": 102, "by": "carol", "at": "20261222T110000Z", "text": "Sec",
+        "goes_on": true});
+    let c2b = json!({"comment": 102, "by": "carol", "at": "20261222T110000Z", "text": "ond."});
+    let p1 = show_reply(json!([b1]), Some("p-1"));
+    let p2 = show_reply(json!([b2, c1, c2a]), Some("p-2"));
+    let p3 = show_reply(json!([c2b, c3]), None);
+    let pages = vec![p1.clone(), p2.clone(), p3.clone()];
+    let (sent, done) = asked_pages(&["show", "demo#12", "--tail", "2"], pages).await;
+    assert_eq!(
+        sent,
+        vec![
+            json!({"issue": {"repo": "demo", "number": 12}}),
+            json!({"issue": {"repo": "demo", "number": 12}, "after": "p-1"}),
+            json!({"issue": {"repo": "demo", "number": 12}, "after": "p-2"}),
+        ]
+    );
+    let done = done.unwrap();
+    assert!(schema::accepts("forge-find-result.v2", &done.value));
+    assert!(done.value.get("next").is_none());
+    let want_body = json!({"by": "ada", "at": "20261220T090000Z", "text": "Body 1 Body 2"});
+    assert_eq!(done.value["issue"]["texts"], json!([want_body, c2, c3]));
+
+    let args = ["show", "demo#12", "--tail", "2", "--comments-only"];
+    let (_, done) = asked_pages(&args, vec![p1, p2, p3]).await;
+    let done = done.unwrap();
+    assert!(schema::accepts("forge-find-result.v2", &done.value));
+    assert_eq!(done.value["issue"]["texts"], json!([c2, c3]));
+    assert!(!done.text.contains("Body 1"));
+
+    // A repeated pagination cursor fails instead of looping forever.
+    let loop_page = show_reply(json!([c1]), Some("p-1"));
+    let pages = vec![loop_page.clone(), loop_page];
+    let (_, err) = asked_pages(&["show", "demo#12", "--tail", "1"], pages).await;
+    let msg = err.unwrap_err().to_string();
+    assert!(msg.contains("repeated pagination"), "{msg}");
+}

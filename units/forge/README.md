@@ -1131,7 +1131,7 @@ phrase; case, accents and line breaks do not count. The newest change stands fir
 ```
 hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--count] [--json]
 hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--count] [--sort number|updated] [--reverse] [--json]
-hgl-ai issues show REPO#N [--after NEXT] [--json]
+hgl-ai issues show REPO#N [--after NEXT] [--tail N] [--comments-only] [--json]
 ```
 
 Version 2 of the request (hgl-ai#4550) has two more forms, and gives the labels:
@@ -1143,7 +1143,9 @@ Version 2 of the request (hgl-ai#4550) has two more forms, and gives the labels:
 - **One issue whole** (`show`; `src/adaptor/find/whole.rs`), or one pull request: its text and
   its comments, oldest first. What one answer does not hold comes in parts by `next`. If a
   text that was already given, or begun, has changed since, `after` is refused and the reader
-  starts again.
+  starts again. `--tail N` keeps only the newest `N` comments (following `next` across pages
+  when needed, and cannot be combined with `--after`), and `--comments-only` omits the issue
+  body (combinable with `--tail N` and `--after NEXT`). Both apply to `--json` output as well.
 
 On `find` and `list`, `--count` prints the count of returned issues (`N`, or `N+` when another
 page follows; with `--json`, `{"count": N, "more": bool, "after": ...}` along with `as_of`,

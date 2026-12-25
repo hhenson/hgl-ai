@@ -19,7 +19,7 @@ use hgl_ai_kit::{
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsStr,
     io::{BufRead, Write},
 };
@@ -27,6 +27,7 @@ use std::{
 mod write;
 
 const FIND: &str = "req.forge.find";
+const FIND_WAIT_HINT: &str = "[forge.find] answer_wait_s: see the health of forge, and ask again";
 
 const TEXT: &str = "usage: hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L]
                           [--without L] [--from D] [--to D] [--limit N] [--after NEXT]
@@ -34,7 +35,7 @@ const TEXT: &str = "usage: hgl-ai issues find WORDS... [--repo R] [--open|--clos
        hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D]
                           [--to D] [--limit N] [--after NEXT] [--count]
                           [--sort number|updated] [--reverse] [--json]
-       hgl-ai issues show REPO#N [--after NEXT] [--json]
+       hgl-ai issues show REPO#N [--after NEXT] [--tail N] [--comments-only] [--json]
        hgl-ai issues new --repo R --title T --body-file F [--label L] [--key K] [--json]
        hgl-ai issues comment REPO#N --body-file F [--key K] [--json]
        hgl-ai issues label REPO#N add|remove NAME [--thread ID] [--key K] [--json]
@@ -46,10 +47,11 @@ their numbers. Both give those with every --label and with no --without. --count
 many issues are in the page (N+ where there are more, or {\"count\":N,\"more\":bool,\"after\":...}
 with --json). On list, --sort number|updated sorts the returned page (lowest number or newest
 change first), and --reverse reverses the order; neither can be used with --count. show gives
-one with its text and its comments. --repo, --label and --without can be given more than once,
-but new takes one --repo. D is a day of this machine, YYYY-MM-DD, or a time, YYYYMMDDTHHMMSSZ:
---from and --to go by the last change, and --to a day has that day too. F can be - for
-standard input.
+one with its text and its comments; --tail N keeps only the newest N comments (cannot be used
+with --after), and --comments-only omits the issue text. --repo, --label and --without can be
+given more than once, but new takes one --repo. D is a day of this machine, YYYY-MM-DD, or a
+time, YYYYMMDDTHHMMSSZ: --from and --to go by the last change, and --to a day has that day
+too. F can be - for standard input.
 Each write has a key, by which it is made once. It is printed on standard error before the
 write is sent: where a run is stopped or gets no answer, the same command with that --key
 asks again, and makes nothing twice.
@@ -185,13 +187,14 @@ pub(crate) enum Sort {
     Updated,
 }
 
-/// How `issues find` and `issues list` render the returned page.
+/// How `issues find`, `issues list`, and `issues show` render the returned result.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum View {
     #[default]
     Default,
     Count,
     Sorted(Option<Sort>, bool),
+    Show(Option<usize>, bool),
 }
 
 /// One request, whole, before the hub is reached.
@@ -306,16 +309,37 @@ fn list(args: &[&str], zone: &impl TimeZone) -> Result<Asked> {
 }
 
 fn show(args: &[&str]) -> Result<Asked> {
-    let given = Given::read(args, &[], &["--after"], &[])?;
+    let bare = ["--comments-only"];
+    let one = ["--after", "--tail"];
+    let given = Given::read(args, &bare, &one, &[])?;
     let [word] = given.words[..] else {
         return Err(usage("show needs one issue, REPO#N"));
     };
+    let tail = match given.one("--tail") {
+        None => None,
+        Some(n) => {
+            let parsed = n.parse::<usize>().ok();
+            let valid = parsed.filter(|&v| v > 0 && !n.starts_with('+'));
+            let msg = format!("--tail {n:?} must be a positive integer");
+            Some(valid.ok_or_else(|| usage(msg))?)
+        }
+    };
+    let after = given.one("--after");
+    if tail.is_some() && after.is_some() {
+        return Err(usage("--tail cannot be used with --after"));
+    }
     let (repo, number) = issue(word)?;
     let mut body = json!({ "issue": { "repo": repo, "number": number } });
-    if let Some(after) = given.one("--after") {
+    if let Some(after) = after {
         body["after"] = json!(after);
     }
-    Asked::new(FIND, 2, body)
+    let comments_only = given.one("--comments-only").is_some();
+    let view = if tail.is_some() || comments_only {
+        View::Show(tail, comments_only)
+    } else {
+        View::Default
+    };
+    Ok(Asked::new(FIND, 2, body)?.with_view(view))
 }
 
 fn time(at: &Value) -> String {
@@ -485,6 +509,116 @@ fn sort_issues(value: &mut Value, sort: Option<Sort>, reverse: bool) {
     }
 }
 
+/// Filter `issue.texts` according to `--tail` and `--comments-only`.
+fn filter_show(value: &mut Value, tail: Option<usize>, comments_only: bool) {
+    let Some(issue) = value.get_mut("issue") else {
+        return;
+    };
+    let Some(texts) = issue.get_mut("texts").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let all = std::mem::take(texts);
+    let (mut body, mut comments): (Vec<Value>, Vec<Value>) = all
+        .into_iter()
+        .partition(|entry| entry["comment"].as_u64().is_none());
+    if comments_only {
+        body.clear();
+    }
+    if let Some(n) = tail {
+        let drop = comments.len().saturating_sub(n);
+        comments.drain(..drop);
+    }
+    body.extend(comments);
+    *texts = body;
+}
+
+fn append_text(target: &mut Value, part: &Value) {
+    let prev = target["text"].as_str().unwrap_or_default();
+    let next = part["text"].as_str().unwrap_or_default();
+    let mut combined = String::with_capacity(prev.len() + next.len());
+    combined.push_str(prev);
+    combined.push_str(next);
+    target["text"] = json!(combined);
+}
+
+struct TailBuffer {
+    tail: usize,
+    comments_only: bool,
+    body: Option<Value>,
+    comments: VecDeque<Value>,
+    goes_on: bool,
+    in_body: bool,
+}
+
+impl TailBuffer {
+    fn new(tail: usize, comments_only: bool) -> Self {
+        Self {
+            tail,
+            comments_only,
+            body: None,
+            comments: VecDeque::new(),
+            goes_on: false,
+            in_body: false,
+        }
+    }
+
+    fn push_page(&mut self, page_texts: Vec<Value>) {
+        for mut entry in page_texts {
+            let flag = entry.as_object_mut().and_then(|m| m.remove("goes_on"));
+            let more = flag == Some(Value::Bool(true));
+            let is_comment = entry["comment"].as_u64().is_some();
+            let merged = match (self.goes_on, self.in_body, is_comment) {
+                (true, true, false) => {
+                    if let Some(prev) = self.body.as_mut() {
+                        append_text(prev, &entry);
+                    }
+                    true
+                }
+                (true, false, true) => match self.comments.back_mut() {
+                    Some(prev) if prev["comment"] == entry["comment"] => {
+                        append_text(prev, &entry);
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !merged {
+                self.push_entry(entry, is_comment);
+            }
+            self.goes_on = more;
+        }
+    }
+
+    fn push_entry(&mut self, entry: Value, is_comment: bool) {
+        if is_comment {
+            self.in_body = false;
+            if self.tail == 0 {
+                return;
+            }
+            if self.comments.len() == self.tail {
+                self.comments.pop_front();
+            }
+            self.comments.push_back(entry);
+        } else {
+            self.in_body = true;
+            if !self.comments_only {
+                self.body = Some(entry);
+            }
+        }
+    }
+
+    fn into_texts(self) -> Vec<Value> {
+        let cap = usize::from(self.body.is_some()) + self.comments.len();
+        let mut out = Vec::with_capacity(cap);
+        if let Some(body) = self.body {
+            out.push(body);
+        }
+        out.extend(self.comments);
+        out
+    }
+}
+
 fn rendered(mut value: Value, view: View) -> Done {
     match view {
         View::Count => counted(&value),
@@ -494,6 +628,11 @@ fn rendered(mut value: Value, view: View) -> Done {
         }
         View::Sorted(sort, reverse) => {
             sort_issues(&mut value, sort, reverse);
+            let text = printed(&value);
+            Done::new(value, text)
+        }
+        View::Show(tail, comments_only) => {
+            filter_show(&mut value, tail, comments_only);
             let text = printed(&value);
             Done::new(value, text)
         }
@@ -529,6 +668,56 @@ async fn send(hub: &dyn Hub, asked: &Asked, wait: u32, limit: &str) -> Result<Ca
     Ok(Came::Done(value))
 }
 
+async fn ask_show_tail(
+    hub: &dyn Hub,
+    mut asked: Asked,
+    tail: usize,
+    comments_only: bool,
+    wait: u32,
+) -> Result<Done> {
+    let mut buffer = TailBuffer::new(tail, comments_only);
+    let mut seen = BTreeSet::new();
+    let mut filling = false;
+    loop {
+        let mut page = match send(hub, &asked, wait, FIND_WAIT_HINT).await? {
+            Came::Done(value) => value,
+            Came::Refused(value, why) => return Err(WithValue::new(why, value).into()),
+        };
+        let next = page["next"].as_str().map(str::to_owned);
+        if seen.is_empty() && next.is_none() {
+            return Ok(rendered(page, asked.view));
+        }
+        if page["filling"] == true {
+            filling = true;
+        }
+        let page_texts = page
+            .get_mut("issue")
+            .and_then(|issue| issue.get_mut("texts"))
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        buffer.push_page(page_texts);
+        match next {
+            Some(cursor) => {
+                if !seen.insert(cursor.clone()) {
+                    bail!("repeated pagination cursor from forge");
+                }
+                asked.body["after"] = json!(cursor);
+            }
+            None => {
+                if filling {
+                    page["filling"] = json!(true);
+                }
+                if let Some(texts) = page.get_mut("issue").and_then(|i| i.get_mut("texts")) {
+                    *texts = Value::Array(buffer.into_texts());
+                }
+                let text = printed(&page);
+                return Ok(Done::new(page, text));
+            }
+        }
+    }
+}
+
 /// Ask it, each kind for its own time. `err` is told the key of a write before it is sent.
 pub(crate) async fn ask(
     hub: &dyn Hub,
@@ -539,11 +728,13 @@ pub(crate) async fn ask(
     if asked.kind == write::KIND {
         return write::ask(hub, asked, caller.write.limit_s, err).await;
     }
+    let wait = caller.find.answer_wait_s;
+    if let View::Show(Some(tail), comments_only) = asked.view {
+        return ask_show_tail(hub, asked, tail, comments_only, wait).await;
+    }
     let mut fields = ["labels", "without_labels"].into_iter();
     let filtered = fields.any(|field| asked.body.get(field).is_some());
-    let wait = caller.find.answer_wait_s;
-    let hint = "[forge.find] answer_wait_s: see the health of forge, and ask again";
-    match send(hub, &asked, wait, hint).await? {
+    match send(hub, &asked, wait, FIND_WAIT_HINT).await? {
         Came::Done(value) => {
             let mut rows = value["issues"].as_array().into_iter().flatten();
             if filtered && rows.any(|row| row.get("labels").is_none()) {
