@@ -63,6 +63,16 @@ impl FileLock {
     }
 }
 
+/// The locks of a bridge's process in its data directory. They go after its runtime,
+/// which ends what was cut short: the next bridge must not recover that before.
+#[derive(Default)]
+pub struct Locks {
+    /// `bridge.lock`, of the bridge that serves.
+    pub serving: Option<FileLock>,
+    /// `bridge.finishing`, of the one that ends its last turns beside it.
+    pub finishing: Option<FileLock>,
+}
+
 /// A seat's lock file as this process has it, for all that act for the seat here.
 pub struct SeatLock {
     _file: FileLock,

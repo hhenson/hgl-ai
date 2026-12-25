@@ -626,13 +626,16 @@ pub(super) async fn begin(
     }
     // A wait can have ended since the job was made.
     job.asks(&doc.value, &given_up, found.as_ref());
-    if !doc.save_if_current(bus, next).await? {
+    if bus.stopping() || !doc.save_if_current(bus, next).await? {
         return Ok(Begun::Not);
     }
     // The other bridge of this host can have written a wait since admission looked. From
-    // here on it writes one after this turn. A rule changed during admission is
-    // processed in watch order.
-    if !admission.free_elsewhere(bus).await || !dispatch::current(bus, rules).await? {
+    // here on it writes one after this turn. A rule or the login's allowance changed
+    // during admission is processed in watch order.
+    if !admission.free_elsewhere(bus).await
+        || !dispatch::current(bus, rules).await?
+        || accounts::unheard(bus, &job.request["binding"]["account"]).await?
+    {
         withdraw(bus, &mut doc, &job.id).await?;
         return Ok(Begun::Not);
     }
@@ -741,6 +744,7 @@ pub(super) fn run(
 ) -> RunningTurn {
     let (decision, rx) = mpsc::channel(4);
     let warning = Arc::new(Mutex::new(None));
+    let login = cfg.binding["account"].clone();
     let mut handler = note_send::Handler::new(
         bus.direct(),
         cfg,
@@ -755,11 +759,15 @@ pub(super) fn run(
         delivery: None,
         topic: None,
         claims: None,
+        login,
         decision,
         warning,
         ending: false,
     };
     let program = opts.roles.clone();
+    if let Some(link) = &bus.link {
+        link.runs(true);
+    }
     let tree = job.tree.take();
     turns.spawn(async move {
         let _tree = tree;
@@ -1025,7 +1033,8 @@ pub(super) async fn first(
         .amend(bus, &|value: &Value| {
             let here = bindings::in_force(value)
                 .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"]);
-            if value["turn"]["id"] != id || !here {
+            // Asked at each try: the stop can come between two.
+            if value["turn"]["id"] != id || !here || bus.stopping() {
                 return Ok(None);
             }
             let mut next = value.clone();

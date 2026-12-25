@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "ov-20261226-b-end-names-a-commit",
+    "kind": "req.integration.override",
+    "v": 1,
+    "time": "20261226T011000Z",
+    "sender": "operator",
+    "until": "20261226T011500Z",
+    "reply": "_INBOX.operator.ov-20261226-b-end-names-a-commit"
+  },
+  "body": {
+    "way": "end",
+    "item": {
+      "id": "89abcdef0123456789abcdef0123456789abcdef"
+    },
+    "reason": "the host restarts for maintenance"
+  }
+}

@@ -120,6 +120,7 @@ fn in_force(cap: &Cap) -> Settings {
     let duration = |text: &str| parse_duration(text).expect("validated");
     Settings {
         total: u64::from(cap.total_gib) << 30,
+        count_percent: cap.count_percent,
         reserve: u64::from(cap.reserve_gib) << 30,
         start_percent: cap.start_percent,
         block_for: duration(&cap.block_for),
@@ -170,6 +171,7 @@ mod tests {
         let mut config = Config::new("h");
         config.cap = Cap {
             total_gib: 300,
+            count_percent: 50,
             reserve_gib: 48,
             start_percent: 10,
             block_for: "0".into(),
@@ -180,6 +182,7 @@ mod tests {
         std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
         let set = Settings {
             total: 300 << 30,
+            count_percent: 50,
             reserve: 48 << 30,
             start_percent: 10,
             block_for: Duration::ZERO,

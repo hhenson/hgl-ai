@@ -1,0 +1,24 @@
+{
+  "args": [
+    "layers",
+    "AGENTS.md"
+  ],
+  "request": {
+    "tree": {
+      "AGENTS.md": "<!-- hgl-ai:layer project hgl-ai; cap 100; keeper architect -->\n# hgl-ai\n\n- Farm code is Rust. [hgl-ai#1444]\n"
+    }
+  },
+  "exit": 0,
+  "result": {
+    "rules": [],
+    "files": [],
+    "layers": [
+      {
+        "file": "AGENTS.md",
+        "layer": "project hgl-ai",
+        "tokens": 28,
+        "cap": 100
+      }
+    ]
+  }
+}
