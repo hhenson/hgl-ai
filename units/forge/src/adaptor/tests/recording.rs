@@ -30,7 +30,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         receipts: receipts::Receipts::new(ReceiptFigures::default(), None),
         find,
         later: Default::default(),
-        writes: write::Writes::new(WriteFigures::default(), None),
+        writes: write::Writes::new(WriteFigures::default(), crate::http::TIMEOUT_S, None),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
         turns: Default::default(),

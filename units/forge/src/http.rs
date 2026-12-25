@@ -9,7 +9,7 @@
 mod transport;
 
 pub use transport::split_included;
-pub use transport::{Boxed, Http, JSON, Method, Reply, Request, TEXT, Transport};
+pub use transport::{Boxed, Http, JSON, Method, Reply, Request, TEXT, TIMEOUT_S, Transport};
 
 #[cfg(test)]
 pub mod scripted;

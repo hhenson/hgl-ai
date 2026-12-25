@@ -43,9 +43,18 @@ hgl-ai forge override read REPO N --reason TEXT [--thread ID] [--id ID]
 hgl-ai forge override skip|unskip MESSAGE --reason TEXT [--thread ID] [--id ID]
 ```
 
-The operator's own `[hub]` sends it. `override` alone lists the ways. Without an answer the
+The operator's own `[hub]` sends it. `override` alone lists the ways. Without an answer in
+`answer_wait_s` of `[forge.override]` (default `300`, read on the caller's own host) the
 outcome is not known: ask again with the `--id` that the command prints. In the table a
 command without its group is one of these.
+
+```toml
+[forge.http]
+timeout_s = 30        # how long one HTTP request to the forge may take (read at start only)
+
+[forge.override]
+answer_wait_s = 300   # how long `hgl-ai forge override` waits for the answer
+```
 
 | What stalls | The way past it |
 | --- | --- |
@@ -507,6 +516,7 @@ closes it then and there, with the task's issue also where only the binding name
 ```toml
 [forge.landed]
 retry_s = 30   # the wait after a comment or closure that could not be made
+shown = 5      # so many open issues the health check `landed` names
 ```
 
 It works like `[forge.risk]` below. The health check `landed` shows it.
@@ -566,8 +576,10 @@ or skipped first.
 
 ```toml
 [forge.decided]
-retry_s = 30    # the wait after a comment that could not be written
-quoted = 4000   # the most characters of one text; at most 20000
+retry_s = 30        # the wait after a comment that could not be written
+quoted = 4000       # the most characters of one text; at most most_quoted
+most_quoted = 20000 # upper ceiling on quoted
+short = 400         # the most characters of a title, an option line or a sanitized name
 console_url = "https://console.example"  # no default; the link is <console_url>/t/<thread>
 ```
 
@@ -611,7 +623,7 @@ that the forge named in its answer to the other key is passed over. Both are
 found again by that last line and the account, a new issue among those updated since its
 `first_attempt`. A change of a label or a dependency is found by the state of the issue
 and, if somebody changed it back since, by the account's own row in the timeline. So a
-repeat does not undo what came later. Only the rows from ten minutes before the write on are
+repeat does not undo what came later. Only the rows from `skew_s` before the write on are
 read, in one answer (`page=0&since=`), so an old and long timeline holds no write back.
 Where that answer is too large, as long after a lost write, the time is read in parts
 (`before=`). A dependency's answer always has the state of now.
@@ -652,8 +664,9 @@ take that one.
 ```toml
 [forge.write]
 retry_s = 5     # the wait before the forge is looked at again
-settle_s = 120  # so long a write with no answer can still arrive; at least 60
+settle_s = 120  # so long a write with no answer can still arrive; more than [forge.http] timeout_s
 limit_s = 300   # the time of a request that names no `until`
+skew_s = 600    # clock-skew lookback subtracted from `?since=` when reading back a write
 ```
 
 It works like `[forge.risk]` below. The health check `write` shows it.
@@ -1126,9 +1139,12 @@ Outside a turn an unknown key of `[forge]` in the host file, or a wrong `[forge.
   a repository neither private nor internal, and hides it all the same. A bridge's
   search leaves it out and names it in `withheld`, or is refused where it asks for it or where
   nothing else is left. The forge is asked for this at a start, before any full read, and every
-  `visibility_s`. A failed answer counts as not known, and a good one holds for three of these
-  at most; after that the health check warns. A webhook that says so counts at once.
-- **Bounds:** a hit has at most 1000 characters.
+  `visibility_s`. A failed answer counts as not known, and a good one holds for
+  `visibility_looks` of these at most; after that the health check warns. A webhook that says
+  so counts at once.
+- **Bounds:** a hit has at most `hit_chars` characters, and one encoded answer holds at most
+  `answer_bytes` bytes (leaving at least 16 KiB of a hub message); a page that cannot fit its
+  minimum content is refused.
 - **Not searched:** the text of reviews and their inline comments.
 
 `filling` and `withheld` are in `forge-find-result.v2`. Version 1 gets them too, and its
@@ -1137,15 +1153,20 @@ readers ignore them.
 ```toml
 [forge.find]
 # dir = "/an/absolute/path"  # else hgl-ai/forge/issues in $XDG_STATE_HOME, or in .local/state at home
-pace_ms = 1000      # between two requests of the copy
-every_s = 21600     # from one full read to the next
-visibility_s = 60   # from one question whether a repository is public to the next
-retry_s = 60        # the wait after a failure
-rows = 20           # the issues of one answer, at most
-hits = 5            # the places shown of one issue
-side_chars = 200    # of the sentence, on each side of a hit
-slow_ms = 500       # the health check warns of a slower search
-answer_wait_s = 30  # how long the command waits, on its own host
+pace_ms = 1000         # between two requests of the copy
+every_s = 21600        # from one full read to the next
+visibility_s = 60      # from one question whether a repository is public to the next
+visibility_looks = 3   # how many of visibility_s a public check holds
+retry_s = 60           # the wait after a failure
+skew_s = 3600          # clock-skew lookback when listing edited comments
+comment_tries = 3      # total attempts for a comment list that changes while read
+rows = 20              # the issues of one answer, at most
+hits = 5               # the places shown of one issue
+hit_chars = 1000       # the longest hit in characters
+side_chars = 200       # of the sentence, on each side of a hit
+answer_bytes = 262144  # the most encoded bytes of one answer page
+slow_ms = 500          # the health check warns of a slower search
+answer_wait_s = 30     # how long the command waits, on its own host
 ```
 
 It is read again each time, but `dir` only at a start. The health check `issues` shows how far

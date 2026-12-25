@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    cut,
+    cut, intake,
     list::{List, Names},
     prepare::{IDLE, START, on_github, waits_of},
     redact::line,
@@ -431,13 +431,13 @@ fn sync_of(repo: &str, synced: &Synced) -> (String, Value, Option<Stall>) {
 }
 
 /// What the service says of the runs of one repository that their documents do not: that none
-/// could be started, or that the settings do not name it. Of one that is `open` the first is
+/// could be started, that the settings do not name it, or that the intake from GitHub stopped. Of one that is `open` the first is
 /// from before it: another run is not tried beside it.
 fn started(repo: &str, open: bool, synced: &Synced) -> Vec<Stall> {
     let checks = synced.iter().flatten().filter(|c| c.level != Level::Ok);
     let of = |check: &Check| {
         let named = |prefix: &str| check.name.strip_prefix(prefix) == Some(repo);
-        let step = [(START, "start"), (IDLE, "run")];
+        let step = [(START, "start"), (IDLE, "run"), (intake::CHECK, "intake")];
         let (prefix, step) = step.into_iter().find(|(prefix, _)| named(prefix))?;
         if open && prefix == START {
             return None;

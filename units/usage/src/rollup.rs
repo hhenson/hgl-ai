@@ -3,14 +3,18 @@
 //!
 //! Private documents keep event-level state keyed by event/turn id so duplicates, out-of-order
 //! deliveries and restarts converge to the exact same totals and outlive evicted timelines:
-//! - `doc.usage.record-task.<repo>.<issue>`: per-task bindings, runs, failed turns, receipts,
-//!   escaped defects, class and completion marks.
-//! - `doc.usage.record-head.<repo>.<head>`: commit-to-task cross-reference for `evt.roles.escaped`
-//!   and receipts/landings that arrive without `about.issue` or out of order.
+//! - `doc.usage.record-task.<repo>.<issue>`: per-task worker/topic bindings, runs, failed turns,
+//!   receipts, escaped defects, class and completion marks.
+//! - `doc.usage.record-head.<repo>.<head>`: commit-to-task cross-reference and merge aliases for
+//!   `evt.roles.escaped` and receipts/landings that arrive without `about.issue` or out of order.
 //! - `doc.usage.record-control.<seat>.<YYYYMMDD>`: control-seat turns and runs by day.
-//! - `doc.usage.record-model.<account>.<model>` and `doc.usage.record-host.<host>`: per-target
-//!   contributions from tasks and control seats, from which the public documents are rendered.
+//! - `doc.usage.record-mshard.<account>.<model>.<shard>` and
+//!   `doc.usage.record-hshard.<host>.<shard>`: bounded per-month/bucket contribution shards,
+//!   revision-fenced against delayed publishers across instances.
+//! - `doc.usage.record-model.<account>.<model>` and `doc.usage.record-host.<host>`: compact
+//!   per-shard summary indexes from which bounded public documents are rendered.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
@@ -20,6 +24,7 @@ use hgl_ai_kit::{Doc, Hub, HubError, Message, Seat, key_token};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::run::{ProviderTurnUsage, RunSeat};
 use crate::schema;
@@ -32,6 +37,14 @@ pub const ISSUE: &str = "evt.forge.issue";
 pub const LANDED: &str = "evt.lander.landed";
 /// Present once earlier events from before this fold existed have been counted.
 const HISTORY: &str = "doc.usage.record-history";
+/// Safe ceiling for public `doc.usage.model.*` / `doc.usage.host.*` values (KV cap is 1,114,112).
+pub const MAX_PUBLIC_BYTES: usize = 900_000;
+/// Maximum `key-token.v1` length (`kit/src/hub/seat.rs`).
+const MAX_KEY_TOKEN: usize = 300;
+/// Maximum `record.v1` `by[].role` length.
+const MAX_ROLE_LEN: usize = 32;
+/// Maximum `doc.usage.model.v1` `model` length.
+const MAX_MODEL_LEN: usize = 128;
 
 /// The highest `(place, id)` folded into a record.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -91,7 +104,7 @@ impl RecordKey {
         }
     }
 
-    fn private_doc_name(&self) -> Result<String> {
+    fn index_doc_name(&self) -> Result<String> {
         match self {
             Self::Model { account, model } => {
                 let acct = key_token(account).map_err(anyhow::Error::msg)?;
@@ -101,6 +114,20 @@ impl RecordKey {
             Self::Host { host } => {
                 let h = key_token(host).map_err(anyhow::Error::msg)?;
                 Ok(format!("doc.usage.record-host.{h}"))
+            }
+        }
+    }
+
+    pub fn shard_doc_name(&self, shard: &str) -> Result<String> {
+        match self {
+            Self::Model { account, model } => {
+                let acct = key_token(account).map_err(anyhow::Error::msg)?;
+                let mdl = key_token(model).map_err(anyhow::Error::msg)?;
+                Ok(format!("doc.usage.record-mshard.{acct}.{mdl}.{shard}"))
+            }
+            Self::Host { host } => {
+                let h = key_token(host).map_err(anyhow::Error::msg)?;
+                Ok(format!("doc.usage.record-hshard.{h}.{shard}"))
             }
         }
     }
@@ -126,13 +153,12 @@ impl Target {
         }
         if let (Some(account), Some(model)) = (&self.account, &self.model)
             && is_seat(account)
-            && is_model(model)
             && key_token(account).is_ok()
-            && key_token(model).is_ok()
+            && let Some(fitted) = fit_model(model)
         {
             keys.push(RecordKey::Model {
                 account: account.clone(),
-                model: model.clone(),
+                model: fitted,
             });
         }
         keys
@@ -179,10 +205,79 @@ fn plus(a: u64, b: u64) -> Result<u64, String> {
 /// Matches `record.v1` `by[].role`: `^[a-z][a-z0-9-]{0,31}$`.
 fn is_role(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 32
+        && s.len() <= MAX_ROLE_LEN
         && s.bytes()
             .enumerate()
             .all(|(i, b)| b.is_ascii_lowercase() || (i > 0 && (b.is_ascii_digit() || b == b'-')))
+}
+
+/// Fit a worker role (e.g. 33..38-char `review-<stage>`) or topic seat name into
+/// `record.v1` `by[].role` (`^[a-z][a-z0-9-]{0,31}$`) without silently dropping rows.
+/// Distinct inputs that do not fit keep distinct rows via an 8-hex SHA-256 suffix.
+pub fn fit_role(role: &str) -> String {
+    if is_role(role) {
+        return role.to_owned();
+    }
+    tracing::warn!(role, "shortening role name to fit record.v1 by[].role");
+    let mut sanitized = String::new();
+    for b in role.bytes() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' {
+            sanitized.push(char::from(b));
+        } else if b.is_ascii_uppercase() {
+            sanitized.push(char::from(b.to_ascii_lowercase()));
+        } else {
+            sanitized.push('-');
+        }
+    }
+    if !sanitized
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_lowercase)
+    {
+        sanitized = format!("t-{sanitized}");
+    }
+    let digest = format!("{:x}", Sha256::digest(role));
+    let prefix_max = MAX_ROLE_LEN - 9; // "-" + 8 hex digits
+    let prefix: String = sanitized.chars().take(prefix_max).collect();
+    let trimmed = prefix.trim_end_matches('-');
+    let head = if trimmed.is_empty() { "t" } else { trimmed };
+    format!("{head}-{}", &digest[..8])
+}
+
+/// Fit a valid `doc.usage.model.v1` model name into `key-token.v1`'s 300-byte limit.
+/// Models that already encode within 300 bytes stay untouched; models with many escaped
+/// punctuation characters keep the longest fitting prefix plus `-` and 16 SHA-256 hex digits.
+pub fn fit_model(model: &str) -> Option<String> {
+    if !is_model(model) {
+        return None;
+    }
+    if key_token(model).is_ok() {
+        return Some(model.to_owned());
+    }
+    tracing::warn!(
+        model,
+        "shortening model name so its key-token fits within 300 bytes"
+    );
+    let digest = format!("{:x}", Sha256::digest(model));
+    let suffix = format!("-{}", &digest[..16]);
+    let max_raw = MAX_MODEL_LEN - suffix.len();
+    let max_encoded = MAX_KEY_TOKEN - suffix.len();
+    let mut prefix = String::new();
+    let mut encoded_len = 0usize;
+    for byte in model.bytes() {
+        let step = if byte.is_ascii_alphanumeric() || byte == b'-' {
+            1
+        } else {
+            3
+        };
+        if prefix.len() + 1 > max_raw || encoded_len + step > max_encoded {
+            break;
+        }
+        prefix.push(char::from(byte));
+        encoded_len += step;
+    }
+    let fitted = format!("{prefix}{suffix}");
+    (is_model(&fitted) && key_token(&fitted).is_ok()).then_some(fitted)
 }
 
 fn hub_stamp(msg: &Message) -> Result<String, String> {
@@ -196,6 +291,28 @@ fn day_of(stamp: &str) -> Result<String, String> {
         .get(..8)
         .map(str::to_owned)
         .ok_or_else(|| "no day in the stamp".into())
+}
+
+fn month_of(stamp: &str) -> String {
+    stamp.get(..6).unwrap_or("000000").to_owned()
+}
+
+fn repo_tag(repo: &str) -> String {
+    let digest = Sha256::digest(repo);
+    format!("{:02x}{:02x}", digest[0], digest[1])
+}
+
+fn task_shard_id(task: &Task, done_at: Option<&str>, open_month: &str) -> String {
+    let tag = repo_tag(&task.repo);
+    let bucket = task.issue / 64;
+    match done_at {
+        Some(done) => format!("d-{}-{tag}-{bucket}", month_of(done)),
+        None => format!("o-{open_month}-{tag}-{bucket}"),
+    }
+}
+
+fn control_shard_id(day: &str) -> String {
+    format!("c-{}", month_of(day))
 }
 
 fn of_task(seat: &Seat, task: &Task) -> Result<(), String> {
@@ -265,6 +382,7 @@ pub struct BoundEvent {
     pub task: Task,
     pub role: String,
     pub topic: bool,
+    pub control_role: Option<String>,
     pub number: u64,
     pub target: Target,
     pub at: String,
@@ -289,13 +407,17 @@ pub struct TaskTurnEvent {
     pub task: Task,
     pub role: String,
     pub topic: bool,
+    pub control_role: Option<String>,
     pub binding: u64,
     pub turn_id: String,
     pub host: String,
     pub account: Option<String>,
     pub model: Option<String>,
     pub failed: bool,
-    pub wrote_head: Option<String>,
+    pub start_head: Option<String>,
+    pub end_head: Option<String>,
+    pub can_write: bool,
+    pub round_end_done: bool,
     pub at: String,
     pub folded: Folded,
 }
@@ -324,6 +446,9 @@ pub struct ReceiptItem {
 pub struct ReceiptEvent {
     pub repo: String,
     pub reviewer_role: Option<String>,
+    pub reviewer_host: Option<String>,
+    pub reviewer_account: Option<String>,
+    pub reviewer_model: Option<String>,
     pub items: Vec<ReceiptItem>,
     pub folded: Folded,
 }
@@ -370,7 +495,7 @@ pub enum Event {
     },
     IssueOpened {
         task: Task,
-        place: u64,
+        folded: Folded,
     },
     Landed(Box<LandedEvent>),
 }
@@ -413,6 +538,10 @@ fn read_seat(msg: &Message) -> Result<Option<Event>, String> {
     let number = binding["number"].as_u64().ok_or("no binding number")?;
     let account = binding["account"].as_str().map(str::to_owned);
     let model = binding["model"].as_str().map(str::to_owned);
+    let control_role = body["role"]
+        .as_str()
+        .filter(|r| is_role(r))
+        .map(str::to_owned);
     let (role, topic) = match seat {
         Seat::Worker { role, .. } => {
             let mut row = json!({"number": number, "host": host});
@@ -434,6 +563,7 @@ fn read_seat(msg: &Message) -> Result<Option<Event>, String> {
         task,
         role,
         topic,
+        control_role: control_role.filter(|_| topic),
         number,
         target: Target {
             host: host.to_owned(),
@@ -525,16 +655,24 @@ fn read_turn(msg: &Message) -> Result<Option<Event>, String> {
         .as_str()
         .filter(|s| is_model(s))
         .map(str::to_owned);
+    let control_role = body["role"]
+        .as_str()
+        .filter(|r| is_role(r))
+        .map(str::to_owned);
     let failed = phase == "failed";
+    let round_end_done = phase == "round-end-done";
+    let start_head = body["start_head"]
+        .as_str()
+        .filter(|h| is_head(h))
+        .map(str::to_owned);
     let end_head = body["end_head"]
         .as_str()
         .filter(|h| is_head(h))
         .map(str::to_owned);
-    let can_write = body["can_write"].as_bool().unwrap_or(false) || phase == "round-end-done";
-    let wrote_head = end_head.filter(|_| can_write);
+    let can_write = body["can_write"].as_bool().unwrap_or(false) || round_end_done;
     match seat {
         Seat::Control { name } => {
-            if phase == "round-end-done" {
+            if round_end_done {
                 return Ok(None);
             }
             Ok(Some(Event::ControlTurn(Box::new(ControlTurnEvent {
@@ -553,29 +691,22 @@ fn read_turn(msg: &Message) -> Result<Option<Event>, String> {
             ref repo,
             issue,
         } => {
-            let task = match body.get("task") {
-                Some(v) => {
-                    let t: Task = serde_json::from_value(v.clone())
-                        .map_err(|e| format!("invalid turn task: {e}"))?;
-                    of_task(&seat, &t)?;
-                    t
-                }
-                None => Task {
-                    repo: repo.clone(),
-                    issue,
-                },
-            };
+            let task = turn_task(body, &seat, repo, issue)?;
             Ok(Some(Event::TaskTurn(Box::new(TaskTurnEvent {
                 task,
                 role: role.clone(),
                 topic: false,
+                control_role: None,
                 binding: body["binding"].as_u64().unwrap_or(0),
                 turn_id,
                 host,
                 account,
                 model,
                 failed,
-                wrote_head,
+                start_head,
+                end_head,
+                can_write,
+                round_end_done,
                 at: hub_stamp(msg)?,
                 folded: Folded::of(msg),
             }))))
@@ -585,33 +716,41 @@ fn read_turn(msg: &Message) -> Result<Option<Event>, String> {
             ref repo,
             issue,
         } => {
-            let task = match body.get("task") {
-                Some(v) => {
-                    let t: Task = serde_json::from_value(v.clone())
-                        .map_err(|e| format!("invalid turn task: {e}"))?;
-                    of_task(&seat, &t)?;
-                    t
-                }
-                None => Task {
-                    repo: repo.clone(),
-                    issue,
-                },
-            };
+            let task = turn_task(body, &seat, repo, issue)?;
             Ok(Some(Event::TaskTurn(Box::new(TaskTurnEvent {
                 task,
                 role: name.clone(),
                 topic: true,
+                control_role,
                 binding: body["binding"].as_u64().unwrap_or(0),
                 turn_id,
                 host,
                 account,
                 model,
                 failed,
-                wrote_head,
+                start_head,
+                end_head,
+                can_write,
+                round_end_done,
                 at: hub_stamp(msg)?,
                 folded: Folded::of(msg),
             }))))
         }
+    }
+}
+
+fn turn_task(body: &Value, seat: &Seat, repo: &str, issue: u64) -> Result<Task, String> {
+    match body.get("task") {
+        Some(v) => {
+            let t: Task =
+                serde_json::from_value(v.clone()).map_err(|e| format!("invalid turn task: {e}"))?;
+            of_task(seat, &t)?;
+            Ok(t)
+        }
+        None => Ok(Task {
+            repo: repo.to_owned(),
+            issue,
+        }),
     }
 }
 
@@ -622,9 +761,9 @@ fn read_receipt(msg: &Message) -> Result<Option<Event>, String> {
     if !schema::accepts("evt.roles.receipt.v2", &msg.body) {
         return Err(format!("invalid {RECEIPT}.v2"));
     }
-    if !msg.env.sender.starts_with("bridge.") {
+    let Some(sender_host) = msg.env.sender.strip_prefix("bridge.") else {
         return Err("missing bridge host".into());
-    }
+    };
     let body = &msg.body;
     let repo = body["repo"]
         .as_str()
@@ -636,6 +775,19 @@ fn read_receipt(msg: &Message) -> Result<Option<Event>, String> {
         Some(Seat::Worker { role, .. }) => Some(role.clone()),
         _ => None,
     };
+    let reviewer_host = is_host(sender_host).then(|| sender_host.to_owned());
+    let reviewer_account = msg
+        .env
+        .account
+        .as_deref()
+        .filter(|a| is_seat(a))
+        .map(str::to_owned);
+    let reviewer_model = msg
+        .env
+        .model
+        .as_deref()
+        .filter(|m| is_model(m))
+        .map(str::to_owned);
     let mut items = Vec::new();
     if let Some(members) = body["members"].as_array() {
         for member in members {
@@ -698,6 +850,9 @@ fn read_receipt(msg: &Message) -> Result<Option<Event>, String> {
     Ok(Some(Event::Receipt(Box::new(ReceiptEvent {
         repo,
         reviewer_role,
+        reviewer_host,
+        reviewer_account,
+        reviewer_model,
         items,
         folded: Folded::of(msg),
     }))))
@@ -783,7 +938,7 @@ fn read_issue(msg: &Message) -> Result<Option<Event>, String> {
         })),
         Some("issue-opened") => Ok(Some(Event::IssueOpened {
             task,
-            place: msg.place.seq,
+            folded: Folded::of(msg),
         })),
         Some("issue-edited") => Ok(None),
         _ => Err("unknown issue kind".into()),
@@ -850,6 +1005,12 @@ fn read_landed(msg: &Message) -> Result<Option<Event>, String> {
 
 // --- Private state documents ---
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct PublishedSlot {
+    key: RecordKey,
+    shard: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RunEntry {
     place: u64,
@@ -888,24 +1049,32 @@ impl FailedTurn {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TurnTarget {
+    place: u64,
+    folded: Folded,
+    target: Target,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct BindingRecord {
-    #[serde(default)]
-    topic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bound: Option<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bound_folded: Option<Folded>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    turn_target: Option<(u64, Target)>,
+    turn_target: Option<TurnTarget>,
     #[serde(default)]
     runs: BTreeMap<String, RunEntry>,
     #[serde(default)]
     failed_turns: BTreeMap<String, FailedTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_at: Option<String>,
+    /// `turn_id -> end_head` for writable turns (`start_head != end_head`) and `round-end-done`.
     #[serde(default)]
-    wrote_heads: BTreeSet<String>,
+    wrote_turns: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -915,6 +1084,12 @@ struct ReceiptEntry {
     head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reviewer_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewer_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewer_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewer_model: Option<String>,
     findings: u64,
 }
 
@@ -938,14 +1113,24 @@ struct EscapedEntry {
 struct HeadRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<Task>,
+    /// For `merge_commit`/`resulting_main`: the PR head that was merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linked_head: Option<String>,
+    /// Reverse links from a PR head to its `merge_commit` and `resulting_main` aliases.
+    #[serde(default)]
+    aliases: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_landed: Option<DoneMark>,
     #[serde(default)]
     escaped: BTreeMap<String, Folded>,
     #[serde(default)]
     receipts: BTreeMap<String, ReceiptEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SeatSlot {
+    Worker(String, u64),
+    Topic(String, u64),
 }
 
 /// `doc.usage.record-task.<repo>.<issue>`.
@@ -958,20 +1143,26 @@ struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closed: Option<DoneMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    reopened: Option<u64>,
-    /// By role, then binding number (`0` for an unnumbered topic turn).
+    reopened: Option<Folded>,
+    /// Worker bindings: by worker role, then binding number (`0` if unnumbered).
     #[serde(default)]
-    bindings: BTreeMap<String, BTreeMap<u64, BindingRecord>>,
-    /// Turn id -> Target, for joining topic runs by turn id.
+    workers: BTreeMap<String, BTreeMap<u64, BindingRecord>>,
+    /// Topic bindings: by control seat name, then binding number (`0` if unnumbered).
     #[serde(default)]
-    turn_targets: BTreeMap<String, Target>,
+    topics: BTreeMap<String, BTreeMap<u64, BindingRecord>>,
+    /// `turn_id -> (Folded, Target)` for joining topic runs by turn id.
+    #[serde(default)]
+    turn_targets: BTreeMap<String, (Folded, Target)>,
+    /// `turn_id -> start_head` to filter out unmoved writable turns and debt checkpoints.
+    #[serde(default)]
+    turn_starts: BTreeMap<String, String>,
     #[serde(default)]
     receipts: BTreeMap<String, ReceiptEntry>,
     #[serde(default)]
     escaped: BTreeMap<String, EscapedEntry>,
-    /// Every target that this task has ever written a contribution to.
+    /// Every `(target, shard)` slot this task has ever written a contribution to.
     #[serde(default)]
-    published: BTreeSet<RecordKey>,
+    published: BTreeSet<PublishedSlot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1006,9 +1197,12 @@ impl TaskContribution {
 
 #[derive(Debug, Default)]
 struct RoleAcc {
+    /// Original seat role (`seat-parts.v1` worker role) for matching receipts.
+    raw_worker_role: Option<String>,
     cost: FigureSum,
     findings: u64,
     first_at: Option<String>,
+    is_writer: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1017,21 +1211,33 @@ struct TargetAcc {
     findings: u64,
     failures: u64,
     has_runs: bool,
+    /// Keyed by rendered `record.v1` role name.
     roles: BTreeMap<String, RoleAcc>,
+    first_at: Option<String>,
     folded: Folded,
 }
 
-type BindingFindings = BTreeMap<(String, u64), (u64, Folded)>;
+type SlotFindings = BTreeMap<SeatSlot, (u64, Folded)>;
+type TaskContributions = BTreeMap<RecordKey, (String, TaskContribution)>;
 
 impl TaskRecord {
-    fn apply_bound(&mut self, bound: &BoundEvent) -> Result<(), String> {
-        let rec = self
-            .bindings
-            .entry(bound.role.clone())
+    fn slot_mut(&mut self, topic: bool, name: &str, number: u64) -> &mut BindingRecord {
+        let map = if topic {
+            &mut self.topics
+        } else {
+            &mut self.workers
+        };
+        map.entry(name.to_owned())
             .or_default()
-            .entry(bound.number)
-            .or_default();
-        rec.topic = bound.topic;
+            .entry(number)
+            .or_default()
+    }
+
+    fn apply_bound(&mut self, bound: &BoundEvent) -> Result<(), String> {
+        let rec = self.slot_mut(bound.topic, &bound.role, bound.number);
+        if rec.control_role.is_none() && bound.control_role.is_some() {
+            rec.control_role = bound.control_role.clone();
+        }
         match &rec.bound {
             Some(held) if *held == bound.target => {
                 if rec.bound_folded.as_ref().is_none_or(|f| bound.folded < *f) {
@@ -1053,13 +1259,7 @@ impl TaskRecord {
     }
 
     fn apply_run(&mut self, run: &TaskRunEvent) {
-        let rec = self
-            .bindings
-            .entry(run.role.clone())
-            .or_default()
-            .entry(run.binding)
-            .or_default();
-        rec.topic = run.topic;
+        let rec = self.slot_mut(run.topic, &run.role, run.binding);
         rec.runs
             .entry(run.folded.id.clone())
             .or_insert_with(|| RunEntry {
@@ -1077,34 +1277,56 @@ impl TaskRecord {
             account: turn.account.clone(),
             model: turn.model.clone(),
         };
-        let slot = self
-            .turn_targets
-            .entry(turn.turn_id.clone())
-            .or_insert_with(|| target.clone());
-        if slot.account.is_none() && target.account.is_some() {
-            slot.account = target.account.clone();
+        if let Some(sh) = &turn.start_head {
+            self.turn_starts
+                .entry(turn.turn_id.clone())
+                .or_insert_with(|| sh.clone());
         }
-        if slot.model.is_none() && target.model.is_some() {
-            slot.model = target.model.clone();
+        let has_model = |t: &Target| t.account.is_some() && t.model.is_some();
+        match self.turn_targets.entry(turn.turn_id.clone()) {
+            std::collections::btree_map::Entry::Vacant(free) => {
+                free.insert((turn.folded.clone(), target.clone()));
+            }
+            std::collections::btree_map::Entry::Occupied(mut held) => {
+                let (held_folded, held_target) = held.get_mut();
+                let was_full = has_model(held_target);
+                let now_full = has_model(&target);
+                if (!was_full && now_full) || (was_full == now_full && turn.folded < *held_folded) {
+                    *held_folded = turn.folded.clone();
+                }
+                if held_target.account.is_none() && target.account.is_some() {
+                    held_target.account = target.account.clone();
+                }
+                if held_target.model.is_none() && target.model.is_some() {
+                    held_target.model = target.model.clone();
+                }
+            }
         }
-        let rec = self
-            .bindings
-            .entry(turn.role.clone())
-            .or_default()
-            .entry(turn.binding)
-            .or_default();
-        rec.topic = turn.topic;
-        let rank = |place: u64, t: &Target| (t.account.is_some() && t.model.is_some(), place);
+        let rec = self.slot_mut(turn.topic, &turn.role, turn.binding);
+        if rec.control_role.is_none() && turn.control_role.is_some() {
+            rec.control_role = turn.control_role.clone();
+        }
+        let rank = |place: u64, t: &Target| (has_model(t), place);
         if rec
             .turn_target
             .as_ref()
-            .is_none_or(|(p, t)| rank(turn.folded.place, &target) > rank(*p, t))
+            .is_none_or(|tt| rank(turn.folded.place, &target) > rank(tt.place, &tt.target))
         {
-            rec.turn_target = Some((turn.folded.place, target));
+            rec.turn_target = Some(TurnTarget {
+                place: turn.folded.place,
+                folded: turn.folded.clone(),
+                target,
+            });
         }
         min_stamp(&mut rec.first_at, &turn.at);
-        if let Some(head) = &turn.wrote_head {
-            rec.wrote_heads.insert(head.clone());
+        // Credit a writable turn only when it actually moved the head (`start_head != end_head`).
+        if turn.can_write
+            && let Some(eh) = &turn.end_head
+            && (turn.round_end_done || turn.start_head.as_deref() != Some(eh.as_str()))
+        {
+            rec.wrote_turns
+                .entry(turn.turn_id.clone())
+                .or_insert_with(|| eh.clone());
         }
         if turn.failed {
             let entry = FailedTurn {
@@ -1153,9 +1375,13 @@ impl TaskRecord {
         }
     }
 
-    fn apply_opened(&mut self, place: u64) {
-        if self.reopened.is_none_or(|held| place > held) {
-            self.reopened = Some(place);
+    fn apply_opened(&mut self, folded: &Folded) {
+        if self
+            .reopened
+            .as_ref()
+            .is_none_or(|held| folded.place > held.place)
+        {
+            self.reopened = Some(folded.clone());
         }
     }
 
@@ -1186,7 +1412,7 @@ impl TaskRecord {
         }
         self.closed
             .as_ref()
-            .filter(|c| self.reopened.is_none_or(|r| c.place > r))
+            .filter(|c| self.reopened.as_ref().is_none_or(|r| c.place > r.place))
     }
 
     fn task_class(&self) -> Option<(TaskClass, Folded)> {
@@ -1200,47 +1426,69 @@ impl TaskRecord {
         ))
     }
 
-    fn writer_for_head(&self, head: &str) -> Option<(String, u64)> {
-        let mut best: Option<(u64, String)> = None;
-        for (role, bindings) in &self.bindings {
+    fn moved_heads<'a>(&'a self, rec: &'a BindingRecord) -> impl Iterator<Item = &'a str> {
+        rec.wrote_turns.iter().filter_map(|(turn_id, end_head)| {
+            let unmoved = self
+                .turn_starts
+                .get(turn_id)
+                .is_some_and(|start| start == end_head);
+            (!unmoved).then_some(end_head.as_str())
+        })
+    }
+
+    fn writer_for_head(&self, head: &str) -> Option<SeatSlot> {
+        let mut best: Option<(u64, SeatSlot)> = None;
+        for (role, bindings) in &self.workers {
             for (&number, rec) in bindings {
-                if rec.wrote_heads.contains(head)
-                    && best
-                        .as_ref()
-                        .is_none_or(|(n, r)| (number, role.as_str()) > (*n, r.as_str()))
-                {
-                    best = Some((number, role.clone()));
+                if self.moved_heads(rec).any(|h| h == head) {
+                    let slot = SeatSlot::Worker(role.clone(), number);
+                    if best.as_ref().is_none_or(|(n, s)| (number, &slot) > (*n, s)) {
+                        best = Some((number, slot));
+                    }
                 }
             }
         }
-        if let Some((number, role)) = best {
-            return Some((role, number));
+        for (name, bindings) in &self.topics {
+            for (&number, rec) in bindings {
+                if self.moved_heads(rec).any(|h| h == head) {
+                    let slot = SeatSlot::Topic(name.clone(), number);
+                    if best.as_ref().is_none_or(|(n, s)| (number, &slot) > (*n, s)) {
+                        best = Some((number, slot));
+                    }
+                }
+            }
         }
-        let impl_bindings = self.bindings.get("impl")?;
+        if let Some((_, slot)) = best {
+            return Some(slot);
+        }
+        let impl_bindings = self.workers.get("impl")?;
         let (&number, _) = impl_bindings.last_key_value()?;
-        Some(("impl".to_owned(), number))
+        Some(SeatSlot::Worker("impl".to_owned(), number))
     }
 
-    fn contributions(&self, task: &Task) -> Result<BTreeMap<RecordKey, TaskContribution>, String> {
-        let mut binding_findings: BindingFindings = BTreeMap::new();
-        let mut reviewer_rounds: BTreeMap<String, u64> = BTreeMap::new();
+    fn binding_display_role(topic: bool, name: &str, rec: &BindingRecord) -> String {
+        if topic && let Some(role) = &rec.control_role {
+            return fit_role(role);
+        }
+        fit_role(name)
+    }
+
+    fn contributions(&self, task: &Task) -> Result<TaskContributions, String> {
+        let mut slot_findings: SlotFindings = BTreeMap::new();
         let mut max_receipt_folded = Folded::default();
         for receipt in self.receipts.values() {
             max_receipt_folded.bump(&receipt.folded());
-            if let Some(role) = &receipt.reviewer_role {
-                *reviewer_rounds.entry(role.clone()).or_default() += 1;
-            }
             if receipt.findings > 0
                 && let Some(writer) = self.writer_for_head(&receipt.head)
             {
-                let entry = binding_findings.entry(writer).or_default();
+                let entry = slot_findings.entry(writer).or_default();
                 entry.0 += receipt.findings;
                 entry.1.bump(&receipt.folded());
             }
         }
         for (id, esc) in &self.escaped {
             if let Some(writer) = self.writer_for_head(&esc.head) {
-                let entry = binding_findings.entry(writer).or_default();
+                let entry = slot_findings.entry(writer).or_default();
                 entry.0 += 1;
                 entry.1.bump(&Folded {
                     place: esc.place,
@@ -1249,54 +1497,142 @@ impl TaskRecord {
             }
         }
         let total_rounds = self.receipts.len() as u64;
-        let mut writer_roles = BTreeSet::new();
-        writer_roles.insert("impl".to_owned());
-        for (role, bindings) in &self.bindings {
-            if bindings.values().any(|b| !b.wrote_heads.is_empty()) {
-                writer_roles.insert(role.clone());
-            }
-        }
 
         let mut accs: BTreeMap<RecordKey, TargetAcc> = BTreeMap::new();
-        for (role, bindings) in &self.bindings {
-            for (&number, rec) in bindings {
-                // Presence for done task rows (bindings or turns).
-                let presence_target = rec
-                    .bound
-                    .as_ref()
-                    .or_else(|| rec.turn_target.as_ref().map(|(_, t)| t));
-                if let Some(target) = presence_target {
-                    for key in target.record_keys() {
-                        let role_acc = accs
-                            .entry(key)
-                            .or_default()
-                            .roles
-                            .entry(role.clone())
-                            .or_default();
-                        if let Some(at) = &rec.first_at {
-                            min_stamp(&mut role_acc.first_at, at);
+        let mut worker_role_models: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+        let mut worker_role_host_models: BTreeMap<(String, String), BTreeSet<(String, String)>> =
+            BTreeMap::new();
+
+        // Accumulate worker bindings and topic bindings completely separately.
+        for (topic, groups) in [(false, &self.workers), (true, &self.topics)] {
+            for (name, bindings) in groups {
+                for (&number, rec) in bindings {
+                    let display_role = Self::binding_display_role(topic, name, rec);
+                    let slot = if topic {
+                        SeatSlot::Topic(name.clone(), number)
+                    } else {
+                        SeatSlot::Worker(name.clone(), number)
+                    };
+                    let moved_any = self.moved_heads(rec).next().is_some();
+                    let is_writer = (!topic && name == "impl") || moved_any;
+                    let presence_target = rec
+                        .bound
+                        .as_ref()
+                        .or_else(|| rec.turn_target.as_ref().map(|tt| &tt.target));
+                    let presence_folded = rec
+                        .bound_folded
+                        .as_ref()
+                        .or_else(|| rec.turn_target.as_ref().map(|tt| &tt.folded));
+
+                    if let Some(target) = presence_target {
+                        if !topic
+                            && let (Some(a), Some(m)) = (&target.account, &target.model)
+                            && is_seat(a)
+                            && let Some(fm) = fit_model(m)
+                        {
+                            worker_role_models
+                                .entry(name.clone())
+                                .or_default()
+                                .insert((a.clone(), fm.clone()));
+                            if is_host(&target.host) {
+                                worker_role_host_models
+                                    .entry((name.clone(), target.host.clone()))
+                                    .or_default()
+                                    .insert((a.clone(), fm));
+                            }
+                        }
+                        for key in target.record_keys() {
+                            let acc = accs.entry(key).or_default();
+                            if let Some(at) = &rec.first_at {
+                                min_stamp(&mut acc.first_at, at);
+                            }
+                            let role_acc = acc.roles.entry(display_role.clone()).or_default();
+                            if !topic {
+                                role_acc.raw_worker_role = Some(name.clone());
+                            }
+                            role_acc.is_writer |= is_writer;
+                            if let Some(at) = &rec.first_at {
+                                min_stamp(&mut role_acc.first_at, at);
+                            }
                         }
                     }
-                }
 
-                // Runs.
-                if !rec.topic {
-                    if let Some(bound) = &rec.bound {
-                        let keys = bound.record_keys();
+                    // Runs.
+                    if !topic {
+                        if let Some(bound) = &rec.bound {
+                            let keys = bound.record_keys();
+                            for (run_id, run) in &rec.runs {
+                                let run_folded = Folded {
+                                    place: run.place,
+                                    id: run_id.clone(),
+                                };
+                                for key in &keys {
+                                    let acc = accs.entry(key.clone()).or_default();
+                                    acc.cost.add_tokens(run.tokens)?;
+                                    acc.has_runs = true;
+                                    acc.folded.bump(&run_folded);
+                                    if let Some(bf) = &rec.bound_folded {
+                                        acc.folded.bump(bf);
+                                    }
+                                    if let Some(at) = &rec.first_at {
+                                        min_stamp(&mut acc.first_at, at);
+                                    }
+                                    let role_acc =
+                                        acc.roles.entry(display_role.clone()).or_default();
+                                    role_acc.raw_worker_role = Some(name.clone());
+                                    role_acc.is_writer |= is_writer;
+                                    role_acc.cost.add_tokens(run.tokens)?;
+                                    if let Some(at) = &rec.first_at {
+                                        min_stamp(&mut role_acc.first_at, at);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                         for (run_id, run) in &rec.runs {
+                            let resolved = rec
+                                .bound
+                                .as_ref()
+                                .map(|t| (rec.bound_folded.as_ref(), t))
+                                .or_else(|| {
+                                    run.turn
+                                        .as_ref()
+                                        .and_then(|t| self.turn_targets.get(t))
+                                        .map(|(f, t)| (Some(f), t))
+                                })
+                                .or_else(|| {
+                                    rec.turn_target
+                                        .as_ref()
+                                        .map(|tt| (Some(&tt.folded), &tt.target))
+                                });
+                            let (id_folded, keys) = match resolved {
+                                Some((f, t)) => (f, t.record_keys()),
+                                None => (
+                                    None,
+                                    run.host
+                                        .as_ref()
+                                        .filter(|h| is_host(h) && key_token(h).is_ok())
+                                        .map(|h| vec![RecordKey::Host { host: h.clone() }])
+                                        .unwrap_or_default(),
+                                ),
+                            };
                             let run_folded = Folded {
                                 place: run.place,
                                 id: run_id.clone(),
                             };
-                            for key in &keys {
-                                let acc = accs.entry(key.clone()).or_default();
+                            for key in keys {
+                                let acc = accs.entry(key).or_default();
                                 acc.cost.add_tokens(run.tokens)?;
                                 acc.has_runs = true;
                                 acc.folded.bump(&run_folded);
-                                if let Some(bf) = &rec.bound_folded {
-                                    acc.folded.bump(bf);
+                                if let Some(idf) = id_folded {
+                                    acc.folded.bump(idf);
                                 }
-                                let role_acc = acc.roles.entry(role.clone()).or_default();
+                                if let Some(at) = &rec.first_at {
+                                    min_stamp(&mut acc.first_at, at);
+                                }
+                                let role_acc = acc.roles.entry(display_role.clone()).or_default();
+                                role_acc.is_writer |= is_writer;
                                 role_acc.cost.add_tokens(run.tokens)?;
                                 if let Some(at) = &rec.first_at {
                                     min_stamp(&mut role_acc.first_at, at);
@@ -1304,76 +1640,55 @@ impl TaskRecord {
                             }
                         }
                     }
-                } else {
-                    for (run_id, run) in &rec.runs {
-                        let resolved = rec
-                            .bound
-                            .as_ref()
-                            .or_else(|| run.turn.as_ref().and_then(|t| self.turn_targets.get(t)))
-                            .or_else(|| rec.turn_target.as_ref().map(|(_, t)| t));
-                        let keys = match resolved {
-                            Some(t) => t.record_keys(),
-                            None => run
-                                .host
-                                .as_ref()
-                                .filter(|h| is_host(h) && key_token(h).is_ok())
-                                .map(|h| vec![RecordKey::Host { host: h.clone() }])
-                                .unwrap_or_default(),
-                        };
-                        let run_folded = Folded {
-                            place: run.place,
-                            id: run_id.clone(),
-                        };
-                        for key in keys {
+
+                    // Failed turns.
+                    for ft in rec.failed_turns.values() {
+                        let target = rec.bound.clone().unwrap_or_else(|| ft.target());
+                        let ft_folded = ft.folded();
+                        for key in target.record_keys() {
                             let acc = accs.entry(key).or_default();
-                            acc.cost.add_tokens(run.tokens)?;
-                            acc.has_runs = true;
-                            acc.folded.bump(&run_folded);
+                            acc.failures += 1;
+                            acc.folded.bump(&ft_folded);
                             if let Some(bf) = &rec.bound_folded {
                                 acc.folded.bump(bf);
                             }
-                            let role_acc = acc.roles.entry(role.clone()).or_default();
-                            role_acc.cost.add_tokens(run.tokens)?;
+                            if let Some(at) = &rec.first_at {
+                                min_stamp(&mut acc.first_at, at);
+                            }
+                            let role_acc = acc.roles.entry(display_role.clone()).or_default();
+                            if !topic {
+                                role_acc.raw_worker_role = Some(name.clone());
+                            }
+                            role_acc.is_writer |= is_writer;
                             if let Some(at) = &rec.first_at {
                                 min_stamp(&mut role_acc.first_at, at);
                             }
                         }
                     }
-                }
 
-                // Failed turns.
-                for ft in rec.failed_turns.values() {
-                    let target = rec.bound.clone().unwrap_or_else(|| ft.target());
-                    let ft_folded = ft.folded();
-                    for key in target.record_keys() {
-                        let acc = accs.entry(key).or_default();
-                        acc.failures += 1;
-                        acc.folded.bump(&ft_folded);
-                        if let Some(bf) = &rec.bound_folded {
-                            acc.folded.bump(bf);
-                        }
-                        let role_acc = acc.roles.entry(role.clone()).or_default();
-                        if let Some(at) = &rec.first_at {
-                            min_stamp(&mut role_acc.first_at, at);
-                        }
-                    }
-                }
-
-                // Findings against this binding's work.
-                if let Some((fcount, ffolded)) = binding_findings.get(&(role.clone(), number))
-                    && let Some(target) = presence_target
-                {
-                    for key in target.record_keys() {
-                        let acc = accs.entry(key).or_default();
-                        acc.findings += *fcount;
-                        acc.folded.bump(ffolded);
-                        if let Some(bf) = &rec.bound_folded {
-                            acc.folded.bump(bf);
-                        }
-                        let role_acc = acc.roles.entry(role.clone()).or_default();
-                        role_acc.findings += *fcount;
-                        if let Some(at) = &rec.first_at {
-                            min_stamp(&mut role_acc.first_at, at);
+                    // Findings against this binding's work.
+                    if let Some((fcount, ffolded)) = slot_findings.get(&slot)
+                        && let Some(target) = presence_target
+                    {
+                        for key in target.record_keys() {
+                            let acc = accs.entry(key).or_default();
+                            acc.findings += *fcount;
+                            acc.folded.bump(ffolded);
+                            if let Some(pf) = presence_folded {
+                                acc.folded.bump(pf);
+                            }
+                            if let Some(at) = &rec.first_at {
+                                min_stamp(&mut acc.first_at, at);
+                            }
+                            let role_acc = acc.roles.entry(display_role.clone()).or_default();
+                            if !topic {
+                                role_acc.raw_worker_role = Some(name.clone());
+                            }
+                            role_acc.is_writer |= is_writer;
+                            role_acc.findings += *fcount;
+                            if let Some(at) = &rec.first_at {
+                                min_stamp(&mut role_acc.first_at, at);
+                            }
                         }
                     }
                 }
@@ -1382,18 +1697,44 @@ impl TaskRecord {
 
         let done = self.done_mark();
         let class = self.task_class();
+        // Retain reopen / unlabel events so removing a done row advances `folded` instead of
+        // moving backwards.
+        let reopen_folded = self
+            .closed
+            .as_ref()
+            .and_then(|c| self.reopened.as_ref().filter(|r| r.place >= c.place));
+        let unlabel_folded = done.and_then(|_| {
+            self.class.as_ref().and_then(|(place, id, cls)| {
+                cls.is_none().then(|| Folded {
+                    place: *place,
+                    id: id.clone(),
+                })
+            })
+        });
+
         let mut out = BTreeMap::new();
         for (key, mut acc) in accs {
+            if let Some(rf) = reopen_folded {
+                acc.folded.bump(rf);
+            }
+            if let Some(uf) = &unlabel_folded {
+                acc.folded.bump(uf);
+            }
             let mut done_rows = Vec::new();
             if let (Some(done_mark), Some((task_class, class_folded))) = (done, &class) {
-                for (role, role_acc) in &acc.roles {
-                    if !is_role(role) {
-                        continue;
-                    }
-                    let rounds = if writer_roles.contains(role) {
-                        total_rounds
+                for (display_role, role_acc) in &acc.roles {
+                    let (rounds, receipt_folded) = if role_acc.is_writer {
+                        (total_rounds, max_receipt_folded.clone())
+                    } else if let Some(raw_role) = &role_acc.raw_worker_role {
+                        reviewer_rounds_for(
+                            &self.receipts,
+                            raw_role,
+                            &key,
+                            &worker_role_models,
+                            &worker_role_host_models,
+                        )
                     } else {
-                        reviewer_rounds.get(role).copied().unwrap_or(0)
+                        (0, Folded::default())
                     };
                     let time_s = match (
                         role_acc.first_at.as_deref().and_then(parse_stamp),
@@ -1403,7 +1744,7 @@ impl TaskRecord {
                         _ => 0,
                     };
                     done_rows.push(DoneRow {
-                        role: role.clone(),
+                        role: display_role.clone(),
                         class: *task_class,
                         task: task.clone(),
                         done_at: done_mark.at.clone(),
@@ -1415,7 +1756,7 @@ impl TaskRecord {
                     acc.folded.bump(&done_mark.folded());
                     acc.folded.bump(class_folded);
                     if rounds > 0 {
-                        acc.folded.bump(&max_receipt_folded);
+                        acc.folded.bump(&receipt_folded);
                     }
                 }
             }
@@ -1428,11 +1769,57 @@ impl TaskRecord {
                 folded: acc.folded,
             };
             if contrib.is_nonempty() && contrib.folded.is_set() {
-                out.insert(key, contrib);
+                let open_month = acc
+                    .first_at
+                    .as_deref()
+                    .map(month_of)
+                    .unwrap_or_else(|| "000000".into());
+                let done_at = contrib.done_rows.first().map(|r| r.done_at.as_str());
+                let shard = task_shard_id(task, done_at, &open_month);
+                out.insert(key, (shard, contrib));
             }
         }
         Ok(out)
     }
+}
+
+fn reviewer_rounds_for(
+    receipts: &BTreeMap<String, ReceiptEntry>,
+    raw_role: &str,
+    key: &RecordKey,
+    role_models: &BTreeMap<String, BTreeSet<(String, String)>>,
+    role_host_models: &BTreeMap<(String, String), BTreeSet<(String, String)>>,
+) -> (u64, Folded) {
+    let mut rounds = 0u64;
+    let mut folded = Folded::default();
+    for r in receipts.values() {
+        if r.reviewer_role.as_deref() != Some(raw_role) {
+            continue;
+        }
+        let matches = match key {
+            RecordKey::Model { account, model } => {
+                if let (Some(ra), Some(rm)) = (&r.reviewer_account, &r.reviewer_model) {
+                    ra == account && fit_model(rm).as_deref() == Some(model.as_str())
+                } else if let Some(rh) = &r.reviewer_host {
+                    role_host_models
+                        .get(&(raw_role.to_owned(), rh.clone()))
+                        .is_some_and(|set| {
+                            set.len() == 1 && set.contains(&(account.clone(), model.clone()))
+                        })
+                } else {
+                    role_models.get(raw_role).is_some_and(|set| {
+                        set.len() == 1 && set.contains(&(account.clone(), model.clone()))
+                    })
+                }
+            }
+            RecordKey::Host { host } => r.reviewer_host.as_deref().is_none_or(|rh| rh == host),
+        };
+        if matches {
+            rounds += 1;
+            folded.bump(&r.folded());
+        }
+    }
+    (rounds, folded)
 }
 
 // --- Control seat records (no task) ---
@@ -1444,6 +1831,8 @@ struct ControlTurn {
     account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identified: Option<Folded>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failed: Option<Folded>,
 }
@@ -1475,7 +1864,7 @@ struct ControlRecord {
     #[serde(default)]
     runs: BTreeMap<String, ControlRun>,
     #[serde(default)]
-    published: BTreeSet<RecordKey>,
+    published: BTreeSet<PublishedSlot>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1495,6 +1884,7 @@ impl ControlContribution {
 
 impl ControlRecord {
     fn apply_turn(&mut self, turn: &ControlTurnEvent) {
+        let has_id = turn.account.is_some() && turn.model.is_some();
         let entry = self
             .turns
             .entry(turn.turn_id.clone())
@@ -1502,6 +1892,7 @@ impl ControlRecord {
                 host: turn.host.clone(),
                 account: turn.account.clone(),
                 model: turn.model.clone(),
+                identified: has_id.then(|| turn.folded.clone()),
                 failed: None,
             });
         if entry.account.is_none() && turn.account.is_some() {
@@ -1509,6 +1900,14 @@ impl ControlRecord {
         }
         if entry.model.is_none() && turn.model.is_some() {
             entry.model = turn.model.clone();
+        }
+        if has_id
+            && entry
+                .identified
+                .as_ref()
+                .is_none_or(|held| turn.folded.place < held.place)
+        {
+            entry.identified = Some(turn.folded.clone());
         }
         if turn.failed
             && entry
@@ -1548,30 +1947,35 @@ impl ControlRecord {
                 place: run.place,
                 id: run_id.clone(),
             };
-            let mut keys = Vec::new();
             if is_host(&run.host) && key_token(&run.host).is_ok() {
-                keys.push(RecordKey::Host {
-                    host: run.host.clone(),
-                });
+                let entry = out
+                    .entry(RecordKey::Host {
+                        host: run.host.clone(),
+                    })
+                    .or_default();
+                entry.cost.add_tokens(run.tokens)?;
+                entry.has_runs = true;
+                entry.folded.bump(&run_folded);
             }
             if let Some(turn_id) = &run.turn
                 && let Some(turn) = self.turns.get(turn_id)
                 && let (Some(account), Some(model)) = (&turn.account, &turn.model)
                 && is_seat(account)
-                && is_model(model)
                 && key_token(account).is_ok()
-                && key_token(model).is_ok()
+                && let Some(fitted) = fit_model(model)
             {
-                keys.push(RecordKey::Model {
-                    account: account.clone(),
-                    model: model.clone(),
-                });
-            }
-            for key in keys {
-                let entry = out.entry(key).or_default();
+                let entry = out
+                    .entry(RecordKey::Model {
+                        account: account.clone(),
+                        model: fitted,
+                    })
+                    .or_default();
                 entry.cost.add_tokens(run.tokens)?;
                 entry.has_runs = true;
                 entry.folded.bump(&run_folded);
+                if let Some(idf) = &turn.identified {
+                    entry.folded.bump(idf);
+                }
             }
         }
         out.retain(|_, c| c.is_nonempty() && c.folded.is_set());
@@ -1579,98 +1983,229 @@ impl ControlRecord {
     }
 }
 
-// --- Level-2 target aggregate documents ---
+// --- Level-2 sharded target aggregate documents ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ShardEntry<T> {
+    rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<T>,
+}
+
+/// `doc.usage.record-mshard.<account>.<model>.<shard>` or `doc.usage.record-hshard.<host>.<shard>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct TargetShard {
+    #[serde(default)]
+    tasks: BTreeMap<String, ShardEntry<TaskContribution>>,
+    #[serde(default)]
+    control: BTreeMap<String, ShardEntry<ControlContribution>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ShardSummary {
+    shard_rev: u64,
+    cost: FigureSum,
+    findings: u64,
+    failures: u64,
+    #[serde(default)]
+    done_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest_done_at: Option<String>,
+    folded: Folded,
+}
+
+impl TargetShard {
+    fn summary(&self, shard_rev: u64) -> Result<ShardSummary, String> {
+        let mut s = ShardSummary {
+            shard_rev,
+            ..ShardSummary::default()
+        };
+        for entry in self.tasks.values() {
+            let Some(c) = &entry.value else {
+                continue;
+            };
+            s.cost.add_sum(c.cost)?;
+            s.findings += c.findings;
+            s.failures += c.failures;
+            s.done_count += c.done_rows.len() as u64;
+            for row in &c.done_rows {
+                if s.newest_done_at
+                    .as_deref()
+                    .is_none_or(|prev| row.done_at.as_str() > prev)
+                {
+                    s.newest_done_at = Some(row.done_at.clone());
+                }
+            }
+            s.folded.bump(&c.folded);
+        }
+        for entry in self.control.values() {
+            let Some(c) = &entry.value else {
+                continue;
+            };
+            s.cost.add_sum(c.cost)?;
+            s.failures += c.failures;
+            s.folded.bump(&c.folded);
+        }
+        Ok(s)
+    }
+
+    fn done_rows(&self, out: &mut Vec<DoneRow>) {
+        for entry in self.tasks.values() {
+            if let Some(c) = &entry.value {
+                out.extend(c.done_rows.iter().cloned());
+            }
+        }
+    }
+}
 
 /// `doc.usage.record-model.<account>.<model>` or `doc.usage.record-host.<host>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct TargetRecord {
+struct TargetIndex {
     #[serde(default)]
-    tasks: BTreeMap<String, TaskContribution>,
-    #[serde(default)]
-    control: BTreeMap<String, ControlContribution>,
+    shards: BTreeMap<String, ShardSummary>,
     #[serde(default)]
     folded: Folded,
 }
 
-impl TargetRecord {
-    fn recompute_folded(&mut self, keep_existing_if_empty: bool) {
+impl TargetIndex {
+    fn recompute_folded(&mut self, had_doc: bool, trigger: Option<&Folded>) {
         let mut latest = Folded::default();
-        for c in self.tasks.values() {
-            latest.bump(&c.folded);
+        for s in self.shards.values() {
+            latest.bump(&s.folded);
         }
-        for c in self.control.values() {
-            latest.bump(&c.folded);
-        }
-        if latest.is_set() || !keep_existing_if_empty {
-            self.folded = latest;
+        match (latest.is_set(), had_doc) {
+            (true, _) => self.folded = latest,
+            (false, true) => {
+                if let Some(tf) = trigger {
+                    self.folded.bump(tf);
+                }
+            }
+            (false, false) => self.folded = Folded::default(),
         }
     }
 
-    fn document(&self, key: &RecordKey) -> Result<Value, String> {
+    fn totals(&self) -> Result<(FigureSum, u64, u64), String> {
         let mut cost = FigureSum::default();
         let mut findings = 0u64;
         let mut failures = 0u64;
-        let mut groups: BTreeMap<(String, TaskClass), Vec<&DoneRow>> = BTreeMap::new();
-        for c in self.tasks.values() {
-            cost.add_sum(c.cost)?;
-            findings += c.findings;
-            failures += c.failures;
-            for row in &c.done_rows {
-                groups
-                    .entry((row.role.clone(), row.class))
-                    .or_default()
-                    .push(row);
-            }
+        for s in self.shards.values() {
+            cost.add_sum(s.cost)?;
+            findings += s.findings;
+            failures += s.failures;
         }
-        for c in self.control.values() {
-            cost.add_sum(c.cost)?;
-            failures += c.failures;
-        }
-        let mut by = Vec::new();
-        for ((role, class), mut rows) in groups {
-            rows.sort_by(|a, b| a.done_at.cmp(&b.done_at).then_with(|| a.task.cmp(&b.task)));
-            let tasks: Vec<Value> = rows
-                .into_iter()
-                .map(|r| {
-                    json!({
-                        "task": r.task,
-                        "done_at": r.done_at,
-                        "time_s": r.time_s,
-                        "cost": r.cost.value(),
-                        "rounds": r.rounds,
-                        "findings": r.findings,
-                    })
-                })
-                .collect();
-            by.push(json!({
-                "role": role,
-                "class": class,
-                "tasks": tasks,
-            }));
-        }
-        let mut body = json!({
-            "cost": cost.value(),
-            "findings": findings,
-            "failures": failures,
-            "by": by,
-            "folded": self.folded,
-        });
-        let schema_id = match key {
-            RecordKey::Model { account, model } => {
-                body["account"] = json!(account);
-                body["model"] = json!(model);
-                "doc.usage.model.v1"
-            }
-            RecordKey::Host { host } => {
-                body["host"] = json!(host);
-                "doc.usage.host.v1"
-            }
-        };
-        if !schema::accepts(schema_id, &body) {
-            return Err(format!("the figures of {key:?} do not fit {schema_id}"));
-        }
-        Ok(body)
+        Ok((cost, findings, failures))
     }
+}
+
+fn json_len(v: &Value) -> usize {
+    serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
+}
+
+fn render_public(
+    key: &RecordKey,
+    cost: FigureSum,
+    findings: u64,
+    failures: u64,
+    folded: &Folded,
+    rows: &[DoneRow],
+) -> Result<Value, String> {
+    let mut groups: BTreeMap<(String, TaskClass), Vec<&DoneRow>> = BTreeMap::new();
+    for row in rows {
+        groups
+            .entry((row.role.clone(), row.class))
+            .or_default()
+            .push(row);
+    }
+    let mut by = Vec::new();
+    for ((role, class), mut group) in groups {
+        group.sort_by(|a, b| a.done_at.cmp(&b.done_at).then_with(|| a.task.cmp(&b.task)));
+        let tasks: Vec<Value> = group
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "task": r.task,
+                    "done_at": r.done_at,
+                    "time_s": r.time_s,
+                    "cost": r.cost.value(),
+                    "rounds": r.rounds,
+                    "findings": r.findings,
+                })
+            })
+            .collect();
+        by.push(json!({
+            "role": role,
+            "class": class,
+            "tasks": tasks,
+        }));
+    }
+    let mut body = json!({
+        "cost": cost.value(),
+        "findings": findings,
+        "failures": failures,
+        "by": by,
+        "folded": folded,
+    });
+    let schema_id = match key {
+        RecordKey::Model { account, model } => {
+            body["account"] = json!(account);
+            body["model"] = json!(model);
+            "doc.usage.model.v1"
+        }
+        RecordKey::Host { host } => {
+            body["host"] = json!(host);
+            "doc.usage.host.v1"
+        }
+    };
+    if !schema::accepts(schema_id, &body) {
+        return Err(format!("the figures of {key:?} do not fit {schema_id}"));
+    }
+    Ok(body)
+}
+
+fn render_public_bounded(
+    key: &RecordKey,
+    index: &TargetIndex,
+    rows: &[DoneRow],
+    max_bytes: usize,
+) -> Result<Value, String> {
+    let (cost, findings, failures) = index.totals()?;
+    let body = render_public(key, cost, findings, failures, &index.folded, rows)?;
+    if json_len(&body) <= max_bytes {
+        return Ok(body);
+    }
+    let mut newest: Vec<DoneRow> = rows.to_vec();
+    newest.sort_by(|a, b| {
+        (Reverse(&a.done_at), Reverse(&a.task), &a.role, a.class).cmp(&(
+            Reverse(&b.done_at),
+            Reverse(&b.task),
+            &b.role,
+            b.class,
+        ))
+    });
+    let mut lo = 0usize;
+    let mut hi = newest.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate = render_public(
+            key,
+            cost,
+            findings,
+            failures,
+            &index.folded,
+            &newest[..mid],
+        )?;
+        if json_len(&candidate) <= max_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    tracing::warn!(
+        kept = lo,
+        total = newest.len(),
+        "trimming older completed tasks from usage record to stay within KV size limit"
+    );
+    render_public(key, cost, findings, failures, &index.folded, &newest[..lo])
 }
 
 // --- Hub persistence helpers ---
@@ -1708,15 +2243,22 @@ async fn load<T: DeserializeOwned + Default>(
     Ok((doc, value))
 }
 
-async fn put(hub: &dyn Hub, name: &str, held: Option<&Doc>, value: Value) -> Result<bool> {
+/// Write `value` over `held` where it differs, returning the resulting KV revision.
+/// Returns `Ok(None)` on CAS conflict.
+async fn put_rev(
+    hub: &dyn Hub,
+    name: &str,
+    held: Option<&Doc>,
+    value: Value,
+) -> Result<Option<u64>> {
     let written = match held {
-        Some(doc) if doc.value == value => return Ok(true),
+        Some(doc) if doc.value == value => return Ok(Some(doc.revision.0)),
         Some(doc) => hub.doc_update(name, value, doc.revision).await,
         None => hub.doc_create(name, value).await,
     };
     match written {
-        Ok(_) => Ok(true),
-        Err(HubError::Conflict { .. }) => Ok(false),
+        Ok(rev) => Ok(Some(rev.0)),
+        Err(HubError::Conflict { .. }) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -1731,76 +2273,167 @@ async fn update_head(
     loop {
         let (doc, mut rec) = load::<HeadRecord>(hub, &name).await?;
         mutate(&mut rec);
-        if put(hub, &name, doc.as_ref(), json!(rec)).await? {
+        if put_rev(hub, &name, doc.as_ref(), json!(rec))
+            .await?
+            .is_some()
+        {
             return Ok(rec);
         }
     }
 }
 
-async fn sync_target_task(
+enum ShardPayload<'a> {
+    Task(Option<&'a TaskContribution>),
+    Control(Option<&'a ControlContribution>),
+}
+
+async fn sync_shard(
     hub: &dyn Hub,
     key: &RecordKey,
-    task_key: &str,
-    contrib: Option<&TaskContribution>,
-) -> Result<Result<(), String>> {
-    let private_name = key.private_doc_name()?;
-    let public_name = key.public_doc_name()?;
+    shard_id: &str,
+    source_key: &str,
+    source_rev: u64,
+    payload: ShardPayload<'_>,
+) -> Result<Result<Option<(TargetShard, ShardSummary)>, String>> {
+    let name = key.shard_doc_name(shard_id)?;
     loop {
-        let (priv_doc, mut target_rec) = load::<TargetRecord>(hub, &private_name).await?;
-        let pub_doc = hub.doc_get(&public_name).await?;
-        match contrib {
-            Some(c) => {
-                target_rec.tasks.insert(task_key.to_owned(), c.clone());
-            }
-            None => {
-                target_rec.tasks.remove(task_key);
-            }
-        }
-        target_rec.recompute_folded(priv_doc.is_some());
-        if !target_rec.folded.is_set() {
-            return Ok(Ok(()));
-        }
-        let body = match target_rec.document(key) {
-            Ok(body) => body,
-            Err(why) => return Ok(Err(why)),
+        let (doc, mut shard) = load::<TargetShard>(hub, &name).await?;
+        let stale = match &payload {
+            ShardPayload::Task(_) => shard
+                .tasks
+                .get(source_key)
+                .is_some_and(|held| held.rev > source_rev),
+            ShardPayload::Control(_) => shard
+                .control
+                .get(source_key)
+                .is_some_and(|held| held.rev > source_rev),
         };
-        if put(hub, &private_name, priv_doc.as_ref(), json!(target_rec)).await?
-            && put(hub, &public_name, pub_doc.as_ref(), body).await?
-        {
-            return Ok(Ok(()));
+        if stale {
+            let Some(doc) = doc else {
+                return Ok(Ok(None));
+            };
+            let summary = match shard.summary(doc.revision.0) {
+                Ok(s) => s,
+                Err(why) => return Ok(Err(why)),
+            };
+            return Ok(Ok(Some((shard, summary))));
+        }
+        let absent_removal = match &payload {
+            ShardPayload::Task(None) => !shard.tasks.contains_key(source_key),
+            ShardPayload::Control(None) => !shard.control.contains_key(source_key),
+            _ => false,
+        };
+        if absent_removal && doc.is_none() {
+            return Ok(Ok(None));
+        }
+        match &payload {
+            ShardPayload::Task(val) => {
+                shard.tasks.insert(
+                    source_key.to_owned(),
+                    ShardEntry {
+                        rev: source_rev,
+                        value: val.cloned(),
+                    },
+                );
+            }
+            ShardPayload::Control(val) => {
+                shard.control.insert(
+                    source_key.to_owned(),
+                    ShardEntry {
+                        rev: source_rev,
+                        value: val.cloned(),
+                    },
+                );
+            }
+        }
+        if let Some(shard_rev) = put_rev(hub, &name, doc.as_ref(), json!(shard)).await? {
+            let summary = match shard.summary(shard_rev) {
+                Ok(s) => s,
+                Err(why) => return Ok(Err(why)),
+            };
+            return Ok(Ok(Some((shard, summary))));
         }
     }
 }
 
-async fn sync_target_control(
+async fn collect_done_rows(
     hub: &dyn Hub,
     key: &RecordKey,
-    control_key: &str,
-    contrib: Option<&ControlContribution>,
+    index: &TargetIndex,
+    own_shards: &BTreeMap<String, (TargetShard, ShardSummary)>,
+) -> Result<Vec<DoneRow>> {
+    let mut order: Vec<(&String, &ShardSummary)> = index
+        .shards
+        .iter()
+        .filter(|(_, s)| s.done_count > 0)
+        .collect();
+    order.sort_by(|a, b| {
+        (Reverse(&a.1.newest_done_at), Reverse(a.0))
+            .cmp(&(Reverse(&b.1.newest_done_at), Reverse(b.0)))
+    });
+    // Lower bound: a `DoneRow` serializes to >120 bytes; once enough newest rows exceed
+    // `MAX_PUBLIC_BYTES`, older shards whose `newest_done_at` falls behind cannot enter `by`.
+    let enough_rows = MAX_PUBLIC_BYTES / 120;
+    let mut rows = Vec::new();
+    let mut cutoff: Option<String> = None;
+    for (shard_id, summary) in order {
+        if let (Some(bound), Some(newest)) = (&cutoff, &summary.newest_done_at)
+            && newest < bound
+        {
+            break;
+        }
+        if let Some((shard, _)) = own_shards.get(shard_id) {
+            shard.done_rows(&mut rows);
+        } else {
+            let name = key.shard_doc_name(shard_id)?;
+            let (_, shard) = load::<TargetShard>(hub, &name).await?;
+            shard.done_rows(&mut rows);
+        }
+        if rows.len() >= enough_rows {
+            rows.sort_by(|a, b| Reverse(&a.done_at).cmp(&Reverse(&b.done_at)));
+            cutoff = rows.get(enough_rows - 1).map(|r| r.done_at.clone());
+        }
+    }
+    Ok(rows)
+}
+
+async fn sync_target_index(
+    hub: &dyn Hub,
+    key: &RecordKey,
+    own_shards: &BTreeMap<String, (TargetShard, ShardSummary)>,
+    trigger: Option<&Folded>,
 ) -> Result<Result<(), String>> {
-    let private_name = key.private_doc_name()?;
+    let index_name = key.index_doc_name()?;
     let public_name = key.public_doc_name()?;
     loop {
-        let (priv_doc, mut target_rec) = load::<TargetRecord>(hub, &private_name).await?;
+        let (idx_doc, mut index) = load::<TargetIndex>(hub, &index_name).await?;
         let pub_doc = hub.doc_get(&public_name).await?;
-        match contrib {
-            Some(c) => {
-                target_rec.control.insert(control_key.to_owned(), c.clone());
-            }
-            None => {
-                target_rec.control.remove(control_key);
+        let mut any_applied = false;
+        for (shard_id, (_, summary)) in own_shards {
+            let stale = index
+                .shards
+                .get(shard_id)
+                .is_some_and(|held| held.shard_rev > summary.shard_rev);
+            if !stale && summary.shard_rev > 0 {
+                index.shards.insert(shard_id.clone(), summary.clone());
+                any_applied = true;
             }
         }
-        target_rec.recompute_folded(priv_doc.is_some());
-        if !target_rec.folded.is_set() {
+        index.recompute_folded(idx_doc.is_some(), trigger.filter(|_| any_applied));
+        if !index.folded.is_set() {
             return Ok(Ok(()));
         }
-        let body = match target_rec.document(key) {
+        let rows = collect_done_rows(hub, key, &index, own_shards).await?;
+        let body = match render_public_bounded(key, &index, &rows, MAX_PUBLIC_BYTES) {
             Ok(body) => body,
             Err(why) => return Ok(Err(why)),
         };
-        if put(hub, &private_name, priv_doc.as_ref(), json!(target_rec)).await?
-            && put(hub, &public_name, pub_doc.as_ref(), body).await?
+        if put_rev(hub, &index_name, idx_doc.as_ref(), json!(index))
+            .await?
+            .is_some()
+            && put_rev(hub, &public_name, pub_doc.as_ref(), body)
+                .await?
+                .is_some()
         {
             return Ok(Ok(()));
         }
@@ -1810,10 +2443,11 @@ async fn sync_target_control(
 async fn apply_task_update(
     hub: &dyn Hub,
     task: &Task,
+    trigger: Option<&Folded>,
     mut mutate: impl FnMut(&mut TaskRecord) -> Result<(), String>,
 ) -> Result<Result<(), String>> {
     let name = task_record_name(task)?;
-    let (targets, contribs) = loop {
+    let (source_rev, slots, contribs) = loop {
         let (doc, mut rec) = load::<TaskRecord>(hub, &name).await?;
         if let Err(why) = mutate(&mut rec) {
             return Ok(Err(why));
@@ -1822,16 +2456,49 @@ async fn apply_task_update(
             Ok(c) => c,
             Err(why) => return Ok(Err(why)),
         };
-        let mut targets = rec.published.clone();
-        targets.extend(contribs.keys().cloned());
-        rec.published = targets.clone();
-        if put(hub, &name, doc.as_ref(), json!(rec)).await? {
-            break (targets, contribs);
+        let mut slots = rec.published.clone();
+        for (key, (shard, _)) in &contribs {
+            slots.insert(PublishedSlot {
+                key: key.clone(),
+                shard: shard.clone(),
+            });
+        }
+        rec.published = slots.clone();
+        if let Some(rev) = put_rev(hub, &name, doc.as_ref(), json!(rec)).await? {
+            break (rev, slots, contribs);
         }
     };
     let task_key = task_map_key(task);
-    for key in &targets {
-        if let Err(why) = sync_target_task(hub, key, &task_key, contribs.get(key)).await? {
+    let mut by_key: BTreeMap<RecordKey, BTreeSet<String>> = BTreeMap::new();
+    for slot in slots {
+        by_key.entry(slot.key).or_default().insert(slot.shard);
+    }
+    for (key, shards) in by_key {
+        let mut own_shards = BTreeMap::new();
+        for shard_id in shards {
+            let val = contribs
+                .get(&key)
+                .and_then(|(s, c)| (*s == shard_id).then_some(c));
+            let synced = sync_shard(
+                hub,
+                &key,
+                &shard_id,
+                &task_key,
+                source_rev,
+                ShardPayload::Task(val),
+            )
+            .await?;
+            match synced {
+                Ok(Some(pair)) => {
+                    own_shards.insert(shard_id, pair);
+                }
+                Ok(None) => {}
+                Err(why) => return Ok(Err(why)),
+            }
+        }
+        if !own_shards.is_empty()
+            && let Err(why) = sync_target_index(hub, &key, &own_shards, trigger).await?
+        {
             return Ok(Err(why));
         }
     }
@@ -1842,26 +2509,59 @@ async fn apply_control_update(
     hub: &dyn Hub,
     seat: &str,
     day: &str,
+    trigger: Option<&Folded>,
     mut mutate: impl FnMut(&mut ControlRecord),
 ) -> Result<Result<(), String>> {
     let name = control_record_name(seat, day)?;
-    let (targets, contribs) = loop {
+    let shard_id = control_shard_id(day);
+    let (source_rev, slots, contribs) = loop {
         let (doc, mut rec) = load::<ControlRecord>(hub, &name).await?;
         mutate(&mut rec);
         let contribs = match rec.contributions() {
             Ok(c) => c,
             Err(why) => return Ok(Err(why)),
         };
-        let mut targets = rec.published.clone();
-        targets.extend(contribs.keys().cloned());
-        rec.published = targets.clone();
-        if put(hub, &name, doc.as_ref(), json!(rec)).await? {
-            break (targets, contribs);
+        let mut slots = rec.published.clone();
+        for key in contribs.keys() {
+            slots.insert(PublishedSlot {
+                key: key.clone(),
+                shard: shard_id.clone(),
+            });
+        }
+        rec.published = slots.clone();
+        if let Some(rev) = put_rev(hub, &name, doc.as_ref(), json!(rec)).await? {
+            break (rev, slots, contribs);
         }
     };
     let control_key = format!("{seat}.{day}");
-    for key in &targets {
-        if let Err(why) = sync_target_control(hub, key, &control_key, contribs.get(key)).await? {
+    let mut by_key: BTreeMap<RecordKey, BTreeSet<String>> = BTreeMap::new();
+    for slot in slots {
+        by_key.entry(slot.key).or_default().insert(slot.shard);
+    }
+    for (key, shards) in by_key {
+        let mut own_shards = BTreeMap::new();
+        for sid in shards {
+            let val = (sid == shard_id).then(|| contribs.get(&key)).flatten();
+            let synced = sync_shard(
+                hub,
+                &key,
+                &sid,
+                &control_key,
+                source_rev,
+                ShardPayload::Control(val),
+            )
+            .await?;
+            match synced {
+                Ok(Some(pair)) => {
+                    own_shards.insert(sid, pair);
+                }
+                Ok(None) => {}
+                Err(why) => return Ok(Err(why)),
+            }
+        }
+        if !own_shards.is_empty()
+            && let Err(why) = sync_target_index(hub, &key, &own_shards, trigger).await?
+        {
             return Ok(Err(why));
         }
     }
@@ -1873,10 +2573,13 @@ async fn apply_control_update(
 pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
     match event {
         Event::Bound(bound) => {
-            apply_task_update(hub, &bound.task, |rec| rec.apply_bound(bound)).await
+            apply_task_update(hub, &bound.task, Some(&bound.folded), |rec| {
+                rec.apply_bound(bound)
+            })
+            .await
         }
         Event::TaskRun(run) => {
-            apply_task_update(hub, &run.task, |rec| {
+            apply_task_update(hub, &run.task, Some(&run.folded), |rec| {
                 rec.apply_run(run);
                 Ok(())
             })
@@ -1890,33 +2593,50 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             tokens,
             folded,
         } => {
-            apply_control_update(hub, seat, day, |rec| {
+            apply_control_update(hub, seat, day, Some(folded), |rec| {
                 rec.apply_run(host, turn.as_deref(), *tokens, folded);
             })
             .await
         }
         Event::TaskTurn(turn) => {
-            let head_rec = match &turn.wrote_head {
-                Some(head) => Some((
-                    head.clone(),
-                    update_head(hub, &turn.task.repo, head, |h| {
+            let link_head = turn
+                .end_head
+                .as_deref()
+                .filter(|eh| {
+                    turn.can_write
+                        && (turn.round_end_done || turn.start_head.as_deref() != Some(*eh))
+                })
+                .map(str::to_owned);
+            let mut absorbed: Vec<(String, HeadRecord)> = Vec::new();
+            if let Some(head) = link_head {
+                let hrec = update_head(hub, &turn.task.repo, &head, |h| {
+                    h.task.get_or_insert_with(|| turn.task.clone());
+                })
+                .await?;
+                let aliases: Vec<String> = hrec.aliases.iter().cloned().collect();
+                absorbed.push((head.clone(), hrec));
+                // Resolve reverse links (`merge_commit` / `resulting_main`) parked by a landing
+                // without `about.issue`, and absorb any escaped/receipt events on them.
+                for alias in aliases {
+                    let arec = update_head(hub, &turn.task.repo, &alias, |h| {
                         h.task.get_or_insert_with(|| turn.task.clone());
+                        h.linked_head.get_or_insert_with(|| head.clone());
                     })
-                    .await?,
-                )),
-                None => None,
-            };
-            apply_task_update(hub, &turn.task, |rec| {
+                    .await?;
+                    absorbed.push((head.clone(), arec));
+                }
+            }
+            apply_task_update(hub, &turn.task, Some(&turn.folded), |rec| {
                 rec.apply_turn(turn);
-                if let Some((head, h)) = &head_rec {
-                    rec.absorb_head(h, head);
+                for (effective_head, h) in &absorbed {
+                    rec.absorb_head(h, effective_head);
                 }
                 Ok(())
             })
             .await
         }
         Event::ControlTurn(turn) => {
-            apply_control_update(hub, &turn.seat, &turn.day, |rec| {
+            apply_control_update(hub, &turn.seat, &turn.day, Some(&turn.folded), |rec| {
                 rec.apply_turn(turn);
             })
             .await
@@ -1928,17 +2648,20 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                     event_id: receipt.folded.id.clone(),
                     head: item.head.clone(),
                     reviewer_role: receipt.reviewer_role.clone(),
+                    reviewer_host: receipt.reviewer_host.clone(),
+                    reviewer_account: receipt.reviewer_account.clone(),
+                    reviewer_model: receipt.reviewer_model.clone(),
                     findings: item.findings,
                 };
                 if let Some(task) = &item.task {
-                    if let Err(why) = apply_task_update(hub, task, |rec| {
+                    let res = apply_task_update(hub, task, Some(&receipt.folded), |rec| {
                         rec.receipts
                             .entry(item.key.clone())
                             .or_insert_with(|| entry.clone());
                         Ok(())
                     })
-                    .await?
-                    {
+                    .await?;
+                    if let Err(why) = res {
                         return Ok(Err(why));
                     }
                 } else {
@@ -1948,13 +2671,10 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                             .or_insert_with(|| entry.clone());
                     })
                     .await?;
-                    if let Some(task) = &head_rec.task {
-                        let effective_head = head_rec
-                            .linked_head
-                            .as_deref()
-                            .unwrap_or(&item.head)
-                            .to_owned();
-                        if let Err(why) = apply_task_update(hub, task, |rec| {
+                    let (resolved_task, effective_head) =
+                        resolve_head_target(hub, &receipt.repo, &item.head, &head_rec).await?;
+                    if let Some(task) = resolved_task {
+                        let res = apply_task_update(hub, &task, Some(&receipt.folded), |rec| {
                             rec.receipts.entry(item.key.clone()).or_insert_with(|| {
                                 let mut resolved = entry.clone();
                                 resolved.head = effective_head.clone();
@@ -1962,8 +2682,8 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                             });
                             Ok(())
                         })
-                        .await?
-                        {
+                        .await?;
+                        if let Err(why) = res {
                             return Ok(Err(why));
                         }
                     }
@@ -1978,9 +2698,10 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                     .or_insert_with(|| folded.clone());
             })
             .await?;
-            if let Some(task) = &head_rec.task {
-                let effective_head = head_rec.linked_head.as_deref().unwrap_or(head).to_owned();
-                return apply_task_update(hub, task, |rec| {
+            let (resolved_task, effective_head) =
+                resolve_head_target(hub, repo, head, &head_rec).await?;
+            if let Some(task) = resolved_task {
+                return apply_task_update(hub, &task, Some(folded), |rec| {
                     rec.escaped
                         .entry(folded.id.clone())
                         .or_insert_with(|| EscapedEntry {
@@ -1998,30 +2719,41 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             class,
             folded,
         } => {
-            apply_task_update(hub, task, |rec| {
+            apply_task_update(hub, task, Some(folded), |rec| {
                 rec.apply_class(*class, folded);
                 Ok(())
             })
             .await
         }
         Event::IssueClosed { task, mark } => {
-            apply_task_update(hub, task, |rec| {
+            let tf = mark.folded();
+            apply_task_update(hub, task, Some(&tf), |rec| {
                 rec.apply_closed(mark);
                 Ok(())
             })
             .await
         }
-        Event::IssueOpened { task, place } => {
-            apply_task_update(hub, task, |rec| {
-                rec.apply_opened(*place);
+        Event::IssueOpened { task, folded } => {
+            apply_task_update(hub, task, Some(folded), |rec| {
+                rec.apply_opened(folded);
                 Ok(())
             })
             .await
         }
         Event::Landed(landed) => {
-            let mut pr_head_rec = update_head(hub, &landed.repo, &landed.head, |h| {
+            let mut commits = BTreeSet::new();
+            if landed.merge_commit != landed.head {
+                commits.insert(landed.merge_commit.clone());
+            }
+            if landed.resulting_main != landed.head {
+                commits.insert(landed.resulting_main.clone());
+            }
+            let pr_head_rec = update_head(hub, &landed.repo, &landed.head, |h| {
                 if let Some(t) = &landed.task {
                     h.task = Some(t.clone());
+                }
+                for commit in &commits {
+                    h.aliases.insert(commit.clone());
                 }
                 if h.pending_landed
                     .as_ref()
@@ -2033,13 +2765,6 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             .await?;
             let resolved_task = landed.task.clone().or_else(|| pr_head_rec.task.clone());
             let mut extra_heads = Vec::new();
-            let mut commits = BTreeSet::new();
-            if landed.merge_commit != landed.head {
-                commits.insert(landed.merge_commit.clone());
-            }
-            if landed.resulting_main != landed.head {
-                commits.insert(landed.resulting_main.clone());
-            }
             for commit in commits {
                 let hrec = update_head(hub, &landed.repo, &commit, |h| {
                     h.linked_head = Some(landed.head.clone());
@@ -2050,27 +2775,9 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                 .await?;
                 extra_heads.push(hrec);
             }
-            // If no task is known yet, propagate any parked escaped/receipt events from the
-            // merge commits onto the PR head so a later writer turn picks them all up.
-            if resolved_task.is_none()
-                && extra_heads
-                    .iter()
-                    .any(|h| !h.escaped.is_empty() || !h.receipts.is_empty())
-            {
-                pr_head_rec = update_head(hub, &landed.repo, &landed.head, |h| {
-                    for extra in &extra_heads {
-                        for (id, f) in &extra.escaped {
-                            h.escaped.entry(id.clone()).or_insert_with(|| f.clone());
-                        }
-                        for (k, r) in &extra.receipts {
-                            h.receipts.entry(k.clone()).or_insert_with(|| r.clone());
-                        }
-                    }
-                })
-                .await?;
-            }
             if let Some(task) = resolved_task {
-                return apply_task_update(hub, &task, |rec| {
+                let tf = landed.mark.folded();
+                return apply_task_update(hub, &task, Some(&tf), |rec| {
                     rec.apply_landed(&landed.mark);
                     rec.absorb_head(&pr_head_rec, &landed.head);
                     for extra in &extra_heads {
@@ -2083,6 +2790,31 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             Ok(Ok(()))
         }
     }
+}
+
+/// Follow `linked_head` when an alias head's own `task` is not populated yet, backfilling it
+/// if the linked PR head already knows its task.
+async fn resolve_head_target(
+    hub: &dyn Hub,
+    repo: &str,
+    head: &str,
+    head_rec: &HeadRecord,
+) -> Result<(Option<Task>, String)> {
+    let effective = head_rec.linked_head.as_deref().unwrap_or(head).to_owned();
+    if let Some(task) = &head_rec.task {
+        return Ok((Some(task.clone()), effective));
+    }
+    if let Some(linked) = &head_rec.linked_head {
+        let (_, linked_rec) = load::<HeadRecord>(hub, &head_record_name(repo, linked)?).await?;
+        if let Some(task) = linked_rec.task {
+            let _ = update_head(hub, repo, head, |h| {
+                h.task.get_or_insert_with(|| task.clone());
+            })
+            .await?;
+            return Ok((Some(task), effective));
+        }
+    }
+    Ok((None, effective))
 }
 
 /// Once: count the events that the hub still holds from before usage folded `doc.usage.model.*`
@@ -2120,5 +2852,173 @@ pub async fn count_history(hub: &dyn Hub) -> Result<()> {
     {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::hub::memory::MemoryHub;
+
+    /// Public record rendering trims the oldest completed task rows to stay under `max_bytes`
+    /// while preserving all-time `cost`, `findings`, and `failures`.
+    #[test]
+    fn public_record_trims_oldest_done_rows_within_byte_limit() {
+        let key = RecordKey::Host {
+            host: "host-a".into(),
+        };
+        let folded = Folded {
+            place: 50,
+            id: "land-50".into(),
+        };
+        let rows: Vec<DoneRow> = (1..=28)
+            .map(|n| DoneRow {
+                role: "impl".into(),
+                class: TaskClass::Standard,
+                task: Task {
+                    repo: "demo".into(),
+                    issue: n,
+                },
+                done_at: format!("202612{n:02}T120000Z"),
+                time_s: 120,
+                cost: FigureSum {
+                    input_tokens: 1_000,
+                    output_tokens: 100,
+                },
+                rounds: 1,
+                findings: 0,
+            })
+            .collect();
+        let mut index = TargetIndex {
+            folded: folded.clone(),
+            ..TargetIndex::default()
+        };
+        index.shards.insert(
+            "d-202612".into(),
+            ShardSummary {
+                shard_rev: 1,
+                cost: FigureSum {
+                    input_tokens: 28_000,
+                    output_tokens: 2_800,
+                },
+                findings: 7,
+                failures: 2,
+                done_count: 28,
+                newest_done_at: Some("20261228T120000Z".into()),
+                folded,
+            },
+        );
+
+        let full = render_public_bounded(&key, &index, &rows, MAX_PUBLIC_BYTES).unwrap();
+        assert_eq!(full["by"][0]["tasks"].as_array().unwrap().len(), 28);
+
+        let limit = 1_200;
+        let trimmed = render_public_bounded(&key, &index, &rows, limit).unwrap();
+        assert!(json_len(&trimmed) <= limit);
+        assert!(schema::accepts("doc.usage.host.v1", &trimmed));
+        assert_eq!(
+            trimmed["cost"],
+            json!({"input_tokens": 28_000, "output_tokens": 2_800})
+        );
+        assert_eq!(trimmed["findings"], 7);
+        assert_eq!(trimmed["failures"], 2);
+        let kept = trimmed["by"][0]["tasks"].as_array().unwrap();
+        assert!(!kept.is_empty() && kept.len() < 28);
+        // The newest task (day 28) is retained while the oldest (day 1) is trimmed.
+        assert!(kept.iter().any(|t| t["done_at"] == "20261228T120000Z"));
+        assert!(!kept.iter().any(|t| t["done_at"] == "20261201T120000Z"));
+    }
+
+    /// A delayed publisher carrying an older `source_rev` or `shard_rev` cannot overwrite
+    /// a newer contribution saved by another instance.
+    #[tokio::test]
+    async fn stale_source_and_shard_revisions_do_not_overwrite_newer_state() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        let key = RecordKey::Host {
+            host: "host-a".into(),
+        };
+        let shard = "o-202612-0000-0";
+        let newer = TaskContribution {
+            cost: FigureSum {
+                input_tokens: 500,
+                output_tokens: 50,
+            },
+            findings: 0,
+            failures: 0,
+            has_runs: true,
+            done_rows: Vec::new(),
+            folded: Folded {
+                place: 20,
+                id: "r2".into(),
+            },
+        };
+        let stale = TaskContribution {
+            cost: FigureSum {
+                input_tokens: 100,
+                output_tokens: 10,
+            },
+            findings: 0,
+            failures: 0,
+            has_runs: true,
+            done_rows: Vec::new(),
+            folded: Folded {
+                place: 10,
+                id: "r1".into(),
+            },
+        };
+
+        // Instance B writes source_rev 2 and publishes shard + index + public doc.
+        let pair_b = sync_shard(
+            &hub,
+            &key,
+            shard,
+            "demo#12",
+            2,
+            ShardPayload::Task(Some(&newer)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let mut map_b = BTreeMap::new();
+        map_b.insert(shard.to_owned(), pair_b);
+        sync_target_index(&hub, &key, &map_b, Some(&newer.folded))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Delayed instance A attempts to sync its stale source_rev 1 snapshot.
+        let pair_a = sync_shard(
+            &hub,
+            &key,
+            shard,
+            "demo#12",
+            1,
+            ShardPayload::Task(Some(&stale)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(pair_a.1.cost.input_tokens, 500);
+
+        // Even with a stale pre-computed shard_rev 0 summary, TargetIndex refuses regression.
+        let mut stale_summary = pair_a.1.clone();
+        stale_summary.shard_rev = 0;
+        stale_summary.cost.input_tokens = 100;
+        let mut map_stale = BTreeMap::new();
+        map_stale.insert(shard.to_owned(), (TargetShard::default(), stale_summary));
+        sync_target_index(&hub, &key, &map_stale, Some(&stale.folded))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let pub_doc = hub.doc_get("doc.usage.host.host-a").await.unwrap().unwrap();
+        assert_eq!(
+            pub_doc.value["cost"],
+            json!({"input_tokens": 500, "output_tokens": 50})
+        );
+        assert_eq!(pub_doc.value["folded"]["id"], "r2");
     }
 }

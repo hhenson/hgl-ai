@@ -193,7 +193,22 @@ pub struct WorkflowRun {
     pub over: Option<Result<(), String>>,
 }
 
-/// GitHub as a preparation reads it, and a sync and a rehearsal write it.
+/// An issue or a pull request that somebody outside has open on GitHub. Each text is a
+/// stranger's, as GitHub has it: [`crate::intake`] makes it safe to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub number: u64,
+    pub pull: bool,
+    pub title: String,
+    pub body: String,
+    /// The login. `None`: the account is gone.
+    pub by: Option<String>,
+    pub at: Time,
+    /// Its page, by the settings.
+    pub url: String,
+}
+
+/// GitHub as a preparation and the intake read it, and a sync and a rehearsal write it.
 /// [`crate::github::Client`] is the real one.
 #[async_trait]
 pub trait Github: Send + Sync {
@@ -235,6 +250,9 @@ pub trait Github: Send + Sync {
     /// Start the workflow with this name on the branch, also where it ran there before.
     /// [`Unanswered`]: it may have been started. With any other error it was not.
     async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> Result<()>;
+
+    /// What the public opened from `from` on and is open now: all of it, or an error.
+    async fn opened(&self, repo: &str, from: Time) -> Result<Vec<Opened>>;
 
     /// For `health`: whether it can be asked, without asking it.
     fn check(&self) -> Option<Check> {
@@ -298,6 +316,9 @@ impl Github for Absent {
         bail!(self.0)
     }
     async fn rehearse(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        bail!(self.0)
+    }
+    async fn opened(&self, _: &str, _: Time) -> Result<Vec<Opened>> {
         bail!(self.0)
     }
 }

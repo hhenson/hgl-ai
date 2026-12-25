@@ -575,6 +575,12 @@ No ask, label or result adds to it or takes from it.
 - **A file over 1 MiB** is not read: a `unit.toml`, `tests.toml` or `release.toml`. Line 1
   `fails` with its path and size, no build is asked for and the ask waits. In a merge by hand such
   a `unit.toml` leaves its unit unrecorded, with a warning in the log.
+- **Git output that grows with a change** is bounded too: 4 MiB for the hygiene diff,
+  1 MiB for commit messages, path lists and commit lists, 4 MiB for the `units/` tree
+  inventory, and 8 MiB for a batch of files read together. Past any of these limits, line 1
+  `fails` with the reason, no build is asked for and the ask waits. `override merge` gets
+  past them, up to the 64 MiB safety cap on any single Git command's stdout (such as the
+  path list read when recording touched units).
 - **The tests** of `kit` and `contracts` are the reviewed plan on main,
   `units/builder/plans/<repo>/<target>/tests.toml`. A unit's are its own in the merge.
 - **One request** goes out for each target on each platform, and each has its own build and

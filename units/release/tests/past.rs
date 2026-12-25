@@ -1,7 +1,6 @@
 //! The ways past each stall of a run (hgl-ai#4783), each from the stalled state to the work
 //! that goes on, on the kit's hub in memory. Time is the scripted clock's. Those that need a
 //! proven cut are in `prove.rs`.
-use std::sync::Arc;
 
 use chrono::Duration;
 use hgl_ai_kit::service::Status;
@@ -15,7 +14,7 @@ use hgl_ai_kit::{
 use hgl_ai_release::{
     command::{self, Cmd},
     prepare::{Act, Asked, Started, Word},
-    run, service, status,
+    run, status,
     way::{self, Order},
 };
 use serde_json::{Value, json};
@@ -711,10 +710,7 @@ fn landings(run: &Value) -> Vec<&str> {
 async fn a_tag_that_says_no_landing_is_passed_by_the_operators_word() {
     for several in [false, true] {
         let (bench, [first, second, third]) = unknown(several);
-        let hub = Arc::new(bench.unit());
-        let _running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
-            .await
-            .unwrap();
+        let _running = bench.start().await;
         let operator = bench.bus.connect("operator");
         let show = async || {
             let synced = status::synced(&operator, Duration::seconds(10)).await;
@@ -1038,11 +1034,7 @@ async fn two_deliveries_of_one_word_have_one_outcome() {
 #[tokio::test]
 async fn a_word_that_is_recorded_is_kept_there_alone() {
     let (bench, [first, second, _]) = unknown(true);
-    let service = (bench.preparer(), bench.syncer(), bench.installed());
-    let hub = Arc::new(bench.unit());
-    let running = service::start(hub, service.0, service.1, service.2)
-        .await
-        .unwrap();
+    let running = bench.start().await;
     let operator = bench.bus.connect("operator");
     for (n, commit) in [&"e".repeat(40), &first, &second].into_iter().enumerate() {
         let words = format!("base hgraph {commit} 0.9.41 --reason why --id say-{n}");
@@ -1106,9 +1098,7 @@ async fn a_word_that_is_cut_off_at_any_write_is_taken_once() {
             let mut starts = 0;
             loop {
                 starts += 1;
-                let hub = Arc::new(bench.unit());
-                let unit = (bench.preparer(), bench.syncer(), bench.installed());
-                let mut running = service::start(hub, unit.0, unit.1, unit.2).await.unwrap();
+                let mut running = bench.start().await;
                 let past = |s: &Status| !s.answered.is_empty() || !s.deferred.is_empty();
                 let status = running.wait(past).await;
                 if status.answered.is_empty() && !status.deferred.is_empty() {
@@ -1218,10 +1208,7 @@ async fn a_run_that_was_started_by_hand_ends_what_kept_the_tick_from_it() {
 #[tokio::test]
 async fn the_commands_take_a_run_past_its_stop() {
     let bench = stopped().await;
-    let hub = Arc::new(bench.unit());
-    let _running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
-        .await
-        .unwrap();
+    let _running = bench.start().await;
     let operator = bench.bus.connect("operator");
     let act = |action, version: Option<&str>| command::Act {
         action,
@@ -1298,10 +1285,7 @@ async fn is_set_aside_and_given_again(id: &str, word: &str) {
     std::fs::write(bench.file(), "[release.prepare]\nserves = [\"hgraph\"]\n").unwrap();
     bench.clock.advance(Duration::days(30));
     bench.world.down(Some("no route"));
-    let hub = Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
-        .await
-        .unwrap();
+    let mut running = bench.start().await;
     let scheduler = bench.bus.connect("scheduler");
     for (schedule, id) in [("release-prepare", id), ("watch", "tick-b")] {
         let body = json!({
@@ -1376,11 +1360,7 @@ async fn a_skip_that_the_last_version_left_half_done_is_finished() {
     bench.world.down(Some("no route"));
     std::fs::write(bench.file(), "[release.prepare]\nserves = [\"hgraph\"]\n").unwrap();
     bench.clock.advance(Duration::days(30));
-    let start = async || {
-        let unit = (bench.preparer(), bench.syncer(), bench.installed());
-        let hub = Arc::new(bench.unit());
-        service::start(hub, unit.0, unit.1, unit.2).await.unwrap()
-    };
+    let start = || bench.start();
     let mut running = start().await;
     let body = json!({
         "schedule": "release-prepare", "seq": 3, "due": utc_stamp(bench.now()),

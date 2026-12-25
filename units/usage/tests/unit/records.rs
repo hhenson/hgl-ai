@@ -6,6 +6,7 @@ use std::sync::Arc;
 use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::{About, Ctx, Draft, Handled, Hub, Message, ScriptedClock, Unit};
+use hgl_ai_usage::rollup::{fit_model, fit_role};
 use hgl_ai_usage::{UsageService, schema};
 use serde_json::{Value, json};
 
@@ -1080,6 +1081,646 @@ async fn invalid_rollup_events_are_refused() {
         assert!(
             matches!(handled, Handled::Refused(_)),
             "{id}: expected Refused, got {handled:?}"
+        );
+    }
+}
+
+/// Finding 2: landing without `about.issue` (`H -> M`), then escaped on `M`, then writer of `H`
+/// resolves the reverse alias and produces the exact same finding as writer-first order.
+#[tokio::test]
+async fn landing_without_issue_then_escaped_on_merge_then_writer_resolves() {
+    let w = Worker {
+        host: "host-a",
+        role: "impl",
+        repo: "demo",
+        issue: 81,
+        binding: 1,
+    };
+    let mut results = Vec::new();
+    for writer_first in [true, false] {
+        let b = bench();
+        b.give(Send {
+            sender: "bridge.host-a",
+            kind: "evt.bridge.seat",
+            v: 1,
+            id: "b1",
+            stamp: "20261220T100000Z",
+            about: None,
+            body: bound(&w, Some("claude-a"), Some("claude-opus-5-5")),
+        })
+        .await;
+        b.give(Send {
+            sender: "forge",
+            kind: "evt.forge.issue",
+            v: 1,
+            id: "lbl-1",
+            stamp: "20261220T100100Z",
+            about: about_repo("demo"),
+            body: issue_labelled(81, &["complexity:standard"]),
+        })
+        .await;
+        let writer = Send {
+            sender: "bridge.host-a",
+            kind: "evt.bridge.turn",
+            v: 3,
+            id: "t-write",
+            stamp: "20261220T100500Z",
+            about: about_task("demo", 81, None, None),
+            body: worker_turn(
+                &w,
+                "20261220T100200Z-host-a-impl-demo-81-1-1",
+                Some("claude-a"),
+                Some("claude-opus-5-5"),
+                Some(HEAD_1),
+            ),
+        };
+        let landing = Send {
+            sender: "lander",
+            kind: "evt.lander.landed",
+            v: 1,
+            id: "land-no-issue",
+            stamp: "20261220T101000Z",
+            about: Some(About {
+                repo: Some("demo".into()),
+                pr: Some(40),
+                head: Some(HEAD_1.into()),
+                ..About::default()
+            }),
+            body: landed_body(MERGE_1),
+        };
+        let escaped = Send {
+            sender: "bridge.host-a",
+            kind: "evt.roles.escaped",
+            v: 1,
+            id: "esc-merge",
+            stamp: "20261220T102000Z",
+            about: about_task("demo", 99, Some(40), Some(MERGE_1)),
+            body: json!({"text": "escaped via merge commit"}),
+        };
+        if writer_first {
+            b.give(writer).await;
+            b.give(landing).await;
+            b.give(escaped).await;
+        } else {
+            b.give(landing).await;
+            b.give(escaped).await;
+            b.give(writer).await;
+        }
+        let doc = b
+            .model_doc("doc.usage.model.claude-a.claude-opus-5-5")
+            .await
+            .unwrap();
+        assert_eq!(doc["findings"], 1, "writer_first={writer_first}");
+        assert_eq!(
+            doc["by"][0]["tasks"][0]["findings"], 1,
+            "writer_first={writer_first}"
+        );
+        results.push(doc);
+    }
+    assert_eq!(results[0]["findings"], results[1]["findings"]);
+    assert_eq!(results[0]["by"], results[1]["by"]);
+}
+
+/// Finding 3: an unmoved writable turn (`start_head == end_head`) and an unchanged
+/// `round-end-done` debt checkpoint do not steal findings from the binding that wrote the head.
+#[tokio::test]
+async fn unmoved_writable_turn_and_debt_checkpoint_do_not_steal_findings() {
+    let b = bench();
+    let w1 = Worker {
+        host: "host-a",
+        role: "impl",
+        repo: "demo",
+        issue: 82,
+        binding: 1,
+    };
+    let w2 = Worker {
+        host: "host-b",
+        role: "impl",
+        repo: "demo",
+        issue: 82,
+        binding: 2,
+    };
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.bridge.seat",
+        v: 1,
+        id: "b1",
+        stamp: "20261220T100000Z",
+        about: None,
+        body: bound(&w1, Some("claude-a"), Some("claude-opus-5-5")),
+    })
+    .await;
+    b.give(Send {
+        sender: "bridge.host-b",
+        kind: "evt.bridge.seat",
+        v: 1,
+        id: "b2",
+        stamp: "20261220T101000Z",
+        about: None,
+        body: bound(&w2, Some("claude-b"), Some("claude-opus-5-5")),
+    })
+    .await;
+    // Binding 1 actually moves start_head -> HEAD_1.
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.bridge.turn",
+        v: 3,
+        id: "t1",
+        stamp: "20261220T100500Z",
+        about: about_task("demo", 82, None, None),
+        body: worker_turn(
+            &w1,
+            "20261220T100200Z-host-a-impl-demo-82-1-1",
+            Some("claude-a"),
+            Some("claude-opus-5-5"),
+            Some(HEAD_1),
+        ),
+    })
+    .await;
+    // Binding 2 runs an unmoved ended turn (`start_head == end_head == HEAD_1`).
+    let mut unmoved = worker_turn(
+        &w2,
+        "20261220T101200Z-host-b-impl-demo-82-2-1",
+        Some("claude-b"),
+        Some("claude-opus-5-5"),
+        Some(HEAD_1),
+    );
+    unmoved["start_head"] = json!(HEAD_1);
+    b.give(Send {
+        sender: "bridge.host-b",
+        kind: "evt.bridge.turn",
+        v: 3,
+        id: "t2-unmoved",
+        stamp: "20261220T101500Z",
+        about: about_task("demo", 82, None, None),
+        body: unmoved,
+    })
+    .await;
+    // Binding 2 also has an unchanged `round-end-done` for a turn whose `start_head == HEAD_1`.
+    let debt_id = "20261220T101600Z-host-b-impl-demo-82-2-2";
+    let mut started = example("bridge/evt.bridge.turn.v3.examples/ok/started.json");
+    started["id"] = json!(debt_id);
+    started["host"] = json!("host-b");
+    started["seat"] = worker_seat(&w2);
+    started["task"] = json!({"repo": "demo", "issue": 82});
+    started["binding"] = json!(2);
+    started["account"] = json!("claude-b");
+    started["start_head"] = json!(HEAD_1);
+    b.give(Send {
+        sender: "bridge.host-b",
+        kind: "evt.bridge.turn",
+        v: 3,
+        id: "t2-start",
+        stamp: "20261220T101600Z",
+        about: about_task("demo", 82, None, None),
+        body: started,
+    })
+    .await;
+    let mut red = example("bridge/evt.bridge.turn.v3.examples/ok/round-end-done.json");
+    red["id"] = json!(debt_id);
+    red["host"] = json!("host-b");
+    red["seat"] = worker_seat(&w2);
+    red["task"] = json!({"repo": "demo", "issue": 82});
+    red["binding"] = json!(2);
+    red["end_head"] = json!(HEAD_1);
+    b.give(Send {
+        sender: "bridge.host-b",
+        kind: "evt.bridge.turn",
+        v: 3,
+        id: "t2-red",
+        stamp: "20261220T101700Z",
+        about: about_task("demo", 82, None, None),
+        body: red,
+    })
+    .await;
+    // Findings against HEAD_1 must stay on binding 1 (claude-a), never move to binding 2.
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.roles.receipt",
+        v: 2,
+        id: "rcpt-unmoved",
+        stamp: "20261220T102000Z",
+        about: about_task("demo", 82, Some(40), Some(HEAD_1)),
+        body: receipt("demo", 82, HEAD_1, "review", "findings", 2),
+    })
+    .await;
+
+    let a = b
+        .model_doc("doc.usage.model.claude-a.claude-opus-5-5")
+        .await
+        .unwrap();
+    assert_eq!(a["findings"], 2);
+    assert!(
+        b.model_doc("doc.usage.model.claude-b.claude-opus-5-5")
+            .await
+            .is_none()
+    );
+}
+
+/// Finding 4: a control topic named `impl` and worker `impl` on binding 1 of the same task stay
+/// in separate slots and do not charge the topic's runs to the worker's binding.
+#[tokio::test]
+async fn topic_named_impl_and_worker_impl_do_not_collide() {
+    let b = bench();
+    let w = Worker {
+        host: "host-a",
+        role: "impl",
+        repo: "demo",
+        issue: 83,
+        binding: 1,
+    };
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.bridge.seat",
+        v: 1,
+        id: "b-worker",
+        stamp: "20261220T100000Z",
+        about: None,
+        body: bound(&w, Some("claude-a"), Some("claude-opus-5-5")),
+    })
+    .await;
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.roles.run",
+        v: 2,
+        id: "r-worker",
+        stamp: "20261220T100100Z",
+        about: None,
+        body: task_run(&w, json!(1_000), json!(100)),
+    })
+    .await;
+
+    // Control seat named `impl` (role `controller`) runs a topic turn + run on demo#83 binding 1.
+    let tid = "20261220T100200Z-host-b-impl-demo-83-1-1";
+    let mut tturn = example("bridge/evt.bridge.turn.v3.examples/ok/ended-escalate-by-topic.json");
+    tturn["id"] = json!(tid);
+    tturn["host"] = json!("host-b");
+    tturn["seat"] = json!({"kind": "topic", "name": "impl", "repo": "demo", "issue": 83});
+    tturn["role"] = json!("controller");
+    tturn["task"] = json!({"repo": "demo", "issue": 83});
+    tturn["binding"] = json!(1);
+    tturn["account"] = json!("codex-b");
+    tturn["model"] = json!("gpt-5");
+    b.give(Send {
+        sender: "bridge.host-b",
+        kind: "evt.bridge.turn",
+        v: 3,
+        id: "t-topic",
+        stamp: "20261220T100300Z",
+        about: about_task("demo", 83, None, None),
+        body: tturn,
+    })
+    .await;
+    let mut trun = example("roles/evt.roles.run.v2.examples/ok/v3-topic.json");
+    trun["host"] = json!("host-b");
+    trun["seat"] = json!({"kind": "topic", "name": "impl", "repo": "demo", "issue": 83});
+    trun["task"] = json!({"repo": "demo", "issue": 83});
+    trun["binding"] = json!(1);
+    trun["turn"] = json!(tid);
+    trun["input_tokens"] = json!(2_000);
+    trun["output_tokens"] = json!(200);
+    b.give(Send {
+        sender: "bridge.host-b",
+        kind: "evt.roles.run",
+        v: 2,
+        id: "r-topic",
+        stamp: "20261220T100400Z",
+        about: None,
+        body: trun,
+    })
+    .await;
+
+    let worker_doc = b
+        .model_doc("doc.usage.model.claude-a.claude-opus-5-5")
+        .await
+        .unwrap();
+    assert_eq!(
+        worker_doc["cost"],
+        json!({"input_tokens": 1_000, "output_tokens": 100})
+    );
+    let topic_doc = b.model_doc("doc.usage.model.codex-b.gpt-5").await.unwrap();
+    assert_eq!(
+        topic_doc["cost"],
+        json!({"input_tokens": 2_000, "output_tokens": 200})
+    );
+}
+
+/// Finding 5 & Finding 6: 38-char `review-*` roles and non-role topic names produce valid
+/// `record.v1` rows, and two `review-final` models submitting one receipt each get `rounds == 1`.
+#[tokio::test]
+async fn long_review_roles_topic_names_and_per_model_reviewer_rounds() {
+    let b = bench();
+    let long_a = format!("review-{}a", "x".repeat(30));
+    let long_b = format!("review-{}b", "x".repeat(30));
+    assert_eq!(long_a.len(), 38);
+    assert_ne!(fit_role(&long_a), fit_role(&long_b));
+    assert!(fit_role(&long_a).len() <= 32);
+
+    let rev_a = Worker {
+        host: "host-a",
+        role: "review-final",
+        repo: "demo",
+        issue: 84,
+        binding: 1,
+    };
+    let rev_b = Worker {
+        host: "host-b",
+        role: "review-final",
+        repo: "demo",
+        issue: 84,
+        binding: 2,
+    };
+    let long_w = Worker {
+        host: "host-a",
+        role: &long_a,
+        repo: "demo",
+        issue: 84,
+        binding: 1,
+    };
+
+    for (id, w, acct, model) in [
+        ("b-ra", &rev_a, "codex-a", "gpt-5"),
+        ("b-rb", &rev_b, "codex-b", "gpt-6.2-sol"),
+        ("b-long", &long_w, "claude-a", "claude-opus-5-5"),
+    ] {
+        b.give(Send {
+            sender: &format!("bridge.{}", w.host),
+            kind: "evt.bridge.seat",
+            v: 1,
+            id,
+            stamp: "20261220T100000Z",
+            about: None,
+            body: bound(w, Some(acct), Some(model)),
+        })
+        .await;
+    }
+
+    // Topic whose seat name starts with a digit and underscore, with control role `designer`.
+    let mut tturn = example("bridge/evt.bridge.turn.v3.examples/ok/ended-escalate-by-topic.json");
+    tturn["id"] = json!("20261220T100100Z-host-a-1st_seat-demo-84-1-1");
+    tturn["host"] = json!("host-a");
+    tturn["seat"] = json!({"kind": "topic", "name": "1st_seat", "repo": "demo", "issue": 84});
+    tturn["role"] = json!("designer");
+    tturn["task"] = json!({"repo": "demo", "issue": 84});
+    tturn["binding"] = json!(1);
+    tturn["account"] = json!("claude-a");
+    tturn["model"] = json!("claude-opus-5-5");
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.bridge.turn",
+        v: 3,
+        id: "t-1st-seat",
+        stamp: "20261220T100100Z",
+        about: about_task("demo", 84, None, None),
+        body: tturn,
+    })
+    .await;
+
+    // Two review-final receipts, one stamped for codex-a/gpt-5 and one for codex-b/gpt-6.2-sol.
+    for (id, sender, acct, model, head, verdict) in [
+        (
+            "rcpt-a",
+            "bridge.host-a",
+            "codex-a",
+            "gpt-5",
+            HEAD_1,
+            "findings",
+        ),
+        (
+            "rcpt-b",
+            "bridge.host-b",
+            "codex-b",
+            "gpt-6.2-sol",
+            HEAD_2,
+            "clean",
+        ),
+    ] {
+        b.clock.set(parse_stamp("20261220T100500Z").unwrap());
+        let hub = b.bus.connect(sender);
+        let draft = Draft::new(
+            "evt.roles.receipt",
+            receipt("demo", 84, head, "review-final", verdict, 0),
+        )
+        .v(2)
+        .id(id)
+        .about(about_task("demo", 84, Some(40), Some(head)).unwrap())
+        .binding(acct, model);
+        hub.publish(draft).await.unwrap();
+        let msg = hub.fetch(id).await.unwrap().unwrap();
+        let handled = b.svc.handle(&b.ctx, &msg).await;
+        assert_eq!(handled, Handled::Done, "{id}");
+    }
+
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "lbl-84",
+        stamp: "20261220T100600Z",
+        about: about_repo("demo"),
+        body: issue_labelled(84, &["complexity:complex"]),
+    })
+    .await;
+    b.give(Send {
+        sender: "lander",
+        kind: "evt.lander.landed",
+        v: 1,
+        id: "land-84",
+        stamp: "20261220T101000Z",
+        about: about_task("demo", 84, Some(40), Some(HEAD_2)),
+        body: landed_body(MERGE_1),
+    })
+    .await;
+
+    let ra = b.model_doc("doc.usage.model.codex-a.gpt-5").await.unwrap();
+    let rb = b
+        .model_doc("doc.usage.model.codex-b.gpt-6_2e2-sol")
+        .await
+        .unwrap();
+    assert_eq!(ra["by"][0]["tasks"][0]["rounds"], 1);
+    assert_eq!(rb["by"][0]["tasks"][0]["rounds"], 1);
+
+    // Long review role AND `1st_seat` topic (`designer`) both appear as valid `by` rows.
+    let ca = b
+        .model_doc("doc.usage.model.claude-a.claude-opus-5-5")
+        .await
+        .unwrap();
+    let roles: Vec<&str> = ca["by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["role"].as_str().unwrap())
+        .collect();
+    assert!(roles.contains(&"designer"), "{roles:?}");
+    assert!(roles.contains(&fit_role(&long_a).as_str()), "{roles:?}");
+}
+
+/// Finding 7: `folded` advances monotonically across reopen and late identifying control turns.
+#[tokio::test]
+async fn folded_advances_on_reopen_and_late_identifying_control_turn() {
+    let b = bench();
+    let w = Worker {
+        host: "host-a",
+        role: "impl",
+        repo: "demo",
+        issue: 85,
+        binding: 1,
+    };
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.bridge.seat",
+        v: 1,
+        id: "b1",
+        stamp: "20261220T100000Z",
+        about: None,
+        body: bound(&w, Some("claude-a"), Some("claude-opus-5-5")),
+    })
+    .await;
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.roles.run",
+        v: 2,
+        id: "r1",
+        stamp: "20261220T100100Z",
+        about: None,
+        body: task_run(&w, json!(100), json!(10)),
+    })
+    .await;
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "lbl-85",
+        stamp: "20261220T100200Z",
+        about: about_repo("demo"),
+        body: issue_labelled(85, &["complexity:simple"]),
+    })
+    .await;
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "close-85",
+        stamp: "20261220T100500Z",
+        about: about_repo("demo"),
+        body: issue_closed(85),
+    })
+    .await;
+    let closed = b
+        .model_doc("doc.usage.model.claude-a.claude-opus-5-5")
+        .await
+        .unwrap();
+    assert_eq!(closed["folded"]["id"], "close-85");
+    let closed_place = closed["folded"]["place"].as_u64().unwrap();
+
+    b.give(Send {
+        sender: "forge",
+        kind: "evt.forge.issue",
+        v: 1,
+        id: "reopen-85",
+        stamp: "20261220T101000Z",
+        about: about_repo("demo"),
+        body: issue_opened(85),
+    })
+    .await;
+    let reopened = b
+        .model_doc("doc.usage.model.claude-a.claude-opus-5-5")
+        .await
+        .unwrap();
+    assert_eq!(reopened["by"], json!([]));
+    assert_eq!(reopened["folded"]["id"], "reopen-85");
+    assert!(reopened["folded"]["place"].as_u64().unwrap() > closed_place);
+
+    // Control run arrives before its clean identifying turn: model doc's `folded` names the turn.
+    let tid = "20261223T130000Z-host-a-deputy-1-2";
+    let mut run = example("roles/evt.roles.run.v2.examples/ok/v3-with-turn.json");
+    run["turn"] = json!(tid);
+    run["input_tokens"] = json!(50);
+    run["output_tokens"] = json!(5);
+    let mut clean = example("bridge/evt.bridge.turn.v3.examples/ok/ended-deputy.json");
+    clean["id"] = json!(tid);
+
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.roles.run",
+        v: 2,
+        id: "cr-early",
+        stamp: "20261223T130100Z",
+        about: None,
+        body: run,
+    })
+    .await;
+    assert!(
+        b.model_doc("doc.usage.model.claude-b.model-b")
+            .await
+            .is_none()
+    );
+    b.give(Send {
+        sender: "bridge.host-a",
+        kind: "evt.bridge.turn",
+        v: 3,
+        id: "ct-late",
+        stamp: "20261223T130200Z",
+        about: None,
+        body: clean,
+    })
+    .await;
+    let model = b
+        .model_doc("doc.usage.model.claude-b.model-b")
+        .await
+        .unwrap();
+    assert_eq!(model["folded"]["id"], "ct-late");
+}
+
+/// Finding 8: valid 128-char models whose raw `key_token` exceeds 300 bytes (e.g. 87 dots + 41
+/// letters) still publish distinct valid `doc.usage.model.*` records instead of being dropped.
+#[tokio::test]
+async fn punctuation_heavy_128_char_models_publish_distinct_records() {
+    let b = bench();
+    let m1 = format!("{}{}a", ".".repeat(87), "m".repeat(40));
+    let m2 = format!("{}{}b", ".".repeat(87), "m".repeat(40));
+    assert_eq!((m1.len(), m2.len()), (128, 128));
+    let f1 = fit_model(&m1).unwrap();
+    let f2 = fit_model(&m2).unwrap();
+    assert_ne!(f1, f2);
+
+    for (issue, id_b, id_r, model) in [(86, "b-m1", "r-m1", &m1), (87, "b-m2", "r-m2", &m2)] {
+        let w = Worker {
+            host: "host-a",
+            role: "impl",
+            repo: "demo",
+            issue,
+            binding: 1,
+        };
+        b.give(Send {
+            sender: "bridge.host-a",
+            kind: "evt.bridge.seat",
+            v: 1,
+            id: id_b,
+            stamp: "20261220T100000Z",
+            about: None,
+            body: bound(&w, Some("claude-a"), Some(model)),
+        })
+        .await;
+        b.give(Send {
+            sender: "bridge.host-a",
+            kind: "evt.roles.run",
+            v: 2,
+            id: id_r,
+            stamp: "20261220T100100Z",
+            about: None,
+            body: task_run(&w, json!(111), json!(11)),
+        })
+        .await;
+    }
+
+    let keys = b.ctx.hub.doc_keys("doc.usage.model.").await.unwrap();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    for key in keys {
+        let doc = b.model_doc(&key).await.unwrap();
+        assert_eq!(
+            doc["cost"],
+            json!({"input_tokens": 111, "output_tokens": 11})
         );
     }
 }

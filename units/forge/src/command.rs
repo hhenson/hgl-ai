@@ -3,7 +3,7 @@
 //! In a turn it goes by the turn's relay, like every command of the kit, and the bridge
 //! gives the version of the request.
 use crate::{
-    adaptor::{FindFigures, WriteFigures},
+    adaptor::{FindFigures, HttpFigures, WriteFigures},
     schema,
     text::plain,
 };
@@ -425,15 +425,14 @@ pub(crate) async fn ask(
 }
 
 /// What the command reads of `[forge]`, which on most machines is not the adaptor's.
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 pub(crate) struct Caller {
     find: FindFigures,
     write: WriteFigures,
 }
 
 /// What `[forge]` can have: the fields of the adaptor's `Settings`.
-const KEYS: [&str; 21] = [
+const KEYS: [&str; 23] = [
     "hub",
     "url",
     "events",
@@ -447,6 +446,8 @@ const KEYS: [&str; 21] = [
     "main_branch",
     "landing_settings",
     "review_bot",
+    "http",
+    "override",
     "risk",
     "read",
     "tier",
@@ -469,10 +470,18 @@ impl Caller {
             if let Some(key) = all.keys().find(|key| !KEYS.contains(&key.as_str())) {
                 bail!("[forge] of the host file has the unknown key {key:?}");
             }
-            let Self { find, write } = settings::parse_at(&text, &file, "forge")?;
+            #[derive(Default, Deserialize)]
+            #[serde(default)]
+            struct Own {
+                http: HttpFigures,
+                find: FindFigures,
+                write: WriteFigures,
+            }
+            let Own { http, find, write } = settings::parse_at(&text, &file, "forge")?;
+            let http = http.valid()?;
             Ok(Self {
                 find: find.valid()?,
-                write: write.valid()?,
+                write: write.valid_for(http.timeout_s)?,
             })
         };
         match ctx.env.contains_key(OsStr::new(RELAY_ENV)) {

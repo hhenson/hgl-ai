@@ -51,10 +51,17 @@ needs = ["step:github"]
 time = "10m"
 
 [[step]]
+name = "intake"
+run = "tests/intake"
+parser = "cargo"
+needs = ["step:sync"]
+time = "10m"
+
+[[step]]
 name = "stops"
 run = "tests/stops"
 parser = "cargo"
-needs = ["step:sync"]
+needs = ["step:intake"]
 time = "10m"
 
 [[step]]

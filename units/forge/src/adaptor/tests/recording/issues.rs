@@ -889,10 +889,13 @@ async fn an_answer_is_bounded_whatever_the_text() {
     let hit = &found["issues"][0]["hits"][0];
     assert_eq!(hit["hit"].as_str().unwrap().chars().count(), 1000);
     assert_eq!(hit["after"], "\u{2026}");
-    // The issue is still given where its place in the text is too long.
+    // Context is trimmed so the hit stays within the answer byte cap.
     let found = rig.found(json!({"words":"lighthouse"})).await;
+    assert!(found.to_string().len() <= 256 << 10);
     assert_eq!(found["issues"][0]["issue"], 51);
-    assert!(found["issues"][0].get("hits").is_none());
+    let hit = &found["issues"][0]["hits"][0];
+    assert_eq!(hit["hit"], "lighthouse");
+    assert!(hit["before"].as_str().unwrap().starts_with('\u{2026}'));
 }
 
 /// The command in a control seat's turn: there it goes by the turn's relay.
@@ -947,4 +950,162 @@ async fn the_command_searches_by_the_relay_of_a_turn() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0]["request"]["send"]["kind"], find::REQUEST);
     running.stop().await.unwrap();
+}
+
+#[test]
+fn find_figures_reject_zero_and_oversized_answers() {
+    assert!(FindFigures::default().valid().is_ok());
+    for bad in [
+        FindFigures {
+            visibility_looks: 0,
+            ..Default::default()
+        },
+        FindFigures {
+            skew_s: 0,
+            ..Default::default()
+        },
+        FindFigures {
+            comment_tries: 0,
+            ..Default::default()
+        },
+        FindFigures {
+            hit_chars: 0,
+            ..Default::default()
+        },
+        FindFigures {
+            answer_bytes: 0,
+            ..Default::default()
+        },
+        FindFigures {
+            answer_bytes: hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES,
+            ..Default::default()
+        },
+    ] {
+        assert!(bad.clone().valid().is_err(), "{bad:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn find_settings_control_hit_cap_answer_bytes_visibility_skew_and_comment_tries() {
+    // hit_chars and answer_bytes in search answers.
+    let mut rig = Rig::new();
+    let body = "passkey ".repeat(50);
+    rig.forge().item(50, "First", &body, "2026-12-17T00:00:00Z");
+    rig.forge()
+        .item(51, "Second", "passkey here", "2026-12-16T00:00:00Z");
+    let figures = FindFigures {
+        hit_chars: 40,
+        answer_bytes: 300,
+        visibility_looks: 2,
+        visibility_s: 60,
+        skew_s: 120,
+        comment_tries: 1,
+        ..FindFigures::default()
+    };
+    let repo = provider(rig.script.clone());
+    let dir = Some(rig.dir.path().to_owned());
+    rig.texts = find::Texts::new(vec![repo], dir, figures, None);
+    let start = rig.clock.now();
+    rig.once().await;
+
+    let found = rig.found(json!({"words":"passkey"})).await;
+    assert!(found.to_string().len() <= 300, "{found}");
+    let issues = found["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{found}");
+    assert!(found.get("next").is_some(), "{found}");
+    let hit = &issues[0]["hits"][0];
+    assert_eq!(hit["hit"].as_str().unwrap().chars().count(), 40);
+    assert_eq!(hit["after"], "\u{2026}");
+
+    // visibility_looks = 2 with visibility_s = 60 expires at 120 seconds.
+    *rig.clock.0.lock().unwrap() = start + chrono::Duration::seconds(119);
+    let reply = rig.ask("bridge.host-a", json!({"words":"passkey"})).await;
+    assert_eq!(reply.state, State::Done);
+    *rig.clock.0.lock().unwrap() = start + chrono::Duration::seconds(120);
+    let reply = rig.ask("bridge.host-a", json!({"words":"passkey"})).await;
+    assert_eq!(reply.state, State::Refused);
+
+    // skew_s = 120 controls `?since=` for edited comments, and comment_tries = 1 stops on a
+    // shrinking comment list without retrying.
+    for id in 1000..1060 {
+        rig.forge()
+            .comment(40, id, "the same", "2026-12-18T00:05:00Z");
+    }
+    rig.forge().withdrawn = Some(1003);
+    rig.clock.pass(7);
+    rig.once().await;
+    let calls = rig.script.calls();
+    let edited = calls
+        .iter()
+        .find(|url| url.contains("issues/comments?since="))
+        .expect("edited comments request");
+    assert!(edited.contains("since=2026-12-17T23:58:00Z"), "{edited}");
+    assert!(rig.check().detail.contains("not read"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn search_and_list_bound_the_whole_answer_and_keep_or_refuse_hits() {
+    let mut rig = Rig::new();
+    let body = format!("{} needle {}", "a".repeat(100), "b".repeat(100));
+    rig.forge().item(50, "Short", &body, "2026-12-17T00:00:00Z");
+    let big_label = "l".repeat(120);
+    rig.forge().items.get_mut(&50).unwrap()["labels"] = json!([{"name": big_label}]);
+    let set = |rig: &mut Rig, answer_bytes: usize| {
+        let figures = FindFigures {
+            answer_bytes,
+            side_chars: 100,
+            ..FindFigures::default()
+        };
+        let repo = provider(rig.script.clone());
+        let dir = Some(rig.dir.path().to_owned());
+        rig.texts = find::Texts::new(vec![repo], dir, figures, None);
+    };
+
+    // Tiny answer_bytes refuses instead of returning an oversized answer.
+    set(&mut rig, 1);
+    rig.once().await;
+    let reply = rig.ask("bridge.host-a", json!({"words":"needle"})).await;
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("answer_bytes"));
+
+    // Oversized labels on the first row of a v2 list are refused rather than exceeding the cap.
+    set(&mut rig, 180);
+    rig.once().await;
+    let reply = answered_in(
+        2,
+        &rig.texts,
+        &rig.clock,
+        "bridge.host-a",
+        json!({"repos":["alpha"],"state":"open","labels":[big_label]}),
+    )
+    .await;
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("answer_bytes"));
+
+    // A body-only match with wide context trims context rather than dropping all hits.
+    set(&mut rig, 220);
+    rig.once().await;
+    let found = rig.found(json!({"words":"needle"})).await;
+    assert!(found.to_string().len() <= 220, "{found}");
+    assert_eq!(found["issues"][0]["issue"], 50);
+    let hit = &found["issues"][0]["hits"][0];
+    assert_eq!(hit["hit"], "needle");
+    assert!(hit["before"].as_str().unwrap().starts_with('\u{2026}'));
+    assert!(hit["after"].as_str().unwrap().ends_with('\u{2026}'));
+
+    // Exact match without context fits at 156 bytes, while 151 bytes refuses rather than
+    // silently shortening "needle" to "n".
+    set(&mut rig, 156);
+    rig.once().await;
+    let found = rig.found(json!({"words":"needle"})).await;
+    assert!(found.to_string().len() <= 156, "{found}");
+    assert_eq!(found["issues"][0]["hits"][0]["hit"], "needle");
+
+    for small in [150, 151] {
+        set(&mut rig, small);
+        rig.once().await;
+        let reply = rig.ask("bridge.host-a", json!({"words":"needle"})).await;
+        assert_eq!(reply.state, State::Refused, "{small}: {reply:?}");
+        assert!(reply.reason.unwrap().contains("answer_bytes"));
+    }
 }

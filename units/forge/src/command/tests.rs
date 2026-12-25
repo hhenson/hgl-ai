@@ -81,11 +81,14 @@ fn a_wrong_host_file_is_told_except_in_a_turn() {
     };
     // The file of a machine without the adaptor, and one of the adaptor's own.
     assert_eq!(read("", false).unwrap(), (30, 300));
-    let own = "[forge]\nurl = \"x\"\n[forge.find]\nanswer_wait_s = 7\n[forge.write]\nlimit_s = 8\n";
+    let own = "[forge]\nurl = \"x\"\n[forge.http]\ntimeout_s = 10\n[forge.override]\n\
+               answer_wait_s = 60\n[forge.find]\nanswer_wait_s = 7\n[forge.write]\n\
+               limit_s = 8\nsettle_s = 15\n";
     for turn in [false, true] {
         assert_eq!(read(own, turn).unwrap(), (7, 8));
     }
     for wrong in [
+        "[forge.http]\ntimeout_s = 0\n",
         "[forge.find]\nanswer_wait_s = 0\n",
         "[forge.write]\nlimit_s = 0\n",
         "[forge.find]\nanswer_wait = 7\n",

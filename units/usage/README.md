@@ -145,25 +145,35 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   `doc.usage.host.<host>` (`doc.usage.host.v1`) conform to `record.v1` (`cost`,
   `findings`, `failures`, `by` per-`(role, class)` done task rows, and `folded`
   place/id), with each key part encoded in `key-token.v1`.
-- Folded from idempotent private documents (`doc.usage.record-task.<repo>.<issue>`,
-  `doc.usage.record-head.<repo>.<head>`, `doc.usage.record-control.<seat>.<YYYYMMDD>`,
-  `doc.usage.record-model.<account>.<model>`, `doc.usage.record-host.<host>`) keyed by
-  event/turn id so duplicates, out-of-order deliveries and restarts produce the exact
-  same sums, and totals outlive evicted timelines.
+- Folded from idempotent, revision-fenced private documents
+  (`doc.usage.record-task.<repo>.<issue>`, `doc.usage.record-head.<repo>.<head>`,
+  `doc.usage.record-control.<seat>.<YYYYMMDD>`, bounded per-month/bucket shards
+  `doc.usage.record-mshard.*` / `doc.usage.record-hshard.*`, and compact summary indexes
+  `doc.usage.record-model.<account>.<model>` / `doc.usage.record-host.<host>`) so
+  duplicates, out-of-order deliveries, concurrent writers and restarts converge to the
+  exact same totals and outlive evicted timelines. When `by` grows past the KV value
+  budget, the public document keeps the newest completed task rows while preserving exact
+  all-time `cost`, `findings` and `failures`.
 - Worker runs use the binding's host, login account and model from `evt.bridge.seat`
   (`bound`), never the run's fingerprint or model; unknown token readings (`null`) add
-  nothing to `cost`. Pin workers have no account/model and count only in
-  `doc.usage.host.<host>`.
+  nothing to `cost`. Worker and topic bindings are keyed apart by seat kind. Pin workers
+  have no account/model and count only in `doc.usage.host.<host>`.
+- A valid `doc.usage.model.v1` model whose `key-token.v1` encoding exceeds 300 bytes
+  (or a valid `seat-parts.v1` role/topic name that exceeds `record.v1`'s 32-char `role`
+  pattern) is deterministically shortened with a SHA-256 suffix and logged (`#5416`).
 - `failures` counts failed turns (`evt.bridge.turn` v2/v3 `phase == "failed"`,
   including `allowance-spent` and `refused`).
 - `findings` counts review findings (`evt.roles.receipt.v2` with `verdict == "findings"`)
   and traced post-landing defects (`evt.roles.escaped.v1` matched by PR head or merge
-  commit) attributed to the writer binding that produced the head (or the task's latest
-  `impl` binding when no writer turn recorded that head).
+  commit aliases, in any order) attributed to the writer binding that actually moved the
+  head (`start_head != end_head`, or the task's latest `impl` binding when none moved
+  it). Reviewer `rounds` are attributed per reviewer target using the bridge-stamped
+  envelope account/model/host.
 - Done tasks appear in `by` once landed (`evt.lander.landed.v1`) or closed
   (`evt.forge.issue.v1` `issue-closed`, unless reopened) and classified by a
   `complexity:{simple,standard,complex}` label (`evt.forge.issue.v1` `issue-labelled`).
-  `done_at` and `time_s` use hub `accepted_at` times.
+  `done_at` and `time_s` use hub `accepted_at` times, and `folded` advances monotonically
+  across reopens, unlabellings and late identifying turns.
 - The first start counts what the hub still holds; `doc.usage.record-history` marks it
   done.
 
