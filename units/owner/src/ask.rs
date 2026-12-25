@@ -439,6 +439,18 @@ pub(crate) fn sentence(act: Act, request: &Value) -> String {
             format!("Take the priority off {}", place(body, "number"))
         }
         Act::Priority => format!("Put {} first", place(body, "number")),
+        Act::Way => {
+            let key = text("key");
+            let value = &body["value"];
+            match (key.strip_prefix("ways."), value["text"].as_str()) {
+                (Some(_), Some(line)) => format!("Work this way: {line}"),
+                (Some(id), _) if value.is_null() => format!("Take out the way of working {id}"),
+                (None, _) if value.is_null() => format!("Take {key} out of the rules"),
+                _ => format!("Set {key} to {value}"),
+            }
+        }
+        Act::Rule if body["value"].is_null() => format!("Take {} out of the rules", text("key")),
+        Act::Rule => format!("Set {} to {}", text("key"), body["value"]),
         other => format!("Do the act {}", other.as_str()),
     };
     decision_line(&said)
