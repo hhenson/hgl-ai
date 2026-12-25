@@ -3366,7 +3366,9 @@ fn show_names_what_is_spent_and_the_way_past_it() {
     ];
     let shown = hgl_ai_usage::table(std::slice::from_ref(&rec), now);
     assert_eq!(
-        shown.matches("spent: all 5h until 20261218T200000Z").count(),
+        shown
+            .matches("spent: all 5h until 20261218T200000Z")
+            .count(),
         1,
         "{shown}"
     );
