@@ -21,6 +21,7 @@ mod deputy;
 mod distil;
 mod ended;
 mod escalate;
+mod layers;
 mod lines;
 mod main_moved;
 mod overridden;
@@ -215,6 +216,8 @@ esac"#
             asking: prepared::Shared::default(),
         };
         f.adaptor("exec run/program \"$@\"");
+        // Never the settings of the user who runs these tests, which name a real forge.
+        f.host_file("[roles]\n");
         f
     }
 

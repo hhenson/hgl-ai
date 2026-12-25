@@ -8,7 +8,8 @@
 //! There the key of the write, which is the note's alone, keeps the forge from a second task.
 use crate::{
     Env,
-    bare::Bare,
+    bare::{Bare, stopped},
+    base::{self, Base},
     issue::started,
     job::{Job, id},
     limits::Limits,
@@ -92,7 +93,8 @@ struct Settled {
 
 /// What the turn has to do.
 enum Plan {
-    Ask(Place),
+    /// With the rules, which place the layers.
+    Ask(Place, Value),
     Send(Value),
     /// No model runs.
     End(Settled),
@@ -181,10 +183,16 @@ pub async fn turn(
         }
     };
     // As the bridge has it: a turn that prepares `none` runs no model.
-    let runs = match plan {
-        Plan::Ask(_) => session(j),
-        _ => "none",
+    let (runs, base) = match &plan {
+        Plan::Ask(_, rules) => {
+            let base = base::load(env, j, Ok(rules.clone()), None, control).await;
+            (session(j), base)
+        }
+        _ => ("none", Base::default()),
     };
+    if let Some(result) = stopped(j, control, None) {
+        return Ok(bare.finish(j, result, None));
+    }
     if let Some(result) = bare.refused(j, control, runs).await {
         return Ok(bare.finish(j, result, None));
     }
@@ -198,15 +206,18 @@ pub async fn turn(
             None
         }
         Plan::Send(write) => Some(write),
-        Plan::Ask(place) => {
-            let prompt = prompt::distil(j, &place, &Limits::read(env));
+        Plan::Ask(place, _) => {
+            let has = base.versions().get("role").is_some();
+            let task = prompt::distil(j, &place, has, &Limits::read(env));
+            let prompt = prompt::start(&base) + &task;
             let (ended, ran) = bare.run(env, j, prompt, idle, out, control).await;
             result = ended;
+            base.state(&mut result, &ran);
             let ran = run.insert(ran);
             let said = ran.capture.as_ref().and_then(|c| c.summary.as_deref());
             let said = said.or(ran.result["summary"].as_str()).unwrap_or_default();
             if result["outcome"] == "clean" {
-                match taken(said, |p| write(j, (note, &first), &place, p)) {
+                match taken(said, |p| write(j, (note, &first), (&place, has), p)) {
                     Ok(write) => {
                         kept.tries = 0;
                         write
@@ -371,7 +382,7 @@ async fn plan(bridge: &Bridge, j: &Job) -> Result<Plan> {
     Ok(if changes_layer(&thread) {
         Plan::End(nothing("the task was itself a change to a layer"))
     } else {
-        Plan::Ask(place)
+        Plan::Ask(place, rules)
     })
 }
 
@@ -458,8 +469,14 @@ fn note_line(note: &str) -> String {
     format!("The closing note: {note}")
 }
 
-/// The task for the change, in the layer's repository.
-fn write(j: &Job, (note, first): (&str, &str), place: &Place, p: &Proposal) -> Value {
+/// The task for the change, in the layer's repository. `has`: whether the seat had the text
+/// of the layer.
+fn write(
+    j: &Job,
+    (note, first): (&str, &str),
+    (place, has): (&Place, bool),
+    p: &Proposal,
+) -> Value {
     let role = &j.role;
     let mut body = format!(
         "{MARKER}\nThe seat `{}` proposes this change to the layer of the role {role}, `{}` in {}, from its work on {}#{}.\n\n",
@@ -477,7 +494,12 @@ fn write(j: &Job, (note, first): (&str, &str), place: &Place, p: &Proposal) -> V
     }
     // `look` finds the task by the note.
     body += &format!("\n{}\n", note_line(note));
-    body += "\nThe seat did not have the text of the layer: check each line against it first. Nothing is changed yet. The change is built, reviewed and landed as any other.\n";
+    body += if has {
+        "\nThe seat had the text of the layer, which can have changed since."
+    } else {
+        "\nThe seat did not have the text of the layer: check each line against it first."
+    };
+    body += " Nothing is changed yet. The change is built, reviewed and landed as any other.\n";
     // Of the note and the seat alone: the forge binds a key to one text and one sender for
     // good, so no run of this close with other words or on another host makes a second task.
     let digest = Sha256::digest(json!([note, j.seat]).to_string());
@@ -643,7 +665,7 @@ mod tests {
         let w = write(
             &j,
             ("note-1", "2026-12-19T08:00:00Z"),
-            &at(),
+            (&at(), false),
             &p.unwrap().unwrap(),
         );
         assert!(changes_layer(&json!({"issue_text":{"body":w["body"]}})));
@@ -684,8 +706,13 @@ mod tests {
     #[test]
     fn the_prompt_names_the_layer_the_end_and_the_form_of_the_answer() {
         let mut v = closing("architect", "landed");
-        let told = |v: &Value| prompt::distil(&Job::parse(v).unwrap(), &at(), &Limits::default());
+        let of = |v: &Value, has: bool| {
+            prompt::distil(&Job::parse(v).unwrap(), &at(), has, &Limits::default())
+        };
+        assert!(of(&v, true).contains("was given the text of the layer"));
+        let told = |v: &Value| of(v, false);
         let s = told(&v);
+        assert!(s.contains("does not have the text of the layer") && !s.contains("{text}"));
         for part in [
             "architect-demo#12",
             "`skill/architect.md` in the repository `farm`",
@@ -733,7 +760,7 @@ mod tests {
                 title: title.into(),
                 lines: vec![],
             };
-            write(&j, (note, "2026-12-19T08:00:00Z"), &at(), &p)["key"].clone()
+            write(&j, (note, "2026-12-19T08:00:00Z"), (&at(), true), &p)["key"].clone()
         };
         let first = key("architect", "note-1", "A");
         assert_eq!(first, key("architect", "note-1", "B"));
@@ -749,7 +776,7 @@ mod tests {
                 "replaces":"y".repeat(chars)});
             let said = json!({"title":"T","lines":vec![line; MAX_LINES]}).to_string();
             let first = "2026-12-19T08:00:00Z";
-            taken(&said, |p| write(&j, ("note-1", first), &at(), p))
+            taken(&said, |p| write(&j, ("note-1", first), (&at(), true), p))
         };
         let shown = single_line(&whole(&of(200).unwrap().unwrap()), MAX_SUMMARY - 700);
         assert!(shown.contains("landed as any other"), "{shown}");

@@ -4,7 +4,8 @@
 //! A control seat's turn for the owner's words ([`crate::said`]) runs the same way.
 use crate::{
     Env,
-    bare::Bare,
+    bare::{Bare, stopped},
+    base,
     job::{Job, id},
     limits::Limits,
     prompt,
@@ -64,16 +65,22 @@ pub async fn turn(
     control: &mut Control<'_>,
 ) -> Result<Value> {
     let (bare, idle) = Bare::take(env, j).await?;
+    let base = base::start(env, j, control).await;
+    if let Some(result) = stopped(j, control, None) {
+        return Ok(bare.finish(j, result, None));
+    }
     if let Some(result) = bare.refused(j, control, session(j)).await {
         return Ok(bare.finish(j, result, None));
     }
     let (limits, relay) = (Limits::read(env), control.bridge.is_some());
-    let prompt = if j.owners_words() {
+    let task = if j.owners_words() {
         prompt::said(j, &limits, relay)
     } else {
         prompt::escalate(j, &limits, relay)
     };
+    let prompt = prompt::start(&base) + &task;
     let (mut result, run) = bare.run(env, j, prompt, idle, out, control).await;
+    base.state(&mut result, &run);
     if result["outcome"] == "clean" {
         let messages = result["messages"].as_array().map_or(&[][..], Vec::as_slice);
         if let Some(why) = crate::said::owes(j, messages) {

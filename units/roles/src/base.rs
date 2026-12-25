@@ -1,9 +1,11 @@
 //! The context layers that a session starts from (page 2, context in layers), as `main` or
-//! the request's version has them on the forge. The turns of [`crate::lines`] and
-//! [`crate::deputy`] load them.
+//! the request's version has them on the forge. Every turn that runs a model loads them. A
+//! session that goes on is told what changed since the versions in its request.
 use crate::{
     Env, Git, Result, TreeError, Trees, check_head,
+    child::Stop,
     job::{Job, matches},
+    launch::Run,
     limits::Limits,
     lines::Place,
     redact::single_line,
@@ -15,6 +17,19 @@ use serde_json::{Value, json};
 const PROJECT: &str = "AGENTS.md";
 /// Far above the cap of any layer, which is about 30,000 tokens.
 const MAX_BYTES: u64 = 1 << 20;
+/// Where a scratch repository keeps the tip that it fetched.
+const TIP: &str = "refs/layers/main";
+
+/// What a session starts from, or what a session that goes on is told of it.
+#[derive(Default)]
+pub struct Base {
+    /// Why the rules were not read. They place the core's layer and the role's.
+    pub unplaced: Option<String>,
+    pub layers: Vec<Layer>,
+    pub goes_on: bool,
+    /// The versions that a session that goes on has. Null where the request does not say.
+    pub had: Value,
+}
 
 /// One layer, for the prompt.
 pub struct Layer {
@@ -22,8 +37,37 @@ pub struct Layer {
     pub key: Option<&'static str>,
     pub name: String,
     pub place: Place,
-    /// The commit and the text, or why it is not at hand.
-    pub read: std::result::Result<(String, String), String>,
+    /// The commit in the request: the one that the session has, or that a new one is to read.
+    pub version: Option<String>,
+    /// What the prompt says of it, or why it is not at hand.
+    pub read: std::result::Result<Read, String>,
+}
+
+/// A layer at `commit`. `blob` names its text, which most landings leave as it is.
+#[derive(Debug, PartialEq)]
+pub enum Read {
+    /// The session has this text.
+    Same { commit: String },
+    Change {
+        commit: String,
+        blob: String,
+        diff: String,
+    },
+    Whole {
+        commit: String,
+        blob: String,
+        text: String,
+    },
+}
+
+impl Read {
+    fn commit(&self) -> &str {
+        match self {
+            Self::Same { commit } | Self::Change { commit, .. } | Self::Whole { commit, .. } => {
+                commit
+            }
+        }
+    }
 }
 
 impl Place {
@@ -32,55 +76,148 @@ impl Place {
     }
 }
 
-/// The core, the project's and the role's, in that order, and then the layer `own` that the
-/// note is for, where it is none of them. Without an `own` the turn is about no project, and
-/// has the core and the role's alone. One that cannot be read holds up nothing: a note
-/// comes once, and its lines would be lost.
+impl Base {
+    /// Whether nothing is known of what the session has: it began before its layers did, or
+    /// the bridge does not say. It is told nothing, else each of its turns would have the
+    /// whole text again.
+    fn unknown(&self) -> bool {
+        self.goes_on && !self.had.is_object()
+    }
+
+    /// The versions that the session has once it was given the prompt. One that goes on
+    /// keeps the version of a layer that cannot be read now.
+    pub fn versions(&self) -> Value {
+        let mut versions = json!({});
+        if self.unplaced.is_some() {
+            for key in ["core", "role"] {
+                if let Some(had) = self.had.get(key) {
+                    versions[key] = had.clone();
+                }
+            }
+        }
+        for layer in &self.layers {
+            let had = layer.version.as_deref().filter(|_| self.goes_on);
+            let commit = layer.read.as_ref().map_or(had, |read| Some(read.commit()));
+            if let (Some(key), Some(commit)) = (layer.key, commit) {
+                versions[key] = json!(commit);
+            }
+        }
+        versions
+    }
+
+    /// State them in the turn's result. A run that did not end well may not have taken its
+    /// prompt, so a new session then has none, and one that goes on has those of before.
+    pub fn state(&self, result: &mut Value, run: &Run) {
+        if !run.launched || self.unknown() {
+            return;
+        }
+        if run.error.is_none() && !run.quota {
+            result["layers"] = self.versions();
+        } else if !self.goes_on {
+            result["layers"] = json!({});
+        }
+    }
+}
+
+/// The base of a turn that has not read the rules yet.
+pub async fn start(env: &Env, j: &Job, control: &mut Control<'_>) -> Base {
+    let base = begin(j);
+    if base.unknown() {
+        return base;
+    }
+    let rules = crate::lines::rules(control).await;
+    load(env, j, rules.map_err(|e| e.to_string()), None, control).await
+}
+
+fn begin(j: &Job) -> Base {
+    let goes_on = j.resume().is_some();
+    Base {
+        goes_on,
+        had: if goes_on {
+            j.layers.clone()
+        } else {
+            Value::Null
+        },
+        ..Base::default()
+    }
+}
+
+/// The core, the project's and the role's, in that order, and then the layer `own` that a
+/// distil note is for, where it is none of them. A turn that is about no repository has no
+/// project's. One that cannot be read holds up nothing.
 pub async fn load(
     env: &Env,
     j: &Job,
-    rules: &Value,
+    rules: std::result::Result<Value, String>,
     own: Option<&Place>,
     control: &mut Control<'_>,
-) -> Vec<Layer> {
-    let mut layers = wanted(j, rules, own);
+) -> Base {
+    let mut base = begin(j);
+    if base.unknown() {
+        return base;
+    }
+    let rules = match rules {
+        Ok(rules) if rules.is_null() => Err("there is no `doc.rules`".to_owned()),
+        rules => rules,
+    };
+    let rules = rules.unwrap_or_else(|why| {
+        tracing::warn!("the core's and the role's layer have no place: {why}");
+        base.unplaced = Some(single_line(&why, 300));
+        Value::Null
+    });
+    base.layers = wanted(j, &rules, own);
     let limits = Limits::read(env);
-    for layer in &mut layers {
+    let mut repos: Vec<String> = Vec::new();
+    for layer in &base.layers {
+        if !repos.contains(&layer.place.repo) {
+            repos.push(layer.place.repo.clone());
+        }
+    }
+    for repo in repos {
         // Also an end that came before the first layer: the next step would forget it.
         if control.ended().is_some() {
             break;
         }
-        let read = match limits.clone_url(&layer.place.repo) {
+        let layers = base.layers.iter_mut();
+        let mut layers: Vec<_> = layers.filter(|l| l.place.repo == repo).collect();
+        let done = match limits.clone_url(&repo) {
             Ok(url) => {
-                let version = layer.key.and_then(|key| j.layers[key].as_str());
-                let stop = control.stop.clone();
-                let read = read(&url, layer.place.file(), version, stop);
-                control.step(read).await.map_err(|e| e.to_string())
+                let step = read(&url, &mut layers, base.goes_on, control.stop.clone());
+                control.step(step).await.map_err(|e| e.to_string())
             }
             Err(why) => Err(why),
         };
-        layer.read = read.map_err(|why| single_line(&why, 300));
-        if let Err(why) = &layer.read {
-            tracing::warn!("{} is not read: {why}", layer.name);
+        for layer in layers {
+            if let Err(why) = &done {
+                layer.read = Err(why.clone());
+            }
+            if let Err(why) = &mut layer.read {
+                *why = single_line(why, 300);
+                tracing::warn!("{} is not read: {why}", layer.name);
+            }
         }
     }
-    layers
+    base
 }
 
 fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
-    let note = &j.items()[0].note;
     let context = &rules["context"];
-    // Only a project's lines name it in the body. The bridge stamps the worker that sent them,
-    // and leaves `about` empty.
-    let env = &note["env"];
-    let repo = [
-        &note["body"]["repo"],
-        &env["seat_parts"]["repo"],
-        &env["about"]["repo"],
-    ];
-    let repo = repo.into_iter().find_map(Value::as_str);
+    let repo = if own.is_some() {
+        let note = &j.items()[0].note;
+        // Only a project's lines name it in the body. The bridge stamps the worker that sent
+        // them, and leaves `about` empty.
+        let env = &note["env"];
+        let repo = [
+            &note["body"]["repo"],
+            &env["seat_parts"]["repo"],
+            &env["about"]["repo"],
+        ];
+        repo.into_iter().find_map(Value::as_str)
+    } else {
+        Some(j.repo())
+    };
     let project = repo
-        .filter(|s| own.is_some() && matches(s, crate::lines::REPO))
+        .filter(|s| matches(s, crate::lines::REPO))
         .map(|repo| Place {
             repo: repo.into(),
             path: None,
@@ -98,6 +235,13 @@ fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
             crate::lines::row(&context["layers"][&j.role]),
         ),
     ];
+    // A first review starts anew though its binding has a session. The versions are then of
+    // that session, and none that this one is to read.
+    let stale = j.resume().is_none() && j.binding.session.is_some();
+    let version = |key: &str| {
+        let version = j.layers[key].as_str().filter(|_| !stale);
+        version.filter(|v| check_head(v).is_ok()).map(str::to_owned)
+    };
     let unread = || Err("it was not read".to_owned());
     let mut layers: Vec<_> = base
         .into_iter()
@@ -106,6 +250,7 @@ fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
                 key: Some(key),
                 name,
                 place: place?,
+                version: version(key),
                 read: unread(),
             })
         })
@@ -117,76 +262,237 @@ fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
             key: None,
             name: crate::lines::layer(j),
             place: own.clone(),
+            version: None,
             read: unread(),
         });
     }
     layers
 }
 
-/// The file at `version`, else at the tip of `main`, with that commit.
-async fn read(
-    url: &str,
-    file: &str,
-    version: Option<&str>,
-    stop: crate::child::Stop,
-) -> Result<(String, String)> {
-    let dir = tempfile::tempdir().map_err(|e| TreeError::io(&std::env::temp_dir(), e))?;
-    let git = Git {
-        host: stop.clone(),
-        ..Git::default()
-    };
-    git.run(dir.path(), ["init", "--quiet"])?;
-    let mut trees = Trees::new(dir.path().to_owned(), git);
-    trees.git.under(stop);
-    let (git, dir) = (&trees.git, dir.path());
-    let commit = match version {
-        Some(version) => version.to_owned(),
-        None => {
-            let main = ["ls-remote", "--", url, "refs/heads/main"];
-            let listed = git.remote(dir, main).await?;
-            let tip = listed.split_whitespace().next();
-            tip.ok_or_else(|| TreeError::Invalid("the forge has no main of it".into()))?
-                .to_owned()
+/// Read `layers`, all of the repository at `url`. A new session takes each at its version,
+/// else at the tip of `main`, with one fetch. One that goes on takes the tip, and fetches
+/// nothing where it has that commit.
+async fn read(url: &str, layers: &mut [&mut Layer], goes_on: bool, stop: Stop) -> Result<()> {
+    let scratch = Scratch::new(stop)?;
+    let mut tip: Option<String> = None;
+    if goes_on {
+        let commit = scratch.tip(url).await?;
+        if layers.iter().all(|l| l.version.as_ref() == Some(&commit)) {
+            for layer in layers.iter_mut() {
+                let commit = commit.clone();
+                layer.read = Ok(Read::Same { commit });
+            }
+            return Ok(());
         }
-    };
-    check_head(&commit)?;
-    let fetch = [
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--depth=1",
-        "--",
-        url,
-        &commit,
-    ];
-    git.remote(dir, fetch).await?;
-    let blob = format!("{commit}:{file}");
-    // Before the read, which holds the whole file in memory.
-    let size = git.run(dir, ["cat-file", "-s", &blob])?;
-    let size = size.trim();
-    if !size.parse::<u64>().is_ok_and(|n| n <= MAX_BYTES) {
-        let why = format!("{file} has {size} bytes, over {MAX_BYTES}");
-        return Err(TreeError::Invalid(why));
+        tip = Some(commit);
     }
-    let text = git.run_bytes_env(dir, ["cat-file", "blob", &blob], &[])?;
-    Ok((commit, String::from_utf8_lossy(&text).into_owned()))
+    let main = format!("+refs/heads/main:{TIP}");
+    let from = |version: &Option<String>| -> String {
+        let commit = tip.as_ref().or(version.as_ref());
+        commit.unwrap_or(&main).clone()
+    };
+    let mut wants: Vec<String> = Vec::new();
+    for layer in layers.iter() {
+        for want in [Some(from(&layer.version)), layer.version.clone()] {
+            if let Some(want) = want.filter(|want| !wants.contains(want)) {
+                wants.push(want);
+            }
+        }
+    }
+    let gone = scratch.fetch(url, &wants).await?;
+    for layer in layers.iter_mut() {
+        let want = from(&layer.version);
+        layer.read = if let Some((_, why)) = gone.iter().find(|(gone, _)| *gone == want) {
+            Err(why.clone())
+        } else {
+            let rev = if want == main { TIP } else { want.as_str() };
+            let had = layer.version.as_deref().filter(|_| goes_on);
+            let text = scratch.text(rev, layer.place.file(), had);
+            text.map_err(|e| e.to_string())
+        };
+    }
+    Ok(())
 }
 
-/// The versions that the session has, as the turn's result states them.
-pub fn versions(layers: &[Layer]) -> Value {
-    let mut versions = json!({});
-    for layer in layers {
-        if let (Some(key), Ok((commit, _))) = (layer.key, &layer.read) {
-            versions[key] = json!(commit);
+/// A repository that is deleted after the read.
+struct Scratch {
+    dir: tempfile::TempDir,
+    trees: Trees,
+}
+
+impl Scratch {
+    fn new(stop: Stop) -> Result<Self> {
+        let dir = tempfile::tempdir().map_err(|e| TreeError::io(&std::env::temp_dir(), e))?;
+        let git = Git {
+            host: stop.clone(),
+            ..Git::default()
+        };
+        git.run(dir.path(), ["init", "--quiet"])?;
+        let mut trees = Trees::new(dir.path().to_owned(), git);
+        trees.git.under(stop);
+        Ok(Self { dir, trees })
+    }
+
+    async fn tip(&self, url: &str) -> Result<String> {
+        let main = ["ls-remote", "--", url, "refs/heads/main"];
+        let listed = self.trees.git.remote(self.dir.path(), main).await?;
+        let tip = listed.split_whitespace().next();
+        let tip = tip.ok_or_else(|| TreeError::Invalid("the forge has no main of it".into()))?;
+        check_head(tip)?;
+        Ok(tip.to_owned())
+    }
+
+    /// Fetch `wants` at once. Those that the forge does not give come back with the reason:
+    /// a version that is gone holds up no other.
+    async fn fetch(&self, url: &str, wants: &[String]) -> Result<Vec<(String, String)>> {
+        match self.fetch_all(url, wants).await {
+            Ok(()) => Ok(vec![]),
+            Err(TreeError::Git { code: Some(_), .. }) if wants.len() > 1 => {
+                let mut gone = vec![];
+                for want in wants {
+                    if let Err(e) = self.fetch_all(url, std::slice::from_ref(want)).await {
+                        gone.push((want.clone(), e.to_string()));
+                    }
+                }
+                Ok(gone)
+            }
+            Err(e) => Err(e),
         }
     }
-    versions
+
+    async fn fetch_all(&self, url: &str, wants: &[String]) -> Result<()> {
+        let mut fetch = vec!["fetch", "--quiet", "--no-tags", "--depth=1", "--", url];
+        fetch.extend(wants.iter().map(String::as_str));
+        self.trees.git.remote(self.dir.path(), fetch).await?;
+        Ok(())
+    }
+
+    /// The file at `rev`, as a session that has it at the commit `had` is to be told of it.
+    fn text(&self, rev: &str, file: &str, had: Option<&str>) -> Result<Read> {
+        let (git, dir) = (&self.trees.git, self.dir.path());
+        let commit = self.trees.rev(dir, rev)?;
+        let at = format!("{commit}:{file}");
+        // Before the read, which holds the whole file in memory.
+        let size = git.run(dir, ["cat-file", "-s", &at])?;
+        let size = size.trim();
+        if !size.parse::<u64>().is_ok_and(|n| n <= MAX_BYTES) {
+            let why = format!("{file} has {size} bytes, over {MAX_BYTES}");
+            return Err(TreeError::Invalid(why));
+        }
+        let id = |at: &str| {
+            let blob = git.run(dir, ["rev-parse", "--verify", at]);
+            blob.map(|blob| blob.trim().to_owned())
+        };
+        // None too where the forge has that commit no more, or the layer was in another place.
+        let old = had.and_then(|had| id(&format!("{had}:{file}")).ok());
+        let blob = id(&at)?;
+        if old.as_ref() == Some(&blob) {
+            return Ok(Read::Same { commit });
+        }
+        let text = git.run_bytes_env(dir, ["cat-file", "blob", &blob], &[])?;
+        let text = String::from_utf8_lossy(&text).into_owned();
+        if let Some(old) = old {
+            let diff = [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--text",
+                &old,
+                &blob,
+            ];
+            let diff = git.run_bytes_env(dir, diff, &[])?;
+            let diff = String::from_utf8_lossy(&diff);
+            // Without the header, which names the two blobs only.
+            let hunks = diff.find("\n@@").map(|at| &diff[at + 1..]);
+            if let Some(hunks) = hunks.filter(|d| d.len() < text.len()) {
+                let diff = hunks.to_owned();
+                return Ok(Read::Change { commit, blob, diff });
+            }
+        }
+        Ok(Read::Whole { commit, blob, text })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::job::{contract, example};
+
+    const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn rules() -> Value {
+        let at = |path: &str| json!({"repo":"wrapper","path":path});
+        json!({"context":{"core":at("core.md"),"layers":{
+            "implementor":at("implementor.md"),"deputy":at("deputy.md")}}})
+    }
+
+    fn names(v: &Value) -> Vec<&'static str> {
+        let layers = wanted(&Job::parse(v).unwrap(), &rules(), None);
+        layers.iter().filter_map(|l| l.key).collect()
+    }
+
+    #[test]
+    fn a_turn_about_no_repository_has_no_project_s_layer() {
+        assert_eq!(names(&example("assign")), ["core", "project", "role"]);
+        assert_eq!(names(&example("deputy-answers")), ["core", "role"]);
+        // One without a place in the rules is left out.
+        let j = Job::parse(&example("assign")).unwrap();
+        let layers = wanted(&j, &json!({}), None);
+        assert!(layers.len() == 1 && layers[0].place.repo == j.repo());
+    }
+
+    #[test]
+    fn a_session_keeps_the_version_of_what_cannot_be_read_now() {
+        let mut v = example("assign");
+        v["binding"]["session"] = json!("continued");
+        v["layers"] = json!({"core":OLD,"project":OLD});
+        let j = Job::parse(&v).unwrap();
+        let mut base = begin(&j);
+        base.layers = wanted(&j, &rules(), None);
+        assert_eq!(base.versions(), v["layers"]);
+        base.layers[0].read = Ok(Read::Same { commit: NEW.into() });
+        assert_eq!(base.versions(), json!({"core":NEW,"project":OLD}));
+        // Without the rules the core's place is not known.
+        base.layers = wanted(&j, &Value::Null, None);
+        base.unplaced = Some("denied".into());
+        assert_eq!(base.versions(), v["layers"]);
+        // A new session has none of them.
+        v["binding"].as_object_mut().unwrap().remove("session");
+        let j = Job::parse(&v).unwrap();
+        let mut base = begin(&j);
+        base.unplaced = Some("denied".into());
+        base.layers = wanted(&j, &Value::Null, None);
+        assert_eq!(base.versions(), json!({}));
+    }
+
+    #[test]
+    fn only_a_run_that_ended_well_gives_the_session_its_versions() {
+        let stated = |base: &Base, launched: bool, error: Option<&str>| {
+            let mut run = Run::default();
+            (run.launched, run.error) = (launched, error.map(str::to_owned));
+            let mut result = json!({});
+            base.state(&mut result, &run);
+            result.get("layers").cloned()
+        };
+        let mut v = example("assign");
+        v.as_object_mut().unwrap().remove("layers");
+        let new = begin(&Job::parse(&v).unwrap());
+        assert_eq!(stated(&new, true, None), Some(json!({})));
+        assert_eq!(stated(&new, true, Some("died")), Some(json!({})));
+        assert_eq!(stated(&new, false, Some("no start")), None);
+        v["binding"]["session"] = json!("continued");
+        // The bridge does not say what the session has.
+        let unknown = begin(&Job::parse(&v).unwrap());
+        assert!(unknown.unknown());
+        assert_eq!(stated(&unknown, true, None), None);
+        v["layers"] = json!({"core":OLD});
+        let mut known = begin(&Job::parse(&v).unwrap());
+        known.unplaced = Some("denied".into());
+        assert_eq!(stated(&known, true, None), Some(json!({"core":OLD})));
+        assert_eq!(stated(&known, true, Some("died")), None);
+    }
 
     #[tokio::test]
     async fn an_end_before_the_first_layer_starts_no_read() {
@@ -214,17 +520,18 @@ mod tests {
         };
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let mut control = Control::new(&j, rx);
-        let layers = load(&env, &j, &Value::Null, Some(&own), &mut control).await;
+        let no_places = || Ok(json!({}));
+        let base = load(&env, &j, no_places(), Some(&own), &mut control).await;
         let unset = Err("[roles] clone_url is not set".to_owned());
-        assert_eq!(layers[0].read, unset);
+        assert_eq!(base.layers[0].read, unset);
         // As the read of the rules does, a step takes the end.
         let end = json!({"turn":j.turn_id,"reason":"stuck","decision":{"action":"end"}});
         tx.send(end).await.unwrap();
         let stop = control.stop.clone();
         control.step(stop.asked()).await;
         assert!(control.ended().is_some());
-        let layers = load(&env, &j, &Value::Null, Some(&own), &mut control).await;
-        assert_eq!(layers.len(), 1);
-        assert_eq!(layers[0].read, Err("it was not read".to_owned()));
+        let base = load(&env, &j, no_places(), Some(&own), &mut control).await;
+        assert_eq!(base.layers.len(), 1);
+        assert_eq!(base.layers[0].read, Err("it was not read".to_owned()));
     }
 }

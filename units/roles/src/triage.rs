@@ -5,7 +5,7 @@
 use crate::{
     Env, Git,
     bare::run_apart,
-    check_head,
+    base, check_head,
     child::Stop,
     job::{Job, id, matches},
     launch,
@@ -149,8 +149,10 @@ pub async fn turn(
         }
     };
 
-    let prompt = prompt::triage(j, &Limits::read(env), &commit);
+    let base = base::start(env, j, control).await;
+    let prompt = prompt::start(&base) + &prompt::triage(j, &Limits::read(env), &commit);
     let (mut result, run, sent) = run_apart(env, j, &cwd, prompt, idle, out, control).await;
+    base.state(&mut result, &run);
     let forgotten = control.step(forget(env, j, &stop)).await;
     if result["outcome"] == "clean" {
         if let Some((why, ending)) = control.ended() {
