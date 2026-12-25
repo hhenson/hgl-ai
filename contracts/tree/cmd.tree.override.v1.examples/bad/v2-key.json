@@ -1,0 +1,26 @@
+{
+  "args": [
+    "release",
+    "host-a.seat-r.demo-40-review",
+    "--reason",
+    "the bridge's restart cut the turn and its claim stayed",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "way": "release",
+    "key": "host-a.seat-r.demo-40-review",
+    "released_at": "20261225T001500Z",
+    "reason": "the bridge's restart cut the turn and its claim stayed",
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261224T220800Z-host-a-impl-demo-12-1-1"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "args": [
+    "release",
+    "host-a=demo=12",
+    "--reason",
+    "the bridge's restart cut the turn and its claim stayed",
+    "--at",
+    "20261224T220800Z-host-a-impl-demo-12-1-1",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "build 20261224-221000-ab12cd has host-a=demo=12",
+    "code": "in-use"
+  }
+}

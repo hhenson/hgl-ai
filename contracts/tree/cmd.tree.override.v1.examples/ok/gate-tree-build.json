@@ -1,0 +1,20 @@
+{
+  "args": [
+    "release",
+    "host-a=demo=12=gate",
+    "--reason",
+    "the bridge's restart cut the turn and its claim stayed",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "way": "release",
+    "key": "host-a=demo=12=gate",
+    "released_at": "20261225T001500Z",
+    "reason": "the bridge's restart cut the turn and its claim stayed",
+    "user": {
+      "kind": "build",
+      "build": "20261224-221000-ab12cd"
+    }
+  }
+}

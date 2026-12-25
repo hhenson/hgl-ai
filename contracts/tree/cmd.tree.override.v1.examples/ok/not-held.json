@@ -1,0 +1,14 @@
+{
+  "args": [
+    "release",
+    "host-a=demo=12",
+    "--reason",
+    "the bridge's restart cut the turn and its claim stayed",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "nobody has host-a=demo=12; its claim was released at 20261225T001500Z",
+    "code": "not-held"
+  }
+}

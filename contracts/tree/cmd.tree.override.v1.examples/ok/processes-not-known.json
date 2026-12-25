@@ -1,0 +1,14 @@
+{
+  "args": [
+    "release",
+    "host-a=demo=12",
+    "--reason",
+    "the bridge's restart cut the turn and its claim stayed",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "could not look for processes in host-a=demo=12",
+    "code": "not-known"
+  }
+}
