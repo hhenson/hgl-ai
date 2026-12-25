@@ -28,6 +28,39 @@ pub struct Draft {
     times: Option<u64>,
     unit: Option<String>,
     platform: Option<String>,
+    ask: Option<String>,
+}
+
+impl Draft {
+    pub fn text(&self) -> &str {
+        &self.body
+    }
+
+    /// Check a test writer's note, and give the ask that it names.
+    pub fn check_tests(&self) -> Result<Option<&str>> {
+        ensure!(
+            self.priority.as_deref().is_none_or(|p| p == "normal"),
+            "a worker cannot prioritize"
+        );
+        ensure!(
+            !self.body.trim().is_empty() && self.body.len() <= MAX_REQUEST_BYTES,
+            "empty or oversized body"
+        );
+        ensure!(
+            self.to.is_none(),
+            "name no seat: a report goes to the one that asked"
+        );
+        ensure!(
+            self.headline.is_none()
+                && self.build.is_none()
+                && self.run.is_none()
+                && self.times.is_none()
+                && self.unit.is_none()
+                && self.platform.is_none(),
+            "a test writer's note takes no option but --ask"
+        );
+        Ok(self.ask.as_deref())
+    }
 }
 
 pub struct TurnSend<'a> {
@@ -96,7 +129,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
             // A task turn always drops these claims.
             "--repo" | "--issue" | "--head" | "--from" => continue,
             "--kind" | "--to" | "--body" | "--body-file" | "--priority" | "--build" | "--run"
-            | "--times" | "--unit" | "--platform" | "--headline" => {}
+            | "--times" | "--unit" | "--platform" | "--headline" | "--ask" => {}
             _ => bail!("unsupported note option"),
         }
         ensure!(
@@ -125,6 +158,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
         times: opts.remove("--times").map(|s| s.parse()).transpose()?,
         unit: opts.remove("--unit"),
         platform: opts.remove("--platform"),
+        ask: opts.remove("--ask"),
     })
 }
 
@@ -164,6 +198,7 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
         d.kind == "ready" || d.headline.is_none(),
         "--headline is for a Ready alone"
     );
+    ensure!(d.ask.is_none(), "--ask is for a helper's report alone");
     if let Some(review) = review {
         let (kinds, expected): (&[&str], _) = match review.kind {
             Kind::Signoff => (
@@ -215,9 +250,8 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
     Ok(())
 }
 
-/// Why an ask for a helper is refused (hgl-ai#4206). The coordinator routes no such ask yet
-/// and this program runs no helper's turn (`Job::parse`), so one that went out would wait for
-/// nobody. The change that starts helpers sends `evt.roles.asked` here instead.
+/// Why an ask for a helper is refused (hgl-ai#4206). The coordinator routes no such ask yet,
+/// so one that went out would wait for nobody. The change that starts helpers sends `evt.roles.asked` here instead.
 fn no_helper(kind: &str) -> String {
     let helper = if kind == "debug" {
         "debugger"
@@ -242,6 +276,8 @@ pub struct Outbox {
     pub messages: Vec<Value>,
     /// The build to ask for, and what the author says with it.
     pub ready: Option<(Choice, Said)>,
+    /// How a test writer's turn ends.
+    pub tests: Option<crate::test_writer::End>,
 }
 
 pub struct TurnHandler<'a> {
@@ -254,10 +290,12 @@ pub struct TurnHandler<'a> {
     pub scope: Option<&'a crate::review::Scope>,
     /// The journal as the turn began.
     pub kept: &'a crate::work::WorkRecord,
+    /// The ask that a test writer works on.
+    pub tests: Option<&'a crate::test_writer::Open>,
     pub out: RefCell<Outbox>,
 }
 
-fn new_id(prefix: &str) -> String {
+pub(crate) fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
 }
 
@@ -301,6 +339,9 @@ impl TurnHandler<'_> {
         ensure!(!j.owners_words(), no_note);
         if j.triage.is_some() {
             return self.count(d);
+        }
+        if j.test_writer() {
+            return self.tests_note(d);
         }
         check_target(&d, j.review.as_ref())?;
         let b = &j.binding;
@@ -361,15 +402,19 @@ impl TurnHandler<'_> {
     }
 }
 
-/// `build` names the unit and its platform at `head`.
-pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
+pub(crate) fn new_build_id() -> String {
     let now = utc_now_stamp();
-    let id = format!(
+    format!(
         "{}-{}-{}",
         &now[..8],
         &now[9..15],
         &uuid::Uuid::new_v4().simple().to_string()[..6]
-    );
+    )
+}
+
+/// `build` names the unit and its platform at `head`.
+pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
+    let id = new_build_id();
     let mut about = job.task();
     about["head"] = json!(head);
     let mut body = about.clone();

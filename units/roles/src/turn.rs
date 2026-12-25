@@ -24,6 +24,8 @@ use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{cell::RefCell, fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
+mod test_writer;
+
 // Tree admits the same user again for crash recovery. Fence concurrent
 // deliveries before make, including the interval after the checkout lock
 // drops but before free returns. Use the bridge account's state directory,
@@ -112,7 +114,12 @@ impl Checkout {
                 way::with("wrong pull request branch", &way::renew(&j.key()))
             );
         }
-        let root = launch::task_dir(made)?.canonicalize()?;
+        Self::open(launch::task_dir(made)?, file, meta, j.review.is_none())
+    }
+
+    /// The checkout of the place at `dir`, with its lock. `writes`: a round end follows.
+    fn open(dir: PathBuf, file: TaskFile, meta: Value, writes: bool) -> Result<Self> {
+        let root = dir.canonicalize()?;
         let (src, dir) = if root.join(".git").exists() {
             // Some tree implementations return the checkout itself. Keep
             // the journal and turn lock outside both the checkout and Git.
@@ -147,7 +154,7 @@ impl Checkout {
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join("roles-turn.lock"))?;
         lock.try_lock().map_err(|_| anyhow::anyhow!("in-use"))?;
-        if j.review.is_none() {
+        if writes {
             trees.reclaim_step_locks(&dir)?;
         }
         Ok(Self {
@@ -605,6 +612,9 @@ async fn execute(
     if j.has_lines() {
         return crate::lines::turn(env, j, out, control).await;
     }
+    if j.test_writer() {
+        return test_writer::turn(env, j, out, control).await;
+    }
     if j.apart() {
         return crate::escalate::turn(env, j, out, control).await;
     }
@@ -1012,6 +1022,7 @@ async fn run_held(
         dir: &ck.dir,
         scope: None,
         kept: &kept,
+        tests: None,
         out: Default::default(),
     };
     let mut run = Run::default();
@@ -1328,6 +1339,7 @@ async fn review_turn(
         dir: &ck.dir,
         scope: Some(&scope),
         kept: &prior,
+        tests: None,
         out: Default::default(),
     };
     let limits = Limits::read(env);
