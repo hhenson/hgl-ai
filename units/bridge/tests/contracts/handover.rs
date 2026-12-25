@@ -115,7 +115,10 @@ impl HoldDiag {
             format!("alive doc ({alive_key}): {alive_doc:?}"),
             format!("evt.bridge.up ({}): {up_events:?}", up_events.len()),
             format!("evt.bridge.seat ({}): {seat_events:?}", seat_events.len()),
-            format!("evt.bridge.drain ({}): {drain_events:?}", drain_events.len()),
+            format!(
+                "evt.bridge.drain ({}): {drain_events:?}",
+                drain_events.len()
+            ),
             format!("replies ({}): {replies:?}", replies.len()),
             format!("service status: {status:?}"),
         ];
