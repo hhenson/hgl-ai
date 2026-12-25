@@ -208,9 +208,10 @@ connects on loopback to one port only: that of `HGL_AI_NOTE_ENDPOINT`, its turn'
 or 443 without it. An endpoint that is not a loopback address is an error.
 
 Cap counts and limits such a run as any other, since it is itself outside the rules. A
-plain cap inside the run cannot read its processes: its memory limit does not act, the
-outer one still does, and when it has to stop its command it ends with an error, since it
-cannot show the processes gone.
+plain cap inside the run cannot read its processes. Its result, time limit and stop work as
+elsewhere, but its memory limit does not act and it reports no peak: the outer limit holds.
+When its command ends it signals what is left of the command's process group. A process
+that left the group stays until the outer cap drains the run.
 
 On macOS, while a sandboxed command runs, a process count that a fork or an exit made
 incomplete is a lower bound: the memory limit applies to what it saw. Two settings in

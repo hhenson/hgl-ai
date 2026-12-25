@@ -2056,6 +2056,10 @@ fn drain_session(
     subreaper: bool,
     scope: Option<&Path>,
 ) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    if !procs::readable() {
+        return drain_group(sid, grace);
+    }
     let members = || -> io::Result<Vec<procs::Process>> {
         let processes = procs::list()?;
         if subreaper {
@@ -2091,6 +2095,27 @@ fn drain_session(
         members,
         |p: &procs::Process, sig| {
             let _ = p.signal(sig);
+        },
+        grace,
+        &draining::Polling::start(),
+    )
+}
+
+/// [`drain_session`] where the enclosing sandbox refuses process information: a cap in a
+/// single-user run (hgl-ai#5423). It drains the group that the unreaped leader still
+/// reserves. A process that left the group is not seen here: the outer cap finds it by
+/// its profile and drains it.
+#[cfg(target_os = "macos")]
+fn drain_group(leader: u32, grace: Duration) -> io::Result<bool> {
+    let group =
+        libc::pid_t::try_from(leader).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
+    // SAFETY: killpg has no memory-safety preconditions.
+    let signal = |sig| unsafe { libc::killpg(group, sig) } == 0;
+    draining::term_then_kill(
+        // macOS counts no zombie here, so the leader alone is an empty group.
+        || Ok(if signal(0) { vec![()] } else { Vec::new() }),
+        |(), sig| {
+            signal(sig);
         },
         grace,
         &draining::Polling::start(),

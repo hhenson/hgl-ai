@@ -1032,6 +1032,7 @@ test "$code" = 126 || exit 12
 echo ok > "$WORK/out""#;
     let script = format!("WORK=$1; shift; {script}");
     for profile in [
+        "seat",
         "implementor",
         "reviewer",
         "build",
@@ -1066,6 +1067,66 @@ echo ok > "$WORK/out""#;
         if checked_sandbox_run(&args, &out) {
             std::fs::remove_file(work.join("out")).unwrap();
         }
+    }
+}
+
+// A plain cap in the run is under the rules itself and can read no process.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_plain_cap_works_inside_a_single_user_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = single_user_home(&root);
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let bin = binary();
+    // The worker holds the output open, so the substitution ends only once it is gone.
+    // Nobody writes to the fifo: a reader of it ends by a signal alone.
+    let script = r#"mkfifo hold
+"$1" cap 64M -- /bin/sh -c 'exit 0' 2>clean || exit 11
+code=0
+"$1" cap 64M -- /bin/sh -c 'exit 7' 2>failed || code=$?
+test "$code" = 7 || exit 12
+out=$("$1" cap 64M -- /bin/sh -c '/bin/cat hold & echo started' 2>left) || exit 13
+test "$out" = started || exit 14
+code=0
+"$1" cap 64M -- /bin/sh -c 'kill -TERM $PPID; exec /bin/cat hold' 2>stopped || code=$?
+test "$code" = 143 || exit 15"#;
+    let args = [
+        "1G",
+        // Only a guard against a worker that is never stopped.
+        "--time",
+        "120s",
+        "--profile",
+        "implementor",
+        "--writable",
+        work.to_str().unwrap(),
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+        "sh",
+        bin.to_str().unwrap(),
+    ];
+    let out = cap(&args)
+        .env("HOME", &home)
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    if !checked_sandbox_run(&args, &out) {
+        return;
+    }
+    for (name, status, stopped) in [
+        ("clean", 0, false),
+        ("failed", 7, false),
+        ("left", 0, false),
+        ("stopped", 143, true),
+    ] {
+        let text = std::fs::read_to_string(work.join(name)).unwrap();
+        let result: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(result["cap"], "result", "{name}: {text}");
+        assert_eq!(result["status"], status, "{name}: {text}");
+        assert_eq!(result["stopped"], stopped, "{name}: {text}");
     }
 }
 
