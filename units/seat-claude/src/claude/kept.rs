@@ -37,6 +37,11 @@ fn usable(d: &Duration) -> bool {
 impl Kept {
     /// Take the host file's value of `name`: anything but a positive duration is bad.
     pub fn set(&mut self, name: &'static str, value: Option<&Value>, default: Duration) {
+        self.set_positive(name, value, default);
+    }
+
+    /// Take the host file's value of `name`: anything but a positive duration is bad.
+    pub fn set_positive(&mut self, name: &'static str, value: Option<&Value>, default: Duration) {
         let parsed = match value {
             None => Some(default),
             Some(Value::String(s)) => hgl_ai_kit::settings::parse_duration(s),
