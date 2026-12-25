@@ -146,6 +146,8 @@ pub struct State<S> {
     pub pages: BTreeMap<String, Value>,
     pub pulls: Vec<Pull>,
     pub issues: Vec<bool>,
+    /// The list of what is open, the newest first, as GitHub gives it.
+    pub opened: Vec<Value>,
     /// Annotated tags: the object under the ref, and the commit under that.
     pub annotated: BTreeMap<String, String>,
     /// The answer to this many writes from now is lost, though each is done.
@@ -241,6 +243,7 @@ impl<S: Store> GitHub<S> {
             pages: BTreeMap::new(),
             pulls: Vec::new(),
             issues: Vec::new(),
+            opened: Vec::new(),
             annotated: BTreeMap::new(),
             lose: None,
             limits: None,
@@ -623,6 +626,18 @@ impl<S: Store> GitHub<S> {
                 let pull = &mut state.pulls[number(id)];
                 (pull.open, pull.merged) = (false, true);
                 answer(200, json!({ "merged": true, "sha": merged }))
+            }
+            ("GET", ["issues"]) => {
+                for (key, value) in [
+                    ("state", "open"),
+                    ("sort", "created"),
+                    ("direction", "desc"),
+                ] {
+                    // The next page's address is the fake's own.
+                    assert!(asked("page").is_some() || asked(key).as_deref() == Some(value));
+                }
+                let opened = self.state().opened.clone();
+                self.part(repo, "issues", &opened, &asked)
             }
             ("POST", ["issues"]) => {
                 let mut state = self.state();

@@ -788,15 +788,15 @@ async fn a_wakes_row_for_scheduler_tick_counts_and_wakes_the_deputy() {
 #[tokio::test]
 async fn a_crash_before_pending_record_still_prunes_answered_p2_on_restart() {
     let mut fleet = Fleet::new(&[]).await;
-    let up = fleet.start().await;
+    let mut up = fleet.start().await;
 
     let q = ask("p2", "Answered while pending unwritten");
     fleet.question("ask-1", "q-00000201", q).await;
-    let gate = fleet.bus.gate("create:doc.notifier.digest");
+    // Fail the `doc.notifier.digest` create right after `doc.notifier.item.<tick>` is written.
+    fleet.bus.cut(digest::RECORD, 0);
     let seq1 = fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
-    gate.reached().await;
+    stuck(&mut up, "tick-digest-1").await;
     up.stop().await;
-    gate.open();
 
     assert_eq!(fleet.cursor().await, None);
     let item = fleet.item("tick-digest-1").await.unwrap();
