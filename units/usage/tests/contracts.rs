@@ -3,17 +3,18 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Hub, Reply,
+    Ctx, Draft, Handled, Hub, Reply, Unit,
     command::{WithValue, exit_code_for},
     hub::memory::MemoryHub,
     testing::{contract, hub_process::OwnedDir, schema::Schemas},
 };
-use hgl_ai_usage::{UsageRecord, command, schema};
-use serde_json::Value;
+use hgl_ai_usage::{QuotaRefusal, UsageRecord, UsageService, command, schema, spent};
+use serde_json::{Value, json};
 
 #[path = "support/inputs.rs"]
 mod inputs;
@@ -114,6 +115,88 @@ fn doc_usage_seat_examples_are_judged_as_marked() {
         }
         assert!(count > 0);
     }
+}
+
+#[test]
+fn evt_usage_spent_examples_round_trip_and_match_schema() {
+    let dir = staged();
+    let mut schemas = Schemas::new(&roots(dir.path()));
+    let schema = dir
+        .path()
+        .join("contracts/usage/evt.usage.spent.v1.schema.json");
+    let mut ok_count = 0;
+    for (name, val) in examples("usage/evt.usage.spent.v1.examples/ok/") {
+        let body = &val["body"];
+        assert!(
+            schema::accepts("evt.usage.spent.v1", body),
+            "schema.rs rejected {name}"
+        );
+        let refusal: QuotaRefusal = serde_json::from_value(body.clone()).unwrap();
+        refusal
+            .validate()
+            .unwrap_or_else(|e| panic!("validate() rejected {name}: {e}"));
+        let back = serde_json::to_value(&refusal).unwrap();
+        let errors = schemas.validate(&schema, &back);
+        assert!(errors.is_empty(), "{name}: {errors:?}");
+        ok_count += 1;
+    }
+    assert!(ok_count > 0);
+
+    let mut bad_count = 0;
+    for (name, val) in examples("usage/evt.usage.spent.v1.examples/bad/") {
+        let body = &val["body"];
+        let accepted = schema::accepts("evt.usage.spent.v1", body)
+            && serde_json::from_value::<QuotaRefusal>(body.clone())
+                .ok()
+                .is_some_and(|r| r.validate().is_ok());
+        assert!(!accepted, "expected rejection for {name}");
+        bad_count += 1;
+    }
+    assert!(bad_count > 0);
+}
+
+#[tokio::test]
+async fn published_evt_usage_spent_matches_contract_schema() {
+    let dir = staged();
+    let root = dir.path().join("contracts");
+    let mut schemas = Schemas::new(&roots(dir.path()));
+    let (bus, _) = MemoryHub::scripted();
+    bus.unit("bridge", "bridge", true);
+    let bridge = bus.connect("bridge.host-a");
+    let usage = bus.connect("usage");
+    let ctx = Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(usage.clone()),
+    };
+    let svc = UsageService::default();
+
+    let account = example("bridge/evt.bridge.account.v1.examples/ok/spent.json");
+    let draft = Draft::new("evt.bridge.account", account["body"].clone());
+    bridge.publish(draft.id("acct-1")).await.unwrap();
+    let acct_msg = usage.fetch("acct-1").await.unwrap().unwrap();
+    assert_eq!(svc.handle(&ctx, &acct_msg).await, Handled::Done);
+
+    let mut turn = example("bridge/evt.bridge.turn.v2.examples/ok/failed.json")["body"].clone();
+    turn["outcome"] = json!("quota");
+    turn["ending"] = json!({"kind": "allowance-spent"});
+    turn["account"] = json!("claude-a");
+    let draft = Draft::new("evt.bridge.turn", turn).v(3);
+    bridge.publish(draft.id("turn-spent")).await.unwrap();
+    let turn_msg = usage.fetch("turn-spent").await.unwrap().unwrap();
+    assert_eq!(svc.handle(&ctx, &turn_msg).await, Handled::Done);
+
+    let id = spent::event_id(
+        "20261219T120000Z-host-a-impl-demo-16-1-1",
+        "20261219T123700Z",
+    );
+    let published = usage.fetch(&id).await.unwrap().unwrap();
+    let wire = published.to_json();
+    let env_schema = root.join("common/envelope.v1.schema.json");
+    let env_errors = schemas.validate(&env_schema, &wire["env"]);
+    assert!(env_errors.is_empty(), "{env_errors:?}");
+    let body_schema = root.join("usage/evt.usage.spent.v1.schema.json");
+    let body_errors = schemas.validate(&body_schema, &wire["body"]);
+    assert!(body_errors.is_empty(), "{body_errors:?}");
 }
 
 /// hgl-ai#2986: what `hgl-ai usage override` sends for each way matches the contract that

@@ -424,6 +424,38 @@ fn private(path: &Path) -> Result<fs::File> {
         .open(path)?)
 }
 
+/// Refuse unless the receiver guards each repository of the request as `install landing` set
+/// it up: the reviewed program, its settings with the lander's number, `main` and this hub, the
+/// two hooks as they were written, and a record of the repository. It changes nothing.
+pub fn guards(r: &Request) -> Result<()> {
+    let facts = r.facts()?;
+    let state = Managed::new(&r.state, unsafe { libc::geteuid() });
+    ensure!(
+        state.read(&r.file())?.as_deref() == Some(r.config(facts.lander)?.as_str()),
+        "the receiver's settings are not those of this installation"
+    );
+    ensure!(state.read(&r.key())?.is_some(), "the receiver has no key");
+    r.receive(&r.file(), &r.state, &["show"])?;
+    for repo in &facts.repositories {
+        ensure!(
+            r.state.join(format!("{}.id", repo.id)).is_file(),
+            "the receiver does not know {}",
+            repo.name
+        );
+        for (hook, phase) in HOOKS {
+            let path = repo.dir.join("hooks").join(hook);
+            let text = r.old_hook(&path)?;
+            let runs = path.metadata().is_ok_and(|m| m.mode() & 0o100 != 0);
+            ensure!(
+                runs && text.as_ref() == Some(&r.hook(phase)?),
+                "the hook {hook} of {} is not the one that install landing puts there",
+                repo.name
+            );
+        }
+    }
+    Ok(())
+}
+
 /// True if the file changed. A reader sees the old or the new one whole.
 fn put(state: &Managed, path: &Path, text: &str) -> Result<bool> {
     let old = state.read(path)?;
@@ -733,6 +765,31 @@ esac
             "insert into action values (3, 11, 5, 'refs/heads/main')",
         );
         run(&forge.request).await.unwrap();
+        assert_eq!(forge.files(), installed);
+
+        // hgl-ai#2674: only what this set-up has put there guards the mark.
+        guards(&forge.request).unwrap();
+        let mut other = forge.request.clone();
+        other.url = "nats://192.0.2.1:4222".into();
+        let why = guards(&other).unwrap_err().to_string();
+        assert!(why.contains("not those of this installation"), "{why}");
+        let mut other = forge.request.clone();
+        other.lander = "v2".into();
+        guards(&other).unwrap_err();
+        for name in ["pre-receive.d/receiver", "reference-transaction"] {
+            let hook = forge.hook(name);
+            let text = fs::read_to_string(&hook).unwrap();
+            let mode = |mode| fs::set_permissions(&hook, fs::Permissions::from_mode(mode));
+            mode(0o644).unwrap();
+            let why = guards(&forge.request).unwrap_err().to_string();
+            assert!(why.contains(name), "{why}");
+            mode(0o755).unwrap();
+            for changed in [String::new(), format!("{text}exit 0\n")] {
+                fs::write(&hook, changed).unwrap();
+                guards(&forge.request).unwrap_err();
+            }
+            fs::write(&hook, text).unwrap();
+        }
         assert_eq!(forge.files(), installed);
 
         // A newer reviewed program replaces only this command's own hooks.

@@ -196,6 +196,10 @@ struct Receiver {
     #[serde(default = "forge_service")]
     service: String,
     repositories: Vec<String>,
+    /// Those of them where v2 can land too. This command never gives v3's lander the right to
+    /// push there: `install window` does.
+    #[serde(default)]
+    shared: Vec<String>,
     /// The v3 lander's own user on the forge.
     lander: String,
     /// Only where the forge's settings do not say it.
@@ -457,6 +461,12 @@ impl Plan {
             !plan.receiver.repositories.is_empty(),
             "receiver.repositories is empty"
         );
+        for repo in &plan.receiver.shared {
+            ensure!(
+                plan.receiver.repositories.contains(repo),
+                "receiver.shared names {repo}, and receiver.repositories does not"
+            );
+        }
         wait(&plan.health_wait)?;
         wait(&plan.step_wait)?;
         plan.limits.validate()?;
@@ -1522,7 +1532,7 @@ impl Owner<'_> {
         let (_lock, work, this) = self.begin(&mut made)?;
         let withheld = match undo {
             true => Vec::new(),
-            false => self.withheld(&plan.receiver.repositories)?,
+            false => self.withheld(&plan.receiver)?,
         };
         let trial = self.program(&work, "hgl-ai-receiver", &receiver)?;
 
@@ -1849,8 +1859,8 @@ impl Owner<'_> {
             access(&given, Step::Allow)?;
             for repo in &withheld {
                 report!(
-                    "  v3 has not the landing window of {repo}, so its lander gets no right to \
-                     push there. install window FILE --to v3 gives it"
+                    "  {repo} is shared with v2, so this command changes nothing of who may \
+                     push there. install window FILE --to v3 gives v3 the right"
                 );
             }
             // Before the v3 lander starts, which may move main itself.
@@ -2283,6 +2293,17 @@ mod tests {
         };
         let repos = allowed();
         assert_eq!(repos.len(), 1);
+        // Shared from the start, also without a record.
+        let share = |on: bool| {
+            host.plan(|plan| {
+                let receiver = plan["receiver"].as_table_mut().unwrap();
+                let shared = if on { repos.clone() } else { vec![] };
+                receiver.insert("shared".into(), shared.into());
+            });
+        };
+        share(true);
+        assert!(allowed().is_empty());
+        share(false);
         let mut record = crate::window::Record::new(&repos[0]);
         record.intent = Some(crate::window::Holder::V2);
         let file = host.file(&format!("base{STATE}/{}", window::record_name(&repos[0])));

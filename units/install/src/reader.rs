@@ -14,6 +14,12 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         "file.lander.landing.v1" => {
             include_str!("../../../contracts/lander/file.lander.landing.v1.schema.json")
         }
+        "doc.lander.queue.v1" => {
+            include_str!("../../../contracts/lander/doc.lander.queue.v1.schema.json")
+        }
+        "landing-attempt.v1" => {
+            include_str!("../../../contracts/lander/landing-attempt.v1.schema.json")
+        }
         "health.v1" => include_str!("../../../contracts/common/health.v1.schema.json"),
         "cmd.seat.describe.v1" => {
             include_str!("../../../contracts/seat/cmd.seat.describe.v1.schema.json")

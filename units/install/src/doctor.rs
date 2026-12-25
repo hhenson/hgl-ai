@@ -353,7 +353,9 @@ fn check_sender(sender: &str, unit: &str, host: Option<&str>) -> Result<()> {
 /// The hub of this host, as its operator.
 pub(crate) async fn operator(host: &Host, s: &Settings) -> Result<NatsHub> {
     let layout = hub::contracts()?;
-    let (keys, _, _) = host.audit(s)?;
+    let (keys, _, expected) = host.audit(s)?;
+    let (name, _) = keys.admin(&s.endpoint).await?;
+    ensure!(name == expected, "hub generation drift");
     let mut users = keys.users.iter();
     let key = users.find(|k| k.identity == layout.operator);
     let key = key.context("missing operator")?;

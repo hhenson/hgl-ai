@@ -1,5 +1,6 @@
-//! The v3 usage unit (hgl-ai#2398): account availability (#2636) and what each task has
-//! cost so far (#2979), and the turns of each control seat by day (#3991).
+//! The v3 usage unit (hgl-ai#2398): account availability (#2636), what each task has
+//! cost so far (#2979), the turns of each control seat by day (#3991), and quota
+//! refusals (`evt.usage.spent.v1`).
 pub mod command;
 pub mod display;
 pub mod fold;
@@ -8,6 +9,7 @@ pub mod run;
 pub mod schema;
 pub mod seat;
 pub mod service;
+pub mod spent;
 pub mod store;
 pub mod task;
 pub mod way;
@@ -20,3 +22,4 @@ pub use record::{
     rewrite_doc_name, usage_doc_name, usage_key,
 };
 pub use service::{UsageService, start, start_with};
+pub use spent::QuotaRefusal;

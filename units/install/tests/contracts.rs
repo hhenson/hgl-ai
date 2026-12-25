@@ -22,6 +22,8 @@ fn installed_contracts() {
                 | "cmd.seat.usage.v1"
                 | "cmd.seat.login.v1"
                 | "file.lander.landing.v1"
+                | "doc.lander.queue.v1"
+                | "landing-attempt.v1"
                 | "health.v1"
         );
         for example in good {

@@ -26,8 +26,10 @@ pub struct Request {
     pub door: Door,
     pub repo: String,
     pub main: String,
-    /// v3's lander, which has to be able to move its mark.
-    pub lander: String,
+    /// The two landers' users. Each needs the right to write besides its place in the rule.
+    pub landers: Vec<String>,
+    /// A commit that the incoming stack has judged, which shows who writes its statuses.
+    pub status_head: Option<String>,
     pub change: Option<Change>,
 }
 
@@ -46,9 +48,9 @@ pub struct Seen {
     pub rule: Value,
     pub main: String,
     pub mark: Option<Mark>,
-    /// Whether v3's lander may write in the repository.
-    pub may_write: bool,
-    /// The newest writer of each status at the head that landed last.
+    /// Those of the landers that may write in the repository.
+    pub may_write: Vec<String>,
+    /// The newest writer of each status at `status_head`.
     pub statuses: BTreeMap<String, String>,
 }
 
@@ -56,6 +58,8 @@ pub struct Seen {
 #[serde(deny_unknown_fields)]
 pub struct Mark {
     pub at: String,
+    /// The repository's receiver that it was made for.
+    pub receiver: String,
     /// It came with a landing (`landing-attempt.v1`). Else it moved alone, as a fence.
     pub lands: bool,
 }
@@ -80,17 +84,27 @@ impl Request {
         fields
             .with_context(|| format!("the forge shows the rule of {main} in an unknown form"))?
             .remove("updated_at");
+        // The mark first: what it fences is in this `main`, or never will be.
+        let mark = self.mark(api)?;
         let branch = api.get(&format!("/repos/{repo}/branches/{main}"))?;
         let at = commit(&branch.unwrap_or_default()["commit"]["id"], main)?;
-        let path = format!("/repos/{repo}/collaborators/{}/permission", self.lander);
-        let may = api.get(&path)?.unwrap_or_default();
-        let may = may["permission"].as_str().unwrap_or_default();
+        let mut may_write = Vec::new();
+        for lander in &self.landers {
+            let path = format!("/repos/{repo}/collaborators/{lander}/permission");
+            let may = api.get(&path)?.unwrap_or_default();
+            let may = may["permission"].as_str().unwrap_or_default();
+            if ["write", "admin", "owner"].contains(&may) {
+                may_write.push(lander.clone());
+            }
+        }
+        let statuses = self.statuses(api)?;
+        ensure!(self.mark(api)? == mark, "v3's mark moves right now");
         Ok(Seen {
             rule,
-            mark: self.mark(api)?,
-            may_write: ["write", "admin", "owner"].contains(&may),
-            statuses: self.statuses(api, &at)?,
             main: at,
+            mark,
+            may_write,
+            statuses,
         })
     }
 
@@ -114,33 +128,35 @@ impl Request {
         let stated = text.strip_prefix("lander mark\n\n");
         let stated = stated.and_then(|t| serde_json::from_str::<Value>(t.trim()).ok());
         let stated = stated
-            .filter(|s| s["v"] == 1 && s["nonce"].is_string())
+            .filter(|s| crate::reader::accepts("landing-attempt.v1", s))
             .context("v3's mark states no attempt that this version knows")?;
         Ok(Some(Mark {
             at,
+            receiver: stated["receiver"].as_str().unwrap_or_default().into(),
             lands: stated.get("land").is_some(),
         }))
     }
 
-    fn statuses(&self, api: &Api, main: &str) -> Result<BTreeMap<String, String>> {
-        let repo = &self.repo;
-        let landed = api.get(&format!("/repos/{repo}/git/commits/{main}"))?;
-        let landed = landed.context("the forge does not show the commit of main")?;
-        let parents = landed["parents"].as_array().map_or(&[][..], Vec::as_slice);
-        // A status is of the head that was judged, and not of its merge.
-        let head = match parents {
-            [_, .., head] => commit(&head["sha"], "the head that landed last")?,
-            _ => main.to_owned(),
-        };
-        let path = format!("/repos/{repo}/commits/{head}/statuses?sort=recentupdate&limit=50");
-        let all = api.get(&path)?.unwrap_or_default();
+    fn statuses(&self, api: &Api) -> Result<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
-        for status in all.as_array().into_iter().flatten() {
-            let Some(name) = status["context"].as_str() else {
-                continue;
-            };
-            let by = status["creator"]["login"].as_str().unwrap_or("nobody");
-            out.entry(name.to_owned()).or_insert_with(|| by.to_owned());
+        let Some(head) = &self.status_head else {
+            return Ok(out);
+        };
+        for page in 1.. {
+            let path = format!(
+                "/repos/{}/commits/{head}/statuses?sort=recentupdate&limit=50&page={page}",
+                self.repo
+            );
+            let all = api.get(&path)?.context("the forge has no status_head")?;
+            let all = all.as_array().context("the forge lists no statuses")?;
+            for status in all {
+                let name = status["context"].as_str().context("a status has no name")?;
+                let by = status["creator"]["login"].as_str().unwrap_or("nobody");
+                out.entry(name.to_owned()).or_insert_with(|| by.to_owned());
+            }
+            if all.is_empty() {
+                break;
+            }
         }
         Ok(out)
     }
@@ -149,12 +165,14 @@ impl Request {
         let change = self.change.as_ref().context("no change")?;
         let (old, now) = (&change.seen, self.look(api)?);
         ensure!(
-            now.rule == old.rule && now.main == old.main && now.mark == old.mark,
-            "the rule of {}, {0} itself or v3's mark changed after they were checked. Nothing \
-             was written",
+            now == *old,
+            "the rule of {}, {0} itself, v3's mark, a right to write or a status changed after \
+             they were checked. Nothing was written",
             self.main
         );
-        // An answer can be lost, so only what the forge has afterwards counts.
+        // The forge takes no condition with a write, so what holds others off is the lock of
+        // root's commands and that both stacks are stopped, their repairs too. An answer can
+        // be lost, so only what the forge has afterwards counts.
         let sent = api.send("PATCH", &self.rule_path(), &change.fields);
         let after = self.look(api)?;
         if !holds(&after.rule, &change.fields) {
@@ -211,6 +229,9 @@ mod tests {
         drop: Cell<bool>,
         meddles: Cell<bool>,
         writes: Cell<u32>,
+        may: Cell<&'static str>,
+        gate: Cell<&'static str>,
+        asked: RefCell<Vec<String>>,
     }
 
     fn sha(c: char) -> String {
@@ -220,6 +241,7 @@ mod tests {
     impl Forge {
         fn answer(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
             let at = |sha: &str| json!({"commit": {"id": sha}});
+            self.asked.borrow_mut().push(path.to_owned());
             let path = path.strip_prefix("/repos/o/one/").unwrap_or(path);
             match (method, path) {
                 ("GET", "/user") => (200, json!({"is_admin": true})),
@@ -244,8 +266,9 @@ mod tests {
                 }
                 ("GET", "branches/main") => (200, at(&self.main.borrow())),
                 ("GET", "collaborators/v3-lander/permission") => {
-                    (200, json!({"permission": "write"}))
+                    (200, json!({"permission": self.may.get()}))
                 }
+                ("GET", "collaborators/v2-bot/permission") => (404, Value::Null),
                 ("GET", "git/refs/lander/mark") => match self.mark.borrow().is_null() {
                     true => (404, Value::Null),
                     false => (
@@ -260,17 +283,21 @@ mod tests {
                     200,
                     json!({"commit": {"message": format!("lander mark\n\n{}\n", self.mark.borrow())}}),
                 ),
-                ("GET", p) if p.starts_with("git/commits/") => (
-                    200,
-                    json!({"parents": [{"sha": sha('a')}, {"sha": sha('b')}]}),
-                ),
-                ("GET", p) if p.starts_with(&format!("commits/{}/statuses", sha('b'))) => (
-                    200,
-                    json!([
-                        {"context": "gate", "creator": {"login": "v2-bot"}},
-                        {"context": "gate", "creator": {"login": "earlier"}},
-                    ]),
-                ),
+                // The one that counts is behind a full page of others.
+                ("GET", p) if p.starts_with(&format!("commits/{}/statuses", sha('b'))) => {
+                    let of =
+                        |name: String, by: &str| json!({"context": name, "creator": {"login": by}});
+                    let page = p.rsplit('=').next().unwrap();
+                    let rows = match page {
+                        "1" => (0..50).map(|n| of(format!("other{n}"), "x")).collect(),
+                        "2" => vec![
+                            of("gate".into(), self.gate.get()),
+                            of("gate".into(), "earlier"),
+                        ],
+                        _ => vec![],
+                    };
+                    (200, json!(rows))
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -306,18 +333,22 @@ mod tests {
                 "require_signed_commits": true, "status_check_contexts": ["gate"],
             })),
             main: RefCell::new(sha('c')),
-            mark: RefCell::new(json!({"v": 1, "receiver": "r", "nonce": "n"})),
+            mark: RefCell::new(json!({"v": 1, "receiver": "d".repeat(32), "nonce": "n"})),
             lose: Cell::new(false),
             drop: Cell::new(false),
             meddles: Cell::new(false),
             writes: Cell::new(0),
+            may: Cell::new("write"),
+            gate: Cell::new("v2-bot"),
+            asked: Default::default(),
         };
         let request = Request {
             step: Step::Look,
             door: door(admin_token),
             repo: "o/one".into(),
             main: "main".into(),
-            lander: "v3-lander".into(),
+            landers: vec!["v2-bot".into(), "v3-lander".into()],
+            status_head: Some(sha('b')),
             change: None,
         };
         (dir, forge, request)
@@ -344,14 +375,22 @@ mod tests {
     }
 
     #[test]
-    fn a_look_has_the_mark_and_who_wrote_the_statuses_of_the_landed_head() {
+    fn a_look_reads_the_mark_before_main_and_every_page_of_the_statuses() {
         let (_dir, forge, r) = setup();
         let seen = step(&forge, &r).unwrap();
-        assert_eq!((seen.main, seen.may_write), (sha('c'), true));
+        assert_eq!(seen.main, sha('c'));
+        assert_eq!(seen.may_write, ["v3-lander"]);
+        let asked = forge.asked.borrow().clone();
+        let first = |what: &str| asked.iter().position(|p| p.contains(what)).unwrap();
+        assert!(first("lander/mark") < first("branches/main"));
         assert_eq!(seen.statuses["gate"], "v2-bot");
         let fence = seen.mark.unwrap();
         assert_eq!((fence.at, fence.lands), (sha('e'), false));
-        forge.mark.borrow_mut()["land"] = json!({"pr": 1});
+        assert_eq!(fence.receiver, "d".repeat(32));
+        forge.mark.borrow_mut()["land"] = json!({
+            "pr": 1, "base": sha('a'), "head": sha('b'), "visit": "f".repeat(64),
+            "by": "override",
+        });
         assert!(step(&forge, &r).unwrap().mark.unwrap().lands);
         // One that says nothing is not taken for a fence.
         forge.mark.replace(json!({"v": 2, "nonce": "n"}));
@@ -362,10 +401,12 @@ mod tests {
 
     #[test]
     fn a_change_since_the_check_writes_nothing() {
-        let changes: [&dyn Fn(&Forge); 3] = [
+        let changes: [&dyn Fn(&Forge); 5] = [
             &|f| _ = f.main.replace(sha('d')),
             &|f| f.rule.borrow_mut()["required_approvals"] = 0.into(),
             &|f| _ = f.mark.replace(Value::Null),
+            &|f| f.may.set("read"),
+            &|f| f.gate.set("stranger"),
         ];
         for meanwhile in changes {
             let (_dir, forge, r) = setup();

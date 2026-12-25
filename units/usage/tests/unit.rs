@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 
 #[path = "unit/seats.rs"]
 mod seats;
+#[path = "unit/spent.rs"]
+mod spent;
 #[path = "unit/tasks.rs"]
 mod tasks;
 

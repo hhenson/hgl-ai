@@ -2,11 +2,11 @@
 //! change of it (hgl-ai#2674). It reads both stacks and the forge, and `crate::window`
 //! judges. It stops and starts nothing: what an operator has to do is named, each time all
 //! of it. Its one write is the protection of `main`, under the lock that every command of
-//! root's here takes, so that `install landing` cannot repair the rule meanwhile.
+//! root's here takes. `install landing` leaves the rule of a shared repository alone.
 use super::{Plan as Landing, *};
 use crate::{
     access::window::{Change, Request, Seen, Step},
-    window::{Halt, Holder, Lander, Look, Next, Record, Rules, Side},
+    window::{Ask, Halt, Holder, Lander, Look, Next, Record, Rules, Side},
 };
 use hgl_ai_kit::{Clock, UtcClock};
 use serde_json::Value;
@@ -38,6 +38,11 @@ struct V2 {
     /// The login that its check of a release runs as, and the command without `doctor`.
     user: String,
     check: Vec<String>,
+    /// What the row `lander hub` of that check says for this installation: its key, its broker
+    /// and its stores. Another hub can be empty and clean.
+    hub: String,
+    /// The forge's address in its settings, where that is another than v3's.
+    api_base: Option<String>,
     /// Every copy of its settings from which something lands.
     settings: Vec<PathBuf>,
     /// What reads those, and may run on for other repositories.
@@ -50,6 +55,8 @@ struct V2 {
     statuses: Vec<String>,
     #[serde(default)]
     status_writer: String,
+    /// A commit that it has judged, on which that writer is seen.
+    status_head: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -59,6 +66,8 @@ struct V3 {
     statuses: Vec<String>,
     #[serde(default)]
     status_writer: String,
+    /// A commit that it has judged, on which that writer is seen.
+    status_head: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -72,9 +81,11 @@ struct Unit {
 /// What a manager says of a unit.
 struct State {
     active: bool,
-    enabled: bool,
+    file: String,
     /// Seconds since 1970.
     since: Option<i64>,
+    /// What a timer starts.
+    triggers: Vec<String>,
 }
 
 impl File {
@@ -88,6 +99,19 @@ impl File {
             account_ok(&file.v2.user) && !file.v2.check.is_empty() && !file.v2.settings.is_empty(),
             "v2 needs its user, check and settings"
         );
+        // The check has to read one of the copies that this command reads.
+        let mut words = file
+            .v2
+            .check
+            .iter()
+            .skip_while(|w| *w != "--config")
+            .skip(1);
+        ensure!(
+            words
+                .next()
+                .is_some_and(|path| file.v2.settings.iter().any(|s| s == Path::new(path))),
+            "v2.check needs --config with a file of v2.settings"
+        );
         let units = file.v2.runners.iter().chain(&file.v2.stopped);
         for unit in units {
             ensure!(
@@ -96,13 +120,25 @@ impl File {
                 unit.unit
             );
         }
-        for (statuses, writer) in [
-            (&file.v2.statuses, &file.v2.status_writer),
-            (&file.v3.statuses, &file.v3.status_writer),
+        for (statuses, writer, head) in [
+            (
+                &file.v2.statuses,
+                &file.v2.status_writer,
+                &file.v2.status_head,
+            ),
+            (
+                &file.v3.statuses,
+                &file.v3.status_writer,
+                &file.v3.status_head,
+            ),
         ] {
             ensure!(
-                statuses.is_empty() || !writer.is_empty(),
-                "statuses need their status_writer"
+                statuses.is_empty() || !writer.is_empty() && head.is_some(),
+                "statuses need their status_writer and status_head"
+            );
+            ensure!(
+                head.as_deref().is_none_or(is_commit),
+                "status_head is no full commit"
             );
         }
         Ok(file)
@@ -134,6 +170,27 @@ impl File {
     }
 }
 
+fn is_commit(text: &str) -> bool {
+    text.len() == 40
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether v2's settings have `repo`, `owner/name`, on the forge at `api`.
+fn same_forge(settings: &toml::Table, repo: &str, api: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    let forge = settings.get("forge");
+    let own = forge.and_then(|f| f.get("repos")?.get(name)?.get("profile"));
+    let id = own.or_else(|| forge.and_then(|f| f.get("default_profile")));
+    let profile = id.and_then(|id| forge?.get("profiles")?.get(id.as_str()?));
+    let word = |key: &str| profile.and_then(|p| p.get(key)?.as_str());
+    word("owner").is_some_and(|o| access::same(o, owner))
+        && word("api_base").is_some_and(|a| a.trim_end_matches('/') == api.trim_end_matches('/'))
+}
+
 /// The record's file in [STATE]. No name on the forge has a `~`.
 pub(super) fn record_name(repository: &str) -> String {
     format!(
@@ -143,19 +200,24 @@ pub(super) fn record_name(repository: &str) -> String {
 }
 
 impl Owner<'_> {
-    pub fn window(&self, file: &Path, to: Option<Holder>) -> Result<()> {
+    pub fn window(&self, file: &Path, to: Option<Holder>, main: Option<&str>) -> Result<()> {
         self.as_root()?;
         let file = File::read(file, self.uid)?;
         let plan = Landing::read(&file.landing, self.uid)?;
         ensure!(
-            plan.receiver.repositories.contains(&file.repository),
-            "receiver.repositories of {} does not name {}",
+            plan.receiver.shared.contains(&file.repository),
+            "receiver.shared of {} does not name {}. Without that, install landing would let \
+             v3's lander push there",
             file.landing.display(),
             file.repository
         );
+        ensure!(
+            main.is_none_or(is_commit),
+            "--reconciled needs a full commit"
+        );
         let left = RefCell::new(None);
         let system = plan.limits.within(self.sys);
-        let result = self.with(&system).turn(&file, &plan, to, &left);
+        let result = self.with(&system).turn(&file, &plan, (to, main), &left);
         ended(result, left.take())
     }
 
@@ -176,13 +238,13 @@ impl Owner<'_> {
         Ok(Some(record))
     }
 
-    /// For `install landing`, which adds v3's lander to the rule of `main` where it is not
-    /// there: the repositories where it may not. While v2 has the window, or it is being
-    /// changed, that would let both land.
-    pub(super) fn withheld(&self, repositories: &[String]) -> Result<Vec<String>> {
+    /// For `install landing`, which adds v3's lander to the rule of `main` beside whoever is
+    /// there: the repositories where it may not. That is each that v2 can land in too, as the
+    /// owner's file or a record of this command says.
+    pub(super) fn withheld(&self, receiver: &super::Receiver) -> Result<Vec<String>> {
         let mut out = Vec::new();
-        for repo in repositories {
-            if self.record(repo)?.is_some_and(|r| !r.leaves_v3()) {
+        for repo in &receiver.repositories {
+            if receiver.shared.contains(repo) || self.record(repo)?.is_some() {
                 out.push(repo.clone());
             }
         }
@@ -193,7 +255,7 @@ impl Owner<'_> {
         &self,
         file: &File,
         plan: &Landing,
-        to: Option<Holder>,
+        (to, reconciled): (Option<Holder>, Option<&str>),
         left: &RefCell<Option<String>>,
     ) -> Result<()> {
         let limit = wait(&plan.step_wait)?;
@@ -204,17 +266,44 @@ impl Owner<'_> {
         let (_lock, _work, this) = self.begin(&mut made)?;
         let this = text(&this)?;
         let home = self.home(&plan.account)?;
-        let forge = self.forge(plan, String::new(), PathBuf::new(), [false; 3], true)?;
-        let hooks = forge.request.root.join(repo.to_lowercase() + ".git/hooks");
-        let guarded = ["reference-transaction", "pre-receive.d/receiver"]
-            .iter()
-            .all(|hook| self.at(&hooks.join(hook)).exists());
+        let v3 = || self.as_user(&plan.account, None, &home).arg(this);
+        let profile = self.run(
+            v3().args(["install", "profile"]),
+            "reading the running v3 hub's settings",
+        )?;
+        let hub: Profile =
+            toml::from_str(&profile).map_err(|_| anyhow::anyhow!("invalid hub profile"))?;
+        ensure!(
+            hub.account == plan.account,
+            "the v3 hub belongs to another user"
+        );
+        let api = plan.word("forge", &["api_base"])?;
+        let lander_url = plan.word("lander", &["forge", "url"])?;
+        let place = lander_url.replace("{repo}", name).to_lowercase();
+        ensure!(
+            place
+                .trim_end_matches(".git")
+                .ends_with(&format!("/{}", repo.to_lowercase())),
+            "v3's lander does not land in {repo}: its address is {lander_url}"
+        );
+        let installed =
+            Path::new(LIBEXEC).join(format!("receiver-{}", &plan.receiver.sha256[..12]));
+        let forge = self.forge(plan, hub.url(), installed, [false; 3], true)?;
+        let guard = receiver::Request {
+            repositories: vec![repo.into()],
+            ..forge.request.clone()
+        };
         let request = Request {
             step: Step::Look,
             door: forge.access.door.clone(),
             repo: repo.into(),
             main: forge.access.main.clone(),
-            lander: plan.receiver.lander.clone(),
+            landers: vec![file.v2.principal.clone(), plan.receiver.lander.clone()],
+            status_head: match to {
+                Some(Holder::V2) => file.v2.status_head.clone(),
+                Some(Holder::V3) => file.v3.status_head.clone(),
+                _ => None,
+            },
             change: None,
         };
         let ask_forge = |step: Step, change: Option<Change>| -> Result<Vec<String>> {
@@ -251,17 +340,38 @@ impl Owner<'_> {
             self.go_on()?;
             // The stacks first: what they do after this shows in the forge's answer, and the
             // write is refused if that has changed by then.
-            let v2 = self.v2(&file.v2, name, limit)?;
-            let v3 = self.v3(plan, name, || {
-                let cmd = self.as_user(&plan.account, None, &home).arg(this);
-                self.ask(cmd, &["window-lander", name], String::new(), limit)
+            let v2 = self.v2(&file.v2, repo, api, limit)?;
+            let v3 = self.v3(&plan.policy, |policy| {
+                let ask = Ask {
+                    repository: repo.into(),
+                    api_base: api.into(),
+                    lander_url: lander_url.into(),
+                    hub: hub.url(),
+                    policy,
+                    after: record.place,
+                };
+                self.ask(
+                    v3(),
+                    &["window-lander"],
+                    serde_json::to_string(&ask)?,
+                    limit,
+                )
             });
+            // As the forge's user, in the view of the files that its hooks have.
+            let unguarded = {
+                let pid = forge.pid.borrow();
+                let git = self.as_user(&forge.user, Some(&pid), "/").arg(this);
+                let ask = serde_json::to_string(&guard)?;
+                let said = self.ask(git, &["window-guard"], ask, limit);
+                said.err().map(|e| format!("{e:#}"))
+            };
             let forge = seen(ask_forge(Step::Look, None)?)?;
             let look = Look {
                 forge: &forge,
-                guarded,
+                unguarded: unguarded.as_deref(),
                 v2: &v2,
                 v3: &v3,
+                reconciled,
             };
             let holder = to.unwrap_or_else(|| {
                 let may = |stack| rules.may(stack, &forge.rule);
@@ -284,16 +394,23 @@ impl Owner<'_> {
             }
             if to.is_none() {
                 // A look keeps nothing: it may have judged for nobody's wish.
-                let enabled: Vec<_> = verdict.enabled.iter().map(Holder::to_string).collect();
+                let shown = |all: &[Holder]| match all {
+                    [] => "neither stack".to_owned(),
+                    all => all
+                        .iter()
+                        .map(Holder::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" and "),
+                };
                 report!(
-                    "{repo}: main is at {}, the right to move it has {holder}, and now can \
-                     land: {}",
+                    "{repo}: main is at {}. The right to move it: {}. Can land now: {}",
                     forge.main,
-                    match enabled.is_empty() {
-                        true => "neither".into(),
-                        false => enabled.join(" and "),
-                    }
+                    shown(&verdict.rights),
+                    shown(&verdict.enabled)
                 );
+                if verdict.rights.is_empty() {
+                    report!("DO: give the window to a stack with --to v2 or --to v3");
+                }
                 ensure!(
                     verdict.next == Next::Done,
                     "the window of {repo} is not in order"
@@ -325,8 +442,8 @@ impl Owner<'_> {
                     return Ok(());
                 }
                 Next::Wait => bail!(
-                    "the landing window of {repo} was not changed. Do what is named above, then \
-                     run the same command again"
+                    "the landing window of {repo} is not where it was asked to be. Do what is \
+                     named above, then run the same command again"
                 ),
                 Next::Write(who) => {
                     self.go_on()?;
@@ -356,9 +473,12 @@ impl Owner<'_> {
         )
     }
 
-    /// What of v2 can still land in `name`. Another repository that it serves is no matter.
-    fn v2(&self, v2: &V2, name: &str, limit: Duration) -> Result<Halt> {
+    /// What of v2 can still land in `repo`. Another repository that it serves is no matter.
+    fn v2(&self, v2: &V2, repo: &str, api: &str, limit: Duration) -> Result<Halt> {
+        let name = repo.rsplit('/').next().unwrap_or_default();
+        let api = v2.api_base.as_deref().unwrap_or(api);
         let mut halt = Halt::default();
+        let mut on = false;
         let mut newest = 0;
         for path in &v2.settings {
             let shown = path.display();
@@ -372,6 +492,11 @@ impl Owner<'_> {
                 continue;
             };
             newest = newest.max(changed);
+            if !same_forge(&settings, repo, api) {
+                halt.unknown.push(format!(
+                    "v2: whether {shown} means {repo} at {api}. Its forge profile says otherwise"
+                ));
+            }
             let github = settings.get("github");
             let repos = github.and_then(|g| g.get("repos")?.as_array());
             // Its check refuses one that is not listed, and then nothing says what is left.
@@ -384,7 +509,7 @@ impl Owner<'_> {
                 match gate.and_then(|g| g.get(mode)) {
                     None | Some(toml::Value::Boolean(false)) => (),
                     Some(_) => {
-                        halt.on = true;
+                        on = true;
                         halt.act
                             .push(format!("v2: switch {mode} of {name} off in {shown}"));
                     }
@@ -395,47 +520,28 @@ impl Owner<'_> {
             match self.unit(unit) {
                 Err(e) => halt.unknown.push(format!("v2: {}: {e:#}", unit.unit)),
                 Ok(state) if !state.active => (),
-                Ok(state) => match state.since {
-                    Some(since) if since > newest => (),
-                    Some(_) => halt.act.push(format!(
-                        "v2: restart {}. It started before its settings last changed",
-                        unit.unit
-                    )),
-                    None => halt
-                        .unknown
-                        .push(format!("v2: since when {} runs", unit.unit)),
-                },
+                Ok(state) => {
+                    // With a mode on it lands, and with older settings nobody knows.
+                    let old = state.since.is_none_or(|since| since <= newest);
+                    halt.lands |= on || old;
+                    if old {
+                        halt.act.push(format!(
+                            "v2: restart {}. It is not known to run with the settings as they \
+                             are now",
+                            unit.unit
+                        ));
+                    }
+                }
             }
         }
         for unit in &v2.stopped {
-            match self.unit(unit) {
-                Err(e) => halt.unknown.push(format!("v2: {}: {e:#}", unit.unit)),
-                Ok(state) if state.active || state.enabled => {
-                    halt.act.push(format!("v2: stop and disable {}", unit.unit))
-                }
-                Ok(_) => (),
-            }
+            self.is_down(unit, &mut halt);
         }
         for script in &v2.scripts {
-            let shown = script.display();
-            let runs = self.at(script).metadata();
-            if runs.is_ok_and(|m| m.mode() & 0o111 != 0) {
-                halt.act.push(format!(
-                    "v2: {shown} takes no lease. Make it not executable"
-                ));
-            }
-            let pattern = regex::escape(text(script)?);
-            let found = self
-                .sys
-                .run(&Cmd::new("pgrep").args(["-f", "--", &pattern]))?;
-            match found.code {
-                Some(1) => (),
-                Some(0) => halt.act.push(format!("v2: {shown} still runs. Let it end")),
-                _ => halt.unknown.push(format!("v2: whether {shown} runs")),
-            }
+            self.drained(script, &mut halt)?;
         }
         // It refuses while a mode is on, and its list of asks alone proves nothing.
-        if !halt.on {
+        if !on {
             let home = self.home(&v2.user)?;
             let cmd = self
                 .as_user(&v2.user, None, &home)
@@ -443,9 +549,76 @@ impl Owner<'_> {
                 .args(["--json", "doctor", "--landing-released", name])
                 .time_limit(Some(limit));
             let out = self.sys.run(&cmd)?;
-            released(&out.stdout, out.ok(), &mut halt);
+            released(&out.stdout, out.ok(), &v2.hub, &mut halt);
         }
         Ok(halt)
+    }
+
+    /// Down and kept so, by what its manager says and not by what it leaves out. What a timer
+    /// has started has to be over too.
+    fn is_down(&self, unit: &Unit, halt: &mut Halt) {
+        let name = &unit.unit;
+        let state = match self.unit(unit) {
+            Ok(state) => state,
+            Err(e) => return halt.unknown.push(format!("v2: {name}: {e:#}")),
+        };
+        let kept = ["disabled", "masked", "masked-runtime", "static"];
+        if state.active || !kept.contains(&state.file.as_str()) {
+            halt.lands |= state.active;
+            halt.act.push(format!(
+                "v2: stop and disable {name} (it is {}, {:?})",
+                if state.active { "active" } else { "inactive" },
+                state.file
+            ));
+        }
+        for started in state.triggers {
+            let started = Unit {
+                unit: started,
+                user: unit.user.clone(),
+            };
+            match self.unit(&started) {
+                Err(e) => halt
+                    .unknown
+                    .push(format!("v2: {}, which {name} starts: {e:#}", started.unit)),
+                Ok(state) if state.active => {
+                    halt.lands = true;
+                    halt.act.push(format!(
+                        "v2: {}, which {name} started, still runs. Let it end",
+                        started.unit
+                    ));
+                }
+                Ok(_) => (),
+            }
+        }
+    }
+
+    /// A program that takes no lease: nobody can start it, and none runs, by whatever path.
+    fn drained(&self, script: &Path, halt: &mut Halt) -> Result<()> {
+        let shown = script.display();
+        match self.at(script).metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => halt
+                .unknown
+                .push(format!("v2: whether {shown} can be started: {e}")),
+            Ok(m) if m.mode() & 0o111 != 0 => halt.act.push(format!(
+                "v2: {shown} takes no lease. Make it not executable"
+            )),
+            Ok(_) => (),
+        }
+        let name = script.file_name().context("a script has no name")?;
+        let name = regex::escape(name.to_str().context("a path is not UTF-8")?);
+        let found = self.sys.run(&Cmd::new("pgrep").args(["-f", "--", &name]))?;
+        match found.code {
+            Some(1) => (),
+            Some(0) => {
+                halt.lands = true;
+                halt.act.push(format!(
+                    "v2: a process names {shown}. If it is a run of it, let it end"
+                ));
+            }
+            _ => halt.unknown.push(format!("v2: whether {shown} runs")),
+        }
+        Ok(())
     }
 
     fn unit(&self, unit: &Unit) -> Result<State> {
@@ -453,78 +626,83 @@ impl Owner<'_> {
         if let Some(user) = &unit.user {
             cmd = cmd.args(["--user", "--machine", &format!("{user}@.host")]);
         }
-        let fields = "ActiveState,UnitFileState,ActiveEnterTimestamp";
+        let fields = "LoadState,ActiveState,UnitFileState,ActiveEnterTimestamp,Triggers";
         let cmd = cmd
             .args(["show", "--timestamp=unix", "-p", fields, "--"])
             .arg(&unit.unit);
         let shown = self.finish(cmd, "reading the service")?;
         let field = |name: &str| shown_field(&shown, name);
-        let active = field("ActiveState");
-        ensure!(!active.is_empty(), "its state is not shown");
+        let (load, active) = (field("LoadState"), field("ActiveState"));
+        // A name that is wrong would else pass for one that is stopped.
+        ensure!(
+            ["loaded", "masked"].contains(&load.as_str()) && !active.is_empty(),
+            "its manager does not know it (LoadState {load:?})"
+        );
         Ok(State {
             active: !matches!(active.as_str(), "inactive" | "failed"),
-            enabled: field("UnitFileState").starts_with("enabled"),
+            file: field("UnitFileState"),
             since: field("ActiveEnterTimestamp")
                 .strip_prefix('@')
                 .and_then(|s| s.parse().ok()),
+            triggers: field("Triggers")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
         })
     }
 
-    /// What v3's lander shows, with the line of the landing rules that stops it here.
-    fn v3(&self, plan: &Landing, name: &str, ask: impl Fn() -> Result<Vec<String>>) -> Lander {
+    /// What v3's lander shows. Root gives it the landing rules in force by their digest, so
+    /// that a file which v3 has not pinned says nothing.
+    fn v3(&self, policy: &Path, ask: impl Fn(Policy) -> Result<Vec<String>>) -> Lander {
         let shown = || -> Result<Lander> {
-            let said = ask()?;
-            let last = said.last().context("it says nothing")?;
-            Ok(serde_json::from_str(last)?)
-        };
-        let mut lander = shown().unwrap_or_else(|e| Lander {
-            unknown: Some(format!("{e:#}")),
-            ..Lander::default()
-        });
-        let followed = || -> Result<bool> {
             ensure!(
                 self.unfinished()?.is_none(),
                 "a replacement of the landing rules has not ended"
             );
-            let rules = self.there(&plan.policy)?.context("no landing rules")?;
-            let rules: toml::Table = toml::from_str(std::str::from_utf8(&rules)?)
-                .map_err(|_| anyhow::anyhow!("the landing rules are not valid TOML"))?;
-            let gate = rules
-                .get("github")
-                .and_then(|g| g.get("gate")?.get(name))
-                .with_context(|| format!("the landing rules have no {name}"))?;
-            Ok(gate.get("followed").and_then(|v| v.as_bool()) == Some(true))
+            let rules = self.there(policy)?.context("there are no landing rules")?;
+            let said = ask(Policy {
+                path: policy.into(),
+                sha256: digest(&rules),
+            })?;
+            let last = said.last().context("it says nothing")?;
+            Ok(serde_json::from_str(last)?)
         };
-        match followed() {
-            Ok(followed) => lander.followed = followed,
-            Err(e) => lander.unknown = Some(format!("{e:#}")),
-        }
-        lander
+        shown().unwrap_or_else(|e| Lander {
+            unknown: vec![format!("v3's lander: {e:#}")],
+            ..Lander::default()
+        })
     }
 }
 
-/// The answer of v2's `doctor --landing-released`: no lease, and nothing to recover. Each of
-/// the two has to be there and good.
-fn released(answer: &str, ok: bool, halt: &mut Halt) {
+/// The answer of v2's `doctor --landing-released`: no lease, nothing to recover, and the hub
+/// that is meant. Each of the three has to be there and good.
+fn released(answer: &str, ok: bool, hub: &str, halt: &mut Halt) {
     let rows: Vec<Value> = serde_json::from_str(answer).unwrap_or_default();
-    let mut good = ok;
-    for row in &rows {
-        if row["level"] != "ok" {
-            good = false;
-            halt.act.push(format!(
-                "v2: {}: {}",
-                row["name"].as_str().unwrap_or("its check"),
-                row["detail"].as_str().unwrap_or("failed")
-            ));
-        }
+    let mut bad = false;
+    for row in rows.iter().filter(|r| r["level"] != "ok") {
+        bad = true;
+        halt.act.push(format!(
+            "v2: {}: {}",
+            row["name"].as_str().unwrap_or("its check"),
+            row["detail"].as_str().unwrap_or("failed")
+        ));
     }
-    let has = |name: &str| rows.iter().any(|r| r["name"] == name && r["level"] == "ok");
-    if good && has("lander lease") && has("lander recovery") {
+    let detail = |name: &str| {
+        let mut own = rows.iter().filter(|r| r["name"] == name);
+        own.next().and_then(|r| r["detail"].as_str())
+    };
+    if bad {
         return;
     }
-    if rows.iter().all(|r| r["level"] == "ok") {
-        halt.unknown
-            .push("v2: its check --landing-released gave no whole answer".into());
+    let whole = ok && detail("lander lease").is_some() && detail("lander recovery").is_some();
+    match detail("lander hub") {
+        Some(is) if whole && is == hub => (),
+        Some(is) if whole => halt.unknown.push(format!(
+            "v2: its check read another hub than v2.hub names. It says: {is}"
+        )),
+        _ => halt
+            .unknown
+            .push("v2: its check --landing-released gave no whole answer".into()),
     }
 }
 
@@ -536,7 +714,9 @@ mod tests {
     use hgl_ai_kit::testing::hub_process::OwnedDir;
 
     const GOOD: &str = r#"[{"name":"lander lease","level":"ok","detail":"absent"},
-        {"name":"lander recovery","level":"ok","detail":"nothing"}]"#;
+        {"name":"lander recovery","level":"ok","detail":"nothing"},
+        {"name":"lander hub","level":"ok","detail":"HUB-1"}]"#;
+    const API: &str = "http://127.0.0.1:3/api/v1";
 
     /// v2's host: what its units show, and what its check answers.
     struct Host {
@@ -554,9 +734,17 @@ mod tests {
                 "getent" => Output::success("v2:x:8:8::/srv/v2:/bin/sh\n"),
                 "systemctl" => {
                     let unit = cmd.args.last().unwrap().as_str();
-                    assert_eq!(line.contains("--machine ctl@.host"), unit == "train.timer");
+                    assert_eq!(
+                        line.contains("--machine ctl@.host"),
+                        unit.starts_with("train.")
+                    );
                     Output::success(self.units.borrow()[unit])
                 }
+                "pgrep" if self.script.get() == 9 => Output {
+                    // A run by a relative path has the name alone.
+                    code: Some(i32::from(!line.ends_with(" land\\.sh"))),
+                    ..Output::default()
+                },
                 "pgrep" => Output {
                     code: Some(self.script.get()),
                     ..Output::default()
@@ -572,8 +760,13 @@ mod tests {
         }
     }
 
+    /// As v2's settings have a forge, for the owner `o`.
+    const FORGE: &str = "[forge]\ndefault_profile = 'f'\n[forge.profiles.f]\nowner = 'O'\n\
+                         api_base = 'http://127.0.0.1:3/api/v1/'\n";
     const OFF: &str = "[github]\nrepos = ['one', 'two']\n[github.gate.one]\ntrain = false\n\
                        [github.gate.two]\nlander_serves = true\n";
+
+    const DOWN: &str = "LoadState=loaded\nActiveState=inactive\nUnitFileState=static\n";
 
     fn host() -> Host {
         let host = Host {
@@ -581,9 +774,11 @@ mod tests {
             units: RefCell::new(
                 [
                     // It started long after the settings were written.
-                    ("lander.service", "ActiveState=active\nUnitFileState=enabled\nActiveEnterTimestamp=@99999999999\n"),
-                    ("train.timer", "ActiveState=inactive\nUnitFileState=disabled\nActiveEnterTimestamp=\n"),
-                    ("repair.timer", "ActiveState=inactive\nUnitFileState=\nActiveEnterTimestamp=\n"),
+                    ("lander.service", "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nActiveEnterTimestamp=@99999999999\n"),
+                    ("train.timer", "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\nTriggers=train.service\n"),
+                    ("train.service", DOWN),
+                    ("repair.timer", "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\nTriggers=repair.service\n"),
+                    ("repair.service", DOWN),
                 ]
                 .into(),
             ),
@@ -591,14 +786,14 @@ mod tests {
             script: Cell::new(1),
             checked: Cell::new(0),
         };
-        fs::write(host.dir.path().join("v2.toml"), OFF).unwrap();
+        fs::write(host.dir.path().join("v2.toml"), OFF.to_owned() + FORGE).unwrap();
         host
     }
 
     fn v2() -> V2 {
         toml::from_str(
             "principal = 'v2-bot'\nuser = 'v2'\ncheck = ['v2', '--config', '/v2.toml']\n\
-             settings = ['/v2.toml']\nrunners = [{ unit = 'lander.service' }]\n\
+             hub = 'HUB-1'\nsettings = ['/v2.toml']\nrunners = [{ unit = 'lander.service' }]\n\
              stopped = [{ unit = 'train.timer', user = 'ctl' }, { unit = 'repair.timer' }]\n\
              scripts = ['/land.sh']\n",
         )
@@ -616,7 +811,7 @@ mod tests {
 
     fn halt(host: &Host) -> Halt {
         let limit = Duration::from_secs(9);
-        owner(host).v2(&v2(), "one", limit).unwrap()
+        owner(host).v2(&v2(), "o/one", API, limit).unwrap()
     }
 
     #[test]
@@ -624,7 +819,7 @@ mod tests {
         let host = host();
         let found = halt(&host);
         assert!(
-            !found.on && found.act.is_empty() && found.unknown.is_empty(),
+            !found.lands && found.act.is_empty() && found.unknown.is_empty(),
             "{found:?}"
         );
         assert_eq!(host.checked.get(), 1);
@@ -641,39 +836,82 @@ mod tests {
             found
         };
         let settings = |text: String| {
-            move |host: &Host| fs::write(host.dir.path().join("v2.toml"), &text).unwrap()
+            move |host: &Host| {
+                fs::write(host.dir.path().join("v2.toml"), text.clone() + FORGE).unwrap()
+            }
         };
         let unit = |name: &'static str, shown: &'static str| {
             move |host: &Host| _ = host.units.borrow_mut().insert(name, shown)
         };
         let on = settings(OFF.replace("train = false", "train = true"));
-        assert!(named(&on, "switch train of one off").on);
+        assert!(named(&on, "switch train of one off").lands);
         // Its own check refuses what is not listed, so the list may not lose it.
         let gone = settings(OFF.replace("'one', ", ""));
         named(&gone, "does not list one");
         named(&settings("[".into()), "cannot read");
-        let old = "ActiveState=active\nUnitFileState=enabled\nActiveEnterTimestamp=@5\n";
-        named(&unit("lander.service", old), "restart lander.service");
+        // The same name at another owner or forge.
+        for (from, to) in [("owner = 'O'", "owner = 'x'"), (":3/", ":4/")] {
+            let other = |host: &Host| {
+                let text = OFF.to_owned() + &FORGE.replace(from, to);
+                fs::write(host.dir.path().join("v2.toml"), text).unwrap();
+            };
+            named(&other, "means o/one at");
+        }
+        let lander = |rest: &str| -> &'static str {
+            format!("LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n{rest}").leak()
+        };
+        let old = lander("ActiveEnterTimestamp=@5\n");
+        assert!(named(&unit("lander.service", old), "restart lander.service").lands);
         named(
-            &unit("lander.service", "ActiveState=active\n"),
-            "since when",
+            &unit("lander.service", lander("")),
+            "restart lander.service",
         );
-        named(&unit("lander.service", ""), "is not shown");
+        named(&unit("lander.service", ""), "does not know it");
         // The repair by a schedule would put v2's lander back into the rule.
-        let repair = "ActiveState=inactive\nUnitFileState=enabled\n";
-        named(
-            &unit("repair.timer", repair),
-            "stop and disable repair.timer",
-        );
-        let active = "ActiveState=active\nUnitFileState=disabled\n";
-        named(&unit("train.timer", active), "stop and disable train.timer");
+        for (name, shown, why) in [
+            (
+                "repair.timer",
+                "LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n",
+                "stop and disable repair.timer",
+            ),
+            (
+                "repair.timer",
+                "LoadState=loaded\nActiveState=inactive\nUnitFileState=\n",
+                "stop and disable repair.timer",
+            ),
+            (
+                "repair.timer",
+                "LoadState=not-found\nActiveState=inactive\nUnitFileState=\n",
+                "does not know it",
+            ),
+            (
+                "train.timer",
+                "LoadState=loaded\nActiveState=active\nUnitFileState=disabled\n",
+                "stop and disable train.timer",
+            ),
+            // The timer is off, and what it has started goes on.
+            (
+                "repair.service",
+                "LoadState=loaded\nActiveState=activating\nUnitFileState=static\n",
+                "which repair.timer started, still runs",
+            ),
+            ("train.service", "", "which train.timer starts"),
+        ] {
+            named(&unit(name, shown), why);
+        }
         let script = |host: &Host| {
             let path = host.dir.path().join("land.sh");
             fs::write(&path, "").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         };
         named(&script, "takes no lease");
-        named(&|host| host.script.set(0), "still runs");
+        named(&|host| host.script.set(0), "a process names /land.sh");
+        named(&|host| host.script.set(9), "a process names /land.sh");
+        let looped = |host: &Host| {
+            let path = host.dir.path().join("land.sh");
+            std::os::unix::fs::symlink(&path, &path).unwrap();
+        };
+        named(&looped, "whether /land.sh can be started");
         named(&|host| host.script.set(3), "whether /land.sh runs");
         for (answer, why) in [
             ("", "no whole answer"),
@@ -687,41 +925,37 @@ mod tests {
                     {"name":"lander recovery","level":"fail","detail":"unfinished work"}]"#,
                 "lander recovery: unfinished work",
             ),
+            // A clean answer of another installation's hub.
+            (
+                r#"[{"name":"lander lease","level":"ok","detail":""},
+                    {"name":"lander recovery","level":"ok","detail":""},
+                    {"name":"lander hub","level":"ok","detail":"HUB-2"}]"#,
+                "It says: HUB-2",
+            ),
         ] {
             named(&|host| host.answer.set(answer), why);
         }
     }
 
     #[test]
-    fn a_repair_by_install_landing_waits_for_v3s_window() {
+    fn install_landing_leaves_every_shared_rule_alone() {
         let host = host();
         let owner = owner(&host);
-        let repos = ["O/one".to_owned(), "o/two".to_owned()];
-        assert!(owner.withheld(&repos).unwrap().is_empty());
-        let mut record = Record::new("o/one");
-        let mut save = |change: &dyn Fn(&mut Record)| {
-            change(&mut record);
-            let text = serde_json::to_string(&record).unwrap();
-            owner.note(&record_name("o/one"), &text).unwrap();
-            owner.withheld(&repos).unwrap()
+        let receiver = |shared: &str| -> crate::owner::Receiver {
+            toml::from_str(&format!(
+                "path = '/r'\nsha256 = 's'\nlander = 'v3-lander'\n\
+                 repositories = ['O/one', 'o/two']\nshared = [{shared}]\n"
+            ))
+            .unwrap()
         };
-        // A look that found something to do has changed nothing yet.
-        assert!(save(&|r| r.uncertain = Some("m1".into())).is_empty());
-        assert_eq!(save(&|r| r.intent = Some(Holder::None)), ["O/one"]);
-        let window = |holder| crate::window::Window {
-            holder,
-            at: 1,
-            main: "c1".into(),
-        };
-        let v2 = save(&|r| {
-            r.intent = None;
-            r.windows.push(window(Holder::V2));
-        });
-        assert_eq!(v2, ["O/one"]);
-        assert!(save(&|r| r.windows.push(window(Holder::V3))).is_empty());
-        // One that cannot be read says nothing of v3's window.
+        assert!(owner.withheld(&receiver("")).unwrap().is_empty());
+        assert_eq!(owner.withheld(&receiver("'o/two'")).unwrap(), ["o/two"]);
+        // A record says it too, whoever has the window.
+        let text = serde_json::to_string(&Record::new("o/one")).unwrap();
+        owner.note(&record_name("o/one"), &text).unwrap();
+        assert_eq!(owner.withheld(&receiver("")).unwrap(), ["O/one"]);
         owner.note(&record_name("o/one"), "{}").unwrap();
-        let why = owner.withheld(&repos).unwrap_err().to_string();
+        let why = owner.withheld(&receiver("")).unwrap_err().to_string();
         assert!(why.contains("cannot be read"), "{why}");
     }
 
@@ -735,7 +969,12 @@ mod tests {
         administrators: Cell<i32>,
         /// The answer to the next write is lost.
         lose: Cell<bool>,
+        lander: RefCell<Lander>,
+        /// What the check of the receiver finds, as the forge's user.
+        unguarded: Cell<Option<&'static str>>,
     }
+
+    const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
 
     impl System for Whole {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
@@ -765,12 +1004,28 @@ mod tests {
                     }
                 }
                 serde_json::to_string(&*seen).unwrap()
-            } else if line.contains(" install window-lander ") {
-                let lander = Lander {
-                    running: true,
-                    ..Lander::default()
+            } else if line.ends_with(" install window-guard") {
+                assert!(line.starts_with("nsenter --target "), "{line}");
+                let Input::Secret(input) = &cmd.input else {
+                    panic!("no request")
                 };
-                serde_json::to_string(&lander).unwrap()
+                let request: receiver::Request = serde_json::from_slice(input).unwrap();
+                assert_eq!(request.repositories, [self.repo.clone()]);
+                assert!(request.program.starts_with(LIBEXEC) && !request.url.is_empty());
+                if let Some(why) = self.unguarded.get() {
+                    let said = serde_json::json!({"ok": false, "error": why});
+                    return Ok(Output::success(said.to_string()));
+                }
+                "fine".into()
+            } else if line.ends_with(" install window-lander") {
+                let Input::Secret(input) = &cmd.input else {
+                    panic!("no request")
+                };
+                let ask: Ask = serde_json::from_slice(input).unwrap();
+                let rules = fs::read(self.host.file("base/etc/hgl-v3/landing.toml")).unwrap();
+                assert_eq!(ask.policy.sha256, digest(&rules));
+                assert_eq!((&ask.repository, ask.api_base.as_str()), (&self.repo, API));
+                serde_json::to_string(&*self.lander.borrow()).unwrap()
             } else if line.contains(" doctor --landing-released ") {
                 return Ok(Output::success(GOOD));
             } else {
@@ -789,17 +1044,21 @@ mod tests {
             let plan: toml::Table = toml::from_str(&plan).unwrap();
             let repo = plan["receiver"]["repositories"][0].as_str().unwrap();
             let name = repo.rsplit('/').next().unwrap();
-            let v2 = format!("[github]\nrepos = [{name:?}]\n");
+            let v2 = format!("[github]\nrepos = [{name:?}]\n{FORGE}");
             fs::write(host.file("base/v2.toml"), v2).unwrap();
-            let hooks = host.file(&format!("base/f/repos/{}.git/hooks", repo.to_lowercase()));
-            fs::create_dir_all(hooks.join("pre-receive.d")).unwrap();
-            for hook in ["reference-transaction", "pre-receive.d/receiver"] {
-                fs::write(hooks.join(hook), "").unwrap();
-            }
+            host.plan(|plan| {
+                let receiver = plan["receiver"].as_table_mut().unwrap();
+                let shared = receiver["repositories"].clone();
+                receiver.insert("shared".into(), shared);
+                let forge = plan["program"]["lander"]["settings"]["forge"].as_table_mut();
+                let url = "http://f/o/{repo}.git".to_owned();
+                forge.unwrap().insert("url".into(), url.into());
+            });
             let landing = host.file("plan.toml");
             let file = format!(
                 "landing = {landing:?}\nrepository = {repo:?}\n[v2]\nprincipal = 'v2-bot'\n\
-                 user = 'v2'\ncheck = ['v2']\nsettings = ['/v2.toml']\nrunners = []\n\
+                 user = 'v2'\ncheck = ['v2', '--config', '/v2.toml']\nhub = 'HUB-1'\n\
+                 settings = ['/v2.toml']\nrunners = []\n\
                  stopped = []\nscripts = []\n"
             );
             let path = host.file("window.toml");
@@ -812,9 +1071,13 @@ mod tests {
                     "enable_merge_whitelist": true, "merge_whitelist_usernames": [],
                     "apply_to_admins": true, "required_approvals": 1,
                 }),
-                main: "c1".into(),
-                mark: None,
-                may_write: true,
+                main: C1.into(),
+                mark: Some(crate::access::window::Mark {
+                    at: "m1".into(),
+                    receiver: "r1".into(),
+                    lands: false,
+                }),
+                may_write: vec!["v2-bot".into(), "v3-lander".into()],
                 statuses: BTreeMap::new(),
             };
             let whole = Self {
@@ -824,6 +1087,13 @@ mod tests {
                 writes: Default::default(),
                 administrators: Default::default(),
                 lose: Default::default(),
+                unguarded: Default::default(),
+                lander: RefCell::new(Lander {
+                    running: true,
+                    asks: Some(0),
+                    tail: Some(4),
+                    ..Lander::default()
+                }),
             };
             whole.follow(false);
             whole
@@ -831,6 +1101,7 @@ mod tests {
 
         /// The landing rules in force, as `install landing FILE --policy` leaves them.
         fn follow(&self, on: bool) {
+            self.lander.borrow_mut().followed = on;
             let rules = fs::read_to_string(self.host.file("landing.toml")).unwrap();
             let mut rules: toml::Table = toml::from_str(&rules).unwrap();
             let name = self.repo.rsplit('/').next().unwrap();
@@ -845,7 +1116,11 @@ mod tests {
         }
 
         /// One run: what it said, or its error after that.
-        fn go(&self, to: Option<Holder>) -> std::result::Result<String, String> {
+        fn go(
+            &self,
+            to: Option<Holder>,
+            main: Option<&str>,
+        ) -> std::result::Result<String, String> {
             let owner = Owner {
                 sys: self,
                 uid: unsafe { libc::geteuid() },
@@ -853,7 +1128,7 @@ mod tests {
                 installer: self.host.file("installer"),
             };
             crate::MESSAGES.set(Some(vec![]));
-            let done = owner.window(&self.host.file("window.toml"), to);
+            let done = owner.window(&self.host.file("window.toml"), to, main);
             let said = crate::MESSAGES.take().unwrap().join("\n");
             assert_eq!(self.administrators.get(), 0, "{said}");
             match done {
@@ -866,30 +1141,59 @@ mod tests {
     #[test]
     fn whole_runs_hand_the_window_over_past_a_lost_answer() {
         let w = Whole::new();
-        let said = w.go(Some(Holder::V2)).unwrap_err();
-        assert!(said.contains("DO: v3's lander has nothing left"), "{said}");
-        assert!(w.writes.borrow().is_empty());
+        let (v2, v3) = (Some(Holder::V2), Some(Holder::V3));
+        let said = w.go(None, None).unwrap();
+        assert!(
+            said.contains("The right to move it: v3. Can land now: v3"),
+            "{said}"
+        );
+        let said = w.go(v2, Some(C1)).unwrap_err();
+        assert!(said.contains("DO: set `followed = true`"), "{said}");
         w.follow(true);
+        // Followed and quiet is no recovery result. None is stated yet, so v3 keeps its right.
+        let said = w.go(v2, Some(C1)).unwrap_err();
+        assert!(said.contains("NOT KNOWN: whether a push of v3's"), "{said}");
+        w.lander.borrow_mut().recovery = Some(crate::window::Recovery {
+            receiver: "r1".into(),
+            mark: "m1".into(),
+        });
+        w.unguarded.set(Some("the hook is another"));
+        let said = w.go(v2, Some(C1)).unwrap_err();
+        assert!(said.contains("the hook is another"), "{said}");
+        w.unguarded.set(None);
+        assert!(w.writes.borrow().is_empty());
+
         w.lose.set(true);
-        let said = w.go(Some(Holder::V2)).unwrap_err();
+        let said = w.go(v2, Some(C1)).unwrap_err();
         assert!(said.contains("did not end well"), "{said}");
         assert_eq!(*w.writes.borrow(), [Vec::<String>::new()]);
-        // The next run finds the first write done and goes on from there.
-        let said = w.go(Some(Holder::V2)).unwrap();
+        // The next run finds the first write done. It needs v2 to know this main.
+        let said = w.go(v2, None).unwrap_err();
+        assert!(said.contains("--reconciled c1c1"), "{said}");
+        let said = w.go(v2, Some(C1)).unwrap();
         assert!(said.contains("v2 has the landing window"), "{said}");
         assert!(said.contains("v2 is still stopped there"), "{said}");
         assert_eq!(w.writes.take(), [vec![], vec!["v2-bot".to_owned()]]);
         assert_eq!(w.seen.borrow().rule["required_approvals"], 1);
         // A second run, and a look, write nothing.
-        w.go(Some(Holder::V2)).unwrap();
-        let said = w.go(None).unwrap();
-        assert!(said.contains("now can land: neither"), "{said}");
+        w.go(v2, None).unwrap();
+        let said = w.go(None, None).unwrap();
+        assert!(
+            said.contains("The right to move it: v2. Can land now: neither stack"),
+            "{said}"
+        );
         assert!(w.writes.borrow().is_empty());
 
-        w.go(Some(Holder::V3)).unwrap();
+        // v3 had this main in its own window, so nothing is to be reconciled.
+        w.go(v3, None).unwrap();
         w.follow(false);
-        let said = w.go(None).unwrap();
-        assert!(said.contains("now can land: v3"), "{said}");
+        let said = w.go(None, None).unwrap();
+        assert!(said.contains("Can land now: v3"), "{said}");
+        w.seen.borrow_mut().rule["push_whitelist_usernames"] =
+            serde_json::json!(["v2-bot", "v3-lander"]);
+        let said = w.go(None, None).unwrap_err();
+        assert!(said.contains("BOTH v2 AND v3 HAVE THE RIGHT"), "{said}");
+        assert!(said.contains("The right to move it: v2 and v3."), "{said}");
     }
 
     #[test]
