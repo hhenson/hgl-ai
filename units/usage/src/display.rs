@@ -765,7 +765,7 @@ codex.0123456789ab: unparsed: odd line
             summary,
             "\
 SEAT    TURNS  INPUT      OUTPUT   COST      OUTCOME  LAST              AGE
-deputy  9      310000000  9100000  1.84 USD  clean    20261223T160000Z  1h
+deputy  9      310000000  9100000  1.84 USD  clean    20261223T160000Z  60m
 "
         );
         let detailed = seats_table(std::slice::from_ref(&deputy), now, true);
@@ -773,7 +773,7 @@ deputy  9      310000000  9100000  1.84 USD  clean    20261223T160000Z  1h
             detailed,
             "\
 SEAT    TURNS  INPUT      OUTPUT   COST      OUTCOME  LAST              AGE
-deputy  9      310000000  9100000  1.84 USD  clean    20261223T160000Z  1h
+deputy  9      310000000  9100000  1.84 USD  clean    20261223T160000Z  60m
 
 DAY         FOR   MODEL            TURNS  INPUT   OUTPUT  COST      UNKNOWN
 2026-12-24  said  claude-opus-5-5  3      410000  9200    1.84 USD  -

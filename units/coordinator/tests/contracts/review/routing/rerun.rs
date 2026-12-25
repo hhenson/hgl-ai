@@ -120,6 +120,7 @@ pub(super) async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
         let watch = tokio::spawn(hgl_ai_coordinator::watch(
             ctx.hub.clone(),
             Default::default(),
+            Default::default(),
         ));
         p.hub.until(|_| wakes(p).len() > n).await;
         watch.abort();
