@@ -289,20 +289,26 @@ async fn whole_issue_parts_follow_configured_answer_bytes() {
     assert_eq!(texts[0]["text"], body);
 
     // Cursor sizing follows the actual cut: 283 bytes fits a 1-byte first page with `-0-1`,
-    // while 282 and 160 bytes cannot fit minimum content and are refused.
-    let tight = FindFigures {
-        answer_bytes: 283,
-        ..FindFigures::default()
-    };
-    let repo = provider(rig.script.clone());
-    let dir = Some(rig.dir.path().to_owned());
-    rig.texts = find::Texts::new(vec![repo], dir, tight, None);
-    rig.once().await;
-    let first = rig.v2(json!({"issue":{"repo":"alpha","number":50}})).await;
-    assert_eq!(first.to_string().len(), 283, "{first}");
-    assert_eq!(first["issue"]["texts"][0]["text"], "a");
-    let next = first["next"].as_str().unwrap();
-    assert!(next.ends_with("-0-1"), "{first}");
+    // 292 bytes settles on 9 bytes with `-0-9` at the 1-to-2-digit offset boundary without
+    // oscillating, and 282/160 bytes cannot fit minimum content and are refused.
+    for (answer_bytes, expected_len, expected_text, suffix) in [
+        (283, 283, "a", "-0-1"),
+        (292, 291, "abcdefghi", "-0-9"),
+    ] {
+        let tight = FindFigures {
+            answer_bytes,
+            ..FindFigures::default()
+        };
+        let repo = provider(rig.script.clone());
+        let dir = Some(rig.dir.path().to_owned());
+        rig.texts = find::Texts::new(vec![repo], dir, tight, None);
+        rig.once().await;
+        let first = rig.v2(json!({"issue":{"repo":"alpha","number":50}})).await;
+        assert_eq!(first.to_string().len(), expected_len, "{first}");
+        assert_eq!(first["issue"]["texts"][0]["text"], expected_text);
+        let next = first["next"].as_str().unwrap();
+        assert!(next.ends_with(suffix), "{first}");
+    }
 
     for small in [282, 160] {
         let figures = FindFigures {

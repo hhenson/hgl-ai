@@ -146,7 +146,7 @@ pub(super) fn part(
         while fits > 0 {
             let needed = base_len + used + sep + split_head + next_len(n, byte + fits);
             let next_fits = fitting(rest, answer_bytes.saturating_sub(needed));
-            if next_fits == fits {
+            if next_fits >= fits {
                 break;
             }
             fits = next_fits;
