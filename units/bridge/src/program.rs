@@ -61,14 +61,16 @@ impl command::Command for Program {
             ["override"] => return Ok(super::command::list()),
             ["override", rest @ ..] if ctx.request.is_none() => return way_out(ctx, rest),
             ["end", rest @ ..] if ctx.request.is_none() => return end(ctx, rest),
-            ["status"] if ctx.request.is_none() => {
+            ["status", rest @ ..] if ctx.request.is_none() => {
+                let filter = status::Filter::parse(rest)?;
                 let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
                 return on_hub(ctx, async |hub: &Arc<dyn Hub>| {
-                    status::look(hub, contracts).await
+                    status::look(hub, contracts, &filter).await
                 });
             }
             _ => {
-                let usage = "bridge [serve] | bridge health | bridge status [--json] | \
+                let usage = "bridge [serve] | bridge health | \
+                             bridge status [--host HOST] [--seat SEAT] [--waiting] [--json] | \
                              bridge override [WAY ITEM ...] | bridge end turn|wait ...";
                 return Err(command::Usage(usage.into()).into());
             }
@@ -295,5 +297,42 @@ mod tests {
         assert!(!runs(Path::new("seat-y"), path));
         assert!(!runs(Path::new("seat-x"), OsStr::new("/nonexistent")));
         assert!(runs(&dir.path().join("seat-x"), OsStr::new("")));
+    }
+
+    #[test]
+    fn status_rejects_bad_flags_and_request_with_usage() {
+        for args in [
+            &["bridge", "status", "--unknown"][..],
+            &["status", "--host"][..],
+            &["bridge", "status", "--host="][..],
+            &["bridge", "status", "--seat"][..],
+            &["bridge", "status", "--seat=bad.key"][..],
+            &["bridge", "status", "--waiting=true"][..],
+            &["bridge", "status", "--host", "one", "--host", "two"][..],
+            &["bridge", "status", "extra"][..],
+        ] {
+            let ctx = command::Ctx {
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+                ..Default::default()
+            };
+            let error = Program.run(&ctx).unwrap_err();
+            assert!(error.is::<command::Usage>(), "{args:?}: {error:#}");
+        }
+        for args in [
+            &["bridge", "status"][..],
+            &["bridge", "status", "--waiting"][..],
+        ] {
+            let ctx = command::Ctx {
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+                request: Some(json!({})),
+                ..Default::default()
+            };
+            let error = Program.run(&ctx).unwrap_err();
+            assert!(error.is::<command::Usage>(), "{args:?}: {error:#}");
+            let text = error.to_string();
+            for part in ["--host HOST", "--seat SEAT", "--waiting"] {
+                assert!(text.contains(part), "{text}");
+            }
+        }
     }
 }

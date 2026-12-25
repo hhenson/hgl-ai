@@ -339,7 +339,7 @@ hgl-ai bridge override turns REPO#N --reason TEXT ...
 hgl-ai bridge override skip|unskip MESSAGE --reason TEXT ...
 hgl-ai bridge end turn TURN --reason TEXT [--id ID]
 hgl-ai bridge end wait SEAT ASK [--task REPO#N] --reason TEXT [--id ID]
-hgl-ai bridge status [--json]
+hgl-ai bridge status [--host HOST] [--seat SEAT] [--waiting] [--json]
 ```
 
 `bridge end` sends `req.bridge.run` (`src/ending.rs`, #4388): it ends one running turn, or
@@ -364,6 +364,10 @@ the command that gets past it.
   admission. Where the records do not prove it, the text says so and names `bridge end wait`.
   A control seat's or a topic's wait keeps its task's tree until the reply is taken.
 - A note for which the hub shows no cause is `busy`, and its text says so.
+- `--host HOST` keeps only that host and the seats and notes served by it; `--seat SEAT`
+  keeps only matching seats and waiting notes (control, worker, or topic seat key);
+  `--waiting` keeps only waiting notes and hosts that are away or have a waiting note or
+  non-idle seat. Each option takes `--flag VALUE` or `--flag=VALUE`.
 
 A note's way acts on its document at the revision `--at` (`none`: it has no document
 yet), and a refusal states the one that it has now. `notes` is the health check of that
