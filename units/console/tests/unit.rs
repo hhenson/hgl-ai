@@ -197,7 +197,7 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
     open_prs.insert(repo_secret.clone(), json!(2));
     let doc = json!({
         "repos": ["demo", &repo_secret],
-        "queue_priority": ["demo", &repo_secret],
+        "queue_priority": [&repo_secret, "demo"],
         "start_labels": start_labels,
         "freezes": freezes,
         "tasks_in_hand": 6,
@@ -216,11 +216,17 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
             "owner_only": ["not sent to the page"],
         },
     });
+    let state = page.hub.connect("state");
+    let mut task = building();
+    task["repo"] = json!(&repo_secret);
+    let task_doc = "doc.state.task.masked.2448";
+    state.doc_create(task_doc, task).await.unwrap();
     rules.doc_create(RULES, doc).await.unwrap();
     let mut reader = page.reader();
     page.beside(async {
-        let update = reader.until(|u| u["docs"].get(RULES).is_some()).await;
-        let wire = update.to_string();
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        let wire = whole.to_string();
         for secret in [
             sched_secret.as_str(),
             sched_secret_2.as_str(),
@@ -235,7 +241,8 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
         ] {
             assert!(!wire.contains(secret), "feed leaked {secret}: {wire}");
         }
-        let shown = &update["docs"][RULES];
+        let shown = &whole["docs"][RULES];
+        let shown_task = &whole["docs"][task_doc];
         let sched_a = feed::mask_key(&sched_secret);
         let sched_b = feed::mask_key(&sched_secret_2);
         let rule_key = feed::mask_key(&rule_secret);
@@ -246,7 +253,8 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
         }
         let expected_repos = json!(["demo", &repo_key]);
         assert_eq!(shown["repos"], expected_repos);
-        assert_eq!(shown["queue_priority"], expected_repos);
+        assert_eq!(shown["queue_priority"], json!([&repo_key, "demo"]));
+        assert_eq!(shown_task["repo"], json!(&repo_key));
         assert_eq!(shown["fleet"]["nightly_repos"], expected_repos);
         assert_eq!(shown["triage"]["repos"], expected_repos);
         assert_eq!(shown["tasks_in_hand"], json!(6));

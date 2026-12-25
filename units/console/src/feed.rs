@@ -294,8 +294,14 @@ pub fn mask_key(key: &str) -> String {
 }
 
 fn mask_doc(contract: &str, value: &mut Value) {
-    if contract == "doc.rules.v2" {
-        mask_repo_lists(value);
+    match contract {
+        "doc.rules.v2" => mask_repo_lists(value),
+        "doc.state.task.v1" | "doc.builder.build.v2" | "doc.tester.run.v2" => {
+            if let Some(Value::String(repo)) = value.get_mut("repo") {
+                *repo = mask_key(repo);
+            }
+        }
+        _ => {}
     }
     mask(value);
 }

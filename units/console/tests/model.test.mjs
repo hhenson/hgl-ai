@@ -1316,7 +1316,17 @@ test("rules extracts repository and fleet limits cleanly", () => {
 
 test("rules joins a masked repository across lists and maps into one row", () => {
   const maskedRepo = "[redacted]#abcdef012345";
+  const otherMasked = "[redacted]#fedcba987654";
+  const queued = (repo, issue) => ({
+    repo,
+    issue,
+    state: { name: "QUEUED", since: "20261223T100000Z" },
+    queue: { priority: false, created_at: "2026-12-23T10:00:00Z" },
+  });
   const all = {
+    "doc.state.task.masked.1": queued(maskedRepo, 1),
+    "doc.state.task.demo.2": queued("demo", 2),
+    "doc.state.task.other.3": queued(otherMasked, 3),
     "doc.rules.rules": {
       repos: ["demo", maskedRepo],
       queue_priority: [maskedRepo, "demo"],
@@ -1339,6 +1349,8 @@ test("rules joins a masked repository across lists and maps into one row", () =>
       [maskedRepo, 1, 2, true, true, ["unit:rules"], "hold"],
     ],
   );
+  const { queue } = model.tasks(all, STATUS, NOW);
+  assert.deepEqual(queue.map((r) => r.name), [`${maskedRepo}#1`, "demo#2", `${otherMasked}#3`]);
 });
 
 test("rules handles missing, empty and partial sections without errors", () => {
