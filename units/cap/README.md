@@ -15,13 +15,13 @@ hgl-ai cap health [--json] [--host-file PATH]
 
 `hgl-ai cap health` checks `[cap]` host settings (`--host-file`, falling back to
 `HGL_AI_HOST_FILE` or the default host file), the enforcement method prerequisites
-(Linux executable `systemd-run` and nonblocking user systemd bus probe, marking
-`scope` unconfirmed without a launch probe, or `rlimit`; macOS `rlimit`), and
-platform sandbox readiness (Linux Landlock ABI 6, seccomp kernel configuration and
-filter installability, and `--sockets` kernel `PIDFD_THREAD` vs enclosing context
-availability; macOS Seatbelt) without spawning external commands. With `--json` it
-prints a `health.v1` object on stdout; without it, human-readable check lines. It
-exits `0` when no check fails and `1` otherwise.
+(Linux executable `systemd-run` and nonblocking user systemd bus probe, reporting
+unconfirmed `scope` or busy bus without a launch probe, or `rlimit`; macOS
+`rlimit`), and platform sandbox readiness (Linux Landlock ABI 6, seccomp kernel
+configuration and NULL `SYS_seccomp` prerequisite probe, and `--sockets` kernel
+`PIDFD_THREAD` vs enclosing context availability; macOS Seatbelt) without spawning
+external commands. With `--json` it prints a `health.v1` object on stdout; without
+it, human-readable check lines. It exits `0` when no check fails and `1` otherwise.
 
 `cmd.cap.run.v1` and `cmd.cap.run.v2` use stderr. Each soft threshold emits one JSON warning.
 A run ends with one JSON result including the command status, limit flags

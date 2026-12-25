@@ -3781,7 +3781,12 @@ fn cap_health_detects_outer_seccomp_and_nonblocking_bus_and_nonexec_systemd_run(
     assert!(seccomp["detail"].as_str().unwrap().contains("SYS_seccomp"));
     let sockets = checks.iter().find(|c| c["name"] == "sockets").unwrap();
     assert_eq!(sockets["level"], "warn", "{sockets}");
-    assert!(sockets["detail"].as_str().unwrap().contains("listener"));
+    let d = sockets["detail"].as_str().unwrap();
+    if d.contains("PIDFD_THREAD supported") {
+        assert!(d.contains("listener"), "{sockets}");
+    } else {
+        assert!(d.contains("PIDFD_THREAD unavailable"), "{sockets}");
+    }
 
     // 2. Non-executable `systemd-run` on PATH reports rlimit (not scope).
     let bin_dir = dir.path().join("bin");
@@ -3891,5 +3896,7 @@ fn cap_health_detects_outer_seccomp_and_nonblocking_bus_and_nonexec_systemd_run(
         .unwrap();
     assert_eq!(method["level"], "warn", "{method}");
     let detail = method["detail"].as_str().unwrap();
+    assert!(detail.contains("unconfirmed"), "{method}");
     assert!(detail.contains("busy"), "{method}");
+    assert!(!detail.starts_with("rlimit"), "{method}");
 }

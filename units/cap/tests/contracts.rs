@@ -136,7 +136,7 @@ fn release_tests_run_each_program_after_its_tier() {
 #[test]
 fn cap_health_reports_match_health_v1_schema() {
     use hgl_ai_cap::health::{
-        MacOsStack, MethodProbe, SandboxProbe, check_settings, evaluate, report,
+        MacOsStack, MethodProbe, SandboxProbe, SyscallProbe, check_settings, evaluate, report,
     };
 
     let inputs = inputs::Inputs::new();
@@ -169,9 +169,9 @@ fn cap_health_reports_match_health_v1_schema() {
             landlock_abi: Ok(6),
             seccomp_arch: true,
             seccomp_status: Some((2, Some(1))),
-            seccomp_install: Ok(()),
+            seccomp_install: SyscallProbe::ReachedKernel,
             sockets_kernel: Ok(()),
-            sockets_listener: Ok(()),
+            sockets_listener: SyscallProbe::ReachedKernel,
             sockets_unix: Ok(()),
         },
     ));
@@ -185,15 +185,15 @@ fn cap_health_reports_match_health_v1_schema() {
     std::fs::write(&host_file, "[cap]\ntotal_gib = 0\nsocket_calls = 0\n").unwrap();
     let invalid_linux = report(&evaluate(
         check_settings(Some(&host_file)),
-        MethodProbe::LinuxRlimit("user systemd bus not reachable".into()),
+        MethodProbe::LinuxBusBusy,
         SandboxProbe::Linux {
             arch: "x86_64",
             landlock_abi: Ok(5),
             seccomp_arch: true,
             seccomp_status: Some((2, Some(1))),
-            seccomp_install: Err("Invalid argument (os error 22)".into()),
+            seccomp_install: SyscallProbe::Denied("Invalid argument (os error 22)".into()),
             sockets_kernel: Ok(()),
-            sockets_listener: Err("Permission denied (os error 13)".into()),
+            sockets_listener: SyscallProbe::Inconclusive("unexpected return 0".into()),
             sockets_unix: Err("Permission denied (os error 13)".into()),
         },
     ));

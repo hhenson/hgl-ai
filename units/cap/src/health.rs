@@ -20,12 +20,25 @@ pub const REQUIRED_LANDLOCK_ABI: u32 = 6;
 pub enum MethodProbe {
     /// Linux static prerequisites for systemd user scopes are met (launch probe not run).
     ScopeUnconfirmed,
+    /// Linux user systemd bus accept queue was full on nonblocking connect; method unconfirmed.
+    LinuxBusBusy,
     /// Linux fallback to per-process `RLIMIT_AS` + sampled watchdog, with reason.
     LinuxRlimit(String),
     /// macOS native per-process `RLIMIT_AS` + sampled watchdog.
     MacOsRlimit,
     /// Other Unix fallback.
     OtherRlimit,
+}
+
+/// Outcome of a non-mutating NULL-pointer `SYS_seccomp` prerequisite probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyscallProbe {
+    /// `EFAULT`: the NULL syscall reached the kernel loader (real install unconfirmed).
+    ReachedKernel,
+    /// Unexpected nonnegative return from an enclosing policy; inconclusive.
+    Inconclusive(String),
+    /// Syscall rejected with an errno by the kernel or an enclosing policy.
+    Denied(String),
 }
 
 /// macOS Seatbelt stack mode detected from `HOME` and `HGL_AI_NOTE_ENDPOINT`.
@@ -43,9 +56,9 @@ pub enum SandboxProbe {
         landlock_abi: Result<u32, String>,
         seccomp_arch: bool,
         seccomp_status: Option<(u32, Option<u32>)>,
-        seccomp_install: Result<(), String>,
+        seccomp_install: SyscallProbe,
         sockets_kernel: Result<(), String>,
-        sockets_listener: Result<(), String>,
+        sockets_listener: SyscallProbe,
         sockets_unix: Result<(), String>,
     },
     MacOs {
@@ -137,6 +150,11 @@ fn check_method(probe: &MethodProbe) -> Check {
             "method",
             "scope (unconfirmed: executable systemd-run and user bus reachable; no launch probe)",
         ),
+        MethodProbe::LinuxBusBusy => Check::warn(
+            "method",
+            "unconfirmed (user systemd bus busy: nonblocking connect would block)",
+            "check user systemd load; runtime Method::detect uses a timed scope launch",
+        ),
         MethodProbe::LinuxRlimit(why) => Check::warn(
             "method",
             format!("rlimit ({why})"),
@@ -190,18 +208,26 @@ fn check_sandbox(probe: &SandboxProbe) -> Vec<Check> {
                 )
             } else {
                 match (seccomp_status, seccomp_install) {
-                    (Some((mode, Some(filters))), Ok(())) => Check::ok(
+                    (Some((mode, Some(filters))), SyscallProbe::ReachedKernel) => Check::ok(
                         "seccomp",
                         format!(
-                            "supported ({arch}, kernel mode={mode}, filters={filters}; \
-                             filter install available)"
+                            "prerequisites met ({arch}, mode={mode}, filters={filters}; \
+                             NULL SYS_seccomp reached kernel, real install unconfirmed)"
                         ),
                     ),
-                    (Some((mode, Some(filters))), Err(why)) => Check::fail(
+                    (Some((mode, Some(filters))), SyscallProbe::Inconclusive(why)) => Check::warn(
                         "seccomp",
                         format!(
                             "kernel configured ({arch}, mode={mode}, filters={filters}), \
-                             but SYS_seccomp filter install failed here: {why}"
+                             NULL SYS_seccomp probe inconclusive ({why}); install unconfirmed"
+                        ),
+                        "verify any enclosing seccomp policy allows SYS_seccomp filter install",
+                    ),
+                    (Some((mode, Some(filters))), SyscallProbe::Denied(why)) => Check::fail(
+                        "seccomp",
+                        format!(
+                            "kernel configured ({arch}, mode={mode}, filters={filters}), \
+                             but SYS_seccomp probe failed here: {why}"
                         ),
                         "remove or relax any enclosing seccomp filter blocking SYS_seccomp",
                     ),
@@ -224,7 +250,7 @@ fn check_sandbox(probe: &SandboxProbe) -> Vec<Check> {
                     format!("kernel PIDFD_THREAD unavailable: {why}"),
                     "upgrade to Linux 6.9 or later for --sockets",
                 ),
-                (Ok(()), Err(why), _) => Check::warn(
+                (Ok(()), SyscallProbe::Denied(why), _) => Check::warn(
                     "sockets",
                     format!(
                         "kernel PIDFD_THREAD supported, but --sockets unavailable here: \
@@ -232,7 +258,15 @@ fn check_sandbox(probe: &SandboxProbe) -> Vec<Check> {
                     ),
                     "run outside an enclosing sandbox that restricts seccomp listeners",
                 ),
-                (Ok(()), Ok(()), Err(why)) => Check::warn(
+                (Ok(()), SyscallProbe::Inconclusive(why), _) => Check::warn(
+                    "sockets",
+                    format!(
+                        "kernel PIDFD_THREAD supported, but NULL seccomp listener probe \
+                         inconclusive ({why}); install unconfirmed"
+                    ),
+                    "verify enclosing seccomp policy allows SECCOMP_FILTER_FLAG_NEW_LISTENER",
+                ),
+                (Ok(()), SyscallProbe::ReachedKernel, Err(why)) => Check::warn(
                     "sockets",
                     format!(
                         "kernel PIDFD_THREAD supported, but --sockets unavailable here: \
@@ -240,9 +274,10 @@ fn check_sandbox(probe: &SandboxProbe) -> Vec<Check> {
                     ),
                     "run outside an enclosing sandbox that denies AF_UNIX sockets",
                 ),
-                (Ok(()), Ok(()), Ok(())) => Check::ok(
+                (Ok(()), SyscallProbe::ReachedKernel, Ok(())) => Check::ok(
                     "sockets",
-                    "--sockets supported (kernel PIDFD_THREAD and context listener available)",
+                    "--sockets prerequisites met (PIDFD_THREAD, AF_UNIX, \
+                     NULL listener reached kernel; real install unconfirmed)",
                 ),
             };
 
@@ -402,13 +437,10 @@ fn probe_method() -> MethodProbe {
         ));
     }
     if let Err(err) = connect_unix_nonblocking(&bus) {
-        let busy = matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINPROGRESS));
-        let msg = if busy {
-            "user systemd bus busy (nonblocking connect would block)".into()
-        } else {
-            format!("user systemd bus not reachable: {err}")
-        };
-        return MethodProbe::LinuxRlimit(msg);
+        if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINPROGRESS)) {
+            return MethodProbe::LinuxBusBusy;
+        }
+        return MethodProbe::LinuxRlimit(format!("user systemd bus not reachable: {err}"));
     }
     MethodProbe::ScopeUnconfirmed
 }
@@ -424,6 +456,17 @@ fn probe_method() -> MethodProbe {
 }
 
 #[cfg(target_os = "linux")]
+fn map_seccomp_probe(probe: crate::sandbox::SeccompProbe) -> SyscallProbe {
+    match probe {
+        crate::sandbox::SeccompProbe::ReachedKernel => SyscallProbe::ReachedKernel,
+        crate::sandbox::SeccompProbe::Inconclusive(rc) => {
+            SyscallProbe::Inconclusive(format!("unexpected return {rc}"))
+        }
+        crate::sandbox::SeccompProbe::Denied(why) => SyscallProbe::Denied(why),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn probe_sandbox() -> SandboxProbe {
     use crate::sandbox;
 
@@ -432,9 +475,9 @@ fn probe_sandbox() -> SandboxProbe {
     let seccomp_status = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|text| parse_proc_seccomp(&text));
-    let seccomp_install = sandbox::seccomp_filter_installable().map_err(|e| e.to_string());
+    let seccomp_install = map_seccomp_probe(sandbox::seccomp_filter_installable());
     let sockets_kernel = sandbox::sockets_supported().map_err(|e| e.to_string());
-    let sockets_listener = sandbox::seccomp_listener_installable().map_err(|e| e.to_string());
+    let sockets_listener = map_seccomp_probe(sandbox::seccomp_listener_installable());
     let sockets_unix = std::os::unix::net::UnixDatagram::unbound()
         .map(drop)
         .map_err(|e| e.to_string());
@@ -639,15 +682,43 @@ mod tests {
                 landlock_abi: Ok(6),
                 seccomp_arch: true,
                 seccomp_status: Some((2, Some(1))),
-                seccomp_install: Ok(()),
+                seccomp_install: SyscallProbe::ReachedKernel,
                 sockets_kernel: Ok(()),
-                sockets_listener: Ok(()),
+                sockets_listener: SyscallProbe::ReachedKernel,
                 sockets_unix: Ok(()),
             },
         );
         assert!(!way::any_fail(&ok));
         assert!(ok.iter().all(|c| c.level == Level::Ok), "{ok:?}");
         assert!(ok[1].detail.contains("unconfirmed"), "{}", ok[1].detail);
+        assert!(ok[3].detail.contains("unconfirmed"), "{}", ok[3].detail);
+        assert!(ok[4].detail.contains("unconfirmed"), "{}", ok[4].detail);
+
+        // Busy bus reports unconfirmed method rather than mislabeling as rlimit.
+        let busy = evaluate(
+            Check::ok("settings", "defaults"),
+            MethodProbe::LinuxBusBusy,
+            SandboxProbe::Linux {
+                arch: "x86_64",
+                landlock_abi: Ok(6),
+                seccomp_arch: true,
+                seccomp_status: Some((2, Some(1))),
+                seccomp_install: SyscallProbe::Inconclusive("unexpected return 0".into()),
+                sockets_kernel: Ok(()),
+                sockets_listener: SyscallProbe::Inconclusive("unexpected return 0".into()),
+                sockets_unix: Ok(()),
+            },
+        );
+        assert!(!way::any_fail(&busy));
+        assert_eq!(busy[1].level, Level::Warn);
+        let d = &busy[1].detail;
+        assert!(d.contains("unconfirmed"), "{d}");
+        assert!(d.contains("busy"), "{d}");
+        assert!(!d.starts_with("rlimit"), "{d}");
+        assert_eq!(busy[3].level, Level::Warn);
+        assert!(busy[3].detail.contains("inconclusive"), "{busy:?}");
+        assert_eq!(busy[4].level, Level::Warn);
+        assert!(busy[4].detail.contains("inconclusive"), "{busy:?}");
 
         // Outer filter blocking SYS_seccomp fails seccomp even when /proc shows filters.
         let blocked_seccomp = evaluate(
@@ -658,9 +729,9 @@ mod tests {
                 landlock_abi: Ok(5),
                 seccomp_arch: true,
                 seccomp_status: Some((2, Some(1))),
-                seccomp_install: Err("Invalid argument (os error 22)".into()),
+                seccomp_install: SyscallProbe::Denied("Invalid argument (os error 22)".into()),
                 sockets_kernel: Ok(()),
-                sockets_listener: Err("Permission denied (os error 13)".into()),
+                sockets_listener: SyscallProbe::Denied("Permission denied (os error 13)".into()),
                 sockets_unix: Ok(()),
             },
         );
@@ -682,9 +753,9 @@ mod tests {
                 landlock_abi: Ok(6),
                 seccomp_arch: true,
                 seccomp_status: Some((2, Some(1))),
-                seccomp_install: Ok(()),
+                seccomp_install: SyscallProbe::ReachedKernel,
                 sockets_kernel: Ok(()),
-                sockets_listener: Ok(()),
+                sockets_listener: SyscallProbe::ReachedKernel,
                 sockets_unix: Err("Permission denied (os error 13)".into()),
             },
         );
@@ -693,6 +764,25 @@ mod tests {
         assert_eq!(sockets.level, Level::Warn);
         assert!(sockets.detail.contains("PIDFD_THREAD supported"));
         assert!(sockets.detail.contains("AF_UNIX"));
+
+        // Kernel without PIDFD_THREAD reports kernel warning first regardless of listener.
+        let no_pidfd = evaluate(
+            Check::ok("settings", "defaults"),
+            MethodProbe::ScopeUnconfirmed,
+            SandboxProbe::Linux {
+                arch: "x86_64",
+                landlock_abi: Ok(6),
+                seccomp_arch: true,
+                seccomp_status: Some((2, Some(1))),
+                seccomp_install: SyscallProbe::ReachedKernel,
+                sockets_kernel: Err("--sockets needs Linux 6.9 or later".into()),
+                sockets_listener: SyscallProbe::Denied("Permission denied (os error 13)".into()),
+                sockets_unix: Ok(()),
+            },
+        );
+        let sockets = no_pidfd.iter().find(|c| c.name == "sockets").unwrap();
+        assert_eq!(sockets.level, Level::Warn);
+        assert!(sockets.detail.contains("PIDFD_THREAD unavailable"));
     }
 
     #[test]
