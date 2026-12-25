@@ -31,6 +31,7 @@ mod seats;
 mod step;
 mod triage;
 use closing::Lands;
+pub(crate) use held::Questions;
 pub use reading::Kept;
 pub(crate) use reading::{Reading, Text};
 
@@ -430,7 +431,7 @@ impl Row {
         &self,
         hub: &dyn Hub,
         reading: &Reading,
-        open: &[Value],
+        open: &Questions,
     ) -> Result<Vec<crate::question::Question>> {
         if self.work.ended {
             return Ok(Vec::new());
@@ -856,22 +857,21 @@ async fn beside<T: serde::de::DeserializeOwned>(hub: &dyn Hub, key: &str) -> Res
 /// request that the coordinator knows of it. This only reads.
 pub(crate) async fn holding(
     hub: &dyn Hub,
-    open: &[Value],
+    reading: &Reading,
+    open: &Questions,
     tasks: BTreeSet<Task>,
-    tuning: crate::Tuning,
 ) -> Result<Vec<(Task, Vec<crate::question::Question>)>> {
     let mut found = Vec::new();
     if tasks.is_empty() {
         return Ok(found);
     }
     let pool = beside::<Journal>(hub, KEY).await?.map(|j| j.row);
-    let reading = Reading::new(&Kept::default(), tuning);
     for task in tasks {
         let questions = match &pool {
-            Some(row) if row.task == task => row.asks_of(hub, &reading, open).await?,
+            Some(row) if row.task == task => row.asks_of(hub, reading, open).await?,
             _ => {
                 let row = Row::look(hub, &task).await?;
-                row.asks_of(hub, &reading, open).await?
+                row.asks_of(hub, reading, open).await?
             }
         };
         found.push((task, questions));
