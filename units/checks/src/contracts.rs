@@ -1,9 +1,11 @@
 //! The `contracts` command (cmd.checks.contracts.v1): against the base, nothing of a
 //! contract is removed or made stricter inside a major version, and a closed list of values
 //! gains none; an example is never changed; an addition has an example; a major version's
-//! files go only when no `unit.toml` names it. Without a base only the files are judged:
-//! every JSON file under `contracts/` parses, each schema has an `ok` and a `bad` example,
-//! and an open list is written as one, with an `ok` example of an unknown value.
+//! files go only when no `unit.toml` names it; an existing `Level:` declaration is not
+//! dropped and a new task- or worker-state contract names its level. Without a base only
+//! the files are judged: every JSON file under `contracts/` parses, each schema has an `ok`
+//! and a `bad` example, an open list is written as one with an `ok` example of an unknown
+//! value, and any top-level `Level:` declaration is valid.
 //!
 //! Moved from v2 (crates/ci): `ci v3-contracts` (`v3.rs`, `contract_errors`: the files),
 //! the lost/new/kept comparison of `compare_tests::compare` (here over the files of the
@@ -13,13 +15,17 @@
 //! new entry needs an origin: here, a new property needs an `ok` example that carries it).
 //! Comparing two schemas has no v2 source (`schema.rs`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::Result;
 use hgl_ai_kit::command::{Ctx, Done};
 use serde_json::{Value, json};
 
 use crate::{
+    callers::{Callers, Tree},
     diff::Diff,
     finding::{Finding, Report},
     options::Options,
@@ -69,7 +75,61 @@ fn base_has_links(input: &Input) -> Result<bool> {
         return Ok(false);
     };
     let entries = git(root, &["ls-tree", "-r", "-z", commit, "--", DIR])?;
-    Ok(nul_fields(&entries).any(|entry| entry.starts_with("120000 ")))
+    Ok(has_links(&entries))
+}
+
+/// The same for the head, whose links can redirect a base reference: a link in the index
+/// or on the disk, also one in the place of a directory. None is followed.
+fn head_has_links(input: &Input, paths: &[String]) -> Result<bool> {
+    let Some((root, _)) = &input.git else {
+        return Ok(false);
+    };
+    let entries = git(root, &["ls-files", "-s", "-z", "--", DIR])?;
+    if has_links(&entries) {
+        return Ok(true);
+    }
+    let places: BTreeSet<&Path> = paths
+        .iter()
+        .flat_map(|path| Path::new(path).ancestors())
+        .filter(|place| !place.as_os_str().is_empty())
+        .collect();
+    Ok(places.iter().any(|place| root.join(place).is_symlink()))
+}
+
+fn has_links(entries: &str) -> bool {
+    nul_fields(entries).any(|entry| entry.starts_with("120000 "))
+}
+
+/// The files of any suffix that `schemas` lead to and do not hold, or `None` where the
+/// paths of the tree do not suffice to follow each reference.
+fn aliases(
+    tree: &dyn Source,
+    paths: &BTreeSet<&str>,
+    schemas: &BTreeMap<&str, &Value>,
+) -> Result<Option<Vec<(String, Value)>>> {
+    let mut pending = Vec::new();
+    for (path, schema) in schemas {
+        schema::referenced_files(path, schema, &mut pending);
+    }
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if !paths.contains(path.as_str()) {
+            return Ok(None);
+        }
+        if schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
+            continue;
+        }
+        let Some(value) = tree
+            .read(&path)?
+            .and_then(|text| serde_json::from_str(&text).ok())
+        else {
+            return Ok(None);
+        };
+        schema::referenced_files(&path, &value, &mut pending);
+        found.push((path, value));
+    }
+    Ok(Some(found))
 }
 
 /// What is in the first list and not in the second, what is in the second and not in the
@@ -181,6 +241,9 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     }
     for (path, schema) in &head_schemas {
         open_lists(&mut report, head, &head_paths, path, schema)?;
+        if let schema::StateLevel::Invalid(reason) = schema::state_level(schema) {
+            report.push(Finding::new("level", *path, reason));
+        }
     }
     let Some(base) = &input.base else {
         report.set("compared", json!(false));
@@ -247,37 +310,60 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         .chain(&before)
         .map(|(&path, schema)| (path, schema))
         .collect();
-    // Follow references through files of any suffix when the base tree's
-    // paths are sufficient to resolve them.
-    let mut unresolved = base_has_links(input)?;
-    let mut pending = Vec::new();
-    if !unresolved {
-        for (path, schema) in &old_schemas {
-            schema::referenced_files(path, schema, &mut pending);
-        }
+    // Follow references through files of any suffix, in each tree by its own paths.
+    let base_aliases = if base_has_links(input)? {
+        None
+    } else {
+        aliases(base.as_ref(), &was, &old_schemas)?
+    };
+    let mut new_schemas: BTreeMap<&str, &Value> = head_schemas
+        .iter()
+        .map(|(&path, schema)| (path, schema))
+        .collect();
+    let head_aliases = if head_has_links(input, &head_paths)? {
+        None
+    } else {
+        aliases(head, &present, &new_schemas)?
+    };
+    let unresolved = base_aliases.is_none() || head_aliases.is_none();
+    for (path, value) in base_aliases.iter().flatten() {
+        old_schemas.insert(path, value);
     }
-    let mut aliases = Vec::new();
-    let mut seen = BTreeSet::new();
-    while let Some(path) = pending.pop() {
-        if !was.contains(path.as_str()) {
-            unresolved = true;
-            break;
-        }
-        if old_schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
+    for (path, value) in head_aliases.iter().flatten() {
+        new_schemas.insert(path, value);
+    }
+    for path in &added {
+        if !classify(path).is_some_and(|(_, kind)| kind == "schema") {
             continue;
         }
-        let Some(value) = base
-            .read(&path)?
-            .and_then(|text| serde_json::from_str(&text).ok())
-        else {
-            unresolved = true;
-            break;
+        let Some(schema) = head_schemas.get(*path) else {
+            continue;
         };
-        schema::referenced_files(&path, &value, &mut pending);
-        aliases.push((path, value));
+        if schema::state_level(schema) == schema::StateLevel::Absent
+            && (schema::requires_level(path, schema, &new_schemas)
+                || prior_major_has_level(base.as_ref(), &base_paths, path)?)
+        {
+            report.push(Finding::new(
+                "level",
+                *path,
+                "state contract must declare `Level: the task's.` or `Level: the model's.` in top description",
+            ));
+        }
     }
-    old_schemas.extend(aliases.iter().map(|(path, value)| (path.as_str(), value)));
-    let shared = schema::shared_targets(&old_schemas);
+    // A caller can start to constrain its target in this change.
+    let mut shared = schema::shared_targets(&old_schemas);
+    shared.extend(schema::shared_targets(&new_schemas));
+    let callers = (!unresolved).then(|| {
+        let old = Tree::new(&old_schemas);
+        let mut new = Tree::new(&new_schemas);
+        // No comparison reads an alias, so one can lead its callers elsewhere.
+        for (path, was) in base_aliases.iter().flatten() {
+            if let Some(now) = new_schemas.get(path.as_str()) {
+                shared.extend(new.redirect(was, now));
+            }
+        }
+        Callers { old, new }
+    });
     for path in touched {
         if !present.contains(path) || !was.contains(path) {
             continue;
@@ -291,9 +377,18 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
             if let (Some(old), Some(new)) = (before.get(path), head_schemas.get(path))
                 && old != new
             {
-                // An unresolved edge could lead to any target in the base.
-                let found =
-                    schema::compare_in_context(old, new, unresolved || shared.contains(path));
+                if schema::state_level(old) != schema::StateLevel::Absent
+                    && schema::state_level(new) == schema::StateLevel::Absent
+                {
+                    report.push(Finding::new(
+                        "level",
+                        path,
+                        "Level: declaration was removed; a contract of state keeps its level",
+                    ));
+                }
+                // An unresolved edge could lead to any target in its tree.
+                let shared = unresolved || shared.contains(path);
+                let found = schema::compare_in_context(old, new, shared, callers.as_ref());
                 changed_schema(&mut report, found, path, &id, &new_examples);
             }
         } else if base.read(path)? != head.read(path)? {
@@ -305,6 +400,36 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         }
     }
     Ok(report)
+}
+
+/// The contract family prefix before `.v<digits>.schema.json`, e.g.
+/// `contracts/usage/evt.usage.cost.v2.schema.json` -> `contracts/usage/evt.usage.cost`.
+fn version_family(path: &str) -> Option<&str> {
+    let id = path.strip_suffix(SCHEMA)?;
+    let (prefix, version) = id.rsplit_once(".v")?;
+    if version.is_empty() || !version.as_bytes().iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(prefix)
+}
+
+/// Whether `base` holds another major version of the same contract that declared `Level:`.
+fn prior_major_has_level(base: &dyn Source, base_paths: &[String], path: &str) -> Result<bool> {
+    let Some(family) = version_family(path) else {
+        return Ok(false);
+    };
+    for other in base_paths {
+        if version_family(other) != Some(family) {
+            continue;
+        }
+        if let Some(text) = base.read(other)?
+            && let Ok(old) = serde_json::from_str::<Value>(&text)
+            && schema::state_level(&old) != schema::StateLevel::Absent
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Each open list of a schema is written as one, and an `ok` example holds a value that
@@ -675,6 +800,295 @@ mod tests {
         }
     }
 
+    /// The target is shared only once the change makes a caller say more, or leaves one
+    /// whose reference cannot be followed.
+    #[test]
+    fn a_caller_that_starts_to_name_the_new_field_makes_it_known() {
+        let path = "contracts/other/caller.v1";
+        let target = "../demo/evt.demo.done.v1.schema.json";
+        let tree = |schema: &Value, caller: &Value| {
+            let mut files = contract(&schema.to_string());
+            let other = contract(&caller.to_string()).into_iter();
+            files.extend(other.map(|(p, text)| (p.replace(ID, path), text)));
+            files
+        };
+        let plain = json!({"type": "object", "properties": {"a": {}}});
+        let mut choice = plain.clone();
+        choice["oneOf"] = json!([{}]);
+        for old in [plain, choice] {
+            let mut new = old.clone();
+            new["properties"]["b"] = json!({});
+            new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+            for (caller, refused) in [
+                (json!({"$ref": target}), false),
+                (json!({"$ref": target, "properties": {"a": {}}}), false),
+                (json!({"$ref": target, "properties": {"b": {}}}), true),
+                (json!({"$ref": "gone.json"}), true),
+            ] {
+                let base = tree(&old, &json!({"$ref": target}));
+                let two = format!("{ID}.examples/ok/two.json");
+                let head = with(tree(&new, &caller), &two, r#"{"b":"y"}"#);
+                let rules: Vec<String> = found(head, Some(base))
+                    .into_iter()
+                    .filter(|(_, file)| file.starts_with(ID))
+                    .map(|(rule, _)| rule)
+                    .collect();
+                let expected: &[&str] = if refused { &["stricter"] } else { &[] };
+                assert_eq!(rules, expected, "{old} {caller}");
+            }
+        }
+    }
+
+    /// What a caller says of a part counts for the schema that the part goes through.
+    #[test]
+    fn a_map_and_a_list_are_judged_by_their_own_parts() {
+        let old = json!({"type": "object", "properties": {"a": {}}});
+        let mut new = old.clone();
+        new["properties"]["b"] = json!({});
+        new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+        let value = json!({"$ref": "../demo/evt.demo.done.v1.schema.json", "type": "object"});
+        let names = json!({"required": ["b"]});
+        for (caller, refused) in [
+            // The map declares `fixed`, which so never goes through the target.
+            (
+                json!({"properties": {"fixed": names}, "additionalProperties": value}),
+                false,
+            ),
+            (
+                json!({"additionalProperties": value,
+                    "enum": [{"k": {"a": "x"}}, {"fixed": {"b": "y"}}],
+                    "properties": {"fixed": {}}}),
+                false,
+            ),
+            // A branch beside the map speaks of a name that the map does not declare.
+            (
+                json!({"additionalProperties": value,
+                    "oneOf": [{"properties": {"k": names}}]}),
+                true,
+            ),
+            (
+                json!({"additionalProperties": value, "const": {"k": {"b": "y"}}}),
+                true,
+            ),
+            (
+                json!({"items": value, "enum": [[{"a": "x"}], ["b"]]}),
+                false,
+            ),
+            (json!({"items": value, "enum": [[{"b": "y"}]]}), true),
+        ] {
+            let tree = |schema: &Value| {
+                let mut files = contract(&schema.to_string());
+                let other = contract(&caller.to_string()).into_iter();
+                files.extend(other.map(|(p, text)| (p.replace(ID, "contracts/other/c.v1"), text)));
+                files
+            };
+            let two = format!("{ID}.examples/ok/two.json");
+            let head = with(tree(&new), &two, r#"{"b":"y"}"#);
+            let expected: &[&str] = if refused { &["stricter"] } else { &[] };
+            assert_eq!(rules(head, Some(tree(&old))), expected, "{caller}");
+        }
+    }
+
+    const ENVELOPE: &str = "contracts/common/envelope.v1";
+
+    fn envelope() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../contracts/common/envelope.v1.schema.json"
+        ))
+        .unwrap()
+    }
+
+    /// `envelope.v1` with what refers to it: `aside.v1` as it is, and a record that holds
+    /// `env` as `doc.builder.build.v2` does, under a choice in a file with a reference.
+    fn callers(envelope: &Value, env: &Value, request: &Value) -> Vec<(String, String)> {
+        let mut holds = json!({"type": "object", "properties": {"env": env}});
+        let words = request.as_object().unwrap().clone();
+        holds.as_object_mut().unwrap().extend(words);
+        let record = json!({
+            "$ref": "summary.v1.schema.json",
+            "type": "object",
+            "properties": {"asked": {
+                "type": "object",
+                "properties": {"request": holds, "event": {}},
+                "oneOf": [{"required": ["request"]}, {"required": ["event"]}]
+            }}
+        });
+        let aside = include_str!("../../../contracts/common/aside.v1.schema.json");
+        [
+            (ENVELOPE, envelope.to_string()),
+            ("contracts/common/aside.v1", aside.to_owned()),
+            ("contracts/demo/record.v1", record.to_string()),
+            ("contracts/demo/summary.v1", schema("")),
+        ]
+        .into_iter()
+        .flat_map(|(id, text)| {
+            [
+                (format!("{id}.schema.json"), text),
+                (format!("{id}.examples/ok/one.json"), "{}".to_owned()),
+                (format!("{id}.examples/bad/one.json"), "1".to_owned()),
+            ]
+        })
+        .collect()
+    }
+
+    /// The rules that refuse the envelope's change, with an example that carries it.
+    fn refused(
+        base: Vec<(String, String)>,
+        head: Vec<(String, String)>,
+        example: &str,
+    ) -> Vec<String> {
+        let head = with(head, &format!("{ENVELOPE}.examples/ok/new.json"), example);
+        let mut rules: Vec<String> = found(head, Some(base))
+            .into_iter()
+            .filter(|(_, file)| file.starts_with(ENVELOPE))
+            .map(|(rule, _)| rule)
+            .collect();
+        rules.sort();
+        rules
+    }
+
+    /// The change of hgl-ai#2768: `host`, and the branch that allows it on a request only.
+    #[test]
+    fn the_envelope_gains_an_exclusion_for_a_property_that_no_caller_names() {
+        let mut new = envelope();
+        let branches = new["oneOf"].as_array_mut().unwrap();
+        let host = branches
+            .iter()
+            .position(|b| b["required"] == json!(["host"]))
+            .unwrap();
+        branches.truncate(host + 1);
+        let mut old = new.clone();
+        old["oneOf"].as_array_mut().unwrap().truncate(host);
+        old["properties"].as_object_mut().unwrap().remove("host");
+        let example = include_str!(
+            "../../../contracts/common/envelope.v1.examples/ok/request-with-host.json"
+        );
+        let target = json!({"$ref": "../common/envelope.v1.schema.json"});
+        let beside = |words: Value| {
+            let mut env = target.clone();
+            let words = words.as_object().unwrap().clone();
+            env.as_object_mut().unwrap().extend(words);
+            env
+        };
+        let none = json!({});
+        let bare = |schema: &Value| callers(schema, &target, &none);
+        assert!(refused(bare(&old), bare(&new), example).is_empty());
+        // Words that do not name it.
+        for words in [
+            json!({"properties": {"kind": {}}, "required": ["about"]}),
+            json!({"oneOf": [{"required": ["seat"]}, {"required": ["to"]}]}),
+            json!({"enum": [{"kind": "req.demo.run"}]}),
+        ] {
+            let env = beside(words);
+            let [old, new] = [&old, &new].map(|schema| callers(schema, &env, &none));
+            assert!(refused(old, new, example).is_empty(), "{env}");
+        }
+        for request in [
+            json!({"enum": [{"env": {"kind": "req.demo.run"}}, {"host": "a"}, 1]}),
+            json!({"const": {"env": {"about": {"host": "a"}}}}),
+        ] {
+            let [old, new] = [&old, &new].map(|schema| callers(schema, &target, &request));
+            assert!(refused(old, new, example).is_empty(), "{request}");
+        }
+        let mut naming = vec![];
+        for words in [
+            json!({"properties": {"host": {"type": "string"}}}),
+            json!({"required": ["host"]}),
+            json!({"additionalProperties": {"type": "string"}}),
+            json!({"const": {"host": "a"}}),
+            json!({"enum": [{"kind": "a"}, {"host": "a"}]}),
+            json!({"oneOf": [{}, {"required": ["host"]}]}),
+            // No word of a contract.
+            json!({"dependentRequired": {"about": ["host"]}}),
+        ] {
+            naming.push((beside(words), none.clone()));
+        }
+        // What encloses the reference says it.
+        for words in [
+            json!({"oneOf": [{"properties": {"env": {"required": ["host"]}}}]}),
+            json!({"enum": [{"env": {"host": "a"}}]}),
+            json!({"allOf": [{"properties": {"env": target}}]}),
+        ] {
+            naming.push((target.clone(), words));
+        }
+        for (env, request) in naming {
+            let named = |schema: &Value| callers(schema, &env, &request);
+            // In both trees, in the old one, and first in this change.
+            for (old, new) in [
+                (named(&old), named(&new)),
+                (named(&old), bare(&new)),
+                (bare(&old), named(&new)),
+            ] {
+                assert_eq!(refused(old, new, example), ["stricter"], "{env} {request}");
+            }
+        }
+        // A caller whose reference cannot be followed.
+        let lost = callers(&old, &json!({"$ref": "gone.json"}), &none);
+        assert_eq!(refused(lost, bare(&new), example), ["stricter"]);
+    }
+
+    /// `seat_parts` refers to `to_parts`, and a branch of the envelope constrains it.
+    #[test]
+    fn a_pointer_target_is_judged_with_what_its_callers_say() {
+        let target = json!({"$ref": "../common/envelope.v1.schema.json"});
+        let tree = |schema: &Value| callers(schema, &target, &json!({}));
+        let grow = |old: &Value| {
+            let mut new = old.clone();
+            let parts = &mut new["properties"]["to_parts"];
+            parts["properties"]["pool"] = json!({"type": "string"});
+            let branches = parts["oneOf"].as_array_mut().unwrap();
+            branches.push(json!({"required": ["pool"]}));
+            new
+        };
+        let example = r#"{"to_parts":{"pool":"a"},"seat_parts":{"pool":"a"}}"#;
+        // No branch there matches everything, so the list grows. No old value matches twice.
+        let old = envelope();
+        let rules = refused(tree(&old), tree(&grow(&old)), example);
+        assert_eq!(rules, ["closed-list"]);
+        // A property of that name on the envelope is another instance's.
+        let mut other = old.clone();
+        other["properties"]["pool"] = json!({});
+        let rules = refused(tree(&other), tree(&grow(&other)), example);
+        assert_eq!(rules, ["closed-list"]);
+        let mut beside = old.clone();
+        beside["properties"]["seat_parts"]["properties"] = json!({"pool": {}});
+        let mut branch = old.clone();
+        let constrains = branch["oneOf"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|b| b.get_mut("properties")?.get_mut("seat_parts"))
+            .unwrap();
+        constrains["properties"]["pool"] = json!({});
+        for named in [beside, branch] {
+            for (old, new) in [(&named, grow(&named)), (&old, grow(&named))] {
+                let rules = refused(tree(old), tree(&new), example);
+                assert_eq!(rules, ["closed-list", "stricter"], "{old}");
+            }
+        }
+    }
+
+    /// `about` stands beside the envelope's choice, which says nothing of it.
+    #[test]
+    fn a_new_choice_in_a_shared_schema_is_judged_with_its_holder() {
+        let target = json!({"$ref": "../common/envelope.v1.schema.json"});
+        let tree = |schema: &Value| callers(schema, &target, &json!({}));
+        let grow = |old: &Value| {
+            let mut new = old.clone();
+            let about = &mut new["properties"]["about"];
+            about["properties"]["pool"] = json!({"type": "string"});
+            about["oneOf"] = json!([{}, {"required": ["pool", "pr"]}]);
+            new
+        };
+        let example = r#"{"about":{"pool":"a"}}"#;
+        let mut old = envelope();
+        assert!(refused(tree(&old), tree(&grow(&old)), example).is_empty());
+        let says = json!({"required": ["about"], "properties": {"about": {"required": ["pool"]}}});
+        old["oneOf"].as_array_mut().unwrap().push(says);
+        let rules = refused(tree(&old), tree(&grow(&old)), example);
+        assert_eq!(rules, ["stricter"]);
+    }
+
     #[test]
     fn a_reference_can_pass_through_a_file_of_any_name() {
         let old = json!({"type": "object", "properties": {"a": {}}});
@@ -740,6 +1154,63 @@ mod tests {
             let caller = "contracts/demo/caller.v1.schema.json";
             let bare = json!({"$ref": name}).to_string();
             assert!(rules(with(head, caller, &bare), Some(with(base, caller, &bare))).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_changed_alias_can_lead_an_old_caller_to_the_new_one_of() {
+        let old = r#"{"type":"object","properties":{"a":{}}}"#;
+        let grown = r#"{"type":"object","properties":{"a":{},"b":{}}}"#;
+        let exclusion =
+            r#"{"type":"object","properties":{"a":{},"b":{}},"oneOf":[{},{"required":["a","b"]}]}"#;
+        let redirect = r#"{"$ref":"evt.demo.done.v1.schema.json"}"#;
+        let documented = r#"{"$ref":"evt.demo.done.v1.schema.json","description":"doc"}"#;
+        let described = r#"{"type":"object","properties":{"a":{}},"description":"doc"}"#;
+        let literal = r#"{"enum":[{},{"$ref":"evt.demo.done.v1.schema.json"}]}"#;
+        let elsewhere = r#"{"properties":{"x":{},"y":{"$ref":"evt.demo.done.v1.schema.json"}}}"#;
+        let x = r#"{"$ref":"elsewhere#/properties/x"}"#;
+        let y = r#"{"$ref":"elsewhere#/properties/y"}"#;
+        let part = r#"{"$ref":"evt.demo.done.v1.schema.json#/properties/a"}"#;
+        let spaced = old.replace(':', ": ");
+        let constrained = r#"{"$ref":"../demo/alias","required":["b"]}"#;
+        let bare = r#"{"$ref":"../demo/alias"}"#;
+        for (caller, was, now, target, expected) in [
+            (constrained, old, redirect, exclusion, vec!["stricter"]),
+            (constrained, old, redirect, grown, vec![]),
+            // The alias itself knew the field.
+            (bare, grown, redirect, exclusion, vec!["stricter"]),
+            // It still leads to the target, or not to it, whatever else it says.
+            (bare, redirect, documented, exclusion, vec![]),
+            (
+                constrained,
+                redirect,
+                documented,
+                exclusion,
+                vec!["stricter"],
+            ),
+            (constrained, old, described, exclusion, vec![]),
+            // A value in a literal is no reference.
+            (bare, r#"{"enum":[{}]}"#, literal, exclusion, vec![]),
+            // Only what a pointer names is reached.
+            (bare, grown, x, exclusion, vec![]),
+            (bare, grown, y, exclusion, vec!["stricter"]),
+            (bare, grown, part, exclusion, vec![]),
+            (constrained, old, old, exclusion, vec![]),
+            (constrained, old, spaced.as_str(), exclusion, vec![]),
+        ] {
+            let alias = "contracts/demo/alias";
+            let mut base = contract(old);
+            base.extend(
+                contract(caller)
+                    .into_iter()
+                    .map(|(path, text)| (path.replace(ID, "contracts/other/caller.v1"), text)),
+            );
+            base.push((alias.into(), was.into()));
+            base.push(("contracts/demo/elsewhere".into(), elsewhere.into()));
+            let head = with(base.clone(), &format!("{ID}.schema.json"), target);
+            let head = with(head, alias, now);
+            let head = with(head, &format!("{ID}.examples/ok/two.json"), r#"{"b":"y"}"#);
+            assert_eq!(rules(head, Some(base)), expected, "{caller} {now} {target}");
         }
     }
 
@@ -894,5 +1365,197 @@ mod tests {
         assert!(rules(added.clone(), Some(base.clone())).is_empty());
         let gone = without(added, &format!("{ID}.examples/ok/one.json"));
         assert_eq!(rules(gone, Some(base)), ["example-changed"]);
+    }
+
+    #[test]
+    fn level_declarations_are_validated_and_preserved_against_base() {
+        let with_desc = |desc: &str| {
+            let mut value: Value = serde_json::from_str(&schema("")).unwrap();
+            value["description"] = json!(desc);
+            contract(&value.to_string())
+        };
+        let task = with_desc("Row. Level: the task's.");
+        let task_note = with_desc("Row. Level: the task's (moves with the task).");
+        let model = with_desc("Row. Level: the model's, for `session`.");
+        let bad = with_desc("Row. Level: unknown.");
+        let repeated = with_desc("Level: the task's. Level: the model's.");
+        let plain = contract(&schema(""));
+
+        assert!(rules(task.clone(), None).is_empty());
+        assert!(rules(task_note.clone(), Some(task.clone())).is_empty());
+        assert!(rules(model.clone(), None).is_empty());
+        assert!(rules(model, Some(task.clone())).is_empty());
+        assert_eq!(
+            found(bad.clone(), None),
+            [("level".into(), format!("{ID}.schema.json"))]
+        );
+        assert_eq!(rules(bad, Some(task.clone())), ["level"]);
+        assert_eq!(rules(repeated, None), ["level"]);
+        assert_eq!(
+            found(plain, Some(task)),
+            [("level".into(), format!("{ID}.schema.json"))]
+        );
+    }
+
+    #[test]
+    fn new_state_contracts_require_a_valid_level_against_base() {
+        let mut base = contract(&schema(""));
+        let add_contract = |mut files: Vec<(String, String)>, id: &str, sch: Value| {
+            files.push((format!("{id}.schema.json"), sch.to_string()));
+            files.push((format!("{id}.examples/ok/one.json"), "{}".into()));
+            files.push((format!("{id}.examples/bad/one.json"), "1".into()));
+            files
+        };
+        base = add_contract(
+            base,
+            "contracts/state/doc.state.task.v3",
+            json!({"type": "object", "description": "Task row. Level: the task's."}),
+        );
+        base = add_contract(
+            base,
+            "contracts/seat/cmd.seat.run.v1",
+            json!({
+                "type": "object",
+                "description": "Run turn. Level: the model's.",
+                "properties": {"result": {"properties": {"session_id": {"type": "string"}}}}
+            }),
+        );
+        base = add_contract(
+            base,
+            "contracts/bridge/seat-parts.v1",
+            json!({"type": "object", "properties": {"name": {"type": "string"}}}),
+        );
+        base = add_contract(
+            base,
+            "contracts/usage/evt.usage.cost.v1",
+            json!({
+                "type": "object",
+                "description": "Cost. Level: the task's.",
+                "properties": {
+                    "workers": {
+                        "items": {
+                            "properties": {
+                                "worker": {"properties": {"kind": {"const": "worker"}}}
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        let state_cases = [
+            (
+                "contracts/demo/doc.demo.task.v1",
+                json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/state/doc.state.snapshot.v1",
+                json!({"$ref": "./doc.state.task.v3.schema.json"}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/bridge/doc.bridge.checkpoint.v1",
+                json!({"type": "object", "properties": {"record": {"$ref": "../roles/handoff.v1.schema.json"}}}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/bridge/doc.bridge.session.v1",
+                json!({"type": "object", "oneOf": [{"properties": {"session": {"type": "string"}}}]}),
+                "Level: the model's.",
+            ),
+            (
+                "contracts/roles/handoff.v1",
+                json!({"type": "object"}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/roles/file.roles.checkpoint.v1",
+                json!({"$ref": "./handoff.v1.schema.json"}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/seat/cmd.seat.export.v1",
+                json!({"type": "object", "properties": {"request": {"properties": {"binding": {"type": "integer"}}}}}),
+                "Level: the model's.",
+            ),
+            (
+                "contracts/seat/cmd.seat.resume.v1",
+                json!({"$ref": "./cmd.seat.run.v1.schema.json"}),
+                "Level: the model's.",
+            ),
+            (
+                "contracts/seat/cmd.seat.resume.v2",
+                json!({"$ref": "./cmd.seat.run.v1.schema.json#/properties/result/properties/session_id"}),
+                "Level: the model's.",
+            ),
+            (
+                "contracts/tree/cmd.tree.make.v1",
+                json!({"type": "object"}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/usage/evt.usage.snapshot.v1",
+                json!({"type": "object", "required": ["cost", "task", "workers"], "properties": {"task": {}}}),
+                "Level: the task's.",
+            ),
+        ];
+        for (id, mut sch, level) in state_cases {
+            let missing = add_contract(base.clone(), id, sch.clone());
+            assert_eq!(
+                found(missing, Some(base.clone())),
+                [("level".into(), format!("{id}.schema.json"))],
+                "{id}"
+            );
+            sch["description"] = json!(format!("{id}. {level}"));
+            let declared = add_contract(base.clone(), id, sch);
+            assert!(rules(declared, Some(base.clone())).is_empty(), "{id}");
+        }
+        // Non-state contracts need no Level: declaration.
+        let empty = json!({"type": "object"});
+        for (id, sch) in [
+            ("contracts/demo/evt.demo.other.v1", empty.clone()),
+            (
+                "contracts/demo/evt.demo.control.v1",
+                json!({"type": "object", "properties": {"control": {"$ref": "../bridge/seat-parts.v1.schema.json#/properties/name"}}}),
+            ),
+            (
+                "contracts/demo/evt.demo.kind.v1",
+                json!({"type": "object", "properties": {"label": {"$ref": "../usage/evt.usage.cost.v1.schema.json#/properties/workers/items/properties/worker/properties/kind"}}}),
+            ),
+            (
+                "contracts/demo/doc.demo.host.v1",
+                json!({"type": "object", "required": ["host"], "properties": {"host": {"type": "string"}}}),
+            ),
+            (
+                "contracts/seat/cmd.seat.ping.v1",
+                json!({"type": "object", "properties": {"exit": {"type": "integer"}}}),
+            ),
+        ] {
+            let added = add_contract(base.clone(), id, sch);
+            assert!(rules(added, Some(base.clone())).is_empty(), "{id}");
+        }
+        // A new major version of a contract that declared Level: in base must keep one.
+        let mut v1: Value = serde_json::from_str(&schema("")).unwrap();
+        v1["description"] = json!("Event. Level: the task's.");
+        let base_with_level = contract(&v1.to_string());
+        let v2_id = "contracts/demo/evt.demo.done.v2";
+        let v2_missing = add_contract(base_with_level.clone(), v2_id, empty);
+        assert_eq!(
+            found(v2_missing, Some(base_with_level.clone())),
+            [("level".into(), format!("{v2_id}.schema.json"))]
+        );
+        let v2_ok = add_contract(
+            base_with_level.clone(),
+            v2_id,
+            json!({"type": "object", "description": "Event v2. Level: the task's."}),
+        );
+        assert!(rules(v2_ok, Some(base_with_level)).is_empty());
+        // An existing state schema that already lacked Level: on base is not failed.
+        let legacy_base = add_contract(
+            base,
+            "contracts/demo/doc.demo.task.v1",
+            json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+        );
+        assert!(rules(legacy_base.clone(), Some(legacy_base)).is_empty());
     }
 }

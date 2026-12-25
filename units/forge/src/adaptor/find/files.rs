@@ -10,22 +10,36 @@ use std::{
     path::PathBuf,
 };
 
-const VERSION: u32 = 1;
+/// 2 has the labels, the authors and the times (hgl-ai#4550).
+const VERSION: u32 = 2;
 const MARK: &str = "copy.json";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Comment {
     pub id: u64,
+    #[serde(flatten)]
+    pub text: Text,
+}
+
+/// What somebody wrote, and where it is known who and when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Text {
     pub body: String,
+    pub by: Option<String>,
+    pub at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Item {
     pub number: u64,
     pub title: String,
-    pub body: String,
+    pub text: Text,
     pub state: String,
+    pub labels: Vec<String>,
+    /// It is a pull request.
+    pub pull: bool,
     /// `YYYYMMDDTHHMMSSZ`, as the contract has it.
+    pub created_at: String,
     pub updated_at: String,
     /// The comments that the forge counts.
     pub count: u64,
@@ -36,6 +50,9 @@ pub(super) struct Item {
 pub(super) struct Entry {
     pub title: String,
     pub state: String,
+    pub labels: Vec<String>,
+    pub pull: bool,
+    pub created_at: String,
     pub updated_at: String,
     pub count: u64,
     /// All its texts as they are compared, each on a line, so that no phrase goes from one
@@ -46,14 +63,17 @@ pub(super) struct Entry {
 impl Entry {
     pub fn new(item: &Item) -> Self {
         let mut folded = fold(&item.title);
-        let texts = item.comments.iter().map(|c| &c.body);
-        for text in [&item.body].into_iter().chain(texts) {
+        let texts = item.comments.iter().map(|c| &c.text.body);
+        for text in [&item.text.body].into_iter().chain(texts) {
             folded.push('\n');
             folded.push_str(&fold(text));
         }
         Self {
             title: item.title.clone(),
             state: item.state.clone(),
+            labels: item.labels.clone(),
+            pull: item.pull,
+            created_at: item.created_at.clone(),
             updated_at: item.updated_at.clone(),
             count: item.count,
             folded,

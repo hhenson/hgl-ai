@@ -11,6 +11,8 @@ const API: &str = "https://forge.example/api/v1/";
 const FIRST: &str = "2026-12-18T00:00:00Z";
 const WRITER: u64 = 7;
 
+mod close;
+
 /// What becomes of the next write.
 #[derive(Clone, Copy)]
 enum Fault {
@@ -20,6 +22,8 @@ enum Fault {
     Done,
     /// It never arrives.
     Lost,
+    /// None: the fault is of a later write.
+    Fine,
 }
 
 /// One repository on the forge.
@@ -40,6 +44,8 @@ pub(super) struct Board {
     faults: VecDeque<Fault>,
     /// Reads of what starts so fail.
     down: Option<&'static str>,
+    /// A timeline answer with more rows than this is too large.
+    largest: usize,
     /// The account may not set labels on a new issue.
     unlabelled: bool,
 }
@@ -72,6 +78,7 @@ impl Board {
             writes: vec![],
             faults: VecDeque::new(),
             down: None,
+            largest: usize::MAX,
             unlabelled: false,
         }))
     }
@@ -147,8 +154,16 @@ impl Board {
                 rows(self.comments.get(&number(n)).cloned().unwrap_or_default())
             }
             ["issues", n, "timeline"] => {
-                let all = self.timeline.get(&number(n));
-                timeline_page(all.map_or(&[][..], Vec::as_slice), query)
+                // A row with no time is of now, and so after each `before`.
+                let field = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name));
+                let (since, before) = (field("since="), field("before="));
+                let recent = |row: &&Value| {
+                    let at = row["updated_at"].as_str();
+                    at.zip(since).is_none_or(|(at, since)| at >= since)
+                        && before.is_none_or(|before| at.is_some_and(|at| at <= before))
+                };
+                let all = self.timeline.get(&number(n)).into_iter().flatten();
+                timeline_page(&all.filter(recent).cloned().collect::<Vec<_>>(), query)
             }
             // As Forgejo: no count, and an empty page at the end.
             ["issues", n, "dependencies"] => dependencies(
@@ -166,10 +181,11 @@ impl Board {
         let what = format!("{} {path}", method.as_str());
         self.writes.push((what, body.clone()));
         let fault = self.faults.pop_front();
+        let fault = fault.filter(|fault| !matches!(fault, Fault::Fine));
         match fault {
             Some(Fault::Status(status)) => return Ok(Answered::new(status, "")),
             Some(Fault::Lost) => return Err(crate::resp("write", "lost")),
-            Some(Fault::Done) | None => (),
+            Some(Fault::Done | Fault::Fine) | None => (),
         }
         let reply = self.make(method, path, &body);
         match fault {
@@ -225,6 +241,17 @@ impl Board {
                 labels.retain(|l| l["id"] != label["id"]);
                 self.record(n, json!({"type":"label","body":"","label":label}));
                 Answered::new(204, "")
+            }
+            (Method::Patch, ["issues", n]) => {
+                let n = number(n);
+                assert_eq!(*body, json!({"state":"closed"}));
+                let row = self.issues.get_mut(&n).unwrap();
+                // As Forgejo: one that is closed gets no second record.
+                if row["state"] == "open" {
+                    row["state"] = json!("closed");
+                    self.record(n, json!({"type":"close"}));
+                }
+                Answered::new(201, self.issues[&n].to_string())
             }
             (Method::Patch, ["labels", id]) => {
                 let id = number(id);
@@ -288,7 +315,15 @@ pub(super) fn repository(name: &str, board: &Shared) -> ForgejoForge {
             });
         };
         match req.method {
-            Method::Get => Ok(board.read(path)),
+            Method::Get => {
+                let reply = board.read(path);
+                let rows = reply.header("x-total-count").map(|n| n.parse::<usize>());
+                let rows = rows.map_or(0, |n| n.unwrap());
+                if path.contains("/timeline?") && rows > board.largest {
+                    return Err(crate::Error::ResponseTooLarge);
+                }
+                Ok(reply)
+            }
             method => board.write(method, path, req.body.cloned().unwrap_or_default()),
         }
     });
@@ -462,6 +497,14 @@ async fn each_write_is_made_once_for_its_key_and_read_back() {
         is_result(&value);
         assert_eq!((&value["op"], &value["key"]), (&body["op"], &json!("k")));
         assert_eq!(rig.writes(), [write]);
+        // The copy of the issues reads what was written on, whether a webhook comes or not.
+        let on = match body["op"].as_str().unwrap() {
+            "create_issue" => value["number"].as_u64(),
+            "rename_label" => None,
+            _ => Some(12),
+        };
+        let on: Vec<_> = on.into_iter().map(|n| ("demo".to_owned(), n)).collect();
+        assert_eq!(rig.ingress.find.take_heard(), on, "{body}");
         // The same request again, also after a restart.
         rig.restart();
         let again = rig.ask("a", "operator", &body);
@@ -609,6 +652,16 @@ async fn owner_has_its_three_writes_and_a_thread_lowers_a_risk() {
         rig.done(key, "bridge.host-a", &body);
     }
     assert_eq!(rig.board(|b| b.names(12)), ["risk:low"]);
+    // Blanks name no thread.
+    for (key, op, name) in [
+        ("k8", "remove_label", "risk-high"),
+        ("k9", "add_label", "risk:low"),
+    ] {
+        let mut body = label(op, key, name);
+        body["thread"] = json!(" \t ");
+        let why = rig.refused(key, "bridge.host-a", &body);
+        assert!(why.contains("name the thread"), "{why}");
+    }
     // To raise it needs no word of the owner.
     let raise = label("add_label", "k7", "risk:sensitive");
     rig.done("k7", "bridge.host-a", &raise);
@@ -640,7 +693,7 @@ async fn what_is_no_valid_write_is_refused_before_anything_is_read() {
         rig.refused("a", "operator", body);
     }
     let mut msg = rig.message("a", "operator", &comment("k", 12));
-    msg.env.v = 3;
+    msg.env.v = 4;
     assert_eq!(rig.end(rig.begin(msg)).state, State::Refused);
     // A dependency is not in version 1.
     let mut msg = rig.message("a", "operator", &wait("set_dependency", "k"));
@@ -699,7 +752,12 @@ async fn a_stop_at_any_point_makes_no_second_write() {
             // The hub gives the request again.
             let reply = rig.end(rig.begin(msg));
             assert_eq!(reply.state, State::Done, "{body} {at}: {reply:?}");
-            is_result(&reply.value.unwrap());
+            let value = reply.value.unwrap();
+            is_result(&value);
+            if body["op"] == "create_issue" {
+                // This request made it, though the program stopped since.
+                assert_eq!(value["created"], true, "{at}");
+            }
             assert_eq!(rig.writes(), [write], "{body} {at}");
         }
     }
@@ -851,6 +909,44 @@ async fn an_answer_that_proves_no_write_is_told_apart() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_request_that_made_an_issue_says_so_also_after_another_was_answered() {
+    let mut rig = Rig::new();
+    let body = new_issue("k", &["triage"]);
+    // It is made, and the program stops before that is saved.
+    rig.bus
+        .cut(&format!("doc.forge.write.{}", crate::fact::digest("k")), 2);
+    let first = rig.message("a", "operator", &body);
+    assert!(poll(&mut rig.begin(first.clone())).is_none());
+    rig.restart();
+    assert_eq!(rig.done("b", "operator", &body)["created"], false);
+    let reply = rig.end(rig.begin(first));
+    assert_eq!(reply.value.unwrap()["created"], true);
+    assert_eq!(rig.done("b", "operator", &body)["created"], false);
+    assert_eq!(rig.writes(), ["POST issues"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_that_arrives_after_a_later_one_was_put_off_is_this_requests() {
+    let rig = Rig::new();
+    rig.board(|b| b.faults.extend([Fault::Lost, Fault::Status(429)]));
+    let mut asked = rig.begin(rig.message("a", "operator", &new_issue("k", &[])));
+    assert!(poll(&mut asked).is_none());
+    assert_eq!(rig.writes(), ["POST issues"]);
+    let settle = write::Figures::default().settle_s.into();
+    rig.clock.advance(chrono::Duration::seconds(settle));
+    assert!(poll(&mut asked).is_none());
+    assert_eq!(rig.writes(), ["POST issues", "POST issues"]);
+    // The first one is there after all.
+    rig.board(|b| {
+        let body = b.writes[0].1.clone();
+        b.make(Method::Post, "issues", &body);
+    });
+    let reply = rig.end(asked);
+    assert_eq!(reply.value.unwrap()["created"], true);
+    assert_eq!(rig.writes().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_issue_is_found_by_its_author_and_its_last_line_alone() {
     let line = "<!-- hgl-ai-key:k -->";
     let other = "<!-- hgl-ai-key:other -->";
@@ -893,6 +989,183 @@ async fn secrets_and_private_paths_are_masked() {
     assert_eq!(sent.matches("[redacted]").count(), 3);
     assert_eq!(rig.done("c", "operator", &body)["outcome"], "posted");
     assert_eq!(rig.writes().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_that_reads_as_the_marker_of_another_is_a_write_of_its_own() {
+    let secret = "ghp_abcdefghijklmnop0123";
+    let named = format!("sha256:{}", crate::fact::digest(&secret));
+    for keys in [[secret, named.as_str()], [named.as_str(), secret]] {
+        let rig = Rig::new();
+        for (n, key) in keys.into_iter().enumerate() {
+            let value = rig.done(&format!("a{n}"), "operator", &comment(key, 12));
+            assert_eq!(value["outcome"], "posted");
+            assert_eq!(rig.writes().len(), n + 1, "{key}");
+        }
+        // Neither has the line that both had before.
+        let line = format!("<!-- hgl-ai-key:{named} -->");
+        let own = |row: &Value| row["body"].as_str().unwrap().contains(&line);
+        assert!(!rig.board(|b| b.comments[&12].iter().any(own)));
+    }
+}
+
+impl Rig {
+    /// Issue 12 has this comment of the adaptor from before #4633.
+    fn old_comment(&self, text: &str, line: &str) {
+        let row = json!({"id":50,"user":{"id":WRITER},"created_at":FIRST,
+            "body":format!("{text}\n\n<!-- hgl-ai-key:{line} -->\n")});
+        self.board(|b| b.comments.entry(12).or_default().push(row));
+    }
+
+    /// The document of a write from before #4633 that went out. `made`: what the forge
+    /// answered, if it did.
+    async fn old_document(&self, body: &Value, made: Option<u64>) {
+        let now = self.clock.now();
+        let key = &body["key"];
+        let bound = crate::fact::digest(&("operator", &body["op"], body));
+        let mut record = json!({"key":hgl_ai_kit::redact::redact(key.as_str().unwrap()),
+            "bound":bound,"sender":"operator","op":body["op"],
+            "at":now,"sent":{"at":now,"after":0,"answered":made.is_some()}});
+        if let Some(made) = made {
+            record["sent"]["made"] = json!(made);
+        }
+        let name = format!("doc.forge.write.{}", crate::fact::digest(key));
+        let hub = self.bus.connect(ROLE);
+        hub.doc_create(&name, record).await.unwrap();
+    }
+}
+
+/// A key that is masked, and the literal one that had the same marker.
+fn clashing() -> [String; 2] {
+    let secret = "ghp_abcdefghijklmnop0123".to_owned();
+    let named = format!("sha256:{}", crate::fact::digest(&secret));
+    [secret, named]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_from_before_the_separate_markers_is_not_made_again() {
+    let [secret, named] = clashing();
+    for (key, line, sure) in [
+        ("sha256:demo", "sha256:demo", true),
+        ("k", "k", true),
+        (secret.as_str(), named.as_str(), false),
+        (named.as_str(), named.as_str(), false),
+    ] {
+        // Somebody has changed the text since, and the marker stands.
+        let rig = Rig::new();
+        rig.old_comment("findings, and more", line);
+        let body = comment(key, 12);
+        rig.old_document(&body, None).await;
+        if sure {
+            assert_eq!(rig.done("a", "operator", &body)["outcome"], "posted");
+        } else {
+            // The other key can have made it without a document here.
+            let why = rig.refused("a", "operator", &body);
+            assert!(why.contains("comment 50 on the forge"), "{why}");
+        }
+        assert_eq!((rig.writes().len(), rig.waited()), (0, 0), "{key}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_with_an_old_marker_is_found_or_refused_and_not_made_again() {
+    let [secret, named] = clashing();
+    let old = |line: &str| {
+        let rig = Rig::new();
+        rig.board(|b| {
+            let row = b.issues.get_mut(&13).unwrap();
+            row["user"] = json!({"id":WRITER});
+            row["body"] = json!(format!("details\n\n<!-- hgl-ai-key:{line} -->\n"));
+        });
+        rig
+    };
+    let rig = old("sha256:demo");
+    let value = rig.done("a", "operator", &new_issue("sha256:demo", &[]));
+    assert_eq!(value["number"], 13);
+    assert_eq!(value["created"], false);
+    assert!(rig.writes().is_empty());
+    for (key, other) in [(&secret, &named), (&named, &secret)] {
+        let (body, theirs) = (new_issue(key, &[]), new_issue(other, &[]));
+        // Whether this key's write went out, and what is known of the other key's: no
+        // document, no answer, or issue 13, which can be of another repository.
+        for own in [false, true] {
+            for known in [None, Some(None), Some(Some(13))] {
+                let rig = old(&named);
+                if own {
+                    rig.old_document(&body, None).await;
+                }
+                if let Some(made) = known {
+                    rig.old_document(&theirs, made).await;
+                }
+                let why = rig.refused("a", "operator", &body);
+                assert!(why.contains("issue 13 on the forge"), "{why}");
+                assert!(rig.writes().is_empty(), "{key} {own} {known:?}");
+            }
+        }
+        // The other one was settled by the row that it found, and made none.
+        let rig = old(&named);
+        rig.old_document(&body, None).await;
+        rig.old_document(&theirs, None).await;
+        let name = format!("doc.forge.write.{}", crate::fact::digest(other));
+        let hub = rig.bus.connect(ROLE);
+        let mut doc = hub.doc_get(&name).await.unwrap().unwrap();
+        doc.value.as_object_mut().unwrap().remove("sent");
+        doc.value["settled"] = json!({"request":"b","value":{"number":13,"created":false}});
+        hub.doc_update(&name, doc.value, doc.revision)
+            .await
+            .unwrap();
+        let why = rig.refused("a", "operator", &body);
+        assert!(why.contains("issue 13 on the forge"), "{why}");
+        assert!(rig.writes().is_empty(), "{key}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_comment_that_the_forge_named_to_another_key_settles_no_write() {
+    let [secret, named] = clashing();
+    for (key, other) in [(&secret, &named), (&named, &secret)] {
+        for old in [false, true] {
+            // It has the same text and the line that both had.
+            let rig = Rig::new();
+            rig.old_comment("findings", &named);
+            rig.old_document(&comment(other, 12), Some(50)).await;
+            let body = comment(key, 12);
+            if old {
+                rig.old_document(&body, None).await;
+            }
+            assert_eq!(rig.done("a", "operator", &body)["outcome"], "posted");
+            assert_eq!(rig.writes().len(), 1, "{key} {old}");
+            // An old one can still arrive until it is settled.
+            assert_eq!(rig.waited() > 0, old, "{key}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_old_writes_with_one_marker_never_settle_from_one_comment() {
+    let keys = clashing();
+    // Neither arrived: each is made, though the texts are the same.
+    let rig = Rig::new();
+    for key in &keys {
+        rig.old_document(&comment(key, 12), None).await;
+    }
+    for (n, key) in keys.iter().enumerate() {
+        let value = rig.done(&format!("a{n}"), "operator", &comment(key, 12));
+        assert_eq!(value["outcome"], "posted");
+        assert_eq!(rig.writes().len(), n + 1, "{key}");
+    }
+    // One did, and nothing shows which.
+    let rig = Rig::new();
+    rig.old_comment("findings", &keys[1]);
+    for key in &keys {
+        rig.old_document(&comment(key, 12), None).await;
+    }
+    for (n, key) in keys.iter().enumerate() {
+        let why = rig.refused(&format!("a{n}"), "operator", &comment(key, 12));
+        assert!(why.contains("comment 50 on the forge"), "{why}");
+        assert!(!why.contains("ghp_"), "{why}");
+    }
+    assert!(rig.writes().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1034,14 +1307,264 @@ async fn a_followed_repository_with_a_row_takes_only_a_new_issue_too() {
 #[test]
 fn figures_that_could_make_a_write_twice_are_refused() {
     assert!(WriteFigures::default().valid().is_ok());
-    for (retry_s, settle_s, limit_s) in [(0, 120, 300), (5, 30, 300), (5, 120, 0)] {
+    assert!(HttpFigures::default().valid().is_ok());
+    assert!(HttpFigures { timeout_s: 0 }.valid().is_err());
+    for (retry_s, settle_s, limit_s, skew_s) in [
+        (0, 120, 300, 600),
+        (5, 30, 300, 600),
+        (5, 120, 0, 600),
+        (5, 120, 300, 0),
+    ] {
         let figures = WriteFigures {
             retry_s,
             settle_s,
             limit_s,
+            skew_s,
         };
         assert!(figures.valid().is_err());
     }
+    // settle_s is validated against the configured HTTP transport timeout, not a fixed 60 s floor.
+    let small = WriteFigures {
+        settle_s: 15,
+        ..Default::default()
+    };
+    assert!(small.valid_for(10).is_ok());
+    assert!(small.valid_for(15).is_err());
+    let large = WriteFigures {
+        settle_s: 90,
+        ..Default::default()
+    };
+    assert!(large.valid_for(90).is_err());
+    assert!(large.valid_for(89).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_skew_setting_controls_since_lookback() {
+    let mut rig = Rig::new();
+    let figures = WriteFigures {
+        skew_s: 90,
+        ..Default::default()
+    };
+    Arc::get_mut(&mut rig.ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    let now = rig.clock.now();
+    let expected = (now - chrono::Duration::seconds(90))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    rig.done("a", "operator", &comment("k1", 12));
+    rig.done("b", "operator", &label("add_label", "k2", "triage"));
+    let reads = rig.board(|b| b.reads.clone());
+    let comment_read = format!("issues/12/comments?since={expected}");
+    let timeline_read = format!("issues/12/timeline?page=0&since={expected}");
+    assert!(reads.iter().any(|r| r.contains(&comment_read)), "{reads:?}");
+    assert!(
+        reads.iter().any(|r| r.contains(&timeline_read)),
+        "{reads:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_recovery_retains_bound_skew_and_default_for_existing_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let host = |skew_s: u32| {
+        format!(
+            "[forge]\nurl='http://127.0.0.1:1/x'\nevents=[]\nsecret_file='s'\ntoken_file='t'\n\
+             api_base='https://forge.example'\nowner='o'\nrepositories=[]\nmain_branch='main'\n\
+             review_bot=''\n[forge.hub]\nurl='nats://h'\ncredential='c'\n\
+             [forge.write]\nskew_s = {skew_s}\n"
+        )
+    };
+    std::fs::write(&file, host(600)).unwrap();
+
+    // A write bound under skew_s = 600 keeps its 600 s lookback after reloading skew_s = 90.
+    let mut rig = Rig::new();
+    let default = WriteFigures::default();
+    let timeout = crate::http::TIMEOUT_S;
+    let writes = write::Writes::new(default, timeout, Some(file.clone()));
+    Arc::get_mut(&mut rig.ingress).unwrap().writes = writes;
+    let t0 = rig.clock.now();
+    let expected = (t0 - chrono::Duration::seconds(600))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    rig.board(|b| b.faults.push_back(Fault::Done));
+    let mut asked = rig.begin(rig.message("a", "operator", &comment("k1", 12)));
+    assert!(poll(&mut asked).is_none());
+    std::fs::write(&file, host(90)).unwrap();
+    rig.board(|b| b.reads.clear());
+    assert_eq!(rig.end(asked).state, State::Done);
+    assert_eq!(rig.writes().len(), 1);
+    let reads = rig.board(|b| b.reads.clone());
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.contains(&format!("issues/12/comments?since={expected}"))),
+        "{reads:?}"
+    );
+    // A fresh write after the reload uses the new 90 s lookback.
+    rig.board(|b| b.reads.clear());
+    let fresh_expected = (rig.clock.now() - chrono::Duration::seconds(90))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    rig.done("c", "operator", &comment("k3", 12));
+    let reads = rig.board(|b| b.reads.clone());
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.contains(&format!("issues/12/comments?since={fresh_expected}"))),
+        "{reads:?}"
+    );
+
+    // An existing record from before skew_s was stored retains the 600 s default on recovery.
+    let mut rig = Rig::new();
+    let writes = write::Writes::new(default, timeout, Some(file.clone()));
+    Arc::get_mut(&mut rig.ingress).unwrap().writes = writes;
+    let t0 = rig.clock.now();
+    let expected = (t0 - chrono::Duration::seconds(600))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    std::fs::write(&file, host(600)).unwrap();
+    rig.board(|b| b.faults.push_back(Fault::Done));
+    let mut asked = rig.begin(rig.message("b", "operator", &comment("k2", 12)));
+    assert!(poll(&mut asked).is_none());
+    drop(asked);
+    let name = format!("doc.forge.write.{}", crate::fact::digest(&"k2"));
+    let doc = rig.ingress.hub.doc_get(&name).await.unwrap().unwrap();
+    let mut legacy = doc.value.clone();
+    legacy.as_object_mut().unwrap().remove("skew_s");
+    rig.ingress
+        .hub
+        .doc_update(&name, legacy, doc.revision)
+        .await
+        .unwrap();
+    std::fs::write(&file, host(90)).unwrap();
+    rig.board(|b| b.reads.clear());
+    let reply = rig.ask("b", "operator", &comment("k2", 12));
+    assert_eq!(reply.state, State::Done);
+    assert_eq!(rig.writes().len(), 1);
+    let reads = rig.board(|b| b.reads.clone());
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.contains(&format!("issues/12/comments?since={expected}"))),
+        "{reads:?}"
+    );
+
+    // Bound at 90, raised to 600 before send, then restored to 90: recovery keeps 600.
+    let mut rig = Rig::new();
+    let writes = write::Writes::new(default, timeout, Some(file.clone()));
+    Arc::get_mut(&mut rig.ingress).unwrap().writes = writes;
+    std::fs::write(&file, host(90)).unwrap();
+    let t0 = rig.clock.now();
+    let expected = (t0 - chrono::Duration::seconds(600))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    rig.board(|b| b.faults.push_back(Fault::Lost));
+    let mut hold = rig.begin(rig.message("h", "operator", &comment("hold", 12)));
+    assert!(poll(&mut hold).is_none());
+    let mut asked = rig.begin(rig.message("d", "operator", &comment("k4", 12)));
+    assert!(poll(&mut asked).is_none());
+    std::fs::write(&file, host(600)).unwrap();
+    drop(hold);
+    rig.board(|b| b.faults.push_back(Fault::Done));
+    assert!(poll(&mut asked).is_none());
+    std::fs::write(&file, host(90)).unwrap();
+    rig.board(|b| b.reads.clear());
+    assert_eq!(rig.end(asked).state, State::Done);
+    assert_eq!(rig.writes().len(), 2);
+    let reads = rig.board(|b| b.reads.clone());
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.contains(&format!("issues/12/comments?since={expected}"))),
+        "{reads:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_settle_clock_starts_at_http_dispatch() {
+    for point in ["put", "wrote"] {
+        let mut rig = Rig::new();
+        let figures = WriteFigures {
+            retry_s: 1,
+            settle_s: 31,
+            ..Default::default()
+        };
+        Arc::get_mut(&mut rig.ingress).unwrap().writes =
+            write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+        rig.board(|b| b.faults.push_back(Fault::Lost));
+        let doc = format!("doc.forge.write.{}", crate::fact::digest(&"k1"));
+        let saving = rig.bus.gate(&format!("{point}:{doc}"));
+        let msg = rig.message("a", "operator", &comment("k1", 12));
+        let mut asked = rig.begin(msg);
+        assert!(poll(&mut asked).is_none(), "{point}: paused at save gate");
+        saving.reached().await;
+        // Pre-dispatch hub save takes 5 s before the HTTP request goes out.
+        rig.clock.advance(chrono::Duration::seconds(5));
+        saving.open();
+        assert!(
+            poll(&mut asked).is_none(),
+            "{point}: expected retry wait after Lost"
+        );
+        assert_eq!(rig.writes().len(), 1, "{point}");
+        // At t0 + 31 s and t0 + 35 s (30 s after dispatch), the write must not be resent.
+        for step in [26, 4] {
+            rig.clock.advance(chrono::Duration::seconds(step));
+            assert!(poll(&mut asked).is_none(), "{point}");
+            assert_eq!(rig.writes().len(), 1, "{point}");
+        }
+        // At t0 + 36 s (31 s after dispatch), settlement has elapsed and the retry succeeds.
+        rig.clock.advance(chrono::Duration::seconds(1));
+        let reply = poll(&mut asked).expect("resent and completed");
+        assert_eq!(reply.state, State::Done, "{point}");
+        assert_eq!(rig.writes().len(), 2, "{point}");
+    }
+
+    // Restart after a delayed wrote gate before dispatched_at is persisted: recovery anchors
+    // settlement rather than resending at t0 + 31 s inside the 30 s HTTP window.
+    let mut rig = Rig::new();
+    let figures = WriteFigures {
+        retry_s: 1,
+        settle_s: 31,
+        ..Default::default()
+    };
+    Arc::get_mut(&mut rig.ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    rig.board(|b| b.faults.push_back(Fault::Lost));
+    let doc = format!("doc.forge.write.{}", crate::fact::digest(&"k1"));
+    let saving = rig.bus.gate(&format!("wrote:{doc}"));
+    let mut asked = rig.begin(rig.message("a", "operator", &comment("k1", 12)));
+    assert!(poll(&mut asked).is_none());
+    saving.reached().await;
+    rig.clock.advance(chrono::Duration::seconds(5));
+    let persist = rig.bus.gate(&format!("put:{doc}"));
+    saving.open();
+    assert!(poll(&mut asked).is_none());
+    persist.reached().await;
+    assert_eq!(rig.writes().len(), 1);
+    drop(asked);
+    let stored = rig.ingress.hub.doc_get(&doc).await.unwrap().unwrap();
+    assert!(stored.value["sent"].get("dispatched_at").is_none());
+
+    rig.restart();
+    Arc::get_mut(&mut rig.ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    // Recover at t0 + 31 s (only 26 s after dispatch at t0 + 5 s): must not resend yet.
+    rig.clock.advance(chrono::Duration::seconds(26));
+    let mut recovered = rig.begin(rig.message("a", "operator", &comment("k1", 12)));
+    assert!(poll(&mut recovered).is_none());
+    assert_eq!(rig.writes().len(), 1);
+    // Still held at t0 + 35 s and t0 + 61 s (30 s after recovery anchor).
+    for step in [4, 26] {
+        rig.clock.advance(chrono::Duration::seconds(step));
+        assert!(poll(&mut recovered).is_none());
+        assert_eq!(rig.writes().len(), 1);
+    }
+    // At t0 + 62 s (31 s after recovery anchor), settlement elapses and retry succeeds.
+    rig.clock.advance(chrono::Duration::seconds(1));
+    let reply = poll(&mut recovered).expect("resent after recovery settle");
+    assert_eq!(reply.state, State::Done);
+    assert_eq!(rig.writes().len(), 2);
 }
 
 /// The service as the program runs it, with the worker that answers.

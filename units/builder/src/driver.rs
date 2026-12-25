@@ -17,9 +17,12 @@ pub mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 pub(crate) mod figures;
+pub mod known;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
-mod peaks;
+pub(crate) mod peaks;
+#[cfg(test)]
+mod reserve;
 mod schedule;
 mod step;
 use step::StepContext;
@@ -78,10 +81,14 @@ pub struct Options {
     pub sdk_authority: SdkAuthority,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
+    /// The builds whose measured peaks count for the steps of this one ([`peaks::scope`]).
+    pub measured_as: String,
     /// Only these steps.
     pub only: Option<Vec<String>>,
     /// The plan that the lane made, by step name. A step without a row runs.
     pub plan: Option<BTreeMap<String, selection::StepPlan>>,
+    /// The main whose own faults the built-in checks do not hold against the change.
+    pub main: Option<std::sync::Arc<known::Main>>,
     /// Keep an explicit omission visible in the plan and in the receipt.
     pub without: Option<String>,
     pub left_out: BTreeSet<String>,
@@ -229,7 +236,8 @@ pub struct Driven {
 }
 
 /// The commit that the kit compiles into a program (`BUILD_COMMIT`). The lane sets it
-/// for an artifact, and no recipe can.
+/// for an artifact, drops it from a recipe's `env` and refuses a script that names it.
+/// `pack` looks for the commit in the program of a service.
 pub const STAMP_ENV: &str = "HGL_AI_BUILD_COMMIT";
 
 /// The variables every step sees: `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR`,
@@ -410,10 +418,8 @@ fn local_repo_root(git: &impl Fn(&str, &[&str]) -> Option<String>, path: &str) -
 }
 
 /// Whether an origin URL names a local path rather than a remote.
+/// A line feed belongs to a local path, as any other byte of it does.
 pub fn is_local_origin(url: &str) -> bool {
-    if url.lines().count() != 1 {
-        return false;
-    }
     if url.starts_with("file://") {
         return true;
     }
@@ -441,9 +447,6 @@ fn scp_like(url: &str) -> bool {
 /// The path of a local-path origin URL, resolved against the checkout's directory.
 /// Remote URLs, including scp-like `host:path`, are not local paths.
 fn local_origin_path(url: &str, cwd: &str) -> Option<String> {
-    if url.lines().count() != 1 {
-        return None;
-    }
     if let Some(rest) = url.strip_prefix("file://") {
         let path = if rest.starts_with('/') {
             rest.to_owned()
@@ -904,6 +907,15 @@ fn drive_at_width<const WIDTH: usize>(
             opts,
             mirrors.get("HGL_AI_GIT_COMPILER").map(String::as_str),
             cancel,
+            // No step runs yet, so this reaches the build's record and no event.
+            &mut |wait| {
+                if let Some(wait) = &wait {
+                    tracing::info!(build = %s.id, "{}", crate::render::waiting(wait));
+                }
+                s.admission = wait;
+                s.wall_ms = started.elapsed().as_millis() as u64;
+                progress(&s);
+            },
         ) {
             Ok(selected) => selected_sdk = selected,
             Err(_) if cancel.is_cancelled() => {}
@@ -916,18 +928,10 @@ fn drive_at_width<const WIDTH: usize>(
         }
     }
     // A stop must reach the scheduler, which records the unfinished steps for requeue.
-    let mut workspace = ws.clone();
-    if let Some(unit) = recipe.unit.as_deref()
-        && unit != crate::unit::REPOSITORY
-    {
-        workspace.src = format!(
-            "{}/{}",
-            ws.src,
-            crate::unit::dir(crate::unit::package(unit))
-        );
-    }
+    let unit = recipe.unit.as_deref().unwrap_or(crate::unit::REPOSITORY);
+    let dir = crate::unit::dir(crate::unit::package(unit));
     if runs_a_step && !cancel.is_cancelled() {
-        match exec.fetch_dependencies(&workspace, opts.cargo.as_ref(), &sources, log_dir, cancel) {
+        match exec.fetch_dependencies(ws, &dir, opts.cargo.as_ref(), &sources, log_dir, cancel) {
             Ok(staged) => build_env.extend(staged),
             Err(_) if cancel.is_cancelled() => {}
             Err(why) => {
@@ -961,7 +965,7 @@ fn drive_at_width<const WIDTH: usize>(
         && meta.builder_job
         && (opts.gate || opts.gate_rerun)
         && let Some(why) =
-            exec.gate_preflight(&workspace, &log_dir.join("cargo-preflight.log"), cancel)
+            exec.gate_preflight(ws, &dir, &log_dir.join("cargo-preflight.log"), cancel)
     {
         return Driven {
             summary: not_run(s, why),
@@ -1446,6 +1450,35 @@ mod tests {
                 Some("https://forge.example.test/owner/hgl_core.git"),
             );
         assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl_core"));
+    }
+
+    /// hgl-ai#2266: any number of line feeds, in a path and in a `file://` URL.
+    #[test]
+    fn line_feeds_in_a_local_origin_path_are_preserved() {
+        for origin in [
+            "/work/core\n checkout\n\n\n",
+            "file:///work/core\n checkout\n\n\n",
+            "../core\n checkout\n\n\n",
+        ] {
+            let git = FakeGit::default()
+                .worktree("/work/review", Some(origin))
+                .worktree(
+                    "/work/core\n checkout\n\n",
+                    Some("https://forge.example.test/owner/hgl_core.git\n"),
+                )
+                .worktree(
+                    "/work/review/../core\n checkout\n\n",
+                    Some("https://forge.example.test/owner/hgl_core.git\n"),
+                );
+            assert_eq!(
+                git.resolve("/work/review").as_deref(),
+                Some("hgl_core"),
+                "{origin:?}"
+            );
+        }
+        assert!(!is_local_origin(""));
+        assert!(!is_local_origin("https://forge.example.test/a\nb/demo"));
+        assert_eq!(repo_from_url("https://forge.example.test/a\nb/demo"), None);
     }
 
     /// hgl-ai#2219: a backslash is part of a Unix filename, not a path separator.

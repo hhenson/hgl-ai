@@ -225,8 +225,53 @@ fn a_symlink_before_a_parent_component_disables_the_one_of_exception() {
     });
 }
 
+/// The base has no link: the change redirects the file that the caller refers to.
+#[cfg(unix)]
+#[test]
+fn a_changed_alias_cannot_hide_an_old_field_from_one_of() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let alias = "contracts/demo/alias";
+    let write_caller = |repo: &Fixture, caller: &str| {
+        repo.write(caller, r#"{"$ref":"alias","required":["b"]}"#);
+        repo.write(alias, r#"{"type":"object","properties":{"a":{}}}"#);
+    };
+    check_one_of(write_caller, |repo| {
+        repo.write(alias, r#"{"$ref":"target.v1.schema.json"}"#);
+    });
+    check_one_of(write_caller, |repo| {
+        let alias = repo.root().join(alias);
+        fs::remove_file(&alias).unwrap();
+        symlink("target.v1.schema.json", alias).unwrap();
+    });
+    // A directory on the way that becomes a link: the file at the plain path stays.
+    check_one_of(
+        |repo, caller| {
+            repo.write(caller, r#"{"$ref":"alias/../entry","required":["b"]}"#);
+            repo.write("contracts/demo/alias/keep", "");
+            repo.write("contracts/demo/entry", "{}");
+            repo.write("contracts/demo/sub/dir/keep", "");
+            repo.write(
+                "contracts/demo/sub/entry",
+                r#"{"$ref":"../target.v1.schema.json"}"#,
+            );
+        },
+        |repo| {
+            let alias = repo.root().join(alias);
+            fs::remove_dir_all(&alias).unwrap();
+            symlink("sub/dir", alias).unwrap();
+        },
+    );
+}
+
 #[cfg(unix)]
 fn check_one_of_with_link(write_caller: impl FnOnce(&Fixture, &str)) {
+    check_one_of(write_caller, |_| {});
+}
+
+/// `redirect` is a part of the change, before the target grows.
+#[cfg(unix)]
+fn check_one_of(write_caller: impl FnOnce(&Fixture, &str), redirect: impl FnOnce(&Fixture)) {
     use hgl_ai_kit::testing::schema::Schemas;
     use serde_json::json;
 
@@ -251,6 +296,7 @@ fn check_one_of_with_link(write_caller: impl FnOnce(&Fixture, &str)) {
     assert_eq!(validate_old_value(), Vec::<String>::new());
 
     repo.git(&["checkout", "-q", "-b", "change"]);
+    redirect(&repo);
     repo.write(
         "contracts/demo/target.v1.examples/ok/two.json",
         r#"{"b":"y"}"#,
@@ -289,4 +335,41 @@ fn leading_checks_group_matches_direct_for_contracts() {
         3,
         &["field-removed", &format!("{ID}.schema.json")],
     );
+}
+
+#[test]
+fn level_rule_checks_malformed_removed_and_new_state_schemas() {
+    let repo = Fixture::new();
+    repo.init();
+    let prefix = r#"{"description":"State. Level: the task's.","#;
+    let with_level = schema("").replacen('{', prefix, 1);
+    repo.write(&format!("{ID}.schema.json"), &with_level);
+    repo.write(&format!("{ID}.examples/ok/one.json"), r#"{"id":"a"}"#);
+    repo.write(&format!("{ID}.examples/bad/one.json"), "{}");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+
+    // Malformed Level: is refused with or without --base.
+    repo.write(
+        &format!("{ID}.schema.json"),
+        &with_level.replace("the task's", "unknown"),
+    );
+    repo.stage();
+    assert_output(repo.check("contracts", &[]), 3, &["level"]);
+    run(&repo, 3, &["level"]);
+
+    // Dropping an existing Level: against --base is refused.
+    repo.write(&format!("{ID}.schema.json"), &schema(""));
+    run(&repo, 3, &["level"]);
+
+    // Restoring a valid Level: passes, and a new state contract without Level: is refused.
+    repo.write(&format!("{ID}.schema.json"), &with_level);
+    let doc = "contracts/demo/doc.demo.task.v1";
+    repo.write(&format!("{doc}.schema.json"), &schema(""));
+    repo.write(&format!("{doc}.examples/ok/one.json"), r#"{"id":"a"}"#);
+    repo.write(&format!("{doc}.examples/bad/one.json"), "{}");
+    run(&repo, 3, &["level", &format!("{doc}.schema.json")]);
+
+    repo.write(&format!("{doc}.schema.json"), &with_level);
+    run(&repo, 0, &["contracts: pass"]);
 }

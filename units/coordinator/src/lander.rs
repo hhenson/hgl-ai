@@ -1,4 +1,5 @@
-//! The other answers to a land ask: where it stands, and an operator's drop.
+//! The other answers to a land ask: where it stands, and an operator's drop or
+//! set-aside.
 //! `refusal.rs` reads a refusal. Read typed fields only: a line of text never
 //! decides a step.
 use crate::events::commit;
@@ -32,6 +33,10 @@ pub(crate) enum What {
     /// The operator took the ask out of the queue: the entry's issue, or its
     /// PR where that is its own task. `None` if the record does not say.
     Dropped(Option<u64>),
+    /// The operator set aside an attempt that had missed before. Its ask left
+    /// the queue with it, unless a refusal ends that ask. The task is as in
+    /// `Dropped`.
+    SetAside(Option<u64>),
 }
 
 /// What the lander says of the review.
@@ -111,6 +116,25 @@ fn target(v: &Value) -> Result<(String, u64, Option<String>)> {
     ))
 }
 
+/// What a set-aside attempt means for its ask (#4324). `None` if no ask is
+/// gone unlanded by it: the lander states a landing itself.
+fn set_aside(b: &Value, task: Option<u64>) -> Result<Option<What>> {
+    // The attempt of an override has no entry. An entry's revision rises when
+    // its attempt begins, so 1 is the override's own.
+    let ask = &b["before"];
+    if ask["under_way"] == true && ask["revision"] == 1 {
+        return Ok(None);
+    }
+    let after = &b["after"];
+    Ok(match (after["outcome"].as_str(), after["state"].as_str()) {
+        (Some("landed"), _) | (None, Some("Finished")) => None,
+        // The operator's word on an attempt that was not over.
+        (Some("missed"), _) => Some(What::Dropped(task)),
+        (None, Some("Missed")) => Some(What::SetAside(task)),
+        _ => anyhow::bail!("unreadable set-aside"),
+    })
+}
+
 /// `None`: a valid message that says nothing about a land ask.
 pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
     let b = &m.body;
@@ -139,7 +163,8 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
                 m.env.sender == "lander" && crate::schema::accepts("override-record.v1", b),
                 "invalid override record"
             );
-            if b["way"] != "drop" || b["outcome"] != "done" {
+            let aside = b["way"] == "set-aside";
+            if !(aside || b["way"] == "drop") || b["outcome"] != "done" {
                 return Ok(None);
             }
             let item = &b["item"];
@@ -151,7 +176,15 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
             // The lander leaves the task out where the PR is its own.
             let entry = b["before"].as_object();
             let task = entry.map(|e| e.get("issue").and_then(Value::as_u64).unwrap_or(t.1));
-            (t, text(&item["id"]), What::Dropped(task))
+            let what = if aside {
+                set_aside(b, task)?
+            } else {
+                Some(What::Dropped(task))
+            };
+            let Some(what) = what else {
+                return Ok(None);
+            };
+            (t, text(&item["id"]), what)
         }
         _ => anyhow::bail!("unsupported event"),
     };
@@ -247,6 +280,38 @@ mod tests {
         drop["body"]["outcome"] = json!("refused");
         drop["body"]["refusal"] = json!("entry changed");
         assert_eq!(answer(&drop).unwrap(), None);
+    }
+
+    #[test]
+    fn a_set_aside_says_what_became_of_its_ask() {
+        let mut m = example("common/override-record.v1.examples/ok/rewrite-done.json");
+        m["env"]["kind"] = json!("evt.lander.override");
+        m["env"]["sender"] = json!("lander");
+        m["body"]["way"] = json!("set-aside");
+        m["body"]["item"] = json!({"repo":"demo","pr":34,"head":"a".repeat(40),"at":2,
+            "id":"ask-1","attempt":"n-1","was":"r-1","receiver":"r-2"});
+        m["body"]["before"] = json!({"issue":12,"revision":2,"under_way":true});
+        for (state, outcome, what) in [
+            ("Dispatched", json!("landed"), None),
+            ("Landed", json!("landed"), None),
+            ("Finished", Value::Null, None),
+            ("Dispatched", json!("missed"), Some(What::Dropped(Some(12)))),
+            ("Missed", Value::Null, Some(What::SetAside(Some(12)))),
+        ] {
+            m["body"]["after"] = json!({"attempt":"n-1","state":state,"outcome":outcome});
+            let a = answer(&m).unwrap();
+            assert_eq!(a.map(|a| a.what), what, "{state} {outcome}");
+        }
+        // The attempt of an override had no ask in the queue.
+        m["body"]["before"]["revision"] = json!(1);
+        assert_eq!(answer(&m).unwrap(), None);
+        m["body"]["before"]["revision"] = json!(2);
+        m["body"]["after"] = json!({"state":"Dispatched"});
+        assert!(answer(&m).is_err());
+        m["body"].as_object_mut().unwrap().remove("after");
+        m["body"]["outcome"] = json!("refused");
+        m["body"]["refusal"] = json!("the last attempt is not the one that was named");
+        assert_eq!(answer(&m).unwrap(), None);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! v2 Check, Level, line and any_fail moved to the kit. Unit-specific
 //! checks come from health.v1, never from another unit's private state.
 use crate::{
-    client::{Host, Limits, Policy, Role, Settings, digest, mac},
+    client::{Host, Limits, Policy, Role, Settings, build_home, digest, mac},
     components::{self, Local, Units},
     hub, plan, requests,
     sys::{Cmd, System},
@@ -65,8 +65,18 @@ pub fn landing(p: &Policy, home: &Path) -> Result<()> {
     policy(&text, &root)
 }
 
-/// The services that read the landing policy, in the order in which they start.
-pub const POLICY_READERS: [&str; 2] = ["lander", "coordinator"];
+/// The services that read the landing policy, in the order in which they start. None of them
+/// runs while it changes. The forge adaptor comes last: what it writes by a new line, or
+/// settles without a write, cannot be taken back if the others do not start.
+pub const POLICY_READERS: [&str; 3] = ["lander", "coordinator", "forge"];
+
+/// The setting of `reader` that names the landing policy.
+pub fn policy_key(reader: &str) -> &'static str {
+    match reader {
+        "forge" => "landing_settings",
+        _ => "landing",
+    }
+}
 
 const POLICY_SCHEMA: &str = "lander/file.lander.landing.v1.schema.json";
 
@@ -137,37 +147,72 @@ fn revoked_cutoffs(table: &toml::Table) -> Result<()> {
 fn shared_policy(host: &Host, s: &Settings) -> Result<()> {
     let policy = s.landing.as_ref().context("missing policy")?;
     landing(policy, &host.home)?;
-    for role in POLICY_READERS {
-        ensure!(s.program.contains_key(role), "policy reader not installed");
+    let staged = |role: &&str| s.program.contains_key(*role);
+    // One does not judge without the other. The adaptor can be staged alone.
+    let judges = ["lander", "coordinator"];
+    if judges.iter().any(staged) {
+        for role in judges {
+            ensure!(staged(&role), "{role} is not staged");
+        }
     }
     readers_agree(host, s, policy)
 }
 
-/// Each staged reader has the path of `policy`.
+/// Doctor's row of the landing policy, where a reader of it is staged.
+pub fn policy_row(host: &Host, s: &Settings) -> Option<Check> {
+    let staged = |role: &&str| s.program.contains_key(*role);
+    if !POLICY_READERS.iter().any(staged) {
+        return None;
+    }
+    Some(match shared_policy(host, s) {
+        Ok(()) => Check::ok("landing", "protected policy matches reviewed digest"),
+        Err(e) => Check::fail(
+            "landing",
+            format!("missing, unsupported or divergent policy readers: {e:#}"),
+            "stage a reader that differs again with replace = true. For a missing or changed \
+             policy the owner installs a fresh protected v3 policy",
+        ),
+    })
+}
+
+/// Each staged reader has the path of `policy`. The error names the one that has not.
 pub fn readers_agree(host: &Host, s: &Settings, policy: &Policy) -> Result<()> {
     for role in POLICY_READERS {
         if !s.program.contains_key(role) {
             continue;
         }
-        let text = host
-            .managed
-            .read(&host.base.join(format!("services/{role}.toml")))?
-            .context("missing service file")?;
-        reader_policy(&text, role, policy).with_context(|| role.to_owned())?;
+        let file = host.base.join(format!("services/{role}.toml"));
+        let agrees = || -> Result<()> {
+            let text = host.managed.read(&file)?;
+            reader_policy(&text.context("missing service file")?, role, policy)
+        };
+        agrees().with_context(|| role.to_owned())?;
     }
     Ok(())
+}
+
+/// The settings of the forge adaptor that is staged here.
+pub fn adaptor(host: &Host) -> Result<toml::Table> {
+    let file = host.managed.read(&host.base.join("services/forge.toml"))?;
+    let mut file: toml::Table = toml::from_str(&file.context("missing service file")?)
+        .map_err(|_| anyhow::anyhow!("invalid service file"))?;
+    match file.remove("forge") {
+        Some(toml::Value::Table(cfg)) => Ok(cfg),
+        _ => anyhow::bail!("invalid service file"),
+    }
+}
+
+/// `main_branch` of the adaptor's settings, or its default.
+pub fn main_branch(cfg: &toml::Table) -> &str {
+    let name = cfg.get("main_branch").and_then(|v| v.as_str());
+    name.filter(|name| !name.is_empty()).unwrap_or("main")
 }
 
 /// Whether the forge adaptor's user may merge into main of a repository that it
 /// watches: the rule there has no merge whitelist, or names it (#3689).
 fn main_rules(sys: &dyn System, host: &Host, limits: &Limits) -> Vec<Check> {
     let read = || -> Result<(toml::Table, String)> {
-        let file = host.managed.read(&host.base.join("services/forge.toml"))?;
-        let mut file: toml::Table = toml::from_str(&file.context("missing service file")?)
-            .map_err(|_| anyhow::anyhow!("invalid service file"))?;
-        let Some(toml::Value::Table(cfg)) = file.remove("forge") else {
-            anyhow::bail!("invalid service file");
-        };
+        let cfg = adaptor(host)?;
         let path = cfg.get("token_file").and_then(|v| v.as_str());
         let path = path.context("no token_file")?;
         let path = match path.strip_prefix("~/") {
@@ -201,10 +246,7 @@ fn merge_rows(
     limits: crate::limits::Limits,
 ) -> Vec<Check> {
     let word = |key: &str| cfg.get(key).and_then(|v| v.as_str()).unwrap_or_default();
-    let main = match word("main_branch") {
-        "" => "main",
-        main => main,
-    };
+    let main = main_branch(cfg);
     let repositories = cfg.get("repositories").and_then(|v| v.as_array());
     let mut out = vec![];
     for repo in repositories
@@ -234,10 +276,12 @@ fn merge_rows(
 }
 
 fn reader_policy(text: &str, role: &str, policy: &Policy) -> Result<()> {
-    let cfg: toml::Table = toml::from_str(text)?;
+    // The parser's own error quotes the file.
+    let cfg: toml::Table =
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid service file"))?;
     ensure!(
         cfg.get(role)
-            .and_then(|u| u.get("landing"))
+            .and_then(|u| u.get(policy_key(role)))
             .and_then(|p| p.as_str())
             == policy.path.to_str(),
         "divergent policy"
@@ -612,14 +656,17 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         ));
     }
     if host.role == Role::Hub {
-        let units = components::read(host, hub::APPLICATIONS);
         let apart = components::apart(host);
+        let units = components::read(host, &components::known(&apart));
         checks.extend(components::rows(&s, &units, &apart));
         checks.extend(
             apart
                 .iter()
                 .map(|app| crate::console::closed(&system, app, &s.user)),
         );
+        if let Some(command) = s.staged_command(host, crate::release::NAME) {
+            checks.push(crate::release::command(&system, &apart, &command));
+        }
         match hub_checks(host, &s, &units).await {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {
@@ -629,6 +676,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         }
     } else {
         if host.role == Role::Build {
+            checks.extend(build_home::rows(&system, host, &s));
             checks.extend(mac::rows(&system, host, &s));
         }
         checks.push(Check::warn(
@@ -637,17 +685,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             "run service health there",
         ));
     }
-    if s.program.contains_key("lander") || s.program.contains_key("coordinator") {
-        checks.push(if shared_policy(host, &s).is_ok() {
-            Check::ok("landing", "protected policy matches reviewed digest")
-        } else {
-            Check::fail(
-                "landing",
-                "missing, unsupported or divergent policy readers",
-                "owner installs a fresh protected v3 policy",
-            )
-        });
-    }
+    checks.extend(policy_row(host, &s));
     if s.program.contains_key("deploy")
         || s.program.contains_key("deploy-agent")
         || host.has_archive(&s)
@@ -901,6 +939,16 @@ mod tests {
         assert!(reader_policy(cfg, "lander", &pin).is_ok());
         assert!(reader_policy(cfg, "coordinator", &pin).is_err());
         assert!(reader_policy("[install.landing]\npath='/policy/a'", "lander", &pin).is_err());
+        // The forge adaptor has another word for it.
+        for (cfg, agrees) in [
+            ("landing_settings='/policy/a'", true),
+            ("landing_settings='/policy/b'", false),
+            ("landing='/policy/a'", false),
+            ("", false),
+        ] {
+            let read = reader_policy(&format!("[forge]\n{cfg}\n"), "forge", &pin);
+            assert_eq!(read.is_ok(), agrees, "{cfg}");
+        }
     }
     const POLICY: &str =
         "[github.gate.hgl-ai]\nreview_receipt = true\n[landing]\noverriders = [\"operator\"]\n";

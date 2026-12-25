@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000044",
+    "kind": "req.builder.override",
+    "v": 3,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.44"
+  },
+  "body": {"way": "end", "item": "20261218-170511-b07e42", "reason": "the item is an object"}
+}

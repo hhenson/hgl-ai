@@ -1,0 +1,27 @@
+{
+  "repos": [
+    "hgl-ai"
+  ],
+  "schedules": {
+    "triage": {
+      "name": "triage",
+      "spec": {
+        "schedule": {
+          "cron": {
+            "expr": "0 6 * * *",
+            "tz": "UTC"
+          }
+        },
+        "not_after": 3600,
+        "grace": 600
+      },
+      "by": "operator",
+      "at": "20261224T120000Z"
+    }
+  },
+  "triage": {
+    "repos": [
+      "hgl-ai"
+    ]
+  }
+}

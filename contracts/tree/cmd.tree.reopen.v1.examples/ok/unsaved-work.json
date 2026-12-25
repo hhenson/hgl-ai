@@ -1,0 +1,13 @@
+{
+  "args": [
+    "host-a=demo=12",
+    "--reason",
+    "hgl-ai#4308 was opened again",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "unsaved work in work/salvage/demo-12.patch: push it to the task's branch, then move the file away",
+    "code": "not-on-forge"
+  }
+}

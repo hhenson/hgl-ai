@@ -221,6 +221,8 @@ struct OfflineFetch {
     fetched: std::sync::atomic::AtomicUsize,
     fetch: Fetch,
     asked: std::sync::Mutex<Vec<String>>,
+    /// The checkout and the unit's directory that the fetch and the preflight had.
+    places: std::sync::Mutex<Vec<(String, String)>>,
     /// The URL its checkout's `origin` answers, or `None` as a plain directory does.
     origin_url: Option<String>,
 }
@@ -242,6 +244,7 @@ impl OfflineFetch {
             fetched: Default::default(),
             fetch,
             asked: Default::default(),
+            places: Default::default(),
             origin_url: None,
         }
     }
@@ -298,12 +301,15 @@ impl Executor for OfflineFetch {
     }
     fn fetch_dependencies(
         &self,
-        _: &crate::exec::Workspace,
+        ws: &crate::exec::Workspace,
+        dir: &str,
         _: Option<&crate::exec::CargoPaths>,
         sources: &[crate::recipe::Source],
         _: &Path,
         _: &crate::exec::Cancel,
     ) -> Result<Vec<(String, String)>, String> {
+        let place = (ws.src.clone(), dir.to_owned());
+        self.places.lock().unwrap().push(place);
         self.fetched
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.asked
@@ -333,10 +339,13 @@ impl Executor for OfflineFetch {
     }
     fn gate_preflight(
         &self,
-        _: &crate::exec::Workspace,
+        ws: &crate::exec::Workspace,
+        dir: &str,
         _: &Path,
         _: &crate::exec::Cancel,
     ) -> Option<String> {
+        let place = (ws.src.clone(), dir.to_owned());
+        self.places.lock().unwrap().push(place);
         matches!(self.fetch, Fetch::CacheMiss).then(|| crate::store::CARGO_CACHE_MISS.into())
     }
     fn prepare_step_dirs(
@@ -450,7 +459,7 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
 
 /// hgl-ai#1073 (r16 on #1118): a full gate build chooses no step by path, and still runs
 /// the gate preflight. A builder cache the steps would miss offline is not run, never a
-/// failure, and no step runs.
+/// failure, and no step runs. Both see the whole checkout of the unit (hgl-ai#4609).
 #[test]
 fn a_full_gate_build_runs_the_gate_preflight() {
     use crate::build::BuildStatus;
@@ -470,7 +479,7 @@ fn a_full_gate_build_runs_the_gate_preflight() {
         slot: false,
     };
     let recipe = crate::Recipe::parse(
-        "repo = \"demo\"\n[[step]]\nname = \"it\"\nrun = 'cargo test --locked'\npaths = [\"other/**\"]\nmemcap_gb = 1\n",
+        "repo = \"demo\"\nunit = \"demo\"\n[[step]]\nname = \"it\"\nrun = 'cargo test --locked'\npaths = [\"other/**\"]\nmemcap_gb = 1\n",
     )
     .unwrap();
     let meta = Meta {
@@ -498,6 +507,8 @@ fn a_full_gate_build_runs_the_gate_preflight() {
         Some(crate::store::CARGO_CACHE_MISS)
     );
     assert!(d.summary.steps.is_empty());
+    let place = (ws.src.clone(), "units/demo".to_owned());
+    assert_eq!(*ex.places.lock().unwrap(), [place.clone(), place]);
 }
 
 /// hgl-ai#887: a local run selects a recipe by repository, but its checkout is the
@@ -521,6 +532,7 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
         // If the diagnosis is missing, the fetch passes and the step runs (and fails).
         fetch: Fetch::NoSources,
         asked: Default::default(),
+        places: Default::default(),
         origin_url: Some("https://forge.example.test/owner/hgl_core.git".into()),
     };
     let ws = Workspace {
@@ -782,6 +794,25 @@ fn a_local_origin_file_url_decodes_escapes_and_accepts_localhost() {
     checkout_with_origin(&review, &format!("file://localhost{encoded}"));
     let s = local_recipe_summary(root, &review, "hgl-ai");
     assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+}
+
+/// hgl-ai#2266: a clone of a directory whose name ends in two line feeds.
+#[test]
+#[cfg(feature = "integration")]
+fn a_local_origin_that_ends_in_line_feeds_keeps_its_identity() {
+    use crate::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("source\n\n");
+    checkout_with_origin(&source, "https://forge.example.test/owner/hgl_core.git");
+    let review = root.join("review");
+    checkout_with_origin(&review, source.to_str().unwrap());
+    let wrong = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(wrong.status, BuildStatus::NotRun, "{:?}", wrong.reason);
+    assert!(wrong.reason.unwrap_or_default().contains("hgl_core"));
+    assert!(wrong.steps.is_empty(), "{:?}", wrong.steps);
+    let right = local_recipe_summary(root, &review, "hgl_core");
+    assert_eq!(right.status, BuildStatus::Pass, "{:?}", right.reason);
 }
 
 /// Git keeps a literal percent and still decodes an immediately following escape.
@@ -1123,6 +1154,7 @@ fn a_step_reads_the_sources_it_needs_from_the_fetch() {
             fetched: Default::default(),
             fetch,
             asked: Default::default(),
+            places: Default::default(),
             origin_url: None,
         };
         let ws = Workspace {
@@ -1180,6 +1212,44 @@ struct Never;
 impl crate::exec::Again for Never {
     fn again(&mut self, _: &crate::exec::Cancel) -> bool {
         false
+    }
+}
+
+/// The declared artifacts of a step share its limit. Each packed file has it alone.
+#[test]
+fn a_packed_file_leaves_the_limit_of_the_next_one_whole() {
+    use crate::exec::{Cancel, Spent, Tries, Workspace};
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let dir = |name: &str| root.join("work").join(name).display().to_string();
+    let ws = Workspace {
+        src: dir("src"),
+        build: dir("build"),
+        tmp: dir("tmp"),
+        job: Some(root.join("work").display().to_string()),
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    std::fs::create_dir_all(&ws.src).unwrap();
+    for (name, size) in [("a", 600), ("b", 600), ("c", 1001)] {
+        std::fs::write(std::path::Path::new(&ws.src).join(name), vec![0; size]).unwrap();
+    }
+    let ex = Local::new(root.join("builder"), Default::default(), Git::default());
+    for (mut spent, names) in [(Spent::each(), &["a", "b"][..]), (Spent::default(), &["a"])] {
+        let dest = root.join(names.concat());
+        let target = crate::exec::ArtifactTarget {
+            dir: &dest,
+            kept: &[],
+            spent: &mut spent,
+            seen: &mut Default::default(),
+            limit: 1000,
+            again: &mut Tries::new(Default::default()),
+        };
+        let all = ["a", "b", "c"].map(String::from);
+        let got = ex.collect(&ws, ".", &all, &[], target, &Cancel::default());
+        let kept: Vec<_> = names.iter().map(|name| dest.join(name)).collect();
+        assert_eq!(got.files, kept, "{got:?}");
     }
 }
 
@@ -1362,7 +1432,10 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
         slot: false,
     };
     let collect = |dest: &str, limit: u64, files: usize| {
-        let mut spent = crate::exec::Spent { files, bytes: 0 };
+        let mut spent = crate::exec::Spent {
+            files,
+            ..Default::default()
+        };
         let target = crate::exec::ArtifactTarget {
             dir: &root.path().join(dest),
             kept: &[],

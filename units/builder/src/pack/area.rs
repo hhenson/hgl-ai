@@ -1,0 +1,160 @@
+//! The pack of `kit` and of `contracts` (hgl-ai#2689): the kit's test programs, what they
+//! read, and the `tests.toml` of the reviewed plan (kit/README.md, "Tests from a pack").
+use crate::{Recipe, build::Platform};
+use anyhow::{Result, ensure};
+use std::collections::BTreeSet;
+
+/// What the programs read, at its path in the repository. They refuse a pack in which a
+/// file of it is missing, changed or extra.
+pub(super) const DATA: [&str; 3] = [
+    "contracts",
+    "kit/tests/fixtures",
+    "kit/tests/sample_unit/unit.toml",
+];
+
+/// Refuse a tree that lacks some of [`DATA`], or that has a link there: a link could lead
+/// out of what is packed.
+pub(super) fn check_data(list: &str) -> Result<()> {
+    let entries: Vec<_> = list.lines().filter_map(|l| l.split_once('\t')).collect();
+    for data in DATA {
+        let below = |path: &str| {
+            path.strip_prefix(data)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        ensure!(
+            entries.iter().any(|(_, path)| below(path)),
+            "the tree has no {data}, which the tests read"
+        );
+    }
+    for (info, path) in entries {
+        ensure!(
+            info.starts_with("100"),
+            "{path} is a link or a submodule, and the tests read it"
+        );
+    }
+    Ok(())
+}
+
+/// The path in the pack that `word` of a step's command leads to from `cwd`.
+fn in_pack(cwd: &str, word: &str) -> String {
+    let mut parts = Vec::new();
+    for part in cwd.split('/').chain(word.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// Hold the packed programs to the reviewed `tests.toml`: it runs each one, and each one
+/// that it runs is there. So no suite is left out unsaid.
+pub(super) fn check_suites(
+    tests: &str,
+    (platform, arch): (Platform, &str),
+    packed: &BTreeSet<String>,
+) -> Result<()> {
+    let recipe = Recipe::parse(tests)?;
+    let run: BTreeSet<String> = recipe
+        .steps
+        .iter()
+        .filter(|s| s.applies(platform) && s.on_arch(Some(arch)))
+        .flat_map(|s| {
+            let run = s.run_for(platform).unwrap_or_default();
+            run.split(|c: char| !(c.is_ascii_alphanumeric() || "_-./".contains(c)))
+                .map(|word| in_pack(&s.cwd, word))
+        })
+        .filter(|path| path.starts_with("tests/"))
+        .collect();
+    let made: BTreeSet<String> = packed
+        .iter()
+        .filter_map(|name| name.strip_prefix("artifacts/pack/"))
+        .filter(|name| name.starts_with("tests/") || name.starts_with("variants/"))
+        .map(str::to_owned)
+        .collect();
+    ensure!(!run.is_empty(), "the reviewed tests.toml runs no program");
+    if let Some(missing) = run.difference(&made).next() {
+        anyhow::bail!("the reviewed tests.toml runs {missing}, which the build did not make");
+    }
+    if let Some(more) = made.difference(&run).next() {
+        anyhow::bail!(
+            "no step of the reviewed tests.toml runs {more}: land its step in \
+             units/builder/plans first"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(paths: &[(&str, &str)]) -> String {
+        let row = |(mode, path): &(&str, &str)| format!("{mode} blob a\t{path}\n");
+        paths.iter().map(row).collect()
+    }
+
+    #[test]
+    fn a_tree_without_all_the_data_or_with_a_link_in_it_is_refused() {
+        let whole = [
+            ("100644", "contracts/demo/a.json"),
+            ("100644", "kit/tests/fixtures/b.json"),
+            ("100644", "kit/tests/sample_unit/unit.toml"),
+        ];
+        check_data(&tree(&whole)).unwrap();
+        for (i, data) in DATA.iter().enumerate() {
+            let mut less = whole.to_vec();
+            less.remove(i);
+            // One of a similar name does not stand in for it.
+            let similar = format!("{data}-old/a.json");
+            less.push(("100644", &similar));
+            let why = check_data(&tree(&less)).unwrap_err().to_string();
+            assert_eq!(why, format!("the tree has no {data}, which the tests read"));
+        }
+        for mode in ["120000", "160000"] {
+            let mut linked = whole.to_vec();
+            linked.push((mode, "contracts/demo/link.json"));
+            let why = check_data(&tree(&linked)).unwrap_err().to_string();
+            assert!(why.starts_with("contracts/demo/link.json is a link"));
+        }
+    }
+
+    #[test]
+    fn the_programs_are_those_that_the_reviewed_tests_run() {
+        let check = |steps: &[(&str, &str)], made: &[&str]| {
+            let steps = steps.iter().enumerate();
+            let steps = steps
+                .map(|(i, (run, more))| format!("[[step]]\nname='s{i}'\nrun='{run}'\n{more}\n"));
+            let text = steps.fold("repo='hgl-ai'\nunit='kit'\n".to_owned(), |t, s| t + &s);
+            let made = made.iter().map(|m| format!("artifacts/pack/{m}")).collect();
+            check_suites(&text, (Platform::Linux, "x86_64"), &made).map_err(|e| e.to_string())
+        };
+        let two = [("tests/a", ""), ("X=1 ./tests/b --skip c", "")];
+        check(&two, &["tests/a", "tests/b", "bin/tool"]).unwrap();
+        for (made, name) in [
+            (&["tests/a"][..], "tests/b"),
+            (&[], "tests/a"),
+            (&["tests/a", "tests/b", "tests/c"], "tests/c"),
+            // Two targets of one name, and a second build of one.
+            (&["tests/a", "tests/a.lib", "tests/b"], "tests/a.lib"),
+            (
+                &["tests/a", "tests/b", "variants/1/tests/a.test"],
+                "variants/1/tests/a.test",
+            ),
+        ] {
+            let why = check(&two, made).unwrap_err();
+            assert!(why.contains(&format!("runs {name}")), "{why}");
+        }
+        let inside = [("tests/a", ""), ("./b", "cwd='tests'")];
+        check(&inside, &["tests/a", "tests/b"]).unwrap();
+        assert!(check(&[("tests/a", "cwd='kit'")], &["tests/a"]).is_err());
+        // A step of another platform runs nothing here.
+        let other = [("tests/a", ""), ("tests/b", "platforms=['macos']")];
+        assert!(check(&other, &["tests/a", "tests/b"]).is_err());
+        check(&other, &["tests/a"]).unwrap();
+        assert!(check(&[("true", "")], &[]).is_err());
+    }
+}

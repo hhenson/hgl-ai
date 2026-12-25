@@ -1,0 +1,13 @@
+{
+  "op": "set_dependency",
+  "key": "op:wait:hgl-ai-2392:hgl-compiler-2392:1",
+  "issue": {
+    "repo": "hgl-ai",
+    "number": 2392
+  },
+  "waits_on": {
+    "repo": "hgl-compiler",
+    "number": 2392
+  },
+  "present": false
+}

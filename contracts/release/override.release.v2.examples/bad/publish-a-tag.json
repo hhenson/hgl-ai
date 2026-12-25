@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFH3Q8Z5X9K2M4N6P8R0T2Y3",
+    "kind": "req.release.override",
+    "v": 2,
+    "time": "20261218T120000Z",
+    "sender": "operator",
+    "until": "20261218T120500Z"
+  },
+  "body": {
+    "way": "publish",
+    "item": {
+      "repo": "example-repo",
+      "head": "2026.12.13"
+    },
+    "reason": "a tag is not a commit"
+  }
+}

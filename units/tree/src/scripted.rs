@@ -111,6 +111,74 @@ fn refresh_blocks_overlapping_edits_and_only_fast_forwards_a_clean_path() {
     }
 }
 
+/// Only Git's refusal of the move itself, with an operation seen in the checkout, blocks the
+/// refresh (hgl-ai#3088).
+#[test]
+fn a_failure_around_the_move_is_no_blocked_refresh() {
+    let begin = [
+        ("rev-parse --verify HEAD", 0, "old"),
+        ("merge-base --is-ancestor new old", 1, ""),
+        ("diff --name-only", 0, "src/a\0"),
+        ("merge-base --is-ancestor old new", 0, ""),
+        ("status --porcelain", 0, ""),
+    ];
+    let open = || {
+        let f = fixture();
+        std::fs::write(f.dir.join("src/.git/MERGE_HEAD"), "").unwrap();
+        f.script.expect(&begin);
+        f
+    };
+    let refresh = |f: &Fixture| {
+        f.trees
+            .refresh_to(&f.dir.join("src"), "topic", "topic", "new")
+    };
+    for read in [true, false] {
+        let f = open();
+        let git_dir = f.dir.join("src/.git");
+        f.script.expect(&[
+            ("merge --ff-only", 128, ""),
+            (
+                "rev-parse --absolute-git-dir",
+                if read { 0 } else { 128 },
+                git_dir.to_str().unwrap(),
+            ),
+        ]);
+        let result = refresh(&f);
+        if read {
+            assert!(matches!(result, Ok(Refresh::Blocked { .. })), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(TreeError::Git { .. })), "{result:?}");
+        }
+        f.script.done();
+    }
+    // A submodule is looked at before the move.
+    let f = open();
+    std::fs::create_dir(f.dir.join("src/.git/modules")).unwrap();
+    let link = format!("160000 {} 0\tsub\0", "a".repeat(40));
+    f.script.expect(&[
+        ("status --porcelain", 0, ""),
+        ("ls-files --stage", 0, &link),
+        ("ls-tree", 128, ""),
+    ]);
+    let result = refresh(&f);
+    assert!(matches!(result, Err(TreeError::Git { .. })), "{result:?}");
+    f.script.done();
+}
+
+#[test]
+fn a_failed_ancestry_check_is_no_divergence() {
+    let f = fixture();
+    f.script.expect(&[
+        ("rev-parse --verify HEAD", 0, "old"),
+        ("merge-base --is-ancestor new old", 128, ""),
+    ]);
+    let result = f
+        .trees
+        .refresh_to(&f.dir.join("src"), "topic", "topic", "new");
+    assert!(matches!(result, Err(TreeError::Git { .. })), "{result:?}");
+    f.script.done();
+}
+
 #[test]
 fn adoption_rechecks_the_remote_and_records_only_a_clean_matching_tip() {
     for (moved, dirty) in [(true, false), (false, true), (false, false)] {
@@ -248,4 +316,28 @@ fn a_tree_gone_by_the_end_of_its_measure_has_no_row() {
         .map(|r| PathBuf::from(r["path"].as_str().unwrap()))
         .collect();
     assert!(!paths.contains(&gone) && paths.contains(&kept), "{paths:?}");
+}
+
+#[test]
+fn a_listing_states_each_task_places_life() {
+    let f = fixture();
+    place(&f.trees, 1);
+    let second = place(&f.trees, 2);
+    std::fs::write(second.with_file_name("life.json"), r#"{"life":70}"#).unwrap();
+    let broken = place(&f.trees, 3);
+    std::fs::write(broken.with_file_name("life.json"), "{").unwrap();
+    let main = f.trees.layout.root().join(".main/demo/src");
+    std::fs::create_dir_all(&main).unwrap();
+    std::fs::write(main.join(".git"), "gitdir: /nowhere\n").unwrap();
+    let rows = f.trees.rows_measured(None, tree_sizes).unwrap();
+    let life_of = |key: &str| {
+        let rows = rows.as_array().unwrap();
+        let row = rows.iter().find(|r| r["key"] == key).unwrap();
+        row.get("life").cloned()
+    };
+    assert_eq!(life_of("test=demo=1"), Some(0.into()));
+    assert_eq!(life_of("test=demo=2"), Some(70.into()));
+    assert_eq!(life_of("test=demo=3"), None);
+    assert_eq!(life_of("test=demo"), None);
+    assert_eq!(life_of("test.worker.demo-7"), None);
 }

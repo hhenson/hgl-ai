@@ -90,7 +90,11 @@ impl Gate {
             );
             repo.write(
                 &format!("units/{unit}/recipe.toml"),
-                &format!("repo = \"hgl-ai\"\nunit = \"{unit}\"\n\n[[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n"),
+                &format!(
+                    "repo = \"hgl-ai\"\nunit = \"{unit}\"\n\n\
+                     [[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n\n\
+                     [[step]]\nname = \"compile\"\nrun = \"cargo build --locked\"\n"
+                ),
             );
             repo.write(
                 &format!("units/{unit}/tests.toml"),
@@ -336,6 +340,59 @@ fn each_contract_needs_an_ok_and_a_bad_example() {
 }
 
 #[test]
+fn a_malformed_level_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let with_desc = |desc: &str| {
+        format!(
+            "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\
+             \"description\":\"{desc}\",\"type\":\"object\",\
+             \"required\":[\"id\",\"n\"],\"properties\":{{{PROPS}}}}}"
+        )
+    };
+    gate.change(&[(SCHEMA, &with_desc("Event. Level: unknown."))]);
+    gate.rejects("level", SCHEMA);
+    let model = with_desc("Event. Level: the model's (session).");
+    gate.change(&[(SCHEMA, &model)]);
+    gate.accepts();
+}
+
+#[test]
+fn a_removed_level_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let with_level = format!(
+        "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\
+         \"description\":\"Event. Level: the task's.\",\"type\":\"object\",\
+         \"required\":[\"id\",\"n\"],\"properties\":{{{PROPS}}}}}"
+    );
+    gate.change(&[(SCHEMA, &with_level)]);
+    gate.repo
+        .git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    gate.change(&[(SCHEMA, &schema(PROPS, "\"id\",\"n\""))]);
+    gate.rejects("level", SCHEMA);
+}
+
+#[test]
+fn a_new_state_schema_without_level_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let doc = "contracts/tree/doc.tree.task.v1.schema.json";
+    let ok = "contracts/tree/doc.tree.task.v1.examples/ok/one.json";
+    let bad = "contracts/tree/doc.tree.task.v1.examples/bad/one.json";
+    gate.change(&[
+        (doc, &schema(PROPS, "\"id\",\"n\"")),
+        (ok, "{\"id\":\"abc\",\"n\":1}"),
+        (bad, "{\"n\":1}"),
+    ]);
+    gate.rejects("level", doc);
+    let with_level = format!(
+        "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\
+         \"description\":\"Task state. Level: the task's.\",\"type\":\"object\",\
+         \"required\":[\"id\",\"n\"],\"properties\":{{{PROPS}}}}}"
+    );
+    gate.change(&[(doc, &with_level)]);
+    gate.accepts();
+}
+
+#[test]
 fn a_deployment_literal_in_a_unit_is_rejected_by_its_rule() {
     let gate = Gate::new();
     let host = corp_host();
@@ -381,6 +438,22 @@ fn a_new_sleep_in_test_code_is_rejected_by_its_rule() {
 }
 
 #[test]
+fn a_recipe_missing_a_unit_platform_is_rejected_by_the_gate_unless_left_out() {
+    let gate = Gate::new();
+    let missing = "repo = \"hgl-ai\"\nunit = \"tree\"\n\
+        [[step]]\nname = \"compile\"\nrun = \"cargo build --locked\"\nplatforms = [\"macos\"]\n";
+    gate.change(&[("units/tree/recipe.toml", missing)]);
+    gate.rejects("recipe", "units/tree/recipe.toml");
+    let left_out = format!(
+        "{missing}\
+         [[left_out]]\nwhat = \"platform\"\nplatform = \"linux\"\narch = \"x86_64\"\n\
+         by = \"owner\"\non = \"2026-12-25\"\nwhy = \"macos only\"\n"
+    );
+    gate.change(&[("units/tree/recipe.toml", &left_out)]);
+    gate.accepts();
+}
+
+#[test]
 fn a_lock_entry_outside_the_root_lock_fails() {
     let gate = Gate::new();
     gate.change(&[("units/tree/Cargo.lock", &lock(&[("serde", "1.0.1")]))]);
@@ -400,6 +473,20 @@ fn a_refused_change_runs_no_other_check() {
             "{later} ran after a refused change:\n{log}"
         );
     }
+}
+
+/// `.gitmodules` cannot hide the kit from the change rule.
+#[test]
+fn a_pin_of_an_ignored_submodule_is_a_change_of_its_area() {
+    let gate = Gate::new();
+    let repo = &gate.repo;
+    repo.ignored_submodule("kit/vendor");
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    repo.write(LIB, "// change\n");
+    repo.stage();
+    repo.pin("kit/vendor", &repo.rev("HEAD"));
+    repo.git(&["commit", "-qm", "both"]);
+    gate.rejects("one-area", LIB);
 }
 
 #[test]

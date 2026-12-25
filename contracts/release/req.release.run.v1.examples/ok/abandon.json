@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "01JFX434300000000000000006",
+    "kind": "req.release.run",
+    "v": 1,
+    "time": "20261224T090000Z",
+    "sender": "operator",
+    "until": "20261224T090500Z"
+  },
+  "body": {
+    "action": "abandon",
+    "repo": "hgraph",
+    "version": "0.9.42",
+    "reason": "The workflow failed after the tag."
+  }
+}

@@ -1,7 +1,7 @@
 //! Contract tests for `units/console/` against `contracts/`.
 use std::{fs, path::PathBuf};
 
-use hgl_ai_console::{feed, way};
+use hgl_ai_console::{feed, schema, way};
 use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, schema::Schemas};
 
 #[path = "support/inputs.rs"]
@@ -43,6 +43,78 @@ async fn the_documents() {
     .await;
     report.assert_clean();
     assert!(report.played.len() > 40, "{:?}", report.played);
+}
+
+/// The page offers each role that a line can be for, and no other.
+#[test]
+fn the_page_knows_whom_a_line_can_be_for() {
+    let model = include_str!("../web/model.js");
+    let list = model.split_once("export const FOR = ").unwrap().1;
+    let mut page: Vec<String> = serde_json::from_str(list.split_once(';').unwrap().0).unwrap();
+    let rules: serde_json::Value =
+        serde_json::from_str(&CONTRACTS["rules/doc.rules.v2.schema.json"]).unwrap();
+    let line = &rules["properties"]["ways"]["additionalProperties"]["properties"];
+    let known = line["roles"]["items"]["enum"].clone();
+    let mut known: Vec<String> = serde_json::from_value(known).unwrap();
+    page.sort();
+    known.sort();
+    assert_eq!(page, known);
+    assert!(model.contains(&format!("MOST_CHARS = {};", line["text"]["maxLength"])));
+}
+
+/// The page has words for each act that unit owner counts, and for no other.
+#[test]
+fn the_page_knows_each_act_of_the_deputy() {
+    let model = include_str!("../web/model.js");
+    let list = model.split_once("export const POWERS = {\n").unwrap().1;
+    let list = list.split_once("\n};").unwrap().0;
+    let page: Vec<&str> = (list.lines())
+        .map(|line| line.trim().split_once(':').unwrap().0)
+        .collect();
+    let acts: serde_json::Value =
+        serde_json::from_str(&CONTRACTS["owner/doc.owner.acts.v1.schema.json"]).unwrap();
+    let act = &acts["properties"]["rows"]["items"]["properties"]["act"];
+    assert_eq!(serde_json::json!(page), act["enum"]);
+}
+
+/// The page has words for each cause why an account gets no work, and for no other.
+#[test]
+fn the_page_knows_each_cause_of_an_account() {
+    let model = include_str!("../web/model.js");
+    let list = model.split_once("export const CAUSES = {\n").unwrap().1;
+    let list = list.split_once("\n};").unwrap().0;
+    let page: Vec<&str> = (list.lines())
+        .map(|line| line.trim().split_once(':').unwrap().0.trim_matches('"'))
+        .collect();
+    let schema = &CONTRACTS["coordinator/doc.coordinator.accounts.v1.schema.json"];
+    let accounts: serde_json::Value = serde_json::from_str(schema).unwrap();
+    let props = &accounts["properties"]["accounts"]["additionalProperties"]["properties"];
+    let cause = &props["cause"]["enum"];
+    let model_cause = &props["models"]["additionalProperties"]["properties"]["cause"]["enum"];
+    assert_eq!(serde_json::json!(page), *cause);
+    assert_eq!(serde_json::json!(page), *model_cause);
+}
+
+/// The search that is sent for a reader, and what unit owner gives.
+#[test]
+fn a_search_and_its_result() {
+    for id in ["req.owner.find.v1", "find-result.v1"] {
+        let mut played = [0, 0];
+        for (name, text) in CONTRACTS.iter() {
+            let Some(example) = name.strip_prefix(&format!("owner/{id}.examples/")) else {
+                continue;
+            };
+            let good = example.starts_with("ok/");
+            let mut value: serde_json::Value = serde_json::from_str(text).unwrap();
+            // An example of a request is the whole message.
+            if id.starts_with("req.") {
+                value = value["body"].take();
+            }
+            assert_eq!(schema::accepts(id, &value), good, "{name}");
+            played[usize::from(good)] += 1;
+        }
+        assert!(played.iter().all(|n| *n > 0), "{id}: {played:?}");
+    }
 }
 
 #[test]

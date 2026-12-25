@@ -91,12 +91,27 @@ async fn the_page_has_the_documents_and_each_change_after_them() {
     page.beside(async {
         reader.until(followed).await;
         let whole = page.reader().until(|u| u["all"] == true).await;
-        // Of the rules the page is given the queue's order alone.
-        let order = json!({ "queue_priority": all["queue_priority"] });
-        assert_eq!(whole["docs"], json!({ TASK: building(), RULES: order }));
+        // Of the rules the page is given the queue's order, schedules, screen rules,
+        // repository/fleet limits, and the ways where there are any.
+        let shown = json!({
+            "queue_priority": all["queue_priority"],
+            "freezes": all["freezes"],
+            "schedules": all["schedules"],
+            "screen_rules": all["screen_rules"],
+            "stall_limits": all["stall_limits"],
+            "fleet": {
+                "status_post_every": all["fleet"]["status_post_every"],
+                "nightly_repos": all["fleet"]["nightly_repos"],
+                "open_prs": all["fleet"]["open_prs"],
+                "idle_intake_minutes": all["fleet"]["idle_intake_minutes"],
+                "priority_idle_minutes": all["fleet"]["priority_idle_minutes"],
+            },
+        });
+        assert_eq!(whole["docs"], json!({ TASK: building(), RULES: shown }));
         assert_eq!(whole["status"]["landed_hours"], 168);
         assert_eq!(whole["status"]["draw_ms"], 1000);
         assert_eq!(whole["status"]["glide_ms"], 300);
+        assert_eq!(whole["status"]["weekday_days"], 6);
 
         let mut changed = building();
         changed["round"] = json!(2);
@@ -115,6 +130,229 @@ async fn the_page_has_the_documents_and_each_change_after_them() {
         reader.from = 0;
         let whole = reader.until(|_| true).await;
         assert!(whole["docs"].get(TASK).is_none());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_the_ways_of_working() {
+    let page = Page::new();
+    let rules = page.hub.connect("rules");
+    let all = example("rules/doc.rules.v2.examples/ok/ways.json");
+    rules.doc_create(RULES, all.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        let update = reader.until(|u| u["docs"].get(RULES).is_some()).await;
+        assert_eq!(update["docs"][RULES], json!({ "ways": all["ways"] }));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_schedules_screen_rules_and_limits_masked() {
+    let page = Page::new();
+    let rules = page.hub.connect("rules");
+    let fleet = example("rules/doc.rules.v2.examples/ok/fleet.json");
+    let mut screen = example("rules/doc.rules.v2.examples/ok/screen-rule-in-act.json");
+    let path = ["/", "ho", "me", "/alice/key.pem"].concat();
+    let ghp_val = ["gh", "p_", "abcdefghijklmnop"].concat();
+    let sched_secret = ["token", "=", "hunter22"].concat();
+    let sched_secret_2 = ["token", "=", "s3cr3t99"].concat();
+    let rule_secret = ["gh", "p_", "0123456789ab"].concat();
+    let repo_secret = ["sk-", "ant-", "0123456789ab"].concat();
+    let does = format!("Uses {ghp_val} and {path} now");
+    screen["screen_rules"]["r1"]["does"] = json!(does);
+    let mut secret_rule = screen["screen_rules"]["r1"].clone();
+    secret_rule["id"] = json!(rule_secret);
+    secret_rule["does"] = json!("routes review");
+    screen["screen_rules"][&rule_secret] = secret_rule;
+    let mut schedules = fleet["schedules"].clone();
+    for secret in [&sched_secret, &sched_secret_2] {
+        let mut entry = fleet["schedules"]["watch"].clone();
+        entry["name"] = json!(secret);
+        schedules[secret] = entry;
+    }
+    let mut start_labels = serde_json::Map::new();
+    start_labels.insert("demo".into(), json!(["unit:console"]));
+    start_labels.insert(repo_secret.clone(), json!(["unit:rules"]));
+    let mut freezes = serde_json::Map::new();
+    freezes.insert(
+        "demo".into(),
+        json!({
+            "reason": format!("check {sched_secret} in {path}"),
+            "by": "owner",
+            "at": "20261218T090000Z",
+        }),
+    );
+    freezes.insert(
+        repo_secret.clone(),
+        json!({
+            "reason": "hold",
+            "by": "owner",
+            "at": "20261218T090000Z",
+        }),
+    );
+    let mut open_prs = serde_json::Map::new();
+    open_prs.insert("demo".into(), json!(4));
+    open_prs.insert(repo_secret.clone(), json!(2));
+    let doc = json!({
+        "repos": ["demo", &repo_secret],
+        "queue_priority": [&repo_secret, "demo"],
+        "start_labels": start_labels,
+        "freezes": freezes,
+        "tasks_in_hand": 6,
+        "schedules": schedules,
+        "screen_rules": screen["screen_rules"],
+        "stall_limits": { "turn_timeout": "2h", "min_free_gb": 200 },
+        "triage": { "repos": ["demo", &repo_secret], "new_issues": 5, "schedule": "watch" },
+        "fleet": {
+            "open_prs": open_prs,
+            "nightly_repos": ["demo", &repo_secret],
+            "feature_intake": true,
+            "idle_intake_minutes": 30,
+            "priority_idle_minutes": 15,
+            "status_post_every": "3h",
+            "builder_drains": { "build-1": "maintenance" },
+            "owner_only": ["not sent to the page"],
+        },
+    });
+    let state = page.hub.connect("state");
+    let mut task = building();
+    task["repo"] = json!(&repo_secret);
+    let task_doc = "doc.state.task.masked.2448";
+    state.doc_create(task_doc, task).await.unwrap();
+    rules.doc_create(RULES, doc).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        let wire = whole.to_string();
+        for secret in [
+            sched_secret.as_str(),
+            sched_secret_2.as_str(),
+            rule_secret.as_str(),
+            repo_secret.as_str(),
+            ghp_val.as_str(),
+            path.as_str(),
+            "hunter22",
+            "s3cr3t99",
+            "0123456789ab",
+            "abcdefghijklmnop",
+        ] {
+            assert!(!wire.contains(secret), "feed leaked {secret}: {wire}");
+        }
+        let shown = &whole["docs"][RULES];
+        let shown_task = &whole["docs"][task_doc];
+        let sched_a = feed::mask_key(&sched_secret);
+        let sched_b = feed::mask_key(&sched_secret_2);
+        let rule_key = feed::mask_key(&rule_secret);
+        let repo_key = feed::mask_key(&repo_secret);
+        assert_ne!(sched_a, sched_b);
+        for key in [&sched_a, &sched_b, &rule_key, &repo_key] {
+            assert!(key.starts_with("[redacted]#"), "{key}");
+        }
+        let expected_repos = json!(["demo", &repo_key]);
+        assert_eq!(shown["repos"], expected_repos);
+        assert_eq!(shown["queue_priority"], json!([&repo_key, "demo"]));
+        assert_eq!(shown_task["repo"], json!(&repo_key));
+        assert_eq!(shown["fleet"]["nightly_repos"], expected_repos);
+        assert_eq!(shown["triage"]["repos"], expected_repos);
+        assert_eq!(shown["tasks_in_hand"], json!(6));
+        assert_eq!(shown["start_labels"]["demo"], json!(["unit:console"]));
+        assert_eq!(shown["start_labels"][&repo_key], json!(["unit:rules"]));
+        assert_eq!(shown["triage"]["new_issues"], json!(5));
+        assert_eq!(shown["stall_limits"]["min_free_gb"], json!(200));
+        let scheds = &shown["schedules"];
+        assert_eq!(scheds["watch"], fleet["schedules"]["watch"]);
+        assert_eq!(scheds["nightly"], fleet["schedules"]["nightly"]);
+        assert_eq!(scheds[&sched_a]["name"], json!("[redacted]"));
+        assert_eq!(scheds[&sched_b]["name"], json!("[redacted]"));
+        assert_eq!(scheds.as_object().unwrap().len(), 4);
+        let rules_map = &shown["screen_rules"];
+        assert_eq!(
+            rules_map["r1"]["does"],
+            json!("Uses [redacted] and [redacted] now")
+        );
+        assert_eq!(rules_map[&rule_key]["id"], json!("[redacted]"));
+        assert_eq!(rules_map.as_object().unwrap().len(), 2);
+        assert_eq!(
+            shown["freezes"]["demo"]["reason"],
+            json!("check [redacted] in [redacted]")
+        );
+        assert_eq!(shown["freezes"][&repo_key]["reason"], json!("hold"));
+        let prs = &shown["fleet"]["open_prs"];
+        assert_eq!(prs["demo"], json!(4));
+        assert_eq!(prs[&repo_key], json!(2));
+        assert_eq!(prs.as_object().unwrap().len(), 2);
+        assert!(shown["fleet"].get("owner_only").is_none());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_what_the_deputy_may_do_and_its_turns() {
+    let page = Page::new();
+    let ok = "rules/doc.rules.v2.examples/ok";
+    let mut all = example(&format!("{ok}/deputy.json"));
+    for part in ["powers", "wakes"] {
+        all[part] = example(&format!("{ok}/{part}.json"))[part].take();
+    }
+    all["deputy"]["name"] = json!("aide_1");
+    let acts = example("owner/doc.owner.acts.v1.examples/ok/two-acts.json");
+    let seat = example("usage/doc.usage.seat.v1.examples/ok/deputy-days.json");
+    let counted =
+        example("notifier/doc.notifier.wakes.v1.examples/ok/with-the-notifiers-own-parts.json");
+    let (cards, turns) = ("doc.owner.acts", "doc.usage.seat.control.aide_5f1");
+    let counts = "doc.notifier.wakes";
+    for (unit, name, doc) in [
+        ("rules", RULES, &all),
+        ("owner", cards, &acts),
+        ("usage", turns, &seat),
+        ("notifier", counts, &counted),
+    ] {
+        let hub = page.hub.connect(unit);
+        hub.doc_create(name, doc.clone()).await.unwrap();
+    }
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        // Not its issue for decisions, nor its last turn.
+        let mut deputy = all["deputy"].clone();
+        deputy.as_object_mut().unwrap().remove("decisions_issue");
+        let rules = json!({ "powers": all["powers"], "wakes": all["wakes"], "deputy": deputy });
+        let turned = json!({ "days": seat["days"] });
+        // Not what still gathers.
+        let by_day = json!({ "days": counted["days"] });
+        assert_eq!(
+            whole["docs"],
+            json!({ RULES: rules, cards: acts, turns: turned, counts: by_day })
+        );
+    })
+    .await;
+}
+
+/// Of the seats the page follows those that answer in a thread, and not the workers.
+#[tokio::test(start_paused = true)]
+async fn the_page_has_what_a_control_seat_does_now() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let ok = "state/doc.state.seat.v2.examples/ok";
+    let mut seat = example(&format!("{ok}/v3-deputy.json"));
+    seat["state"] = json!("busy");
+    seat["turn"] = json!({ "started_at": "20261223T160000Z" });
+    let worker = example(&format!("{ok}/v3-worker-bound.json"));
+    let name = "doc.state.seat.control.deputy";
+    state.doc_create(name, seat.clone()).await.unwrap();
+    let other = "doc.state.seat.worker.impl.demo.12";
+    state.doc_create(other, worker).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        let shown = json!({ "role": "deputy", "state": "busy", "turn": seat["turn"] });
+        assert_eq!(whole["docs"], json!({ name: shown }));
+        assert_eq!(whole["status"]["quiet_hours"], 4);
     })
     .await;
 }

@@ -542,9 +542,11 @@ mod fixtures {
             fs::write(root.join("app.ini"), ini).unwrap();
             ok(&mut admin(root, &["migrate"]));
             // It says when it is ready, and its end is told on the same socket.
-            // The short name is for the limit of a socket's address.
-            let open = fs::File::open(root).unwrap();
-            let name = format!("/proc/{}/fd/{}/ready", std::process::id(), open.as_raw_fd());
+            // The short name is for the limit of a socket's address. The tester's sandbox
+            // takes only a process's own `self/fd`, so the forge inherits this descriptor:
+            // a duplicate stays open across exec.
+            let open = rustix::io::dup(fs::File::open(root).unwrap()).unwrap();
+            let name = format!("/proc/self/fd/{}/ready", open.as_raw_fd());
             let ready = UnixDatagram::bind(&name).unwrap();
             let teller = UnixDatagram::unbound().unwrap();
             teller.connect(&name).unwrap();
@@ -667,20 +669,22 @@ mod fixtures {
         let program = ok(Command::new("sh").args(["-c", "command -v forgejo"]));
         let request = Request {
             step: Step::Open,
-            forge: program.into(),
-            config: dir.join("app.ini"),
-            work: dir.into(),
-            admin_token: dir.join(".admin"),
-            administrator: "hgl-v3-tmp-1".into(),
+            door: access::Door {
+                forge: program.into(),
+                config: dir.join("app.ini"),
+                work: dir.into(),
+                admin_token: dir.join(".admin"),
+                administrator: "hgl-v3-tmp-1".into(),
+                api: base.clone(),
+                limits: Default::default(),
+            },
             wait: 60,
-            api: base.clone(),
             main: "main".into(),
             lander: user("v3-lander", &["own/std"], &["own/std"]),
             adaptor: user("v3-forge", &["own/std"], &["own/std"]),
             worker: user("v3-worker", &["own/std", "own/core"], &["own/std"]),
             database: dir.join("forge.db"),
             feed_rows: 10,
-            limits: Default::default(),
             retires: true,
             hook: Hook {
                 url: "http://127.0.0.1:9/h".into(),
@@ -704,11 +708,14 @@ mod fixtures {
         step(Step::Users);
         let new = request.issue(&RealSystem, "v3-worker", "hgl-v3-1").unwrap();
         keep(&sys, &home, &file, &login("v3-worker", Some(&new))).unwrap();
-        let lacks = request.lacks(&RealSystem, &request.worker, &new).unwrap();
+        let lacks = request
+            .door
+            .lacks(&RealSystem, &request.worker, &new)
+            .unwrap();
         assert_eq!(lacks, Vec::<&str>::new());
         // It may not ask who it is, and still another user's is told from it.
         let other = forge.token("v3-lander", "t", "write:repository");
-        let why = request.lacks(&RealSystem, &request.worker, &other);
+        let why = request.door.lacks(&RealSystem, &request.worker, &other);
         let why = why.unwrap_err().to_string();
         assert!(why.contains("another user's token"), "{why}");
 
@@ -751,9 +758,14 @@ mod fixtures {
         assert!(git(&["ls-remote", "-q", &url("core"), "main"]));
         assert!(!git(&["ls-remote", "-q", &url("other"), "main"]));
 
-        // The adaptor's user sees that push, so a Ready does not stay pending.
+        // This forge answers as the adaptor's user, which sees each row that is there, and
+        // shows the settings of who has none. The push above may get its row only later.
         let feed = step(Step::Feed);
-        assert!(feed.contains("sees every push"), "{feed}");
+        assert!(
+            feed.contains("v3-forge sees all of the newest 10"),
+            "{feed}"
+        );
+        assert!(!feed.contains(access::WARNING), "{feed}");
 
         let worker = Worker {
             user: "v3-worker".into(),
@@ -775,6 +787,30 @@ mod fixtures {
         }
         keep(&sys, &home, &file, &login("v3-worker", None)).unwrap();
         assert_eq!(levels(), [Level::Ok; 4]);
+        // One of an earlier version stays, unless a protection lets it make tags.
+        let bare = serde_json::json!({"email": "v3-worker@v3.invalid", "login_name": "",
+            "source_id": 0});
+        send("PATCH", "/admin/users/v3-worker", bare);
+        step(Step::Check);
+        let tags = "/repos/own/std/tag_protections";
+        let rule = serde_json::json!({"name_pattern": "v*", "whitelist_usernames": ["own"]});
+        send("POST", tags, rule);
+        step(Step::Check);
+        // One that names nobody any more.
+        let nobody = serde_json::json!({"whitelist_usernames": []});
+        send("PATCH", &format!("{tags}/1"), nobody);
+        step(Step::Check);
+        let rule = serde_json::json!({"name_pattern": "/^[0-9]/",
+            "whitelist_usernames": ["v3-worker"]});
+        send("POST", tags, rule);
+        let check = Request {
+            step: Step::Check,
+            ..request.clone()
+        };
+        let why = check.run(&RealSystem).unwrap_err().to_string();
+        assert!(why.contains("of own/std names v3-worker"), "{why}");
+        send("DELETE", &format!("{tags}/2"), serde_json::json!({}));
+        step(Step::Check);
         // A user that sees more than it is given is refused.
         let seen = serde_json::json!({"restricted": false, "login_name": "", "source_id": 0});
         let restrict = |seen| send("PATCH", "/admin/users/v3-worker", seen);

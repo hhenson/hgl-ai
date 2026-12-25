@@ -22,6 +22,7 @@ pub(crate) struct Observation {
     seq: u64,
     change: Change,
     text_only: bool,
+    mergeable: Option<bool>,
     files: Option<Vec<String>>,
 }
 
@@ -32,6 +33,15 @@ enum Change {
     Labels(Vec<String>),
     Close { merged: bool },
     Edit,
+}
+
+/// Whose a PR is, as far as the forge's events that were folded show.
+pub(crate) enum Owner {
+    Task(Task),
+    /// A later event can still prove it.
+    Unproved,
+    /// It has merged, and was proved to be of no task.
+    Nobody,
 }
 
 impl Observation {
@@ -134,6 +144,12 @@ impl Observation {
             }
             _ => bail!("invalid PR event"),
         };
+        // A push is stated before the forge has checked its head against `main`,
+        // so what it says of that counts for nothing.
+        let mergeable = match change {
+            Change::Open { push: None, .. } => b["mergeable"].as_bool(),
+            _ => None,
+        };
         Ok(Self {
             id: m.env.id.clone(),
             indexed: false,
@@ -144,6 +160,7 @@ impl Observation {
             seq: m.place.seq,
             text_only: matches!(change, Change::Edit) && b["base_changed"] == false,
             change,
+            mergeable,
             files,
         })
     }
@@ -169,6 +186,24 @@ impl Observation {
     ) -> Result<Option<Task>> {
         let keep = |s: &mut Stage| l.issue.is_none() && s.landings.insert(at, l.clone()).is_none();
         Self::owner(hub, (repo, pr), keep).await
+    }
+
+    /// The task proved to own this PR.
+    pub async fn task_of(hub: &dyn Hub, (repo, pr): (&str, u64)) -> Result<Owner> {
+        let key = stage_key(repo, pr)?;
+        let staged = crate::evidence::recover::<Stage>(hub, &key).await?;
+        let Some((staged, _)) = staged else {
+            return Ok(Owner::Unproved);
+        };
+        Ok(match staged.issue {
+            Some(issue) => Owner::Task(Task {
+                repo: repo.into(),
+                issue,
+            }),
+            // A merge is final, and proves nothing after it.
+            None if staged.pull.merged.is_some() => Owner::Nobody,
+            None => Owner::Unproved,
+        })
     }
 
     async fn owner(
@@ -275,7 +310,7 @@ impl From<Stage> for Staged {
     }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub(crate) struct Pull {
     pub number: u64,
     // Merged, or closed with no opening on record after its last close.
@@ -295,7 +330,7 @@ pub(crate) struct Pull {
     risk_high: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stamp {
     head: Option<String>,
     issue: Option<u64>,
@@ -304,6 +339,9 @@ struct Stamp {
     // version still reads the row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     text_only: bool,
+    // Whether the head merges with `main`, where the forge says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mergeable: Option<bool>,
     // Only a whole comparison found on EVT can be fetched again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<String>,
@@ -327,6 +365,9 @@ pub(crate) struct Current<'a> {
     /// head's first visit. History that comes late can set it, too.
     pub returned: u64,
     pub awaiting_push: bool,
+    /// Whether the head merges with `main`, as the forge said last, and the EVT
+    /// place that says so.
+    pub mergeable: Option<(u64, bool)>,
     // Visit history survives invalidation of the usable evidence below.
     had_binding_or_read: bool,
     issue: Option<u64>,
@@ -348,6 +389,7 @@ impl Current<'_> {
             return;
         }
         self.awaiting_push = true;
+        self.mergeable = None;
         self.comparison = None;
         self.read = None;
         self.labels = None;
@@ -412,6 +454,7 @@ impl Pull {
                 issue: o.issue,
                 change: o.change.clone(),
                 text_only: o.text_only,
+                mergeable: o.mergeable,
                 source: (o.indexed && o.files.is_some()).then(|| o.id.clone()),
             },
         );
@@ -703,6 +746,9 @@ impl Pull {
                     if *compared {
                         c.comparison = Some((at, stamp));
                     }
+                    if let Some(merges) = stamp.mergeable {
+                        c.mergeable = Some((at, merges));
+                    }
                 }
                 Change::Read(_) => {
                     pending_read = None;
@@ -715,6 +761,7 @@ impl Pull {
                     // draft, so each edit needs a new read (#3738).
                     if !stamp.text_only {
                         c.comparison = None;
+                        c.mergeable = None;
                     }
                     c.read = None;
                 }

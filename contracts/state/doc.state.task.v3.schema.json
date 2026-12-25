@@ -194,7 +194,7 @@
     },
     "queue": {
       "type": "object",
-      "description": "Added (#2391: the backlog fold, the queue of tasks that can be claimed, moves to state; workflow 1: an issue labelled ready reaches the coordinator through this document): v2's QueueRow (crates/forge/src/forge/backlog.rs) of this task. Present while the task can be claimed: open, with the repository's ready label and none of claimed, blocked, needs-owner or PR-ready; absent otherwise. This differs from v2 (its Backlog, crates/gh/src/backlog.rs), where the priority label alone was enough: here it only orders the queue (hgl-ai#3604). A note does not change it. The coordinator orders the queue as v2 does (backlog.rs order, then prioritise at :220, #2391): priority first; within each class, the repositories of doc.rules queue_priority first, in list order, and the others after them; then created_at oldest first; ties in the configured repository order, then by number. So with queue_priority [hgl-ai], a ready hgl-ai issue opened on the 15th comes before a ready hgl-compiler issue opened on the 10th. Left out: repo and number (the document's), title (no event that state folds carries it).",
+      "description": "Added (#2391: the backlog fold, the queue of tasks that can be claimed, moves to state; workflow 1: an issue labelled ready reaches the coordinator through this document): v2's QueueRow (crates/forge/src/forge/backlog.rs) of this task. Present while the task can be claimed: open, with the repository's ready label and none of claimed, blocked, needs-owner, PR-ready or bundled; absent otherwise. A `bundled` issue is a member of a bundle and is worked there, so it is never claimed alone (hgl-ai#4061). This differs from v2 (its Backlog, crates/gh/src/backlog.rs), where the priority label alone was enough: here it only orders the queue (hgl-ai#3604). A note does not change it. The coordinator orders the queue as v2 does (backlog.rs order, then prioritise at :220, #2391): priority first; within each class, the repositories of doc.rules queue_priority first, in list order, and the others after them; then created_at oldest first; ties in the configured repository order, then by number. So with queue_priority [hgl-ai], a ready hgl-ai issue opened on the 15th comes before a ready hgl-compiler issue opened on the 10th. Left out: repo and number (the document's), title (no event that state folds carries it).",
       "properties": {
         "priority": {
           "type": "boolean",
@@ -204,6 +204,10 @@
           "type": "string",
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
           "description": "v2's QueueRow.created: when the issue was opened, from the created_at of the evt.forge.issue issue-labelled folded, the forge's own time as that event has it (v2 writes it compact)."
+        },
+        "bundle": {
+          "type": "boolean",
+          "description": "Added (hgl-ai#4061): true: the issue has the label `bundle`, so it stands for its members. Of the tasks of one repository with the same `priority` the coordinator starts it before a single issue. Absent: false."
         }
       },
       "required": [

@@ -58,7 +58,7 @@ impl Task {
     /// The path as the first task has it.
     fn path(self, path: &str) -> String {
         let Self { issue, branch, pr } = self;
-        if (issue, pr) == (12, 40) {
+        if (issue, branch, pr) == (12, BRANCH, 40) {
             return path.to_owned();
         }
         for (own, first) in [
@@ -93,6 +93,8 @@ struct Forge {
     activity_unavailable: bool,
     /// The adaptor may not see the activity of who pushed the branch.
     unseen: bool,
+    /// The feed has no push to this head.
+    lost_push: Option<&'static str>,
     /// The branch has no activity from before the PR.
     late_branch: bool,
     /// Rows of another branch between the opening and the first update.
@@ -108,6 +110,8 @@ struct Forge {
     in_flight: Option<Value>,
     paged: bool,
     fail_page: bool,
+    /// The list of the pull requests lacks this one.
+    unlisted: Option<u64>,
     fail_after_post: bool,
     oversize: bool,
     criss_cross: bool,
@@ -161,6 +165,7 @@ impl Default for Forge {
             activity_actor: 8,
             activity_unavailable: false,
             unseen: false,
+            lost_push: None,
             late_branch: false,
             unrelated: 0,
             feed_pages: usize::MAX,
@@ -173,6 +178,7 @@ impl Default for Forge {
             in_flight: None,
             paged: false,
             fail_page: false,
+            unlisted: None,
             fail_after_post: false,
             oversize: false,
             criss_cross: false,
@@ -312,6 +318,10 @@ fn activities(f: &Forge) -> Vec<Value> {
     }
     feed.reverse();
     feed.retain(|row| !f.unseen || row["op_type"] != "commit_repo");
+    if let Some(head) = f.lost_push {
+        let to = format!("...{head}\"");
+        feed.retain(|row| !row["content"].as_str().unwrap().contains(&to));
+    }
     feed
 }
 
@@ -334,6 +344,15 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         ];
         let path = own.iter().find_map(|own| path.strip_prefix(own)).unwrap();
         let task = f.task;
+        // The pull request of a life before.
+        let number = path.strip_prefix("pulls/").and_then(|n| n.parse().ok());
+        if let Some(number) = number.filter(|n: &u64| *n < task.pr) {
+            let found = f.pulls.iter().find(|p| p["number"] == number);
+            return Ok(found.map_or_else(
+                || Reply::new(404, ""),
+                |pull| Reply::new(200, pull.to_string()),
+            ));
+        }
         let path = task.path(path);
         let path = path.as_str();
         if req.method == Method::Post && path == "issues/40/labels" {
@@ -421,6 +440,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                         .with_header("x-total-count", f.statuses.len().to_string()),
                 );
             }
+            // Somebody deleted it.
+            "issues/12" if f.issue.is_null() => return Ok(Reply::new(404, "")),
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
@@ -466,7 +487,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 if f.fail_after_post && f.posts > 0 || f.fail_page && page == 2 {
                     return Ok(Reply::new(503, ""));
                 }
-                let mut pulls = f.pulls.iter().collect::<Vec<_>>();
+                let listed = |p: &&Value| p["number"].as_u64() != f.unlisted;
+                let mut pulls = f.pulls.iter().filter(listed).collect::<Vec<_>>();
                 pulls.sort_by_key(|p| std::cmp::Reverse(p["number"].as_u64()));
                 let size = if f.paged { 1 } else { 50 };
                 let rows = pulls.chunks(size).nth(page - 1).unwrap_or_default();
@@ -587,7 +609,8 @@ fn table(rows: Vec<Value>) -> ready::Rows {
 async fn bind(bus: &MemoryHub, repo: &str, issue: u64, host: &str) {
     let seat = worker(repo, issue);
     let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
-    let doc = json!({"seat":seat,"bindings":[{"number":1,"host":host}]});
+    let doc = json!({"seat":seat,"repo":repo,"issue":issue,
+        "bindings":[{"number":1,"host":host}]});
     bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
     let made = bus.connect("bridge.host-a").doc_create(&key, doc).await;
     assert!(matches!(
@@ -605,6 +628,34 @@ fn unlisted(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
 
 async fn apply(ingress: &Ingress, msg: &Message) -> Handled {
     ready::attempt(ingress, msg).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_copy_of_the_issues_reads_a_new_pull_request_whatever_becomes_of_its_ready() {
+    let heard = || [("demo".to_owned(), 40)];
+    // The branch moves while the pull request is made.
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        opening: NEXT,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert_eq!(service.find.take_heard(), heard());
+    // The answer is lost, and the next try finds it.
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        lose_reply: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert!(service.find.take_heard().is_empty());
+    // Whether this one binds it or not.
+    let _ = apply(&service, &msg).await;
+    assert_eq!(service.find.take_heard(), heard());
 }
 
 #[tokio::test(start_paused = true)]
@@ -940,6 +991,7 @@ mod claim;
 mod feed;
 mod follows;
 mod landed;
+mod life;
 mod reads;
 mod receipt_text;
 mod recovery;

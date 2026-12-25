@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "ov-20261224-101",
+    "kind": "req.bridge.override",
+    "v": 2,
+    "time": "20261224T120000Z",
+    "sender": "operator",
+    "until": "20261224T120500Z",
+    "reply": "_INBOX.operator.ov-20261224-101"
+  },
+  "body": {
+    "way": "seat-renew",
+    "item": {
+      "id": "worker.impl.hgl-ai.2734",
+      "at": 118,
+      "host": "host-a"
+    },
+    "reason": "the seat's document cannot be read: asks[0] has no kind",
+    "thread": "q-0123abcd"
+  }
+}

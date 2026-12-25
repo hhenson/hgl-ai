@@ -1,6 +1,7 @@
 use crate::build::Summary;
 use crate::parse::xml;
 use crate::redact::{redact_range, sensitive_ranges};
+use anyhow::Context;
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -31,7 +32,7 @@ pub fn read(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, false)
+    read_in(&dir, summary, step, bytes, false).map_err(|e| e.why)
 }
 
 /// Read a local excerpt for a shared transcript. The original files stay intact.
@@ -42,7 +43,7 @@ pub fn read_redacted(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, true)
+    read_in(&dir, summary, step, bytes, true).map_err(|e| e.why)
 }
 
 /// Read a run under a trusted local root, without following symlinks in the run path.
@@ -58,22 +59,109 @@ pub fn read_retained(
     read_saved(&dir, id, host, step, bytes)
 }
 
+/// The error is a [`NoStep`] where the run has no log of `step`.
 pub fn saved_redacted(
     dir: &Path,
     id: &str,
     host: &str,
     step: Option<&str>,
     bytes: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    let parent = dir.parent().ok_or("no log parent")?;
-    let root = open_dir(parent).map_err(|e| e.to_string())?;
-    let dir = open_file(&root, Path::new(id)).map_err(|e| e.to_string())?;
-    let summary = read_status(&dir, step)
-        .map_err(|e| e.to_string())?
-        .filter(|s| s.id == id && s.host == host)
-        .ok_or("log unavailable")?;
-    read_in(&dir, &summary, step, bytes, true)
+) -> anyhow::Result<Vec<u8>> {
+    let error = anyhow::Error::msg::<String>;
+    let parent = dir.parent().context("no log parent")?;
+    let root = open_dir(parent).map_err(|e| error(e.to_string()))?;
+    let dir = open_file(&root, Path::new(id)).map_err(|e| error(e.to_string()))?;
+    // A range that no log can have is told, whatever is left of the log.
+    let gone = |why| match byte_range(bytes, 0) {
+        Err(e) => error(e),
+        Ok(_) => Gone(why).into(),
+    };
+    let Some(summary) = read_status(&dir, step).map_err(|e| error(e.to_string()))? else {
+        let why = "log unavailable".to_owned();
+        return Err(match status_gone(&dir) {
+            true => gone(why),
+            false => error(why),
+        });
+    };
+    if summary.id != id || summary.host != host {
+        return Err(error("log unavailable".into()));
+    }
+    read_in(&dir, &summary, step, bytes, true).map_err(|e| {
+        if let Some(missing) = step.and_then(|step| NoStep::of(&summary, step)) {
+            return missing.into();
+        }
+        match e.gone {
+            true => gone(e.why),
+            false => error(e.why),
+        }
+    })
 }
+
+/// A file that the run has by its records is not there, as while its output is removed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Gone(String);
+
+/// Whether a file that [`read_status`] needs is not there.
+fn status_gone(dir: &std::fs::File) -> bool {
+    let absent = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+    match open_file(dir, Path::new(crate::store::STATUS_FILE)) {
+        Err(e) => absent(e),
+        Ok(file) => {
+            file.metadata().is_ok_and(|m| m.len() > MAX_STATUS)
+                && open_file(dir, Path::new(crate::store::LOG_INDEX)).is_err_and(absent)
+        }
+    }
+}
+
+/// Why [`read_in`] gives no bytes.
+struct Unread {
+    why: String,
+    /// The summary names the file, and it is not there.
+    gone: bool,
+}
+
+impl From<String> for Unread {
+    fn from(why: String) -> Self {
+        Self { why, gone: false }
+    }
+}
+
+impl From<&str> for Unread {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
+}
+
+/// A step was asked for that has no log. It holds the names that have one.
+#[derive(Debug, thiserror::Error)]
+#[error("no step of that name has a log, {}", with_log(.0))]
+pub(crate) struct NoStep(Vec<String>);
+
+fn with_log(names: &[String]) -> String {
+    match names {
+        [] => "and no other step has one yet".into(),
+        names => format!("these have one: {}", names.join(", ")),
+    }
+}
+
+impl NoStep {
+    /// None where `step` has a log, and for a report: that is named by its path.
+    fn of(summary: &Summary, step: &str) -> Option<Self> {
+        if step.starts_with("artifacts/") {
+            return None;
+        }
+        let mut names = Vec::new();
+        for s in summary.steps.iter().filter(|s| s.log.is_some()) {
+            names.push(s.name.clone());
+            if s.first_attempt.is_some() {
+                names.push(format!("{}@first", s.name));
+            }
+        }
+        (!names.iter().any(|name| name == step)).then_some(Self(names))
+    }
+}
+
 fn read_saved(
     dir: &std::fs::File,
     id: &str,
@@ -85,7 +173,7 @@ fn read_saved(
         .ok()
         .flatten()
         .filter(|s| s.id == id && s.host == host)?;
-    Some(read_in(dir, &s, step, bytes, false))
+    Some(read_in(dir, &s, step, bytes, false).map_err(|e| e.why))
 }
 
 fn read_in(
@@ -94,7 +182,7 @@ fn read_in(
     step: Option<&str>,
     bytes: Option<&str>,
     redact: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Unread> {
     let step = match step {
         Some(s) => s,
         None => {
@@ -167,7 +255,10 @@ fn read_in(
     if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err("invalid log path".into());
     }
-    let mut f = open_file(dir, path).map_err(|e| e.to_string())?;
+    let mut f = open_file(dir, path).map_err(|e| Unread {
+        gone: e.kind() == io::ErrorKind::NotFound,
+        why: e.to_string(),
+    })?;
     let metadata = f.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() {
         return Err("log is not a regular file".into());
@@ -175,7 +266,7 @@ fn read_in(
     let len = metadata.len();
     let range = byte_range(bytes, len)?;
     if redact {
-        return redacted_reader(f.take(len), range).map_err(|e| e.to_string());
+        return Ok(redacted_reader(f.take(len), range).map_err(|e| e.to_string())?);
     }
     f.seek(SeekFrom::Start(range.start))
         .map_err(|e| e.to_string())?;
@@ -463,6 +554,44 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_step_names_the_logs_of_the_run_and_of_no_other_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let task = base.path().join("task");
+        let dir = task.join("id");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = summary();
+        let mut row = StepSummary::new("suite", StepStatus::Pass);
+        row.log = Some("suite.log".into());
+        row.first_attempt = Some(Box::new(crate::build::FailedAttempt {
+            exit: Some(1),
+            reason: None,
+            wall_ms: 1,
+            log_bytes: 0,
+            errors: 0,
+            warnings: 0,
+            artifacts: Vec::new(),
+        }));
+        s.steps.push(row);
+        crate::store::write_final(&dir, &s).unwrap();
+        let ask = |task: &Path, step: &str| {
+            saved_redacted(&task.join("id"), "id", "host", Some(step), None).unwrap_err()
+        };
+        let missing = ask(&task, "other");
+        assert!(missing.is::<NoStep>());
+        assert_eq!(
+            missing.to_string(),
+            "no step of that name has a log, these have one: suite, suite@first"
+        );
+        assert!(!ask(&task, "artifacts/other/report").is::<NoStep>());
+        // The same run, id and host, behind a link in place of the task's directory.
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&task, &link).unwrap();
+        let refused = ask(&link, "other");
+        assert!(!refused.is::<NoStep>(), "{refused}");
+        assert!(!refused.to_string().contains("suite"), "{refused}");
+    }
+
+    #[test]
     fn untrusted_summary_cannot_expand_file_access() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("artifacts/check")).unwrap();
@@ -572,7 +701,9 @@ mod tests {
         let mut step = StepSummary::new("check", StepStatus::Fail);
         step.log = Some("check.log".into());
         s.steps.push(step);
-        let cases = crate::redact::tests::cases();
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../../kit/tests/fixtures/redaction.json"))
+                .unwrap();
         for (kind, case) in ["inline", "whole"].iter().flat_map(|kind| {
             cases[kind]
                 .as_array()

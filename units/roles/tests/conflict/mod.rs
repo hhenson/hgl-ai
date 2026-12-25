@@ -5,6 +5,11 @@ impl Fixture {
     /// A task whose branch conflicts with main in `both`, and in `gone`, which it deleted.
     /// The checkout is a linked worktree. Returns main.
     pub fn conflicting(&self) -> String {
+        self.conflicting_with(&[])
+    }
+
+    /// The same with more files that the branch deleted and main changed.
+    fn conflicting_with(&self, more: &[String]) -> String {
         let shared = self.root.join("clone");
         fs::rename(&self.src, &shared).unwrap();
         let clone = |args: &[&str]| self.git.run(&shared, args).unwrap();
@@ -15,8 +20,17 @@ impl Fixture {
             clone(&["add", "--all"]);
             clone(&["commit", "-qm", "change"]);
         };
+        let put = |text: &str| {
+            for name in more {
+                let path = shared.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+        };
+        put("base\n");
         commit(&[("both", "base\n"), ("gone", "base\n")]);
         clone(&["checkout", "-q", "-B", "main"]);
+        put("main\n");
         // Main's own content is not for the author's checks to refuse.
         commit(&[
             ("both", "main\n"),
@@ -27,6 +41,9 @@ impl Fixture {
         clone(&["push", "-q", "origin", "main"]);
         clone(&["checkout", "-q", "q12-fix"]);
         fs::remove_file(shared.join("gone")).unwrap();
+        for name in more {
+            fs::remove_file(shared.join(name)).unwrap();
+        }
         commit(&[("both", "task\n")]);
         clone(&["push", "-q", "origin", "q12-fix"]);
         clone(&["checkout", "-q", "--detach"]);
@@ -103,6 +120,25 @@ fn a_model_that_only_edits_files_settles_a_conflict_with_main() {
     assert!(!f.prompt().contains("merged main at"));
 }
 
+/// hgl-ai#4880: the model has no Git to tell apart two names that are cut.
+#[test]
+fn long_names_of_conflicted_files_are_told_whole() {
+    let f = Fixture::new();
+    let long = "long/".repeat(50);
+    let more = ["a", "b"].map(|end| format!("{long}{end}"));
+    let main = f.conflicting_with(&more);
+    f.model("echo settled >both; rm -r gone long");
+    let r = f.turn(&sent_back(&main));
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    let prompt = f.prompt();
+    for name in &more {
+        let line =
+            format!("- {name}: deleted or renamed on this branch, changed on main, no markers\n");
+        assert!(prompt.contains(&line), "{line}: {prompt}");
+    }
+}
+
 #[test]
 fn markers_left_in_a_file_hold_the_merge_until_a_later_turn_settles_them() {
     let f = Fixture::new();
@@ -121,7 +157,7 @@ fn markers_left_in_a_file_hold_the_merge_until_a_later_turn_settles_them() {
     for part in [
         "<<<<<<< ",
         "\ntask\n||||||| ",
-        "\nbase\n=======\nmain\n>>>>>>> ",
+        &format!("\nbase\n======= {main}\nmain\n>>>>>>> "),
     ] {
         assert!(seen.contains(part), "{seen}");
     }
@@ -140,6 +176,97 @@ fn markers_left_in_a_file_hold_the_merge_until_a_later_turn_settles_them() {
     assert_eq!(f.rev("HEAD^1^"), Some(before));
     assert_eq!(f.show("HEAD^1:own"), "new\n");
     assert!(f.rev("HEAD^1:other").is_none() && f.rev("HEAD^1:gone").is_none());
+}
+
+/// hgl-ai#4572: the worker has no Git, so the role brings back what it spoiled.
+#[test]
+fn a_spoiled_merge_is_offered_afresh_as_a_file_or_whole() {
+    let f = Fixture::new();
+    let main = f.conflicting();
+    let before = f.head();
+    let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
+    let whole = |file: &str| {
+        let text = said(file);
+        for part in [
+            "<<<<<<< ",
+            "\ntask\n||||||| ",
+            &format!("\nbase\n======= {main}\nmain\n>>>>>>> "),
+        ] {
+            assert!(text.contains(part), "{file}: {part}: {text}");
+        }
+    };
+    let held = |r: &Value| {
+        let why = r["round_end"]["refusal"].as_str().unwrap_or_default();
+        assert!(why.contains("unresolved conflict: both:"), "{r}");
+        why.to_owned()
+    };
+    let later = |n: u32, refusal: &str| {
+        let mut j = assign();
+        j["owed"] = json!({"turn":format!("evt-{n}"),"refusal":refusal});
+        j["turn_id"] = json!(format!("20261219T1{n}0000Z-host-a-impl-demo-12-1-{n}"));
+        j
+    };
+
+    // One turn empties the file and asks for it: the next one finds it whole.
+    f.model(": >both; test ! -s both; hgl-ai roles merge-again --file both >../../../first");
+    let why = held(&f.turn(&sent_back(&main)));
+
+    // That one loses it, and a marker holds the merge.
+    f.model("cp both ../../../next; echo '<<<<<<< lost' >both");
+    let why = held(&f.turn(&later(2, &why)));
+    whole("next");
+
+    // A later one gets the file back too, and nothing else is touched.
+    f.model(
+        "if hgl-ai roles merge-again --file nothing >../../../none 2>&1; then exit 1; fi; \
+         rm both gone; mkdir both; echo mine >both/new; \
+         if hgl-ai roles merge-again --file both >../../../way 2>&1; then exit 1; fi; \
+         mv both/new ../../../new; rmdir both; \
+         hgl-ai roles merge-again --file both >../../../one; \
+         test ! -e gone; cp both ../../../file",
+    );
+    let why = held(&f.turn(&later(3, &why)));
+    whole("file");
+    assert_eq!(said("new"), "mine\n");
+    assert!(
+        said("way").contains("both is in the way"),
+        "{}",
+        said("way")
+    );
+    assert!(said("none").contains("the merge left no file nothing"));
+    let one = said("one");
+    assert!(one.contains("- both: both sides changed it\n"), "{one}");
+    assert!(f.prompt().contains("hgl-ai roles merge-again --file FILE"));
+
+    // Then the whole merge begins again, without what was done to it.
+    f.model(
+        ": >both; echo mine >other; echo new >own; hgl-ai roles merge-again >../../../all; \
+         test ! -e own; cp gone other ../../..",
+    );
+    let why = held(&f.turn(&later(4, &why)));
+    assert_eq!(said("gone"), "main\n");
+    assert_eq!(said("other"), f.show(&format!("{main}:other")));
+    assert!(said("all").contains("The merge began again."));
+
+    // The turn after it finds the file whole, and settles the same merge.
+    f.model("cp both ../../../found; echo settled >both");
+    let r = f.turn(&later(5, &why));
+    whole("found");
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!(
+        (f.rev("HEAD^1"), f.rev("HEAD^2")),
+        (Some(before), Some(main))
+    );
+    assert_eq!(f.show("HEAD:both"), "settled\n");
+    assert!(f.rev("HEAD:own").is_none());
+
+    // No merge waits any more.
+    f.model("if hgl-ai roles merge-again >../../../none 2>&1; then exit 1; fi");
+    let mut j = assign();
+    j["turn_id"] = json!("20261219T160000Z-host-a-impl-demo-12-1-6");
+    f.pushed(&f.turn(&j));
+    assert!(said("none").contains("no merge of the role waits"));
 }
 
 #[test]
@@ -195,21 +322,29 @@ fn a_conflict_that_no_edit_settles_is_not_merged_and_the_prompt_says_why() {
     };
     pin("2");
     git(&["push", "-q", "origin", "q12-fix"]);
-    let before = f.head();
     git(&["checkout", "-q", "--detach", "origin/main"]);
     pin("3");
     git(&["push", "-q", "origin", "HEAD:main"]);
     let main = f.head();
     git(&["checkout", "-q", "q12-fix"]);
-    f.model("echo note >own");
-    let r = f.turn(&sent_back(&main));
-    f.pushed(&r);
-    assert_eq!(f.rev("HEAD^1"), Some(before));
-    assert!(f.rev("HEAD^2").is_none());
-    let prompt = f.prompt();
-    assert!(prompt.contains("could not merge main"), "{prompt}");
-    assert!(
-        prompt.contains("both sides moved the submodule dep"),
-        "{prompt}"
-    );
+    // Sent back, and met by a turn that takes main of itself.
+    let mut own = main_moved::findings();
+    own["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    for (req, said) in [
+        (sent_back(&main), "could not merge main"),
+        (own, "goes on without the newest main"),
+    ] {
+        let before = f.head();
+        f.model("echo note >>own");
+        let r = f.turn(&req);
+        f.pushed(&r);
+        assert_eq!(f.rev("HEAD^1"), Some(before));
+        assert!(f.rev("HEAD^2").is_none());
+        let prompt = f.prompt();
+        assert!(prompt.contains(said), "{prompt}");
+        assert!(
+            prompt.contains("both sides moved the submodule dep"),
+            "{prompt}"
+        );
+    }
 }

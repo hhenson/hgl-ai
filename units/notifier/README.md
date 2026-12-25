@@ -1,19 +1,26 @@
 # Notifier
 
-First slice of hgl-ai#2400: what is urgent goes to the owner **at once**, by push or email,
-and is tried again until a channel takes it. The digest, the report and stalls follow
+Part of hgl-ai#2400: what is urgent, and each release that is out, goes to the owner
+**at once**, by push or email, and is tried again until a channel takes it. Only a row of `wakes`
+at the stage `instead` lets one wait, for some minutes ("An event that waits"). It also keeps the owner's
+report ("The report") and times the gates ("Gate speed"). The digest and stalls follow
 ("Left", below).
 
-- Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), the kit's `health`, and
+- Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `doc.notifier.report.v1`,
+  `doc.notifier.wakes.v1`, `note.wake.v1`, the kit's `health`, and
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
-  `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, every `evt.<unit>.override`
-  (`override-record.v1`) and `doc.rules.v2`.
-- Commands: `hgl-ai notifier serve`, `health`, `override skip|unskip MESSAGE --reason ...`.
+  `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
+  `evt.release.published.v1`, `evt.release.stopped.v1`, every `evt.<unit>.override`
+  (`override-record.v1`) and `doc.rules.v2`. For the report `evt.owner.answer.v1`, and for the
+  gate speed `evt.scheduler.tick.v1`, `doc.builder.build.v2` and `doc.tester.run.v2`.
+- Commands: `hgl-ai notifier serve`, `health`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
+  `hgl-ai report post`, `report list`.
 
 ## What is sent
 
-A row of `urgent` in the rules decides, and nothing in this unit. An event that matches no
+Each release is sent ("A release", below). For every other event a row of `urgent` in the
+rules decides, and nothing in this unit. An event that matches no
 row sends nothing. The rows are read again for each event. The first rules document has
 these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 
@@ -22,6 +29,14 @@ these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 { "event": "evt.deploy.rolled_back" }
 { "event": "evt.receiver.report" }
 ```
+
+The row `{ "event": "evt.builder.fault" }` sends a fault that the builder finds in main.
+
+The row `{ "event": "evt.release.stopped" }` sends each stop of a release run or of a sync with
+GitHub that a person has to end, once ([release](../release/README.md), "What the operator is
+told"). Its title names the repository, what stopped, the reason and the command that goes on. A
+long reason is cut and the command stays whole. A command that does not fit in `title_chars` even
+without the reason is left out: `hgl-ai release status` shows it.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
 --reason TEXT` replaces the whole list, so send every row.
@@ -33,6 +48,25 @@ A title is one line, bounded, with known secrets and home paths masked, since it
 fleet. No context is sent. The link is the question's thread on the console, or else the
 issue or pull request, or else the console.
 
+### A release
+
+`evt.release.published` needs no row: the owner is told of each release (hgl-ai#4341). Its
+message goes with normal priority and has a line for each of these that there is:
+
+- the repository and the version, which alone are the push's title and the email's subject;
+- what was missing, where an override let it out;
+- the checks that were set aside;
+- the headlines of what is new, up to `release_headlines`, and the count of the rest;
+- the links.
+
+Each line's parts are masked and cut as a title is. An address is masked and not cut; one
+of more than 1000 bytes is only counted. Of what was missing, the checks and the links, 10
+each are shown and the rest counted.
+
+The text and its link have at most 4000 bytes together, since an ntfy server takes 4096
+unless it is set otherwise. Where they would have more, the parts are cut shorter, down to
+100 characters; then fewer headlines are shown, and last fewer of the rest.
+
 ## Delivery
 
 1. The item is written as `unsent` before the event is acknowledged.
@@ -42,14 +76,137 @@ issue or pull request, or else the console.
    A new item goes before those that failed.
 4. Where only the record of a delivery fails, the record is written again and the message is
    not sent again. A process killed between the two sends it once more after its restart.
-5. A question that is withdrawn before a channel took it is `dropped`.
+5. A question that its own seat withdraws before a channel took it is `dropped`. Another
+   seat's withdrawal drops nothing, as the owner unit refuses it. The item keeps the thread
+   and the seat in `asked`, since the question's event can expire first.
 
 With no channel set, items stay `unsent`. The health check `delivery` says how many wait and
 why the oldest does. Both are warnings, so a dead channel does not roll the unit back.
 
-The **first** start on a hub sends urgent events of the last `first_start_minutes` only: the
+The **first** start on a hub sends events of the last `first_start_minutes` only: the
 hub gives a new reader 14 days of them. `doc.notifier.begun` holds that time. Later starts
 send all that came while the unit was down.
+
+## What wakes the deputy
+
+A row of `wakes` in the rules names an event as one of `urgent` does (page 9, "What wakes
+it, later"). The two lists are apart: an event can match both, either or none. `wakes` never
+decides whether the owner gets it, and only the stage `instead` changes when. A release can match a row too; its note has the first
+line of its message as the title.
+
+| Stage | What it does |
+| --- | --- |
+| `count` | Counts the wakes and starts nothing |
+| `beside` | Counts them, and sends the deputy a `note.wake` for each, up to `per_day` |
+| `instead` | As `beside`, and the owner's event waits up to `minutes` for the deputy's message ("An event that waits") |
+
+- **One wake** is the events of one row and one subject within `gather_minutes` (5, at most
+  a day) of the first. The note goes when that time is over, with the number of the others in
+  `more`. The subject is the unit of a roll-back; else the thread, the task, the step of a
+  builder's fault, the message of an override or the repository; else the event itself.
+- **The day** is that of a wake's first event, in UTC, also for the limit. Past the limit the
+  count goes on.
+- Each row that an event matches counts it. One note at most tells of it: one that already
+  gathers its subject, or else that of the first `beside` or `instead` row with room for one.
+  That row also decides whether the event waits.
+- What the deputy itself sends wakes nothing. With no `deputy` in the rules no note is sent.
+- The item of each event of a wake gets the note's id as `wake`.
+- An event that is read after its wake's note went, as after a restart, is counted in that
+  wake and its item names the note. The note's `more` does not have it.
+- `doc.notifier.wakes`, this unit's own, holds the counts and what still gathers, so a
+  restart loses and repeats nothing. A process killed after a note and before its record
+  sends the note again under its id, which the hub stores once within its duplicate window.
+- The unit keeps that record to 1 MiB. The hub takes 64 KiB more and refuses a larger document
+  whole, and with it the count. A row of more than 1024 bytes is kept as its event and a digest.
+  Where the record would still have more, these give way in turn, and a log line says how many:
+  1. Gatherings end early, those whose note still waits last. A later event of such a subject
+     counts as a new wake.
+  2. The rows of a day with one event and stage are counted together, as `(rows)=others`, the
+     oldest day first. The limit of a day then counts the notes of all of them.
+  3. The oldest days are dropped.
+  4. Last, gatherings end whose note is out and whose events wait for its answer.
+- `hgl-ai notifier wakes` shows each day by row, for `keep_days`. The health check `wakes`
+  shows today and seven days. A row at another stage is counted as another row. Where rows
+  were counted together, health warns and shows their sum on a line of its own, a row's own
+  counts as "at least", and its notes as the limit counts them.
+
+### An event that waits
+
+At the stage `instead`, an event that the owner gets waits for `minutes` (a day at most) from
+when the hub took it. One that joins a wake waits until the end of that wake's first event.
+
+- **The note** says `until` when. It goes once the events are gathered, and at the latest after
+  half of `minutes`, so that the deputy has the other half. An event that comes after it and
+  within `gather_minutes` is of the same wake, and goes out at once.
+- **The deputy's message** goes out as soon as it is there, above the event's own title and
+  link, once for each event of the wake. The push's title and the email's subject stay the
+  event's own. The text is masked, without blank lines and cut to 1500 bytes, or to fewer so
+  that the event stays whole. The item keeps it in `said`.
+- **Only an answer to that wake counts:** an `evt.roles.question` of the deputy's seat, of type
+  `message`, whose `note` is the id of the note, and which is not `thread_only`.
+- **Nothing cancels the event.** Its item is written with the end of the wait as `next_at`, so
+  it goes out then by itself: without a message, with one that does not count, after a dead
+  turn, and after a restart. If that time passed while the unit was down, it goes at the start.
+- **A later message is not sent,** also where the event went out and no channel has taken it
+  yet. It is in the thread. Nor is an answer to such a wake, or a `thread_only` message, sent
+  as an event of its own where a row of `urgent` names it. The id of such a wake's note begins
+  with `wake-instead-`, by which its answer is known at any time.
+- `doc.notifier.wake.<note id>`, this unit's own, holds which events wait for the answer and
+  until when, so a restart needs no record of wakes for it. A start deletes those that are over.
+- **What never waits:** a `p1`; an event past `per_day` or without a deputy; one read after its
+  wake's note went; and one whose wait cannot be recorded. Where no event of a wake waits, its
+  note says `beside`.
+- The health check `delivery` says how many are held, which is no warning.
+
+## The report
+
+`hgl-ai report post --from SEAT (--body TEXT | --body-file FILE)` writes `doc.notifier.report`
+(v2's `status post`). `SEAT` is `HGL_AI_SEAT` where `--from` is not given, and `-` is standard
+input. A body has at most 64 KiB. The document is the notifier's own, so the command goes with
+`[notifier.hub]`: it runs where that key can be read, and not in a role's turn. The service need
+not run, but it has to have started once on the hub.
+
+A report covers the time since the one before it, or since the service's first start:
+
+- `overrides` are counted by unit and way. `count` has the refused ones too.
+- `aside` has each message that a `skip` set aside and no `unskip` gave again. Its `kind` is
+  `unknown` for a note and for an event that the notifier does not consume: no record that it
+  may read names it.
+- `decisions` are the owner's answers, the newest 50, masked and cut to 360 characters.
+- `questions` are those still open, the newest 50, also from before that time. One goes when the
+  owner answers it, its own seat withdraws it or the operator closes its thread.
+- `reports` keeps the newest 20, up to 512 KiB. `more_reports` counts the earlier ones that are
+  gone.
+- `train` and `conflicts` are not written. A `review_checkpoint` that is there stays.
+
+The events are read by their places on the hub, so a restart loses and repeats nothing. `read`,
+and the `seat` of a question, are the notifier's own parts of the document.
+
+`hgl-ai report list [--days N] [--max N]` shows the reports of 7 days, at most 20, the newest
+first, and what the newest covers. `--periodic YYYYMMDDTHHMMSSZ` looks for the report whose first
+line is `Periodic status for` that time. It says `absent` only where the document still holds each
+report since then, and fails otherwise.
+
+## Gate speed
+
+With `gate_speed` set, each tick of the schedule `gate-speed` asks for the UTC hour that is over:
+how long the gates of these repositories took on Linux and macOS, with the median, the p90 and the
+hour before it. `hgl-ai report list --gate-speed` shows the last 24 hours' reports.
+
+- **A gate** is a build with the purpose `gate` that passed or failed, and the first release run of
+  it that passed or failed. Its time is the `wall_ms` of both, without the waits between, and it
+  counts in the hour in which the last one ended. v2 had both in one run. Reused work and a build
+  with a step left out do not count.
+- **An hour waits** while a gate that was asked by its end has no result, up to 6 hours after the
+  gate was asked. Then the hours that ended in that time are reported as partial, and no later
+  hour counts that gate as open. It is tried each minute, and no urgent event waits for it. Hours that were
+  missed are reported in their order at the next tick.
+- **The page.** The first hour in which the first repository has a median under 15 minutes on both
+  platforms, and whose records are complete, sends the owner one urgent item,
+  `doc.notifier.item.gate-speed-lift`, delivered as any other. No row of `urgent` covers it, and it
+  is sent once for a hub.
+- `doc.notifier.gate-speed`, this unit's own, holds the reports, the hours asked and reported, and
+  the page. The health check `gate-speed` shows how far it is.
 
 ## Settings
 
@@ -62,6 +219,7 @@ health` after a change tries waiting items on new channels at once.
 [notifier]
 console_url = "https://console.example"                       # optional
 issue_url = "https://forge.example/owner/{repo}/issues/{n}"   # optional
+gate_speed = ["release-repo", "other-repo"]                    # optional, see "Gate speed"
 
 [notifier.hub]
 url = "nats://hub.example"
@@ -98,9 +256,10 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `attempt_seconds` | 10 | 1 to 120 | One channel's attempt |
 | `retry_min_seconds` | 30 | 1 to 3600 | The first wait after a failure |
 | `retry_max_seconds` | 1800 | 1 to 86400 | Up to which the wait doubles |
-| `title_chars` | 200 | 20 to 1000 | Characters of a title |
-| `keep_days` | 30 | 15 to 3650 | Records of items that are over; deleted at a start |
+| `title_chars` | 200 | 20 to 1000 | Characters of a title, and of each headline of a release |
+| `keep_days` | 30 | 15 to 3650 | Records of items that are over, deleted at a start; and the days of `wakes` |
 | `first_start_minutes` | 60 | 0 to 20160 | See "Delivery" |
+| `release_headlines` | 5 | 1 to 20 | Headlines in the message of a release |
 
 ## Source in v2
 
@@ -112,7 +271,30 @@ Copied at `fae84b3177ab514c1e0b390b6f6fa8a98cfec344`.
 | `Notify`, `SmtpTls` and the channel checks of `crates/config/src/console.rs` | `src/channel.rs` | `to` is required: there are no console users here |
 | `on_new_question`, `on_status_from`, `tell_status`, `send_disk`, `p1_retry`, `disk_retry`, `p1_backoff`, `p1_loop`, `restore`, `restore_disk`, `undelivered` of `crates/console/src/service.rs` | `src/item.rs`, `src/sender.rs`, `src/service.rs` | The lists under `P1_KEY` and `DISK_KEY` are one document for each item, each with its own wait. The rules' rows replace the alert markers |
 
-From units: `redact.rs` with its cases and the shape of `settings.rs` from the coordinator,
+Copied at `825164c7a`, the commit that hgl-ai#5320 was checked at.
+
+| From | To | Changed |
+| --- | --- | --- |
+| `crates/gh/src/coord/gate_speed.rs` | `src/gate_speed.rs` | One document in place of the keys `coord.gate-speed.*`. The page is an item. The comment on the forge is not carried |
+| `crates/gh/src/coord/build_speed.rs` | `src/build_speed.rs` | The builder's and the tester's records in place of v2's runs. Each has one writer, so v2's proof by delivery, movement and archive is gone |
+| `status_post`, `statuses`, `periodic_status` of `crates/owner/src/lib.rs`, the shape of `digest.rs`, `is_periodic_for` of `crates/proto/src/runbook.rs` | `src/report.rs` | One document in place of a stream |
+
+**The hourly comment on hgl-ai#1794 is not carried:** the notifier may not ask for
+`req.forge.write` (`contracts/forge/hub.toml`), and the report is its document. So these tests of
+`gate_speed.rs`, all of that comment or of v2's stream, have nothing to test here:
+`a_lost_reply_waits_for_the_original_writer_even_after_rotation`,
+`a_hold_during_the_dispatch_save_leaves_the_report_retryable`,
+`github_report_retries_only_after_a_confirmed_http_refusal`,
+`forgejo_comment_windows_resume_and_settle_a_marker_before_the_tail`,
+`offset_comment_scan_revisits_a_marker_shifted_by_deletion`,
+`deletion_between_offset_reads_keeps_the_resend_pending`,
+`github_resend_requires_verified_coverage_and_can_resend_after_twenty_comments`,
+`a_verified_101_comment_range_resends_once_across_recovery_calls`,
+`incomplete_github_pagination_keeps_the_report_pending`,
+`resend_read_limit_leaves_report_pending_and_the_hourly_lease_available` and
+`a_stream_duplicate_ack_cannot_substitute_for_the_protected_gate_page`.
+
+From units: the line layout of `redact.rs` and the shape of `settings.rs` from the coordinator,
 `schema.rs`, `build.rs` and `way.rs` from usage.
 
 ## Left of hgl-ai#2400
@@ -121,8 +303,12 @@ From units: `redact.rs` with its cases and the shape of `settings.rs` from the c
 - The digest at `evt.scheduler.tick`, with the hourly `p2` batch, `evt.lander.landed`, the
   overrides and what is set aside. It can read the events by place, so nothing that is
   passed over now is lost to it while the hub holds it.
-- `doc.notifier.report`, `hgl-ai report post` and `list`, and the gate-speed report with its
-  page.
+- What v2 appended to a report: the paused hosts, yesterday's landing times and the review table.
+  The card also asks for the table of tasks as **state** has it.
+- A report from a role's turn: v2's controller posted it there. It needs a request to the notifier,
+  which no contract has (hgl-ai#5344).
+- No unit sends `evt.scheduler.tick` yet, so no gate-speed report is made until the scheduler is
+  there.
 - A question that was answered, not withdrawn, before a channel took it is still sent.
 
 Run `sh ci/v3-gate.sh --hub notifier` on Linux, and with `--integration` for the real program

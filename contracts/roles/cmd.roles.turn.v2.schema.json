@@ -7,7 +7,7 @@
       "items": {
         "type": "string"
       },
-      "description": "The arguments after the command's name. Added (#2964): `--prepared-v1` on the invocation of a bound turn (a worker's or a topic's, whose request has `binding.number`): roles then sends exactly one `prepared` (cmd.bridge.prepared.v1) on the bridge's private endpoint before any effect of the turn, and launches, mutates or removes only after a matching `accepted`. An older roles binary accepts only the exact command and refuses the invocation, so it cannot write unprepared; a request field alone could be ignored. Without the flag the turn is the legacy form, which every earlier example is, and sends no `prepared`."
+      "description": "The arguments after the command's name. Added (#2964): `--prepared-v1` on the invocation of a bound turn (a worker's or a topic's, whose request has `binding.number`): roles then sends one `prepared` (cmd.bridge.prepared.v1) on the bridge's private endpoint before any effect of the turn's own work, and launches, mutates or removes only after a matching `accepted`. The recovery of the old writer's debt comes first, and a turn that stops after the owed round end sends none. An older roles binary accepts only the exact command and refuses the invocation, so it cannot write unprepared; a request field alone could be ignored. Without the flag the turn is the legacy form, which every earlier example is, and sends no `prepared`."
     },
     "request": {
       "type": "object",
@@ -274,6 +274,11 @@
             }
           ]
         },
+        "life": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Added (hgl-ai#4464): the life of the task that the turn is of, by the place in EVT of the event that opened its issue again (the coordinator's). The task is `target`'s, or for a control seat `topic.seat`'s. Roles gives it to `hgl-ai tree make` as `life` (cmd.tree.make.v1) in every turn that takes the tree, a reviewer's at a head too. Absent: the task's first life. Not `binding.number`, which each worker counts for itself."
+        },
         "notes": {
           "type": "array",
           "items": {
@@ -314,7 +319,7 @@
             ],
             "description": "v2 Job.notes with optional matched. A valid terminal pass or failure retires only the matched id. A mismatch leaves the wait outstanding. Automatic Ready requires a matched build for purpose ready with the requested full head and build ref. Apply the release pass checks in note.test.v1."
           },
-          "description": "The notes the turn delivers."
+          "description": "The notes the turn delivers. The architect's turn for layer lines has one or more, all `distil` (note.distil); the most that it may have is a setting, which this contract does not fix."
         },
         "set_trees": {
           "type": "array",
@@ -665,7 +670,7 @@
               "pattern": "^[0-9a-f]{40}$"
             }
           },
-          "description": "Added (#2445): the versions (commits) of the three base layers that the turn's prompt is built on; a new session starts with them in their order (page 2, context in layers)."
+          "description": "Added (#2445): the versions (commits) of the three base layers that the turn's prompt is built on; a new session starts with them in their order (page 2, context in layers). Where the session goes on, the versions that it has, from its binding (doc.bridge.seat `layers`)."
         },
         "owner_thread": {
           "type": "object",
@@ -721,13 +726,62 @@
                   "text"
                 ]
               }
+            },
+            "since": {
+              "type": "object",
+              "properties": {
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "The revision of doc.rules whose lines the session was given last (doc.bridge.seat, the binding's `ways`). Absent: it was given none."
+                },
+                "changed": {
+                  "type": "array",
+                  "items": {
+                    "description": "The `id` of a line in `lines`.",
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$"
+                  },
+                  "description": "The lines that are new to the session or reworded. Empty: none is."
+                },
+                "gone": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "description": "The row of `ways` in doc.rules that the line was from.",
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$"
+                      },
+                      "text": {
+                        "description": "The line as the session was given it last.",
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "text"
+                    ]
+                  },
+                  "description": "The lines that the session was given and that hold no more: taken back, or no longer for this role. Empty: none is."
+                }
+              },
+              "required": [
+                "changed",
+                "gone"
+              ],
+              "description": "Added (hgl-ai#5065): what changed since the session was given its lines. Only for a session that goes on, and only where its lines changed; `lines` is whole all the same. A new session has none."
             }
           },
           "required": [
             "revision",
             "lines"
           ],
-          "description": "Added (hgl-ai#3983): the owner's ways of working that are for the role of this turn, or for all, whole. A running session gets a change with its next turn. Absent: there is none."
+          "description": "Added (hgl-ai#3983): the owner's ways of working that are for the role of this turn, or for all, whole. A running session gets a change with its next turn, and `since` says what changed. After the last line is taken back, `lines` is empty in one request, with `since`. Absent: there is none."
         }
       },
       "required": [
@@ -737,7 +791,7 @@
         "binding",
         "target"
       ],
-      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`. Added (#2445): the seat by its parts, the worker's binding, the handoff record in force, for a new session the task's text and the earlier notes, a probe's answer to expect, an owed round end, and a control seat's topic and open topics. Gone with the reviewer's copy: `copies` and `tree_gone`. Added (hgl-ai#3953), for the deputy: `owner_thread` and `since`. Added (hgl-ai#3983): `ways`.",
+      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`. Added (#2445): the seat by its parts, the worker's binding, the handoff record in force, for a new session the task's text and the earlier notes, a probe's answer to expect, an owed round end, and a control seat's topic and open topics. Gone with the reviewer's copy: `copies` and `tree_gone`. Added (hgl-ai#3953), for the deputy: `owner_thread` and `since`. Added (hgl-ai#3983): `ways`. Added (hgl-ai#4464): `life`.",
       "oneOf": [
         {
           "required": [

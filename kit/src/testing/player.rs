@@ -371,12 +371,14 @@ pub fn contract_of(unit: &str, kind: &str, v: u32) -> String {
 }
 
 /// The contract of a document that `unit` wrote, from those it provides. The kit's
-/// own: `aside.v1`, and `override-record.v1` for the record of an override.
+/// own: `aside.v1`, and `override-record.v1` and `override-part.v1` for the record of an
+/// override and a part of it.
 pub fn doc_contract_of(unit: &UnitToml, name: &str) -> Option<String> {
     let own = format!("doc.{}.", unit.name);
     match name.strip_prefix(&own)?.split('.').next()? {
         "aside" => return Some("aside.v1".into()),
         "override" => return Some("override-record.v1".into()),
+        "override-part" => return Some("override-part.v1".into()),
         _ => {}
     }
     longest_stem(unit.provides.iter().map(String::as_str), name)
@@ -584,11 +586,29 @@ fn address(seat: &str, env: &mut serde_json::Map<String, Value>) -> Result<(), S
     Ok(())
 }
 
-/// A seat, as [`Player::seat`] names one, whose notes `filters` read: `own` where they
-/// read it, else one of any kind with the parts that a filter fixes. `None`: they read
-/// the notes of no seat.
-pub(super) fn seat_read(filters: &[String], own: &str) -> Option<String> {
-    if filters.iter().any(|f| matches(f, &format!("note.{own}"))) {
+/// The seat of a filter that names one exactly, `note.control.desk`: no wildcard, and a seat
+/// that [`Seat`] accepts.
+fn exact_seat(filter: &str) -> Option<&str> {
+    let seat = filter.strip_prefix("note.")?;
+    let exact = !seat.split('.').any(|t| t == "*" || t == ">");
+    (exact && seat_of(seat).is_ok()).then_some(seat)
+}
+
+/// A seat, as [`Player::seat`] names one, whose notes `filters` read. In this order: the
+/// `served` seat that a fixture named, where they read it; a seat that a filter names
+/// exactly, whatever the order of the filters (a wildcard beside it reads the notes of
+/// seats that the unit does not serve, for which the player makes one up); `own`, where
+/// they read it; else one of any kind with the parts that a filter fixes. `None`: they
+/// read the notes of no seat.
+pub(super) fn seat_read(filters: &[String], own: &str, served: Option<&str>) -> Option<String> {
+    let reads = |seat: &str| filters.iter().any(|f| matches(f, &format!("note.{seat}")));
+    if let Some(seat) = served.filter(|s| reads(s)) {
+        return Some(seat.to_owned());
+    }
+    if let Some(seat) = filters.iter().find_map(|f| exact_seat(f)) {
+        return Some(seat.to_owned());
+    }
+    if reads(own) {
         return Some(own.to_owned());
     }
     let models = [
@@ -626,6 +646,8 @@ pub struct Player {
     /// The documents and the replies that the unit's dependencies are given.
     pub fixtures: Fixtures,
     given: u64,
+    /// The seat that a fixture named in `seat`, which the unit serves: [`Player::serves`].
+    served: Option<String>,
 }
 
 impl Player {
@@ -648,7 +670,20 @@ impl Player {
             seat: PLAYED_SEAT.into(),
             fixtures: Fixtures::default(),
             given: 0,
+            served: None,
         })
+    }
+
+    /// Take what a fixture put in `seat` for the seat that the unit serves: its notes are
+    /// given to the inbox that reads them by a wildcard too, and the unit's own ending of
+    /// one is a finding there.
+    pub fn serves_the_seat_named(&mut self) {
+        self.served = (self.seat != PLAYED_SEAT).then(|| self.seat.clone());
+    }
+
+    /// The seat that a fixture named, which the unit serves.
+    pub fn served(&self) -> Option<&str> {
+        self.served.as_deref()
     }
 
     /// The identity that `unit` connects as, as its `hub.toml` declares it: on a host of
@@ -817,13 +852,13 @@ impl Player {
         })
     }
 
-    /// Hold the unit to read what its `consumes` names, and what is its own (the hub's
-    /// [`MemoryHub::reads`]); each read beyond that is refused and found.
+    /// Hold the unit to read what its `consumes` names, what the `access` rows of its
+    /// `hub.toml` add, and what is its own (the hub's [`MemoryHub::reads`]); each read beyond that is refused and found.
     pub fn limit_reads(&self, unit: &UnitToml) {
         self.hub.reads(&unit.name, &reads_of(unit));
     }
 
-    /// Each read of the unit that its `consumes` does not name.
+    /// Each read of the unit that neither its `consumes` nor a row names.
     pub fn refused_reads(&self, unit: &UnitToml) -> Vec<String> {
         self.hub
             .refused_reads()
@@ -1198,9 +1233,14 @@ impl Player {
             let own = key.is_some();
             // The kit's own private documents, which no contract names.
             if key.is_some_and(|k| {
-                ["override-claim.", "stuck.", "request-host."]
-                    .iter()
-                    .any(|p| k.starts_with(p))
+                [
+                    "override-claim.",
+                    "override-plan.",
+                    "stuck.",
+                    "request-host.",
+                ]
+                .iter()
+                .any(|p| k.starts_with(p))
             }) {
                 continue;
             }
@@ -1282,6 +1322,25 @@ mod tests {
         }
         // No examples is an answer that a test must not take for an empty set.
         assert!(own.examples("envelope.v1").is_err());
+    }
+
+    #[test]
+    fn a_documents_contract_is_found_for_the_kits_own() {
+        let unit: UnitToml = toml::from_str(
+            "name = \"sample\"\njob = \"j\"\nplatforms = []\nprovides = []\nconsumes = []\n",
+        )
+        .unwrap();
+        for (name, id) in [
+            ("doc.sample.override.o1", Some("override-record.v1")),
+            (
+                "doc.sample.override-part.o1.before.1",
+                Some("override-part.v1"),
+            ),
+            ("doc.sample.override-plan.o1", None),
+            ("doc.other.override-part.o1.before.1", None),
+        ] {
+            assert_eq!(doc_contract_of(&unit, name).as_deref(), id, "{name}");
+        }
     }
 
     /// A path leads to a file of the program or to none, and never to this host's.

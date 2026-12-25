@@ -16,7 +16,7 @@ use crate::{
     http::{Method, Request},
     sha_at,
 };
-use hgl_ai_kit::{Check, Handled, Hub, HubError, Message, Time};
+use hgl_ai_kit::{Check, Handled, Hub, Message, Place, Time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,8 +27,6 @@ pub(super) const SUBJECT: &str = "evt.lander.landed";
 const PREFIX: &str = "doc.forge.landed.";
 /// How far the landings in EVT are saved: a start reads on from there.
 const THROUGH: &str = "doc.forge.landings";
-/// The health check names so many issues that were left open.
-const NAMED: usize = 5;
 
 /// `[forge.landed]` of the host file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -36,24 +34,37 @@ const NAMED: usize = 5;
 pub struct Figures {
     /// What could not be closed is tried again after this.
     pub retry_s: u32,
+    /// The health check names so many issues that were left open.
+    pub shown: usize,
 }
 
 impl Default for Figures {
     fn default() -> Self {
-        Self { retry_s: 30 }
+        Self {
+            retry_s: 30,
+            shown: 5,
+        }
     }
 }
 
 impl Figures {
     pub(super) fn valid(self) -> crate::Result<Self> {
-        if self.retry_s == 0 {
+        if self.retry_s == 0 || self.shown == 0 {
             return Err(crate::invalid("a figure of [forge.landed] is 0"));
         }
         Ok(self)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The lander's event, whole, as a skip sets it aside.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Given {
+    id: String,
+    place: Place,
+    message: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Landed {
     repo: String,
     /// None: neither the lander nor a binding names the task.
@@ -69,10 +80,13 @@ struct Landed {
     /// When the lander said so. None: the document is from before #3716.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<Time>,
-    /// What the comment says of an override, masked. None: it landed by no override, or
-    /// this is settled, and the forge has it.
+    /// Until it is settled. None also in a document from before #4307. The comment on an
+    /// override is made from it: a second copy of the reason can exceed a document's limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    set_aside: Option<String>,
+    given: Option<Given>,
+    /// A skip settled it, so an unskip still has to close what it names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skipped: bool,
 }
 
 impl Landed {
@@ -84,9 +98,26 @@ impl Landed {
         format!("{}#{}", self.repo, self.pr)
     }
 
+    fn found(&mut self, landings: &Landings, task: Task) {
+        self.left_open = matches!(task, Task::Left);
+        // Nothing is left to close, to tell of or to read again. A skip or an earlier landing
+        // can have told that it was left open.
+        if matches!(task, Task::Gone)
+            && let Some(issue) = self.issue.take()
+        {
+            landings.closed(&self.repo, issue);
+        }
+    }
+
     /// In the comment, so that a repeat finds it.
     fn marker(&self) -> String {
         format!("<!-- forge-landed-{} -->", self.merge)
+    }
+
+    /// The lander's record of the override by which it landed.
+    fn by_override(&self) -> Option<&Value> {
+        let body = &self.given.as_ref()?.message["body"];
+        (body["mark"] == "override").then(|| &body["override"])
     }
 }
 
@@ -111,7 +142,12 @@ fn landed(msg: &Message) -> Result<Landed, Handled> {
         settled: false,
         left_open: false,
         at: Some(msg.env.time),
-        set_aside: (msg.body["mark"] == "override").then(|| set_aside(&msg.body["override"])),
+        given: Some(Given {
+            id: msg.env.id.clone(),
+            place: msg.place.clone(),
+            message: msg.to_json(),
+        }),
+        skipped: false,
     })
 }
 
@@ -148,6 +184,8 @@ struct Last {
 pub(super) struct Landings {
     figures: Source<Figures>,
     due: Due,
+    /// A try and an unskip of one landing take turns, by its key.
+    turns: ready::Turns,
     open: Mutex<BTreeMap<String, Landed>>,
     /// The last settled landing of each issue, by repository and number.
     last: Mutex<BTreeMap<(String, u64), Last>>,
@@ -159,6 +197,7 @@ impl Landings {
         Self {
             figures: Source::new(figures, file, |cfg| cfg.landed.valid()),
             due: Due::new("a landed pull request is not closed"),
+            turns: ready::Turns::default(),
             open: Mutex::default(),
             last: Mutex::default(),
             missed: Missed::new(SUBJECT, THROUGH, "a landing among them may not be closed"),
@@ -183,7 +222,7 @@ impl Landings {
         }
     }
 
-    /// The forge shows this issue as closed.
+    /// The forge shows this issue as closed, or has it no more.
     pub fn closed(&self, repo: &str, issue: u64) {
         let mut last = self.last.lock().unwrap();
         if let Some(last) = last.get_mut(&(repo.to_owned(), issue)) {
@@ -202,12 +241,12 @@ impl Landings {
     }
 
     /// The issues that a landing left open, for the health check.
-    fn left(&self) -> Option<String> {
+    fn left(&self, shown: usize) -> Option<String> {
         let last = self.last.lock().unwrap();
         let mut open = last.iter().filter(|(_, last)| last.open);
         let named: Vec<_> = open
             .by_ref()
-            .take(NAMED)
+            .take(shown)
             .map(|((repo, issue), last)| format!("{repo}#{issue} by #{}", last.pr))
             .collect();
         if named.is_empty() {
@@ -233,12 +272,12 @@ impl Landings {
     }
 
     pub fn check(&self) -> Check {
-        let (Figures { retry_s }, wrong) = self.figures.now();
-        let figures = format!("retry_s {retry_s}");
+        let (Figures { retry_s, shown }, wrong) = self.figures.now();
+        let figures = format!("retry_s {retry_s}, shown {shown}");
         let gone = self.missed.gone();
         // To leave an issue open can be what its pull request asked for, so that alone
         // is no warning.
-        let told: String = [self.left(), gone.clone()]
+        let told: String = [self.left(shown), gone.clone()]
             .into_iter()
             .flatten()
             .map(|told| format!("; {told}"))
@@ -253,7 +292,8 @@ impl Landings {
             (Some(((pr, why), more)), _) => Check::warn(
                 "landed",
                 format!("{figures}; {pr} has landed and is not settled: {why}; {more} more{told}"),
-                "let the forge token comment on and close issues and pull requests, or close them by hand",
+                "let the forge token comment on and close issues and pull requests, or close them by \
+                 hand and run `hgl-ai forge override skip ID --reason TEXT` for the landing's ID",
             ),
             (None, Some(why)) => Check::warn(
                 "landed",
@@ -265,15 +305,89 @@ impl Landings {
 }
 
 pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
-    match landed(msg) {
-        Ok(landed) => match save(ingress, hub, landed).await {
-            Ok(()) => {
-                ingress.landings.missed.passed(hub, &msg.place).await;
-                Handled::Done
+    let landed = match landed(msg) {
+        Ok(landed) => landed,
+        Err(refused) => return refused,
+    };
+    match ready::leased(hub, msg).await {
+        Ok(true) => return unskip(ingress, hub, landed).await,
+        Ok(false) => (),
+        Err(stop) => return stop.into(),
+    }
+    match save(ingress, hub, landed).await {
+        Ok(()) => {
+            ingress.landings.missed.passed(hub, &msg.place).await;
+            Handled::Done
+        }
+        Err(_) => Handled::Stuck("could not save the landing".into()),
+    }
+}
+
+/// The operator gives one again that a skip ended. The kit waits for the outcome, so it
+/// is closed here.
+async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
+    let away = || Handled::Stuck(HUB.into());
+    let Some((repo, writer)) = ours(ingress, &given) else {
+        return Handled::Refused(format!(
+            "{} is in a repository that the adaptor does not write in",
+            given.name()
+        ));
+    };
+    let key = given.key();
+    let _turn = ingress.landings.turns.of(&key).await;
+    let Ok(doc) = hub.doc_get(&key).await else {
+        return away();
+    };
+    // Without a document the kit skipped it before it was saved.
+    let (mut landed, revision, written) = match doc {
+        Some(doc) => match serde_json::from_value::<Landed>(doc.value) {
+            Ok(mut landed) => {
+                // The skip took it out of the document.
+                landed.given = given.given;
+                // One that was settled without a skip has none where the issue is gone.
+                if !landed.settled || landed.skipped {
+                    landed.issue = landed.issue.or(given.issue);
+                }
+                landed.at = landed.at.or(given.at).or(Some(doc.created));
+                (landed, Some(doc.revision), doc.created)
             }
-            Err(_) => Handled::Stuck("could not save the landing".into()),
+            Err(_) => return Handled::Stuck("its document is not readable".into()),
         },
-        Err(refused) => refused,
+        None => (given, None, hub.clock().now()),
+    };
+    if landed.settled && !landed.skipped {
+        // An earlier unskip can have lost the hub's reply.
+        settled(ingress, &key, &landed, written);
+        return Handled::Done;
+    }
+    if landed.issue.is_none() {
+        let Ok(issue) = bound_issue(hub, repo, landed.pr).await else {
+            return away();
+        };
+        landed.issue = issue;
+    }
+    let closed = close(repo, writer, &ingress.main_branch, &landed, None).await;
+    copy(ingress, &landed);
+    match closed {
+        Ok(task) => landed.found(&ingress.landings, task),
+        Err(why) => return Handled::Stuck(why),
+    }
+    (landed.settled, landed.skipped, landed.given) = (true, false, None);
+    let saved = match revision {
+        Some(revision) => hub.doc_update(&key, json!(landed), revision).await,
+        None => hub.doc_create(&key, json!(landed)).await,
+    };
+    if saved.is_err() {
+        return away();
+    }
+    settled(ingress, &key, &landed, written);
+    Handled::Done
+}
+
+/// The copy of the issues reads both again, also after an error: a part can be written.
+fn copy(ingress: &Ingress, landed: &Landed) {
+    for number in [Some(landed.pr), landed.issue].into_iter().flatten() {
+        ingress.changed(&landed.repo, number);
     }
 }
 
@@ -284,12 +398,21 @@ fn ours<'a>(ingress: &'a Ingress, landed: &Landed) -> Option<(&'a ForgejoForge, 
     Some((repo, row.writer_id))
 }
 
+async fn bound_issue(hub: &dyn Hub, repo: &ForgejoForge, pr: u64) -> crate::Result<Option<u64>> {
+    let full = repo.full(&repo.repo);
+    let bound = ready::bindings(hub).await?;
+    let own = bound.iter().find(|b| b.0 == full && b.1 == pr);
+    Ok(own.map(|b| b.2))
+}
+
 // A landing that comes again changes nothing.
 async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Result<()> {
     let unsaved = |_| crate::invalid("the hub could not be read or written");
     let Some((repo, _)) = ours(ingress, &landed) else {
         return Ok(());
     };
+    // It takes no turn: a try can wait long for the forge, and holds back no event. A try
+    // that this adds after the landing is settled goes by the document.
     let key = landed.key();
     if let Some(doc) = hub.doc_get(&key).await.map_err(unsaved)? {
         if doc.value["settled"] == true {
@@ -298,10 +421,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
         landed.issue = landed.issue.or(doc.value["issue"].as_u64());
     } else {
         if landed.issue.is_none() {
-            let full = repo.full(&repo.repo);
-            let bound = ready::bindings(hub).await?;
-            let own = bound.iter().find(|b| b.0 == full && b.1 == landed.pr);
-            landed.issue = own.map(|b| b.2);
+            landed.issue = bound_issue(hub, repo, landed.pr).await?;
         }
         let saved = hub.doc_create(&key, json!(landed)).await;
         saved.map_err(unsaved)?;
@@ -369,8 +489,10 @@ pub(super) async fn work(ingress: Arc<Ingress>) {
     ingress.landings.due.work(&*clock, &Close(&ingress)).await;
 }
 
+const HUB: &str = "the hub could not be read or written";
+
 async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
-    const HUB: &str = "the hub could not be read or written";
+    let _turn = ingress.landings.turns.of(key).await;
     let hub = ingress.hub.as_ref();
     let failed = |_| (key.to_owned(), HUB.to_owned());
     let Some(doc) = hub.doc_get(key).await.map_err(failed)? else {
@@ -389,29 +511,84 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     let Ok(mut landed) = serde_json::from_value::<Landed>(doc.value) else {
         return Err((key.to_owned(), "its document is not readable".into()));
     };
+    if landed.settled {
+        // An earlier try lost the hub's reply, or an unskip already settled it.
+        if ingress.landings.open.lock().unwrap().contains_key(key) {
+            settled(ingress, key, &landed, doc.created);
+        }
+        return Ok(());
+    }
     // The row can have left the settings since.
-    if !landed.settled
-        && let Some((repo, writer)) = ours(ingress, &landed)
-    {
-        let closed = close(repo, writer, &ingress.main_branch, &landed).await;
-        landed.left_open = !closed.map_err(|why| (landed.name(), why))?;
+    if let Some((repo, writer)) = ours(ingress, &landed) {
+        let name = landed.name();
+        let trouble = |why: String| (name.clone(), why);
+        let mut held = None;
+        if let Some(given) = &landed.given {
+            // One that failed before can have been skipped since, also before a restart.
+            let there = hub.doc_get(&ready::held_key(&given.id)).await;
+            if there.map_err(|_| trouble(HUB.into()))?.is_some() {
+                held = hold(hub, given).await.map_err(|stop| trouble(stop.why()))?;
+                landed.skipped = held.is_none();
+            }
+        }
+        if landed.skipped {
+            tracing::warn!(pr=%name, "a landing was skipped: what is open of it stays open");
+            // Nothing has looked, so it is told until the forge shows the issue closed.
+            landed.left_open = true;
+        } else {
+            let main = &ingress.main_branch;
+            let closed = close(repo, writer, main, &landed, held.as_mut()).await;
+            copy(ingress, &landed);
+            match closed {
+                Ok(task) => landed.found(&ingress.landings, task),
+                Err(mut why) => {
+                    if let Some(given) = &landed.given {
+                        // From here a skip can end it. The hub may not have settled the
+                        // delivery yet: then the next try does this.
+                        if held.is_none() {
+                            held = hold(hub, given).await.ok().flatten();
+                        }
+                        if let Some(held) = &mut held {
+                            held.waits(&why).await;
+                        }
+                        why += &format!(" (landing {})", given.id);
+                    }
+                    return Err(trouble(why));
+                }
+            }
+            if let Some(held) = &mut held {
+                held.past().await.map_err(|stop| trouble(stop.why()))?;
+            }
+        }
     }
     landed.settled = true;
-    landed.set_aside = None;
+    landed.given = None;
     // The document is written anew now, so keep the time that it had.
     landed.at = landed.at.or(Some(doc.created));
-    match hub.doc_update(key, json!(landed), doc.revision).await {
-        Ok(_) | Err(HubError::Conflict { .. }) => (),
-        Err(_) => return Err((landed.name(), HUB.into())),
-    }
+    hub.doc_update(key, json!(landed), doc.revision)
+        .await
+        .map_err(|_| (landed.name(), HUB.into()))?;
+    settled(ingress, key, &landed, doc.created);
+    Ok(())
+}
+
+/// Its record for a skip. None: a skip has ended it.
+async fn hold<'a>(hub: &'a dyn Hub, given: &Given) -> Result<Option<ready::Held<'a>>, ready::Stop> {
+    let (place, message) = (given.place.clone(), given.message.clone());
+    ready::Held::of(hub, &given.id, place, message, "it is tried again").await
+}
+
+/// Nothing holds back the reads of its pull request and its issue any more.
+fn settled(ingress: &Ingress, key: &str, landed: &Landed, written: Time) {
     if landed.left_open
         && let Some(issue) = landed.issue
     {
         tracing::warn!(pr=%landed.name(), issue, "a landing did not close its issue, which may still be open");
     }
-    ingress.landings.settled(&landed, doc.created);
+    ingress.landings.settled(landed, written);
     ingress.landings.open.lock().unwrap().remove(key);
-    if let Some((repo, _)) = ours(ingress, &landed) {
+    ingress.landings.due.remove(key);
+    if let Some((repo, _)) = ours(ingress, landed) {
         // What the scan left out, and a closure whose webhook did not come.
         ingress.defer(repo, landed.pr);
         // One that was left open can have been opened again before it was settled.
@@ -419,7 +596,6 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
             ingress.defer(repo, issue);
         }
     }
-    Ok(())
 }
 
 /// Whether this open issue has been open since its last landing, or that is not settled
@@ -451,50 +627,69 @@ pub(super) async fn left_open(
     Ok(true)
 }
 
-/// Whether the task's issue is known to be closed now.
+/// What the forge shows of the task's issue once the landing is closed.
+enum Task {
+    Closed,
+    /// It is open, or the landing names none.
+    Left,
+    /// Somebody deleted it.
+    Gone,
+}
+
+/// With `held` a skip that comes first stops each write that is still to come.
 async fn close(
     repo: &ForgejoForge,
     writer: u64,
     main: &str,
     landed: &Landed,
-) -> Result<bool, String> {
+    mut held: Option<&mut ready::Held<'_>>,
+) -> Result<Task, String> {
     const PULL: &str = "the pull request could not be read";
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
     let path = format!("{api}/pulls/{}", landed.pr);
     let pull = repo.get_opt("pull request", &path, MAX_JSON).await;
     let Some(pull) = pull.map_err(|_| PULL)? else {
         tracing::warn!(pr=%landed.name(), "a landed pull request is gone from the forge");
-        return Ok(false);
+        return Ok(Task::Left);
     };
     if pull["number"] != landed.pr {
         return Err("the forge answered with another pull request".into());
     }
     let head = sha_at(&pull, "/head/sha").ok_or(PULL)?;
     // One that the forge shows as merged has the commit already, but no mark of an override.
-    if !pull["merged"].as_bool().ok_or(PULL)? || landed.set_aside.is_some() {
-        comment(repo, &api, writer, main, landed, head).await?;
+    if !pull["merged"].as_bool().ok_or(PULL)? || landed.by_override().is_some() {
+        comment(repo, &api, writer, main, landed, head, held.as_deref_mut()).await?;
     }
     if is_open(&pull).ok_or(PULL)? {
-        shut(repo, &path, &format!("#{}", landed.pr)).await?;
+        let what = format!("#{}", landed.pr);
+        shut(repo, &path, &what, held.as_deref_mut()).await?;
     }
     let Some(issue) = landed.issue else {
-        return Ok(false);
+        return Ok(Task::Left);
     };
     const ISSUE: &str = "the issue could not be read";
     let path = format!("{api}/issues/{issue}");
-    let row = repo.get("issue", &path, MAX_JSON).await;
-    let row = row.map_err(|_| ISSUE)?;
+    let row = repo.get_opt("issue", &path, MAX_JSON).await;
+    let Some(row) = row.map_err(|_| ISSUE)? else {
+        tracing::warn!(pr=%landed.name(), issue, "the issue of a landing is gone from the forge");
+        return Ok(Task::Gone);
+    };
     if row["number"] != issue {
         return Err("the forge answered with another issue".into());
     }
     if is_open(&row).ok_or(ISSUE)? {
+        // The forge has both under one kind of number, and closes either by this path.
+        if !row["pull_request"].is_null() {
+            tracing::warn!(pr=%landed.name(), issue, "a landing names a pull request as its issue");
+            return Ok(Task::Left);
+        }
         let closes = risk::closes(repo, landed.pr, issue).await;
         if !closes.map_err(|_| "the issue's record of the pull request could not be read")? {
-            return Ok(false);
+            return Ok(Task::Left);
         }
-        shut(repo, &path, &format!("issue #{issue}")).await?;
+        shut(repo, &path, &format!("issue #{issue}"), held).await?;
     }
-    Ok(true)
+    Ok(Task::Closed)
 }
 
 fn is_open(row: &Value) -> Option<bool> {
@@ -512,6 +707,7 @@ async fn comment(
     main: &str,
     landed: &Landed,
     live: &str,
+    held: Option<&mut ready::Held<'_>>,
 ) -> Result<(), String> {
     let Landed { head, merge, .. } = landed;
     // No issue is named: the forge would take it for a reference.
@@ -519,10 +715,11 @@ async fn comment(
     if live != head {
         text += &format!(" The branch has moved since: {live} has not landed.");
     }
-    if let Some(set_aside) = &landed.set_aside {
-        text += &format!("\n\n**Landed by an override**, not by the landing rules.\n\n{set_aside}");
+    if let Some(record) = landed.by_override() {
+        let said = set_aside(record);
+        text += &format!("\n\n**Landed by an override**, not by the landing rules.\n\n{said}");
     }
-    comment_once(repo, api, writer, landed.pr, &text, &landed.marker()).await
+    comment_once(repo, api, writer, landed.pr, &text, &landed.marker(), held).await
 }
 
 /// The text and then its marker, unless the adaptor has written that comment already.
@@ -533,6 +730,7 @@ pub(super) async fn comment_once(
     pr: u64,
     text: &str,
     marker: &str,
+    held: Option<&mut ready::Held<'_>>,
 ) -> Result<(), String> {
     let path = format!("{api}/issues/{pr}/comments");
     let rows = repo.list("issue comments", &path).await;
@@ -545,13 +743,33 @@ pub(super) async fn comment_once(
         return Ok(());
     }
     let body = json!({"body":format!("{text}\n\n{marker}")});
-    write(repo, Method::Post, &path, &body, "the comment").await
+    let write = write(repo, Method::Post, &path, &body, "the comment");
+    alone(held, write).await
 }
 
-async fn shut(repo: &ForgejoForge, path: &str, what: &str) -> Result<(), String> {
+async fn shut(
+    repo: &ForgejoForge,
+    path: &str,
+    what: &str,
+    held: Option<&mut ready::Held<'_>>,
+) -> Result<(), String> {
     let body = json!({"state":"closed"});
     let what = format!("to close {what}");
-    write(repo, Method::Patch, path, &body, &what).await
+    alone(held, write(repo, Method::Patch, path, &body, &what)).await
+}
+
+/// One write, during which a skip waits. A skip that came first lets none begin. It is
+/// taken for the write alone: a read of the forge can hang, and a skip ends that.
+async fn alone(
+    held: Option<&mut ready::Held<'_>>,
+    write: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let Some(held) = held else {
+        return write.await;
+    };
+    held.writing().await.map_err(ready::Stop::why)?;
+    write.await?;
+    held.written().await.map_err(ready::Stop::why)
 }
 
 // It may be done although no answer came. The next try reads the forge first.
@@ -562,12 +780,27 @@ pub(super) async fn write(
     body: &Value,
     what: &str,
 ) -> Result<(), String> {
+    taken(send(repo, method, path, body, what).await?, what)
+}
+
+/// The status of the forge's answer.
+pub(super) async fn send(
+    repo: &ForgejoForge,
+    method: Method,
+    path: &str,
+    body: &Value,
+    what: &str,
+) -> Result<u16, String> {
     let url = repo.url(path);
     let authorization = repo.read_authorization();
     let write = Request::write(method, &url, Some(body), Some(&authorization), MAX_JSON);
     let reply = repo.transport.send(write).await;
     let reply = reply.map_err(|_| format!("no answer to the write: {what}"))?;
-    match reply.status {
+    Ok(reply.status)
+}
+
+pub(super) fn taken(status: u16, what: &str) -> Result<(), String> {
+    match status {
         200 | 201 => Ok(()),
         status => Err(format!("the forge refused {what} (HTTP {status})")),
     }

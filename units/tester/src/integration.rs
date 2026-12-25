@@ -41,6 +41,9 @@ fn build_doc(p: &Player, event: &Value) -> Value {
     let (mut doc, ask) = (event["body"].clone(), &event["env"]["about"]["ask"]);
     let of = |name| fixture(p, "doc.builder.build.v2", name)["asked"].clone();
     doc["asked"] = of("gate-pass-replaced.json");
+    if event["env"]["about"].is_object() {
+        doc["asked"]["request"]["env"]["about"] = event["env"]["about"].clone();
+    }
     if ask.is_string() {
         doc["asked"] = of("ready-worker.json");
         let body = &mut doc["asked"]["request"]["body"];
@@ -171,6 +174,7 @@ unit="builder"
 name="unit"
 run="tests/check first"
 parser="cargo"
+terminal=true
 [[step]]
 name="integration"
 run="tests/check second"
@@ -187,8 +191,8 @@ parser="cargo"
 set -eu
 test ! -e .git
 case "$1" in
-first) touch ran; test ! -e "$TMPDIR/sockets" ;;
-second) test -f ran; test -e "$TMPDIR/sockets" ;;
+first) touch ran; test ! -e "$TMPDIR/sockets"; test -e "$HOME/terminal" ;;
+second) test -f ran; test -e "$TMPDIR/sockets"; test ! -e "$HOME/terminal" ;;
 night) echo "test night ... FAILED"; exit 1;;
 esac
 echo "test $1 ... ok"

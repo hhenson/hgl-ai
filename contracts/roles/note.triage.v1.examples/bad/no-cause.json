@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "note-triage-4549-11",
+    "kind": "note.triage",
+    "v": 1,
+    "time": "20261225T060003Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo"
+    },
+    "to": "triage"
+  },
+  "body": {
+    "since": "20261224T060002Z",
+    "opened": 3
+  }
+}

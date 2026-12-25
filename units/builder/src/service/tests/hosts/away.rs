@@ -4,12 +4,12 @@ use crate::waits::Waits;
 use hgl_ai_kit::Clock as _;
 
 /// How long a sign of life holds, unless it is set.
-fn holds() -> chrono::Duration {
+pub(super) fn holds() -> chrono::Duration {
     chrono::Duration::from_std(Waits::default().alive_for).unwrap()
 }
 
 /// The builder of host-b, on Linux too. Its peer host-a is only in the host file.
-async fn live(site: &Site) -> Worker {
+pub(super) async fn live(site: &Site) -> Worker {
     let mut cfg = site.worker.lane.cfg.clone();
     let peer = cfg.peers.get_mut(LINUX).unwrap();
     peer.platform = Platform::Linux;
@@ -27,7 +27,7 @@ async fn live(site: &Site) -> Worker {
     Worker::new(lane)
 }
 
-fn landing() -> (Message, String, String) {
+pub(super) fn landing() -> (Message, String, String) {
     let mut event = landed(&"a".repeat(40));
     event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
     let id = next_id(&event, "demo-linux-x86_64");
@@ -36,7 +36,11 @@ fn landing() -> (Message, String, String) {
 }
 
 /// The answer to `draft`. One passed on to the builder that is down gets none.
-async fn answered(bridge: &dyn Hub, service: &mut Running, draft: Draft) -> Box<Message> {
+pub(super) async fn answered(
+    bridge: &dyn Hub,
+    service: &mut Running,
+    draft: Draft,
+) -> Box<Message> {
     let until = bridge.clock().now() + chrono::Duration::seconds(30);
     tokio::select! {
         answer = bridge.request(draft, until) => reply(answer),
@@ -52,7 +56,7 @@ async fn seen(h: &dyn Hub, host: &str) -> alive::Seen {
     alive::seen(h, host, now).await.unwrap()
 }
 
-async fn doc(h: &dyn Hub, name: &str) -> Value {
+pub(super) async fn doc(h: &dyn Hub, name: &str) -> Value {
     h.doc_get(name).await.unwrap().unwrap().value
 }
 
@@ -61,7 +65,7 @@ fn queued(memory: &MemoryHub, id: &str) -> usize {
     writes.iter().filter(|w| w.name == key(id)).count()
 }
 
-async fn stop(worker: &Worker) {
+pub(super) async fn stop(worker: &Worker) {
     worker.quiesce();
     worker.drained().await;
 }
@@ -194,7 +198,7 @@ async fn a_request_with_no_live_builder_is_not_run_with_the_reason() {
     stop(&linux.worker).await;
 }
 
-fn again(id: &str) -> Message {
+pub(super) fn again(id: &str) -> Message {
     let mut ask = placement::gate();
     ask.env.kind = "req.builder.again".into();
     ask.body = json!({"id":id});
@@ -254,6 +258,156 @@ async fn a_landed_artifact_with_no_live_builder_is_not_run_until_asked_again() {
         (&json!(LINUX), &json!("queued"), &json!(id))
     );
     stop(&linux.worker).await;
+}
+
+/// hgl-ai#3219: its successor is about to start, so the platform does not lack a builder.
+#[tokio::test(start_paused = true)]
+async fn work_for_a_builder_in_handover_ends_as_away() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    linux.control("handover").await;
+    let h = mac.h.as_ref();
+    let why = "builder host-a is away: it hands over to its successor";
+    let mut service = mac.serve().await;
+    let bridge = memory.connect("bridge.host-b");
+    let answer = answered(&bridge, &mut service, ready(FIRST)).await;
+    assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+    let row = get(h, FIRST).await.unwrap().value;
+    assert_eq!(
+        (&row["status"], &row["reason"], &row["away"]),
+        (&json!("not-run"), &json!(why), &json!(LINUX))
+    );
+    assert!(row["not_run_cause"].is_null(), "{row}");
+    service.stop().await.unwrap();
+
+    let (event, id, _) = landing();
+    mac.worker.handle(mac.h.clone(), &event).await.unwrap();
+    ended_away(&memory, h, &id, why).await;
+    // The successor takes it.
+    linux.control("active").await;
+    let host = mac.worker.route(h, &again(&id)).await.unwrap();
+    assert_eq!(host.as_deref(), Some(LINUX));
+}
+
+/// hgl-ai#3219: the proxy of the only Linux executor still takes requests while that is
+/// not connected. It says of itself what its peers say.
+#[tokio::test(start_paused = true)]
+async fn work_that_the_proxy_of_a_lost_executor_takes_ends_as_away() {
+    let (memory, _) = fleet();
+    let mut linux = Site::new(&memory, LINUX).await;
+    let mut lane = Lane::for_shell(linux.worker.lane.cfg.clone())
+        .await
+        .unwrap()
+        .cut_off();
+    lane.exec = linux.worker.lane.exec.clone();
+    lane.arch = "x86_64".into();
+    linux.worker = Worker::new(lane);
+    let h = linux.h.as_ref();
+    let why = "builder host-a is away: its executor is not connected";
+    let mut service = linux.serve().await;
+    let bridge = memory.connect("bridge.host-a");
+    let answer = answered(&bridge, &mut service, ready(FIRST)).await;
+    assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+    let row = get(h, FIRST).await.unwrap().value;
+    assert_eq!(
+        (&row["status"], &row["reason"], &row["away"]),
+        (&json!("not-run"), &json!(why), &json!(LINUX))
+    );
+    assert!(row["not_run_cause"].is_null(), "{row}");
+    service.stop().await.unwrap();
+
+    let (event, id, _) = landing();
+    linux.worker.handle(linux.h.clone(), &event).await.unwrap();
+    ended_away(&memory, h, &id, why).await;
+}
+
+/// hgl-ai#3219: a command is kept while the builder serves. Its peers know it at once, not
+/// after the next try to free what is kept.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_kept_command_changes_the_sign_at_once() {
+    use crate::exec::record::{Container, Record, Records};
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mut cfg = linux.worker.lane.cfg.clone();
+    let stub = fs::canonicalize("tests/support/tree").unwrap();
+    cfg.tree = cfg.root.join("tree");
+    std::os::unix::fs::symlink(stub, &cfg.tree).unwrap();
+    fs::write(cfg.root.join("list.json"), "[]").unwrap();
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = linux.worker.lane.exec.clone();
+    lane.arch = linux.worker.lane.arch.clone();
+    let worker = &Worker::new(lane);
+    let h = linux.h.as_ref();
+    worker.admit();
+    let mut signs = h.doc_watch("doc.builder.sign.host-a").await.unwrap();
+    signs.next().await.unwrap().unwrap();
+    let (beats, kept) = (worker.beats(h), worker.follow_kept());
+    tokio::pin!(beats, kept);
+    let mut next = async || {
+        tokio::select! {
+            sign = signs.next() => sign.unwrap().unwrap().value,
+            () = &mut beats => unreachable!(),
+            () = &mut kept => unreachable!(),
+        }
+    };
+    assert!(next().await["refuses"].is_null());
+    let lane = &worker.lane;
+    let records = Records::new(lane.cfg.root.join("records"));
+    let keep = |nonce: &str, root: std::path::PathBuf| {
+        let record = Record {
+            nonce: nonce.repeat(32),
+            what: "fetch".into(),
+            owner: 1,
+            container: Container::Session {
+                sid: Some(std::process::id()),
+                leader: Some(1),
+            },
+            roots: vec![root.display().to_string()],
+            boot: crate::procs::boot_id(),
+            slice: None,
+        };
+        drop(records.create(record).unwrap());
+        lane.exec.take_over(&Cancel::default()).unwrap();
+    };
+    // Tree makes no checkout in the service's own directory.
+    keep("a", lane.cfg.root.join("clones/demo"));
+    lane.look_new();
+    assert!(lane.exec.unsettled() && !lane.refuses());
+    keep("b", linux.root.path().join("clone"));
+    assert_eq!(next().await["refuses"], true);
+    lane.exec.set_aside(&"b".repeat(32)).unwrap();
+    assert!(next().await["refuses"].is_null());
+}
+
+/// hgl-ai#3219: a former command keeps host-a from making a new checkout. It would refuse
+/// the build, and its peer can run it.
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_can_make_no_checkout_goes_behind_its_peer() {
+    for refuses in [false, true] {
+        let (memory, _) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let peer = live(&b).await;
+        a.control("draining").await;
+        b.control("draining").await;
+        let holds = Waits::default().alive_for;
+        alive::give(a.h.as_ref(), LINUX, 0, holds, true, refuses)
+            .await
+            .unwrap();
+        let h = b.h.as_ref();
+        let (event, _, claim) = landing();
+        peer.handle(b.h.clone(), &event).await.unwrap();
+        let host = if refuses { MAC } else { LINUX };
+        assert_eq!(doc(h, &claim).await["host"], host);
+        // It still runs what is addressed to it.
+        let mut pinned = ready(FIRST).body;
+        pinned["host"] = LINUX.into();
+        let host = peer.select(h, &pinned, None, None).await.unwrap();
+        assert_eq!(host.as_deref(), Some(LINUX));
+        stop(&peer).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

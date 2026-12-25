@@ -152,18 +152,14 @@ impl Lane {
         (unit, purpose): (&str, &str),
         main: &str,
         tree: &str,
+        judge: &super::checks::Judge,
     ) -> Result<()> {
-        let base = match &ws.base_sha {
-            Some(base) => base.clone(),
-            None => {
-                let args = ["--no-replace-objects", "merge-base", "HEAD", main];
-                self.git(&ws.src, &args)
-                    .context("the head has no commit in common with main")?
-            }
-        };
+        let base = self.branched_at(ws, main)?;
         let request = self.change(&ws.src, &base, tree)?;
-        let (exit, result) = self.checks_change(ws, &request)?;
-        let of = primary(exit, &result)?;
+        let (exit, result) = self.checks_change(ws, &judge.path, &request)?;
+        // The operator can set a landed program aside, by its version.
+        let of = primary(exit, &result)
+            .map_err(|WrongTarget(why)| WrongTarget(format!("{why} (by {})", judge.name)))?;
         let member = purpose == "gate"
             && of == KIT
             && unit != REPOSITORY
@@ -178,7 +174,7 @@ impl Lane {
     /// The change between two trees as `cmd.checks.change.v1` takes it. Git names every
     /// changed path, a renamed one twice. The rule reads no text, so each text here only
     /// says which side has the file and that the two differ.
-    fn change(&self, src: &str, base: &str, tree: &str) -> Result<Value> {
+    pub(super) fn change(&self, src: &str, base: &str, tree: &str) -> Result<Value> {
         let list = self.git(
             src,
             &[
@@ -251,7 +247,9 @@ impl Lane {
                 .get(name)
                 .with_context(|| format!("no {dir}/{name}"))?;
             let text = self.blob(src, object)?;
-            let recipe = Recipe::parse(&text).with_context(|| format!("{dir}/{name}"))?;
+            let recipe = Recipe::parse(&text)
+                .map_err(crate::recipe::RecipeError::told)
+                .with_context(|| format!("{dir}/{name}"))?;
             ensure!(
                 recipe.repo == repo && recipe.unit.as_deref() == Some(unit),
                 "{dir}/{name} names another unit or repository"

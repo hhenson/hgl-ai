@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000039",
+    "kind": "req.builder.override",
+    "v": 3,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.39"
+  },
+  "body": {
+    "way": "skip",
+    "item": {"id": "01JFHB7Y6T5R4E3W2Q1A0S9D8F"},
+    "reason": "a message the builder cannot read holds the queue"
+  }
+}

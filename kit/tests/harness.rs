@@ -2375,6 +2375,88 @@ async fn a_note_is_refused_by_the_inbox_of_its_seat_alone() {
     );
 }
 
+/// Durables of a unit, each of the filters it names, that `end` or acknowledge each note:
+/// `(durable, filters, end)`. `served` is what a fixture names as the seat that it serves.
+async fn durables(
+    served: Option<&'static str>,
+    each: Vec<(&'static str, Vec<&'static str>, bool)>,
+) -> contract::Report {
+    use futures::StreamExt as _;
+    let mut roots = contracts();
+    roots.push(data::contracts().join("roles"));
+    let toml = unit_toml("name = \"rooms\"\nconsumes = [\"envelope.v1\"]\n");
+    let prepare = |p: &mut Player| {
+        if let Some(seat) = served {
+            p.seat = seat.into();
+        }
+    };
+    contract::service_with(&roots, &toml, prepare, |hub| {
+        let reader = hub.clone();
+        let task = tokio::spawn(async move {
+            let mut all = Vec::new();
+            for (durable, filters, end) in each {
+                let filters: Vec<String> = filters.into_iter().map(String::from).collect();
+                let mut notes = reader.consume(durable, &filters).await.unwrap();
+                all.push(tokio::spawn(async move {
+                    while let Some(d) = notes.next().await {
+                        let d = d.unwrap();
+                        match end {
+                            true => d.term().await.unwrap(),
+                            false => d.ack().await.unwrap(),
+                        }
+                    }
+                }));
+            }
+            futures::future::join_all(all).await;
+        });
+        with_task(hub, task, Opening::default())
+    })
+    .await
+}
+
+/// hgl-ai#3271: on one durable of an exact seat and a wildcard, the seat that a filter names
+/// is the one that is played, in either order of the filters, and what the unit does with its
+/// note is judged: the made-up seat of the wildcard has no refusal to find.
+#[tokio::test]
+async fn an_exact_seat_is_played_before_the_made_up_one_of_a_wildcard() {
+    let own = "envelope.v1 to control.desk: rooms refuses a note it takes by its envelope";
+    for filters in [
+        vec!["note.worker.*.*.*", "note.control.desk"],
+        vec!["note.control.desk", "note.worker.*.*.*"],
+    ] {
+        let acked = durables(None, vec![("mixed", filters.clone(), false)]).await;
+        acked.assert_clean();
+        let played = acked.played.join("\n");
+        assert!(played.contains("envelope.v1 to control.desk"), "{played}");
+        assert!(!played.contains("worker"), "{played}");
+        let ended = durables(None, vec![("mixed", filters.clone(), true)]).await;
+        assert_eq!(ended.findings, [own], "{filters:?}");
+    }
+}
+
+/// hgl-ai#3271: a fixture names a seat that the unit serves on a wildcard durable; its note
+/// is played to it, and the unit ending it is found. An observer's own durable, of other
+/// seats' notes, may end its copy.
+#[tokio::test]
+async fn a_served_seat_on_a_wildcard_durable_is_judged() {
+    let own = "envelope.v1 to control.desk: rooms refuses a note it takes by its envelope";
+    let observer = ("late", vec!["note.worker.*.*.*"], true);
+    let wild = |end| ("wild", vec!["note.control.*"], end);
+    let acked = durables(Some("control.desk"), vec![wild(false), observer.clone()]).await;
+    acked.assert_clean();
+    assert!(
+        acked
+            .played
+            .iter()
+            .any(|p| p == "envelope.v1 to control.desk"),
+        "{acked:?}"
+    );
+    let ended = durables(Some("control.desk"), vec![wild(true), observer]).await;
+    assert_eq!(ended.findings, [own]);
+    // Named by no fixture, the wildcard's seat is made up, and ending it is no refusal.
+    durables(None, vec![wild(true)]).await.assert_clean();
+}
+
 /// A note that a unit also provides is no less one that it must read.
 #[tokio::test]
 async fn a_note_that_a_unit_provides_and_does_not_read_is_found() {

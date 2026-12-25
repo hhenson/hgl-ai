@@ -1,6 +1,8 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
 mod askers;
+mod faulty;
+mod finishing;
 mod full_hub;
 mod hosts;
 #[cfg(feature = "integration")]
@@ -79,6 +81,27 @@ async fn a_follower_runs_when_its_leader_did_not_judge() {
         .unwrap()
         .is_none()
     );
+    assert_eq!(h.doc_get(CLAIM).await.unwrap().unwrap().value["id"], SECOND);
+}
+/// hgl-ai#4996: a leader whose inputs changed is queued again, and leads this work no more.
+#[tokio::test(start_paused = true)]
+async fn a_follower_leads_once_its_leader_is_queued_again() {
+    let (_, h) = hub();
+    let claim = h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+    let rev = h
+        .doc_create(&key(FIRST), record(FIRST, "running"))
+        .await
+        .unwrap();
+    let follower = record(SECOND, "running");
+    let cancel = Cancel::default();
+    let waiting = admit_work(h.as_ref(), &follower, CLAIM, &cancel);
+    tokio::pin!(waiting);
+    assert!(waiting.as_mut().now_or_never().is_none());
+    h.doc_delete(CLAIM, claim).await.unwrap();
+    let mut queued = record(FIRST, "queued");
+    queued.as_object_mut().unwrap().remove("fingerprint");
+    h.doc_update(&key(FIRST), queued, rev).await.unwrap();
+    assert!(waiting.await.unwrap().is_none());
     assert_eq!(h.doc_get(CLAIM).await.unwrap().unwrap().value["id"], SECOND);
 }
 #[tokio::test(start_paused = true)]
@@ -194,11 +217,151 @@ async fn an_end_does_not_wait_for_a_build_whose_last_write_failed() {
         match end.as_mut().now_or_never() {
             Some(ended) => {
                 assert!(ends);
-                assert_eq!(ended.unwrap_err().to_string(), "builder unavailable");
+                assert_eq!(ended.unwrap().value["not_run_cause"], "ended");
             }
             None => assert!(!ends),
         }
     }
+}
+
+/// hgl-ai#4310: a build of a former start that `worker` cannot settle, as its `field` is
+/// `bad`, keeps no other build waiting.
+async fn check_unsettled(worker: &Worker, field: &str, bad: Value) {
+    let (_hub, h) = hub();
+    let mut stuck = record(FIRST, "running");
+    stuck[field] = bad;
+    h.doc_create(&key(FIRST), stuck).await.unwrap();
+    let mut next = record(SECOND, "queued");
+    next["head"] = "1".repeat(40).into();
+    h.doc_create(&key(SECOND), next).await.unwrap();
+    worker.reconcile_runs(h.clone()).await.unwrap();
+    worker.drained().await;
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["not_run_cause"], "ended", "{field}: {row}");
+    let row = get(h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(row["status"], "not-run", "{field}: {row}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_goes_on_past_a_build_whose_result_it_cannot_state() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    check_unsettled(&worker, "notify_parts", json!(5)).await;
+    assert!(!worker.kept.has(FIRST));
+}
+
+// It runs the tree command, which this host does not have.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_start_goes_on_past_a_build_whose_checkout_it_cannot_free() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = worker(root.path()).await.lane.cfg.clone();
+    cfg.tree = root.path().join("no-tree");
+    let worker = Worker::new(Lane::new(cfg).await.unwrap());
+    check_unsettled(&worker, "taking_tree", json!(true)).await;
+    // The checkout is tried again.
+    assert!(worker.kept.has(FIRST));
+}
+
+/// hgl-ai#4518: the kit has no outcome yet, and the same request comes with a new time. The
+/// last time a builder from before `first-asked` had made the build of `fresh`.
+#[tokio::test(start_paused = true)]
+async fn an_override_that_is_sent_again_names_the_build_that_it_made() {
+    for way in ["fresh", "without"] {
+        let (_memory, h) = hub();
+        let root = tempfile::tempdir().unwrap();
+        let worker = worker(root.path()).await;
+        h.doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
+            .await
+            .unwrap();
+        let mut old = record(FIRST, "pass");
+        old["purpose"] = "artifact".into();
+        old["asked"] = json!({"event":{"kind":"evt.lander.landed","id":"landing","body":{
+            "id":FIRST,"repo":"demo","unit":"demo","purpose":"artifact","head":"1".repeat(40)}}});
+        h.doc_create(&key(FIRST), old).await.unwrap();
+        let mut body = json!({"way":way,"item":{"id":FIRST},"reason":"again"});
+        if way == "without" {
+            body["value"] = "pack".into();
+        }
+        let ov = serde_json::from_value(body.clone()).unwrap();
+        let mut ask = message(&body);
+        let mut told = Vec::new();
+        for earlier in [false, false, true] {
+            if earlier && way == "fresh" {
+                let first = h.doc_get("doc.builder.first-asked.ask").await.unwrap();
+                let first = first.unwrap();
+                h.doc_delete(&first.name, first.revision).await.unwrap();
+            }
+            let done = worker.way(h.clone(), &ask, &ov).await.unwrap();
+            told.push(done.after.unwrap()["id"].clone());
+            ask.env.time += chrono::Duration::hours(1);
+        }
+        assert!(told.iter().all(|id| *id == told[0]), "{way}: {told:?}");
+        assert_eq!(records(h.as_ref()).await.unwrap().len(), 2, "{way}");
+        if way == "fresh" {
+            let old = get(h.as_ref(), FIRST).await.unwrap().value;
+            assert_eq!(old["replaced"]["by"], told[0]);
+        }
+        worker.quiesce();
+        worker.drained().await;
+    }
+}
+
+/// hgl-ai#4310: a pending record that no job of its builder has.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_its_builder_lost_is_ended_and_asked_again() {
+    for status in ["queued", "running"] {
+        let (memory, clock) = MemoryHub::scripted();
+        let (memory, h) = on(memory);
+        let root = tempfile::tempdir().unwrap();
+        let worker = worker(root.path()).await;
+        let control = "doc.builder.control.host-a";
+        h.doc_create(control, json!({"state":"draining"}))
+            .await
+            .unwrap();
+        let mut lost = record(FIRST, status);
+        lost["asked"] = json!({"event":{"kind":"evt.lander.landed","id":"landing","body":{
+            "id":FIRST,"repo":"demo","unit":"demo","purpose":"artifact","head":"1".repeat(40)}}});
+        h.doc_create(&key(FIRST), lost).await.unwrap();
+        // The hub is away as the end is stated.
+        memory.cut("evt.builder.not_run", 0);
+        let ended = full_hub::with_time(&clock, worker.end(h.as_ref(), FIRST))
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(ended["not_run_cause"], "ended", "{ended}");
+        assert_eq!(ended["published"], true);
+        let mut ask = message(&json!({"id":FIRST}));
+        ask.env.kind = "req.builder.again".into();
+        worker.request(h.clone(), &ask).await.unwrap();
+        let next = get(h.as_ref(), &next_id(&ask, "again")).await.unwrap();
+        assert_eq!(next.value["status"], "queued");
+        worker.quiesce();
+        worker.drained().await;
+    }
+}
+
+/// hgl-ai#4310: an adoption while such a build is ended starts no job for it.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_is_being_ended_is_not_dispatched() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    h.doc_create(&key(FIRST), record(FIRST, "queued"))
+        .await
+        .unwrap();
+    let ending = memory.gate(&format!("put:{}", key(FIRST)));
+    let end = worker.end(h.as_ref(), FIRST);
+    let adopt = async {
+        ending.reached().await;
+        assert!(worker.active.lock().unwrap().contains_key(FIRST));
+        worker.adopt(&h).await.unwrap();
+        ending.open();
+    };
+    let (ended, ()) = tokio::join!(end, adopt);
+    let ended = ended.unwrap().value;
+    assert_eq!(ended["not_run_cause"], "ended", "{ended}");
+    assert!(worker.active.lock().unwrap().is_empty());
 }
 
 struct Activation;
@@ -409,54 +572,108 @@ impl hgl_ai_kit::Clock for Waits {
     }
 }
 
+/// A worker with a working tree, whose only wait of 30 seconds is the one before it looks
+/// at the landings again.
+#[cfg(feature = "integration")]
+struct Looks {
+    _root: tempfile::TempDir,
+    memory: MemoryHub,
+    h: Bus,
+    worker: Worker,
+    clock: hgl_ai_kit::clock::ScriptedClock,
+    waits: tokio::sync::mpsc::UnboundedReceiver<chrono::Duration>,
+}
+
+#[cfg(feature = "integration")]
+impl Looks {
+    const LANDING: &str = "doc.builder.landing.demo.12";
+
+    async fn new() -> Self {
+        let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+        let (armed, waits) = tokio::sync::mpsc::unbounded_channel();
+        let memory = MemoryHub::new(Arc::new(Waits {
+            clock: clock.clone(),
+            armed,
+        }));
+        // An identity whose reads of the builder's documents the test can refuse.
+        memory.grant("lane", "doc.builder.>");
+        let h: Bus = Arc::new(memory.connect("lane"));
+        let root = tempfile::tempdir().unwrap();
+        // Tree works, so only a listing that fails needs a retry.
+        let tree = root.path().join("tree");
+        let stand_in = std::fs::canonicalize("tests/support/tree").unwrap();
+        std::os::unix::fs::symlink(stand_in, &tree).unwrap();
+        std::fs::write(root.path().join("list.json"), "[]").unwrap();
+        let file = root.path().join("host.toml");
+        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
+        std::fs::write(&file, others).unwrap();
+        let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
+            "root":root.path(),"tree":tree,"checks":"unused",
+            "toolchain":"example"}))
+        .unwrap();
+        cfg.waits = crate::waits::Live::of(file);
+        let worker = Worker::new(Lane::new(cfg).await.unwrap());
+        Self {
+            _root: root,
+            memory,
+            h,
+            worker,
+            clock,
+            waits,
+        }
+    }
+
+    /// A landing whose cleanup is still to be done.
+    async fn save_landing(&self) {
+        let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"salvaged":true});
+        self.h.doc_create(Self::LANDING, row).await.unwrap();
+    }
+
+    /// Once the next look is armed: it is then due.
+    async fn next_look(&mut self) {
+        let retry = chrono::Duration::seconds(30);
+        while self.waits.recv().await.unwrap() != retry {}
+        self.clock.advance(retry);
+    }
+
+    async fn done(&self) {
+        let mut landing = self.h.doc_watch(Self::LANDING).await.unwrap();
+        while landing.next().await.unwrap().unwrap().value["done"] != true {}
+    }
+}
+
 /// hgl-ai#3028, item 3
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_failed_listing_of_the_landings_is_tried_again() {
-    let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
-    let (armed, mut waits) = tokio::sync::mpsc::unbounded_channel();
-    let memory = MemoryHub::new(Arc::new(Waits {
-        clock: clock.clone(),
-        armed,
-    }));
-    // An identity whose reads of the builder's documents the test can refuse.
-    memory.grant("lane", "doc.builder.>");
-    let h: Bus = Arc::new(memory.connect("lane"));
-    let root = tempfile::tempdir().unwrap();
-    // Tree works, so only the refused listing needs a retry.
-    let tree = root.path().join("tree");
-    let stand_in = std::fs::canonicalize("tests/support/tree").unwrap();
-    std::os::unix::fs::symlink(stand_in, &tree).unwrap();
-    std::fs::write(root.path().join("list.json"), "[]").unwrap();
-    // The retry is the only wait of 30 seconds.
-    let file = root.path().join("host.toml");
-    let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
-    std::fs::write(&file, others).unwrap();
-    let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
-        "root":root.path(),"tree":tree,"checks":"unused",
-        "toolchain":"example"}))
-    .unwrap();
-    cfg.waits = crate::waits::Live::of(file);
-    let worker = Worker::new(Lane::new(cfg).await.unwrap());
-    let ownership = worker.start(h.clone()).await.unwrap();
-    let name = "doc.builder.landing.demo.12";
-    let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"salvaged":true});
-    h.doc_create(name, row).await.unwrap();
-    memory.reads("lane", &["doc.builder.owner.>".into()]);
-    worker.retry_landing.notify_one();
-    let mut armed = async || {
-        let retry = async { while waits.recv().await.unwrap() != chrono::Duration::seconds(30) {} };
-        retry.await;
-        clock.advance(chrono::Duration::seconds(30));
-    };
-    armed().await;
+    let mut site = Looks::new().await;
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    site.save_landing().await;
+    site.memory.reads("lane", &["doc.builder.owner.>".into()]);
+    site.worker.retry_landing.notify_one();
+    site.next_look().await;
     // The refused listing arms the next one.
     let listing = ("lane".to_owned(), "doc.builder.landing.>".to_owned());
-    armed().await;
-    assert!(memory.refused_reads().contains(&listing));
-    memory.reads("lane", &["doc.builder.>".into()]);
-    let mut landing = h.doc_watch(name).await.unwrap();
-    while landing.next().await.unwrap().unwrap().value["done"] != true {}
+    site.next_look().await;
+    assert!(site.memory.refused_reads().contains(&listing));
+    site.memory.reads("lane", &["doc.builder.>".into()]);
+    site.done().await;
+    ownership.abort();
+}
+
+/// hgl-ai#3217: the listing that fails is the one of the start.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_start_outlives_a_failed_listing_of_the_landings() {
+    use faulty::{Fault, Faulty};
+    let mut site = Looks::new().await;
+    site.save_landing().await;
+    let away = Faulty::at(&site.h, "keys", "doc.builder.landing.", Fault::Away, 1);
+    let ownership = site.worker.start(away).await.unwrap();
+    let row = site.h.doc_get(Looks::LANDING).await.unwrap().unwrap().value;
+    assert!(row["done"].is_null(), "{row}");
+    site.next_look().await;
+    site.done().await;
     ownership.abort();
 }
 
@@ -770,6 +987,29 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     );
 }
 
+/// hgl-ai#4090: the stop comes while the hub writes that the build runs.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_the_running_claim_keeps_the_job_queued() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let r = record(FIRST, "queued");
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let write = memory.gate(&format!("put:{}", key(FIRST)));
+    let end = Cancel::default();
+    let stop = async {
+        write.reached().await;
+        worker.close();
+        write.open();
+    };
+    let (claimed, ()) = tokio::join!(worker.claim(h.as_ref(), &mut d, &end), stop);
+    assert!(claimed.unwrap().is_none());
+    let left = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(left["status"], "queued", "{left}");
+    assert_eq!(worker.slots.available_permits(), 1);
+}
+
 /// hgl-ai#3877: position and words, as the builds before it leave the line.
 #[tokio::test(start_paused = true)]
 async fn queued_records_say_what_they_wait_for() {
@@ -786,23 +1026,23 @@ async fn queued_records_say_what_they_wait_for() {
     let [first, second, third] = &mut docs[..] else {
         unreachable!()
     };
-    let trees = [&*first, &*second, &*third].map(|d| worker.tree_lock(&d.value));
     let ends = [(); 3].map(|()| Cancel::default());
     let says = async |id: &str| {
         let r = get(h.as_ref(), id).await.unwrap().value;
         let reason = r["reason"].as_str().unwrap_or_default().to_owned();
         (r["queue_position"].as_u64(), reason)
     };
-    let slots = worker.slots.available_permits();
-    let busy = worker.slots.acquire_many(slots as u32).await.unwrap();
-    let mut one = Box::pin(worker.claim_tree(h.as_ref(), first, &ends[0], &trees[0]));
-    let mut two = Box::pin(worker.claim_tree(h.as_ref(), second, &ends[1], &trees[1]));
-    let mut three = Box::pin(worker.claim_tree(h.as_ref(), third, &ends[2], &trees[2]));
+    assert_eq!(worker.slots.available_permits(), 1);
+    let busy = worker.slots.acquire().await.unwrap();
+    let mut one = Box::pin(worker.claim_as(h.as_ref(), first, &ends[0], 11));
+    let mut two = Box::pin(worker.claim_as(h.as_ref(), second, &ends[1], 12));
+    let mut three = Box::pin(worker.claim_as(h.as_ref(), third, &ends[2], 13));
     assert!(one.as_mut().now_or_never().is_none());
     assert!(two.as_mut().now_or_never().is_none());
-    let tree = "waits for the checkout of demo#12, which an earlier build has";
+    let tree = "waits for the checkout of demo#12, which another build has or gets first: \
+                `hgl-ai build list` shows it";
     assert_eq!(says(SECOND).await, (Some(2), tree.into()));
-    // THIRD came last, but has its checkout. The hub loses the reply to nothing here: it
+    // THIRD came last, but its checkout is free. The hub loses the reply to nothing here: it
     // refuses one write, which the next try makes good.
     memory.cut(&key(THIRD), 0);
     assert!(three.as_mut().now_or_never().is_none());
@@ -813,13 +1053,178 @@ async fn queued_records_say_what_they_wait_for() {
     assert!(one.await.is_err());
     assert!(three.as_mut().now_or_never().is_none());
     let (position, reason) = says(THIRD).await;
-    assert_eq!(position, Some(1));
+    assert_eq!(position, Some(2));
     assert!(reason.contains("host-a"), "{reason}");
+    // The checkout of SECOND is free now, and it asked before THIRD.
+    assert!(two.as_mut().now_or_never().is_none());
+    assert_eq!(says(SECOND).await, (Some(1), reason));
     drop(busy);
+    assert!(three.as_mut().now_or_never().is_none());
+    drop(two.await.unwrap().unwrap());
     let (_tree, _slot) = three.await.unwrap().unwrap();
     assert_eq!(says(THIRD).await, (None, String::new()));
     let row = get(h.as_ref(), THIRD).await.unwrap().value;
     assert_eq!(row["status"], "running");
+}
+
+/// hgl-ai#3139
+#[tokio::test(start_paused = true)]
+async fn a_gate_gets_the_first_free_place() {
+    const LAST: &str = "20261218-163500-4c2a22";
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    // The first gate is of the task of a build that waits already.
+    let asked = [
+        (FIRST, "iterate", 1),
+        (SECOND, "iterate", 2),
+        (THIRD, "gate", 1),
+        (LAST, "gate", 3),
+    ];
+    let mut docs = Vec::new();
+    for (id, purpose, issue) in asked {
+        let mut r = record(id, "queued");
+        r["asked"] = json!({"request":{"env":{"about":{"repo":"demo","issue":issue}}}});
+        r["purpose"] = purpose.into();
+        h.doc_create(&key(id), r).await.unwrap();
+        docs.push(get(h.as_ref(), id).await.unwrap());
+    }
+    let end = Cancel::default();
+    assert_eq!(worker.slots.available_permits(), 1);
+    let busy = worker.slots.acquire().await.unwrap();
+    let mut claims = Vec::new();
+    for d in &mut docs {
+        let asked = worker.slots.number();
+        claims.push(Box::pin(worker.claim_as(h.as_ref(), d, &end, asked)));
+    }
+    // The hub held up the job of the first gate, so the second is in line before it.
+    for i in [0, 1, 3, 2] {
+        assert!(claims[i].as_mut().now_or_never().is_none());
+    }
+    // FIRST needs the checkout that goes to THIRD.
+    for (i, position) in [4, 3, 1, 2].into_iter().enumerate() {
+        assert!(claims[i].as_mut().now_or_never().is_none());
+        let r = get(h.as_ref(), asked[i].0).await.unwrap().value;
+        assert_eq!(r["queue_position"], position);
+        // No build has the checkout yet. THIRD asked later, but gets it first.
+        let reason = r["reason"].as_str().unwrap();
+        assert_eq!(reason.contains("has or gets first"), i == 0, "{reason}");
+    }
+    drop(busy);
+    let order = [2, 3, 0, 1];
+    for (n, &next) in order.iter().enumerate() {
+        for &later in &order[n + 1..] {
+            assert!(claims[later].as_mut().now_or_never().is_none());
+        }
+        let (_tree, _slot) = claims[next].as_mut().await.unwrap().unwrap();
+    }
+}
+
+/// hgl-ai#3139: a build that has started keeps its checkout, and the place that is free
+/// goes to a build that can use it.
+#[tokio::test(start_paused = true)]
+async fn a_gate_whose_checkout_is_in_use_holds_up_no_other_build() {
+    let places = queue::Places::new(2);
+    let end = Cancel::default();
+    let task = |n: u64| Some(("demo".to_owned(), n));
+    let first = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
+    let mut gate = Box::pin(places.both(2, Turn::Gate, task(1), &end));
+    assert!(gate.as_mut().now_or_never().is_none());
+    let other = places.both(3, Turn::Yields, task(2), &end).await.unwrap();
+    drop(other);
+    drop(first);
+    assert!(gate.await.is_ok());
+}
+
+/// hgl-ai#3139: a gate that cannot start changes the order of no other build.
+#[tokio::test(start_paused = true)]
+async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
+    let places = queue::Places::new(2);
+    let end = Cancel::default();
+    let task = |n: u64| Some(("demo".to_owned(), n));
+    let running = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
+    let busy = places.acquire().await.unwrap();
+    let mut iterate = Box::pin(places.both(2, Turn::Yields, task(2), &end));
+    let mut artifact = Box::pin(places.both(3, Turn::Asked, None, &end));
+    let mut gate = Box::pin(places.both(4, Turn::Gate, task(1), &end));
+    assert!(iterate.as_mut().now_or_never().is_none());
+    assert!(artifact.as_mut().now_or_never().is_none());
+    assert!(gate.as_mut().now_or_never().is_none());
+    drop(busy);
+    assert!(gate.as_mut().now_or_never().is_none());
+    assert!(artifact.as_mut().now_or_never().is_none());
+    let started = iterate.await.unwrap();
+    // The artifact build asked before the gate, which does not pass it.
+    drop(running);
+    drop(started);
+    assert!(gate.as_mut().now_or_never().is_none());
+    assert!(artifact.await.is_ok());
+    assert!(gate.await.is_ok());
+}
+
+/// hgl-ai#3139: a gate goes first only among the builds that wait for its checkout.
+#[tokio::test(start_paused = true)]
+async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = worker(root.path()).await;
+    worker.slots = queue::Places::new(3);
+    let end = Cancel::default();
+    let task = |n: u64| Some(("demo".to_owned(), n));
+    let mut running = Vec::new();
+    for (asked, tree) in [(1, task(1)), (2, None), (3, task(2))] {
+        let build = worker.slots.both(asked, Turn::Asked, tree, &end);
+        running.push(build.await.unwrap());
+    }
+    // An artifact build takes the checkout of main.
+    let asked = [
+        (FIRST, "iterate", 1),
+        (SECOND, "artifact", 9),
+        (THIRD, "gate", 2),
+        ("20261218-163500-4c2a22", "gate", 1),
+    ];
+    let mut docs = Vec::new();
+    for (id, purpose, issue) in asked {
+        let mut r = record(id, "queued");
+        r["asked"] = json!({"request":{"env":{"about":{"repo":"demo","issue":issue}}}});
+        r["purpose"] = purpose.into();
+        h.doc_create(&key(id), r).await.unwrap();
+        docs.push(get(h.as_ref(), id).await.unwrap());
+    }
+    let mut claims = Vec::new();
+    for (n, d) in (4..).zip(&mut docs) {
+        claims.push(Box::pin(worker.claim_as(h.as_ref(), d, &end, n)));
+    }
+    let mut shown = async |waiting: usize| {
+        // The first look joins the line, and the second sees all that have joined.
+        for _ in 0..2 {
+            for claim in &mut claims[..waiting] {
+                assert!(claim.as_mut().now_or_never().is_none());
+            }
+        }
+        let mut positions = Vec::new();
+        for (id, ..) in &asked[..waiting] {
+            let r = get(h.as_ref(), id).await.unwrap().value;
+            positions.push(r["queue_position"].as_u64().unwrap());
+        }
+        positions
+    };
+    assert_eq!(shown(2).await, [1, 2]);
+    assert_eq!(shown(3).await, [1, 2, 3]);
+    assert_eq!(shown(4).await, [4, 2, 3, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mains_checkout_is_lent_only_while_no_build_has_it_or_waits_for_it() {
+    let places = queue::Places::new(1);
+    let end = Cancel::default();
+    let lent = places.try_main().unwrap();
+    assert!(places.try_main().is_none());
+    let mut waits = Box::pin(places.both(4, Turn::Asked, None, &end));
+    assert!(waits.as_mut().now_or_never().is_none());
+    drop(lent);
+    assert!(places.try_main().is_none());
+    assert!(waits.await.is_ok());
 }
 
 /// hgl-ai#3877: the hub wrote what a queued build waits for and its reply was lost.
@@ -1021,6 +1426,94 @@ async fn log_access_is_limited_to_summary_steps_and_artifacts() {
     )
     .unwrap();
     assert!(log_read(&worker, h.as_ref(), report, None).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_log_that_is_not_there_is_refused_with_the_names_of_those_that_are() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"abcdef").await;
+    // `pack` is a step without a log.
+    for step in ["compile", "pack"] {
+        let why = log_read(&worker, h.as_ref(), step, None).await.unwrap_err();
+        assert_eq!(
+            why.to_string(),
+            format!("no log {step:?}: the steps with a log are check")
+        );
+    }
+}
+
+/// hgl-ai#4334
+#[tokio::test(start_paused = true)]
+async fn a_worker_reads_the_logs_of_its_own_task_alone() {
+    const RELEASE: &str = "20261218-163500-4c2a22";
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"abcdef").await;
+    // FIRST is of task 40, and the others have its work as their answer.
+    let mut first = get(h.as_ref(), FIRST).await.unwrap();
+    first.value["issue"] = 40.into();
+    h.doc_update(&first.name, first.value, first.revision)
+        .await
+        .unwrap();
+    for (id, purpose) in [(SECOND, "ready"), (THIRD, "artifact"), (RELEASE, "release")] {
+        let mut r = record(id, "pass");
+        r["purpose"] = purpose.into();
+        r["issue"] = 12.into();
+        r["reused"] = json!({"from":FIRST});
+        h.doc_create(&key(id), r).await.unwrap();
+    }
+    let ask = async |sender: &str, draft: Draft| {
+        let (env, body) = draft.stamp(sender, &*h.clock());
+        let m = json!({"env":env,"body":body}).to_string();
+        let m = Message::decode(m.as_bytes(), hgl_ai_kit::Place::new("REQ", 1)).unwrap();
+        let reply = worker.request(h.clone(), &m).await?;
+        let data = reply.value.unwrap()["data"].as_str().unwrap().to_owned();
+        Ok::<_, anyhow::Error>(STANDARD.decode(data)?)
+    };
+    let log = |id: &str| Draft::new("req.builder.log", json!({"id":id,"step":"check"}));
+    let task = |repo: &str, issue| Seat::Worker {
+        role: "impl".into(),
+        repo: repo.into(),
+        issue,
+    };
+    for (repo, issue, id, served) in [
+        ("demo", 40, FIRST, true),
+        ("demo", 12, SECOND, true),
+        ("demo", 12, FIRST, false),
+        ("demo", 40, SECOND, false),
+        ("other", 12, SECOND, false),
+        ("demo", 12, THIRD, false),
+        ("demo", 12, RELEASE, false),
+    ] {
+        let draft = log(id).from_parts(task(repo, issue), "implementor");
+        match ask("bridge.host-a", draft).await {
+            Ok(data) => assert!(served && data == b"abcdef", "{repo}#{issue} {id}"),
+            Err(why) => {
+                let why = why.to_string();
+                assert!(!served, "{why}");
+                assert!(why.contains(&format!("your task {repo}#{issue},")), "{why}");
+                assert!(why.contains("the ID of the task's own build"), "{why}");
+            }
+        }
+    }
+    let topic = Seat::Topic {
+        name: "design".into(),
+        repo: "demo".into(),
+        issue: 12,
+    };
+    for (sender, draft) in [
+        ("bridge.host-a", log(FIRST).from_parts(topic, "designer")),
+        ("bridge.host-a", log(FIRST).from_seat("desk", "controller")),
+        ("operator", log(FIRST)),
+    ] {
+        assert_eq!(ask(sender, draft).await.unwrap(), b"abcdef");
+    }
+    // The check is of the logs alone.
+    let artifact = json!({"id":FIRST,"step":"artifacts/check/report"});
+    let draft = Draft::new("req.builder.artifact", artifact);
+    let draft = draft.from_parts(task("demo", 12), "implementor");
+    assert_eq!(ask("bridge.host-a", draft).await.unwrap(), b"report");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1282,10 +1775,8 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
         assert_ne!(get(h.as_ref(), SECOND).await.unwrap().value["gone"], true);
         assert!(!root.join("artifacts").join(FIRST).exists());
         assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
-        assert_eq!(
-            worker.end(h.as_ref(), FIRST).await.unwrap_err().to_string(),
-            "already built"
-        );
+        let why = worker.end(h.as_ref(), FIRST).await.unwrap_err().to_string();
+        assert!(why.starts_with("already built"), "{why}");
     }
 }
 
@@ -1352,15 +1843,27 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
     let w = worker(root.path()).await;
     let (head, main) = ("a".repeat(40), "b".repeat(40));
     let ask = |unit: &str, full: Value| json!({"repo":"demo","unit":unit,"head":head,"purpose":"ready","full":full});
-    let of = |unit: &str, full| w.lane.ready_key(&ask(unit, full), &main).unwrap();
+    let of = |unit: &str, full| {
+        w.lane
+            .ready_key(&ask(unit, full), &main, &Value::Null)
+            .unwrap()
+    };
     assert_eq!(of("demo", Value::Null), of("demo", true.into()));
     let k = of("repository", Value::Null);
     assert_eq!(k, of("repository", false.into()));
     assert_ne!(k, of("repository", true.into()));
-    let input = w.lane.ready_input(&ask("repository", Value::Null), &main);
+    let input = w
+        .lane
+        .ready_input(&ask("repository", Value::Null), &main, &Value::Null);
     use sha2::{Digest, Sha256};
-    let old = json!(["ready.v2", input.unwrap()]).to_string();
-    assert_ne!(k, hex::encode(Sha256::digest(old)));
+    let input = input.unwrap();
+    // The second is from before a build had the pins of its commit (hgl-ai#4140).
+    for old in [
+        json!(["ready.v2", input]),
+        json!(["ready.v3", input, {"plan":1,"full":false}]),
+    ] {
+        assert_ne!(k, hex::encode(Sha256::digest(old.to_string())));
+    }
 
     std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
     let (_, h) = hub();
@@ -1387,18 +1890,20 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     let (head, main) = ("a".repeat(40), "b".repeat(40));
     let ready = json!({"repo":"demo","unit":"demo","head":head,"purpose":"ready"});
     use sha2::{Digest, Sha256};
-    let old = hex::encode(Sha256::digest(
-        w.lane.ready_input(&ready, &main).unwrap().to_string(),
-    ));
-    let current = w.lane.ready_key(&ready, &main).unwrap();
-    assert_ne!(old, current);
+    let input = w.lane.ready_input(&ready, &main, &Value::Null).unwrap();
+    let key_of = |input: Value| hex::encode(Sha256::digest(input.to_string()));
+    let old = key_of(input.clone());
+    // From before a build had the pins of its commit (hgl-ai#4140).
+    let old_pins = key_of(json!(["ready.v3", input]));
+    let current = w.lane.ready_key(&ready, &main, &Value::Null).unwrap();
+    assert!(old != current && old_pins != current);
     let mut gate = record(SECOND, "running");
     gate["purpose"] = "gate".into();
     gate["base"] = main.clone().into();
     gate["asked"] = json!({"request":{"body":
         {"repo":"demo","unit":"demo","head":head,"base":main,"purpose":"gate"}}});
     std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
-    for (stored, answers) in [(old, false), (current, true)] {
+    for (stored, answers) in [(old, false), (old_pins, false), (current, true)] {
         let (_, h) = hub();
         let mut proof = record(FIRST, "pass");
         proof["ready_key"] = stored.into();
@@ -1440,7 +1945,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s"});
+        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.
@@ -1457,7 +1962,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s"});
+        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
 

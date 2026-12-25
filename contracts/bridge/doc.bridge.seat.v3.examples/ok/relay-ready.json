@@ -1,0 +1,32 @@
+{
+  "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+  "repo": "demo",
+  "issue": 12,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a",
+      "model": "claude-opus-5-5",
+      "session": "claude-opus-5-5-[impl-demo#12]",
+      "level": "task-only",
+      "level_reason": "first binding: no session before it",
+      "proven": true,
+      "proven_by": "evt-0101-7c1e",
+      "step": "dec-0007-7c1e",
+      "request": "req-0008-7c1e",
+      "released": false
+    }
+  ],
+  "asks": [
+    {
+      "id": "req-0104-7c1e",
+      "kind": "build",
+      "ref": "20261219-085000-4c2a19",
+      "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "purpose": "ready"
+    }
+  ],
+  "handoff": {"revision": 4, "turn": "20261219T083000Z-host-a-impl-demo-12-1-1"}
+}

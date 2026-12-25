@@ -25,6 +25,11 @@ const MANIFESTS: &str = "manifests";
 const RELEASE_LIST: &str = "release/release.toml";
 pub(super) const READERS: [&str; 2] = ["deploy", "deploy-agent"];
 
+/// Whether this program of deploy is its agent, on the hub's host or on another one.
+fn is_agent(role: &str) -> bool {
+    role.split('.').next() == Some(crate::hub::AGENT)
+}
+
 fn reader_file(host: &Host, app: &str) -> PathBuf {
     host.base.join("services").join(format!("{app}.toml"))
 }
@@ -33,7 +38,7 @@ fn location(cfg: &toml::Table) -> Option<&toml::Value> {
     cfg.get("deploy")?.get("manifests")
 }
 
-fn reader_settings(host: &Host, app: &str) -> Result<toml::Table> {
+pub(super) fn reader_settings(host: &Host, app: &str) -> Result<toml::Table> {
     let text = host
         .managed
         .read(&reader_file(host, app))?
@@ -457,7 +462,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                 MANIFESTS.into(),
                 host.base.join(MANIFESTS).display().to_string().into(),
             );
-            if app == "deploy-agent" {
+            // On a Mac the agent has the name of the bootstrap's job.
+            if is_agent(app) || host.role == Role::Seat {
                 self.check_agent(host, settings, table)?;
             }
             self.add(path, Input::Text(toml::to_string(&cfg)?))?;
@@ -546,7 +552,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
             Ok(())
         };
         let mut env = String::new();
-        let args = crate::pair::arguments(app);
+        let agent = is_agent(role);
+        let args = crate::pair::arguments(if agent { crate::hub::AGENT } else { app });
         match name {
             "builder" | "tester" => {
                 let tree = s.tree.as_ref().context("missing tree settings")?;
@@ -589,7 +596,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                     "manifests",
                     host.base.join(MANIFESTS).display().to_string().into(),
                 )?;
-                if role == "deploy-agent" {
+                if agent {
                     ensure!(!p.settings.contains_key("signer"), "agent cannot sign");
                     self.check_agent(host, settings, &p.settings)?;
                 } else {
@@ -604,7 +611,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                         .landing
                         .as_ref()
                         .context("missing reviewed landing policy")?;
-                    set("landing", policy.path.display().to_string().into())?;
+                    let key = crate::doctor::policy_key(name);
+                    set(key, policy.path.display().to_string().into())?;
                 }
             }
         }

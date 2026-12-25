@@ -54,6 +54,11 @@ if [ "$1" = inside ]; then
     cp /usr/bin/systemctl t/real/
     cat > t/systemctl <<'SCRIPT'
 #!/bin/sh
+# The wait for a slot ends when the case says so, and the slot is not ready.
+case "$*" in
+    *'--no-pager start hgl-v3-bridge-b.service')
+        if [ -e /t/home/late ]; then read -r end < /t/home/late; exit 1; fi ;;
+esac
 case $1 in
     --system) [ "$*" = "--system is-active --quiet user@1.service" ] ;;
     *) exec /t/real/systemctl "$@" ;;
@@ -158,20 +163,31 @@ refuse() {
     if "$@" > out 2>&1; then fail "unexpected success: $*"; fi
     grep -F -- "$words" out || fail "not refused with: $words"
 }
-# A program that says when it starts. `bad` never gets ready in a pair. `work` has work there,
-# and ends it when it is asked to stop. The others end with the number that they are given.
+# A program that says when it starts. The helper takes no script for a unit that hands over
+# (hgl-ai#4647), so each is a real bash with its name behind it. It first reads the file
+# in BASH_ENV, which the user manager gives to its services: `played`. That one ends or execs, so
+# bash never looks for the script that the agent's argument, `agent`, would name.
 image() {
-    cat > "given/$1" <<PROGRAM
-#!/bin/sh
-echo $1 > "\$HOME/ran"
-[ $1 != bad ] || [ -z "\${NOTIFY_SOCKET:-}" ] || exit 1
-[ -n "\${NOTIFY_SOCKET:-}" ] || exec tail -f /dev/null
-[ $1 != work ] || exec systemd-notify --ready --exec ';' -- sh -c '
-    trap "echo asked > \$HOME/ran; read -r end < \$HOME/end; echo done > \$HOME/ran; exit" TERM
-    echo works > "\$HOME/ran"; tail -f /dev/null & wait'
-exec systemd-notify --ready --exec ';' -- sh -c 'read -r end < "\$HOME/end"; exit "\$end"'
-PROGRAM
+    cat "$(readlink -f /usr/bin/bash)" > "given/$1"
+    printf '\n%s\n' "$1" >> "given/$1"
 }
+# `bad` never gets ready in a pair. `work` has work there, and ends it when it is asked to
+# stop. So does `slow`, which never gets ready. The others end with the number that they are given.
+cat > played <<'PROGRAM'
+unset BASH_ENV
+name=$(tail -n 1 "/proc/$$/exe")
+echo "$name" > "$HOME/ran"
+[ "$name" != bad ] || [ -z "${NOTIFY_SOCKET:-}" ] || exit 1
+[ -n "${NOTIFY_SOCKET:-}" ] || exec tail -f /dev/null
+case $name in
+    work) set -- systemd-notify --ready --exec ';' -- ;;
+    slow) set -- ;;
+    *) exec systemd-notify --ready --exec ';' -- sh -c 'read -r end < "$HOME/end"; exit "$end"' ;;
+esac
+exec "$@" sh -c '
+    trap "echo asked > $HOME/ran; read -r end < $HOME/end; echo done > $HOME/ran; exit" TERM
+    echo works > "$HOME/ran"; tail -f /dev/null & wait'
+PROGRAM
 sum() { sha256sum "$1" | cut -d' ' -f1; }
 # The next program that started.
 next() {
@@ -227,13 +243,14 @@ chmod 700 install; ./install install pairs pairs.toml' pairs hgl-ai-install /roo
     cat said
 }
 
-for version in one two three bad work; do image $version; done
+for version in one two three bad work slow; do image $version; done
 mkfifo home/ran home/end
 chown 1 home/ran home/end
 exec 5<> home/ran 6<> home/end
 sh -c 'echo $$ > "$1/cgroup.procs"; shift; "$@"; echo ended >&5' boot "$group" \
     env -i PATH=/usr/bin:/bin HOME=/t/home XDG_RUNTIME_DIR=/run/user/1 \
     SYSTEMD_UNIT_PATH="$units:/t/units" SYSTEMD_LOG_TARGET=console SYSTEMD_LOG_LEVEL=info \
+    BASH_ENV=/t/played \
     setpriv --reuid=1 --regid=1 --clear-groups -- \
     /usr/lib/systemd/systemd --user > manager.log 2>&1 &
 trap 'code=$?; [ $code = 0 ] || { ctl status --lines=0 'hgl-v3-*'; cat manager.log out home/.local/state/hgl-v3/logs/*; } >&2' EXIT
@@ -310,7 +327,7 @@ bridge)
     [ "$(ctl show -P MainPID $a)" = "$was" ]
     # Or it has both sides enabled still. The whole command that was cut off ends it.
     ctl enable $single
-    refuse 'runs as a pair already' install pair bridge --release "$(release 2)"
+    refuse "is not over, and it has $(release 1)" install pair bridge --release "$(release 2)"
     install pair bridge --release "$(release 1)"
     runs $a
     rests $single
@@ -318,6 +335,9 @@ bridge)
     refuse 'runs as a pair already' install pair bridge --release "$(release 1)"
 
     # Deploy rolls it from now on, and a stage does not.
+    printf '#!/bin/sh\nexit 1\n' > given/script
+    refuse 'is no ELF program' roll script 2
+    has one 1
     roll two 2
     $base/bridge/hgl-ai-deploy start-b
     next two
@@ -367,6 +387,33 @@ bridge)
     if wait $move; then fail 'the move did not fail'; fi
     grep -F 'the single service runs again' <&7
     rm home/verify
+    runs $single
+    rests $b
+
+    # One that never got ready can have work too, and ends it as well (hgl-ai#4304).
+    ctl stop $single
+    stage slow replace
+    ctl start $single
+    next slow
+    mkfifo home/late
+    chown 1 home/late
+    install pair bridge --release "$(release 9)" > moved 2>&1 &
+    move=$!
+    exec 7< moved
+    next slow
+    next works
+    echo over > home/late
+    next asked
+    while read -r said <&7; do
+        case $said in *'did not get ready. It may end its work within 3600 s'*) break ;; esac
+    done
+    [ -n "$said" ] || fail 'the command does not wait for the work'
+    echo 0 >&6
+    next done
+    next slow
+    if wait $move; then fail 'the move did not fail'; fi
+    grep -F 'the single service runs again' <&7
+    rm home/late
     runs $single
     rests $b
 
@@ -470,8 +517,12 @@ agent)
     next bad
     next bad
     [ ! -e home/cut ]
+    # What systemd runs after that failure asks the helper too, and one of two that ask at
+    # once is refused. The stop returns once that has ended, and nothing starts it again.
+    ctl stop $a
     has bad 4
     cp rules $rules
+    ctl --no-block start $a
     while read -r ran <&5 && [ "$ran" = bad ]; do :; done
     [ "$ran" = two ]
     ctl start $a

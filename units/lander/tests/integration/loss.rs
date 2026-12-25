@@ -18,12 +18,12 @@ enum Turn {
 
 const CONTROL: &str = "20261219T070000Z-host-a-controller-demo-12-1-1";
 
-fn is_turn(m: &Message) -> bool {
+pub(super) fn is_turn(m: &Message) -> bool {
     m.env.kind == "evt.bridge.turn"
 }
 
 /// The start of the turn whose end is among the facts.
-fn start(facts: &[Message]) -> Message {
+pub(super) fn start(facts: &[Message]) -> Message {
     let mut m = facts.iter().find(|m| is_turn(m)).unwrap().clone();
     m.env.id = "turn-started".into();
     let body = m.body.as_object_mut().unwrap();
@@ -56,7 +56,7 @@ async fn keep_seat(fleet: &Fleet, key: &str, seat: &Value, turns: Value) -> Resu
 }
 
 /// The bridge's document of the change's worker.
-async fn keep_worker(fleet: &Fleet, facts: &[Message]) -> Result<()> {
+pub(super) async fn keep_worker(fleet: &Fleet, facts: &[Message]) -> Result<()> {
     let end = facts.iter().find(|m| is_turn(m)).unwrap();
     let turns = json!([row(end)]);
     keep_seat(fleet, "worker.impl.demo.12", &end.body["seat"], turns).await
@@ -196,6 +196,8 @@ async fn after_a_remake(
 #[tokio::test]
 async fn a_change_from_before_an_evt_made_again_waits() -> Result<()> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    // The bridge's stream is shown to be older than the first event.
+    fleet.clock.advance(seconds(1));
     let mut facts = fleet.facts().await?;
     keep_worker(&fleet, &facts).await?;
     let at = facts.iter().position(is_turn).unwrap();
@@ -228,6 +230,8 @@ async fn a_change_from_before_an_evt_made_again_waits() -> Result<()> {
 #[tokio::test]
 async fn a_change_from_after_an_evt_made_again_lands() -> Result<()> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    // The bridge's stream is shown to be older than the first event.
+    fleet.clock.advance(seconds(1));
     let other = Draft::new("evt.forge.comment", json!({}));
     let place = fleet.hub("forge").publish(other).await?.place;
     let other = fleet.hub("forge").read_at(&place).await?.unwrap();

@@ -43,7 +43,7 @@ pub(super) async fn with_text(
 }
 
 /// `main` with one more file if named, and a head that adds these.
-async fn change(dir: &str, main: Option<&str>, files: &[&str]) -> Result<Rig> {
+pub(super) async fn change(dir: &str, main: Option<&str>, files: &[&str]) -> Result<Rig> {
     change_with(TESTS, dir, main, files).await
 }
 

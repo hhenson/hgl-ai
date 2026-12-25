@@ -173,6 +173,13 @@ async fn a_lifetime_keeps_the_events_that_came_before_it_began_here() {
             asks.len()
         };
         assert_eq!(of_new(&p), 1, "{why}");
+        if late == 2 {
+            // Its reviewer is first bound after the opening.
+            let bind = all(&p, "req.bridge.bind").pop().unwrap();
+            assert_eq!(bind.body["worker"]["role"], "review", "{why}");
+            assert_eq!(bind.body["number"], 1, "{why}");
+            assert_eq!(bind.body["life"], events[2].place.seq, "{why}");
+        }
         let calls = p.hub.sent_calls();
         for m in &events {
             play(&ctx, m).await;
@@ -266,6 +273,69 @@ async fn a_label_from_before_the_lifetime_began_here_gets_its_worker() {
             assert_eq!(said(&p), want);
         }
         assert!(answering.findings().is_empty());
+    }
+}
+
+/// A late landing ends the task and opens it again in one delivery, while its
+/// first bind is open. The void gets no answer, but its number is void by the
+/// next look (#4854), or was already by the first.
+#[tokio::test]
+async fn a_number_found_void_in_a_delivery_is_not_asked_for_again_in_it() {
+    for asked in [true, false] {
+        let (p, _, ctx, labelled) = setup().await;
+        let mut opened = labelled.clone();
+        opened.body = issue(121, "issue-opened").body;
+        opened.body["number"] = labelled.body["number"].clone();
+        opened.env.id = "opened-again".into();
+        let mut again = labelled.clone();
+        again.env.id = "labelled-again".into();
+        let landing = crate::room::end(&labelled, 120, true);
+        let [first, landing, opened, again] = store(&p, [labelled, landing, opened, again]);
+        let binds = || all(&p, "req.bridge.bind");
+        for m in [&first, &opened, &again] {
+            if m.env.id != opened.env.id {
+                fold(&p, m).await;
+            }
+            with_silence(service(), &p, &ctx, m, "host-a").await;
+        }
+        let open = binds()[0].body.clone();
+        assert_eq!(open["number"], 1);
+        assert!(binds().iter().all(|b| b.body["number"] == 1));
+        assert!(all(&p, "note.assign").is_empty());
+
+        let bridge = p.connect("bridge.host-a");
+        let doc = json!({"seat":open["worker"],"repo":"hgl-ai",
+            "issue":first.body["number"],"bindings":[],"voided":[1]});
+        let known = binds().len();
+        let (ctx, voids) = if asked {
+            (ctx, Some(doc))
+        } else {
+            let bridge = bridge.clone();
+            let write = async move {
+                bridge.doc_create(IMPL_DOC, doc).await.unwrap();
+            };
+            let look = |name: &str, v: &Value| name == IMPL_DOC && v.is_null();
+            (altered::during(&ctx, look, Box::pin(write)), None)
+        };
+        let answers = async {
+            if let Some(doc) = voids {
+                super::asked(&p, known + 1).await;
+                let void = binds().pop().unwrap();
+                assert_eq!(void.body["void"], true);
+                bridge.doc_create(IMPL_DOC, doc).await.unwrap();
+                p.clock.set(void.env.until.unwrap());
+            }
+            let known = known + usize::from(asked);
+            super::asked(&p, known + 1).await;
+            let bind = binds().pop().unwrap();
+            let reply = Reply::done().body(&bind.env.id);
+            bridge.answer(&bind, reply).await.unwrap();
+        };
+        let d = service();
+        let (outcome, ()) = tokio::join!(d.handle(&ctx, &landing), answers);
+        assert_eq!(outcome, Handled::Done);
+        assert_eq!(binds().pop().unwrap().body["number"], 2, "{asked}");
+        assert_eq!(all(&p, "note.assign").len(), 1, "{asked}");
     }
 }
 
@@ -414,6 +484,7 @@ async fn a_cleared_reviewer_is_bound_again_for_a_task_opened_again() {
     bridge_wrote(&p, &first).await;
     let events = same_pr(&p, closure(), true);
     fold(&p, &events[6]).await;
+    let opened = events[2].place.seq;
     let (end, next) = events.split_at(2);
     for m in end {
         play(&ctx, m).await;
@@ -428,6 +499,7 @@ async fn a_cleared_reviewer_is_bound_again_for_a_task_opened_again() {
     assert_eq!(binds.len(), 2);
     assert_eq!(binds[1].body["worker"], reviewer);
     assert_eq!(binds[1].body["again"], true);
+    assert_eq!(binds[1].body["life"], opened);
     assert_eq!(binds[1].body["number"], 2);
     let asks = asks(&p);
     assert_eq!(asks.len(), 2);

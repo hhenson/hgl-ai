@@ -153,6 +153,10 @@ impl Workspace {
 pub(crate) fn step_tmp(root: &str, index: usize) -> String {
     format!("{root}/s{index}")
 }
+/// The `HOME` of the step whose `TMPDIR` is `scratch`: beside it, so both start empty.
+pub(crate) fn step_home(scratch: &str) -> String {
+    format!("{scratch}.home")
+}
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
@@ -178,8 +182,12 @@ pub struct StepSpec {
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
     pub address_limit: bool,
+    /// The pool admitted this step, so its cap takes no share of the host.
+    pub pooled: bool,
     /// Named Unix sockets below `scratch`.
     pub sockets: bool,
+    /// Pseudo-terminals, on Linux every one of the account.
+    pub terminal: bool,
     /// The SDKs that the step needs, by name: it may read them.
     pub sdks: Vec<String>,
     /// Allow debugging within the same sandbox for a profiled macOS step.
@@ -216,17 +224,47 @@ pub enum HostError {
     Failed(String),
 }
 /// File identity and content version survive rename and hard-link creation.
-/// Keep the path with it so an alias cannot be counted as fresh output.
-pub type ArtifactVersions = std::collections::BTreeMap<(u64, u64, u64, i64, i64), Seen>;
+pub type FileVersion = (u64, u64, u64, i64, i64);
+
+#[derive(Default)]
+pub struct ArtifactVersions {
+    pub files: std::collections::BTreeMap<FileVersion, Seen>,
+}
+
+impl ArtifactVersions {
+    /// Files that are no reports are artifacts of the attempt that finds them, too.
+    pub fn hand_on_others(&mut self) {
+        for seen in self.files.values_mut() {
+            seen.others = Others::Due;
+        }
+    }
+}
 
 pub struct Seen {
-    pub path: PathBuf,
+    /// Every name that it had before the attempt, or the one it was collected by. A
+    /// name that is not here is an alias, which cannot be counted as fresh output.
+    pub paths: std::collections::BTreeSet<PathBuf>,
+    pub others: Others,
     /// Of the bytes copied, if they were. A program can write other bytes of
     /// one length and put the time back, so the version alone proves nothing.
     pub digest: Option<[u8; 32]>,
+    /// The bytes were compared after the attempt, by one of the names, and are the same.
+    pub unchanged: bool,
+}
+
+/// What becomes of the names of a [`Seen`] file that are no reports.
+pub enum Others {
+    /// They are judged as a report is.
+    Seen,
+    /// One of them is an artifact.
+    Due,
+    /// It was collected by this name.
+    Kept(PathBuf),
 }
 
 pub struct ArtifactTarget<'a> {
+    /// List what is there before an attempt, with all its names.
+    pub before: bool,
     pub dir: &'a Path,
     pub seen: &'a mut ArtifactVersions,
     pub limit: ArtifactLimit,
@@ -273,6 +311,10 @@ pub trait Executor: Send + Sync {
     }
     fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {
         Ok(ws.tmp.clone())
+    }
+    /// Why a failure of a step with the output `log` is the host's: its scratch had no room.
+    fn no_room(&self, _log: &[u8]) -> Option<String> {
+        None
     }
     /// Give an attempt of `step` its workspace: the checkout with the changes of
     /// the steps it is declared to build on, and of no other step or attempt.

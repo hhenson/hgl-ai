@@ -1,0 +1,39 @@
+{
+  "env": {
+    "id": "01JFX452700000000000000001",
+    "kind": "evt.release.published",
+    "v": 1,
+    "time": "20261224T070000Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph"
+    }
+  },
+  "body": {
+    "release_commit": "89abcdef0123456789abcdef0123456789abcdef",
+    "fork_commit": "89abcdef0123456789abcdef0123456789abcdef",
+    "tree": "0123456789abcdef0123456789abcdef01234567",
+    "history": "full",
+    "tag": "0.9.42",
+    "version": "0.9.42",
+    "confirmed_at": "20261224T110000Z",
+    "approval": "owner",
+    "links": [
+      {
+        "name": "Release page",
+        "url": "https://github.example/hgraph/releases/0.9.42"
+      },
+      {
+        "name": "PyPI: hgraph",
+        "url": "https://pypi.example/project/hgraph/0.9.42"
+      }
+    ],
+    "answer": {
+      "id": "01JFX43430000000000000ANS1",
+      "thread": "q-0123abcd",
+      "at": "20261224T073000Z",
+      "user": "github:owner-login",
+      "handle": "owner-a"
+    }
+  }
+}

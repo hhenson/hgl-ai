@@ -1,0 +1,20 @@
+{
+  "release": [
+    {
+      "repo": "demo",
+      "version": {
+        "scheme": "semver",
+        "tag": "{version}",
+        "next": "tag",
+        "sources": []
+      },
+      "trigger": {
+        "kind": "none",
+        "timeout": "10m"
+      },
+      "prepare": {
+        "every_days": 0
+      }
+    }
+  ]
+}

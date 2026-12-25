@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.builder.v3 (hgl-ai#4383): the builder's ways out (card, \"The way out\"), as the body of `req.builder.override`: `override.v2`, with its bounds, and what each way names. The reply and the record are `reply.v1` and `override-record.v1`. New, which a closed list takes only with the next number: `settle`, `retire` and `resume`. The other ways are v2's, unchanged. v2 stays while a `unit.toml` names it.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {"enum": ["end", "fresh", "without", "recipe", "tree-remove", "settle", "retire", "resume", "skip", "unskip"]}
+  },
+  "oneOf": [
+    {
+      "description": "`end BUILD` (rewrite a record). v2 `cancel`, `cancel_queued`: the build is ended as not run. `done` where it ended so; `refused` where it ended with a result.",
+      "properties": {
+        "way": {"const": "end"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`fresh BUILD` (bypass a control). v2 `cold` on a new job; here the record of the earlier work is marked `replaced`. Refused where that work was already replaced.",
+      "properties": {
+        "way": {"const": "fresh"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`without BUILD STEP` (override a constraint), an artifact build only. v2 selects steps (`StepSelection`, a job's `steps`); here the result is marked and kept apart. `value` is the step.",
+      "properties": {
+        "way": {"const": "without"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        },
+        "value": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+      },
+      "required": ["value"]
+    },
+    {
+      "description": "`recipe UNIT` (rewrite a record): take the unit's recipe from current `main` now. v2 `recipe_import` (`ImportedRecipe`). The item's `id` is the unit. Added (hgl-ai#3535): `repo`, the unit's repository, since the unit `repository` is one in each. Absent: `hgl-ai`.",
+      "properties": {
+        "way": {"const": "recipe"},
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+            "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"}
+          },
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`tree remove PLACE` (rewrite a record): a task's place on the builder's host, or a repository's main tree there, named by its key as `tree list` prints it and as the bridge's way names it (override.bridge, `tree-remove`): a task's `<host>=<repo>=<issue>` or a main tree's `<host>=<repo>`. A place is removed whole or not at all (cmd.tree.remove), so no key of a test, debug or gate tree is taken, and a tree is named by its task, so no head names it. The builder on `host` runs `hgl-ai tree remove` with the key and `--salvage` and answers what **tree** says: done, with tree's result as the record's `after`, which says where work that was not on the forge was saved; refused where a turn, a build or a test run has a tree of the place (`in-use`) and where the place is not there (`gone`). It is refused too where the key's host is not `host`, or `host` is not the builder's. v1 named one tree by its parts and a head, from v2's `ChangeSlot` (`repo`, and `change` as `pr/<n>` or `head/<sha>`).",
+      "properties": {
+        "way": {
+          "const": "tree-remove"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "description": "The place's key: a task's, or a main tree's.",
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18})?$"
+            },
+            "host": {
+              "description": "The host whose builder runs tree: the key's host.",
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+            }
+          },
+          "required": [
+            "id",
+            "host"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ]
+    },
+    {
+      "description": "`settle RECORD` (override a constraint): after a restart the builder on `host` cannot prove that a command of a former start has ended, so it keeps each checkout where that command may write. That builder sets aside the missing proof for this one record, and the record holds no checkout any more. Any other record still holds its own. The override's record names the proof in `set_aside`. Refused where a process still carries the nonce, where the builder keeps no such record, and where `host` is not the builder's. On macOS a builder cannot read the environment of another process, so it finds no carrier there: the operator first makes sure that the command is gone.",
+      "properties": {
+        "way": {"const": "settle"},
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "description": "The record's nonce, as the builder's error names it: `records/<nonce>`, without the directory and the file's ending.",
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "host": {
+              "description": "The host whose builder keeps the record. A nonce does not say it.",
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+            }
+          },
+          "required": ["id", "host"]
+        }
+      }
+    },
+    {
+      "description": "`retire HOST` (rewrite a record): the builder of that host will not come back. Its control record, `doc.builder.control.<host>`, gets the state `retired`: it takes no build, and a peer can end a build that it left. Any builder writes it, at the revision that it read, so the builder of that host need not answer. The override's record has the control record `before` and `after`; with no `before` there was none, which counts as active. Refused where it is retired already, where HOST is no builder, and where the record changed after it was read.",
+      "properties": {
+        "way": {"const": "retire"},
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {"description": "The builder's host.", "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"}
+          },
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`resume HOST` (rewrite a record): a builder that is drained or retired may take builds again. Its control record gets the state `active`, written and recorded as for `retire`. A retired builder has stopped, and this does not start it: it takes builds from its next start. Refused where it is neither drained nor retired, where HOST is no builder, and where the record changed after it was read.",
+      "properties": {
+        "way": {"const": "resume"},
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {"description": "The builder's host.", "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"}
+          },
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, which the kit serves. The item is the message's envelope id.",
+      "properties": {
+        "way": {"enum": ["skip", "unskip"]},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}},
+          "required": ["id"]
+        }
+      }
+    }
+  ]
+}

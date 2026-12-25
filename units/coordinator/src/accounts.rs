@@ -2,7 +2,7 @@
 //! work now, and if not why and until when (#3904). A watcher writes it beside
 //! the decisions, never in the path of one. It looks when something changes
 //! that a decision reads, and when time alone changes what one would say.
-use crate::{Dispatch, Live, Pool, again, allowance, dispatch, redact};
+use crate::{Kept, Live, Pool, again, allowance, dispatch, redact};
 use anyhow::{Error, Result, anyhow};
 use futures::{
     FutureExt, StreamExt,
@@ -16,11 +16,12 @@ const DOC: &str = "doc.coordinator.accounts";
 const SEATS: &str = "doc.bridge.seat.";
 
 /// Keep the document true. No fault of the hub or of a record ends this: it is
-/// logged, and tried again at the next look.
-pub async fn watch_accounts(hub: Arc<dyn Hub>, tuning: Live) -> Infallible {
+/// logged, and tried again at the next look. `kept` is that of the dispatch, whose
+/// documents a look takes too.
+pub async fn watch_accounts(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Infallible {
     let mut log = Log::default();
     loop {
-        let Err(e) = follow(hub.as_ref(), &tuning, &mut log).await;
+        let Err(e) = follow(hub.as_ref(), &tuning, &kept, &mut log).await;
         log.failed(&e, &tuning);
         let clock = hub.clock();
         clock.until(clock.now() + every(&tuning)).await;
@@ -55,10 +56,11 @@ fn changes(docs: Revisions) -> BoxStream<'static, Result<()>> {
 
 /// Look after each change, until a watch fails. The first look follows the
 /// opened watches, so a restart finds what changed before it.
-async fn follow(hub: &dyn Hub, tuning: &Live, log: &mut Log) -> Result<Infallible> {
+async fn follow(hub: &dyn Hub, tuning: &Live, kept: &Kept, log: &mut Log) -> Result<Infallible> {
     let clock = hub.clock();
     let mut changed = SelectAll::new();
-    // `ran_out` in the list of waits spends an account before a reading does,
+    // The list of waits has the logins that are signed out, and the turns that
+    // ran out (`ran_out`), which spend an account before a reading does,
     // and the list of open binds names the hosts that do not answer.
     let lists = [allowance::WAITS, again::BIND.doc];
     for name in [dispatch::RULES, dispatch::KEY].into_iter().chain(lists) {
@@ -73,7 +75,7 @@ async fn follow(hub: &dyn Hub, tuning: &Live, log: &mut Log) -> Result<Infallibl
             change?;
         }
         let ready = clock.now() + every(tuning);
-        let next = match Box::pin(look(hub)).await {
+        let next = match Box::pin(look(hub, dispatch::Reading::new(kept, tuning.get()))).await {
             Ok(next) => {
                 log.0 = None;
                 next
@@ -99,16 +101,18 @@ async fn follow(hub: &dyn Hub, tuning: &Live, log: &mut Log) -> Result<Infallibl
 
 /// Write the document if it says something else now. Gives the time at which
 /// it can change with no event.
-async fn look(hub: &dyn Hub) -> Result<Option<Time>> {
+async fn look(hub: &dyn Hub, reading: dispatch::Reading) -> Result<Option<Time>> {
     let rules = dispatch::rules(hub).await?;
-    let mut snapshot = dispatch::places(hub).await?;
+    let mut snapshot = dispatch::places(hub, reading.clone()).await?;
     // For any task, so also the hosts that one of the listed tasks waits for.
     snapshot.silent = again::silent_hosts(hub, None).await?;
-    let usage = Dispatch::usage(hub).await?;
+    let usage = reading.usage(hub).await?;
+    let signed_out = allowance::signed_out(hub).await?;
     let pool = Pool {
         rules: &rules,
         snapshot: &snapshot,
         usage: &usage,
+        signed_out: &signed_out,
         now: hub.clock().now(),
     };
     let accounts = serde_json::to_value(pool.accounts())?;

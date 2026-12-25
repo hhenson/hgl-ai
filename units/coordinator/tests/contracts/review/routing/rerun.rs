@@ -1,7 +1,9 @@
 //! A worker's own build or test run that was not run is asked for again
 //! (#3729).
+use super::quota::{author_ran_out, writing};
 use super::*;
 use crate::review::routing::followed::{follows, offer};
+use crate::step::over;
 use hgl_ai_kit::Level;
 use std::collections::BTreeSet;
 
@@ -9,8 +11,8 @@ const SEAT: &str = "doc.state.seat.worker.impl.demo.12";
 const TIMES: [&str; 5] = ["100100", "100200", "100300", "100400", "100500"];
 
 /// The build or the run of this try, and what a worker waits for.
-struct Work {
-    test: bool,
+pub(super) struct Work {
+    pub test: bool,
 }
 const WORKS: [Work; 2] = [Work { test: false }, Work { test: true }];
 
@@ -30,7 +32,7 @@ impl Work {
         all(p, kind)
     }
     /// The work of this try was not run, and state shows the wait.
-    async fn ends(&self, p: &Player, n: usize, edit: impl FnOnce(&mut Message)) -> Message {
+    pub async fn ends(&self, p: &Player, n: usize, edit: impl FnOnce(&mut Message)) -> Message {
         let path = if self.test {
             "tester/evt.tester.not_run.v1.examples/ok/custom-topic"
         } else {
@@ -111,11 +113,14 @@ fn wakes(p: &Player) -> Vec<Message> {
     said
 }
 /// Let this many seconds pass, and take the wake if one is due.
-async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
+pub(super) async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
     p.clock.advance(chrono::Duration::seconds(seconds));
     if due {
         let n = wakes(p).len();
-        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            ctx.hub.clone(),
+            Default::default(),
+        ));
         p.hub.until(|_| wakes(p).len() > n).await;
         watch.abort();
         play(ctx, wakes(p).last().unwrap()).await;
@@ -134,7 +139,7 @@ fn passing(p: &Player) -> Message {
     )
 }
 /// The next try goes out after this many seconds, and no reply comes in time.
-async fn unanswered(work: &Work, p: &Player, ctx: &Ctx, seconds: i64) {
+pub(super) async fn unanswered(work: &Work, p: &Player, ctx: &Ctx, seconds: i64) {
     let n = work.asked(p).len();
     p.clock.advance(chrono::Duration::seconds(seconds));
     let m = passing(p);
@@ -149,13 +154,20 @@ async fn unanswered(work: &Work, p: &Player, ctx: &Ctx, seconds: i64) {
 fn second(m: &mut Message) {
     m.env.about.as_mut().unwrap().ask = Some("ask-2".into());
 }
-async fn answered(work: &Work, reply: Reply) -> (Player, UnitToml, Ctx, Answering) {
+/// Its request is at fault, and it is no Ready.
+fn invalid(m: &mut Message) {
+    m.body["not_run_cause"] = json!("invalid-request");
+    if m.env.kind == "evt.builder.not_run" {
+        m.body["purpose"] = json!("iterate");
+    }
+}
+pub(super) async fn answered(work: &Work, reply: Reply) -> (Player, UnitToml, Ctx, Answering) {
     let (mut p, unit, ctx) = coding().await;
     p.fixtures = p.fixtures.reply(work.contract(), reply);
     let a = p.answer_requests(&unit).await;
     (p, unit, ctx, a)
 }
-fn runs(work: &Work, n: usize) -> Reply {
+pub(super) fn runs(work: &Work, n: usize) -> Reply {
     let mut reply = Reply::accepted();
     reply.value = Some(json!({"id":work.id(n)}));
     reply
@@ -191,6 +203,24 @@ async fn each_target_is_asked_again_with_no_hand_step() {
         after(&p, &ctx, 86_400, false).await;
         assert_eq!(work.asked(&p).len(), 1);
         assert!(told(&p).is_empty());
+        assert!(a.findings().is_empty(), "{:?}", a.findings());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+        assert_eq!(p.refused_reads(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn work_is_asked_again_only_once_the_owner_has_answered() {
+    use crate::question::{answer, ask, over};
+    for work in WORKS {
+        let (mut p, unit, ctx, a) = answered(&work, runs(&work, 1)).await;
+        play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+        ask(&p, "q-0123abcd", Some("demo#12")).await;
+        after(&p, &ctx, 60, true).await;
+        assert!(work.asked(&p).is_empty());
+        answer(&p, "q-0123abcd", "answered").await;
+        play(&ctx, &over(&p, &ctx, 1).await).await;
+        assert_eq!(work.asked(&p).len(), 1);
         assert!(a.findings().is_empty(), "{:?}", a.findings());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
         assert_eq!(p.refused_reads(&unit), Vec::<String>::new());
@@ -277,7 +307,7 @@ async fn an_older_ask_is_asked_again_while_state_shows_a_newer_one() {
             // The newer one goes to the controller, and stays the wait shown.
             let edit = |m: &mut Message| {
                 second(m);
-                m.body["not_run_cause"] = json!("invalid-request");
+                invalid(m);
             };
             play(&ctx, &newer.ends(&p, 1, edit).await).await;
             after(&p, &ctx, 60, true).await;
@@ -301,7 +331,7 @@ async fn an_older_ask_with_newer_work_is_left_alone_behind_a_newer_one() {
         play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
         let edit = |m: &mut Message| {
             second(m);
-            m.body["not_run_cause"] = json!("invalid-request");
+            invalid(m);
         };
         play(&ctx, &work.ends(&p, 1, edit).await).await;
         Work { test: by }.by_hand(&p, 2).await;
@@ -336,14 +366,296 @@ async fn tries_that_start_after_the_wait_for_a_reply_are_counted() {
     }
 }
 
+const REFUSAL: &str = "checks change refuses the change: it touches units/demo and design";
+
+/// The builder refuses the change of a Ready.
+pub(super) fn unfit(m: &mut Message) {
+    m.body["status"] = json!("not-run");
+    m.body["not_run_cause"] = json!("invalid-request");
+    m.body["reason"] = json!(REFUSAL);
+}
+
+/// Its implementor alone is told, once for each refused Ready.
+fn back(p: &Player, times: usize) {
+    let steps = decisions(p, "assign");
+    assert_eq!((all(p, "note.assign").len(), steps.len()), (times, times));
+    assert!(steps.iter().all(|m| m.body["rule"] == "build-refused"));
+    assert!(decisions(p, "escalate").is_empty());
+}
+
+#[tokio::test]
+async fn a_ready_refused_for_its_change_goes_back_to_its_worker() {
+    let work = Work { test: false };
+    let (mut p, unit, ctx, _a) = answered(&work, runs(&work, 1)).await;
+    let first = work.ends(&p, 0, unfit).await;
+    for _ in 0..2 {
+        play(&ctx, &first).await;
+        back(&p, 1);
+    }
+    let note = all(&p, "note.assign").remove(0);
+    assert_eq!(json!(note.env.recipient()), worker().unwrap());
+    let text = note.body["text"].as_str().unwrap();
+    for part in [REFUSAL, &work.id(0), "demo#12", "new Ready"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let step = decisions(&p, "assign").remove(0);
+    assert_eq!(step.body["trigger"], first.place.seq);
+    assert_eq!(step.body["worker"], worker().unwrap());
+    assert_eq!(step.body["note"]["id"], note.env.id);
+    // The next Ready is another ask, and is refused as well.
+    over(&p, &note).await;
+    let edit = |m: &mut Message| {
+        second(m);
+        unfit(m);
+    };
+    play(&ctx, &work.ends(&p, 1, edit).await).await;
+    back(&p, 2);
+    after(&p, &ctx, 86_400, false).await;
+    back(&p, 2);
+    assert!(work.asked(&p).is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The bridge may hold the answer behind the refused build. The end of the
+/// question sends the refusal, whatever the bridge holds.
+#[tokio::test]
+async fn a_refused_ready_goes_back_only_once_the_owner_has_answered() {
+    use crate::question::{answer, ask, over};
+    let work = Work { test: false };
+    let (mut p, unit, ctx) = coding().await;
+    ask(&p, "q-0123abcd", Some("demo#12")).await;
+    let refused = work.ends(&p, 0, unfit).await;
+    for _ in 0..2 {
+        play(&ctx, &refused).await;
+        back(&p, 0);
+    }
+    answer(&p, "q-0123abcd", "answered").await;
+    let wake = over(&p, &ctx, 1).await;
+    for _ in 0..2 {
+        play(&ctx, &wake).await;
+        back(&p, 1);
+    }
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The refusal cannot be judged yet. It is done with all the same, so it holds
+/// back no event after it, and is not lost.
+#[tokio::test]
+async fn a_refused_ready_outlives_a_bad_seat_document() {
+    let work = Work { test: false };
+    let (mut p, unit, ctx) = coding().await;
+    let mut good = Value::Null;
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        good = std::mem::replace(&mut d["bindings"], json!("none"));
+    })
+    .await;
+    let refused = work.ends(&p, 0, unfit).await;
+    for _ in 0..2 {
+        play(&ctx, &refused).await;
+        back(&p, 0);
+    }
+    assert_eq!(open_binds(&ctx).await.0, Level::Warn);
+
+    revise(&p, "bridge.host-a", IMPL, |d| d["bindings"] = good).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    for m in [&due, &due, &refused] {
+        play(&ctx, m).await;
+        back(&p, 1);
+    }
+    assert_eq!(open_binds(&ctx).await.0, Level::Ok);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_refused_ready_waits_for_the_end_of_the_turn_that_asked() {
+    let work = Work { test: false };
+    let (p, _, ctx) = coding().await;
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        d["turn"] = json!({"id":"20261220T100000Z-host-a-one","binding":1,
+            "started_at":"20261220T100000Z","notes":[],"end_id":"one-end"});
+    })
+    .await;
+    play(&ctx, &work.ends(&p, 0, unfit).await).await;
+    back(&p, 0);
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        d.as_object_mut().unwrap().remove("turn");
+    })
+    .await;
+    play(&ctx, &turn(&p, "ended", "one", |_| ())).await;
+    back(&p, 1);
+}
+
+/// The bridge shows the implementor in this turn, or in none.
+async fn in_turn(p: &Player, id: Option<&str>) {
+    revise(p, "bridge.host-a", IMPL, |d| match id {
+        Some(id) => {
+            d["turn"] = json!({"id":format!("20261220T100000Z-host-a-{id}"),"binding":1,
+                "started_at":"20261220T100000Z","notes":[],"end_id":format!("{id}-end")});
+        }
+        None => {
+            d.as_object_mut().unwrap().remove("turn");
+        }
+    })
+    .await;
+}
+
+/// An assign that waited behind the build starts its turn at the refusal.
+#[tokio::test]
+async fn a_refused_ready_outlasts_a_turn_that_another_note_started() {
+    let work = Work { test: false };
+    for newer in [false, true] {
+        let (p, _, ctx) = coding().await;
+        in_turn(&p, Some("other")).await;
+        play(&ctx, &work.ends(&p, 0, unfit).await).await;
+        let started = turn(&p, "started", "other", |_| ());
+        assert!(!started.body["notes"].as_array().unwrap().is_empty());
+        play(&ctx, &started).await;
+        back(&p, 0);
+        in_turn(&p, None).await;
+        if newer {
+            // That turn asked for a Ready of its own.
+            let asked = json!([{"id":"ask-2","kind":"build","ref":work.id(1),
+                "purpose":"ready","expected":"release"}]);
+            revise(&p, "bridge.host-a", IMPL, |d| d["asks"] = asked).await;
+        }
+        let end = turn(&p, "ended", "other-end", |m| {
+            m.body["id"] = started.body["id"].clone();
+        });
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            back(&p, usize::from(!newer));
+        }
+    }
+}
+
+/// The other note's turn leaves a request or a refused commit of its own. Each
+/// goes out, and one does not take the other's place.
+#[tokio::test]
+async fn a_refused_ready_follows_what_the_turn_before_it_left() {
+    let work = Work { test: false };
+    for (how, rule) in [
+        ("failed", "failed-turn-again"),
+        ("quota", "allowance-spent"),
+        ("commit", "commit-refused"),
+    ] {
+        let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+        let answering = p.answer_requests(&unit).await;
+        in_turn(&p, Some("other")).await;
+        play(&ctx, &work.ends(&p, 0, unfit).await).await;
+        play(&ctx, &turn(&p, "started", "other", |_| ())).await;
+        in_turn(&p, None).await;
+        let left = match how {
+            "failed" => failed(&p, "other-end", |_| ()),
+            "quota" => author_ran_out(&p),
+            _ => {
+                let mut m = event("roles/evt.roles.blocked.v1.examples/ok/commit-refused", 0);
+                m.env.id = "refused-other".into();
+                m.env.seat = None;
+                let seat: Seat = serde_json::from_value(worker().unwrap()).unwrap();
+                m.env.seat_parts = Some(seat.into());
+                m.body["commit_refused"]["turn"] = json!("20261220T100000Z-host-a-other");
+                inject(&p, &mut m);
+                m
+            }
+        };
+        let sent = || {
+            let mut all_sent = all(&p, "note.assign");
+            all_sent.extend(all(&p, "note.sendback"));
+            all_sent
+        };
+        let ruled = |rule: &str| {
+            let mut steps = decisions(&p, "assign");
+            steps.extend(decisions(&p, "sendback"));
+            steps.retain(|m| m.body["rule"] == rule);
+            steps.len()
+        };
+        for _ in 0..2 {
+            play(&ctx, &left).await;
+            assert_eq!((ruled(rule), ruled("build-refused")), (1, 0), "{how}");
+            assert_eq!(sent().len(), 1, "{how}");
+        }
+        over(&p, &sent()[0]).await;
+        let clean = turn(&p, "ended", "clean-1", |_| ());
+        for _ in 0..2 {
+            play(&ctx, &clean).await;
+            assert_eq!((ruled(rule), ruled("build-refused")), (1, 1), "{how}");
+            assert_eq!(sent().len(), 2, "{how}");
+        }
+        let last = all(&p, "note.assign").pop().unwrap();
+        assert!(last.body["text"].as_str().unwrap().contains(REFUSAL));
+        assert!(decisions(&p, "escalate").is_empty(), "{how}");
+        assert!(answering.findings().is_empty(), "{how}");
+    }
+}
+
+/// The builder's own check can be broken, which no worker mends.
+#[tokio::test]
+async fn the_third_refused_ready_in_a_row_goes_to_the_controller() {
+    let work = Work { test: false };
+    for passes in [false, true] {
+        let (mut p, unit, ctx) = coding().await;
+        for n in 0..3 {
+            if let Some(note) = all(&p, "note.assign").pop() {
+                over(&p, &note).await;
+            }
+            if passes && n == 2 {
+                let mut m = ready(0, HEAD, None);
+                inject(&p, &mut m);
+                play(&ctx, &m).await;
+            }
+            let edit = |m: &mut Message| {
+                m.env.about.as_mut().unwrap().ask = Some(format!("ask-{n}"));
+                unfit(m);
+            };
+            let m = work.ends(&p, n, edit).await;
+            for _ in 0..2 {
+                play(&ctx, &m).await;
+            }
+        }
+        if passes {
+            back(&p, 3);
+            continue;
+        }
+        assert_eq!(all(&p, "note.assign").len(), 2);
+        let said = told(&p);
+        assert_eq!(said.len(), 1);
+        for part in ["3 times in a row", REFUSAL, &work.id(2)] {
+            assert!(reason(&said[0]).contains(part), "{}", reason(&said[0]));
+        }
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_cut_at_any_write_tells_of_a_refused_ready_once() {
+    let work = Work { test: false };
+    for (point, after) in [
+        ("doc.coordinator.pool", 0),
+        ("doc.coordinator.pool", 1),
+        ("assign-inbox", 0),
+        ("assign-inbox-ack", 0),
+        ("evt.coordinator.decision", 0),
+    ] {
+        let (p, _, ctx) = coding().await;
+        let m = work.ends(&p, 0, unfit).await;
+        stopped(&p, &ctx, &m, point, after).await;
+        for _ in 0..2 {
+            play(&ctx, &m).await;
+        }
+        back(&p, 1);
+    }
+}
+
 #[tokio::test]
 async fn an_invalid_or_a_refused_request_goes_to_the_controller_at_once() {
     for work in WORKS {
-        for (cause, ask) in [("invalid-request", true), ("ended", false)] {
+        for ask in [true, false] {
             let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
             let edit = |m: &mut Message| {
-                m.body["not_run_cause"] = json!(cause);
-                if !ask {
+                if ask {
+                    invalid(m);
+                } else {
                     m.env.about.as_mut().unwrap().ask = None;
                 }
             };
@@ -352,6 +664,7 @@ async fn an_invalid_or_a_refused_request_goes_to_the_controller_at_once() {
                 play(&ctx, &m).await;
             }
             assert_eq!((told(&p).len(), work.asked(&p).len()), (1, 0));
+            assert!(all(&p, "note.assign").is_empty());
         }
         let (mut p, unit, ctx, _a) = answered(&work, Reply::refused("no such work")).await;
         play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
@@ -384,6 +697,58 @@ async fn a_silent_producer_is_asked_again_under_the_same_id() {
     assert_eq!(ids, BTreeSet::from([format!("again-{}", work.id(0))]));
     assert_eq!(health().await, Level::Ok);
     assert!(told(&p).is_empty());
+}
+
+pub(super) async fn allow(p: &Player, tries: usize) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["stall_limits"]["not_run_tries"] = json!(tries);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_try_that_the_rules_take_back_during_the_wait_is_not_sent() {
+    for work in WORKS {
+        let (mut p, unit, ctx, _a) = answered(&work, runs(&work, 1)).await;
+        allow(&p, 1).await;
+        let m = work.ends(&p, 0, |_| ()).await;
+        play(&ctx, &m).await;
+        allow(&p, 0).await;
+        after(&p, &ctx, 59, false).await;
+        assert!(told(&p).is_empty());
+        after(&p, &ctx, 1, true).await;
+        // The controller has it now, also if the rules allow more again.
+        allow(&p, 3).await;
+        play(&ctx, &m).await;
+        after(&p, &ctx, 86_400, false).await;
+        let said = told(&p);
+        assert_eq!((said.len(), work.asked(&p).len()), (1, 0));
+        assert_eq!(said[0].body["to"], "controller");
+        for part in ["no try is left", &work.id(0)] {
+            assert!(reason(&said[0]).contains(part), "{}", reason(&said[0]));
+        }
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_is_out_is_settled_after_the_rules_allow_no_try() {
+    for work in WORKS {
+        let (mut p, unit, ctx) = coding().await;
+        allow(&p, 1).await;
+        play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+        unanswered(&work, &p, &ctx, 60).await;
+        allow(&p, 0).await;
+        p.fixtures = p.fixtures.reply(work.contract(), runs(&work, 1));
+        let _a = p.answer_requests(&unit).await;
+        after(&p, &ctx, 300, true).await;
+        let ids: BTreeSet<_> = work.asked(&p).into_iter().map(|m| m.env.id).collect();
+        assert_eq!(ids, BTreeSet::from([format!("again-{}", work.id(0))]));
+        // It has the answer, so nothing is listed any more.
+        let doc = ctx.hub.doc_get("doc.coordinator.reruns").await.unwrap();
+        assert_eq!(doc.unwrap().value["asks"], json!([]));
+        assert!(told(&p).is_empty());
+    }
 }
 
 #[tokio::test]

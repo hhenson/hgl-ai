@@ -16,6 +16,7 @@
 //! memcap_gb = 64                            # default 32; no cap on a Windows remote
 //! address_limit = false                     # sanitizer builds: no per-process address limit
 //! sockets = true                            # named Unix sockets below TMPDIR (Linux); default none
+//! terminal = true                           # may open a pseudo-terminal (Linux); default none
 //! macos_debug = true                        # allow debugging within the same macOS step sandbox
 //! time = "40m"                              # default 60m
 //! parser = "cargo"                          # default lines
@@ -72,6 +73,15 @@ pub fn logged(e: &(dyn std::error::Error + 'static)) -> String {
     match place.starts_with("TOML parse error at line ") {
         true => place.to_owned(),
         false => "TOML parse error".into(),
+    }
+}
+
+/// The text of `e` for another host or a log line that goes on: a recipe that
+/// does not parse is told by its place only ([`logged`]), anything else as is.
+pub fn told(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<RecipeError>() {
+        Some(e) => logged(e),
+        None => e.to_string(),
     }
 }
 
@@ -418,6 +428,10 @@ pub struct Step {
     /// `hgl-ai cap --sockets`). Without it a step has none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sockets: bool,
+    /// The step may open a pseudo-terminal (`hgl-ai cap --terminal`). On Linux it then
+    /// reaches every terminal of the tester's account, and without it has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
     /// Allow a debugger to access processes in the same macOS builder-step sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_debug: Option<bool>,
@@ -541,6 +555,16 @@ fn generated_path_ok(path: &str) -> bool {
 impl Step {
     pub fn job_bytes(&self) -> u64 {
         u64::from(self.memory_per_job_mib.unwrap_or(1024)) << 20
+    }
+
+    /// The most jobs that the step's own memory allows, where it has an estimate
+    /// per job: its job budget, else its cap, over one job (hgl-ai#3204).
+    pub fn memory_jobs(&self) -> Option<usize> {
+        self.memory_per_job_mib?;
+        let budget = self
+            .job_budget_mib
+            .map_or(self.memcap_bytes(), |mib| u64::from(mib) << 20);
+        Some(((budget / self.job_bytes()) as usize).max(1))
     }
 
     /// The command on `p`, if the step has one there.
@@ -1050,6 +1074,14 @@ time = "40m"
             (
                 "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\nartifacts = [\"a;b\"]\n",
                 "artifact",
+            ),
+            (
+                "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\nterminal = \"true\"\n",
+                "expected a boolean",
+            ),
+            (
+                "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\nterminal = 1\n",
+                "expected a boolean",
             ),
             (
                 "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\n[[step]]\nname = \"a\"\nrun = \"y\"\n",

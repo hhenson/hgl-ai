@@ -1,4 +1,6 @@
 //! Landing decisions and recovery.
+use hgl_ai_kit::redact;
+
 pub mod attempt;
 pub mod builds;
 mod closing;
@@ -13,9 +15,9 @@ pub mod journal;
 pub mod landing;
 mod loss;
 pub mod overrides;
+pub mod past;
 mod plan;
 pub mod queue;
-mod redact;
 mod required;
 pub mod review_facts;
 pub mod review_judge;
@@ -24,6 +26,8 @@ pub mod risk;
 mod schema;
 pub mod service;
 pub mod settings;
+mod stack;
 pub mod standing;
 pub mod tier;
+mod unread;
 pub mod visits;

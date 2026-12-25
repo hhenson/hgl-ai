@@ -175,6 +175,17 @@ Use the JSON body below for `receipt`.
   recurring error or manual step; its fix is a gate, check or automation, not a note or
   workaround. Stay generic by design: HGL's needs drive features, nothing is hard-coded
   to them.
+- Work that depends on the owner's decision waits, in every repository (owner 2026-12-24,
+  hgl-ai#4341; `docs/roles.md` ROLE-29). A task that rests on an open question to the owner
+  (the specification, a break for users that no ruling covers, a rule of the owner's)
+  gets `needs-owner`: nobody codes it, not on trial and not "with the recommended option".
+  If you meet such a question in your work, stop there, send it (short, with options and a
+  recommendation) and end the turn: no branch for each option, no reviews, no builds. What
+  an earlier ruling of the owner, a principle that the owner has set, or the specification
+  settles is no question to the owner: settle it and say from what. In practice what does
+  not depend on the question goes on as a pull request of its own, since an open question
+  can hold the whole pull request at landing, and triage and the architect look for such
+  questions when an issue is made ready.
 - A new commit needs fresh verdicts. Review carry follows `docs/roles.md` ROLE-11,
   including trial E for automatic merges with the same patch and passing builds
   of the landing tree. Inside a turn the bridge sets the sender, the task

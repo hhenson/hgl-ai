@@ -3,7 +3,7 @@
 //! with the changes its declared prerequisites made. A step that is not
 //! declared as a prerequisite, and an earlier attempt, leave nothing behind.
 use crate::{
-    exec::{Cancel, StepSpec, Workspace},
+    exec::{Cancel, FileVersion, StepSpec, Workspace},
     lane::cleanup,
 };
 use std::{
@@ -69,9 +69,14 @@ impl States {
         self.started.lock().unwrap().remove(&step.name);
         cleanup::task(scratch)?;
         cleanup::task(&root)?;
+        let home = home(&root);
+        cleanup::task(&home)?;
         fs::create_dir(scratch)?;
         let tree = self
             .fill(ws, step, &root, cancel)
+            .inspect_err(|_| discard(&root))?;
+        fs::create_dir(&home)
+            .and_then(|()| chmod(&home, 0o700))
             .inspect_err(|_| discard(&root))?;
         let dir = |name| root.join(name).display().to_string();
         let own = Workspace {
@@ -84,6 +89,22 @@ impl States {
             .unwrap()
             .insert(step.name.clone(), (root, tree));
         Ok(own)
+    }
+
+    /// Every file that the attempt in the workspace `ws` found there, with its version.
+    pub fn files(&self, ws: &Workspace) -> Vec<(PathBuf, FileVersion)> {
+        let started = self.started.lock().unwrap();
+        let own = |(root, _): &&(PathBuf, Tree)| root.join("pack") == Path::new(&ws.src);
+        let Some((root, tree)) = started.values().find(own) else {
+            return Vec::new();
+        };
+        let files = tree.iter().filter_map(|(path, entry)| match entry.kind {
+            Kind::File { id, len, mtime, .. } => {
+                Some((root.join(path), (id.0, id.1, len, mtime.0, mtime.1)))
+            }
+            _ => None,
+        });
+        files.collect()
     }
 
     /// Make the new workspace `root` and list what is in it.
@@ -110,6 +131,8 @@ impl States {
         let Some((root, before)) = self.started.lock().unwrap().remove(step) else {
             return;
         };
+        // A step that builds on this one gets a new home too.
+        discard(&home(&root));
         if !keep {
             return discard(&root);
         }
@@ -299,13 +322,26 @@ impl Plan {
     }
 }
 
+/// The `HOME` of the step whose workspace is `root`. See [`crate::exec::step_home`].
+fn home(root: &Path) -> PathBuf {
+    root.with_extension("home")
+}
+
 fn discard(root: &Path) {
     if let Err(e) = cleanup::task(root) {
-        tracing::warn!(%e, root = %root.display(), "could not remove a step's workspace");
+        tracing::warn!(%e, root = %root.display(), "could not remove a step's directory");
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Each path whose mode this thread set.
+    static CHMODS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn chmod(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(test)]
+    CHMODS.with_borrow_mut(|set| set.push(path.to_owned()));
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
@@ -443,7 +479,9 @@ mod tests {
                 mem_bytes: 0,
                 time: std::time::Duration::ZERO,
                 address_limit: false,
+                pooled: false,
                 sockets: false,
+                terminal: false,
                 sdks: vec![],
                 macos_debug: false,
             };
@@ -571,18 +609,33 @@ mod tests {
     fn the_unpacked_files_are_only_read() {
         let run = Run::new();
         let data = Path::new(&run.ws.src).join("data");
-        chmod(&data, 0o555).unwrap();
-        let state = || {
-            let meta = data.metadata().unwrap();
-            (meta.mode(), meta.ctime(), meta.ctime_nsec())
-        };
-        let before = state();
+        // Its owner can list this one and not enter it. Empty, it needs no more.
+        let shut = Path::new(&run.ws.src).join("shut");
+        fs::create_dir(&shut).unwrap();
+        let modes = [(&data, 0o555), (&shut, 0o600)];
+        for (dir, mode) in modes {
+            chmod(dir, mode).unwrap();
+        }
         for index in [0, 1] {
+            CHMODS.take();
             let ws = run.attempt(index, "a", &[]);
-            let copy = Path::new(&ws.src).join("data").metadata().unwrap();
-            assert_eq!(copy.mode() & 0o777, 0o555);
-            // A chmod and back would show in the change time.
-            assert_eq!(state(), before);
+            let set = CHMODS.take();
+            // The copy got its mode, so the record would show a change of the pack too.
+            assert!(set.contains(&Path::new(&ws.src).join("shut")));
+            let packed = |p: &&PathBuf| p.starts_with(&run.ws.src) || p.starts_with(&run.ws.build);
+            assert_eq!(set.iter().find(packed), None);
+            for (dir, mode) in modes {
+                let copy = Path::new(&ws.src).join(dir.file_name().unwrap());
+                for dir in [dir, &copy] {
+                    assert_eq!(dir.metadata().unwrap().mode() & 0o777, mode);
+                }
+            }
+            // A directory without write permission keeps its files from the fixture's end.
+            run.states.settle("a", false);
+            assert!(run.left().is_empty());
+        }
+        for (dir, _) in modes {
+            chmod(dir, 0o700).unwrap();
         }
     }
 
@@ -643,6 +696,40 @@ mod tests {
         run.try_attempt(1, "b", &["a"], &Cancel::default())
             .unwrap_err();
         assert!(run.left().is_empty());
+    }
+
+    #[test]
+    fn each_attempt_has_an_empty_home_of_its_own_that_goes_with_it() {
+        let run = Run::new();
+        let home = |index| {
+            let scratch = crate::exec::step_tmp(&run.ws.tmp, index);
+            PathBuf::from(crate::exec::step_home(&scratch))
+        };
+        let empty = |index| {
+            assert_eq!(home(index).metadata().unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::read_dir(home(index)).unwrap().count(), 0);
+        };
+        run.attempt(0, "a", &[]);
+        run.attempt(1, "b", &[]);
+        assert_ne!(home(0), home(1));
+        empty(0);
+        // Closed to its owner, as a module cache can be.
+        fs::create_dir(home(0).join("cache")).unwrap();
+        fs::write(home(0).join("cache/file"), "a").unwrap();
+        chmod(&home(0).join("cache"), 0o500).unwrap();
+        empty(1);
+        // A retry, and then a step that builds on this one.
+        run.attempt(0, "a", &[]);
+        empty(0);
+        fs::write(home(0).join("file"), "a").unwrap();
+        run.states.settle("a", true);
+        assert!(!home(0).exists());
+        run.attempt(2, "c", &["a"]);
+        empty(2);
+        for name in ["b", "c"] {
+            run.states.settle(name, false);
+        }
+        assert!(!home(1).exists() && !home(2).exists());
     }
 
     #[test]

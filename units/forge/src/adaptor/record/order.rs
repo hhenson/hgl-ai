@@ -3,6 +3,7 @@ use super::{
     BAD, ForgejoForge, Outcome, Record, UNAVAILABLE, lookup_error, open_value, put, state_key,
 };
 use crate::{adaptor::sync, fact::digest};
+use axum::http::StatusCode;
 use hgl_ai_kit::{About, Hub, Revision};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -286,7 +287,7 @@ pub(in crate::adaptor) async fn observe_cursor(
         let item = repo
             .pr_value(&repo.repo, pr, crate::MAX_JSON)
             .await
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
         if item["number"] != pr || item["state"] != "open" {
             return Ok((false, seen));
         }

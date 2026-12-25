@@ -8,7 +8,10 @@
 //! binding) is refused as `cannot-start`, exit 1, before any process starts.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, getpgid, kill_process_group, waitid};
 use serde_json::{Map, Value, json};
 
 use super::command::{TurnInput, command};
@@ -17,12 +20,16 @@ use super::session::{self, Tag};
 use super::{Config, SECRET_KEYS, UNATTENDED, auth, renewal};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::{Capture, Captured};
-use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
-use hgl_ai_kit::adaptor::proc::{self, Ended, TreeId};
+use hgl_ai_kit::adaptor::login::{LoginError, binding_dir};
+use hgl_ai_kit::adaptor::proc::{self, Ended, Run, TreeId};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
 /// The longest prompt read from stdin.
 pub const MAX_PROMPT: usize = 16 << 20;
+
+/// How long a stopped run may take to end and be cleaned up: longer than the kit's own
+/// waits for that together.
+const STOPPED: Duration = Duration::from_secs(30);
 
 /// The arguments, as given; what is missing is the refusal's, not a usage error.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -237,39 +244,30 @@ async fn turn(
     // The tag names the session that this binding continues next. It is written before
     // `started` goes out, so that a run ended from outside (cap) after it still leaves
     // its session named for export, --resume and forget; again at the end if it changed.
-    let earlier = session::read_tag(&dir).and_then(|t| t.runtime_version);
-    let tag_of = |id: &str, version: Option<&String>| Tag {
-        name: r.binding.session_name(&r.model),
-        id: id.to_string(),
-        model: r.model.clone(),
-        runtime_version: version.cloned().or_else(|| earlier.clone()),
-    };
-    let write = |tag: &Tag| {
-        if let Err(e) = session::write_tag(&dir, tag) {
-            tracing::warn!("writing the session's tag: {e}");
-        }
-    };
-    let mut written: Option<Tag> = None;
+    let mut tags = TagState::new(&dir, &r.binding, &r.model);
 
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
     let mut started = false;
+    let mut lines = 0_usize;
     let mut usage = false;
     let mut limit: Option<Map<String, Value>> = None;
     let stop = tokio::sync::Notify::new();
-    let running = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
+    let on_line = |line: &str| {
+        lines += 1;
         parser.line(line);
+        super::capture::line(&mut capture, line);
+        // What the CLI wrote before it was stopped still counts.
         if parser.denied_tool.is_some() {
             stop.notify_one();
-            return;
-        }
-        super::capture::line(&mut capture, line);
-        if !started && let Some(id) = parser.session_id() {
+        } else if !started
+            && parser.init
+            && let Some(id) = parser.session_id()
+        {
             started = true;
-            let tag = tag_of(id, parser.version.as_ref());
-            write(&tag);
-            written = Some(tag);
-            out(&json!({"line": "started", "session_id": id}));
+            if tags.record(id, parser.version.as_ref()) {
+                out(&json!({"line": "started", "session_id": id}));
+            }
         }
         let now = parser.limit();
         if now.is_some() && now != limit {
@@ -288,34 +286,45 @@ async fn turn(
             }
             out(&Value::Object(m));
         }
-    });
-    // Dropping the run kills its processes.
+    };
+    let mut running = Box::pin(proc::run(
+        &spec, UNATTENDED, &masker, cfg.limits, &marker, on_line,
+    ));
     let ran = tokio::select! {
         biased;
-        ran = running => Some(ran),
+        ran = &mut running => Some(ran),
         () = stop.notified() => None,
     };
-    if let Some(tool) = parser.denied_tool {
-        let mut why = format!("the CLI started with the tool {tool}, which no run may have");
-        let tree = TreeId {
-            marker: Some(marker),
-            pgid: None,
-        };
-        let grace = cfg.limits.kill_grace;
-        if !proc::reap(&tree, grace, grace).await {
-            why.push_str(". A process of the run may still be running");
+    let ran = match ran {
+        Some(ran) => {
+            drop(running);
+            ran
         }
-        return (false, cannot_start(&why));
+        None => stopped(running, &marker, cfg.limits.kill_grace).await,
+    };
+    let denied = parser
+        .denied_tool
+        .map(|tool| format!("the CLI started with the tool {tool}, which no run may have"));
+    // Roles takes `cannot-start` as proof that nothing was written (hgl-ai#3730): only
+    // where the CLI said nothing else, before or after, also of a hook or in a line that
+    // was too long, and none of it is left. Off Linux that is not checked in full.
+    if let Some(why) = &denied
+        && cfg!(target_os = "linux")
+        && lines == 1
+        && ran.long_lines == 0
+        && ran.reaped
+    {
+        return (false, cannot_start(why));
     }
-    let ran = ran.expect("only a denied tool stops a run");
 
     let version = parser.version.clone();
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
     if let Some(id) = &parsed.session_id {
-        let tag = tag_of(id, version.as_ref());
-        if written.as_ref() != Some(&tag) {
-            write(&tag);
-        }
+        tags.record(id, version.as_ref());
+    }
+    tags.settle(&mut parsed);
+    if let Some(why) = &denied {
+        fail(&mut parsed, why);
     }
     settle(&mut parsed, ran.reaped);
     let success = parsed.success(ran.ended.success());
@@ -336,13 +345,110 @@ async fn turn(
     (success, Value::Object(result))
 }
 
+/// End the run now: the CLI's process group is killed, and on Linux whatever has the run's
+/// marker. The kit then reads what the CLI had written, and its own cleanup of a run that
+/// ended checks the rest. Where the group is not found, dropping the run kills it: nobody
+/// checks that, and lines not yet read are lost.
+async fn stopped(running: impl Future<Output = Run>, marker: &str, grace: Duration) -> Run {
+    // The marker alone does not do: the CLI's environment may not be readable.
+    let killed = kill_child();
+    if let Err(e) = &killed {
+        tracing::warn!("the stopped run's process group: {e}");
+    }
+    if killed.is_ok() {
+        let tree = TreeId {
+            marker: Some(marker.into()),
+            pgid: None,
+        };
+        let both = async { tokio::join!(running, proc::reap(&tree, Duration::ZERO, grace)).0 };
+        if let Ok(ran) = tokio::time::timeout(STOPPED, both).await {
+            return ran;
+        }
+    }
+    Run {
+        ended: Ended::Exited(128 + libc::SIGKILL),
+        stderr_tail: String::new(),
+        long_lines: 0,
+        reaped: false,
+    }
+}
+
+/// Kill the process group of this process's live child, the run's CLI: no other child is
+/// alive during a run. The kernel answers for a child by its id, whatever else of it can be
+/// read. `Ok`: it is killed, or known to have ended. Any doubt is an error.
+///
+/// The signal follows the look at once, since the kit collects the CLI when it ends. Its own
+/// cleanup signals the group by the same id, after that.
+fn kill_child() -> std::io::Result<()> {
+    let mut ended = false;
+    for pid in candidates()?.into_iter().filter_map(Pid::from_raw) {
+        match child_ended(WaitId::Pid(pid)) {
+            Ok(false) => {}
+            Ok(true) => {
+                ended = true;
+                continue;
+            }
+            Err(Errno::CHILD) => continue,
+            Err(e) => return Err(e.into()),
+        }
+        let killed = match getpgid(Some(pid)) {
+            Ok(group) if group == pid => kill_process_group(group, Signal::KILL),
+            Ok(_) => return Err(std::io::Error::other("the CLI leads no process group")),
+            Err(e) => Err(e),
+        };
+        return match killed {
+            // It can have ended in between.
+            Err(e) if !matches!(child_ended(WaitId::Pid(pid)), Ok(true) | Err(Errno::CHILD)) => {
+                Err(e.into())
+            }
+            _ => Ok(()),
+        };
+    }
+    match child_ended(WaitId::All) {
+        // Collected already.
+        Err(Errno::CHILD) => Ok(()),
+        Ok(_) if ended => Ok(()),
+        Ok(_) => Err(std::io::Error::other("the CLI was not found")),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether the child has ended. It is left to be collected by the kit. `Errno::CHILD`: there
+/// is no such child.
+fn child_ended(id: WaitId<'_>) -> rustix::io::Result<bool> {
+    let look = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    waitid(id, look).map(|ended| ended.is_some())
+}
+
+/// The ids that a child can have: on Linux those in `/proc`, elsewhere every one, since a
+/// sandbox can refuse the list (macOS: up to 99999).
+fn candidates() -> std::io::Result<Vec<i32>> {
+    if !cfg!(target_os = "linux") {
+        return Ok((2..100_000).collect());
+    }
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        pids.extend(
+            entry?
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i32>().ok()),
+        );
+    }
+    Ok(pids)
+}
+
 /// A run whose processes could not be verified to have ended is no success, whatever
 /// the CLI said: the tree may still change (#3020).
 fn settle(parsed: &mut Parsed, reaped: bool) {
-    if reaped {
-        return;
+    if !reaped {
+        fail(parsed, "a process of the run may still be running");
     }
-    let mut why = String::from("a process of the run may still be running");
+}
+
+/// The run is no success, for `why`, which goes before the error it has.
+fn fail(parsed: &mut Parsed, why: &str) {
+    let mut why = String::from(why);
     if let Some(error) = parsed.error.take() {
         why.push_str(". ");
         why.push_str(&error);
@@ -351,13 +457,89 @@ fn settle(parsed: &mut Parsed, reaped: bool) {
     parsed.error = Some(why.chars().take(500).collect());
 }
 
+struct TagState<'a> {
+    dir: &'a Path,
+    name: String,
+    model: &'a str,
+    earlier: Option<String>,
+    written: Option<Tag>,
+    error: Option<std::io::Error>,
+}
+
+impl<'a> TagState<'a> {
+    fn new(dir: &'a Path, binding: &Binding, model: &'a str) -> Self {
+        let earlier = session::read_tag(dir).and_then(|t| t.runtime_version);
+        Self {
+            dir,
+            name: binding.session_name(model),
+            model,
+            earlier,
+            written: None,
+            error: None,
+        }
+    }
+
+    fn record(&mut self, id: &str, version: Option<&String>) -> bool {
+        let tag = Tag {
+            name: self.name.clone(),
+            id: id.to_string(),
+            model: self.model.to_string(),
+            runtime_version: version.cloned().or_else(|| self.earlier.clone()),
+        };
+        if self.written.as_ref() == Some(&tag) {
+            return true;
+        }
+        match session::write_tag(self.dir, &tag) {
+            Ok(()) => {
+                self.written = Some(tag);
+                self.error = None;
+                true
+            }
+            Err(e) => {
+                tracing::warn!("writing the session's tag: {e}");
+                self.error = Some(e);
+                false
+            }
+        }
+    }
+
+    fn settle(self, parsed: &mut Parsed) {
+        if let Some(e) = self.error {
+            // The CLI ran. Preserve its exit status but give roles no session proof.
+            parsed.session_id = None;
+            fail(parsed, &format!("writing the session's tag: {e}"));
+        }
+    }
+}
+
 /// The capture of one run, as v2's `Captured`: `<binding dir>/captures/<uuid>.json`.
 fn write_capture(dir: &Path, c: &Captured) -> std::io::Result<PathBuf> {
-    let captures = dir.join("captures");
-    private_dir(&captures)?;
-    let file = captures.join(format!("{}.json", uuid::Uuid::new_v4()));
-    std::fs::write(&file, serde_json::to_vec(c)?)?;
-    Ok(file)
+    use std::io::Write as _;
+
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, unlinkat};
+
+    let bytes = serde_json::to_vec(c)?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = openat(CWD, dir, dir_flags, Mode::empty())?;
+    match mkdirat(&root, "captures", Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(e.into()),
+    }
+    // The CLI could have replaced captures during the run. Pin it without following a link.
+    let parent = openat(&root, "captures", dir_flags, Mode::empty())?;
+    let name = format!("{}.json", uuid::Uuid::new_v4());
+    let fd = openat(
+        &parent,
+        name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let mut file = std::fs::File::from(fd);
+    if let Err(e) = file.write_all(&bytes) {
+        let _ = unlinkat(&parent, name.as_str(), AtFlags::empty());
+        return Err(e);
+    }
+    Ok(dir.join("captures").join(name))
 }
 
 #[cfg(test)]
@@ -457,7 +639,7 @@ mod tests {
             let err = check(&cfg, &Args::parse(&less).unwrap()).unwrap_err();
             assert!(err.starts_with(why), "{flag}: {err}");
         }
-        // A binding that is not one, another's serves, a control seat alone.
+        // A binding that is not one, another's serves, a control seat with a topic.
         let mut other = all.clone();
         let i = other.iter().position(|a| a == "--serves").unwrap();
         other[i + 1] = "impl-demo#13".into();
@@ -468,11 +650,11 @@ mod tests {
         );
         std::fs::write(
             &binding,
-            r#"{"seat":{"kind":"control","name":"controller"},"number":1}"#,
+            r#"{"seat":{"kind":"control","name":"triage","repo":"demo","issue":12},"number":1}"#,
         )
         .unwrap();
         let err = check(&cfg, &Args::parse(&all).unwrap()).unwrap_err();
-        assert!(err.contains("a control seat alone"), "{err}");
+        assert!(err.contains("a control seat"), "{err}");
         std::fs::write(&binding, "not json").unwrap();
         assert!(check(&cfg, &Args::parse(&all).unwrap()).is_err());
     }
@@ -555,5 +737,86 @@ mod tests {
             assert!(error.starts_with("a process of the run may still be running"));
             assert!(error.chars().count() <= 500);
         }
+    }
+
+    #[test]
+    fn write_capture_creates_private_files_and_refuses_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let d = tempfile::tempdir().unwrap();
+        let captured = Captured {
+            summary: Some("done".into()),
+            ..Captured::default()
+        };
+        let file = write_capture(d.path(), &captured).unwrap();
+        assert_eq!(file.parent().unwrap(), d.path().join("captures"));
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let dir_meta = std::fs::symlink_metadata(d.path().join("captures")).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        let expected = serde_json::to_vec(&captured).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+
+        let outside = tempfile::tempdir().unwrap();
+        let binding_with_link = tempfile::tempdir().unwrap();
+        symlink(outside.path(), binding_with_link.path().join("captures")).unwrap();
+        assert!(write_capture(binding_with_link.path(), &captured).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+
+        let dir_link = d.path().join("binding-link");
+        symlink(outside.path(), &dir_link).unwrap();
+        assert!(write_capture(&dir_link, &captured).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_tag_write_retries_and_fails_run_instead_of_pointing_to_old_session() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let b = Binding::from_value(&json!({
+            "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+            "number": 1,
+        }))
+        .unwrap();
+        let old = Tag {
+            name: b.session_name("claude-opus-5-5"),
+            id: "old-id".into(),
+            model: "claude-opus-5-5".into(),
+            runtime_version: Some("2.1.0".into()),
+        };
+        session::write_tag(dir, &old).unwrap();
+
+        let huge = "v".repeat(session::MAX_TAG as usize);
+        let mut tags = TagState::new(dir, &b, "claude-opus-5-5");
+        assert!(!tags.record("new-id", Some(&huge)));
+        assert!(tags.written.is_none());
+        assert_eq!(session::read_tag(dir), Some(old.clone()));
+        // A second attempt still runs because the failed write was not recorded as complete.
+        assert!(!tags.record("new-id", Some(&huge)));
+        let mut parsed = Parsed {
+            session_id: Some("new-id".into()),
+            result_ok: Some(true),
+            ..Default::default()
+        };
+        tags.settle(&mut parsed);
+        assert!(!parsed.success(true));
+        assert_eq!(parsed.session_id, None);
+        let error = parsed.error.as_deref().unwrap();
+        assert!(error.starts_with("writing the session's tag:"));
+        assert_eq!(session::read_tag(dir), Some(old));
+
+        // If a retry succeeds with a bounded version, the new session is kept.
+        let mut recovered = TagState::new(dir, &b, "claude-opus-5-5");
+        assert!(!recovered.record("new-id", Some(&huge)));
+        assert!(recovered.record("new-id", Some(&"2.1.1".to_string())));
+        let mut ok = Parsed {
+            session_id: Some("new-id".into()),
+            result_ok: Some(true),
+            ..Default::default()
+        };
+        recovered.settle(&mut ok);
+        assert!(ok.success(true));
+        assert_eq!(ok.session_id.as_deref(), Some("new-id"));
+        assert_eq!(session::read_tag(dir).unwrap().id, "new-id");
     }
 }

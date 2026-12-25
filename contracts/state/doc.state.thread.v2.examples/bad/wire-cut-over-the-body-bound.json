@@ -1,0 +1,18 @@
+{
+  "repo": "demo",
+  "issue": 47,
+  "comments": [
+    {
+      "id": 801,
+      "author": "sam",
+      "body": "[state: this text is not shown. It has 262145 bytes and is too large for one message. Read it on the forge.]",
+      "wire_cut": {
+        "original_bytes": 262145
+      }
+    }
+  ],
+  "folded": {
+    "place": 141,
+    "id": "comment-801"
+  }
+}

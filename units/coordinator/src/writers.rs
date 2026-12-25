@@ -6,7 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Writers {
     starts: BTreeMap<String, Link>,
     #[serde(default)]
@@ -29,7 +29,7 @@ pub(crate) struct Writers {
     unreadable: bool,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Legacy {
     starts: BTreeSet<String>,
     done: BTreeSet<String>,
@@ -84,7 +84,7 @@ async fn park(hub: &dyn Hub, task: &Task, trigger: u64) -> anyhow::Result<u64> {
 
 // The projected links omit notes, actions and envelope fields. Remember
 // their identity without retaining those payloads in the pool or archive.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Originals {
     events: BTreeMap<String, String>,
     starts: BTreeMap<String, String>,
@@ -94,7 +94,7 @@ struct Originals {
     completion_stamps: BTreeMap<String, Stamps>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stamps {
     role: Option<String>,
     account: Option<String>,
@@ -113,7 +113,7 @@ pub(crate) fn authenticated(m: &Message) -> bool {
     m.place.stream == hub::EVENTS
         && m.place.seq > 0
         && m.env.kind == "evt.bridge.turn"
-        && m.env.v == 2
+        && matches!(m.env.v, 2 | 3)
         && m.env
             .sender
             .strip_prefix("bridge.")
@@ -123,13 +123,15 @@ pub(crate) fn authenticated(m: &Message) -> bool {
 
 pub(crate) fn fixed(m: &Message) -> Value {
     let mut stamp = m.env.fixed();
-    // A takeover bridge may publish the very same decided end.
+    // A takeover bridge may publish the very same decided end, and a newer one
+    // may state it as v3. The saved digests are of v2.
     if matches!(
         m.body["phase"].as_str(),
         Some("ended" | "failed" | "round-end-done")
     ) && authenticated(m)
     {
         stamp["sender"] = Value::Null;
+        stamp["v"] = 2.into();
     }
     stamp
 }
@@ -174,7 +176,7 @@ impl Originals {
     }
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Link {
     id: String,
     host: String,
@@ -483,6 +485,31 @@ impl Writers {
         topics.pop_first().or(pin).ok_or("unknown author")
     }
 
+    /// The control seat whose topic wrote the change at this head, for a task
+    /// with no implementor bound. With no open pull request there is no head,
+    /// and the last topic that wrote has the task. A topic that moved no head
+    /// wrote nothing.
+    pub fn control(&self, head: Option<&str>) -> Option<String> {
+        let author = head.map(|h| self.unassigned_author(h)).transpose().ok()?;
+        let mut last = None;
+        for (id, turn) in &self.ends {
+            let seat: Seat = serde_json::from_value(turn.seat.clone()).ok()?;
+            let name = match &seat {
+                Seat::Topic { name, .. } => name.clone(),
+                Seat::Worker { role, .. } if role == "pin" => continue,
+                // An implementor wrote too, so the task is no control seat's own.
+                _ => return None,
+            };
+            let done = self.done.get(id).and_then(|d| d.end_head.as_ref());
+            let end = done.or(turn.end_head.as_ref());
+            let wrote = end.is_some() && end != turn.start_head.as_ref();
+            if wrote && author.as_ref().is_none_or(|a| *a == seat) {
+                last = last.max(Some((turn.started_at.clone(), id, name)));
+            }
+        }
+        last.map(|(_, _, name)| name)
+    }
+
     pub fn author(&self, name: &str, role: &str, rules: &Rules) -> bool {
         rules
             .seat
@@ -524,6 +551,30 @@ impl Writers {
 
     pub fn mark_conflict(&mut self) -> bool {
         !std::mem::replace(&mut self.conflict, true)
+    }
+
+    /// Whether this worker has a folded `started` turn after `trigger`.
+    pub(crate) async fn started_after(
+        &self,
+        hub: &dyn Hub,
+        seat: &Value,
+        trigger: u64,
+    ) -> anyhow::Result<bool> {
+        for id in self.originals.events.keys() {
+            if let Some(m) = hub.fetch(id).await?
+                && m.place.seq > trigger
+                && m.body["phase"] == "started"
+                && m.body["seat"] == *seat
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a turn with this ID has an `ended` or `failed` link recorded.
+    pub(crate) fn has_ended(&self, turn_id: &str) -> bool {
+        self.ends.values().any(|link| link.id == turn_id)
     }
 
     pub fn record(&mut self, m: &Message) -> anyhow::Result<bool> {

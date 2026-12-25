@@ -1,0 +1,33 @@
+{
+  "seat": "deputy",
+  "turns": 1,
+  "outcomes": {
+    "clean": 1
+  },
+  "input_tokens": 310000000,
+  "output_tokens": 9100000,
+  "last": {
+    "id": "20261223T160000Z-host-a-deputy-1-1",
+    "seat": "deputy",
+    "role": "deputy",
+    "outcome": "clean"
+  },
+  "folded": {
+    "place": 121201,
+    "id": "evt-3953-0002"
+  },
+  "days": [
+    {
+      "day": "2026-12-24",
+      "for": "said",
+      "model": "claude-opus-5-5",
+      "turns": 0,
+      "cost": {
+        "input_tokens": 410000,
+        "output_tokens": 9200,
+        "cost": 1.84,
+        "currency": "USD"
+      }
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "ov-20261224-102",
+    "kind": "req.bridge.override",
+    "v": 2,
+    "time": "20261224T120000Z",
+    "sender": "operator",
+    "until": "20261224T120500Z",
+    "reply": "_INBOX.operator.ov-20261224-102"
+  },
+  "body": {
+    "way": "seat-renew",
+    "item": {
+      "id": "control.designer",
+      "at": 9041,
+      "host": "host-b"
+    },
+    "reason": "the seat's document cannot be read, and its own host is away"
+  }
+}

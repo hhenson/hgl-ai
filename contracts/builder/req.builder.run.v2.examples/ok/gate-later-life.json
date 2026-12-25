@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "gate-later-life-4451",
+    "kind": "req.builder.run",
+    "v": 2,
+    "time": "20261219T101400Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 34,
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
+    },
+    "until": "20261219T101900Z",
+    "reply": "_INBOX.lander.gate-later-life-4451"
+  },
+  "body": {
+    "id": "20261224-091500-4451b2",
+    "repo": "demo",
+    "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+    "base": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+    "issue": 34,
+    "full": true,
+    "requester": "lander",
+    "purpose": "gate",
+    "unit": "builder",
+    "platform": "linux",
+    "arch": "x86_64",
+    "life": 118204
+  }
+}

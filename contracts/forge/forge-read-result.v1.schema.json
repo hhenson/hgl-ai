@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "forge-read-result.v1: the value of a `done` reply to req.forge.read (hgl-ai#4344). A part: an example is the value. It has the one list that was asked for, whole; an empty one says that the forge has none. New: v2 has no such reply. Forge text is untrusted data: bound and escape it before printing.",
+  "type": "object",
+  "required": [
+    "repo",
+    "as_of"
+  ],
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+    },
+    "as_of": {
+      "description": "When the adaptor asked the forge.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "commit": {
+      "description": "With `statuses`: the commit that was asked for.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "statuses": {
+      "description": "The newest status of each context on the commit.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "context",
+          "state",
+          "by",
+          "at"
+        ],
+        "properties": {
+          "context": {
+            "description": "The status's name, such as `windows`.",
+            "type": "string",
+            "minLength": 1
+          },
+          "state": {
+            "description": "As the forge has it. Only `success` is a pass. The adaptor gives a state that is not in this list as `error`.",
+            "type": "string",
+            "enum": [
+              "pending",
+              "success",
+              "error",
+              "failure",
+              "warning"
+            ]
+          },
+          "by": {
+            "description": "The login that set it. A reader that takes a status as a proof checks it.",
+            "type": "string",
+            "minLength": 1
+          },
+          "at": {
+            "description": "When it was set.",
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          },
+          "text": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "label": {
+      "description": "With `issues`: the label that was asked for.",
+      "type": "string",
+      "minLength": 1
+    },
+    "issues": {
+      "description": "The open issues of `repo` with that label, no pull requests, the lowest number first.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "issue",
+          "title"
+        ],
+        "properties": {
+          "issue": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "title": {
+            "type": "string"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "updated_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "commit",
+        "statuses"
+      ]
+    },
+    {
+      "required": [
+        "label",
+        "issues"
+      ]
+    }
+  ]
+}

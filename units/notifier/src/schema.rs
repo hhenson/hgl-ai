@@ -32,8 +32,41 @@ static PATTERNS: LazyLock<HashMap<String, Regex>> = LazyLock::new(|| {
     out
 });
 
+const MAX_DEPTH: usize = 64; // Match the kit's schema checker.
+
+/// Return both the enclosing document for further references and the selected schema.
+fn resolve<'a>(root: &'a Value, r: &str) -> Option<(&'a Value, &'a Value)> {
+    let (file, pointer) = r.split_once('#').unwrap_or((r, ""));
+    let root = if file.is_empty() {
+        root
+    } else {
+        FILES.get(file.rsplit('/').next()?.strip_suffix(".schema.json")?)?
+    };
+    // As in the kit's schema_at, a schema collection needs a name or index.
+    let mut steps = pointer.split('/').skip(1);
+    while let Some(step) = steps.next() {
+        match step {
+            "items"
+            | "additionalProperties"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contains"
+            | "propertyNames" => {}
+            "properties" | "$defs" | "definitions" | "patternProperties" | "anyOf" | "oneOf"
+            | "allOf" | "prefixItems" => {
+                steps.next()?;
+            }
+            _ => return None,
+        }
+    }
+    let target = root.pointer(pointer)?;
+    (target.is_object() || target.is_boolean()).then_some((root, target))
+}
+
 pub fn accepts(id: &str, v: &Value) -> bool {
-    FILES.get(id).is_some_and(|s| check(s, v))
+    FILES.get(id).is_some_and(|s| check(s, s, v, 0))
 }
 
 fn of_type(t: &Value, v: &Value) -> bool {
@@ -49,17 +82,14 @@ fn of_type(t: &Value, v: &Value) -> bool {
     }
 }
 
-fn check(s: &Value, v: &Value) -> bool {
-    if let Some(r) = s["$ref"].as_str() {
-        let name = r
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .strip_suffix(".schema.json")
-            .unwrap();
-        if !accepts(name, v) {
-            return false;
-        }
+fn check(root: &Value, s: &Value, v: &Value, depth: usize) -> bool {
+    if depth > MAX_DEPTH || s.as_bool() == Some(false) {
+        return false;
+    }
+    if let Some(r) = s["$ref"].as_str()
+        && !resolve(root, r).is_some_and(|(doc, target)| check(doc, target, v, depth + 1))
+    {
+        return false;
     }
     if let Some(t) = s.get("type")
         && !of_type(t, v)
@@ -85,12 +115,12 @@ fn check(s: &Value, v: &Value) -> bool {
                     s["properties"]
                         .get(k)
                         .or_else(|| s.get("additionalProperties"))
-                        .is_none_or(|field| check(field, x))
+                        .is_none_or(|field| check(root, field, x, depth))
                 })
         }
         Value::Array(a) => s
             .get("items")
-            .is_none_or(|item| a.iter().all(|x| check(item, x))),
+            .is_none_or(|item| a.iter().all(|x| check(root, item, x, depth))),
         Value::String(text) => {
             s["pattern"]
                 .as_str()
@@ -108,9 +138,13 @@ fn check(s: &Value, v: &Value) -> bool {
         }
         _ => true,
     };
-    ok && s["oneOf"]
-        .as_array()
-        .is_none_or(|a| a.iter().filter(|sub| check(sub, v)).take(2).count() == 1)
+    ok && s["oneOf"].as_array().is_none_or(|a| {
+        a.iter()
+            .filter(|sub| check(root, sub, v, depth))
+            .take(2)
+            .count()
+            == 1
+    })
 }
 
 /// Two JSON numbers in order, exactly: an integer against a float too.
@@ -149,5 +183,50 @@ fn same(a: &Value, b: &Value) -> bool {
             x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| same(a, b)))
         }
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A file, a part of one, a part that is itself a reference, a part of the same file.
+    #[test]
+    fn a_reference_of_each_form_is_followed() {
+        let seat = json!({ "kind": "control", "name": "triage" });
+        let nameless = json!({ "kind": "control" });
+        // The decision takes a worker only. That one needs a task is the further file's rule.
+        let worker = json!({ "kind": "worker", "role": "impl", "repo": "r", "issue": 1 });
+        let taskless = json!({ "kind": "worker", "role": "impl" });
+        let file = "../bridge/seat-parts.v1.schema.json";
+        let part = "../bridge/seat-parts.v1.schema.json#/properties/issue";
+        let further = "evt.coordinator.decision.v2.schema.json#/properties/worker";
+        for (r, good, bad) in [
+            (file, &seat, &nameless),
+            (part, &json!(1), &json!(0)),
+            (further, &worker, &taskless),
+            ("#/$defs/word", &json!("a"), &json!(1)),
+        ] {
+            let schema = json!({ "$ref": r, "$defs": { "word": { "type": "string" } } });
+            assert!(check(&schema, &schema, good, 0), "{r}");
+            assert!(!check(&schema, &schema, bad, 0), "{r}");
+        }
+    }
+
+    /// One that leads to no schema, or back to itself, refuses the body and does not panic.
+    #[test]
+    fn a_reference_that_leads_nowhere_refuses_the_body() {
+        for r in [
+            "#",
+            "#/missing",
+            "#/properties",
+            "../bridge/seat-parts.v1.schema.json#/properties/missing",
+            "../bridge/missing.v1.schema.json",
+            "../bridge/seat-parts.v1.json",
+        ] {
+            let schema = json!({ "$ref": r, "properties": { "a": {} } });
+            assert!(!check(&schema, &schema, &json!(1), 0), "{r}");
+        }
     }
 }

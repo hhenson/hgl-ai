@@ -235,15 +235,19 @@ and a hold on all seats leaves it out unless the hold names it, as with the cont
    Claude on the Agy account at a time, for example. N counts tasks, and not workers (the
    owner, 2026-12-19, hgl-ai#2452). A task takes one place of N from the decision that
    starts it until it lands or closes, whether a turn of it runs or not (the owner,
-   2026-12-15, hgl-ai#2268). Its workers take no further place, so a task in review holds
-   one place, as a task that is still being written does. A limit counts the workers that
-   are bound to its account, each from the step that binds it until its task is over,
-   whether a turn of it runs or not. A debugger and a test writer are the one exception.
+   2026-12-15, hgl-ai#2268). One exception: a task that waits for the owner's answer, with
+   nothing else of it going on, gives up its place until a turn takes the answer (the
+   owner, 2026-12-24, hgl-ai#4401). That turn does not wait for N, so for a time more
+   tasks than N can be in hand, and no new one starts until the count is below N. A task's
+   workers take no further place, so a task in review holds one place, as a task that is
+   still being written does. A limit counts the workers that are bound to its account,
+   each from the step that binds it until its task is over, whether a turn of it runs or
+   not. A debugger and a test writer are the one exception.
    Each stays bound until its task is over, and counts in the limit only while an ask of
    it is open. A later ask takes its room there again before its note is sent, and waits
    where there is none. A control seat counts in the limit of its account and takes no
-   place of N. A task that it works itself, a change to a layer, takes one place, as any
-   task does.
+   place of N. A task that it works itself, a change to a layer, takes one place only
+   while a worker is bound for it, as its reviewer is (hgl-ai#4401).
 3. **The coordinator chooses for each task.** The model comes from the rules: the mix of
    models for the role and the task's class, the family that may review a change, and the
    model of a final review. The account is one that offers that model, by the account
@@ -252,7 +256,9 @@ and a hold on all seats leaves it out unless the hold names it, as with the cont
    more than one, the coordinator takes first a host where the task has been worked, by
    the bindings of its workers, and then, among those and among the others alike: the host
    of the worker's last binding, the fewest workers bound, the first by name. No account
-   waits for work under a seat of its own. A task is started only while N has room for
+   waits for work under a seat of its own. A task with an open question to the owner is
+   not started, and one that is started gets nothing new until the answer is there (the
+   owner, 2026-12-24, hgl-ai#4503). A task is started only while N has room for
    it and its reviews can still be bound: for each stage that the rules ask of it, an
    account of a family that wrote none of it, with room in its limit. A review takes no
    place of N, so none waits for N.
@@ -427,9 +433,9 @@ task has less to find out again.
 
 | Layer | Holds | Bound to | Lives |
 | --- | --- | --- | --- |
-| **Core** | What holds for all work: the working rules, the principles of the foundation. | The fleet. | The wrapper repository. Its working rules and its foundation page are the start. |
+| **Core** | What holds for all work: the working rules, the principles of the foundation. | The fleet. | The wrapper repository, `context/core.md`. Its working rules and its foundation page are the start. |
 | **Project** | One project's conventions, architecture, rulings and pitfalls. | A repository. | That repository, so that a member project can be used alone. Its `AGENTS.md` and its docs are the start. |
-| **Role** | A role's standing knowledge: rulings, past decisions with their reasons. | The role. The designer is a role of its own, so its layer is not the architect's. | One file for each role, in the place that a row of the rules document names. |
+| **Role** | A role's standing knowledge: rulings, past decisions with their reasons. | The role. The designer is a role of its own, so its layer is not the architect's. | One file for each role, beside the core in the wrapper: `context/roles/<role>.md`. A row of the rules document names the place. |
 | **Topic** | One issue: its thread, the handoff record, the findings. | The issue and the seat: `designer-hgl-ai#2445`, `impl-hgl-ai#2734`. | The forge and the hub, where it is held in documents, which do not expire as notes do. The bridge gives it to a new session with the turn request. It is of the task's level, and it ends when the issue closes. |
 | **Session** | The live session for that topic. | The model: `<model>-[designer-hgl-ai#2445]`. | With the vendor's CLI, under a login. It is of the model's level. |
 
@@ -439,8 +445,9 @@ task has less to find out again.
    provider's prompt cache serves them again in every session. A layer changes only by a
    new version.
 2. **A narrower layer adds to a wider one and may not contradict it.** A conflict is not
-   settled in silence. The role that meets one opens an issue against the narrower layer,
-   and until it is mended the record decides.
+   settled in silence. The role that meets one reports it, and until the narrower layer is
+   mended the record decides. A worker reports it in the `layer` lines of its handoff,
+   since it can open an issue in its task's repository only. Any other role opens an issue.
 3. **A topic has its own context.** A new topic starts from the base. A return to a
    topic continues that topic's session. So topics that are worked side by side neither
    mix nor lose state. For a worker the topic is its task. A control seat is given the
@@ -451,28 +458,35 @@ task has less to find out again.
    document: the architect and the designer first (decision 12). For the others the
    closing note clears the topic with no model run. A worker's lines reach the architect
    seat as a `distil` note, and none is sent where the worker had no line. That note names
-   a layer and no task, so it opens no topic: its turn runs in a session of its own, from
-   the base, which is forgotten when the turn ends. The change is reviewed as any change
-   is: the architect signs off the designer's, and the operator checks the architect's.
-   Nothing is appended by a tool ([workflow
+   a layer and no task, so it opens no topic. The notes of a day go into one turn. Its
+   session is its own, starts from the base and is forgotten when the turn ends. The
+   change is reviewed as any change is. Three layers have one reader more: the architect
+   signs off the designer's, and the designer reads the architect's and the core. Nothing
+   is appended by a tool ([workflow
    13](4-workflows.md#13-a-topic-closes-and-a-layer-grows)).
 5. **A layer is a memory aid, not the record.** Decisions stay in issues and rulings.
    Where a layer and the record disagree, or two topics do, the record decides.
 6. **A layer stays small by its form** (decision 14). It is an index: one line for each
    topic, with a pointer, and the full text is read only when a task needs it, as a skill
-   is. The house style is terse: one fact on a line, tables and `key: value` before
-   prose, rule ids such as LIB-16 and FND-12, and a glossary that defines each term once.
+   is. The house style is terse: one fact on a line, rule ids such as LIB-16 and FND-12,
+   and a glossary that defines each term once. Its file holds nothing but [these
+   lines](#the-file-of-a-layer). A table or a command goes into a document that a line
+   points to.
    There is no special token format: a hosted model reads text only, invented shorthand
    takes more tokens and is understood worse, and a lossy compressor drops the exact
    wording that a rule needs.
-7. **A layer is measured.** Each has its own cap in tokens and its own owner, stated at
-   the head of its file: about 20,000 to 30,000 tokens for a role's layer. **checks**
-   refuses a change that takes a layer past its cap. A shorter version of a layer is
-   adopted only after a back-test, `hgl-ai backtest`, has replayed recorded questions
-   against the short and the full text.
-8. **A layer is kept fresh.** A line names the record that it rests on, by rule id or by
-   issue. A ruling that changes is followed by a change to the lines that name it. A
-   session that started under an older version is given the change with its next turn.
+7. **A layer is measured.** Each has its own [cap in tokens and its own
+   keeper](#caps-and-keepers), the role that looks after it, both stated at the head of
+   its file. **checks** refuses a change that takes a layer past its cap.
+   Lines go, or are merged or reworded, to save room only after a back-test, `hgl-ai
+   backtest`, has replayed recorded questions against the short and the full text. The
+   command is **roles**', which alone builds the start of a session. It is built when a
+   layer passes three quarters of its cap, and until then no layer is shortened for room.
+   A line whose record changed, was withdrawn or was wrong goes as in any change.
+8. **A layer is kept fresh.** A line names the record that it rests on: a rule id, an
+   issue or a path in the same repository. A ruling that changes is followed by a change
+   to the lines that name it. A session that started under an older version is given the
+   change with its next turn.
 9. **The deputy keeps no session.** A chat has no work in progress: its state is its thread.
    So each turn of the deputy starts from the base, as the turn of a `distil` note does, then
    takes the thread's record from the turn request, and its session is forgotten when the turn
@@ -494,7 +508,7 @@ document, bindings and a session of its own, state of the two levels, and a hand
 its own when its account or its model changes. It differs in two
 things. The seat keeps its own name, which its notes are addressed to. And a topic counts
 for nothing by itself. The seat is in the limit of its account once, whatever its topics.
-Only a task that the seat works itself takes a place of N, as any task does
+A task that the seat works itself takes a place of N only while a worker is bound for it
 ([above](#seats-and-workers), point 2).
 
 **In a handover.** The base and the topic are text, so they are the same for every
@@ -504,6 +518,43 @@ handoff record. So every level keeps them, `task-only` as well, and only the ses
 carried as content. A new session, at `replay` or at `task-only`, starts with the layers
 in their order. A runtime that can fork a session which already holds the base may do so
 for each topic. That saves tokens and changes nothing else.
+
+#### The file of a layer
+
+```markdown
+<!-- hgl-ai:layer core; cap 6000; keeper architect -->
+# Core
+
+- Search the earlier rulings before you ask the owner. [WRK-1]
+- A unit test uses virtual time and starts no process. [WRK-11, hgl-ai#305]
+
+## Glossary
+
+- Ready: the author's statement that a head passes its checks.
+```
+
+- The first line names the layer (`core`, `project <repo>`, `role <role>`), its cap and its
+  keeper. The figures here are an example.
+- After it come headings, list items of one line, and blank lines. Anything else is refused,
+  since text without a record would get in.
+- An item is one fact, 400 characters at most, with its records in brackets at the end.
+  A line of the glossary has none, and a term stands there once.
+- The files are public: no host details, no credential, no local path.
+
+#### Caps and keepers
+
+The first caps, in tokens (the owner, 2026-12-25, hgl-ai#2451). A later change of a cap is a
+reviewed change of that layer's file.
+
+| Layer | Cap | Keeper | Who reads a change, beside the review by another family |
+| --- | --- | --- | --- |
+| Core | 6,000 | The architect | The designer |
+| A project's | 8,000 | The architect | Nobody |
+| The architect's | 20,000 | The architect | The designer (the owner, 2026-12-25) |
+| The designer's | 20,000 | The designer | The architect, by a sign-off |
+| Every other role's | 8,000 | The architect | Nobody |
+
+So the architect starts with at most 34,000 tokens and a worker with 22,000.
 
 ### The fleet seen by task
 

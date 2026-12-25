@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.forge.read: two reads of the forge as it is now (hgl-ai#4344, the design on hgl-ai#4341): the statuses of a commit, and the open issues with a label. New: v2 has no such request. The adaptor asks the forge and not its own copy, since a release is decided by the answer, and it changes nothing. The reply is `done` with forge-read-result.v1 as its value, or `refused` with the reason: the adaptor does not serve the repository, the commit or the label is not there, the forge did not answer, or the answer is too large for one message. An answer is whole or refused, never cut.",
+  "type": "object",
+  "required": [
+    "op",
+    "repo"
+  ],
+  "properties": {
+    "op": {
+      "type": "string",
+      "enum": [
+        "commit_statuses",
+        "open_issues"
+      ]
+    },
+    "repo": {
+      "description": "A repository name: v2's check_repo.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+    },
+    "commit": {
+      "description": "commit_statuses: the commit.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "label": {
+      "description": "open_issues: the label's whole name, such as `release-blocker`.",
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "op": {
+          "const": "commit_statuses"
+        }
+      },
+      "required": [
+        "commit"
+      ]
+    },
+    {
+      "properties": {
+        "op": {
+          "const": "open_issues"
+        }
+      },
+      "required": [
+        "label"
+      ]
+    }
+  ]
+}

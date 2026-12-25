@@ -5,6 +5,7 @@
 //!
 //! The turn is a step of the task like the operator's (step.rs), with IDs made
 //! from the request. It is saved as given before anything goes out.
+use super::failed::not_run;
 use super::quota::took_notes_after;
 use super::report::{Decides, WORKER_RULES, id};
 use super::*;
@@ -50,9 +51,18 @@ pub(in crate::dispatch) struct OneMore {
     /// Kept until the worker's next turn starts.
     stalls: Vec<Stall>,
     given: Vec<Given>,
-    /// Where the implementor's last turn ended, and the EVT place that said so.
+    /// The implementor's last known head, and the EVT place that stated or
+    /// ended its turn.
     head: Option<String>,
     head_at: u64,
+    /// The implementor's last turn that could write, and the EVT place that
+    /// showed it, also where it stated no head. A round end alone and a turn
+    /// that was not prepared write nothing. None in a row from before this was
+    /// kept.
+    turn: Option<(u64, String)>,
+    /// The highest EVT place of a `started` turn of the implementor.
+    #[serde(default)]
+    started_at: u64,
 }
 
 impl OneMore {
@@ -63,14 +73,25 @@ impl OneMore {
             return;
         }
         let implementor = b["seat"] == json!(task.worker("impl").seat());
+        // The round end of an earlier turn can be stated once a later one has
+        // moved on: its head is not the worker's any more.
+        let done = b["phase"] == "round-end-done";
+        let last = self.turn.as_ref();
+        if implementor && done && last.is_some_and(|(_, turn)| b["id"] != turn.as_str()) {
+            return;
+        }
+        if implementor
+            && b["can_write"] == true
+            && last.is_none_or(|(at, _)| *at < m.place.seq)
+            && let Some(turn) = b["id"].as_str()
+        {
+            self.turn = Some((m.place.seq, turn.to_owned()));
+        }
         if implementor && self.head_at < m.place.seq {
             // Where the turn before it ended: the head of a turn that was given
             // while that could not be read.
-            let known = match b["phase"].as_str() {
-                Some("round-end-done") => &b["end_head"],
-                _ => &b["start_head"],
-            };
-            if let Some(known) = known.as_str() {
+            let known = b["start_head"].as_str().or_else(|| b["end_head"].as_str());
+            if let Some(known) = known {
                 let unread = |g: &&mut Given| g.role == "impl" && g.head.is_none();
                 for g in self.given.iter_mut().filter(unread) {
                     g.head = Some(known.to_owned());
@@ -80,15 +101,36 @@ impl OneMore {
         match b["phase"].as_str() {
             // A round end that runs alone takes up no note, and the worker
             // still stands.
-            Some("started") if b["notes"].as_array().is_some_and(|n| !n.is_empty()) => {
-                self.stalls
-                    .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
+            Some("started") => {
+                if b["notes"].as_array().is_some_and(|n| !n.is_empty()) {
+                    self.stalls
+                        .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
+                }
+                if implementor {
+                    self.started_at = self.started_at.max(m.place.seq);
+                }
+                if implementor
+                    && self.head_at < m.place.seq
+                    && let Some(head) = b["start_head"].as_str()
+                {
+                    self.head_at = m.place.seq;
+                    self.head = Some(head.to_owned());
+                }
             }
+            // A turn that states no `end_head` leaves any head already known in
+            // place, also against its own `start_head`: its round end can have
+            // been stated before it. One that was not prepared moves nothing.
             Some("ended" | "failed" | "round-end-done")
-                if implementor && self.head_at < m.place.seq =>
+                if implementor
+                    && self.head_at < m.place.seq
+                    && !(not_run(b) && b["end_head"].is_null()) =>
             {
                 self.head_at = m.place.seq;
-                self.head = b["end_head"].as_str().map(str::to_owned);
+                if let Some(head) = b["end_head"].as_str() {
+                    self.head = Some(head.to_owned());
+                } else if self.head.is_none() {
+                    self.head = b["start_head"].as_str().map(str::to_owned);
+                }
             }
             _ => (),
         }
@@ -127,9 +169,34 @@ impl OneMore {
     pub(in crate::dispatch) fn take_back(&mut self, request: &str) {
         self.given.retain(|g| g.request != request);
     }
+
+    /// Whether the implementor started a turn after `trigger`, by this row's
+    /// recorded start or by an open writing turn from an older row.
+    pub(super) fn impl_started_after(
+        &self,
+        trigger: u64,
+        has_ended: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        if self.started_at > trigger {
+            return true;
+        }
+        self.turn
+            .as_ref()
+            .is_some_and(|(at, id)| *at > trigger && !has_ended(id))
+    }
 }
 
 impl Row {
+    /// Where this turn of the implementor left its head. One that was not
+    /// prepared can state none: it is still where the turn before it ended.
+    pub(super) fn end_head<'a>(&'a self, b: &'a Value) -> Option<&'a str> {
+        let stated = b["end_head"].as_str();
+        if stated.is_none() && not_run(b) {
+            return self.one_more.head.as_deref();
+        }
+        stated
+    }
+
     /// The head that this worker works at now, as far as it is known.
     fn head_of(&self, worker: &Worker) -> Option<&str> {
         if crate::worker::review(&worker.role) {
@@ -249,7 +316,7 @@ async fn unanswerable(hub: &dyn Hub, ask: &Ask) -> Result<Option<String>> {
     Ok(None)
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// The kit takes one answer, for good. So try again here while the outcome
     /// is not known, and leave the rest to the row, as for an operator's step.
     pub(in crate::dispatch) async fn take_again(&self, hub: &dyn Hub, m: &Message) -> Reply {
@@ -263,6 +330,7 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let mut last = String::new();
         for _ in 0..tuning.step_tries {
+            self.reading.end();
             match Box::pin(self.one_more(hub, &ask)).await {
                 Ok(Ok((decision, before))) => {
                     return Reply {
@@ -285,7 +353,8 @@ impl Dispatch {
     async fn one_more(&self, hub: &dyn Hub, ask: &Ask) -> Result<Result<(String, bool), String>> {
         let tuning = self.tuning.get();
         let refused = |why: String| Ok(Err(why));
-        let (mut j, rev) = Journal::load(hub, &ask.task, None, tuning.history_reads).await?;
+        let (mut j, rev) =
+            Journal::load(hub, &self.reading, &ask.task, None, tuning.history_reads).await?;
         let mine = j.row.one_more.decision(|g| g.request == ask.request);
         if let (Some(rev), Some(decision)) = (rev, mine) {
             let step = j.row.stepped.as_ref();
@@ -316,6 +385,9 @@ impl Dispatch {
                 "the issue was opened again and its events are still being read".into(),
             );
         }
+        if let Some(waits) = crate::question::aside(&j.row.asks_owner(hub, &self.reading).await?) {
+            return refused(format!("{waits}: ask again after that"));
+        }
         // Finish what is open first. Its note then stands in the way below.
         if j.row.pending.is_some() || j.row.stepped.as_ref().is_some_and(Stepped::open) {
             let tail = hub.events_tail().await?.seq;
@@ -328,7 +400,10 @@ impl Dispatch {
             return refused(GONE.into());
         };
         let worker = &stall.worker;
-        let s = j.snapshot(hub).await?;
+        let s = j.taken(hub).await?;
+        if let Some(unread) = j.unread(&s) {
+            return refused(unread.to_string());
+        }
         if s.pending.contains_key(worker) {
             return refused("a bind of its worker is still open".into());
         }
@@ -364,6 +439,7 @@ impl Dispatch {
             seat: Some(ask.seat.clone()),
             supersedes: Some(stall.id.clone()),
             conflict: None,
+            over: false,
         };
         let (decision, step) = if let Some((pr, head)) = change {
             let again = self.again(hub, &j.row, &s, (pr, head.as_str()), asked.clone());
@@ -375,7 +451,7 @@ impl Dispatch {
             let id = order.id.clone();
             (id, Stepped::turn(asked, None, aside, Some(order)))
         } else {
-            if let Err(why) = at_rest(hub, &j.row, worker).await? {
+            if let Err(why) = at_rest(hub, &j.row, worker, false).await? {
                 return refused(why);
             }
             let aside = held(hub, worker, &binding).await?.into_iter().collect();

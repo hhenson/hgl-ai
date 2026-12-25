@@ -98,8 +98,8 @@ impl Role {
             Role::Seat => {
                 ensure!(!worker, "{unit} belongs in the home of the build role");
                 ensure!(
-                    !service || unit == "bridge",
-                    "remote services including deploy agent need host-specific issuance"
+                    !service || unit == "bridge" || unit == crate::hub::DEPLOY,
+                    "{unit} runs on the hub's host: remote services need host-specific issuance"
                 );
             }
             Role::Build => {
@@ -137,8 +137,8 @@ impl Role {
     pub(super) fn inputs(self, s: &Stage) -> Result<()> {
         if self != Role::Build {
             ensure!(
-                s.contracts.is_none(),
-                "[contracts] is for the home of the build role"
+                s.contracts.is_none() && s.build_home.is_none(),
+                "[contracts] and [build_home] are for the home of the build role"
             );
             return Ok(());
         }
@@ -147,9 +147,10 @@ impl Role {
                 && s.skills.is_empty()
                 && s.manifests.is_empty()
                 && s.limits.is_none()
+                && s.load.is_none()
                 && s.worker.is_none()
                 && s.tree.as_ref().is_none_or(|t| !t.shared_places),
-            "landing, the workers' login, skills, manifests, limits and shared places do not belong in the home of the build role"
+            "landing, the workers' login, skills, manifests, limits, load and shared places do not belong in the home of the build role"
         );
         let mut units = s.program.keys().filter_map(|role| role.split('.').next());
         ensure!(
@@ -422,6 +423,23 @@ pub(super) fn waits(host: &Host, app: &str) -> Result<bool> {
     requested(&host.managed.dir(&host.base)?, app)
 }
 
+/// Where root keeps what deploy rolls on this Mac, beside the homes (`install mac-pairs`).
+pub(crate) fn units(home: &Path) -> Result<PathBuf> {
+    Ok(home
+        .parent()
+        .context("no parent of this home")?
+        .join("units"))
+}
+
+/// Whether root's step has moved `app` there.
+pub(super) fn handed_over(host: &Host, app: &str) -> Result<bool> {
+    match units(&host.home)?.join(app).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Whether `app` runs on this Mac. A job that runs on after its request was
 /// removed is not stopped, nor is one whose request is still there.
 fn local(sys: &dyn System, host: &Host, user: &str, app: &str) -> (Job, Option<bool>, Local) {
@@ -439,17 +457,10 @@ pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
     identity("id", "-un").is_ok_and(|user| local(sys, host, &user, app).2 == Local::Stopped)
 }
 
-/// Doctor's rows of the build role. The hub's own checks need the operator's
+/// Doctor's rows of the build role's services. The hub's own checks need the operator's
 /// key, which stays on the hub.
 pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
-    let mut out = vec![match toolchain(host) {
-        Ok(()) => Check::ok("toolchain", "cargo and rustc of the build home"),
-        Err(e) => Check::fail(
-            "toolchain",
-            format!("{e:#}"),
-            "stage the offline toolchain again, see packaging/v3-macos",
-        ),
-    }];
+    let mut out = vec![];
     for app in WORKERS {
         let (job, asked, state) = local(sys, host, &s.user, app);
         let name = format!("{app} service");
@@ -688,19 +699,19 @@ mod tests {
         let levels = |rows: &[Check]| rows.iter().map(|r| r.level).collect::<Vec<_>>();
 
         let out = look(&s, dormant("builder"), Output::failure(113, ""));
-        assert_eq!(levels(&out), [Level::Ok, Level::Ok, Level::Fail]);
-        assert!(out[2].detail.contains("not registered"), "{out:?}");
+        assert_eq!(levels(&out), [Level::Ok, Level::Fail]);
+        assert!(out[1].detail.contains("not registered"), "{out:?}");
         for app in WORKERS {
             s.program.insert(app.into(), "0".into());
         }
         let out = look(&s, dormant("builder"), dormant("tester"));
-        assert_eq!(levels(&out), [Level::Ok, Level::Warn, Level::Warn]);
-        assert!(out[1].detail.starts_with("inactive"), "{out:?}");
+        assert_eq!(levels(&out), [Level::Warn, Level::Warn]);
+        assert!(out[0].detail.starts_with("inactive"), "{out:?}");
 
         // It runs with a request, and then answers for itself.
         put(&home.path.join("queue-tester/ready"), "", 0o600)?;
         let out = look(&s, dormant("builder"), running("tester"));
-        let lines: Vec<_> = out[2..].iter().map(|r| r.name.as_str()).collect();
+        let lines: Vec<_> = out[1..].iter().map(|r| r.name.as_str()).collect();
         assert_eq!(lines, ["tester service", "tester", "tester root"]);
         assert!(!hgl_ai_kit::way::any_fail(&out), "{out:?}");
 
@@ -715,20 +726,12 @@ mod tests {
             (Output::success(""), said("builder", "running")),
         ] {
             let out = look(&s, builder.clone(), tester.clone());
-            assert_eq!(
-                levels(&out),
-                [Level::Ok, Level::Fail, Level::Fail],
-                "{out:?}"
-            );
+            assert_eq!(levels(&out), [Level::Fail, Level::Fail], "{out:?}");
             let mac = Mac([("builder", builder), ("tester", tester)].into());
             for app in WORKERS {
                 assert_eq!(local(&mac, &host, "_v3b", app).2, Local::Unsure);
             }
         }
-        fs::remove_file(home.path.join("toolchain/bin/rustc"))?;
-        let out = look(&s, dormant("builder"), running("tester"));
-        assert_eq!(out[0].level, Level::Fail);
-        assert!(out[0].detail.contains("no rustc"), "{out:?}");
         Ok(())
     }
 }
@@ -738,6 +741,7 @@ mod fixtures {
     use super::home::*;
     use super::*;
     use crate::client::launch::{INTERRUPT, fixtures::Run};
+    use crate::sys::Output;
     use hgl_ai_kit::testing::layout::Layout;
     use std::process::Command;
 
@@ -797,7 +801,10 @@ echo confined
         }
 
         fn table(&self, role: &str, code: &str, more: &str) -> Result<String> {
-            let unit = role.split('.').next().unwrap();
+            let unit = match role.split('.').next().unwrap() {
+                "deploy-agent" => "deploy",
+                unit => unit,
+            };
             let at = |name: String| self.home.dir.path().join(name);
             let (sha, manifest) = (digest(code.as_bytes()), at(format!("{unit}.toml")));
             let path = at(format!("{unit}-{}", &sha[..12]));
@@ -845,12 +852,21 @@ echo confined
         }
 
         fn stage(&self, layout: &Layout, tables: &str, stopped: bool) -> Result<()> {
+            self.stage_by(layout, tables, |_, _| stopped)
+        }
+
+        fn stage_by(
+            &self,
+            layout: &Layout,
+            tables: &str,
+            stopped: impl Fn(&Host, &str) -> bool,
+        ) -> Result<()> {
             let s = toml::from_str(&format!(
                 "host='one'\nmachine='{}'\nuser='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
                 identity("uname", "-n")?,
                 identity("id", "-un")?
             ))?;
-            self.home.open()?.stage_on(layout, s, |_, _| stopped)
+            self.home.open()?.stage_on(layout, s, stopped)
         }
 
         fn refused(&self, layout: &Layout, tables: &str, why: &str) -> Result<()> {
@@ -982,11 +998,46 @@ echo confined
     }
 
     #[test]
+    fn a_missing_tool_is_a_warning_of_the_stage_and_its_list_is_a_setting() -> Result<()> {
+        let f = Fixture::new(BUILD_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let stage = |tables: &str| -> Result<String> {
+            crate::MESSAGES.set(Some(vec![]));
+            let done = f.stage(&layout, tables, true);
+            let said = crate::MESSAGES.take().unwrap_or_default().join("\n");
+            done.map(|()| said)
+        };
+        let own = "[build_home]\ntools=['cargo','hgl-absent']\n";
+        let said = stage(&(f.tools()? + own))?;
+        assert!(
+            said.contains("WARNING: build tools: no hgl-absent on the workers' PATH"),
+            "{said}"
+        );
+        // A bad value is refused and leaves the last one, which a later stage keeps.
+        let state = f.state()?;
+        f.refused(&layout, "[build_home]\ntools=[]\n", "build_home.tools")?;
+        f.refused(&layout, "[build_home]\n", "no reviewed programs")?;
+        assert_eq!(f.state()?, state);
+        assert!(stage(&f.tools()?)?.contains("hgl-absent"));
+        // It can be staged alone.
+        let said = stage("[build_home]\ntools=['cargo']\n")?;
+        assert!(!said.contains("WARNING"), "{said}");
+        Ok(())
+    }
+
+    #[test]
     fn neither_home_takes_what_belongs_to_the_other() -> Result<()> {
         let (build, seat) = (Fixture::new(BUILD_DIRS)?, Fixture::new(SEAT_DIRS)?);
         let layout = crate::hub::workers(true)?;
         let code = "#!/bin/sh\nexit 0\n";
-        for unit in ["bridge.one", "roles", "seat-claude", "deploy", "rules"] {
+        for unit in [
+            "bridge.one",
+            "roles",
+            "seat-claude",
+            "deploy",
+            "rules",
+            "release",
+        ] {
             let table = build.table(unit, code, "")? + "[tree]\nclone_url='https://e/{repo}'\n";
             build.refused(&layout, &table, "not belong in the home of the build role")?;
         }
@@ -1016,8 +1067,14 @@ echo confined
             let table = seat.table(role, code, "includes=['hgl-ai#3193']\n")?;
             seat.refused(&layout, &table, "belongs in the home of the build role")?;
         }
+        // Not the command alone either: only the hub's login has the operator's key.
+        let table = seat.table("release", code, "")?;
+        seat.refused(&layout, &table, "need host-specific issuance")?;
+        assert!(!seat.home.path.join("host.toml").exists());
         let shared = seat.tools()? + &seat.shared()?;
-        seat.refused(&layout, &shared, "is for the home of the build role")?;
+        seat.refused(&layout, &shared, "are for the home of the build role")?;
+        let own = seat.tools()? + "[build_home]\ntools=['jq']\n";
+        seat.refused(&layout, &own, "are for the home of the build role")?;
 
         // A staged home does not change its role.
         build.stage(&layout, &(tools + &workers), true)?;
@@ -1077,6 +1134,250 @@ echo confined
             );
             f.launch(app, SYSTEM_PATH)?;
         }
+        Ok(())
+    }
+
+    const AGENT: &str = "#!/bin/sh\n[ \"$*\" = agent ] && \
+                         [ \"$HGL_AI_HOST_FILE\" = \"$HOME/services/deploy.toml\" ]\n";
+
+    /// A home with the key that the hub issued for the agent of host `one`.
+    fn agent_home() -> Result<Fixture> {
+        let f = Fixture::new(SEAT_DIRS)?;
+        for role in ["deploy-agent.one", "deploy"] {
+            let key = Credential::generate("deploy")?.render();
+            let file = f.home.path.join(format!("credentials/{role}.cred"));
+            put(&file, &format!("# issued by A for {role}\n{key}"), 0o600)?;
+        }
+        Ok(f)
+    }
+
+    /// The program table of `role`, with the places that root makes for its two units.
+    fn agent_table(f: &Fixture, role: &str, code: &str, replace: &str) -> Result<String> {
+        let platform = platform();
+        let key = nkeys::KeyPair::new_user().public_key();
+        let at = format!("program.'{role}'.settings");
+        let lock = f.home.path.join("work/agent.lock");
+        let mut more = format!(
+            "{replace}[{at}]\nrepo='example'\n[{at}.keys]\ninstall=['{key}']\n\
+             [{at}.agent]\nplatform='{platform}'\nlock='{}'\nreboot='/fixture/reboot'\n",
+            lock.display()
+        );
+        let mut archive = format!("[manifests.{}]\n", "a".repeat(40));
+        for unit in ["bridge", "deploy"] {
+            let dir = units(&f.home.path)?.join(unit);
+            let (dir, service) = (dir.display(), unit == "bridge");
+            more += &format!(
+                "[{at}.agent.units.{unit}]\nhelper='{dir}/hgl-ai-deploy'\nstage='{dir}/stage'\n\
+                 binary='{dir}/bin/{unit}'\nartifact='bin/{unit}'\nservice={service}\n"
+            );
+            let text = format!("name='{unit}'\njob='x'\nplatforms=['{platform}']\n");
+            let manifest = f.home.dir.path().join(format!("archived-{unit}"));
+            put(&manifest, &text, 0o600)?;
+            archive += &format!(
+                "'{unit}/unit.toml'={{path='{}',sha256='{}'}}\n",
+                manifest.display(),
+                digest(text.as_bytes())
+            );
+        }
+        f.table(role, code, &(more + &archive))
+    }
+
+    #[test]
+    fn a_seat_home_takes_the_agent_of_its_own_host_and_no_other_part_of_deploy() -> Result<()> {
+        let f = agent_home()?;
+        let layout = crate::hub::workers(true)?;
+        let table = agent_table(&f, "deploy-agent.one", AGENT, "")?;
+        for role in ["deploy", "deploy-agent", "deploy-agent.two"] {
+            let other = table.replace("deploy-agent.one", role);
+            f.refused(
+                &layout,
+                &other,
+                "runs the agent of deploy and not its service",
+            )?;
+        }
+        let signer = table.replace("repo='example'", "repo='example'\nsigner='/fixture/signer'");
+        f.refused(&layout, &signer, "agent cannot sign")?;
+        // Another key of deploy has the same identity, and is not this agent's.
+        let creds = f.home.path.join("credentials");
+        let own = creds.join("deploy-agent.one.cred");
+        let kept = fs::read_to_string(&own)?;
+        let service = fs::read_to_string(creds.join("deploy.cred"))?;
+        put(&own, &service, 0o600)?;
+        f.refused(&layout, &table, "issued for deploy-agent.one")?;
+        fs::remove_file(&own)?;
+        assert!(f.stage(&layout, &table, true).is_err());
+        put(&own, &kept, 0o600)?;
+        assert!(!f.home.path.join("bin/deploy").exists());
+
+        // The build home of the same Mac has none.
+        let build = Fixture::new(BUILD_DIRS)?;
+        let table = agent_table(&build, "deploy-agent.one", AGENT, "")?;
+        let why = "not belong in the home of the build role";
+        build.refused(&layout, &table, why)
+    }
+
+    #[test]
+    fn staging_the_agent_starts_nothing_and_root_takes_it_over_once() -> Result<()> {
+        let f = agent_home()?;
+        let layout = crate::hub::workers(true)?;
+        let home = &f.home.path;
+        let first = agent_table(&f, "deploy-agent.one", AGENT, "")?;
+        let ready = home.join("queue-deploy/ready");
+        put(&ready, "", 0o600)?;
+        f.refused(&layout, &first, "queue-deploy holds a request")?;
+        for file in ["bin/deploy", "services/bin/deploy", "services/deploy.toml"] {
+            assert!(!home.join(file).exists(), "{file}");
+        }
+        fs::remove_file(&ready)?;
+        // Nor does the bridge start, if both come in one stage.
+        let ready = home.join("queue-bridge/ready");
+        put(&ready, "", 0o600)?;
+        let both = f.table("bridge.one", "#!/bin/sh\nexit 0\n", "")? + &first;
+        f.refused(&layout, &both, "queue-bridge holds a request")?;
+        for file in ["bin/bridge", "bin/deploy", "host.toml"] {
+            assert!(!home.join(file).exists(), "{file}");
+        }
+        fs::remove_file(&ready)?;
+
+        f.stage(&layout, &first, false)?;
+        let state = f.state()?;
+        f.stage(&layout, &first, false)?;
+        assert_eq!(f.state()?, state);
+        for queue in ["queue-bridge", "queue-deploy"] {
+            assert_eq!(fs::read_dir(home.join(queue))?.count(), 0, "{queue}");
+        }
+        // The bootstrap's job calls this without arguments.
+        f.launch("deploy", SYSTEM_PATH)?;
+        assert!(!home.join("bin/deploy-agent").exists());
+        let file = fs::read_to_string(home.join("services/deploy.toml"))?;
+        let cfg: toml::Table = toml::from_str(&file)?;
+        let set = |key: &str| cfg["deploy"][key].as_str().unwrap().to_owned();
+        let key = home.join("credentials/deploy-agent.one.cred");
+        assert_eq!(set("credential"), key.display().to_string());
+        assert_eq!(set("host"), "one");
+        assert!(cfg["deploy"].get("signer").is_none());
+        // No path to the bridge's key, and no seed.
+        assert!(
+            !file.contains("bridge.one") && !file.contains("seed"),
+            "{file}"
+        );
+
+        let next = agent_table(
+            &f,
+            "deploy-agent.one",
+            &format!("{AGENT}exit 0\n"),
+            "replace=true\n",
+        )?;
+        let e = f.stage(&layout, &next, false).unwrap_err().to_string();
+        assert!(
+            e.contains("empty queue-deploy") && e.contains("org.hgl-ai.v3.deploy"),
+            "{e}"
+        );
+        assert_eq!(f.state()?, state);
+        // Between its files the new program has the old settings. Root gets no such pair.
+        INTERRUPT.set(Some("services/deploy.toml"));
+        let cut = f.stage(&layout, &next, true);
+        INTERRUPT.set(None);
+        assert!(cut.is_err());
+        let whole = || {
+            let host = f.home.open()?;
+            host.whole(&host.settings()?)
+        };
+        let e = whole().unwrap_err().to_string();
+        assert!(e.contains("a replacement was interrupted"), "{e}");
+        f.stage(&layout, &next, true)?;
+        whole()?;
+        // Once root has it, only a roll replaces the program.
+        fs::create_dir_all(units(home)?.join("deploy"))?;
+        let state = f.state()?;
+        let last = agent_table(
+            &f,
+            "deploy-agent.one",
+            &format!("{AGENT}exit 1\n"),
+            "replace=true\n",
+        )?;
+        f.refused(&layout, &last, "runs from its protected directory")?;
+        // Settings alone may change, but for what root's guard and helpers rest on.
+        for (from, to, why) in [
+            ("work/agent.lock", "work/other.lock", "agent.lock stays"),
+            ("/deploy/stage", "/deploy/other", "agent.units.deploy.stage"),
+        ] {
+            assert!(next.contains(from));
+            f.refused(&layout, &next.replace(from, to), why)?;
+        }
+        assert_eq!(f.state()?, state);
+        let other = next.replace("/fixture/reboot", "/fixture/other");
+        f.stage(&layout, &other, false)?;
+        let file = fs::read_to_string(home.join("services/deploy.toml"))?;
+        assert!(file.contains("/fixture/other"), "{file}");
+        Ok(())
+    }
+
+    /// launchd with one answer for the bridge's job.
+    struct Launchd(Output);
+    impl System for Launchd {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            assert_eq!(
+                cmd.line(),
+                "/bin/launchctl print system/org.hgl-ai.v3.bridge"
+            );
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn the_bridge_of_a_seat_home_is_replaced_only_where_its_job_is_stopped() -> Result<()> {
+        let f = Fixture::new(SEAT_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let (old, new) = ("#!/bin/sh\necho old\n", "#!/bin/sh\necho new\n");
+        let stage = |code: &str, says: &Output| -> Result<()> {
+            let table = f.table("bridge.one", code, "replace=true\n")?;
+            let launchd = Launchd(says.clone());
+            f.stage_by(&layout, &table, |host, app| stopped(&launchd, host, app))
+        };
+        let parent = f.home.path.parent().context("parent")?.display();
+        let user = identity("id", "-un")?;
+        let job = |state: &str| {
+            Output::success(format!(
+                "system/org.hgl-ai.v3.bridge = {{\n\tstate = {state}\n\tprogram = \
+                 {parent}/launch-bridge\n\tusername = {user}\n}}\n"
+            ))
+        };
+        let (dormant, running) = (job("not running"), job("running\n\tpid = 41"));
+        let program = || fs::read_to_string(f.home.path.join("services/bin/bridge"));
+        // The first stage replaces nothing, so nothing has to be stopped.
+        stage(old, &Output::failure(1, ""))?;
+        assert_eq!(program()?, old);
+
+        let ready = f.home.path.join("queue-bridge/ready");
+        for (what, asked, says) in [
+            ("it runs", true, running.clone()),
+            ("it runs on after its request went", false, running),
+            ("launchd is about to start it", true, dormant.clone()),
+            ("launchd gives no answer", false, Output::failure(1, "")),
+            ("launchd says nothing of it", false, Output::success("")),
+        ] {
+            if asked {
+                put(&ready, "", 0o600)?;
+            }
+            let before = f.state()?;
+            let e = stage(new, &says).err().context(what)?.to_string();
+            assert!(e.contains("bridge is not seen stopped"), "{what}: {e}");
+            assert!(
+                e.contains("empty queue-bridge and stop the launchd job org.hgl-ai.v3.bridge")
+                    && !e.contains("systemctl"),
+                "{what}: {e}"
+            );
+            assert_eq!(f.state()?, before, "{what}");
+            if asked {
+                fs::remove_file(&ready)?;
+            }
+        }
+        stage(new, &dormant)?;
+        assert_eq!(program()?, new);
+        // Nor does a job run that launchd does not know.
+        stage(old, &Output::failure(113, ""))?;
+        assert_eq!(program()?, old);
         Ok(())
     }
 }

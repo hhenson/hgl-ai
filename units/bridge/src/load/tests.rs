@@ -163,6 +163,21 @@ struct Disk {
     /// A look at it ends once the test drops the other end.
     hangs: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
     asked: Arc<tokio::sync::Notify>,
+    /// The thread of a look at it ended, so its answer is given.
+    answered: Arc<tokio::sync::Notify>,
+}
+
+/// Tells of the end of the thread that keeps it.
+struct Ends(Arc<tokio::sync::Notify>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+thread_local! {
+    static LOOK: std::cell::RefCell<Option<Ends>> = const { std::cell::RefCell::new(None) };
 }
 
 impl Play {
@@ -176,6 +191,7 @@ impl Play {
             looks: 0,
             hangs: None,
             asked: Default::default(),
+            answered: Default::default(),
         });
     }
 
@@ -201,6 +217,8 @@ impl Machine for Play {
             let disk = disks.iter_mut().find(|d| Path::new(d.path) == path)?;
             disk.looks += 1;
             disk.asked.notify_one();
+            // Each look has a thread of its own.
+            LOOK.set(Some(Ends(disk.answered.clone())));
             let n = disk.looks;
             let device = Device {
                 busy_ms: Some(3000 * n),
@@ -570,8 +588,11 @@ async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
         disk.hangs = Some(Arc::new(Mutex::new(hangs)));
         disk.asked.clone()
     });
+    let answered = t.machine.with("/", |disk| disk.answered.clone());
     let load = t.start();
     asked.notified().await;
+    // The wait is for both: past it, one that answers late has no figures either.
+    answered.notified().await;
     t.advance(5);
     let mut shown = load.shown.0.subscribe();
     let written = shown.wait_for(|s| s.written.is_some()).await.unwrap();

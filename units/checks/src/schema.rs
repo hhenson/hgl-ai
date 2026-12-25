@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
+use crate::callers::{Callers, Said, Tree};
+
 /// What a rule refuses in a change of one schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -51,21 +53,38 @@ pub struct Comparison {
 
 pub fn compare(old: &Value, new: &Value) -> Comparison {
     // A standalone schema can still have references to its own fragments.
-    let shared = shared_targets(&BTreeMap::from([("", old)]));
-    compare_in_context(old, new, shared.contains(""))
+    let (was, now) = (BTreeMap::from([("", old)]), BTreeMap::from([("", new)]));
+    // A caller can start to constrain its target in this change.
+    let shared = [&was, &now]
+        .map(shared_targets)
+        .iter()
+        .any(|s| s.contains(""));
+    let callers = Callers {
+        old: Tree::new(&was),
+        new: Tree::new(&now),
+    };
+    compare_in_context(old, new, shared, Some(&callers))
 }
 
-pub(crate) fn compare_in_context(old: &Value, new: &Value, shared: bool) -> Comparison {
+/// `callers` holds the trees of `old` and `new`, or is `None` where a reference in one of
+/// them cannot be followed: a shared schema then has no new property.
+pub(crate) fn compare_in_context(
+    old: &Value,
+    new: &Value,
+    shared: bool,
+    callers: Option<&Callers>,
+) -> Comparison {
     let mut out = Comparison::default();
     let peers = (!shared).then(Vec::new);
-    node(old, new, "", shared, peers.as_deref(), &mut out);
+    let callers = callers.filter(|_| shared);
+    node(old, new, "", shared, peers.as_deref(), callers, &mut out);
     out.refused.sort();
     out
 }
 
 /// If a caller constrains the same object as a reference, the target's local
-/// fields are incomplete. Decline the exception throughout that file, including
-/// for pointer targets, and follow its references once even in a cycle.
+/// fields are incomplete. Judge that file, including its pointer targets, with
+/// what its callers say (`Callers`), and follow its references once even in a cycle.
 pub(crate) fn shared_targets(schemas: &BTreeMap<&str, &Value>) -> BTreeSet<String> {
     let mut shared = BTreeSet::new();
     let mut pending = Vec::new();
@@ -89,7 +108,7 @@ pub(crate) fn referenced_files(path: &str, schema: &Value, pending: &mut Vec<Str
 }
 
 /// Resolve a contract-relative path in the input tree (also used for requests).
-fn target_path(path: &str, relative: &str) -> String {
+pub(crate) fn target_path(path: &str, relative: &str) -> String {
     if relative.is_empty() {
         return path.to_owned();
     }
@@ -207,13 +226,14 @@ fn number(v: &Value) -> Option<f64> {
 }
 
 /// `peers` is all else that the old schema says about the same instance, or `None` where a
-/// caller of a shared schema can say more.
+/// caller of a shared schema can say more; `callers` then has what they say.
 fn node(
     old: &Value,
     new: &Value,
     at: &str,
     shared: bool,
     peers: Option<&[&Value]>,
+    callers: Option<&Callers>,
     out: &mut Comparison,
 ) {
     let all: Option<Vec<&Value>> = peers.map(|p| p.iter().copied().chain([old]).collect());
@@ -332,7 +352,15 @@ fn node(
             }),
             Some(now) => {
                 let peers = all.as_deref().and_then(|all| about(all, name));
-                node(was, now, &here, children_shared, peers.as_deref(), out);
+                node(
+                    was,
+                    now,
+                    &here,
+                    children_shared,
+                    peers.as_deref(),
+                    callers,
+                    out,
+                );
             }
         }
     }
@@ -349,13 +377,21 @@ fn node(
         // takes no less. What it adds needs an example by its own name alone.
         if let Some(was) = old.get("additionalProperties") {
             let mut value = Comparison::default();
-            node(was, now, &here, children_shared, inner, &mut value);
+            node(was, now, &here, children_shared, inner, callers, &mut value);
             out.refused.append(&mut value.refused);
         }
         out.added.push(here);
     }
     match (old.get("items"), new.get("items")) {
-        (Some(o), Some(n)) => node(o, n, &join(at, "items"), children_shared, inner, out),
+        (Some(o), Some(n)) => node(
+            o,
+            n,
+            &join(at, "items"),
+            children_shared,
+            inner,
+            callers,
+            out,
+        ),
         (None, Some(_)) => stricter(out, at, "items", "items is new".into()),
         _ => {}
     }
@@ -369,6 +405,7 @@ fn node(
             &join(at, "additionalProperties"),
             children_shared,
             inner,
+            callers,
             out,
         ),
         (None, Some(_)) => stricter(
@@ -394,7 +431,7 @@ fn node(
             }
             for (i, (o, n)) in o.iter().zip(n).enumerate() {
                 let here = join(at, &format!("oneOf[{i}]"));
-                node(o, n, &here, true, all.as_deref(), out);
+                node(o, n, &here, true, all.as_deref(), callers, out);
             }
             // Beside a branch that matches everything, one more match only rules out: the
             // old schema takes all that the new one takes.
@@ -403,9 +440,14 @@ fn node(
                     closed_list(out, at, "oneOf", &format!("oneOf[{i}] is new"));
                 }
             }
-            second_matches([parent, now], [o, n], all.as_deref(), at, out);
+            let known = match callers {
+                Some(callers) => callers.at(parent, now).map(Known::Callers),
+                None => all.map(Known::Here),
+            };
+            second_matches([parent, now], [o, n], known.as_ref(), at, out);
         }
         (None, Some(branches)) => {
+            let said = callers.and_then(|callers| callers.at(parent, now));
             let is_new = |name: &str| {
                 new_props.contains_key(name)
                     && !old_props.contains_key(name)
@@ -415,9 +457,10 @@ fn node(
                         .get("enum")
                         .and_then(Value::as_array)
                         .is_some_and(|values| values.iter().any(|v| v.get(name).is_some()))
+                    && !said.as_ref().is_some_and(|said| said.names(name))
             };
             // `required` does not exclude non-objects.
-            if !shared
+            if (!shared || said.is_some())
                 && !old.contains_key("additionalProperties")
                 && old.get("type").and_then(Value::as_str) == Some("object")
                 && preserves_old_objects(branches, &is_new)
@@ -459,7 +502,7 @@ fn is_object(schema: Option<&Value>) -> bool {
 fn second_matches(
     [parent, now]: [&Value; 2],
     [old_branches, new_branches]: [&[Value]; 2],
-    known: Option<&[&Value]>,
+    known: Option<&Known>,
     at: &str,
     out: &mut Comparison,
 ) {
@@ -490,10 +533,35 @@ fn second_matches(
 /// only `new` declares was open before, so its loss on the way back says nothing.
 fn accepts_more(old: &Value, new: &Value) -> bool {
     let mut back = Comparison::default();
-    node(new, old, "", true, None, &mut back);
+    node(new, old, "", true, None, None, &mut back);
     back.refused
         .iter()
         .any(|c| matches!(c.kind, Kind::Stricter | Kind::RequiredAdded))
+}
+
+/// All that is known of one instance before a property is added to it.
+enum Known<'a> {
+    /// What the schema itself says, where no other file can say more.
+    Here(Vec<&'a Value>),
+    /// In a shared schema, what its callers say too.
+    Callers(Said<'a>),
+}
+
+impl Known<'_> {
+    fn names(&self, name: &str) -> bool {
+        match self {
+            Self::Here(old) => knows(old, name),
+            Self::Callers(said) => said.names(name),
+        }
+    }
+
+    /// What is known of a property, or `None` where that cannot be told.
+    fn property(&self, name: &str) -> Option<Self> {
+        match self {
+            Self::Here(old) => about(old, name).map(Self::Here),
+            Self::Callers(said) => Some(Self::Callers(said.property(name))),
+        }
+    }
 }
 
 /// Whether some schema of `old`, all of which describe one instance, names the property,
@@ -532,14 +600,9 @@ fn about<'a>(old: &[&'a Value], name: &str) -> Option<Vec<&'a Value>> {
 }
 
 /// Whether each value that the branch matches has a declared property that the old schema
-/// did not know. `old` is all that the old schema says about the instance; `was` and `now`
+/// did not know. `old` is all that is known of the instance; `was` and `now`
 /// are the schema that holds the branch, before and after.
-fn needs_new_field(
-    branch: &Value,
-    old: &[&Value],
-    was: Option<&Value>,
-    now: Option<&Value>,
-) -> bool {
+fn needs_new_field(branch: &Value, old: &Known, was: Option<&Value>, now: Option<&Value>) -> bool {
     let Some(map) = branch.as_object() else {
         return false;
     };
@@ -555,7 +618,7 @@ fn needs_new_field(
     }
     let mut required = str_list(map, "required");
     if required.iter().any(|name| {
-        !knows(old, name) && (child(now, name).is_some() || child(Some(branch), name).is_some())
+        !old.names(name) && (child(now, name).is_some() || child(Some(branch), name).is_some())
     }) {
         return true;
     }
@@ -566,7 +629,7 @@ fn needs_new_field(
     );
     required.iter().any(|name| {
         child(Some(branch), name).is_some_and(|inner| {
-            about(old, name)
+            old.property(name)
                 .is_some_and(|old| needs_new_field(inner, &old, child(was, name), child(now, name)))
         })
     })
@@ -763,6 +826,255 @@ fn find_open_lists(schema: &Value, at: &str, found: &mut Vec<OpenList>) {
     let branches = map.get("oneOf").and_then(Value::as_array);
     for (i, branch) in branches.into_iter().flatten().enumerate() {
         find_open_lists(branch, &join(at, &format!("oneOf[{i}]")), found);
+    }
+}
+
+const LEVEL_TAG: &str = "Level:";
+const LEVEL_MSG: &str =
+    "top description Level: must read `Level: the task's.` or `Level: the model's.`";
+
+/// The two state levels a contract may declare (`design/v3/3-contracts.md`, point 6;
+/// `contracts/README.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Task,
+    Model,
+}
+
+/// What a schema's top-level `description` declares about its state level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateLevel {
+    Absent,
+    Valid(Level),
+    Invalid(&'static str),
+}
+
+/// Reads the `Level:` declaration in a schema's top-level `description`, if present.
+pub fn state_level(schema: &Value) -> StateLevel {
+    let Some(text) = schema.get("description").and_then(Value::as_str) else {
+        return StateLevel::Absent;
+    };
+    let mut found = Vec::new();
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(LEVEL_TAG) {
+        let next = offset + pos + LEVEL_TAG.len();
+        found.push(&text[next..]);
+        offset = next;
+    }
+    let &[rest] = found.as_slice() else {
+        return if found.is_empty() {
+            StateLevel::Absent
+        } else {
+            StateLevel::Invalid("top description declares Level: more than once")
+        };
+    };
+    let (level, tail) = if let Some(tail) = rest.strip_prefix(" the task's") {
+        (Level::Task, tail)
+    } else if let Some(tail) = rest.strip_prefix(" the model's") {
+        (Level::Model, tail)
+    } else {
+        return StateLevel::Invalid(LEVEL_MSG);
+    };
+    if valid_level_tail(tail) {
+        StateLevel::Valid(level)
+    } else {
+        StateLevel::Invalid(LEVEL_MSG)
+    }
+}
+
+fn valid_level_tail(tail: &str) -> bool {
+    if valid_level_separator(tail) {
+        return true;
+    }
+    tail.strip_prefix(" (").is_some_and(valid_parenthetical)
+}
+
+fn valid_level_separator(tail: &str) -> bool {
+    if tail.is_empty() {
+        return true;
+    }
+    if let Some(after) = tail.strip_prefix('.') {
+        return after.is_empty() || after.starts_with(char::is_whitespace);
+    }
+    if let Some(after) = tail.strip_prefix([',', ';']) {
+        return after.starts_with(char::is_whitespace) && !after.trim().is_empty();
+    }
+    false
+}
+
+fn valid_parenthetical(inner: &str) -> bool {
+    let mut depth = 1usize;
+    let mut end = None;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = end else {
+        return false;
+    };
+    if inner[..close].trim().is_empty() {
+        return false;
+    }
+    valid_level_separator(&inner[close + 1..])
+}
+
+fn is_doc_state_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "task" | "worker" | "seat" | "handoff" | "bundle" | "pr" | "timeline" | "blocked"
+    )
+}
+
+fn is_state_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "task" | "worker" | "workers" | "seat" | "seat_parts" | "binding" | "bindings"
+    ) || matches!(name, "session" | "session_id" | "handoff")
+}
+
+/// Whether a newly added contract schema holds state of a task or of a worker and must
+/// declare `Level: the task's.` or `Level: the model's.` in its top `description`.
+/// `schemas` holds the head schemas (and resolved aliases) so `$ref` targets are followed.
+pub fn requires_level(path: &str, schema: &Value, schemas: &BTreeMap<&str, &Value>) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let bare = file.strip_suffix(".schema.json").unwrap_or(file);
+    let exempt = ["override.", "doc.rules."];
+    if exempt.iter().any(|p| bare.starts_with(p)) {
+        return false;
+    }
+    if bare.starts_with("handoff.") || bare.starts_with("cmd.tree.") {
+        return true;
+    }
+    if let Some(rest) = bare.strip_prefix("doc.") {
+        let parts: Vec<&str> = rest.split('.').collect();
+        if parts.len() >= 3 && is_doc_state_kind(parts[1]) {
+            return true;
+        }
+    }
+    let lookup = StateLookup {
+        root_path: path,
+        root: schema,
+        schemas,
+    };
+    let mut visited = BTreeSet::from([(path.to_owned(), String::new())]);
+    lookup.carries_state(path, schema, &mut visited)
+}
+
+fn is_state_ref(name: &str) -> bool {
+    let prefixes = ["handoff.", "binding.", "seat-parts."];
+    prefixes.iter().any(|p| name.starts_with(p))
+}
+
+fn pointer_selects_state_prop(pointer: &str) -> bool {
+    let mut segments = pointer.strip_prefix('/').unwrap_or(pointer).split('/');
+    let mut selected = None;
+    while let Some(seg) = segments.next() {
+        if seg == "properties" {
+            selected = segments.next();
+        } else {
+            selected = None;
+        }
+    }
+    selected.is_some_and(|prop| {
+        let decoded = prop.replace("~1", "/").replace("~0", "~");
+        is_state_prop(&decoded)
+    })
+}
+
+fn has_state_key(map: &Map<String, Value>) -> bool {
+    let props = map.get("properties").and_then(Value::as_object);
+    let req = str_list(map, "required");
+    if props.is_some_and(|p| p.keys().any(|k| is_state_prop(k))) {
+        return true;
+    }
+    if req.iter().any(|k| is_state_prop(k)) {
+        return true;
+    }
+    req.contains(&"repo") && (req.contains(&"issue") || req.contains(&"pr"))
+}
+
+struct StateLookup<'a> {
+    root_path: &'a str,
+    root: &'a Value,
+    schemas: &'a BTreeMap<&'a str, &'a Value>,
+}
+
+impl StateLookup<'_> {
+    fn carries_state(
+        &self,
+        path: &str,
+        node: &Value,
+        visited: &mut BTreeSet<(String, String)>,
+    ) -> bool {
+        let Some(map) = node.as_object() else {
+            return false;
+        };
+        if let Some(reference) = map.get("$ref").and_then(Value::as_str)
+            && self.ref_carries_state(path, reference, visited)
+        {
+            return true;
+        }
+        if has_state_key(map) {
+            return true;
+        }
+        if let Some(props) = map.get("properties").and_then(Value::as_object)
+            && props.values().any(|c| self.carries_state(path, c, visited))
+        {
+            return true;
+        }
+        for word in ["items", "additionalProperties"] {
+            if let Some(child) = map.get(word)
+                && self.carries_state(path, child, visited)
+            {
+                return true;
+            }
+        }
+        let branches = map.get("oneOf").and_then(Value::as_array);
+        branches.is_some_and(|list| list.iter().any(|b| self.carries_state(path, b, visited)))
+    }
+
+    fn ref_carries_state(
+        &self,
+        path: &str,
+        reference: &str,
+        visited: &mut BTreeSet<(String, String)>,
+    ) -> bool {
+        let (file, pointer) = reference.split_once('#').unwrap_or((reference, ""));
+        let resolved = target_path(path, file);
+        let name = resolved.rsplit('/').next().unwrap_or(&resolved);
+        if name == "envelope.v1.schema.json" {
+            return false;
+        }
+        if !visited.insert((resolved.clone(), pointer.to_owned())) {
+            return false;
+        }
+        if pointer.is_empty() && is_state_ref(name) {
+            return true;
+        }
+        let target = match self.schemas.get(resolved.as_str()).copied() {
+            Some(target) => target,
+            None if resolved == self.root_path => self.root,
+            None => return !pointer.is_empty() && pointer_selects_state_prop(pointer),
+        };
+        if pointer.is_empty() {
+            if state_level(target) != StateLevel::Absent {
+                return true;
+            }
+            return self.carries_state(&resolved, target, visited);
+        }
+        let Some(sub) = target.pointer(pointer) else {
+            return false;
+        };
+        pointer_selects_state_prop(pointer) || self.carries_state(&resolved, sub, visited)
     }
 }
 
@@ -1025,10 +1337,34 @@ mod tests {
             kinds(old.clone(), new.clone()),
             [(Kind::Stricter, "properties.target.oneOf".to_owned())]
         );
+        let naming = new.clone();
         for schema in [&mut old, &mut new] {
             schema["properties"]["caller"] = json!({"$ref": "#/properties/target"});
         }
-        assert!(kinds(old, new).is_empty());
+        assert!(kinds(old.clone(), new).is_empty());
+        // The caller names it first in this change: only then is the target shared.
+        assert_eq!(
+            kinds(old, naming),
+            [(Kind::Stricter, "properties.target.oneOf".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_schema_that_refers_to_itself_is_judged_with_what_stands_there() {
+        let next =
+            |beside: Value| props(json!({"a": {}, "next": {"$ref": "#", "properties": beside}}));
+        let grown = |beside: Value| {
+            let mut new = next(beside);
+            new["properties"]["b"] = json!({});
+            new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+            new
+        };
+        let refused = [(Kind::Stricter, "oneOf".to_owned())];
+        let (bare, naming) = (json!({"a": {}}), json!({"a": {}, "b": {}}));
+        assert!(kinds(next(bare.clone()), grown(bare.clone())).is_empty());
+        assert_eq!(kinds(next(naming.clone()), grown(naming.clone())), refused);
+        // One that starts to name it in the same change.
+        assert_eq!(kinds(next(bare), grown(naming)), refused);
     }
 
     #[test]
@@ -1391,7 +1727,7 @@ mod tests {
         // A caller of a shared target can know it too.
         let request = |schema: &Value| schema["properties"]["request"].clone();
         for (shared, n) in [(false, 0), (true, 1)] {
-            let found = compare_in_context(&request(&old), &request(&new), shared);
+            let found = compare_in_context(&request(&old), &request(&new), shared, None);
             assert_eq!(twice(found).len(), n, "{shared}");
         }
     }
@@ -1465,5 +1801,187 @@ mod tests {
             &map,
             "properties.m.oneOf[0].additionalProperties.properties.x"
         ));
+    }
+
+    #[test]
+    fn state_level_parses_valid_and_rejects_malformed_declarations() {
+        for absent in [json!({}), json!({"description": "A plain contract."})] {
+            assert_eq!(state_level(&absent), StateLevel::Absent, "{absent}");
+        }
+        for task in [
+            "Level: the task's.",
+            "doc.state.task: row. Level: the task's.",
+            "doc.state.task: row. Level: the task's",
+            "doc.forge.risk: row. Level: the task's.\n\nWriting.",
+            "evt.tester.run: row. Level: the task's, where it names a task.",
+            "doc.bridge.seat: row. Level: the task's (page 2, the two levels of state).",
+            "doc.bridge.seat: row. Level: the task's (note (nested)); more.",
+        ] {
+            let schema = json!({"description": task});
+            assert_eq!(
+                state_level(&schema),
+                StateLevel::Valid(Level::Task),
+                "{task}"
+            );
+        }
+        for model in [
+            "Level: the model's.",
+            "doc.bridge.bundle: row. Level: the model's, for `session`; task by ref.",
+            "cmd.seat.run: row. Level: the model's (the session it continues).",
+        ] {
+            let schema = json!({"description": model});
+            assert_eq!(
+                state_level(&schema),
+                StateLevel::Valid(Level::Model),
+                "{model}"
+            );
+        }
+        for bad in [
+            "Level: task.",
+            "Level: model.",
+            "Level: the fleet's.",
+            "Level: ",
+            "Level:the task's.",
+            "Level: the task's or the model's.",
+            "Level: the task's,",
+            "Level: the task's. Level: the model's.",
+            "Row. (Level: unknown.)",
+            "Level: the task's. (Level: unknown.)",
+            "Mentions `Level:` in prose.",
+            "Level: the model's (",
+            "Level: the model's ()",
+            "Level: the model's (   )",
+            "Level: the model's (unclosed",
+            "Level: the model's (note)extra",
+            "Level: the model's (session),",
+            "Level: the model's (session).extra",
+            "Level: the model's (session) extra",
+        ] {
+            let schema = json!({"description": bad});
+            assert!(
+                matches!(state_level(&schema), StateLevel::Invalid(_)),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn requires_level_identifies_task_and_worker_state_contracts() {
+        let task_doc = json!({"description": "Task row. Level: the task's."});
+        let seat_run = json!({
+            "description": "Run turn. Level: the model's.",
+            "properties": {"result": {"properties": {"session_id": {"type": "string"}}}}
+        });
+        let seat_parts = json!({"properties": {"name": {"type": "string"}}});
+        let usage_cost = json!({
+            "description": "Cost. Level: the task's.",
+            "properties": {
+                "workers": {
+                    "items": {
+                        "properties": {
+                            "worker": {"properties": {"kind": {"const": "worker"}}}
+                        }
+                    }
+                }
+            }
+        });
+        let envelope = json!({"properties": {"seat": {"type": "string"}}});
+        let schemas = BTreeMap::from([
+            ("contracts/state/doc.state.task.v3.schema.json", &task_doc),
+            ("contracts/seat/cmd.seat.run.v1.schema.json", &seat_run),
+            ("contracts/bridge/seat-parts.v1.schema.json", &seat_parts),
+            ("contracts/usage/evt.usage.cost.v1.schema.json", &usage_cost),
+            ("contracts/common/envelope.v1.schema.json", &envelope),
+        ]);
+        for (path, schema) in [
+            ("contracts/roles/handoff.v2.schema.json", json!({})),
+            (
+                "contracts/roles/file.roles.checkpoint.v1.schema.json",
+                json!({"$ref": "./handoff.v1.schema.json"}),
+            ),
+            ("contracts/tree/cmd.tree.prune.v1.schema.json", json!({})),
+            (
+                "contracts/seat/cmd.seat.export.v2.schema.json",
+                json!({"properties": {"request": {"properties": {"binding": {}}}}}),
+            ),
+            (
+                "contracts/seat/cmd.seat.resume.v1.schema.json",
+                json!({"$ref": "./cmd.seat.run.v1.schema.json"}),
+            ),
+            (
+                "contracts/seat/cmd.seat.resume.v1.schema.json",
+                json!({"$ref": "./cmd.seat.run.v1.schema.json#/properties/result/properties/session_id"}),
+            ),
+            (
+                "contracts/seat/cmd.seat.run.v2.schema.json",
+                json!({"oneOf": [{"$ref": "../bridge/seat-parts.v1.schema.json"}]}),
+            ),
+            (
+                "contracts/demo/doc.demo.task.v1.schema.json",
+                json!({"type": "object"}),
+            ),
+            (
+                "contracts/state/doc.state.snapshot.v1.schema.json",
+                json!({"$ref": "./doc.state.task.v3.schema.json"}),
+            ),
+            (
+                "contracts/bridge/doc.bridge.checkpoint.v1.schema.json",
+                json!({"properties": {"record": {"$ref": "../roles/handoff.v1.schema.json"}}}),
+            ),
+            (
+                "contracts/bridge/doc.bridge.checkpoint.v1.schema.json",
+                json!({"oneOf": [{"properties": {"session": {"type": "string"}}}]}),
+            ),
+            (
+                "contracts/demo/doc.demo.note.v1.schema.json",
+                json!({"properties": {"seat": {"type": "string"}}}),
+            ),
+            (
+                "contracts/demo/doc.demo.state.v1.schema.json",
+                json!({"required": ["repo", "issue"]}),
+            ),
+            (
+                "contracts/usage/evt.usage.snapshot.v1.schema.json",
+                json!({"required": ["cost", "task", "workers"], "properties": {"task": {}}}),
+            ),
+        ] {
+            assert!(requires_level(path, &schema, &schemas), "{path}");
+        }
+        for (path, schema) in [
+            (
+                "contracts/demo/evt.demo.done.v1.schema.json",
+                json!({"properties": {"id": {"type": "string"}}}),
+            ),
+            (
+                "contracts/demo/evt.demo.control.v1.schema.json",
+                json!({"properties": {"control": {"$ref": "../bridge/seat-parts.v1.schema.json#/properties/name"}}}),
+            ),
+            (
+                "contracts/demo/evt.demo.kind.v1.schema.json",
+                json!({"properties": {"label": {"$ref": "../usage/evt.usage.cost.v1.schema.json#/properties/workers/items/properties/worker/properties/kind"}}}),
+            ),
+            (
+                "contracts/demo/doc.demo.host.v1.schema.json",
+                json!({"required": ["host"], "properties": {"host": {"type": "string"}}}),
+            ),
+            (
+                "contracts/rules/doc.rules.v3.schema.json",
+                json!({"properties": {"seat": {"type": "object"}}}),
+            ),
+            (
+                "contracts/seat/cmd.seat.describe.v2.schema.json",
+                json!({"properties": {"args": {"type": "array"}, "exit": {"type": "integer"}}}),
+            ),
+            (
+                "contracts/demo/doc.demo.release.v1.schema.json",
+                json!({"required": ["repo"], "properties": {"repo": {}, "issue": {}}}),
+            ),
+            (
+                "contracts/demo/evt.demo.wrapped.v1.schema.json",
+                json!({"properties": {"env": {"$ref": "../common/envelope.v1.schema.json"}}}),
+            ),
+        ] {
+            assert!(!requires_level(path, &schema, &schemas), "{path}");
+        }
     }
 }

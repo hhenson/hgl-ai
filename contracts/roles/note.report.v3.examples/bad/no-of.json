@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "note-0140-7c1e",
+    "kind": "note.report",
+    "v": 3,
+    "time": "20261218T172005Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "evt-0034-7c1e"
+    },
+    "to_parts": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "ask": "evt-0034-7c1e",
+    "run": "20261218-170500-9c2e41",
+    "text": "No debugger starts: the role `debug` has no entry in the mix. Go on without it.\n"
+  }
+}

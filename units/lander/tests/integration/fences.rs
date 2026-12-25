@@ -799,3 +799,222 @@ async fn returning_to_the_same_head_requires_new_originals_but_allows_restatemen
 
 #[path = "fences/repository.rs"]
 mod repository;
+
+/// Whether an ask was saved is known without the lease, once the document has
+/// moved past the revision that the save was sent at.
+#[tokio::test]
+async fn a_save_is_read_without_the_lease() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, _) = dispatch_inputs(&r, &hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    let sent = journal.revision();
+    // The save can still arrive.
+    let saved = Journal::saved(h.as_ref(), "demo", sent, &msg).await?;
+    assert!(matches!(saved, Saved::Unknown));
+    let mut later = msg.clone();
+    later.env.id = "land-later".into();
+    later.place.seq += 1;
+    let mut last = later.clone();
+    last.env.id = "land-last".into();
+    last.place.seq += 1;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let saved = Journal::saved(h.as_ref(), "demo", sent, &msg).await?;
+    assert!(matches!(saved, Saved::Taken(q, by) if by == msg.env.id && q.accepted(&msg)));
+    let saved = Journal::saved(h.as_ref(), "demo", sent, &later).await?;
+    assert!(matches!(saved, Saved::No));
+    // It is also known once it has left the dispatch document.
+    for next in [&later, &last] {
+        let a = journal.queue().asks()[0].clone();
+        let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+        journal.withdraw(&item).await?;
+        journal.enqueue(next, Time::UNIX_EPOCH).await?;
+    }
+    let saved = Journal::saved(h.as_ref(), "demo", sent, &msg).await?;
+    assert!(matches!(saved, Saved::Taken(q, by) if by == msg.env.id && !q.accepted(&msg)));
+    Ok(())
+}
+
+/// The kit can run a way again after a later one, also in another run.
+#[tokio::test]
+async fn an_earlier_drop_keeps_its_answer_after_a_later_one() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, _) = dispatch_inputs(&r, &hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    let mut later = msg.clone();
+    later.env.id = "land-later".into();
+    later.place.seq += 1;
+    let evt = h.stream_state("evt.>").await?;
+    let mut drops = Vec::new();
+    for (by, ask) in [("drop-1", &msg), ("drop-2", &later)] {
+        journal.enqueue(ask, Time::UNIX_EPOCH).await?;
+        let a = journal.queue().asks()[0].clone();
+        let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+        let dropped = journal.drop_ask(by, &item, &evt, &|| Ok(())).await?;
+        assert_eq!(dropped, Some((a, Withdrawal::Removed)));
+        drops.push((by, item, dropped));
+    }
+    journal.release().await?;
+    let mut next = Journal::acquire(h, "demo", "next", TTL).await?;
+    for (by, item, dropped) in drops {
+        assert_eq!(
+            next.drop_ask(by, &item, &evt, &|| Ok(())).await?,
+            dropped,
+            "{by}"
+        );
+    }
+    Ok(())
+}
+
+/// Push the head of this ask for an override, which needs no evidence.
+async fn push_over(
+    journal: &mut Journal,
+    r: &Rig,
+    a: &hgl_ai_lander::queue::LandAsk,
+) -> Result<()> {
+    let ask = hgl_ai_lander::queue::LandAsk {
+        request: "merge-1".into(),
+        under_way: true,
+        ..a.clone()
+    };
+    let over = hgl_ai_lander::journal::Over {
+        by: "operator".into(),
+        reason: "no reviewer".into(),
+        unmet: Vec::new(),
+        units: Vec::new(),
+    };
+    let visit = visit_of(&r.visit, 34);
+    let answered = (r.receiver.as_str(), visit.as_str());
+    let (staged, mark) = (r.staged.clone(), r.mark.clone());
+    journal
+        .dispatch_over(&r.remote, ask, staged, mark, answered, over, &|| Ok(()))
+        .await
+}
+
+/// hgl-ai#5255: a holder writes the document of a fence before its save confirms the lease.
+/// That write is held up while the next holder lands the pull request, which ends the fence.
+#[tokio::test]
+async fn a_late_write_of_a_former_holder_brings_back_no_fence() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, _) = dispatch_inputs(&r, &hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut first = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    first.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let a = first.queue().asks()[0].clone();
+    let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+    let evt = h.stream_state("evt.>").await?;
+    let dropped = first.drop_ask("drop-1", &item, &evt, &|| Ok(())).await?;
+    assert!(dropped.is_some());
+    let key = format!("doc.lander.fence.demo.{}.{}.{}", a.pr, a.task(), a.head);
+    let held = hub.gate(&format!("create:{key}"));
+    let mut later = msg.clone();
+    later.env.id = "land-later".into();
+    later.place.seq += 1;
+    let (late, next) = tokio::join!(first.enqueue(&later, Time::UNIX_EPOCH), async {
+        held.reached().await;
+        clock.advance(TTL);
+        let mut next = Journal::acquire(h.clone(), "demo", "next", TTL).await?;
+        push_over(&mut next, &r, &a).await?;
+        next.finish(&r.remote).await?;
+        held.open();
+        Ok::<_, anyhow::Error>(next)
+    });
+    let next = next?;
+    assert!(late.is_err());
+    assert_eq!(h.doc_get(&key).await?.unwrap().value["ended"], true);
+    let after = next.dropped_at(a.pr, a.task(), &a.head, evt.created);
+    assert_eq!(after.await?, None);
+    Ok(())
+}
+
+/// hgl-ai#5255: a holder stops after it stated the landing, while it reads the fences. The next
+/// one finishes, takes a new ask for the head, and an operator drops that.
+#[tokio::test]
+async fn a_late_finish_of_a_former_holder_ends_no_later_drop() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, _) = dispatch_inputs(&r, &hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut first = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    first.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let a = first.queue().asks()[0].clone();
+    let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+    let evt = h.stream_state("evt.>").await?;
+    let dropped = first.drop_ask("drop-1", &item, &evt, &|| Ok(())).await?;
+    assert!(dropped.is_some());
+    push_over(&mut first, &r, &a).await?;
+    // It is read before the other one.
+    let other = "0".repeat(40);
+    let earlier = format!("doc.lander.fence.demo.{}.1.{other}", a.pr);
+    let fence = json!({"pr":a.pr,"task":1,"head":other,"after":1});
+    h.doc_create(&earlier, fence).await?;
+    let held = hub.gate(&format!("get:{earlier}"));
+    let (late, next) = tokio::join!(first.finish(&r.remote), async {
+        held.reached().await;
+        clock.advance(TTL);
+        let mut next = Journal::acquire(h.clone(), "demo", "next", TTL).await?;
+        next.finish(&r.remote).await?;
+        let mut again = msg.clone();
+        again.env.id = "land-again".into();
+        again.place.seq += 1;
+        next.enqueue(&again, Time::UNIX_EPOCH).await?;
+        let b = next.queue().asks()[0].clone();
+        let item = json!({"repo":b.repo,"pr":b.pr,"head":b.head,"id":b.request,"at":b.revision});
+        let evt = h.stream_state("evt.>").await?;
+        let dropped = next.drop_ask("drop-2", &item, &evt, &|| Ok(())).await?;
+        assert!(dropped.is_some());
+        // The next save moves the fence to its document.
+        let mut more = again.clone();
+        more.env.id = "land-more".into();
+        more.place.seq += 1;
+        next.enqueue(&more, Time::UNIX_EPOCH).await?;
+        held.open();
+        Ok::<_, anyhow::Error>((next, evt))
+    });
+    let (next, evt) = next?;
+    assert!(late.is_err());
+    let after = next.dropped_at(a.pr, a.task(), &a.head, evt.created);
+    assert_eq!(after.await?, Some(evt.last));
+    Ok(())
+}
+
+/// hgl-ai#5255: EVT has not moved between the drop that a landing ended and the next drop.
+#[tokio::test]
+async fn a_drop_after_a_landing_holds_though_evt_stands_still() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (mut msg, _, _) = dispatch_inputs(&r, &hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    let evt = h.stream_state("evt.>").await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let a = journal.queue().asks()[0].clone();
+    let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+    let dropped = journal.drop_ask("drop-1", &item, &evt, &|| Ok(())).await?;
+    assert!(dropped.is_some());
+    push_over(&mut journal, &r, &a).await?;
+    journal.finish(&r.remote).await?;
+    let ended = journal.dropped_at(a.pr, a.task(), &a.head, evt.created);
+    assert_eq!(ended.await?, None);
+
+    msg.env.id = "land-again".into();
+    msg.place.seq += 1;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let b = journal.queue().asks()[0].clone();
+    let item = json!({"repo":b.repo,"pr":b.pr,"head":b.head,"id":b.request,"at":b.revision});
+    let dropped = journal.drop_ask("drop-2", &item, &evt, &|| Ok(())).await?;
+    assert!(dropped.is_some());
+    // The next save moves the fence to its document.
+    msg.env.id = "land-more".into();
+    msg.place.seq += 1;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let key = format!("doc.lander.fence.demo.{}.{}.{}", a.pr, a.task(), a.head);
+    assert_eq!(h.doc_get(&key).await?.unwrap().value.get("ended"), None);
+    let after = journal.dropped_at(a.pr, a.task(), &a.head, evt.created);
+    assert_eq!(after.await?, Some(evt.last));
+    Ok(())
+}

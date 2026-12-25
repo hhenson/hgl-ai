@@ -89,8 +89,21 @@ impl Completion {
             return 0;
         }
         let saved = self.summary.artifacts.iter();
+        // Each standalone suite of the log is a report. Cases of a log that ends
+        // inside a suite are still one.
         let inline = self.parsed.tests.iter().any(|t| t.source.is_none());
-        saved.filter(|p| p.ends_with(".xml")).count() + usize::from(inline)
+        let inline = (self.parsed.inline_suites as usize).max(usize::from(inline));
+        saved.filter(|p| p.ends_with(".xml")).count() + inline
+    }
+
+    /// The pass that a selected step gets for an attempt that gave no test: it
+    /// shows nothing, so one that is judged not a pass takes it back.
+    fn made_up_pass(&self, step: &Step, selected: bool) -> bool {
+        selected
+            && uses_xml(step)
+            && self.summary.status == StepStatus::Pass
+            && self.parsed.tests.is_empty()
+            && self.parsed.unnamed == (1, 0, 0)
     }
 
     fn take_first_attempt(&mut self) -> Box<FailedAttempt> {
@@ -150,6 +163,22 @@ impl Completion {
             Some("retry refused: tracked inputs changed or could not be verified".into());
     }
 
+    /// The step's file is not the joined output that the ranges refer to. Name no log,
+    /// so that no reader takes other bytes for them.
+    fn log_lost(&mut self) {
+        self.summary.log = None;
+        self.summary.log_bytes = 0;
+        for t in self.parsed.tests.iter_mut().filter(|t| t.source.is_none()) {
+            (t.start, t.end) = (0, 0);
+        }
+        let found = self.parsed.errors.iter_mut();
+        for f in found.chain(&mut self.parsed.warnings) {
+            if f.source.is_none() {
+                (f.start, f.end) = (0, 0);
+            }
+        }
+    }
+
     /// Add `why` there is no result of a retry to this result of the first attempt.
     fn no_retry(&mut self, why: &str) {
         let reason = &mut self.summary.reason;
@@ -181,27 +210,6 @@ impl StepContext<'_> {
                 .map(|why| format!("needs {need}: {why}")),
             _ => None,
         })
-    }
-
-    /// Every step `step` is declared to build on, directly or through another.
-    fn prerequisites(&self, step: &Step) -> Vec<String> {
-        let direct = |step: &Step| {
-            step.needs().into_iter().filter_map(|need| match need {
-                Need::Step(name) => Some(name),
-                _ => None,
-            })
-        };
-        let mut wanted: std::collections::BTreeSet<_> = direct(step).collect();
-        let mut after = Vec::new();
-        // A recipe puts each prerequisite before the steps that need it.
-        for earlier in self.recipe.steps.iter().rev() {
-            if wanted.contains(&earlier.name) {
-                wanted.extend(direct(earlier));
-                after.push(earlier.name.clone());
-            }
-        }
-        after.reverse();
-        after
     }
 
     /// Set up one attempt. Its paths take the place of the shared ones.
@@ -241,10 +249,11 @@ impl StepContext<'_> {
         attempt: &Attempt,
         cancel: &Cancel,
     ) -> std::io::Result<ArtifactVersions> {
-        let mut seen = ArtifactVersions::new();
+        let mut seen = ArtifactVersions::default();
         if !step.artifacts.is_empty() {
             let copies = tempfile::tempdir_in(&self.opts.log_dir)?;
             let target = crate::exec::ArtifactTarget {
+                before: true,
                 dir: copies.path(),
                 seen: &mut seen,
                 limit: self.opts.artifact_limit,
@@ -256,10 +265,19 @@ impl StepContext<'_> {
         Ok(seen)
     }
 
-    pub fn prepare(&self, index: usize, step: &Step) -> Result<StepSpec, HostError> {
+    /// `after` names the steps of this run whose changes the step builds on.
+    pub fn prepare(
+        &self,
+        index: usize,
+        step: &Step,
+        after: Vec<String>,
+    ) -> Result<StepSpec, HostError> {
         let exec = self.exec;
         let scratch = crate::exec::step_tmp(&self.scratch_root, index);
-        let paths = [("TMPDIR".to_owned(), scratch.clone())];
+        let paths = [
+            ("TMPDIR".to_owned(), scratch.clone()),
+            ("HOME".to_owned(), crate::exec::step_home(&scratch)),
+        ];
         let reserved = |key: &str| paths.iter().any(|(k, _)| key.eq_ignore_ascii_case(k));
         let mut env = self.build_env.clone();
         env.retain(|(key, _)| !reserved(key));
@@ -325,7 +343,7 @@ impl StepContext<'_> {
                 .is_some_and(|a| a.host.allows_slices),
             track_profile: false,
             scratch: Some(scratch),
-            after: self.prerequisites(step),
+            after,
             name: step.name.clone(),
             script,
             cwd: step.cwd.clone(),
@@ -333,7 +351,9 @@ impl StepContext<'_> {
             mem_bytes: step.memcap_bytes(),
             time: step.time_limit(),
             address_limit: step.address_limit.unwrap_or(true),
+            pooled: self.opts.admission.is_some(),
             sockets: step.sockets,
+            terminal: step.terminal,
             sdks,
             macos_debug: step.macos_debug.unwrap_or(false),
         })
@@ -390,15 +410,18 @@ impl StepContext<'_> {
         retrying: impl FnOnce(),
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
-        let mut versions = ArtifactVersions::new();
+        let mut versions = ArtifactVersions::default();
         let ready = self.attempt(spec, cancel).and_then(|at| {
-            // Repetitions are compared by their reports, so the first one
-            // leaves out what a prerequisite wrote, as the later ones do.
-            if self.opts.times > 1 {
+            // A report that a prerequisite wrote judges no attempt, not even the first.
+            if self.opts.times > 1 || uses_xml(step) {
                 versions = self.inherited(step, &at, cancel).map_err(|e| StepRun {
                     error: Some(format!("could not list the reports before a run: {e}")),
                     ..Default::default()
                 })?;
+                // Other files that a single run was given are still its artifacts.
+                if self.opts.times == 1 {
+                    versions.hand_on_others();
+                }
             }
             Ok(at)
         });
@@ -420,10 +443,20 @@ impl StepContext<'_> {
         // failures visible even when a later repetition passes.
         if self.opts.times > 1 {
             let logs = self.log(step);
-            let reports = first.xml_reports(step);
+            // The most reports that any repetition wrote. A repetition that passed with
+            // fewer is not a pass (hgl-ai#3184), whichever order they came in.
+            let mut most = first.xml_reports(step);
+            let selected = self.opts.only.is_some();
+            // Each passing repetition: its reports, and whether its pass was made up.
+            let mut passed = Vec::new();
+            if first.summary.status == StepStatus::Pass {
+                passed.push((most, first.made_up_pass(step, selected)));
+            }
             // The row keeps the first failure. Whether to go on is a matter of
             // the latest repetition: one that is inconclusive ends the loop.
             let mut last = first.summary.status;
+            // Whether the step's file can hold a later repetition's output alone.
+            let mut rewritten = false;
             let mut repeat = || -> std::io::Result<()> {
                 let mut joined = tempfile::NamedTempFile::new_in(&self.opts.log_dir)?;
                 for n in 1..=self.opts.times {
@@ -439,11 +472,13 @@ impl StepContext<'_> {
                                 versions = self.inherited(step, &at, cancel)?;
                                 at.spec.log_budget =
                                     spec.log_budget.saturating_sub(first.summary.log_bytes);
+                                rewritten = true;
                                 let run = self.exec.run_step(&at.ws, &at.spec, &logs, cancel);
                                 (at, run)
                             }
                             // Nothing ran, so the log is not this repetition's.
                             Err(run) => {
+                                rewritten = true;
                                 std::fs::write(&logs, [])?;
                                 (Attempt::shared(self.ws, spec), *run)
                             }
@@ -454,14 +489,20 @@ impl StepContext<'_> {
                         attempt.artifacts = vec![];
                         let mut next =
                             self.finish(step, &at, attempt, cancel, &mut versions, run, n);
-                        // Less evidence than the first repetition gave is not
-                        // a pass: this one did not write a report.
-                        if next.summary.status == StepStatus::Pass
-                            && next.xml_reports(step) < reports
-                        {
-                            next.summary.status = StepStatus::NotRun;
-                            next.summary.reason = Some(INCOMPLETE_XML.into());
+                        // Less evidence than an earlier repetition gave is not
+                        // a pass: this one did not write a report. It adds no pass.
+                        let wrote = next.xml_reports(step);
+                        let made_up = next.made_up_pass(step, selected);
+                        if next.summary.status == StepStatus::Pass {
+                            if wrote < most {
+                                next.summary.status = StepStatus::NotRun;
+                                next.summary.reason = Some(INCOMPLETE_XML.into());
+                                next.parsed.unnamed.0 -= u64::from(made_up);
+                            } else {
+                                passed.push((wrote, made_up));
+                            }
                         }
+                        most = most.max(wrote);
                         let offset = first.summary.log_bytes;
                         for test in &mut next.parsed.tests {
                             if test.source.is_none() {
@@ -505,15 +546,32 @@ impl StepContext<'_> {
                     }
                     std::io::copy(&mut std::fs::File::open(&logs)?, &mut joined)?;
                 }
+                // A repetition that passed before one that wrote more was not a pass either.
+                let mut lacking = false;
+                for &(wrote, made_up) in &passed {
+                    if wrote < most {
+                        lacking = true;
+                        first.parsed.unnamed.0 =
+                            first.parsed.unnamed.0.saturating_sub(made_up.into());
+                    }
+                }
+                if lacking && first.summary.status == StepStatus::Pass {
+                    first.summary.status = StepStatus::NotRun;
+                    first.summary.reason = Some(INCOMPLETE_XML.into());
+                }
                 joined.persist(&logs)?;
                 Ok(())
             };
             // Only a pass needs the joined log. Any other outcome has its reason.
-            if let Err(e) = repeat()
-                && first.summary.status == StepStatus::Pass
-            {
-                first.summary.status = StepStatus::NotRun;
-                first.summary.reason = Some(format!("saving repeated test output: {e}"));
+            if let Err(e) = repeat() {
+                tracing::warn!(step = %step.name, %e, "repeated test output not saved");
+                if rewritten {
+                    first.log_lost();
+                }
+                if first.summary.status == StepStatus::Pass {
+                    first.summary.status = StepStatus::NotRun;
+                    first.summary.reason = Some(format!("saving repeated test output: {e}"));
+                }
             }
             return first;
         }
@@ -733,6 +791,7 @@ impl StepContext<'_> {
                 dest.push(attempt.to_string());
             }
             let target = crate::exec::ArtifactTarget {
+                before: false,
                 dir: &dest,
                 seen: versions,
                 limit: self.opts.artifact_limit,
@@ -793,6 +852,14 @@ impl StepContext<'_> {
             st.status = StepStatus::NotRun;
             st.reason = Some("incomplete test output for verdict".into());
         }
+        if st.status == StepStatus::Fail
+            && *own
+            && !r.absent
+            && let Some(why) = exec.no_room(&bytes)
+        {
+            st.status = StepStatus::NotRun;
+            st.reason = Some(why);
+        }
         if self.opts.only.is_some() && parsed.tests.is_empty() && parsed.unnamed == (0, 0, 0) {
             match st.status {
                 StepStatus::Pass => parsed.unnamed.0 = 1,
@@ -811,6 +878,9 @@ impl StepContext<'_> {
 
 #[cfg(all(test, feature = "integration"))]
 mod repeats;
+
+#[cfg(all(test, feature = "integration"))]
+mod inherited;
 
 fn read_report(path: &std::path::Path, expected: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -903,6 +973,19 @@ fn packed_completion(
     times: u32,
     budget: u64,
 ) -> Completion {
+    packed_selected(root, recipe, script, times, budget, None)
+}
+
+/// [`packed_completion`] of a run that selects steps, as `only` names them.
+#[cfg(all(test, feature = "integration"))]
+fn packed_selected(
+    root: PathBuf,
+    recipe: &Recipe,
+    script: &str,
+    times: u32,
+    budget: u64,
+    only: Option<Vec<String>>,
+) -> Completion {
     use crate::exec::{launch::Launcher, local::Local};
     use std::os::unix::fs::PermissionsExt;
     let step = &recipe.steps[0];
@@ -929,12 +1012,15 @@ fn packed_completion(
         launcher,
         input_root: root.clone(),
         inputs: Default::default(),
+        place: None,
         sdk: Default::default(),
+        rustup_home: None,
         states: Default::default(),
     };
     let opts = Options {
         release: true,
         times,
+        only,
         log_dir: root,
         ..Default::default()
     };
@@ -952,7 +1038,7 @@ fn packed_completion(
         build_env: vec![("MARK".into(), mark)],
         scratch_root: exec.prepare_step_dirs(&ws, &[0]).unwrap(),
     };
-    let mut spec = ctx.prepare(0, step).unwrap();
+    let mut spec = ctx.prepare(0, step, vec![]).unwrap();
 
     spec.log_budget = budget;
     let mut initial = StepSummary::new("suite", StepStatus::Running);
@@ -1556,10 +1642,13 @@ set -eu
 pass='<testsuite name="s"><testcase classname="c" name="x"/></testsuite>'
 if ! mkdir "$MARK" 2>/dev/null; then
   {retry}
+else
+  echo "<!--first-->$pass" >a.xml
+  echo '<!--first--><testsuite name="s"><testcase classname="c" name="x"><failure/></testcase></testsuite>' >b.xml
 fi
 "#
             );
-            // Both attempts find these reports in their workspace.
+            // Both attempts find these reports in their workspace. The first writes its own.
             let root = dir.path().canonicalize().unwrap();
             std::fs::create_dir(root.join("pack")).unwrap();
             for (name, body) in [
@@ -1576,7 +1665,7 @@ fi
             }
             let got = packed_suite(root, &recipe, &script, 1, PIPED_LOG_BYTES);
             assert_eq!(got.exit, Some(0), "{got:?}");
-            assert!(got.first_attempt.is_some());
+            assert_eq!(got.first_attempt.as_ref().unwrap().artifacts.len(), 2);
             assert_eq!(got.artifacts.len(), fresh, "{retry}: {got:?}");
             assert_eq!(got.status, StepStatus::NotRun, "{retry}: {got:?}");
             assert!(!got.flaky);
@@ -1897,7 +1986,9 @@ esac
         launcher,
         input_root: root.clone(),
         inputs: Default::default(),
+        place: None,
         sdk: Default::default(),
+        rustup_home: None,
         states: Default::default(),
     };
     let opts = Options {

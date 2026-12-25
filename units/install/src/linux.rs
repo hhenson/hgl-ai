@@ -220,6 +220,9 @@ impl crate::plan::Manager for Host<'_> {
                 self.busy.borrow_mut().insert(role.to_owned());
             }
         }
+        let home = &self.profile.home;
+        let apart = crate::components::busy_beside(&crate::sys::RealSystem, home)?;
+        self.busy.borrow_mut().extend(apart);
         let conf = paths.root.join("nats.conf");
         // Even a process that has not bound its sockets yet must not be duplicated.
         for entry in fs::read_dir("/proc")? {
@@ -413,11 +416,14 @@ mod tests {
             monitor: 18003,
             memory_mib: 128,
             file_mib: 256,
+            stream_consumers: crate::stream_consumers(),
             reload_seconds: 30,
             reply_age_seconds: None,
             reload_check_ms: 100,
             other_hosts: vec![],
             remove_hosts: vec![],
+            deploy_agents: vec![],
+            remove_deploy_agents: vec![],
         }
     }
 
@@ -501,6 +507,27 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
         p = profile();
         p.home = "/srv/../elsewhere".into();
         assert!(p.validate().is_err());
+    }
+
+    /// hgl-ai#2777
+    #[test]
+    fn a_profile_names_the_deploy_agents_of_other_hosts_alone() {
+        let with = |agents: &[&str], ended: &[&str]| {
+            let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+            let mut p = profile();
+            p.other_hosts = list(&["two", "three"]);
+            p.deploy_agents = list(agents);
+            p.remove_deploy_agents = list(ended);
+            p.validate().is_ok()
+        };
+        let own = profile().host;
+        assert!(with(&[], &[]) && with(&["two"], &[]) && with(&["two"], &["three", "gone"]));
+        for agents in [&[&*own][..], &["four"], &["two", "two"], &["../two"]] {
+            assert!(!with(agents, &[]), "{agents:?}");
+        }
+        for ended in [&["two"][..], &["three", "three"], &["../three"]] {
+            assert!(!with(&["two"], ended), "{ended:?}");
+        }
     }
 
     /// hgl-ai#3940

@@ -23,7 +23,7 @@ impl Drop for Watching {
 fn start(ctx: &Ctx) -> Watching {
     let hub = ctx.hub.clone();
     Watching(tokio::spawn(async move {
-        match watch_accounts(hub, Live::default()).await {}
+        match watch_accounts(hub, Live::default(), Default::default()).await {}
     }))
 }
 
@@ -254,6 +254,32 @@ async fn a_turn_that_ran_out_closes_its_account() {
     p.clock.advance(seconds(5));
     let next = written(&p, 2).await;
     assert_eq!(next["accounts"]["claude-a"]["cause"], "spent", "{next}");
+}
+
+/// The figures stay good, and another host's login of the name does not count.
+#[tokio::test]
+async fn a_login_that_is_signed_out_closes_its_account_until_the_sign_in() {
+    let (mut p, unit, ctx, _) = open().await;
+    let _watching = start(&ctx);
+    written(&p, 1).await;
+    for (seq, host, name) in [(10, "host-z", "claude-b"), (11, "host-a", "claude-a")] {
+        let out = read_login(seq, host, name, false);
+        assert_eq!(dispatch().handle(&ctx, &out).await, Handled::Done);
+    }
+    p.clock.advance(seconds(5));
+    let doc = written(&p, 2).await;
+    let account = &doc["accounts"]["claude-a"];
+    assert_eq!(account["open"], false, "{doc}");
+    assert_eq!(account["cause"], "signed-out", "{doc}");
+    assert_eq!(account.get("until"), None);
+    assert_eq!(doc["accounts"]["claude-b"]["open"], true, "{doc}");
+
+    let back = read_login(12, "host-a", "claude-a", true);
+    assert_eq!(dispatch().handle(&ctx, &back).await, Handled::Done);
+    p.clock.advance(seconds(5));
+    let doc = written(&p, 3).await;
+    assert_eq!(doc["accounts"]["claude-a"]["open"], true, "{doc}");
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]

@@ -17,6 +17,8 @@ pub struct Builder {
     pub step_growth_percent: Option<u32>,
     pub step_growth_largest_percent: Option<u32>,
     pub step_peak_margin_percent: Option<u32>,
+    pub step_peak_margin_mib: Option<u32>,
+    pub step_unmeasured_gib: Option<u32>,
     pub step_peak_runs: Option<u32>,
     pub step_peaks_kept: Option<u32>,
     pub step_min_jobs: Option<u32>,
@@ -25,8 +27,9 @@ pub struct Builder {
     pub step_cpu_sample_ms: Option<u32>,
     pub step_cpu_burst_ms: Option<u32>,
     pub step_poll_ms: Option<u32>,
-    pub step_reprobe_heartbeats: Option<u32>,
     pub step_artifacts_mib: Option<u32>,
+    pub step_wait_report_gib: Option<u32>,
+    pub step_wait_report_cores: Option<u32>,
 }
 pub fn expand(s: &str) -> std::io::Result<PathBuf> {
     match s.strip_prefix("~/") {

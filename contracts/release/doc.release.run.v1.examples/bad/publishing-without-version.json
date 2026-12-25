@@ -1,0 +1,20 @@
+{
+  "repo": "hgraph",
+  "id": "tick-release-prepare-1766500000000000000-g3-12",
+  "state": "publishing",
+  "started_at": "20261224T050000Z",
+  "commit": "89abcdef0123456789abcdef0123456789abcdef",
+  "steps": [
+    {
+      "name": "tag",
+      "state": "done",
+      "at": "20261224T060000Z",
+      "found": true
+    },
+    {
+      "name": "workflow",
+      "state": "open",
+      "at": "20261224T060000Z"
+    }
+  ]
+}

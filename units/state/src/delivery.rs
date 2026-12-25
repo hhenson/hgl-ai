@@ -1,7 +1,9 @@
 //! Bridge notices record the seat holding a note. Only non-coordinator
 //! notes can move. A drop or a particular turn ends the delivery.
 use super::*;
+use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Delivery {
     pub(super) origin: Recipient,
     seat: String,

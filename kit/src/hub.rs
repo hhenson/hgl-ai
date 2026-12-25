@@ -26,11 +26,14 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, compact};
 
 pub mod cred;
+mod held;
 pub mod memory;
 pub mod nats;
+pub(crate) mod predecessor;
 pub mod relay;
 pub(crate) mod returns;
 mod seat;
+pub use held::{Held, HeldDocs};
 pub use seat::{EnvelopeSeat, Seat, SeatKind, key_token, read_key_token};
 
 /// The streams of `contracts/common/hub.toml`.
@@ -394,9 +397,12 @@ pub fn is_id(s: &str) -> bool {
     })
 }
 
+/// The characters of the longest hub identity.
+pub(crate) const MAX_SENDER: usize = 63;
+
 /// A hub identity: `^[a-z0-9][a-z0-9._-]{0,62}$`.
 pub fn is_sender(s: &str) -> bool {
-    token(s, 63, |c, first| {
+    token(s, MAX_SENDER, |c, first| {
         c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && "._-".contains(c))
     })
 }
@@ -1065,8 +1071,17 @@ pub trait Hub: Send + Sync {
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt>;
 
     /// Answer a request on its envelope's `reply`, with the kind [`reply_kind`]; `body`
-    /// is `contracts/common/reply.v1`.
+    /// is `contracts/common/reply.v1`. It replaces the reply that the subject holds. Only
+    /// the kit's own refusal as late (`way::is_late`) leaves that one: the hub decides it
+    /// in the one step that stores a reply, so that a wrapper of a hub has nothing to do.
     async fn answer(&self, request: &Message, body: Value) -> Result<()>;
+
+    /// [`Self::answer`], which itself leaves the reply that is there where the body is the
+    /// kit's refusal as late. The kit does not call this: it is here for the wrappers of a
+    /// hub that pass it on. `true` says that the hub took the answer, not that it is stored.
+    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
+        self.answer(request, body).await.map(|()| true)
+    }
 
     /// Consume the events and notes that match `filters` (`evt.builder.>`, `note.w1`),
     /// from the start of their streams, under the durable name `durable`: what was
@@ -1089,7 +1104,10 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("note inboxes are unsupported".into()))
     }
 
-    /// The event or note with the id `id`.
+    /// The event or note with the id `id`; `None`: there is none. An identity that writes
+    /// notes and reads none is refused where no event has the id, published or not: it may
+    /// be of a note that it sent. A unit that looks up what it may not have sent yet needs
+    /// the read of the notes, by its `unit.toml` or a row of its `hub.toml`.
     async fn fetch(&self, id: &str) -> Result<Option<Message>>;
 
     /// The event or note stored at `place`. A copy published again under an earlier
@@ -1171,9 +1189,19 @@ pub trait Hub: Send + Sync {
     /// (`doc.state.task.`): the current value of each, then each write and deletion after
     /// it, one made later too. All in the order of the writes. One reader on the hub,
     /// however many documents there are. A document that was already gone at the start can
-    /// be given as deleted.
+    /// be given as deleted. Where the hub loses the reader, revisions that it still keeps
+    /// can come before a document's current one, in their order.
     async fn doc_watch_all(&self, _prefix: &str) -> Result<Revisions> {
         Err(HubError::Invalid("watching a prefix is unsupported".into()))
+    }
+
+    /// Hold a copy of every document under `prefix`, whole tokens and a last dot as in
+    /// [`Self::doc_watch_all`]. [`Held::newest`] gives it with everything that the hub held
+    /// when it was asked, and reads only what was written since the call before. Nothing is
+    /// read until the first, which reads them all, as does one that cannot show that it goes
+    /// on in the same bucket.
+    async fn doc_hold(&self, _prefix: &str) -> Result<Held> {
+        Err(HubError::Invalid("holding a prefix is unsupported".into()))
     }
 
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order

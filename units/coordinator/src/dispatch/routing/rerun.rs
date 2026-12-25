@@ -3,10 +3,14 @@
 //! the tester for the same work again, as `unrun` sets the waits and the
 //! tries, and then tells the controller once, as `report` does.
 //!
+//! A Ready that the builder refuses for the change itself goes back to its
+//! implementor (#4507, unbuilt.rs).
+//!
 //! What to do is saved in the task's row with the event. The request's ID
 //! comes from the build or the run that it repeats, so that a stop between
 //! two steps, or the same event again, starts nothing twice.
 use super::report::{Decides, Halted};
+use super::unbuilt::{Back, Refused};
 use super::*;
 use crate::{
     again::{self, Later, RUN},
@@ -41,11 +45,22 @@ enum Next {
     Due(Time),
     /// It runs again, by our request or by another's.
     Runs,
-    /// The controller has it.
+    /// The controller has it, or the implementor its refusal.
     Told,
 }
 
 impl Rerun {
+    /// It as a Ready build that the builder refused.
+    fn refused(&self) -> Refused<'_> {
+        Refused {
+            worker: &self.worker,
+            build: &self.id,
+            trigger: self.trigger,
+            head: self.head.as_deref(),
+            reason: &self.reason,
+        }
+    }
+
     fn what(&self) -> &'static str {
         if self.test { "test run" } else { "build" }
     }
@@ -115,7 +130,7 @@ enum Wait {
     Hidden,
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep a worker's work that was not run. The caller saves the row.
     pub(in crate::dispatch) async fn not_run(
         &self,
@@ -134,7 +149,7 @@ impl Dispatch {
             if r.id == work.id || r.trigger >= trigger {
                 return Ok(());
             }
-            // After the last word to the controller, only a hand began it.
+            // After the last word on it, only a hand began it.
             if !matches!(r.next, Next::Told) {
                 // It can end again before its late start was seen.
                 done = r.tries();
@@ -145,6 +160,7 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let limits = Limits::new(&rules, &tuning);
         let due = limits.due(hub.clock().now(), done);
+        let refused_change = work.refused_change();
         let mut rerun = Rerun {
             worker: work.worker,
             test: work.test,
@@ -157,7 +173,24 @@ impl Dispatch {
             next: Next::Told,
             ask: work.ask,
         };
-        let why = if work.cause.as_deref() == Some("invalid-request") {
+        let invalid = work.cause.as_deref() == Some("invalid-request");
+        let mut in_a_row = None;
+        if refused_change {
+            let back = self.ready_back(hub, row, &rerun.refused()).await?;
+            match back {
+                Back::Kept => {
+                    row.reruns.push(rerun);
+                    return Ok(());
+                }
+                Back::Unbound => (),
+                Back::Again(times) => in_a_row = Some(times),
+            }
+        }
+        let why = if let Some(times) = in_a_row {
+            Err(format!(
+                "since the builder refused the change of its Ready, {times} times in a row"
+            ))
+        } else if invalid {
             // The same request would be refused again.
             Err("since its request is invalid".to_owned())
         } else if rerun.ask.is_none() {
@@ -198,15 +231,29 @@ impl Dispatch {
             }
             return Ok(());
         }
-        if self.landing.followed(&task.repo) {
-            // Kept in the row until the repository is served.
+        if self.landing.followed(&task.repo) || j.row.held {
+            // Kept in the row until the repository is served, or the owner has
+            // answered.
             return again::set(&RUN, hub, &task, trigger, None).await;
         }
         for i in 0..j.row.reruns.len() {
-            if let Some(later) = Box::pin(self.rerun(hub, j, rev, i)).await?
+            if let Some(later) = Box::pin(self.rerun(hub, j, rev, i, trigger)).await?
                 && next.is_none_or(|n| later.at() < n.at())
             {
                 next = Some(later);
+            }
+            if j.row.held {
+                return again::set(&RUN, hub, &task, trigger, None).await;
+            }
+        }
+        // The request of a turn that ended busy waits here too (failed.rs).
+        // One time for both: a pause that is not over by it has to be listed.
+        let now = hub.clock().now();
+        self.end_review_pause(hub, j, rev, now).await?;
+        for pause in j.row.pauses(now) {
+            crate::wake::not_run(hub, &task, pause.at, pause.why).await?;
+            if next.is_none_or(|n| pause.due < n.at()) {
+                next = Some(Later::NotRun(pause.due));
             }
         }
         again::set(&RUN, hub, &task, trigger, next).await
@@ -219,6 +266,7 @@ impl Dispatch {
         j: &mut Journal,
         rev: &mut Revision,
         i: usize,
+        trigger: u64,
     ) -> Result<Option<Later>> {
         let r = &j.row.reruns[i];
         let Next::Due(at) = r.next else {
@@ -243,8 +291,22 @@ impl Dispatch {
                 return Ok(None);
             }
         }
+        // The figure can have dropped since the wait began. A request that went
+        // out is still settled under its own ID.
+        let r = &j.row.reruns[i];
+        if !r.sent && r.done >= Limits::new(&rules(hub).await?, &tuning).tries {
+            let why = format!(
+                "no try is left after it was asked for again {} times",
+                r.done
+            );
+            tell(hub, j, rev, i, &why, &tuning).await?;
+            return Ok(None);
+        }
         if let Some(at) = again::quiet(&RUN, hub).await? {
             return Ok(Some(Later::Held(at)));
+        }
+        if self.held_now(hub, j, rev, trigger).await? {
+            return Ok(None);
         }
         // Saved first: the builder or the tester can take it after our wait.
         if !j.row.reruns[i].sent {
@@ -258,9 +320,12 @@ impl Dispatch {
         let id = request.id.clone();
         let answer = tokio::select! {
             biased;
-            answer = hub.request(request, sent + valid) => Some(answer?),
+            answer = hub.request(request, sent + valid) => Some(answer),
             () = clock.until(sent + wait) => None,
         };
+        // As after `Reading::ask`: anything can have changed during the wait.
+        self.reading.end();
+        let answer = answer.transpose()?;
         let Some(Answer::Reply(answer)) = answer else {
             return Ok(Some(Later::Unanswered(due())));
         };
@@ -275,20 +340,37 @@ impl Dispatch {
                 return Ok(Some(Later::Record(due())));
             }
             State::Refused => {
-                let to = control(&rules(hub).await?, "controller");
-                let r = &mut j.row.reruns[i];
                 let reason = reply.reason.unwrap_or_default();
                 let reason = single_line(&reason, tuning.lander_text_bytes);
-                let why = format!("the {} refused to run it again ({reason})", r.unit());
-                let report = r.give_up(&why, to, &tuning);
-                if hub.fetch(&report.id()).await?.is_none() {
-                    j.row.reports.push(report);
-                }
+                let why = format!(
+                    "the {} refused to run it again ({reason})",
+                    j.row.reruns[i].unit()
+                );
+                tell(hub, j, rev, i, &why, &tuning).await?;
+                return Ok(None);
             }
         }
         *rev = j.save(hub, Some(*rev)).await?;
         Ok(None)
     }
+}
+
+/// Give this work up, and keep the controller's report of it in the row.
+async fn tell(
+    hub: &dyn Hub,
+    j: &mut Journal,
+    rev: &mut Revision,
+    i: usize,
+    why: &str,
+    tuning: &Tuning,
+) -> Result<()> {
+    let to = control(&rules(hub).await?, "controller");
+    let report = j.row.reruns[i].give_up(why, to, tuning);
+    if hub.fetch(&report.id()).await?.is_none() {
+        j.row.reports.push(report);
+    }
+    *rev = j.save(hub, Some(*rev)).await?;
+    Ok(())
 }
 
 impl Rerun {

@@ -4,7 +4,7 @@
 //! goes on. The kit still decides whether a request is taken. A delivery is acknowledged
 //! only once it is answered: after a stop the hub gives it again.
 use super::due::{Due, Job, Trouble};
-use super::{Ingress, risk, write};
+use super::{Ingress, live, risk, write};
 use futures::stream::{FuturesUnordered, StreamExt};
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Delivery, Doc, Draft, EventStep, Hub, HubError, Message, NoteInbox,
@@ -24,6 +24,7 @@ fn at(place: &Place) -> At {
 
 /// What the answer waits for.
 pub(super) enum Waiting {
+    Read(live::Waiting),
     Refresh(risk::Waiting),
     Write(Box<write::Waiting>),
 }
@@ -31,6 +32,7 @@ pub(super) enum Waiting {
 impl Waiting {
     pub async fn reply(self, ingress: &Ingress, hub: &dyn Hub) -> Reply {
         match self {
+            Self::Read(waiting) => waiting.reply(ingress, hub).await,
             Self::Refresh(waiting) => waiting.reply(ingress, hub).await,
             Self::Write(waiting) => waiting.reply(ingress, hub).await,
         }
@@ -294,10 +296,10 @@ impl LaterHub {
 }
 
 pub(super) fn wrapped(ingress: &Arc<Ingress>, d: Delivery) -> Delivery {
+    let later =
+        |kind: &str| [live::REQUEST, write::KIND].contains(&kind) || risk::Kind::of(kind).is_some();
     let place = match &d.message {
-        Ok(msg) if msg.env.kind == write::KIND || risk::Kind::of(&msg.env.kind).is_some() => {
-            at(&msg.place)
-        }
+        Ok(msg) if later(&msg.env.kind) => at(&msg.place),
         _ => return d,
     };
     let given = &ingress.later.given;

@@ -5,6 +5,9 @@
 //! sockets below one directory: `broker` then makes each call that names one. The
 //! `source` profile has no socket of any family, and so no network (hgl-ai#3097).
 //!
+//! Landlock does not restrict changing a file's metadata either. In `source`, `metadata`
+//! makes each change of mode or times, and every other change is refused (hgl-ai#3573).
+//!
 //! Each refusal is an error to the caller, never a signal. Connected stream pairs stay.
 //! A datagram pair does not: either end can still send to any named datagram socket.
 use std::io;
@@ -17,7 +20,7 @@ pub(super) enum Sockets {
     Network,
     /// Those, and named ones below the directory that `broker` serves.
     Asked,
-    /// None, of any family.
+    /// None, of any family, and no change of metadata but those `metadata` makes.
     None,
 }
 
@@ -26,9 +29,11 @@ const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
 const DENIED: u32 = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
 // What a kernel that has io_uring turned off answers. Its users then go on without it.
 const NO_RING: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+const NOT_ALLOWED: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+const NO_IOCTL: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOTTY as u32;
 const NO_CALL: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
 
-// The system calls that make a socket, by the number each call form gives them.
+// The system calls that a filter looks at, by the number each call form gives them.
 struct Calls {
     socket: u32,
     socketpair: u32,
@@ -39,9 +44,36 @@ struct Calls {
     sendto: u32,
     sendmsg: u32,
     sendmmsg: u32,
+    setsockopt: u32,
     // The 32-bit call that takes its arguments from memory, where a filter cannot look.
     socketcall: Option<u32>,
+    ioctl: u32,
+    // Those that change metadata and that the supervisor does not make.
+    metadata: &'static [libc::c_long],
 }
+
+/// The native calls that `metadata` makes for a `source` run.
+const CHANGES: &[libc::c_long] = &[
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_chmod,
+    libc::SYS_fchmod,
+    libc::SYS_fchmodat,
+    super::metadata::FCHMODAT2,
+    libc::SYS_utimensat,
+];
+
+/// What `source` may ask of an open file: about terminals and pipes, and close at exec.
+/// Others change a file's flags or attributes, and each filesystem has its own.
+const IOCTLS: [u32; 8] = [
+    0x5401,      // TCGETS
+    0x802c_542a, // TCGETS2
+    0x540f,      // TIOCGPGRP
+    0x5413,      // TIOCGWINSZ
+    0x541b,      // FIONREAD
+    0x5421,      // FIONBIO
+    0x5450,      // FIONCLEX
+    0x5451,      // FIOCLEX
+];
 
 const NATIVE: Calls = Calls {
     socket: libc::SYS_socket as u32,
@@ -53,7 +85,32 @@ const NATIVE: Calls = Calls {
     sendto: libc::SYS_sendto as u32,
     sendmsg: libc::SYS_sendmsg as u32,
     sendmmsg: libc::SYS_sendmmsg as u32,
+    setsockopt: libc::SYS_setsockopt as u32,
     socketcall: None,
+    ioctl: libc::SYS_ioctl as u32,
+    metadata: &[
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_chown,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_lchown,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_utime,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_utimes,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_futimesat,
+        libc::SYS_fchown,
+        libc::SYS_fchownat,
+        libc::SYS_setxattr,
+        libc::SYS_lsetxattr,
+        libc::SYS_fsetxattr,
+        libc::SYS_removexattr,
+        libc::SYS_lremovexattr,
+        libc::SYS_fremovexattr,
+        463, // setxattrat
+        466, // removexattrat
+        469, // file_setattr
+    ],
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -77,7 +134,17 @@ const COMPAT: Option<(u32, Calls)> = Some((
         sendto: 369,
         sendmsg: 370,
         sendmmsg: 345,
+        setsockopt: 366,
         socketcall: Some(102),
+        ioctl: 54,
+        // Changes of mode and times too: the supervisor makes the native calls only.
+        // chmod, fchmod, fchmodat, fchmodat2; utime, utimes, futimesat, utimensat and its
+        // 64-bit form; lchown, fchown, chown, those three with 32 bits, fchownat; setxattr
+        // and removexattr, each with its l and f forms; and the last three as above.
+        metadata: &[
+            15, 94, 306, 452, 30, 271, 299, 320, 412, 16, 95, 182, 198, 207, 212, 298, 226, 227,
+            228, 235, 236, 237, 463, 466, 469,
+        ],
     },
 ));
 #[cfg(not(target_arch = "x86_64"))]
@@ -111,6 +178,38 @@ const fn arg(n: usize) -> libc::sock_filter {
     load(std::mem::offset_of!(libc::seccomp_data, args) + 8 * n)
 }
 
+/// The option that passes a pidfd of the sender. The number is that of both architectures.
+const SO_PASSPIDFD: libc::c_int = 76;
+
+/// Give `answer` to a call that sets an option for which the kernel names an unnamed
+/// Unix socket itself. Any other call goes on to the next instruction.
+fn passing(setsockopt: u32, answer: u32) -> [libc::sock_filter; 9] {
+    [
+        equal(setsockopt, 8),
+        arg(1),
+        equal(libc::SOL_SOCKET as u32, 5),
+        arg(2),
+        equal(libc::SO_PASSCRED as u32, 1),
+        ret(answer),
+        equal(SO_PASSPIDFD as u32, 1),
+        ret(answer),
+        ret(ALLOW),
+    ]
+}
+
+/// Refuse a listener of the run's own, which could answer in place of the supervisor's.
+/// A call that is not `seccomp` goes on to the next instruction.
+fn no_listener(seccomp: u32) -> [libc::sock_filter; 5] {
+    let flag = libc::SECCOMP_FILTER_FLAG_NEW_LISTENER as u32;
+    [
+        equal(seccomp, 4),
+        arg(1),
+        op(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, flag, 0, 1),
+        ret(DENIED),
+        ret(ALLOW),
+    ]
+}
+
 fn calls(form: &Calls, allow: Sockets) -> Vec<libc::sock_filter> {
     let mut f = vec![load(std::mem::offset_of!(libc::seccomp_data, nr))];
     if cfg!(target_arch = "x86_64") {
@@ -131,7 +230,15 @@ fn calls(form: &Calls, allow: Sockets) -> Vec<libc::sock_filter> {
         for nr in [form.socket, form.socketpair] {
             f.extend([equal(nr, 1), ret(DENIED)]);
         }
-        f.push(ret(ALLOW));
+        for nr in form.metadata {
+            f.extend([equal(*nr as u32, 1), ret(NOT_ALLOWED)]);
+        }
+        f.extend(no_listener(form.seccomp));
+        f.extend([equal(form.ioctl, 2 * IOCTLS.len() as u8 + 2), arg(1)]);
+        for request in IOCTLS {
+            f.extend([equal(request, 1), ret(ALLOW)]);
+        }
+        f.extend([ret(NO_IOCTL), ret(ALLOW)]);
         return f;
     }
     if allow == Sockets::Asked {
@@ -140,16 +247,7 @@ fn calls(form: &Calls, allow: Sockets) -> Vec<libc::sock_filter> {
         for nr in [form.sendmsg, form.sendmmsg] {
             f.extend([equal(nr, 1), ret(DENIED)]);
         }
-        // A listener of the run's own could answer in place of the supervisor's.
-        let flag = libc::SECCOMP_FILTER_FLAG_NEW_LISTENER as u32;
-        let listens = op(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, flag, 0, 1);
-        f.extend([
-            equal(form.seccomp, 4),
-            arg(1),
-            listens,
-            ret(DENIED),
-            ret(ALLOW),
-        ]);
+        f.extend(no_listener(form.seccomp));
         if form.socket == NATIVE.socket {
             f.push(ret(ALLOW));
             return f;
@@ -158,6 +256,7 @@ fn calls(form: &Calls, allow: Sockets) -> Vec<libc::sock_filter> {
         for nr in [form.bind, form.connect, form.sendto] {
             f.extend([equal(nr, 1), ret(DENIED)]);
         }
+        f.extend(passing(form.setsockopt, DENIED));
     }
     f.extend([
         equal(form.socket, 4),
@@ -187,7 +286,8 @@ fn arch() -> io::Result<u32> {
 }
 
 /// The filter, or an error on an architecture it is not written for. With
-/// [`Sockets::Asked`], [`addresses`] must be in force too.
+/// [`Sockets::Asked`], [`addresses`] must be in force too, and with [`Sockets::None`]
+/// [`metadata`].
 pub(super) fn sockets(allow: Sockets) -> io::Result<Vec<libc::sock_filter>> {
     let arch = arch()?;
     let mut f = vec![load(std::mem::offset_of!(libc::seccomp_data, arch))];
@@ -200,20 +300,22 @@ pub(super) fn sockets(allow: Sockets) -> io::Result<Vec<libc::sock_filter>> {
     Ok(f)
 }
 
-/// Hand each native call that takes an address to the supervisor. A send without one goes
-/// on: its socket is connected, and that was checked.
+/// Hand each native call that takes an address to the supervisor, and each that sets an
+/// option of [`passing`]. A send without an address goes on: its socket is connected, and
+/// that was checked.
 pub(super) fn addresses() -> io::Result<Vec<libc::sock_filter>> {
     let ask = ret(libc::SECCOMP_RET_USER_NOTIF);
     let address = std::mem::offset_of!(libc::seccomp_data, args) + 8 * 4;
     let none = op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 1, 0);
-    Ok(vec![
-        load(std::mem::offset_of!(libc::seccomp_data, arch)),
-        equal(arch()?, 11),
+    let mut f = vec![
         load(std::mem::offset_of!(libc::seccomp_data, nr)),
         equal(NATIVE.bind, 1),
         ask,
         equal(NATIVE.connect, 1),
         ask,
+    ];
+    f.extend(passing(NATIVE.setsockopt, libc::SECCOMP_RET_USER_NOTIF));
+    f.extend([
         equal(NATIVE.sendto, 5),
         // Both halves of the pointer.
         load(address),
@@ -221,8 +323,28 @@ pub(super) fn addresses() -> io::Result<Vec<libc::sock_filter>> {
         load(address + 4),
         none,
         ask,
-        ret(ALLOW),
-    ])
+    ]);
+    native(f)
+}
+
+/// Hand each native call that changes a mode or times to the supervisor.
+pub(super) fn metadata() -> io::Result<Vec<libc::sock_filter>> {
+    let mut f = vec![load(std::mem::offset_of!(libc::seccomp_data, nr))];
+    for nr in CHANGES {
+        f.extend([equal(*nr as u32, 1), ret(libc::SECCOMP_RET_USER_NOTIF)]);
+    }
+    native(f)
+}
+
+/// The filter for native calls alone. Any other goes on.
+fn native(body: Vec<libc::sock_filter>) -> io::Result<Vec<libc::sock_filter>> {
+    let mut whole = vec![
+        load(std::mem::offset_of!(libc::seccomp_data, arch)),
+        equal(arch()?, body.len() as u8),
+    ];
+    whole.extend(body);
+    whole.push(ret(ALLOW));
+    Ok(whole)
 }
 
 /// Install the filter on the calling thread, which must already have no_new_privs.

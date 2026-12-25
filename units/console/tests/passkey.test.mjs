@@ -64,8 +64,10 @@ const key = () => localStorage.getItem("hgl_v3_page_key");
 test("a sign-in keeps the page key that its answer gives", async () => {
   const button = element();
   await open({ "passkey-signin": button });
-  answers.push([200, { publicKey: { challenge: "AQI" } }], [200, { redirect: "/", page_key: "k1" }]);
+  answers.push([200, { publicKey: { challenge: "AQI" }, started: "s1" }], [200, { redirect: "/", page_key: "k1" }]);
   await press(button);
+  const { started, credential } = asked.at(-1).body;
+  assert.deepEqual([started, credential.id], ["s1", "AQI"]);
   assert.deepEqual([key(), gone.pop()], ["k1", "/"]);
 });
 

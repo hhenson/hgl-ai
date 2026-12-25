@@ -193,13 +193,15 @@ in its hub identity `<identity>.<host>`. A unit with one identity takes every
 request for its unit, even when the request names a host.
 
 `per_host = true` in a unit's `hub.toml` gives it one identity for each host. The
-bridge has it. The builder and the tester get it in the same way: `builder.<host>` and
-`tester.<host>`, in the accounts `builder` and `tester`, with the rights and the
-request rows that they have now. Until then their `hub.toml` names one identity each.
+bridge, the builder and the tester have it: `builder.<host>` and `tester.<host>`, in
+the accounts `builder` and `tester`, with the same rights and request rows on each host.
 
 - `<host>` is the host's short name: at most 32 lower-case letters, digits and `-`, not
   first a `-`. The hub proves it by the instance's own credential. It is not a vendor's
   account, a worker or a machine's display name.
+- The host of a builder or a tester has at most 24 of them: `summary.v1` caps `host`
+  there, so the result of a longer one is no proof (hgl-ai#4665). **install** refuses a
+  longer name before it makes the identity.
 - A result from such an identity states the same host in its body: `builder.lab1`
   sends `host` `lab1`. A verdict's `builder` names the build's host, which can be another.
 - A reader takes the unit from the identity and never compares `sender` with a bare

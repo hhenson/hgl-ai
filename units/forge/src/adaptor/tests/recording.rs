@@ -30,7 +30,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         receipts: receipts::Receipts::new(ReceiptFigures::default(), None),
         find,
         later: Default::default(),
-        writes: write::Writes::new(WriteFigures::default(), None),
+        writes: write::Writes::new(WriteFigures::default(), crate::http::TIMEOUT_S, None),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
         turns: Default::default(),
@@ -148,6 +148,10 @@ fn demo() -> Scripted {
         let value = match path {
             "pulls/40" => pull(40),
             "pulls/41" => pull(41),
+            // The two that the examples close are closed already.
+            "issues/31" => json!({"number":31,"state":"closed","pull_request":null}),
+            "issues/32" => json!({"number":32,"state":"closed","pull_request":null}),
+            "/user" => json!({"id":7}),
             "/users/Owner" => json!({"id":8,"login":"Owner"}),
             // A Ready that is taken waits for the forge.
             "issues/12" => return Ok(crate::http::Reply::new(503, "")),
@@ -169,11 +173,16 @@ async fn contracts_for_signed_facts_and_read() {
     // Its `after` is of another adaptor's search: `issues` has that one refused.
     let next = "forge/req.forge.find.v1.examples/ok/every-field.json";
     std::fs::remove_file(dir.path().join(next)).unwrap();
+    // Nor has this adaptor's copy an issue: `issues::whole` reads one, in parts too.
+    for name in ["words-every-field", "issue", "issue-next-part"] {
+        let file = format!("forge/req.forge.find.v2.examples/ok/{name}.json");
+        std::fs::remove_file(dir.path().join(file)).unwrap();
+    }
     let copy = dir.path().join("copy");
-    let bound = "bridge/doc.bridge.seat.v2.examples/ok/worker-running.json";
+    let bound = "bridge/doc.bridge.seat.v3.examples/ok/worker-running.json";
     let bound = std::fs::read(dir.path().join(bound)).unwrap();
     let bound = serde_json::from_slice(&bound).unwrap();
-    let docs = Fixtures::new().doc("doc.bridge.seat.v2", "worker.impl.demo.12", bound);
+    let docs = Fixtures::new().doc("doc.bridge.seat.v3", "worker.impl.demo.12", bound);
     let docs = docs.key("doc.rules.v2", "rules");
     let roots = [dir.path().to_owned()];
     let prepare = |p: &mut hgl_ai_kit::testing::player::Player| p.fixtures = docs;
@@ -190,6 +199,7 @@ async fn contracts_for_signed_facts_and_read() {
         service.rows = binding::rows(&["demo", "hgl-ai"]);
         let copied = service.repos.values().cloned().collect();
         service.find = find::Texts::new(copied, Some(copy), FindFigures::default(), None).public();
+        service.repos.insert("owner/hgraph".into(), reads::hgraph());
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::Risk));
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
         Service::new(ROLE, "test", hub.clone())
@@ -400,6 +410,7 @@ async fn edit_hashes_whole_text_before_utf8_cut() {
 
 mod binding;
 mod issues;
+mod reads;
 mod recovery;
 mod risk_document;
 mod words;

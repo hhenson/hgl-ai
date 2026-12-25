@@ -1,6 +1,7 @@
 //! `login` (cmd.seat.login.v1): sign an account's login directory in from afar. Written
 //! new: v2 printed the commands of `login::sign_in` for a person to run in a terminal;
-//! here the adaptor runs `claude auth login` itself, under the login's directory, shows
+//! here the adaptor runs `claude auth login` itself, in a directory apart under the
+//! login's (hgl-ai#4670: a renewal must not replace what it writes), shows
 //! the address it prints as the `code` line, and gives it the code that the person
 //! pastes back (one line of stdin). Claude Code has no device code: `by: device` is not
 //! available.
@@ -16,6 +17,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
+use super::renewal::{Staged, signed_in};
 use super::{Config, VARIABLE, auth};
 use hgl_ai_kit::adaptor::binding::account_ok;
 use hgl_ai_kit::adaptor::{proc, unattended};
@@ -27,7 +29,7 @@ const MAX_LINES: usize = 200;
 const MAX_OUTPUT: u64 = 1 << 20;
 
 static ADDRESS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"https://[^\s<>\x22']+").expect("the address pattern"));
+    LazyLock::new(|| Regex::new(r"https://[^\s<>\x22'\p{Cc}]+").expect("the address pattern"));
 
 /// A refused login, with the contract's code where one says it; a failure of this
 /// host's settings or files has none.
@@ -99,10 +101,12 @@ pub async fn login(
         .logins
         .checked(account)
         .map_err(|e| local(e.to_string()))?;
+    let staged =
+        Staged::new(&dir).map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
     let base = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
-    cmd.env(VARIABLE, &dir)
+    cmd.env(VARIABLE, staged.dir())
         .args(["auth", "login"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -200,13 +204,12 @@ pub async fn login(
         Some(r) => r?,
         None => return Err(failed("timed-out", "the sign-in was not done in time")),
     };
-    if !ok || !auth::present(&dir) {
+    if !ok || !auth::present(staged.dir()) {
         return Err(failed("refused", "the CLI did not sign the login in"));
     }
     // The running workers of the account go on under the new sign-in.
-    if let Err(e) = super::renewal::signed_in(&dir) {
-        tracing::warn!("giving the bindings the new sign-in: {e}");
-    }
+    signed_in(&dir, &staged)
+        .map_err(|e| local(format!("keeping the new sign-in, so sign in again: {e}")))?;
     Ok(json!({"account": account, "signed_in": true, "code": shown}))
 }
 
@@ -232,6 +235,22 @@ mod tests {
             ADDRESS.find(line).unwrap().as_str(),
             "https://claude.ai/oauth/authorize?code=true&state=x"
         );
+    }
+
+    #[test]
+    fn the_address_stops_before_ansi_and_control_characters() {
+        let url = "https://claude.ai/oauth/authorize?code=true&state=x";
+        for line in [
+            format!("Open {url}\x1b[0m\n"),
+            format!("\x1b[36m{url}\x1b[0m"),
+            format!("\x1b]8;;{url}\x07Sign in\x1b]8;;\x07"),
+            format!("\x1b]8;;{url}\x1b\\Sign in\x1b]8;;\x1b\\"),
+            format!("{url}\u{9b}0m"),
+            format!("{url}\x7f"),
+        ] {
+            assert_eq!(ADDRESS.find(&line).unwrap().as_str(), url, "{line:?}");
+        }
+        assert!(ADDRESS.find("https://\x1b[0m").is_none());
     }
 
     #[tokio::test]

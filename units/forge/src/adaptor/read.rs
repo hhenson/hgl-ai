@@ -1,6 +1,6 @@
 //! Current open records at startup and an explicit read of one issue or PR.
 use super::{
-    Delivery, ForgejoForge, Ingress, decisions, find, landings, receipts, record, risk, sync,
+    Delivery, ForgejoForge, Ingress, decisions, find, landings, live, receipts, record, risk, sync,
     sync::Origin, tiers, write,
 };
 use crate::{
@@ -32,7 +32,7 @@ impl Unit for Reader {
         checks.push(self.0.decisions.check());
         checks.push(self.0.writes.check());
         checks.push(self.0.receipts.check());
-        checks.push(self.0.find.check());
+        checks.push(self.0.find.check(ctx.hub.clock().now()));
         checks
     }
 
@@ -56,6 +56,9 @@ impl Unit for Reader {
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
         if msg.env.kind == find::REQUEST {
             return self.0.find.answer(ctx.hub.clock().as_ref(), msg).await;
+        }
+        if msg.env.kind == live::REQUEST {
+            return live::answer(&self.0, ctx.hub.as_ref(), msg).await;
         }
         if msg.env.kind == write::KIND {
             return write::answer(&self.0, ctx.hub.as_ref(), msg).await;
@@ -83,6 +86,8 @@ impl Unit for Reader {
                 "expected read of a configured repository and positive number".into(),
             );
         };
+        // Whatever becomes of this read: the copy reads the item itself.
+        self.0.changed(&repo.repo, number);
         let hub = ctx.hub.as_ref();
         let id = &req.env.id;
         let result = self.0.read(hub, repo, number, Some(id)).await;
@@ -99,13 +104,31 @@ impl Unit for Reader {
                 }
                 done
             }
-            Err(_) => false,
+            Err(status) => {
+                return WayOutcome::Refused(format!(
+                    "could not read {}#{number} on the forge or state it: {}. Repair what the \
+                     health check names and ask again with a new request",
+                    repo.repo,
+                    cause(status)
+                ));
+            }
         };
         if done {
             WayOutcome::Done(Changed::default())
         } else {
             WayOutcome::Refused("could not read or publish the forge record".into())
         }
+    }
+}
+
+/// Why an explicit read did not end, for the operator.
+fn cause(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::LOCKED => "an unskip of it has yet to finish",
+        StatusCode::PAYLOAD_TOO_LARGE => "it is larger than a message of the hub: shorten it there",
+        sync::NO_PUSH => "the activity feed has no push of its branch",
+        StatusCode::BAD_GATEWAY => "the forge gave no usable answer",
+        _ => "its record on the hub is not usable",
     }
 }
 
@@ -191,10 +214,21 @@ impl Ingress {
         key: &str,
         id: &str,
     ) -> std::result::Result<bool, StatusCode> {
+        self.finish_request_in(hub, key, &[key], id).await
+    }
+
+    /// As [`record::completed_in`].
+    pub(super) async fn finish_request_in(
+        &self,
+        hub: &dyn Hub,
+        key: &str,
+        keys: &[&str],
+        id: &str,
+    ) -> std::result::Result<bool, StatusCode> {
         loop {
             let outcome = {
                 let _guard = self.lock(key).await;
-                record::completed(hub, &self.docs, key, id).await
+                record::completed_in(hub, &self.docs, key, keys, id).await
             };
             match outcome {
                 Err(StatusCode::SERVICE_UNAVAILABLE) => backoff(hub).await,
@@ -305,7 +339,7 @@ impl Ingress {
         let mut pulls = None;
         for claim in self.claims.of(repo) {
             let unreadable = || invalid("could not read a forge binding");
-            let mut pr = claim.bound(hub).await.map_err(|_| unreadable())?;
+            let mut prs = claim.bound(hub).await.map_err(|_| unreadable())?;
             if claim.is_lost(hub).await.map_err(|_| unreadable())? {
                 if pulls.is_none() {
                     let path = format!("{}/pulls?state=all", repo.repo_api(&repo.repo)?);
@@ -317,14 +351,13 @@ impl Ingress {
                     }));
                 }
                 let pulls = pulls.as_deref().unwrap_or_default();
-                pr = claim.lost(hub, pulls).await.map_err(|_| unreadable())?;
+                prs.extend(claim.lost(hub, pulls).await.map_err(|_| unreadable())?);
             }
-            if let Some(pr) = pr
-                && !record::closed(hub, &repo.repo, pr)
-                    .await
-                    .map_err(|_| unreadable())?
-            {
-                found.push(pr);
+            for pr in prs {
+                let closed = record::closed(hub, &repo.repo, pr).await;
+                if !closed.map_err(|_| unreadable())? {
+                    found.push(pr);
+                }
             }
         }
         Ok(found)
@@ -759,7 +792,7 @@ impl Delivery {
                 if item["state"] == "closed" {
                     let hub = ingress.hub.as_ref();
                     origin = record::saved_origin(hub, repo, number).await?;
-                    for claim in ingress.claims.tracking(repo, &item) {
+                    for claim in ingress.claims.tracking_closed(repo, &item) {
                         if origin.empty.is_none() {
                             origin.empty = claim.recover(hub, repo, number, &item).await?;
                         }

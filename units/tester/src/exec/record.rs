@@ -2,7 +2,7 @@
 //! each command that can change the executor, written before the command starts and
 //! removed once it has ended and its container is empty.
 //!
-//! A record is two files: `<nonce>.lock`, which the process that started the command
+//! A record is two files (a third, `<nonce>.boot`, is in [`first_seen`]): `<nonce>.lock`, which the process that started the command
 //! holds with `flock` until then, and `<nonce>.json`, the record itself, only ever
 //! replaced whole (written beside it and renamed), so a reader never sees a torn one. A
 //! lock nobody holds is a former holder's: its owner is gone and its command may live
@@ -75,6 +75,9 @@ pub struct Record {
     pub container: Container,
     /// Everything the command may write.
     pub roots: Vec<String>,
+    /// The start of the host that it ran in ([`hgl_ai_kit::way::boot_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
 }
 
 /// The records of one lane.
@@ -105,6 +108,8 @@ pub struct Dead {
     nonce: String,
     /// `None` when it could not be read: its command and roots are unknown.
     pub record: Option<Record>,
+    /// Whether its command ran before the host started again. Then no process is its.
+    past: bool,
 }
 
 /// Bound on a record's size.
@@ -122,11 +127,21 @@ fn profile_tree(dir: &Path, nonce: &str) -> io::Result<crate::procs::macos::Step
     crate::procs::macos::StepTree::new(&file(&dir, nonce, "lock"), &file(&dir, nonce, "json"))
 }
 
-/// Write `record` as `<nonce>.json`, whole: beside it, then renamed into place.
+/// Write `<nonce>.<ext>` whole: beside it, then renamed into place. A failed write is
+/// never renamed. The caller holds the record's lock.
+fn replace(dir: &Path, nonce: &str, ext: &str, bytes: &[u8]) -> io::Result<()> {
+    let part = file(dir, nonce, "part");
+    let done =
+        std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, file(dir, nonce, ext)));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
+}
+
+/// Write `record` as `<nonce>.json`.
 fn publish(dir: &Path, record: &Record) -> io::Result<()> {
-    let part = file(dir, &record.nonce, "part");
-    std::fs::write(&part, serde_json::to_vec(record)?)?;
-    std::fs::rename(&part, file(dir, &record.nonce, "json"))
+    replace(dir, &record.nonce, "json", &serde_json::to_vec(record)?)
 }
 
 impl Records {
@@ -149,7 +164,6 @@ impl Records {
         let lock = FileLock::try_lock(&file(&self.dir, &record.nonce, "lock"))?
             .ok_or_else(|| io::Error::other("a new record is held by another process"))?;
         if let Err(e) = publish(&self.dir, &record) {
-            let _ = std::fs::remove_file(file(&self.dir, &record.nonce, "part"));
             let _ = std::fs::remove_file(file(&self.dir, &record.nonce, "lock"));
             return Err(e);
         }
@@ -172,7 +186,7 @@ impl Records {
         for entry in entries {
             let path = entry?.path();
             let ext = path.extension().and_then(|e| e.to_str());
-            if let (Some("lock" | "json" | "part"), Some(stem)) =
+            if let (Some("lock" | "json" | "part" | "boot"), Some(stem)) =
                 (ext, path.file_stem().and_then(|s| s.to_str()))
                 && crate::container::valid_nonce(stem)
             {
@@ -190,12 +204,23 @@ impl Records {
             let _ = std::fs::remove_file(file(&self.dir, &nonce, "part"));
             let json = file(&self.dir, &nonce, "json");
             if !json.exists() {
-                // Its command never started.
-                std::fs::remove_file(&lock_path)?;
+                // Its command never started, or was proven gone.
+                remove(&self.dir, &nonce, &lock)?;
                 continue;
             }
             let record = read(&json).ok().filter(|r: &Record| r.nonce == nonce);
+            let past = if record.is_none() && blank(&json).unwrap_or(false) {
+                // The file is renamed into place whole. So only a host that went down
+                // leaves one without data. A cap that still lives shows otherwise.
+                !cap_held(&file(&self.dir, &nonce, "cap"))
+            } else {
+                let here = hgl_ai_kit::way::boot_id();
+                let ran = record.as_ref().and_then(|r| r.boot.clone());
+                let ran = ran.or_else(|| first_seen(&self.dir, &nonce, here.clone()));
+                ran.is_some() && here.is_some() && ran != here
+            };
             dead.push(Dead {
+                past,
                 lock,
                 dir: self.dir.clone(),
                 nonce,
@@ -284,6 +309,47 @@ impl Records {
     }
 }
 
+/// The start of the host in which a record that does not say it was first found, from the
+/// file beside it. If that names none it gets this one, `here`: a later start then knows
+/// that the command was from before it.
+fn first_seen(dir: &Path, nonce: &str, here: Option<String>) -> Option<String> {
+    let path = file(dir, nonce, "boot");
+    let seen = std::fs::read_to_string(&path).unwrap_or_default();
+    if !seen.trim().is_empty() {
+        return Some(seen.trim().to_owned());
+    }
+    let here = here?;
+    if let Err(error) = replace(dir, nonce, "boot", here.as_bytes()) {
+        tracing::warn!(%error, record = %path.display(), "cannot note the host's start");
+        return None;
+    }
+    Some(here)
+}
+
+/// Whether the file has no data: it is empty, or all zeros. One longer than a record can
+/// be is not blank.
+fn blank(path: &Path) -> io::Result<bool> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > RECORD_BYTES {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    file.take(RECORD_BYTES).read_to_end(&mut bytes)?;
+    Ok(bytes.iter().all(|b| *b == 0))
+}
+
+/// Whether a cap still holds its result file `path`. No file is not held. One that cannot
+/// be checked counts as held.
+fn cap_held(path: &Path) -> bool {
+    match FileLock::try_lock_existing(path) {
+        Ok(Some(_)) => false,
+        // Held, or there is none.
+        Ok(None) => path.try_exists().unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
 fn read(path: &Path) -> io::Result<Record> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
@@ -301,6 +367,7 @@ fn remove(dir: &Path, nonce: &str, _lock: &FileLock) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     let _ = std::fs::remove_file(file(dir, nonce, "cap"));
+    let _ = std::fs::remove_file(file(dir, nonce, "boot"));
     match std::fs::remove_file(file(dir, nonce, "lock")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -341,6 +408,14 @@ impl Held {
 }
 
 impl Dead {
+    pub(crate) fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    pub(crate) fn past(&self) -> bool {
+        self.past
+    }
+
     #[cfg(target_os = "macos")]
     pub fn profile_tree(&self) -> io::Result<crate::procs::macos::StepTree> {
         profile_tree(&self.dir, &self.nonce)
@@ -366,6 +441,7 @@ mod tests {
                 leader: None,
             },
             roots: vec!["/w/jobs.1".into()],
+            boot: None,
         }
     }
 
@@ -409,6 +485,110 @@ mod tests {
         }
         assert!(records.dead().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(records.dir()).unwrap().count(), 0);
+    }
+
+    /// A reboot of the host is the way past a command that nothing else proves gone.
+    #[test]
+    fn a_record_from_before_the_host_started_again_is_past() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().to_path_buf());
+        let past = || {
+            let dead = records.dead().unwrap();
+            assert_eq!(dead.len(), 1);
+            dead[0].past()
+        };
+        let save = |boot: Option<String>| {
+            let record = Record { boot, ..record(A) };
+            drop(records.create(record).unwrap());
+        };
+        save(hgl_ai_kit::way::boot_id());
+        assert!(!past());
+        save(Some("an earlier start".into()));
+        assert!(past());
+        // One of an older tester does not say it, and one that is torn cannot.
+        save(None);
+        for torn in [false, true] {
+            if torn {
+                std::fs::write(file(dir.path(), A, "json"), b"\"nonce\" torn").unwrap();
+            }
+            let seen = file(dir.path(), A, "boot");
+            assert!(!past() && !past());
+            std::fs::write(&seen, "an earlier start").unwrap();
+            assert!(past());
+            std::fs::remove_file(seen).unwrap();
+        }
+        std::fs::write(file(dir.path(), A, "json"), [0; 9]).unwrap();
+        assert!(past());
+        for dead in records.dead().unwrap() {
+            dead.remove().unwrap();
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// A record without data is from before a restart, unless its cap still lives.
+    #[test]
+    fn a_blank_record_goes_only_if_nobody_holds_its_cap() {
+        use crate::cap::Method;
+        use crate::exec::launch::Launcher;
+
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().to_path_buf(), Method::Rlimit);
+        let json = file(dir.path(), A, "json");
+        let cap = file(dir.path(), A, "cap");
+        for data in [vec![], vec![0u8; 9]] {
+            std::fs::write(&json, &data).unwrap();
+            let held = FileLock::try_lock(&cap).unwrap().unwrap();
+            // Not even a note of an earlier start outweighs a cap that lives.
+            std::fs::write(file(dir.path(), A, "boot"), "an earlier start").unwrap();
+            for _ in 0..2 {
+                let survey = launcher.take_over().unwrap();
+                assert_eq!((survey.proven, survey.kept), (0, vec![A.to_owned()]));
+                assert_eq!(survey.unproven, [None]);
+                assert!(launcher.fenced() && json.exists() && cap.exists());
+            }
+            drop(held);
+            assert_eq!(launcher.take_over().unwrap().proven, 1);
+            assert!(!launcher.fenced());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+            // Without a cap file nothing holds it.
+            std::fs::write(&json, &data).unwrap();
+            assert_eq!(launcher.take_over().unwrap().proven, 1);
+            assert!(!launcher.fenced());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn zeros_longer_than_a_record_are_not_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().to_path_buf());
+        let json = file(dir.path(), A, "json");
+        for (len, past) in [(RECORD_BYTES + 1, false), (RECORD_BYTES, true)] {
+            std::fs::write(&json, vec![0u8; len as usize]).unwrap();
+            let dead = records.dead().unwrap();
+            assert_eq!(dead.len(), 1);
+            assert!(dead[0].record.is_none());
+            assert_eq!(dead[0].past(), past);
+        }
+    }
+
+    /// The host's start is noted whole: a write that fails leaves no note.
+    #[test]
+    fn the_note_of_the_hosts_start_is_renamed_into_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (boot, part) = (file(dir.path(), A, "boot"), file(dir.path(), A, "part"));
+        let here = || Some("this start".to_owned());
+        // The part cannot be written, so nothing takes the note's place.
+        std::fs::create_dir(&part).unwrap();
+        assert_eq!(first_seen(dir.path(), A, here()), None);
+        assert!(!boot.exists());
+        std::fs::remove_dir(&part).unwrap();
+        assert_eq!(first_seen(dir.path(), A, here()), here());
+        assert_eq!(std::fs::read_to_string(&boot).unwrap(), "this start");
+        assert!(!part.exists());
+        let later = Some("a later start".to_owned());
+        assert_eq!(first_seen(dir.path(), A, later), here());
     }
 
     #[test]

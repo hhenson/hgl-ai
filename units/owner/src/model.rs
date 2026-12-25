@@ -7,6 +7,9 @@ use std::str::FromStr;
 
 use hgl_ai_kit::clock::parse_stamp;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::links::Links;
 
 pub const OWNER: &str = "owner";
 pub const OPERATOR: &str = "operator";
@@ -76,6 +79,169 @@ pub enum ChangeKind {
     Deploy,
     Again,
     EndRun,
+}
+
+/// What the deputy proposes, as a row of `powers` in the rules names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Act {
+    Task,
+    Pass,
+    Decision,
+    Priority,
+    Rule,
+    Way,
+    Again,
+    EndRun,
+    Land,
+    Deploy,
+}
+
+impl Act {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Act::Task => "task",
+            Act::Pass => "pass",
+            Act::Decision => "decision",
+            Act::Priority => "priority",
+            Act::Rule => "rule",
+            Act::Way => "way",
+            Act::Again => "again",
+            Act::EndRun => "end_run",
+            Act::Land => "land",
+            Act::Deploy => "deploy",
+        }
+    }
+}
+
+word_enum!(
+    /// `waiting` for the owner's tap; `doing`: recorded and on its way. Every other one is
+    /// an end.
+    ProposalState, "proposal state", {
+    Waiting => "waiting", Doing => "doing", Done => "done", Declined => "declined",
+    Refused => "refused", Replaced => "replaced", Closed => "closed" });
+
+impl ProposalState {
+    pub fn ended(self) -> bool {
+        !matches!(self, ProposalState::Waiting | ProposalState::Doing)
+    }
+}
+
+/// An act that the deputy wants done ([`crate::gate`]). Only its state and what follows
+/// from that change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub id: String,
+    pub at: String,
+    pub act: Act,
+    /// The deputy's words.
+    pub sentence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Value>,
+    /// `pass`: the seat's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// `pass`, `decision`: the owner's message that it rests on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<DecisionRef>,
+    /// The note that started the deputy's turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub state: ProposalState,
+    /// What the unit read itself, for the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shows: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Leave>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Its row in the thread's `changes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    /// `pass`: what became of its note.
+    #[serde(flatten)]
+    pub fate: Fate,
+}
+
+impl Proposal {
+    /// Shorten its texts to `max` bytes each; a request that is still long for its other
+    /// parts becomes one text. Whether something was cut.
+    fn shorten(&mut self, max: usize) -> bool {
+        let mut cut = false;
+        let mut texts = |fields: Option<&mut Value>| {
+            let fields = fields.and_then(Value::as_object_mut);
+            for value in fields.into_iter().flat_map(|m| m.values_mut()) {
+                if let Value::String(text) = value {
+                    cut |= shorten(text, max);
+                }
+            }
+        };
+        texts(self.shows.as_mut());
+        // A value of the rules can be a whole section.
+        let shows = self.shows.as_mut().and_then(Value::as_object_mut);
+        let mut long = false;
+        for value in shows.into_iter().flat_map(|m| m.values_mut()) {
+            if !value.is_string() {
+                let mut text = value.to_string();
+                if text.len() > 4 * max {
+                    shorten(&mut text, max);
+                    *value = Value::String(text);
+                    long = true;
+                }
+            }
+        }
+        let mut body = self.request.as_mut().and_then(|r| r.get_mut("body"));
+        texts(body.as_deref_mut());
+        if let Some(body) = body {
+            let mut text = body.to_string();
+            if text.len() > 4 * max {
+                shorten(&mut text, max);
+                *body = serde_json::json!({ "shortened": text });
+                cut = true;
+            }
+        }
+        cut | long
+    }
+
+    /// `prop-1, 27 Nov 14:05, task done by tap: <sentence> (<reason>)`; a rule with its key,
+    /// `[tasks_in_hand: 6 -> 8]`
+    fn shown(&self) -> String {
+        let by = self.by.map(|by| format!(" by {by}")).unwrap_or_default();
+        let mut s = format!(
+            "{}, {}, {} {}{by}: {}",
+            self.id,
+            short(&self.at),
+            self.act.as_str(),
+            self.state,
+            self.sentence
+        );
+        if let (Act::Rule | Act::Way, Some(shows)) = (self.act, &self.shows) {
+            let [now, then] = ["now", "then"].map(|field| shows[field].to_string());
+            s.push_str(&format!(
+                " [{}: {} -> {}]",
+                shows["key"].as_str().unwrap_or_default(),
+                clipped(&now, LINE_MAX),
+                clipped(&then, LINE_MAX)
+            ));
+        }
+        if let Some(why) = &self.reason {
+            s.push_str(&format!(" ({why})"));
+        }
+        if let Some(fate) = self.fate.line() {
+            s.push_str(&format!(" ({fate})"));
+        }
+        s
+    }
 }
 
 /// One option of a question: a short label and its line.
@@ -209,16 +375,23 @@ pub struct Message {
     /// The owner's, and all of the terminal: where they were said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Via>,
-    /// This one and the three below are kept as they are: nothing here writes them yet
-    /// (hgl-ai#3958).
+    /// A seat's: the records that it rests on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asks_back: bool,
+    /// A seat's: it is for the thread alone, and the owner gets no word of it elsewhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thread_only: bool,
+    /// A seat's: the model that said it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The owner's: the row of the deputy's menu that they asked for with it. Read and kept,
+    /// and not set yet: the contract gets the field first (hgl-ai#5034).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_model: Option<String>,
     /// Pasted text was left out of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_out: bool,
@@ -303,7 +476,7 @@ pub struct Change {
 
 impl Change {
     /// `27 Nov 14:05, by command: <what> (fleet.open_prs.demo, revision 45)`
-    fn shown(&self) -> String {
+    pub fn shown(&self) -> String {
         let mut s = format!("{}, by {}: {}", short(&self.at), self.by, self.what);
         let repo = self.repo.as_deref().unwrap_or_default();
         let number = self.issue.or(self.pr).map(|n| format!("#{n}"));
@@ -408,7 +581,8 @@ pub struct Thread {
     /// The repositories that the thread is about, sorted ([`Thread::find_projects`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub projects: BTreeSet<String>,
-    /// The owner's choice of a model, kept as it is (hgl-ai#3958).
+    /// The owner's choice of a model for the thread, a row of the deputy's menu: the start's,
+    /// or that of the newest message whose choice stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The day whose words of the terminal this conversation holds.
@@ -421,12 +595,16 @@ pub struct Thread {
     /// The changes recorded last; more can be in documents of their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<Change>,
+    /// What the deputy proposed, the oldest first; more that have ended can be in documents
+    /// of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposals: Vec<Proposal>,
     /// The place in the events' stream of the last event folded in.
     pub seq: u64,
     /// Messages left out of this record (the oldest), each in `doc.owner.whole.<id>.`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub older: u64,
-    /// Some text of this record is shortened, or decisions or changes are left out of it;
+    /// Some text of this record is shortened, or decisions, changes or proposals are left out;
     /// documents of their own have them whole.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
@@ -444,13 +622,18 @@ pub struct Limits {
     /// The decisions and the changes a record keeps, of each those written last.
     pub decisions: usize,
     pub changes: usize,
-    /// A message body, the context or the question in a record, at most (bytes).
+    /// The proposals a record keeps, and how many can be open in one thread.
+    pub proposals: usize,
+    /// A message body, a message's links, the context or the question in a record, each at
+    /// most (bytes).
     pub text: usize,
     /// A record's size at most, encoded: well inside the bucket's value limit.
     pub record: usize,
     /// The agent's text an owner note quotes (the question, the option chosen), at most
     /// (bytes): the owner's own words keep the rest of a note's room.
     pub quote: usize,
+    /// The age in seconds that a touch of the passkey can have, for a change of `powers`.
+    pub touch: i64,
 }
 
 /// An option's line, and its consequence, in a record, each at most (bytes).
@@ -459,7 +642,9 @@ const LINE_MAX: usize = 1024;
 /// What a record leaves out, to be kept whole beside it.
 #[derive(Debug, Default, PartialEq)]
 pub struct Left {
-    /// Messages whose text the record shortens, whole.
+    /// The number of the record's first message before any was dropped.
+    pub older: u64,
+    /// Messages whose text or links the record shortens, whole.
     pub cut: Vec<Message>,
     /// Messages that the record no longer holds, as it held them, by their number.
     pub dropped: Vec<(u64, Message)>,
@@ -468,9 +653,12 @@ pub struct Left {
     /// Decisions and changes that the record no longer holds.
     pub decisions: Vec<Decision>,
     pub changes: Vec<Change>,
+    /// Proposals that have ended and that the record no longer holds.
+    pub proposals: Vec<Proposal>,
 }
 
-const SHORTENED: &str = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
+pub(crate) const SHORTENED: &str =
+    "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
 /// The marker of text a note or a log line shortens.
 pub const CLIPPED: &str = " [... shortened; `hgl-ai thread show` reads it whole]";
 
@@ -493,6 +681,64 @@ pub fn shorten_with(s: &mut String, max: usize, marker: &str) -> bool {
     true
 }
 
+/// Whether `short` is `whole`, or what a record has of it.
+fn is_of(short: &str, whole: &str) -> bool {
+    let start = short.strip_suffix(SHORTENED);
+    let cut = |start: &str| whole.len() > short.len() && whole.starts_with(start);
+    short == whole || start.is_some_and(cut)
+}
+
+/// The text of the message of a decision that came in with an import starts so, then `<id>: `.
+pub(crate) const DECISION_LINE: &str = "Decision ";
+
+/// The id of that message.
+pub(crate) fn decision_message(id: &str) -> String {
+    derived("decision-message", id)
+}
+
+impl Decision {
+    /// Whether the message of this `id` is the one by which the decision came.
+    pub(crate) fn came_by(&self, id: &str) -> bool {
+        decision_id(id) == self.id || id == decision_message(&self.id)
+    }
+
+    /// Whether `m`, by whose id it came, has the words of such a message: of the decision, or of the
+    /// answer that it is. A correction changes only the line.
+    pub(crate) fn is_said_in(&self, m: &Message) -> bool {
+        let line = m.body.strip_prefix(DECISION_LINE);
+        let line = line.and_then(|rest| rest.strip_prefix(self.id.as_str()));
+        let answer = self.message == m.id && m.body.starts_with("Answer: ");
+        answer || line.is_some_and(|rest| rest.starts_with(": "))
+    }
+}
+
+/// The least bytes that a record can be set to keep of a text or of a message's links.
+const TEXT_MIN: usize = 1024;
+
+/// Whether `short` is `whole`, or what a record has of it: then the next link had no room.
+fn are_of(short: &[Link], whole: &[Link]) -> bool {
+    let more = whole.strip_prefix(short).and_then(|more| more.first());
+    let no_room = |next: &Link| {
+        let with: Vec<_> = short.iter().chain([next]).collect();
+        serde_json::to_vec(&with).map_or(true, |v| v.len() > TEXT_MIN)
+    };
+    short == whole || more.is_some_and(no_room)
+}
+
+/// The first of `links` that are at most `max` bytes, encoded; whether some went.
+fn fewer(links: &mut Vec<Link>, max: usize) -> bool {
+    // The brackets, less the comma that the last one lacks.
+    let mut size = 1;
+    let fit = links.iter().take_while(|link| {
+        size += serde_json::to_vec(link).map_or(max, |v| v.len()) + 1;
+        size <= max
+    });
+    let fit = fit.count();
+    let cut = fit < links.len();
+    links.truncate(fit);
+    cut
+}
+
 /// `s`, or at most `max` bytes of it marked as shortened.
 pub fn clipped(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
     if s.len() <= max {
@@ -503,12 +749,56 @@ pub fn clipped(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
     c.into()
 }
 
+impl Message {
+    /// Whether this is `whole` as a record has it: by the same one, and with no other words.
+    pub(crate) fn is_of(&self, whole: &Message) -> bool {
+        let by = |m: &Message| {
+            let (id, sender) = (m.id.clone(), m.sender.clone());
+            (id, sender, m.user.clone(), m.at.clone(), m.relayed)
+        };
+        let links = match self.may_link() {
+            true => are_of(&self.links, &whole.links),
+            false => self.links == whole.links,
+        };
+        by(self) == by(whole) && is_of(&self.body, &whole.body) && links
+    }
+
+    /// Whether it can have links: a seat's, or that of a decision which came in with an import. The
+    /// owner's and the operator's words have none.
+    pub(crate) fn may_link(&self) -> bool {
+        let decision = || {
+            let (id, _) = self.body.strip_prefix(DECISION_LINE)?.split_once(": ")?;
+            Some(self.id.as_deref()? == decision_message(id))
+        };
+        // What is said here has its user, or the terminal that it came by. An import gives neither.
+        let imported = self.user.is_none() && self.via.is_none();
+        ![OWNER, OPERATOR].contains(&self.sender.as_str())
+            || imported && decision().unwrap_or_default()
+    }
+}
+
+impl Answer {
+    /// Whether this is `whole` as a record has it: the same choice, and with no other words.
+    pub(crate) fn is_of(&self, whole: &Answer) -> bool {
+        let said = |a: &Answer| {
+            let by = (a.user.clone(), a.at.clone(), a.relayed);
+            (a.choice, a.option.clone(), by)
+        };
+        said(self) == said(whole)
+            && is_of(&self.text, &whole.text)
+            && is_of(&self.note, &whole.note)
+    }
+}
+
 impl Thread {
     /// Keep the record within `limits`: long texts shortened; the newest messages, the
     /// decisions and the changes written last, fewer if they are still too large, and
     /// always the last one of each. Returns what is left out.
     pub fn bound(&mut self, limits: &Limits) -> Left {
-        let mut left = Left::default();
+        let mut left = Left {
+            older: self.older,
+            ..Left::default()
+        };
         let mut cut = false;
         cut |= shorten(&mut self.context, limits.text);
         cut |= shorten(&mut self.question, limits.text);
@@ -527,10 +817,18 @@ impl Thread {
         }
         for m in &mut self.messages {
             let whole = m.clone();
-            if shorten(&mut m.body, limits.text) {
+            if shorten(&mut m.body, limits.text) | fewer(&mut m.links, limits.text) {
                 cut = true;
                 left.cut.push(whole);
             }
+        }
+        for p in &mut self.proposals {
+            cut |= p.shorten(limits.text);
+        }
+        while self.proposals.len() > limits.proposals
+            && let Some(p) = self.oldest_ended()
+        {
+            left.proposals.push(p);
         }
         while self.decisions.len() > limits.decisions.max(1) {
             left.decisions.push(self.decisions.remove(0));
@@ -544,18 +842,59 @@ impl Thread {
             left.dropped.push((self.older, self.messages.remove(0)));
             self.older += 1;
         }
+        let mut texts = limits.text;
         while self.encoded_len() > limits.record {
             if self.changes.len() > 1 {
                 left.changes.push(self.changes.remove(0));
             } else if self.decisions.len() > 1 {
                 left.decisions.push(self.decisions.remove(0));
+            } else if let Some(p) = self.oldest_ended() {
+                left.proposals.push(p);
+            } else if texts > LINE_MAX && !self.proposals.is_empty() {
+                texts = LINE_MAX;
+                for p in &mut self.proposals {
+                    cut |= p.shorten(texts);
+                }
             } else {
                 break;
             }
         }
-        cut |= !left.decisions.is_empty() || !left.changes.is_empty();
+        cut |= !left.decisions.is_empty() || !left.changes.is_empty() || !left.proposals.is_empty();
         self.cut |= cut;
         left
+    }
+
+    /// Take out the oldest proposal that has ended.
+    fn oldest_ended(&mut self) -> Option<Proposal> {
+        let at = self.proposals.iter().position(|p| p.state.ended())?;
+        Some(self.proposals.remove(at))
+    }
+
+    /// Close the proposals that wait for a tap. One on its way comes to its own end.
+    pub fn close_proposals(&mut self, at: &str) {
+        for p in &mut self.proposals {
+            if p.state == ProposalState::Waiting {
+                p.state = ProposalState::Closed;
+                p.ended_at = Some(at.to_owned());
+            }
+        }
+    }
+
+    /// Close every open proposal, for the operator: also those on their way, with `why`. Whether
+    /// there was one.
+    pub fn end_proposals(&mut self, at: &str, why: &str) -> bool {
+        let open = self.proposals.iter().any(|p| !p.state.ended());
+        self.close_proposals(at);
+        for p in self.proposals.iter_mut().filter(|p| !p.state.ended()) {
+            p.state = ProposalState::Closed;
+            p.ended_at = Some(at.to_owned());
+            p.reason = Some(why.to_owned());
+        }
+        open
+    }
+
+    pub fn proposal(&self, id: &str) -> Option<&Proposal> {
+        self.proposals.iter().find(|p| p.id == id)
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -576,9 +915,11 @@ impl Thread {
             || self.messages.iter().any(|m| m.sender == OWNER)
     }
 
-    /// Whether it is an open thread of v2, which takes the words for it ([`crate::import`]).
+    /// Whether its messages say that it is v2's ([`crate::import`]). A record can have
+    /// dropped the one that does: [`crate::store::is_v2s`] knows it then too.
     pub fn is_v2s(&self) -> bool {
-        self.has(&crate::import::mark_id(&self.id))
+        matches!(self.state, ThreadState::Open | ThreadState::Closed)
+            && self.has(&crate::import::mark_id(&self.id))
     }
 
     pub fn is_open(&self) -> bool {
@@ -648,7 +989,18 @@ impl Thread {
 
     /// The whole thread as text, for `thread show`.
     pub fn render(&self) -> String {
-        let mut s = format!(
+        self.parts().concat()
+    }
+
+    /// [`Thread::render`], with a link for each `repo#n` where the forge's address is known.
+    pub fn render_linked(&self, forge: Option<&str>) -> String {
+        let links = Links::of(forge, self);
+        // One by one: code that one text leaves open does not reach into the next.
+        self.parts().iter().map(|part| links.text(part)).collect()
+    }
+
+    fn parts(&self) -> Vec<String> {
+        let mut s = vec![format!(
             "{} {} ({}{}), {} {}\n",
             self.kind,
             self.id,
@@ -656,13 +1008,13 @@ impl Thread {
             self.priority.map(|p| format!(", {p}")).unwrap_or_default(),
             self.issue.as_deref().unwrap_or("no issue"),
             self.title
-        );
-        s.push_str(&format!("seat {}, opened {}\n", self.seat, self.created_at));
+        )];
+        s.push(format!("seat {}, opened {}\n", self.seat, self.created_at));
         if !self.context.is_empty() {
-            s.push_str(&format!("\nContext:\n{}\n", self.context.trim_end()));
+            s.push(format!("\nContext:\n{}\n", self.context.trim_end()));
         }
         if !self.question.is_empty() {
-            s.push_str(&format!("\nQuestion: {}\n", self.question.trim_end()));
+            s.push(format!("\nQuestion: {}\n", self.question.trim_end()));
         }
         for o in &self.options {
             let mark = if self.suggested.as_deref() == Some(o.label.as_str()) {
@@ -670,39 +1022,45 @@ impl Thread {
             } else {
                 ""
             };
-            s.push_str(&format!("  {}: {}{mark}\n", o.label, o.line));
+            s.push(format!("  {}: {}{mark}\n", o.label, o.line));
             if !o.consequence.is_empty() {
-                s.push_str(&format!("     Then: {}\n", o.consequence.trim_end()));
+                s.push(format!("     Then: {}\n", o.consequence.trim_end()));
             }
         }
         if !self.reason.is_empty() {
-            s.push_str(&format!("Why: {}\n", self.reason.trim_end()));
+            s.push(format!("Why: {}\n", self.reason.trim_end()));
         }
         if !self.example.is_empty() {
-            s.push_str(&format!("Example: {}\n", self.example.trim_end()));
+            s.push(format!("Example: {}\n", self.example.trim_end()));
         }
         if let Some(a) = &self.answer {
-            s.push_str(&format!("\nAnswer: {}\n", self.answer_text(a, usize::MAX)));
+            s.push(format!("\nAnswer: {}\n", self.answer_text(a, usize::MAX)));
         }
         for m in &self.messages {
-            s.push_str(&format!("\n{}", m.shown()));
+            s.push(format!("\n{}", m.shown()));
         }
         if !self.decisions.is_empty() {
-            s.push_str("\nDecisions:\n");
+            s.push("\nDecisions:\n".into());
         }
         for d in &self.decisions {
-            s.push_str(&format!("  {}\n", d.shown()));
+            s.push(format!("  {}\n", d.shown()));
         }
         if !self.changes.is_empty() {
-            s.push_str("\nChanges:\n");
+            s.push("\nChanges:\n".into());
         }
         for c in &self.changes {
-            s.push_str(&format!("  {}\n", c.shown()));
+            s.push(format!("  {}\n", c.shown()));
+        }
+        if !self.proposals.is_empty() {
+            s.push("\nProposals:\n".into());
+        }
+        for p in &self.proposals {
+            s.push(format!("  {}\n", p.shown()));
         }
         if self.partial() {
-            s.push_str(&format!(
+            s.push(format!(
                 "\nNot all of it: {} older messages are left out, long texts are shortened, and \
-                 older decisions and changes can be missing.\n",
+                 older decisions, changes and proposals can be missing.\n",
                 self.older
             ));
         }
@@ -735,14 +1093,11 @@ impl Thread {
     }
 }
 
-/// `repo#number` → `(repo, number)`.
+/// `repo#number` → `(repo, number)`, where the hub takes the repository in an envelope.
 pub fn parse_issue(s: &str) -> Option<(String, u64)> {
     let (r, n) = s.rsplit_once('#')?;
-    let ok = !r.is_empty()
-        && r.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     let n: u64 = n.parse().ok()?;
-    (ok && n > 0).then(|| (r.to_string(), n))
+    (is_repo(r) && n > 0).then(|| (r.to_string(), n))
 }
 
 /// A repository's name as the contracts have it.
@@ -757,7 +1112,7 @@ fn is_repo(s: &str) -> bool {
 /// another identifier.
 pub fn issue_ref(s: &str) -> Option<String> {
     let (repo, n) = parse_issue(s)?;
-    (is_repo(&repo) && n < 10u64.pow(19)).then(|| format!("{repo}#{n}"))
+    (n < 10u64.pow(19)).then(|| format!("{repo}#{n}"))
 }
 
 /// Characters of a decision's line at most, as `doc.owner.thread.v1` has it.
@@ -849,6 +1204,8 @@ mod tests {
         assert_eq!(parse_issue("demo#980"), Some(("demo".into(), 980)));
         assert_eq!(parse_issue("spec/rule-7"), None);
         assert_eq!(parse_issue("a#0"), None);
+        assert_eq!(parse_issue(".demo#1"), None);
+        assert_eq!(parse_issue(&format!("{}#1", "r".repeat(101))), None);
         assert!("p2".parse::<Priority>().unwrap() < Priority::P3);
         assert_eq!(issue_ref("demo#980").as_deref(), Some("demo#980"));
         for bad in ["spec/rule-7", ".demo#1", "demo#18446744073709551615"] {

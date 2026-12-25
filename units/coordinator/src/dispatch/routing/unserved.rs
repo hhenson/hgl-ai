@@ -154,12 +154,72 @@ pub(in crate::dispatch) struct RefusedReady {
 enum Handed {
     /// Nothing is left to do. True if the implementor has the note.
     Over(bool),
-    /// The live service has no note for the controller yet, or the settings
-    /// only follow the repository.
+    /// It would go out, but by an old reading of what holds the task.
+    Unsure,
+    /// Escalations are held back, the settings only follow the repository, or a
+    /// question to the owner is open.
     Waits,
 }
 
-impl Dispatch {
+impl Row {
+    /// Drop any pending refused-Ready escalation whose decision is already out
+    /// once a later turn of the implementor has started.
+    pub(super) async fn drop_unserved_escalations(
+        &mut self,
+        hub: &dyn Hub,
+        trigger: u64,
+        seat: &Value,
+    ) -> Result<()> {
+        if *seat != json!(self.task.worker("impl").seat()) {
+            return Ok(());
+        }
+        let mut keep = Vec::with_capacity(self.unserved.len());
+        for back in std::mem::take(&mut self.unserved) {
+            let pending = back.worker().is_none()
+                && back.trigger <= trigger
+                && hub.fetch(&id(&self.task, back.trigger)).await?.is_some();
+            if !pending {
+                keep.push(back);
+            }
+        }
+        self.unserved = keep;
+        Ok(())
+    }
+
+    /// Whether a later turn of the implementor started after `trigger`, across
+    /// both newly folded turns and persisted pre-#3677 rows.
+    async fn impl_started_after(&self, hub: &dyn Hub, trigger: u64) -> Result<bool> {
+        if self
+            .one_more
+            .impl_started_after(trigger, |id| self.review.writers.has_ended(id))
+        {
+            return Ok(true);
+        }
+        let worker = self.task.worker("impl");
+        let seat = json!(worker.seat());
+        if self
+            .review
+            .writers
+            .started_after(hub, &seat, trigger)
+            .await?
+        {
+            return Ok(true);
+        }
+        let (rows, _) = crate::timeline::events(hub, &self.task, "evt.bridge.turn").await?;
+        for (id, at) in rows {
+            if at > trigger
+                && let Some(m) = hub.fetch(&id).await?
+                && m.body["phase"] == "started"
+                && m.body["seat"] == seat
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Handling<'_> {
     /// Judge a refusal and keep what follows from it. Gives why the event
     /// itself is refused.
     pub(in crate::dispatch) async fn unserved(
@@ -195,7 +255,7 @@ impl Dispatch {
         }
         let worker = task.worker("impl");
         let bound = r.worker
-            && j.snapshot(hub)
+            && j.taken(hub)
                 .await?
                 .workers
                 .get(&worker)
@@ -231,12 +291,17 @@ impl Dispatch {
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
+        trigger: u64,
     ) -> Result<()> {
         let mut at = 0;
         while let Some(back) = j.row.unserved.get(at).cloned() {
             let newest = j.row.review.newest_ready();
             let current = !j.row.work.ended && newest.is_none_or(|(at, _)| at <= back.ready);
-            match self.hand(hub, &j.row.task, &back, current).await? {
+            let held = self.landing.followed(&j.row.task.repo) || j.row.held;
+            match self.hand(hub, j, &back, current, held).await? {
+                Handed::Unsure => {
+                    self.held_now(hub, j, rev, trigger).await?;
+                }
                 Handed::Waits => {
                     at += 1;
                     continue;
@@ -260,18 +325,20 @@ impl Dispatch {
     async fn hand(
         &self,
         hub: &dyn Hub,
-        task: &Task,
+        j: &Journal,
         back: &HandBack,
         current: bool,
+        held: bool,
     ) -> Result<Handed> {
-        let followed = self.landing.followed(&task.repo);
+        let task = &j.row.task;
         if let Some(to) = back.worker() {
             let note = Draft::new("note.sendback", json!({"text":back.text}));
             let note = back.addressed(task, note);
             let seq = match published(hub, &note, Some(to)).await? {
                 Some(seq) => seq,
                 None if !current => return Ok(Handed::Over(false)),
-                None if followed => return Ok(Handed::Waits),
+                None if held => return Ok(Handed::Waits),
+                None if !j.held_fresh() => return Ok(Handed::Unsure),
                 None => self.notes.send(hub, to, note).await?,
             };
             let note = hub
@@ -285,11 +352,12 @@ impl Dispatch {
             return Ok(Handed::Over(true));
         }
         let decision = back.decision(task, None);
-        if published(hub, &decision, None).await?.is_none() {
+        let decided = published(hub, &decision, None).await?.is_some();
+        if !decided {
             if !current {
                 return Ok(Handed::Over(false));
             }
-            if followed {
+            if held {
                 return Ok(Handed::Waits);
             }
             hub.publish(decision).await?;
@@ -297,12 +365,18 @@ impl Dispatch {
         let Some(to) = back.to.as_ref().filter(|_| current) else {
             return Ok(Handed::Over(false));
         };
+        if decided && j.row.impl_started_after(hub, back.trigger).await? {
+            return Ok(Handed::Over(false));
+        }
+        if control(&rules(hub).await?, "controller").as_ref() != Some(to) {
+            return Ok(Handed::Over(false));
+        }
         let Some(note) = self.notes.escalation(json!({"text":back.text})) else {
             return Ok(Handed::Waits);
         };
         let note = back.addressed(task, note);
         if published(hub, &note, Some(to)).await?.is_none() {
-            if followed {
+            if held {
                 return Ok(Handed::Waits);
             }
             self.notes.send(hub, to, note).await?;

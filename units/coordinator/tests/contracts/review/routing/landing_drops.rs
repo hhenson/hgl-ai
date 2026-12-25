@@ -42,6 +42,21 @@ fn drop_of(seq: u64, request: &str, issue: Option<u64>) -> Message {
     m.body["after"] = Value::Null;
     m
 }
+/// The lander's record of an attempt of this entry that was set aside: its
+/// state before that, and what the operator said became of it.
+fn aside(seq: u64, request: &str, state: &str, outcome: Option<&str>) -> Message {
+    let mut m = drop_of(seq, request, Some(12));
+    m.body["way"] = json!("set-aside");
+    for (name, id) in [("attempt", "n-1"), ("was", "r-1"), ("receiver", "r-2")] {
+        m.body["item"][name] = json!(id);
+    }
+    m.body["item"]["at"] = json!(2);
+    m.body["before"]["revision"] = json!(2);
+    m.body["before"]["under_way"] = json!(true);
+    m.body["after"] = json!({"attempt":"n-1","was":"r-1","receiver":"r-2","merge":MAIN,
+        "state":state,"main":"main does not hold","outcome":outcome});
+    m
+}
 fn parked(p: &Player) -> Vec<Message> {
     let mut found = decisions(p, "park");
     found.retain(|d| d.body["rule"] == "land-dropped");
@@ -63,6 +78,8 @@ async fn asked_again(p: &Player, request: &str) {
 async fn a_drop_before_the_signoff_holds_until_a_new_head() {
     let said = || names(status(42, MAIN), "console-ask");
     let gone = |seq| drop_of(seq, "console-ask", Some(12));
+    let missed = || aside(43, "console-ask", "Dispatched", Some("missed"));
+    let over = || aside(43, "console-ask", "Missed", None);
     let mut bare = gone(43);
     bare.body.as_object_mut().unwrap().remove("before");
     for (events, leaves) in [
@@ -72,6 +89,9 @@ async fn a_drop_before_the_signoff_holds_until_a_new_head() {
         (vec![bare], true),
         // The older status comes after the drop.
         (vec![gone(43), said()], true),
+        // Its attempt was set aside, and had not landed.
+        (vec![missed()], true),
+        (vec![said(), over()], true),
         // Its push is not settled, so the lander still lists it.
         (vec![said(), gone(43)], false),
     ] {
@@ -156,22 +176,21 @@ fn on_34(mut m: Message) -> Message {
     m
 }
 
+/// The head is left, and pushed again.
+fn back() -> Vec<Message> {
+    let mut push = pr(13, "synchronized-with-files", HEAD, Some(12));
+    push.body["whole"] = json!(true);
+    push.body["push"] = json!(13);
+    vec![
+        pr(10, "read", NEXT, Some(12)),
+        push,
+        pr(14, "read", HEAD, Some(12)),
+        pr(15, "unlabelled", HEAD, None),
+    ]
+}
+
 #[tokio::test]
 async fn a_drop_counts_only_for_its_own_task_and_visit() {
-    let push = |seq| {
-        let mut m = pr(seq, "synchronized-with-files", HEAD, Some(12));
-        m.body["whole"] = json!(true);
-        m.body["push"] = json!(seq);
-        m
-    };
-    let back = || {
-        vec![
-            pr(10, "read", NEXT, Some(12)),
-            push(13),
-            pr(14, "read", HEAD, Some(12)),
-            pr(15, "unlabelled", HEAD, None),
-        ]
-    };
     for (seq, issue, returns, holds) in [
         (7, Some(12), false, true),
         (7, Some(13), false, false),
@@ -473,4 +492,143 @@ async fn a_drop_ends_a_step_that_the_lander_refused_for_it() {
     assert_eq!((state(&ctx).await, parked(&p).len()), (json!("Dropped"), 1));
     assert_eq!(asked(&p).len(), 1);
     keeps_contracts(&mut p, &unit);
+}
+
+/// Issue 12's ask for pull request 34, which the lander took and lists.
+async fn in_queue() -> (Player, UnitToml, Ctx, Answering, String) {
+    let (p, unit, ctx, m) = issue_12().await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let ours = asked(&p)[0].clone();
+    queue(&p, Some(&ours)).await;
+    give(&ctx, &changed(8)).await;
+    assert_eq!(state(&ctx).await, "Queued");
+    (p, unit, ctx, answering, ours.env.id)
+}
+
+#[tokio::test]
+async fn an_attempt_set_aside_and_not_landed_ends_its_ask() {
+    for (was, outcome) in [("Dispatched", Some("missed")), ("Missed", None)] {
+        let (mut p, unit, ctx, _a, ours) = in_queue().await;
+        queue(&p, None).await;
+        let gone = on_34(aside(9, &ours, was, outcome));
+        for m in [&gone, &gone, &changed(10), &ready(11, HEAD, Some(34))] {
+            give(&ctx, m).await;
+        }
+        assert_eq!(state(&ctx).await, "Dropped", "{was}");
+        assert_eq!((asked(&p).len(), parked(&p).len()), (1, 1), "{was}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn an_attempt_set_aside_that_landed_is_no_drop() {
+    for (was, outcome) in [("Dispatched", Some("landed")), ("Finished", None)] {
+        let (mut p, unit, ctx, _a, ours) = in_queue().await;
+        queue(&p, None).await;
+        give(&ctx, &on_34(aside(9, &ours, was, outcome))).await;
+        give(&ctx, &changed(10)).await;
+        assert_eq!(state(&ctx).await, "Queued", "{was}");
+        give(&ctx, &on_34(landed(11))).await;
+        let row = standing(&ctx).await;
+        assert_eq!(row["routing"]["land"]["state"], json!({"Landed":11}));
+        assert_eq!(row["work"]["ended"], true);
+        assert_eq!((asked(&p).len(), parked(&p).len()), (1, 0), "{was}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_set_aside_that_takes_out_no_ask_changes_nothing() {
+    for refused in [true, false] {
+        let (mut p, unit, ctx, _a, ours) = in_queue().await;
+        let m = if refused {
+            let mut m = on_34(aside(9, &ours, "Dispatched", None));
+            m.body["outcome"] = json!("refused");
+            m.body["refusal"] = json!("the forge does not have that receiver now");
+            let body = m.body.as_object_mut().unwrap();
+            body.remove("before");
+            body.remove("after");
+            m
+        } else {
+            // The attempt was of the operator's own `merge`.
+            let mut m = aside(9, "merge-1", "Dispatched", Some("missed"));
+            m.body["item"]["at"] = json!(1);
+            m.body["before"]["revision"] = json!(1);
+            on_34(m)
+        };
+        give(&ctx, &m).await;
+        give(&ctx, &changed(10)).await;
+        assert_eq!(state(&ctx).await, "Queued", "{refused}");
+        assert_eq!((asked(&p).len(), parked(&p).len()), (1, 0), "{refused}");
+        assert!(decisions(&p, "escalate").is_empty(), "{refused}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// The ask of an attempt that missed can have been refused since.
+#[tokio::test]
+async fn a_refusal_counts_and_not_the_set_aside_of_its_attempt() {
+    for refused_first in [true, false] {
+        let (mut p, unit, ctx, _a, ours) = in_queue().await;
+        queue(&p, None).await;
+        let (no, gone) = if refused_first { (9, 10) } else { (10, 9) };
+        let mut no = on_34(names(refusal(no, "unresolved", "BLOCKED", false), &ours));
+        no.body["pr"] = json!(34);
+        let mut events = [no, on_34(aside(gone, &ours, "Missed", None))];
+        events.sort_by_key(|m| m.place.seq);
+        for m in &events {
+            give(&ctx, m).await;
+        }
+        give(&ctx, &changed(11)).await;
+        let found = state(&ctx).await;
+        assert!(found["Refused"].is_object(), "{refused_first} {found}");
+        assert!(!refused_first || parked(&p).is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// The step ends by the set-aside of an entry that it never stood in.
+#[tokio::test]
+async fn a_refusal_counts_after_a_set_aside_that_came_before_the_step() {
+    let (mut p, unit, ctx, _a) = console_asked().await;
+    queue(&p, None).await;
+    give(&ctx, &aside(43, "console-ask", "Missed", None)).await;
+    give(&ctx, &arch(45, HEAD)).await;
+    assert_eq!((state(&ctx).await, parked(&p).len()), (json!("Dropped"), 1));
+    let no = refusal(46, "unresolved", "BLOCKED", false);
+    give(&ctx, &names(no, "console-ask")).await;
+    give(&ctx, &changed(47)).await;
+    let found = state(&ctx).await;
+    assert!(found["Refused"].is_object(), "{found}");
+    assert_eq!((asked(&p).len(), parked(&p).len()), (0, 1));
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The lander sets its last attempt aside also where the ask is long gone.
+#[tokio::test]
+async fn a_set_aside_of_an_earlier_visits_attempt_leaves_the_new_ask() {
+    for dropped in [false, true] {
+        let (mut p, unit, ctx, _a, first) = in_queue().await;
+        queue(&p, None).await;
+        if dropped {
+            give(&ctx, &on_34(drop_of(9, &first, Some(12)))).await;
+        }
+        for m in back() {
+            give(&ctx, &on_34(m)).await;
+        }
+        give(&ctx, &ready(17, HEAD, Some(34))).await;
+        assert_eq!(asked(&p).len(), 2, "{dropped}");
+        let second = asked(&p)[1].clone();
+        assert_ne!(second.env.id, first);
+        queue(&p, Some(&second)).await;
+        give(&ctx, &changed(18)).await;
+        let before = (parked(&p).len(), decisions(&p, "escalate").len());
+        give(&ctx, &on_34(aside(19, &first, "Missed", None))).await;
+        give(&ctx, &changed(20)).await;
+        let after = (parked(&p).len(), decisions(&p, "escalate").len());
+        assert_eq!((state(&ctx).await, after), (json!("Queued"), before));
+        assert_eq!(asked(&p).len(), 2, "{dropped}");
+        keeps_contracts(&mut p, &unit);
+    }
 }

@@ -7,12 +7,17 @@ use crate::{
 };
 use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, State, hub::nats::NatsHub};
 use serde_json::{Value, json};
-use std::{process::Command, time::Duration};
+use std::time::Duration;
+use tokio::{io::AsyncReadExt, net::unix::pipe, process::Command};
 
 pub const REPO: &str = "repos/owner/demo";
+/// How the adaptor's comment with a review's receipt begins.
+const RECEIPT: &str = "Review receipt:";
 
 pub struct Farm<'a> {
     pub forge: &'a Forge,
+    /// Each commit that the second host's `main` moves to, on a line.
+    pub second: pipe::Receiver,
     pub events: Events,
     /// It reads the documents.
     pub state: NatsHub,
@@ -61,17 +66,19 @@ impl Farm<'_> {
         };
         self.events.until("the adaptor has the issue", seen).await;
 
-        let main = forge_ref(self.forge, MAIN).unwrap();
-        self.forge.fetch("writer", MAIN);
+        let main = forge_ref(self.forge, MAIN).await.unwrap();
+        self.forge.fetch("writer", MAIN).await;
         let path = format!("units/{unit}/{file}");
         let head = self
             .forge
-            .commit("writer", Some(&main), &[(&path, "new\n")]);
-        let tree = self.forge.tree(&head);
+            .commit("writer", Some(&main), &[(&path, "new\n")])
+            .await;
+        let tree = self.forge.tree(&head).await;
         let branch = format!("tasks/demo-{number}");
         self.forge
-            .push("writer", &head, &format!("refs/heads/{branch}"));
-        self.forge.recorded();
+            .push("writer", &head, &format!("refs/heads/{branch}"))
+            .await;
+        self.forge.recorded().await;
 
         let mut about = About {
             repo: Some("demo".into()),
@@ -96,7 +103,8 @@ impl Farm<'_> {
         let pull = self.forge.api("owner", "GET", &pull, Value::Null).await;
         assert_eq!(pull["head"]["ref"], *branch);
 
-        // The tier, as the coordinator labels it. The webhook tells the adaptor.
+        // The tier. The adaptor sets it on the coordinator's decision (hgl-ai#3382); no
+        // coordinator runs here, so the test does. The webhook tells the adaptor.
         let tier = json!({"labels": [label(self.forge, "tier-2").await]});
         let path = format!("{REPO}/issues/{pr}/labels");
         self.forge.api("owner", "POST", &path, tier).await;
@@ -116,8 +124,10 @@ impl Farm<'_> {
         }
     }
 
-    /// The task's evidence, and the coordinator's ask to land it.
-    pub async fn ask(&self, task: &Task) {
+    /// The task's evidence, and the coordinator's ask to land it. The review's
+    /// receipt is on the pull request before the ask, so it is there also while
+    /// the adaptor is away.
+    pub async fn ask(&mut self, task: &Task) {
         // Evidence counts only once the receiver has named the visit.
         let pr = task.about.pr.unwrap().to_string();
         document(&self.state, "doc.lander.visits.demo", |v| {
@@ -130,6 +140,15 @@ impl Farm<'_> {
         ] {
             self.bridge.publish(said).await.unwrap();
         }
+        let number = task.about.pr;
+        let shown = |m: &Message| {
+            let text = m.body["body"].as_str();
+            m.env.kind == "evt.forge.comment"
+                && m.body["number"].as_u64() == number
+                && text.is_some_and(|text| text.starts_with(RECEIPT))
+        };
+        let what = "the receipt is on the pull request";
+        self.events.until(what, shown).await;
         let ask = Draft::new("req.lander.land", json!({})).about(task.about.clone());
         let until = self.coordinator.clock().now() + Duration::from_secs(300);
         let Answer::Reply(reply) = self.coordinator.request(ask, until).await.unwrap() else {
@@ -151,20 +170,25 @@ impl Farm<'_> {
 
         let merge = landed.body["merge"]["merge_commit"].as_str().unwrap();
         assert_eq!(landed.body["merge"]["previous_main"], *task.main);
-        assert_eq!(forge_ref(self.forge, MAIN).as_deref(), Some(merge));
-        let git = |bare, args: &[&str]| {
+        assert_eq!(forge_ref(self.forge, MAIN).await.as_deref(), Some(merge));
+        let git = async |bare, args: &[&str]| {
             let mut git = Command::new("git");
-            ok(git.arg("--git-dir").arg(bare).args(args))
+            ok(git.arg("--git-dir").arg(bare).args(args)).await
         };
         let show = ["show", "--no-patch", "--format=%P %T", merge];
         let judged = format!("{} {} {}", task.main, task.head, task.tree);
-        assert_eq!(git(self.forge.bare(), &show), judged);
-        assert_eq!(git(self.forge.second(), &["rev-parse", MAIN]), merge);
+        assert_eq!(git(self.forge.bare(), &show).await, judged);
+        // The second host gets it after the landing is stated (hgl-ai#4511).
+        let mut moved = [0; 41];
+        self.second.read_exact(&mut moved).await.unwrap();
+        assert_eq!(moved, *format!("{merge}\n").as_bytes());
+        assert_eq!(git(self.forge.second(), &["rev-parse", MAIN]).await, merge);
         merge.to_owned()
     }
 
-    /// The adaptor closes the pull request, with one comment that has the landed
-    /// commit, and the issue. The hub is told of both, and never that the issue is open.
+    /// The adaptor closes the pull request and the issue. The pull request has two
+    /// comments: the review's receipt, and one with the landed commit. The hub is
+    /// told of both closings, and never that the issue is open.
     pub async fn closed(&mut self, task: &Task, merge: &str) {
         let (issue, pr) = (task.about.issue.unwrap(), task.about.pr.unwrap());
         let mut left = vec!["issue-closed", "pull-request-closed"];
@@ -188,8 +212,13 @@ impl Farm<'_> {
         let path = format!("{REPO}/issues/{pr}/comments");
         let rows = self.forge.api("owner", "GET", &path, Value::Null).await;
         let rows = rows.as_array().unwrap();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        let text = rows[0]["body"].as_str().unwrap();
-        assert!(text.contains(merge) && text.contains(&task.head), "{text}");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let [receipt, landed] = [0, 1].map(|n| rows[n]["body"].as_str().unwrap());
+        let of_head = format!("{RECEIPT} **clean** for head {}", task.head);
+        assert!(receipt.starts_with(&of_head), "{receipt}");
+        assert!(
+            landed.contains(merge) && landed.contains(&task.head),
+            "{landed}"
+        );
     }
 }

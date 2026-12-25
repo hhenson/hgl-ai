@@ -3,11 +3,11 @@
 //! rows and the installed `checks`, again at each check of an attempt. No ask,
 //! label or result adds a target or takes one away.
 use crate::{
-    git::GitWorkspace,
+    git::{GitWorkspace, MOST_LIST, small_enough},
     journal::{GateUnit, platforms},
     landing::Staged,
-    plan::{self, KIT, REPOSITORY},
-    standing::{blocked, fails, on},
+    plan::{self, KIT, RELEASE, REPOSITORY},
+    standing::{Unmet, blocked, fails, on},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -141,8 +141,31 @@ fn defaults(file: &Value, repo: &str) -> BTreeSet<String> {
     names.map(|name| platform(name).to_owned()).collect()
 }
 
-/// The `unit.toml` of each of these units, as it is. `None`: there is no such
-/// file. An error is git's alone, never one of what another lander let in.
+/// The file at this path of a commit, as it is. `None`: there is no such file.
+/// An [Unmet] says that it is too large to be read. Any other error is git's alone, never
+/// one of what is in the tree.
+async fn blob(ws: &GitWorkspace, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let args = ["ls-tree", "-l", "-z", "--full-tree", commit, "--", path];
+    let entry = ws.run_checked_limited(&args, path, MOST_LIST).await?;
+    // The size is set in with blanks.
+    let mut fields = entry.split(['\t', ' ']).filter(|field| !field.is_empty());
+    let (kind, object, size) = (fields.nth(1), fields.next(), fields.next());
+    let Some(object) = object.filter(|_| kind == Some("blob")) else {
+        return Ok(None);
+    };
+    let size = size
+        .and_then(|size| size.parse().ok())
+        .context("git ls-tree gave no size")?;
+    small_enough(path, size)?;
+    let args = ["cat-file", "blob", object];
+    let out = ws.run_raw_limited(&args, path, size as usize).await?;
+    ensure!(out.status.success(), "git cat-file failed");
+    Ok(Some(out.stdout))
+}
+
+/// The `unit.toml` of each of these units, as it is. One that is too large to be read counts
+/// as none. An error is git's alone,
+/// never one of what another lander let in.
 async fn manifests(
     ws: &GitWorkspace,
     commit: &str,
@@ -150,24 +173,57 @@ async fn manifests(
 ) -> Result<Vec<Option<Vec<u8>>>> {
     let mut found = Vec::new();
     for unit in units {
-        let path = format!("units/{unit}/unit.toml");
-        let args = ["ls-tree", "-z", "--full-tree", commit, "--", &path];
-        let entry = ws.run_checked(&args, None, None).await?;
-        let mut fields = entry.split(['\t', ' ']);
-        let (kind, object) = (fields.nth(1), fields.next());
-        let Some(object) = object.filter(|_| kind == Some("blob")) else {
-            found.push(None);
-            continue;
+        let text = match blob(ws, commit, &format!("units/{unit}/unit.toml")).await {
+            Err(e) if e.is::<Unmet>() => {
+                tracing::warn!(why = %e, "a unit of a merge is not recorded");
+                None
+            }
+            text => text?,
         };
-        let args = ["cat-file", "blob", object];
-        let out = ws.run_raw(&args, None, None).await?;
-        ensure!(out.status.success(), "git cat-file failed");
-        found.push(Some(out.stdout));
+        found.push(text);
     }
     Ok(found)
 }
 
-/// The units that a merge by another lander touched and left in the tree, each
+/// The release list, whose `[[release.platform]]` rows name the units that the
+/// builder packs into the release unit (`release_units` in
+/// units/builder/src/service.rs).
+const RELEASE_LIST: &str = "units/release/release.toml";
+
+/// The release unit has an ordinary gate only while its list packs no unit: the
+/// inputs of one that does are not planned yet (#4358).
+fn packs_nothing(list: Option<&[u8]>) -> Result<()> {
+    let Some(list) = list else {
+        return Err(fails(1, format!("{RELEASE_LIST} is missing")));
+    };
+    let unreadable = || fails(1, format!("{RELEASE_LIST} is not a readable release list"));
+    let list = std::str::from_utf8(list).ok();
+    let list: Value = list
+        .and_then(|text| toml::from_str(text).ok())
+        .ok_or_else(unreadable)?;
+    // A list that is absent has no rows. Another type is no list.
+    let rows = |of: &Value| match of {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(rows) => Ok(rows.clone()),
+        _ => Err(unreadable()),
+    };
+    // The builder needs this one.
+    let releases = list["release"].as_array().ok_or_else(unreadable)?;
+    for release in releases {
+        for platform in rows(&release["platform"])? {
+            if !rows(&platform["units"])?.is_empty() {
+                let why = format!(
+                    "no packed inputs for the release unit: {RELEASE_LIST} has a \
+                     [[release.platform]] row with units"
+                );
+                return Err(on(1, why));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Of the units that a merge by another lander touched, those left in the tree, each
 /// with the platforms of its gate: those of the owner's row. A followed
 /// repository needs no rows. Then they are those of the manifest, and of them only
 /// the ones that the repository's own `verdicts` name, where it has any.
@@ -176,9 +232,9 @@ pub(crate) async fn touched(
     file: &Value,
     repo: &str,
     merge: &str,
-    paths: &BTreeSet<String>,
+    units: BTreeSet<String>,
 ) -> Result<Vec<GateUnit>> {
-    let units: Vec<String> = plan::units(paths).into_iter().collect();
+    let units: Vec<String> = units.into_iter().collect();
     let texts = manifests(ws, merge, &units).await?;
     let (rows, defaults) = (plan::rows(file, repo), defaults(file, repo));
     let mut found = Vec::new();
@@ -263,6 +319,10 @@ impl Source<'_> {
                 targets.push(row);
             }
         }
+        if targets.iter().any(|target| target.unit == RELEASE) {
+            let list = blob(self.ws, &self.staged.merge, RELEASE_LIST).await?;
+            packs_nothing(list.as_deref())?;
+        }
         Ok(targets)
     }
 
@@ -294,7 +354,7 @@ impl Source<'_> {
     async fn confirm(&self, program: &Path, primary: &str) -> Result<()> {
         let list = self
             .ws
-            .run_checked(
+            .run_checked_limited(
                 &[
                     "diff",
                     "-z",
@@ -306,8 +366,8 @@ impl Source<'_> {
                     &self.staged.merge,
                     "--",
                 ],
-                None,
-                None,
+                "the change's path list",
+                MOST_LIST,
             )
             .await?;
         // A renamed file is in both trees, under each name once. The rule reads
@@ -353,27 +413,17 @@ impl Source<'_> {
         Ok(())
     }
 
-    async fn tree(&self, commit: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
-        let args = ["ls-tree", "-r", "-z", "--full-tree", "--name-only"];
-        let args = [&args[..], &[commit, "--", "units/"]].concat();
-        let files = self.ws.run_checked(&args, None, None).await?;
-        let mut units = BTreeMap::<String, BTreeSet<String>>::new();
-        for path in files.split_terminator('\0') {
-            let below = path.strip_prefix("units/").and_then(|p| p.split_once('/'));
-            let Some((unit, file)) = below else { continue };
-            let found = units.entry(unit.into()).or_default();
-            if MANIFESTS.contains(&file) {
-                found.insert(file.into());
-            }
-        }
-        Ok(units)
-    }
-
     /// Every unit of the merge, by its tree and by the owner's rows, with the
     /// platforms of its manifest on main.
     async fn units(&self, rows: &Value) -> Result<Vec<(String, Vec<String>)>> {
-        let there = self.tree(&self.staged.merge).await?;
-        let before = self.tree(&self.staged.main).await?;
+        let there = self
+            .ws
+            .unit_manifests(&self.staged.merge, "units/ in the merge", &MANIFESTS)
+            .await?;
+        let before = self
+            .ws
+            .unit_manifests(&self.staged.main, "units/ in main", &MANIFESTS)
+            .await?;
         if before != there {
             let names: BTreeSet<_> = before.keys().chain(there.keys()).collect();
             let moved = names
@@ -385,9 +435,6 @@ impl Source<'_> {
             return Err(blocked(why));
         }
         whole(&there, rows)?;
-        if there.contains_key("release") {
-            return Err(on(1, "no packed inputs for the release unit"));
-        }
         let units: Vec<String> = there.into_keys().collect();
         let main = &self.staged.main;
         let files: Vec<_> = units
@@ -407,7 +454,6 @@ impl Source<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::standing::Unmet;
 
     fn ends_ask(e: &anyhow::Error) -> bool {
         e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end)
@@ -521,6 +567,38 @@ mod tests {
             Some("name='tree'\nplatforms=[]\n"),
         ] {
             assert!(manifest("tree", text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_list_without_packed_units_gives_the_release_unit_a_gate() {
+        let first = "[[release]]\nrepo='a'\n[[release]]\nrepo='b'\n[[release.platform]]\n";
+        let row = |units: &str| format!("{first}{units}\n");
+        for list in [
+            "release=[]\n".to_owned(),
+            "[[release]]\nrepo='a'\nproof=[{platform='macos-arm64'}]\n".into(),
+            row("name='linux-x86_64'"),
+            row("units=[]"),
+        ] {
+            packs_nothing(Some(list.as_bytes())).unwrap();
+        }
+        let packed = "no packed inputs for the release unit";
+        let unreadable = "release.toml is not a readable release list";
+        let text = |text: &str| Some(text.as_bytes().to_vec());
+        for (list, why) in [
+            (None, "release.toml is missing"),
+            (text(&row("units=['tree']")), packed),
+            (text(&row("units='tree'")), unreadable),
+            (text("[[release]]\nplatform='linux-x86_64'\n"), unreadable),
+            (text("release="), unreadable),
+            (text("release='a'\n"), unreadable),
+            (text("[[sync]]\nrepo='c'\n"), unreadable),
+            (Some(b"release=[] # \xff\n".to_vec()), unreadable),
+        ] {
+            let e = packs_nothing(list.as_deref()).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+            // As before, the ask waits.
+            assert!(!ends_ask(&e), "{why}");
         }
     }
 

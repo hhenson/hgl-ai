@@ -279,9 +279,17 @@ pub struct StepSummary {
     pub cpu_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_bytes: Option<u64>,
+    /// The most it held that the kernel cannot take back, where that was sampled: the
+    /// `peak_bytes` without the page cache. Only the pool's own history keeps it, as
+    /// `summary.v1` has no such field (hgl-ai#3068).
+    #[serde(skip)]
+    pub held_bytes: Option<u64>,
     /// When the builder had that peak, in microseconds of UTC. It orders the runs of a step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_at_us: Option<i64>,
+    /// What it held of the step pool, whatever it used and whatever its cap is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_bytes: Option<u64>,
     /// The memory cap it ran under; `None` where there is none (a Windows remote).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_bytes: Option<u64>,
@@ -339,7 +347,9 @@ impl StepSummary {
             start_offset_ms: None,
             cpu_ms: None,
             peak_bytes: None,
+            held_bytes: None,
             peak_at_us: None,
+            reserved_bytes: None,
             cap_bytes: None,
             cache: None,
             cxx_cache: None,
@@ -556,7 +566,7 @@ pub enum AdmissionBlock {
     /// An earlier request goes first: it fits, or it has waited past the backfill bound.
     Backfill,
     /// Admission is closed for now: another builder process's protected waiter during a
-    /// handover, a step cleanup, or a failed ledger or memory read.
+    /// handover, or a failed ledger or memory read.
     Paused,
 }
 

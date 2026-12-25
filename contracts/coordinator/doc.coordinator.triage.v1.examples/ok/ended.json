@@ -1,0 +1,20 @@
+{
+  "repo": "demo",
+  "pass": {
+    "note": "note-triage-4549-01",
+    "to": "triage",
+    "cause": "daily",
+    "at": "20261225T060003Z",
+    "place": 120411,
+    "since": "20261224T060002Z",
+    "opened": 3,
+    "ended": {
+      "at": "20261225T062140Z",
+      "how": "done"
+    }
+  },
+  "opened": [
+    31,
+    34
+  ]
+}

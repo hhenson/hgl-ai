@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "req-0030-7c1e",
+    "kind": "req.bridge.override",
+    "v": 2,
+    "time": "20261218T163400Z",
+    "sender": "operator",
+    "until": "20261218T163900Z",
+    "reply": "_INBOX.operator.7c1e"
+  },
+  "body": {
+    "way": "drop",
+    "item": {
+      "id": "note-0012-7c1e",
+      "at": 2
+    },
+    "reason": "the note's turn can never start"
+  }
+}

@@ -140,7 +140,8 @@ impl Tiers {
             (Some(((pr, why), more)), _) => Check::warn(
                 "tier",
                 format!("{figures}; {pr} has no tier label: {why}; {more} more{told}"),
-                "define tier-1, tier-2 and tier-3 in the repository and let the forge token set labels",
+                "define tier-1, tier-2 and tier-3 in the repository and let the forge token set labels, \
+                 or set the label by hand",
             ),
             (None, Some(why)) => Check::warn(
                 "tier",
@@ -256,6 +257,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         let bound = ready::is_bound(hub, repo, wanted.pr, wanted.issue).await;
         if bound.map_err(|_| failed(HUB.into()))? {
             label(repo, &wanted).await.map_err(failed)?;
+            ingress.changed(&wanted.repo, wanted.pr);
         } else {
             tracing::warn!(pr=%wanted.name(), "a tier decision for a pull request that is not the task's");
         }

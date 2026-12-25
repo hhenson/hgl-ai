@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use chrono::Duration;
 use hgl_ai_kit::{
-    About, Answer, Clock as _, Draft, Handled, Hub, HubError, Level, Reply, Running, ScriptedClock,
-    Seat, State,
+    About, Answer, Clock as _, Draft, Handled, Hub, HubError, Level, Message, Place, Reply,
+    Running, ScriptedClock, Seat, State,
     hub::{memory::MemoryHub, nats::MAX_MESSAGE_BYTES, relay::RelayHub},
     testing::relay::PlayedRelay,
 };
@@ -17,13 +17,27 @@ use hgl_ai_owner::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/acts.rs"]
+mod acts;
+#[path = "support/gate.rs"]
+mod gate;
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 #[path = "support/import.rs"]
 mod import;
+#[path = "support/links.rs"]
+mod links;
+#[path = "support/release.rs"]
+mod release;
+#[path = "support/rules.rs"]
+mod rules;
 #[path = "support/search.rs"]
 mod search;
+#[path = "support/since.rs"]
+mod since;
+#[path = "support/ways.rs"]
+mod ways;
 
 const Q: &str = "q-0123abcd";
 
@@ -95,7 +109,10 @@ impl Fleet {
     /// The owner may not write a note yet.
     async fn without_notes() -> Self {
         let (bus, clock) = MemoryHub::scripted();
-        for unit in ["common", "owner", "bridge", "rules", "state"] {
+        for unit in [
+            "common", "owner", "bridge", "release", "rules", "state", "forge", "lander", "deploy",
+            "builder", "tester",
+        ] {
             let text = &CONTRACTS[&format!("{unit}/hub.toml")];
             let mut rights: Value = toml::from_str(text).unwrap();
             if unit == "owner" {
@@ -107,9 +124,54 @@ impl Fleet {
             { "name": "seat-ctl", "role": "controller" },
             { "name": "seat-arc", "role": "architect" },
             { "name": "seat-tri", "role": "triage" },
+            { "name": "seat-des", "role": "designer" },
         ]});
         bus.connect("rules").doc_create(RULES, rules).await.unwrap();
         Self { bus, clock }
+    }
+
+    async fn set_rules(&self, rules: Value) {
+        let hub = self.bus.connect("rules");
+        let there = hub.doc_get(RULES).await.unwrap().unwrap().revision;
+        hub.doc_update(RULES, rules, there).await.unwrap();
+    }
+
+    /// The rules get the section `deputy`, with these rows in its menu.
+    async fn give_deputy(&self, name: Option<&str>, menu: &[&str]) {
+        let row = json!({ "model": "model-a", "accounts": ["claude-a"] });
+        let models: serde_json::Map<String, Value> =
+            menu.iter().map(|m| ((*m).into(), row.clone())).collect();
+        let mut deputy = json!({ "host": "host-a", "models": models, "default": menu[0] });
+        if let Some(name) = name {
+            deputy["name"] = json!(name);
+        }
+        let hub = self.bus.connect("rules");
+        let mut rules = hub.doc_get(RULES).await.unwrap().unwrap().value;
+        rules["deputy"] = deputy;
+        self.set_rules(rules).await;
+    }
+
+    /// The rules get this table of powers, and a day of 20 tasks.
+    async fn table(&self, powers: Value) {
+        let hub = self.bus.connect("rules");
+        let mut rules = hub.doc_get(RULES).await.unwrap().unwrap().value;
+        rules["powers"] = powers;
+        rules["deputy"]["limits"] = json!({ "task": 20 });
+        self.set_rules(rules).await;
+    }
+
+    /// The deputy's `evt.roles.question`, as its bridge publishes it.
+    async fn deputy_says(&self, name: &str, thread: &str, id: &str, body: Value) {
+        let about = About {
+            ask: Some(thread.into()),
+            ..About::default()
+        };
+        let draft = Draft::new("evt.roles.question", body).id(id).about(about);
+        let draft = draft
+            .from_seat(name, "deputy")
+            .binding("claude-a", "model-a");
+        let bridge = self.bus.connect("bridge.host-a");
+        bridge.publish(draft).await.unwrap();
     }
 
     fn owner(&self) -> Arc<dyn Hub> {
@@ -159,9 +221,13 @@ impl Fleet {
     }
 
     async fn request(&self, who: &str, kind: &str, id: &str, body: Value) -> Reply {
+        self.ask(who, Draft::new(kind, body).id(id)).await
+    }
+
+    async fn ask(&self, who: &str, draft: Draft) -> Reply {
         let hub = self.bus.connect(who);
         let until = hub.clock().now() + Duration::hours(1);
-        let answer = hub.request(Draft::new(kind, body).id(id), until).await;
+        let answer = hub.request(draft, until).await;
         let Answer::Reply(m) = answer.unwrap() else {
             panic!("no answer")
         };
@@ -268,7 +334,7 @@ impl Fleet {
 
     async fn show(&self, args: &[&str]) -> anyhow::Result<hgl_ai_kit::command::Done> {
         let cmd = command::parse(args).unwrap();
-        command::read(&self.bus.connect("operator"), &cmd).await
+        command::read(&self.bus.connect("operator"), &cmd, None).await
     }
 }
 
@@ -408,6 +474,72 @@ async fn a_stopped_unit_goes_on_after_its_start() {
     }
 }
 
+/// The process ends right before or right after the event is published, and starts again once
+/// the hub no longer knows the event's id: one that is on the hub is not published again.
+#[tokio::test]
+async fn an_event_goes_out_once_also_after_a_day() {
+    let conversation = "c-1";
+    for (body, kind) in [
+        (accept(Q), "evt.owner.answer"),
+        (say(conversation, "And now?"), "evt.owner.said"),
+    ] {
+        for sent in [true, false] {
+            let fleet = Fleet::new().await;
+            let mut up = fleet.start().await;
+            fleet.question(&mut up).await;
+            let mut body = body.clone();
+            if body["id"] == conversation {
+                body["id"] = json!(fleet.said("r-0", start("The wording")).await);
+            }
+            let thread = body["id"].as_str().unwrap().to_owned();
+            // Every event is read. The service is stopped, so nothing goes on with the input
+            // before the next start.
+            fleet.check("h-1", "inputs").await;
+            up.stop().await.unwrap();
+            let tries = || {
+                let all = fleet.bus.sent_calls();
+                all.iter().filter(|(subject, _)| subject == kind).count()
+            };
+            let before = tries();
+            let record = format!("doc.owner.thread.{thread}");
+            // The record is written, then the event's place on it.
+            match sent {
+                true => fleet.bus.cut(&record, 1),
+                false => fleet.bus.cut(kind, 0),
+            }
+            let request = json!({ "env": { "id": "r-1", "kind": "req.owner.answer", "v": 1,
+                "time": "20261218T182000Z", "sender": "console" }, "body": body });
+            let place = Place::new("REQ", 1);
+            let request = Message::decode(request.to_string().as_bytes(), place).unwrap();
+            let limits = Live::default().refresh().limits();
+            let taken = store::take(fleet.owner().as_ref(), &request, &limits, None).await;
+            let stopped = matches!(taken, Ok(store::Outcome::Unfinished(_)));
+            assert!(stopped, "{kind} {sent}: {taken:?}");
+            assert_eq!(tries(), before + usize::from(sent), "{kind} {sent}");
+            assert_eq!(fleet.pending().await.len(), 1, "{kind} {sent}");
+
+            // Others go on meanwhile.
+            fleet
+                .seat_says(worker(), "q-4567cdef", "ask-2", ask())
+                .await;
+            fleet.clock.advance(Duration::hours(25));
+            let up = fleet.start().await;
+            assert!(fleet.pending().await.is_empty(), "{kind} {sent}");
+            // The hub in memory knows an id for ever, so the tries are counted.
+            assert_eq!(tries(), before + 1, "{kind} {sent}");
+            let own = fleet.bus.stored().into_iter().rfind(|m| m.subject == kind);
+            let place = own.unwrap().place.seq;
+            assert_eq!(fleet.thread(&thread).await["seq"], place, "{kind} {sent}");
+
+            // Asked again after its end, it does not go out again either.
+            fleet.owner_says("console", "r-1", body).await;
+            assert_eq!(tries(), before + 1, "{kind} {sent}");
+            assert!(fleet.pending().await.is_empty(), "{kind} {sent}");
+            up.stop().await.unwrap();
+        }
+    }
+}
+
 /// The note cannot be sent at once: the event is tried again until it is.
 #[tokio::test]
 async fn a_note_that_is_not_sent_is_tried_again() {
@@ -449,10 +581,10 @@ async fn one_of_two_answers_is_taken() {
     }
     let (one, two) = (fleet.owner(), fleet.owner());
     let gate = fleet.bus.gate(&format!("put:doc.owner.thread.{Q}"));
-    let first = store::take(one.as_ref(), &asked[0], &limits);
+    let first = store::take(one.as_ref(), &asked[0], &limits, None);
     let second = async {
         gate.reached().await;
-        let taken = store::take(two.as_ref(), &asked[1], &limits).await;
+        let taken = store::take(two.as_ref(), &asked[1], &limits, None).await;
         gate.open();
         taken
     };
@@ -516,7 +648,7 @@ async fn a_conversation() {
     assert_eq!(note.1["about"], json!({ "repo": "demo", "issue": 7 }));
     other["seat"] = json!("seat-tri");
     let refused = fleet.owner_says("console", "r-7", other).await;
-    assert!(refusal(&refused).contains("controller or architect"));
+    assert!(refusal(&refused).contains("the architect or a designer"));
 }
 
 #[tokio::test]
@@ -548,6 +680,353 @@ async fn only_the_operator_relays() {
         text.starts_with("[owner] Answer from HPH, relayed by the operator:"),
         "{text}"
     );
+}
+
+fn chosen(mut body: Value, model: &str) -> Value {
+    body["model"] = json!(model);
+    body
+}
+
+/// With the section `deputy` a conversation that names no seat goes to it; a named one goes
+/// where it did, and to a designer.
+#[tokio::test]
+async fn a_conversation_goes_to_the_deputy() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let mut named = start("To the deputy");
+    named["seat"] = json!("deputy");
+    let none = fleet.owner_says("console", "r-0", named.clone()).await;
+    assert!(refusal(&none).contains("conversations address"));
+    let before = fleet.said("r-1", start("Before")).await;
+    assert_eq!(fleet.thread(&before).await["seat"], "seat-ctl");
+
+    fleet.give_deputy(None, &["quick", "deep"]).await;
+    let (_, detail) = fleet.check("h-1", "controller").await;
+    assert_eq!(detail, "a conversation goes to deputy");
+    for (id, seat, to) in [
+        ("r-2", None, "deputy"),
+        ("r-3", Some("deputy"), "deputy"),
+        ("r-4", Some("seat-ctl"), "seat-ctl"),
+        ("r-5", Some("seat-arc"), "seat-arc"),
+        ("r-6", Some("seat-des"), "seat-des"),
+    ] {
+        let mut body = start("Who?");
+        if let Some(seat) = seat {
+            body["seat"] = json!(seat);
+        }
+        let c = fleet.said(id, body).await;
+        assert_eq!(fleet.thread(&c).await["seat"], to, "{id}");
+    }
+    named["seat"] = json!("seat-tri");
+    let refused = fleet.owner_says("console", "r-7", named).await;
+    assert!(refusal(&refused).contains("conversations address"));
+    // The one from before stays the controller's.
+    fleet.said("r-8", say(&before, "And now?")).await;
+    let notes = fleet.notes(7).await;
+    let to: Vec<_> = notes.iter().map(|n| n.1["to"].as_str().unwrap()).collect();
+    let of = |seat: &str| to.iter().filter(|to| **to == seat).count();
+    assert_eq!((of("deputy"), of("seat-ctl")), (2, 3), "{to:?}");
+
+    fleet.give_deputy(Some("peer"), &["quick"]).await;
+    let c = fleet.said("r-9", start("Renamed")).await;
+    assert_eq!(fleet.thread(&c).await["seat"], "peer");
+}
+
+/// The deputy's threads stay its own under a new name, whoever has the old one then.
+#[tokio::test]
+async fn a_renamed_deputy_keeps_its_threads() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Before")).await;
+    fleet.notes(1).await;
+    fleet.give_deputy(Some("peer"), &["quick"]).await;
+    fleet.said("r-2", say(&c, "And now?")).await;
+    let notes = fleet.notes(2).await;
+    let to: Vec<_> = notes.iter().map(|n| n.1["to"].as_str().unwrap()).collect();
+    assert_eq!(to, ["deputy", "peer"]);
+
+    let message = json!({ "type": "message", "text": "Here." });
+    fleet.deputy_says("peer", &c, "m-1", message.clone()).await;
+    // Its turn from before the change ends after it.
+    fleet
+        .deputy_says("deputy", &c, "m-2", message.clone())
+        .await;
+    let other = Seat::Control {
+        name: "deputy".into(),
+    };
+    fleet.seat_says(other, &c, "m-3", message).await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    assert_eq!(handled(&mut up, "m-2").await, Handled::Done);
+    assert!(matches!(handled(&mut up, "m-3").await, Handled::Refused(_)));
+}
+
+/// Many links stay beside the record, which has the first of them.
+#[tokio::test]
+async fn every_link_is_kept() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Which?")).await;
+    let links: Vec<_> = (1..=5000)
+        .map(|n| json!({ "to": format!("demo#{n}"), "text": "One of the many records" }))
+        .collect();
+    let body = json!({ "type": "message", "text": "These.", "links": links });
+    fleet.deputy_says("deputy", &c, "m-1", body).await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    let t = fleet.thread(&c).await;
+    let kept = t["messages"][1]["links"].as_array().unwrap();
+    assert!(!kept.is_empty() && kept[..] == links[..kept.len()]);
+    assert!(json!(kept).to_string().len() <= 16 << 10);
+    assert_eq!(
+        (&t["cut"], &t["messages"][1]["body"]),
+        (&json!(true), &json!("These."))
+    );
+    let full = async || fleet.show(&["show", &c]).await.unwrap().value;
+    assert_eq!(full().await["messages"][1]["links"], json!(links));
+    // Also once the record has dropped the message.
+    for i in 0..52 {
+        fleet.said(&format!("s-{i}"), say(&c, "More.")).await;
+    }
+    assert_eq!(fleet.thread(&c).await["older"], 4);
+    assert_eq!(full().await["messages"][1]["links"], json!(links));
+}
+
+/// A note names its thread and message, and to the deputy the model: the message's, or else
+/// the thread's.
+#[tokio::test]
+async fn a_note_has_its_place_and_the_model() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let early = chosen(start("Early"), "deep");
+    let early = fleet.owner_says("console", "r-0", early).await;
+    assert!(refusal(&early).contains("the rules have no menu"));
+
+    fleet.give_deputy(None, &["quick", "deep"]).await;
+    let c = fleet.said("r-1", chosen(start("A model"), "deep")).await;
+    fleet
+        .said("r-2", chosen(say(&c, "Shortly?"), "quick"))
+        .await;
+    assert_eq!(fleet.thread(&c).await["model"], "deep");
+    fleet.said("r-3", say(&c, "And at length?")).await;
+    let plain = fleet.said("r-4", start("No model")).await;
+    // Another seat answers with its own model.
+    fleet.said("r-5", chosen(say(Q, "Well?"), "deep")).await;
+    let before = fleet.thread(&c).await;
+    for (id, body) in [
+        ("r-6", chosen(say(&c, "Now?"), "best")),
+        ("r-7", chosen(start("Now?"), "best")),
+    ] {
+        let refused = fleet.owner_says("console", id, body).await;
+        let why = refusal(&refused);
+        assert!(
+            ["\"best\"", "quick", "deep"]
+                .iter()
+                .all(|w| why.contains(w)),
+            "{why}"
+        );
+    }
+    assert_eq!(fleet.thread(&c).await, before);
+    // The thread's row has gone from the menu, whose default then answers.
+    fleet.give_deputy(None, &["quick"]).await;
+    fleet.said("r-8", say(&c, "Still there?")).await;
+
+    let notes = fleet.notes(6).await;
+    for (thread, message, model) in [
+        (c.as_str(), "r-1", json!("deep")),
+        (c.as_str(), "r-2", json!("quick")),
+        (c.as_str(), "r-3", json!("deep")),
+        (plain.as_str(), "r-4", Value::Null),
+        (Q, "r-5", Value::Null),
+        (c.as_str(), "r-8", Value::Null),
+    ] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.1["kind"], "note.said");
+        assert_eq!(
+            (&note.2["thread"], &note.2["model"]),
+            (&json!(thread), &model),
+            "{message}"
+        );
+    }
+}
+
+/// A choice that stays is the thread's for each later message that names none, until the next
+/// one that stays.
+#[tokio::test]
+async fn a_model_chosen_later_stays() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.give_deputy(None, &["quick", "deep", "long"]).await;
+    let stays = |mut body: Value, stays: bool| {
+        body["model_stays"] = json!(stays);
+        body
+    };
+    let c = fleet.said("r-1", chosen(start("A model"), "quick")).await;
+    let say = |text: &str| say(&c, text);
+    let says = async |id: &str, body: Value| {
+        let draft = Draft::new("req.owner.answer", body).v(2).id(id);
+        fleet.ask("console", draft).await
+    };
+    for (id, body, of_thread) in [
+        (
+            "r-2",
+            stays(chosen(say("From now on"), "deep"), true),
+            "deep",
+        ),
+        ("r-3", say("Which?"), "deep"),
+        (
+            "r-4",
+            stays(chosen(say("Only this"), "quick"), false),
+            "deep",
+        ),
+        ("r-5", chosen(say("This too"), "quick"), "deep"),
+        ("r-6", say("And now?"), "deep"),
+        ("r-7", stays(chosen(say("Another"), "long"), true), "long"),
+        ("r-8", say("At last?"), "long"),
+    ] {
+        let reply = says(id, body).await;
+        assert_eq!(reply.state, State::Done, "{id}: {reply:?}");
+        assert_eq!(fleet.thread(&c).await["model"], of_thread, "{id}");
+    }
+    // The same request again sets nothing back.
+    let again = stays(chosen(say("From now on"), "deep"), true);
+    let again = says("r-2", again).await;
+    assert_ne!(again.state, State::Refused);
+    let before = fleet.thread(&c).await;
+    assert_eq!(before["model"], "long");
+
+    let none = says("r-9", stays(say("No model"), true)).await;
+    assert!(refusal(&none).contains("`model_stays`"));
+    let unknown = stays(chosen(say("Not there"), "best"), true);
+    let unknown = says("r-10", unknown).await;
+    assert!(refusal(&unknown).contains("\"best\""));
+    assert_eq!(fleet.thread(&c).await, before);
+
+    let notes = fleet.notes(8).await;
+    for (message, model) in [
+        ("r-1", "quick"),
+        ("r-2", "deep"),
+        ("r-3", "deep"),
+        ("r-4", "quick"),
+        ("r-5", "quick"),
+        ("r-6", "deep"),
+        ("r-7", "long"),
+        ("r-8", "long"),
+    ] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.2["model"], model, "{message}");
+    }
+}
+
+/// In v1 `model_stays` is a field that nobody knows, whatever is in it.
+#[tokio::test]
+async fn a_model_does_not_stay_by_v1() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.give_deputy(None, &["quick", "deep"]).await;
+    let c = fleet.said("r-1", chosen(start("A model"), "quick")).await;
+    for (id, model, stays) in [
+        ("r-2", Some("deep"), json!(true)),
+        ("r-3", Some("deep"), json!("thread")),
+        ("r-4", None, json!(true)),
+    ] {
+        let mut body = say(&c, "By v1");
+        if let Some(model) = model {
+            body["model"] = json!(model);
+        }
+        body["model_stays"] = stays;
+        fleet.said(id, body).await;
+        assert_eq!(fleet.thread(&c).await["model"], "quick", "{id}");
+    }
+    let notes = fleet.notes(4).await;
+    for (message, model) in [("r-2", "deep"), ("r-3", "deep"), ("r-4", "quick")] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.2["model"], model, "{message}");
+    }
+}
+
+/// What the deputy says keeps what it rests on, and the model that said it.
+#[tokio::test]
+async fn the_deputys_messages_keep_their_links() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Which?")).await;
+    let links = json!([{ "to": "example-repo#3", "text": "The plan" },
+        { "to": "doc.state.task.demo.12" }]);
+    for (id, mut body) in [
+        (
+            "m-1",
+            json!({ "links": links, "thread_only": true, "model": "forged" }),
+        ),
+        ("m-2", json!({ "unknown": true })),
+        ("m-3", json!({ "asks_back": true })),
+    ] {
+        body["type"] = json!("message");
+        body["text"] = json!("So.");
+        fleet.deputy_says("deputy", &c, id, body).await;
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+    }
+    let t = fleet.thread(&c).await;
+    assert_eq!(t["projects"], json!(["example-repo"]));
+    let fields = |n: usize| {
+        let m = &t["messages"][n];
+        ["links", "thread_only", "unknown", "asks_back", "model"].map(|field| m[field].clone())
+    };
+    let (yes, no, model) = (json!(true), Value::Null, json!("model-a"));
+    assert_eq!(
+        fields(1),
+        [links, yes.clone(), no.clone(), no.clone(), model.clone()]
+    );
+    assert_eq!(
+        fields(2),
+        [
+            no.clone(),
+            no.clone(),
+            yes.clone(),
+            no.clone(),
+            model.clone()
+        ]
+    );
+    assert_eq!(fields(3), [no.clone(), no.clone(), no, yes, model]);
+}
+
+/// In the deputy's thread no other seat is heard, also once the rules have no deputy.
+#[tokio::test]
+async fn the_deputy_alone_answers_in_its_thread() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Who answers?")).await;
+    let mut named = start("The controller");
+    named["seat"] = json!("seat-ctl");
+    let other = fleet.said("r-2", named).await;
+    // Each has its event's place by now.
+    fleet.notes(2).await;
+    let before = fleet.thread(&c).await;
+    let ctl = || Seat::Control {
+        name: "seat-ctl".into(),
+    };
+    let message = json!({ "type": "message", "text": "I do." });
+    fleet.seat_says(ctl(), &c, "m-1", message.clone()).await;
+    fleet.seat_says(worker(), &c, "m-2", message.clone()).await;
+    fleet.set_rules(json!({ "seat": [] })).await;
+    fleet.seat_says(ctl(), &c, "m-3", message.clone()).await;
+    for id in ["m-1", "m-2", "m-3"] {
+        let Handled::Refused(why) = handled(&mut up, id).await else {
+            panic!("{id} is taken")
+        };
+        assert!(why.contains("deputy alone answers"), "{why}");
+    }
+    assert_eq!(fleet.thread(&c).await, before);
+    fleet
+        .deputy_says("deputy", &c, "m-4", message.clone())
+        .await;
+    assert_eq!(handled(&mut up, "m-4").await, Handled::Done);
+    // In another seat's thread every seat is heard, as before.
+    fleet.seat_says(worker(), &other, "m-5", message).await;
+    assert_eq!(handled(&mut up, "m-5").await, Handled::Done);
 }
 
 /// What a seat says of a thread that is not there, or twice, changes nothing.
@@ -645,10 +1124,10 @@ async fn every_word_is_kept() {
     let hub = RelayHub::of(&relay.env(), Arc::new(fleet.clock.clone()));
     let hub = hub.unwrap().unwrap();
     let list = command::parse(&["list"]).unwrap();
-    let list = command::read(&hub, &list).await.unwrap();
+    let list = command::read(&hub, &list, None).await.unwrap();
     assert!(list.text.starts_with(Q), "{}", list.text);
     let show = command::parse(&["show", Q]).unwrap();
-    let shown = command::read(&hub, &show).await.unwrap();
+    let shown = command::read(&hub, &show, None).await.unwrap();
     assert_eq!(shown.value, t);
     assert!(
         shown.text.contains("11 older messages are left out"),
@@ -663,7 +1142,7 @@ async fn every_word_is_kept() {
         let m = m.decode().ok()?;
         (m.env.id == "r-3" && m.env.kind == "req.owner.answer").then_some(m)
     });
-    let taken = store::take(fleet.owner().as_ref(), &old.unwrap(), &limits).await;
+    let taken = store::take(fleet.owner().as_ref(), &old.unwrap(), &limits, None).await;
     let Ok(store::Outcome::Taken(taken)) = taken else {
         panic!("{taken:?}")
     };
@@ -675,6 +1154,54 @@ async fn every_word_is_kept() {
     let refused = fleet.owner_says("console", "r-huge", say(Q, &huge)).await;
     assert!(refusal(&refused).contains("too long to deliver"));
     assert_eq!(fleet.thread(Q).await["older"], 11);
+}
+
+/// The note clips a long option, and the thread keeps it whole: an answer that would not fit
+/// there is refused before anything is written, and a shorter one is taken.
+#[tokio::test]
+async fn an_answer_fits_where_it_is_kept() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    let mut asked = ask();
+    asked["options"][1]["line"] = json!("o".repeat(700 << 10));
+    fleet.seat_says(worker(), Q, "ask-1", asked).await;
+    assert_eq!(handled(&mut up, "ask-1").await, Handled::Done);
+    let mut long = accept(Q);
+    long["note"] = json!("n".repeat(400 << 10));
+    let refused = fleet.owner_says("console", "r-1", long).await;
+    assert!(refusal(&refused).contains("too long to keep"));
+    assert!(fleet.pending().await.is_empty() && fleet.events().is_empty());
+    assert_eq!(fleet.thread(Q).await["state"], "open");
+    fleet.said("r-2", accept(Q)).await;
+    fleet.notes(1).await;
+}
+
+/// What the hub takes for no repository names no task: the conversation goes on without one,
+/// also where it was opened with it before that was checked.
+#[tokio::test]
+async fn a_bad_repository_strands_no_conversation() {
+    let fleet = Fleet::new().await;
+    let up = fleet.start().await;
+    let mut ids = Vec::new();
+    for issue in [".demo#1".to_owned(), format!("{}#1", "r".repeat(101))] {
+        let mut body = start("Cadence");
+        body["issue"] = json!(issue);
+        let id = fleet.said(&format!("r-{}", ids.len()), body).await;
+        assert_eq!(fleet.thread(&id).await["issue"], json!(issue));
+        ids.push(id);
+    }
+    fleet.notes(2).await;
+    up.stop().await.unwrap();
+    let hub = fleet.owner();
+    let name = format!("doc.owner.opened.{}", ids[0]);
+    let doc = hub.doc_get(&name).await.unwrap().unwrap();
+    let mut old = doc.value;
+    assert!(old["about"].is_null());
+    old["about"] = json!({ "repo": ".demo", "issue": 1 });
+    hub.doc_update(&name, old, doc.revision).await.unwrap();
+    let _up = fleet.start().await;
+    fleet.said("r-9", say(&ids[0], "And now?")).await;
+    fleet.notes(3).await;
 }
 
 /// The words of a card: what each option leads to, why one is suggested and an example, as
@@ -804,7 +1331,12 @@ async fn the_operator_closes_a_thread() {
         fleet.texts(Q).await,
         ["closed by the operator: asked again"]
     );
-    assert!(fleet.sent("note.").is_empty());
+    let notes = fleet.sent("note.");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].1["kind"], "note.answer");
+    assert_eq!(notes[0].2["closed"], true);
+    assert!(notes[0].2["by"].is_null());
+    assert!(fleet.events().is_empty());
 }
 
 #[tokio::test]
@@ -1046,7 +1578,7 @@ async fn a_decision_is_made_corrected_and_struck() {
         .iter()
         .find_map(|m| m.decode().ok().filter(|m| m.env.id == "r-2"));
     let calls = fleet.bus.sent_calls().len();
-    let taken = store::take(fleet.owner().as_ref(), &first.unwrap(), &limits).await;
+    let taken = store::take(fleet.owner().as_ref(), &first.unwrap(), &limits, None).await;
     assert!(matches!(taken, Ok(store::Outcome::Taken(t)) if t.repeated));
     assert_eq!(fleet.bus.sent_calls().len(), calls);
 
@@ -1200,6 +1732,78 @@ async fn a_stopped_unit_finishes_a_decision() {
                     "{step}"
                 );
             }
+        }
+    }
+}
+
+/// The process ends right before or right after `evt.owner.decided` is published, and starts
+/// again once the hub no longer knows the event's id: one that is on the hub is not published
+/// again.
+#[tokio::test]
+async fn a_decision_event_goes_out_once_also_after_a_day() {
+    let kind = "evt.owner.decided";
+    for kind_of in ["decide", "correct", "strike"] {
+        for cut in ["before publish", "before place", "before clear"] {
+            let fleet = Fleet::new().await;
+            let up = fleet.start().await;
+            let c = fleet.said("r-0", start("The wording")).await;
+            let body = match kind_of {
+                "decide" => decide(&c, "Release weekly."),
+                "correct" => {
+                    let d = fleet.decides("r-a", decide(&c, "Release weekly.")).await;
+                    correct(&c, &d, json!({ "line": "Release every two weeks." }))
+                }
+                _ => {
+                    let d = fleet.decides("r-a", decide(&c, "Release weekly.")).await;
+                    strike(&c, &d)
+                }
+            };
+            // Every event is read. The service is stopped, so nothing goes on with the input
+            // before the next start.
+            fleet.check("h-1", "inputs").await;
+            up.stop().await.unwrap();
+            let tries = || {
+                let all = fleet.bus.sent_calls();
+                all.iter().filter(|(subject, _)| subject == kind).count()
+            };
+            let before = tries();
+            let record = format!("doc.owner.thread.{c}");
+            let sent = cut != "before publish";
+            // The record, then the event's place on it, then the pending document's end.
+            match cut {
+                "before publish" => fleet.bus.cut(kind, 0),
+                "before place" => fleet.bus.cut(&record, 1),
+                _ => fleet.bus.cut("doc.owner.pending.r-1", 2),
+            }
+            let request = json!({ "env": { "id": "r-1", "kind": "req.owner.answer", "v": 1,
+                "time": "20261218T182000Z", "sender": "console" }, "body": body });
+            let place = Place::new("REQ", 1);
+            let request = Message::decode(request.to_string().as_bytes(), place).unwrap();
+            let limits = Live::default().refresh().limits();
+            let taken = store::take(fleet.owner().as_ref(), &request, &limits, None).await;
+            let stopped = matches!(taken, Ok(store::Outcome::Unfinished(_)));
+            assert!(stopped, "{kind_of} {cut}: {taken:?}");
+            assert_eq!(tries(), before + usize::from(sent), "{kind_of} {cut}");
+            assert_eq!(fleet.pending().await.len(), 1, "{kind_of} {cut}");
+
+            // Others go on meanwhile.
+            fleet
+                .seat_says(worker(), "q-4567cdef", "ask-2", ask())
+                .await;
+            fleet.clock.advance(Duration::hours(25));
+            let up = fleet.start().await;
+            assert!(fleet.pending().await.is_empty(), "{kind_of} {cut}");
+            // The hub in memory knows an id for ever, so the tries are counted.
+            assert_eq!(tries(), before + 1, "{kind_of} {cut}");
+            let own = fleet.bus.stored().into_iter().rfind(|m| m.subject == kind);
+            let place = own.unwrap().place.seq;
+            assert_eq!(fleet.thread(&c).await["seq"], place, "{kind_of} {cut}");
+
+            // Asked again after its end, it does not go out again either.
+            fleet.owner_says("console", "r-1", body).await;
+            assert_eq!(tries(), before + 1, "{kind_of} {cut}");
+            assert!(fleet.pending().await.is_empty(), "{kind_of} {cut}");
+            up.stop().await.unwrap();
         }
     }
 }
@@ -1442,7 +2046,7 @@ async fn the_terminals_words_are_a_record_of_their_day() {
     let up = fleet.start().await;
     let limits = Live::default().refresh().limits();
     for stored in fleet.sent_requests() {
-        store::take(fleet.owner().as_ref(), &stored, &limits)
+        store::take(fleet.owner().as_ref(), &stored, &limits, None)
             .await
             .unwrap();
     }

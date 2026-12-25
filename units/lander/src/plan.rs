@@ -6,7 +6,9 @@ use crate::{
     evidence::{Target, earlier},
     journal::{Work, current_visit},
     landing::Staged,
+    past::{AskedOn, Base, Past},
     queue::LandAsk,
+    redact::redact,
     standing::{self, Status, Unmet, blocked, ends, fails},
 };
 use anyhow::{Context, Result, ensure};
@@ -21,6 +23,8 @@ pub const REPOSITORY: &str = "repository";
 pub const KIT: &str = "kit";
 /// `contracts/`.
 pub const CONTRACTS: &str = "contracts";
+/// The one unit that packs the artifacts of others (`required::packs_nothing`).
+pub const RELEASE: &str = "release";
 /// The targets that no directory under `units/` has the name of.
 const RESERVED: [&str; 3] = [REPOSITORY, KIT, CONTRACTS];
 
@@ -101,14 +105,14 @@ fn refresh(paths: &BTreeSet<String>) -> bool {
         && paths.iter().all(|p| kit_dependency(p) || unit_lock(p))
 }
 
-/// The units that these paths of a merge by another lander touch, which can be
-/// several. As after a landing by the rules, a refresh of the kit is none.
+/// The units that these paths of one step of `main` touch, which can be several. The
+/// lock of a unit does not count in a step that touches the kit, whatever else is in it:
+/// the builder makes no version of the unit of it (`version_at` in units/builder/src/lane.rs).
 pub fn units(paths: &BTreeSet<String>) -> BTreeSet<String> {
-    if refresh(paths) {
-        return BTreeSet::new();
-    }
+    let kit = paths.iter().any(|p| p.split('/').next() == Some(KIT));
+    let paths = paths.iter().filter(|p| !(kit && unit_lock(p)));
     let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-';
-    let below = paths.iter().filter_map(|p| p.strip_prefix("units/"));
+    let below = paths.filter_map(|p| p.strip_prefix("units/"));
     below
         .filter_map(|rest| rest.split_once('/'))
         .map(|(unit, _)| unit)
@@ -173,8 +177,6 @@ pub fn unit_of(repo: &str, rows: &Value, paths: &BTreeSet<String>) -> Result<Str
     if units.next().is_some() {
         return Err(blocked("the change crosses units"));
     }
-    // The first two passes build a unit alone (#2410, release packing).
-    ensure!(unit != "release", "no packed inputs for the release unit");
     Ok(unit.into())
 }
 
@@ -208,6 +210,38 @@ pub enum Told {
 /// By the id of the gate request, with the ask that it is for.
 pub type Asked = BTreeMap<String, (String, Told)>;
 
+/// What is saved of a gate before this request for it leaves. `saved` has the gates so far.
+/// `ahead` is the staged merge that the ask is to stand on, with the requests under it.
+pub fn asked_on(
+    ask: &LandAsk,
+    request: &Draft,
+    saved: &[AskedOn],
+    ahead: Option<&(String, Vec<String>)>,
+) -> Result<AskedOn> {
+    let text = |key: &str| {
+        let text = request.body[key].as_str().map(str::to_owned);
+        text.with_context(|| format!("a gate request without {key}"))
+    };
+    let (unit, main) = (text("unit")?, text("base")?);
+    let platform = stated(&request.body);
+    let on = match ahead.filter(|(base, _)| *base == main) {
+        Some((_, on)) => on.clone(),
+        // Asked for again on the base that it has.
+        None => {
+            let mut rows = saved.iter();
+            let row = rows.find(|r| r.is_of(&ask.request, &unit, &platform) && r.main == main);
+            row.map_or_else(Vec::new, |row| row.on.clone())
+        }
+    };
+    Ok(AskedOn {
+        request: ask.request.clone(),
+        unit,
+        platform,
+        main,
+        on,
+    })
+}
+
 pub struct Gate<'a> {
     pub ask: &'a LandAsk,
     pub staged: &'a Staged,
@@ -220,12 +254,16 @@ pub struct Gate<'a> {
     /// The EVT place that began the head's current visit.
     pub after: u64,
     pub asked: &'a Asked,
+    /// The gates on earlier `main`s. `None`: only one on the staged main counts.
+    pub past: Option<&'a Past<'a>>,
 }
 
 pub enum State {
     Pass(Work),
     /// Send this request.
     Open(Box<Draft>),
+    /// Send this request again. The builder took it, and its reply did not arrive.
+    Unheard(Box<Draft>),
     /// The builder did not take the last request, for this reason. The next is
     /// not due yet.
     Held(String),
@@ -236,21 +274,33 @@ pub enum State {
 }
 
 impl Gate<'_> {
-    fn target(&self) -> Target<'_> {
+    fn target<'a>(&'a self, main: &'a str) -> Target<'a> {
         Target {
             repo: &self.ask.repo,
             pr: self.ask.pr,
             issue: self.ask.task(),
             head: &self.ask.head,
-            main: &self.staged.main,
+            main,
         }
     }
 
-    fn request(&self, platform: &str, after: &str) -> Result<Draft> {
+    /// The earlier main of a gate, if that counts on the staged one. One that cannot be
+    /// compared does not, so a gate on the main of now can go ahead. The checks of an
+    /// attempt fail on it ([Past::require]).
+    async fn earlier_main(&self, main: &str) -> Option<Base> {
+        let past = self.past.filter(|_| main != self.staged.main)?;
+        past.counts(main).await.unwrap_or_else(|e| {
+            let why = redact(&format!("{e:#}"));
+            tracing::warn!(main, %why, "an earlier gate cannot be compared");
+            None
+        })
+    }
+
+    fn request(&self, main: &str, platform: &str, after: &str) -> Result<Draft> {
         let key = [
             self.ask.request.as_str(),
             &self.ask.head,
-            &self.staged.main,
+            main,
             self.unit,
             platform,
             after,
@@ -270,7 +320,7 @@ impl Gate<'_> {
             "id":id,
             "repo":self.ask.repo,
             "head":self.ask.head,
-            "base":self.staged.main,
+            "base":main,
             "issue":self.ask.pr,
             // `false` lets the builder leave out steps by their `paths`.
             "full":self.unit != REPOSITORY,
@@ -302,7 +352,8 @@ impl Gate<'_> {
             .filter(|m| current_visit(m, self.originals, self.after))
     }
 
-    /// A pass of this head on this main, whoever asked for it. The newest
+    /// A pass of this head on this main, or on an earlier one that still counts
+    /// ([Past]), whoever asked for it. The newest
     /// that still stands: the records behind both statements are read. If none
     /// does, why the newest pass of each build was refused, by the build's id.
     async fn pass(
@@ -327,12 +378,25 @@ impl Gate<'_> {
                     .or_insert_with(|| "its build names no recipe".into());
                 continue;
             };
+            let on = built.body["base_sha"].as_str().unwrap_or_default();
+            let base = self.earlier_main(on).await;
+            let (main, tree) = match &base {
+                Some(base) => (&base.main, &base.tree),
+                None => (&self.staged.main, &self.staged.tree),
+            };
+            // Without its tree it cannot be told what an earlier one was built from.
+            if base.is_some() && built.body["tree"] != *tree {
+                refused
+                    .entry(id)
+                    .or_insert_with(|| "its build states another tree".into());
+                continue;
+            }
             let packed = BTreeMap::new();
             let want = Want {
-                target: self.target(),
+                target: self.target(main),
                 unit: self.unit,
                 platform,
-                tree: &self.staged.tree,
+                tree,
                 build_recipe,
                 test_recipe: self.test_recipe,
                 packed: &packed,
@@ -346,6 +410,7 @@ impl Gate<'_> {
                         build_recipe,
                         test_recipe: self.test_recipe,
                         packed,
+                        base,
                     }));
                 }
                 // Unread is not refuted: the next look reads it again.
@@ -380,18 +445,80 @@ impl Gate<'_> {
         Some(format!("build {id} at EVT {at} is {}", earlier(self.after)))
     }
 
+    /// What already decides on the staged main: a pass, or as `Err` a failure of the work
+    /// that was last asked for. `None`: nothing does yet, and nothing is asked for.
+    pub async fn decided(&self, hub: &dyn Hub, platform: &str) -> Result<Option<Work>> {
+        let refusals = match self.pass(hub, platform).await? {
+            Ok(work) => return Ok(Some(work)),
+            Err(refusals) => refusals,
+        };
+        let asked = |past: &Past<'_>| {
+            let main = past.asked_on(&self.ask.request, self.unit, platform)?;
+            Some(main.to_owned())
+        };
+        let Some(main) = self.past.and_then(asked) else {
+            return Ok(None);
+        };
+        let base = self.earlier_main(&main).await;
+        if base.is_none() && main != self.staged.main {
+            return Ok(None);
+        }
+        let tree = base.as_ref().map(|base| base.tree.as_str());
+        match self.work(hub, platform, &main, tree, &refusals).await {
+            Err(e) if e.is::<HubError>() || is_end(&e) => Err(e),
+            _ => Ok(None),
+        }
+    }
+
     /// `Err` ends the ask: the gate failed, or was not run.
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
         let refusals = match self.pass(hub, platform).await? {
             Ok(work) => return Ok(State::Pass(work)),
             Err(refusals) => refusals,
         };
+        // Asked for on an earlier main, it stays there for as long as that counts.
+        let on = |past: &Past<'_>| {
+            let main = past.asked_on(&self.ask.request, self.unit, platform)?;
+            Some(main.to_owned())
+        };
+        if let Some(main) = self.past.and_then(on)
+            && let Some(base) = self.earlier_main(&main).await
+        {
+            let state = self
+                .work(
+                    hub,
+                    platform,
+                    &base.main,
+                    Some(base.tree.as_str()),
+                    &refusals,
+                )
+                .await;
+            // What neither proves the gate nor ends the ask is asked for anew.
+            let anew = |e: &anyhow::Error| !e.is::<HubError>() && !is_end(e);
+            if !state.as_ref().is_err_and(anew) {
+                return state;
+            }
+        }
+        self.work(hub, platform, &self.staged.main, None, &refusals)
+            .await
+    }
+
+    /// Where the work stands that was asked for on this main. `tree`: what a build on an
+    /// earlier one has to state, also for its failure to count.
+    async fn work(
+        &self,
+        hub: &dyn Hub,
+        platform: &str,
+        main: &str,
+        tree: Option<&str>,
+        refusals: &BTreeMap<String, String>,
+    ) -> Result<State> {
         let mut after = String::new();
         let mut seen = BTreeSet::new();
         let mut refused = false;
         let mut held = None;
         loop {
-            let request = self.request(platform, &after)?;
+            let request = self.request(main, platform, &after)?;
             let id = request.body["id"].as_str().expect("build id").to_owned();
             ensure!(seen.insert(id.clone()), "gate work replaced in a circle");
             if let Some(b) = self
@@ -406,6 +533,10 @@ impl Gate<'_> {
             else {
                 let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
                 match sent.map(|(_, told)| told) {
+                    // The builder records a build before it replies.
+                    None if recorded(hub, &id).await? => {
+                        return Ok(State::Unheard(Box::new(request)));
+                    }
                     None => {
                         let now = hub.clock().now();
                         return Ok(match held {
@@ -428,6 +559,10 @@ impl Gate<'_> {
                 continue;
             };
             ensure!(stated(b) == platform, "a gate built on another platform");
+            ensure!(
+                tree.is_none_or(|tree| b["base_sha"] == *main && b["tree"] == *tree),
+                "the build {id} states another main or tree"
+            );
             if any_replaced(&records(hub, BUILD, &id).await?) {
                 after = id;
                 continue;
@@ -464,6 +599,10 @@ impl Gate<'_> {
 
 const BUILD: &str = "doc.builder.build";
 const RUN: &str = "doc.tester.run";
+
+async fn recorded(hub: &dyn Hub, build: &str) -> Result<bool> {
+    Ok(hub.doc_get(&format!("{BUILD}.{build}")).await?.is_some())
+}
 
 async fn record(hub: &dyn Hub, kind: &str, id: &str) -> Result<Value> {
     let doc = hub.doc_get(&format!("{kind}.{id}")).await?;
@@ -502,6 +641,11 @@ async fn run_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether this ends an ask.
+pub(crate) fn is_end(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end)
 }
 
 fn failed(what: &str, platform: &str, id: &str) -> anyhow::Error {
@@ -543,6 +687,12 @@ mod tests {
             (&["units/a/x", "kit/Cargo.toml"], &["a"]),
             // The kit's refresh deploys nothing.
             (&["kit/Cargo.lock", "units/a/Cargo.lock"], &[]),
+            (&["kit/Cargo.lock", "units/a/Cargo.lock", "docs/a"], &[]),
+            (&["kit/src/a.rs", "units/a/Cargo.lock"], &[]),
+            (
+                &["kit/Cargo.lock", "units/a/Cargo.lock", "units/b/x"],
+                &["b"],
+            ),
             (&["units/a/Cargo.lock"], &["a"]),
             // A file beside the units, and names that no unit has.
             (&["units/README.md", "units/kit/x", "units/A b/x"], &[]),
@@ -620,13 +770,10 @@ mod tests {
             assert!(e.to_string().contains(why), "{names:?}: {e}");
             assert!(ends_ask(&e), "{names:?}");
         }
-        for (names, why) in [
-            (&["units/release/a"][..], "release unit"),
-            (&[], "touches no path"),
-        ] {
-            let e = unit(&units, names).unwrap_err();
-            assert!(e.to_string().contains(why), "{names:?}: {e}");
-        }
+        let e = unit(&units, &[]).unwrap_err();
+        assert!(e.to_string().contains("touches no path"), "{e}");
+        // Whether it has a gate is for its list to say (`required::packs_nothing`).
+        assert_eq!(unit(&units, &["units/release/a"]).unwrap(), RELEASE);
         // The owner can still set them, so the ask waits.
         for none in [Value::Null, json!({})] {
             let e = unit(&none, &["src/a"]).unwrap_err();
@@ -791,8 +938,9 @@ mod tests {
                 originals: &[],
                 after: visit,
                 asked: &Asked::new(),
+                past: None,
             }
-            .request(platform, after)
+            .request(&staged(main).main, platform, after)
             .unwrap()
         };
         let gate = |main: &str, platform: &str, after: &str| gate_in(3, main, platform, after);
@@ -850,6 +998,7 @@ mod tests {
                 originals: &originals,
                 after,
                 asked: &Asked::new(),
+                past: None,
             };
             gate.earlier(&platform)
         };
@@ -892,6 +1041,7 @@ mod tests {
                 originals: &[],
                 after: 0,
                 asked,
+                past: None,
             };
             gate.state(&hub, "linux-x86_64").await
         };
@@ -968,6 +1118,7 @@ mod tests {
                 originals: &[],
                 after: 0,
                 asked: &asked,
+                past: None,
             };
             let State::Open(first) = gate.state(&hub.connect("lander"), "linux-x86_64").await?
             else {

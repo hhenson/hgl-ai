@@ -1,26 +1,30 @@
 //! The lock, checkout, launch and completion of one task turn.
 use crate::pin::Want;
 use crate::{
-    Env, Git, TaskFile, TreeError, Trees, check_head,
+    Env, Git, TaskFile, TreeError, Trees, ask, base, check_head,
     job::{Job, turn_id},
     launch::{self, Run},
     limits::{Limits, MERGE_MAIN},
     note_checks::check_pass,
-    note_send::{self, TurnHandler},
+    note_send::{self, Cause, Outbox, TurnHandler},
     prepared::{self, Answer, Bridge},
     prompt, record,
     redact::single_line,
+    review::Kind,
     run_lock::{Idle, RunLock},
     soft_limit::Control,
     target::Ask,
+    way,
     work::{
-        self, Checkpoint, Conflict, Hits, Merged, Refused, Rules, Stamp, Successor, Unsent, Until,
+        self, Checkpoint, Hits, MergeFor, Merged, Refused, Rules, Stamp, Successor, Unsent, Until,
         WorkRecord,
     },
 };
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{cell::RefCell, fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+
+mod test_writer;
 
 // Tree admits the same user again for crash recovery. Fence concurrent
 // deliveries before make, including the interval after the checkout lock
@@ -85,6 +89,10 @@ enum Unmade {
     Refused(Hits),
     /// Another git held the checkout. The next round end can pass.
     Busy,
+    /// The checkout or its journal is not as a round end needs it, and no turn has Git.
+    Blocked,
+    /// A file is over the size limit. The same tree is refused again.
+    Oversized,
 }
 
 impl Checkout {
@@ -95,7 +103,7 @@ impl Checkout {
             file.repo == j.repo()
                 && file.issue == j.issue()
                 && (j.review.is_some() || (!file.review && file.branch.is_some()))
-                && made["key"] == format!("{}={}={}", j.binding.host, j.repo(), j.issue())
+                && made["key"] == j.key()
                 && file.branch.as_deref() != Some(""),
             "wrong tree"
         );
@@ -105,10 +113,15 @@ impl Checkout {
         {
             ensure!(
                 create["branch"] == meta["branch"],
-                "wrong pull request branch"
+                way::with("wrong pull request branch", &way::renew(&j.key()))
             );
         }
-        let root = launch::task_dir(made)?.canonicalize()?;
+        Self::open(launch::task_dir(made)?, file, meta, j.review.is_none())
+    }
+
+    /// The checkout of the place at `dir`, with its lock. `writes`: a round end follows.
+    fn open(dir: PathBuf, file: TaskFile, meta: Value, writes: bool) -> Result<Self> {
+        let root = dir.canonicalize()?;
         let (src, dir) = if root.join(".git").exists() {
             // Some tree implementations return the checkout itself. Keep
             // the journal and turn lock outside both the checkout and Git.
@@ -143,7 +156,7 @@ impl Checkout {
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join("roles-turn.lock"))?;
         lock.try_lock().map_err(|_| anyhow::anyhow!("in-use"))?;
-        if j.review.is_none() {
+        if writes {
             trees.reclaim_step_locks(&dir)?;
         }
         Ok(Self {
@@ -206,13 +219,13 @@ impl Checkout {
     /// turn begins or repairs the work. From here a run can have seen the merge.
     async fn merge(&self, env: &Env, j: &Job) -> Result<Option<prompt::Merge>> {
         let not = if let Some(base) = j.conflict() {
-            match self.trees.merge_main(&self.dir, base, false)? {
+            match self.trees.merge_main(&self.dir, base, MergeFor::SentBack)? {
                 Merged::No(why) => Some(prompt::Merge::Failed(base.to_owned(), why)),
                 _ => None,
             }
         } else if j.takes_main() && self.trees.merging(&self.dir)?.is_none() {
-            let why = self.take_main(env).await?;
-            why.map(|(why, conflicts)| prompt::Merge::Without(why, conflicts))
+            let why = self.take_main(env, MergeFor::Start).await?;
+            why.map(prompt::Merge::Without)
         } else {
             None
         };
@@ -231,27 +244,22 @@ impl Checkout {
         Ok(merge)
     }
 
-    /// Merge the tip of origin's main where that is clean (hgl-ai#3793), else say why the
-    /// branch goes on without it, with the conflicts. Only a fault of the checkout is an
-    /// error.
-    async fn take_main(&self, env: &Env) -> Result<Option<(String, Vec<Conflict>)>> {
+    /// Merge the tip of origin's main (hgl-ai#3793), else say why the branch goes on
+    /// without it. Only a fault of the checkout is an error.
+    async fn take_main(&self, env: &Env, purpose: MergeFor) -> Result<Option<String>> {
         if let Some(off) = Limits::read(env).off(&MERGE_MAIN) {
-            return Ok(Some((off, vec![])));
+            return Ok(Some(off));
         }
         let tip = match self.trees.main_tip().await {
             Ok(tip) => tip,
             Err(e) => {
-                let why = single_line(&e.to_string(), 300);
-                return Ok(Some((format!("it could not be fetched ({why})"), vec![])));
+                let why = self.trees.diagnostic(&e.to_string());
+                return Ok(Some(format!("it could not be fetched ({why})")));
             }
         };
-        Ok(match self.trees.merge_main(&self.dir, &tip, true)? {
+        Ok(match self.trees.merge_main(&self.dir, &tip, purpose)? {
             Merged::Yes => None,
-            Merged::No(why) => Some((format!("{tip} was not merged, because {why}"), vec![])),
-            Merged::Conflicts(conflicts) => Some((
-                format!("{tip} conflicts with it, and the merge was undone"),
-                conflicts,
-            )),
+            Merged::No(why) => Some(format!("{tip} was not merged, because {why}")),
         })
     }
 
@@ -263,7 +271,7 @@ impl Checkout {
         if end.get("refusal").is_some() {
             return (end, committed);
         }
-        let why = match self.take_main(env).await {
+        let why = match self.take_main(env, MergeFor::Ready).await {
             Ok(None) => {
                 let (end, committed) = self.round_end(start, Until::Push).await;
                 if committed {
@@ -271,7 +279,7 @@ impl Checkout {
                 }
                 end["refusal"].to_string()
             }
-            Ok(Some((why, _))) => why,
+            Ok(Some(why)) => why,
             Err(e) => e.to_string(),
         };
         tracing::warn!("the Ready build goes on without the newest main: {why}");
@@ -307,6 +315,8 @@ impl Checkout {
         self.unmade.replace(match result {
             Ok(Err(Refused::Hygiene(hits))) => Some(Unmade::Refused(hits)),
             Ok(Err(Refused::Busy(_))) | Err(TreeError::Busy(_)) => Some(Unmade::Busy),
+            Ok(Err(Refused::Blocked(_))) => Some(Unmade::Blocked),
+            Ok(Err(Refused::Size(_))) => Some(Unmade::Oversized),
             _ => None,
         });
         let end = self.ended(start, committed.as_deref(), refusal, until == Until::Push);
@@ -319,6 +329,8 @@ impl Checkout {
             .trees
             .push_checkpoint(&self.dir, &self.file, committed)
             .await;
+        let blocked = matches!(pushed, Ok(Err(Refused::Blocked(_))));
+        self.unmade.replace(blocked.then_some(Unmade::Blocked));
         let refusal = match pushed {
             Ok(Ok(_)) => None,
             Ok(Err(e)) => Some(e.to_string()),
@@ -359,6 +371,30 @@ impl Checkout {
             end["refusal"] = json!(single_line(&why, 512));
         }
         end
+    }
+    /// Before a new session starts: what an earlier one of its name was given is void.
+    fn forget_given(&self, j: &Job) -> Result<()> {
+        if j.resume().is_none() {
+            self.journal(|rec| rec.given.remove(&j.session_name()))?;
+        }
+        Ok(())
+    }
+    /// Keep which comments the run's prompt showed its session, once the run ended well.
+    /// Without that a later turn shows them again. `limits` are the prompt's.
+    fn keep_given(&self, j: &Job, run: &Run, control: &Control<'_>, limits: &Limits) {
+        // A control seat has no rounds, and no prompt of it chooses by this.
+        let reads = j.review.as_ref().is_none_or(|r| r.kind == Kind::Review);
+        let well = run.launched && run.error.is_none() && !run.quota && control.ended().is_none();
+        let Some(thread) = j.thread.as_ref().filter(|_| reads && well) else {
+            return;
+        };
+        let kept = self.journal(|rec| {
+            let given = rec.given.entry(j.session_name()).or_default();
+            *given = prompt::given(thread, Some(&*given), limits);
+        });
+        if let Err(e) = kept {
+            tracing::warn!("the next turn shows the task's comments again: {e}");
+        }
     }
     fn clear_active(&self) -> Result<()> {
         self.journal(|rec| {
@@ -402,11 +438,15 @@ impl Checkout {
     /// The Ready that an earlier turn asked for and could not send, with its build at `head`:
     /// only where this turn brings that turn's order again and the forge has all of its work.
     async fn unsent(&self, j: &Job, head: &str) -> Option<(Unsent, Value)> {
-        let unsent = work::read_work(&self.dir).ok()?.unsent?;
-        if j.items().len() != 1 || j.order()? != unsent.order {
+        let kept = work::read_work(&self.dir).ok()?;
+        // The turn that kept it can have withdrawn a question, and the word not gone out.
+        let waits = !ask::waiting(j, &Outbox::default(), &kept).is_empty();
+        let unsent = kept.unsent?;
+        if waits || j.items().len() != 1 || j.order()? != unsent.order {
             return None;
         }
-        let checked = self.trees.check_ready(&self.file, head).await;
+        let check = self.trees.check_ready(&self.dir, &self.file, head);
+        let checked = check.await;
         let build = checked.and_then(|()| {
             let build = unsent.build.at(&self.trees, head);
             build.map_err(|e| e.to_string())
@@ -428,6 +468,18 @@ impl Checkout {
             rec.headline = Some((head.to_owned(), said.headline));
         })?;
         Ok(note_send::ready_build(j, head, build))
+    }
+    /// The Ready of a pin updater at `head`, its round end. None: main has all of the branch,
+    /// so the pins are there and a pull request would be empty (hgl-ai#3081).
+    async fn pin_ready(&self, j: &Job, head: &str) -> Result<Option<Value>, String> {
+        self.trees.check_pins(&self.file, head).await?;
+        let beyond = self.trees.beyond_main(head).await;
+        if !beyond.map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let branch = self.file.branch.as_deref();
+        let branch = branch.ok_or("the task has no branch")?;
+        Ok(Some(note_send::pin_ready(j, branch, head)))
     }
     /// `prepared.checkpoint`: the owed round end, with the handoff of the turn that owed it.
     fn checkpoint(&self, j: &Job, writer: &str, end: &Value) -> Value {
@@ -494,7 +546,7 @@ fn unpaid(start: &str, why: &str) -> (Value, bool) {
     (end, false)
 }
 
-fn session(j: &Job) -> &'static str {
+pub(crate) fn session(j: &Job) -> &'static str {
     if j.resume().is_some() {
         "resume"
     } else {
@@ -508,17 +560,23 @@ fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
     let outcome = match unmade {
         Some(Unmade::Refused(_)) => "blocked",
         Some(Unmade::Busy) => "busy",
-        None => return fail(j, result, why, None),
+        Some(Unmade::Blocked) => {
+            return fail(j, result, &way::with(why, &way::renew(&j.key())), None);
+        }
+        Some(Unmade::Oversized) | None => return fail(j, result, why, None),
     };
     result["outcome"] = outcome.into();
     result["why"] = json!(single_line(why, 512));
 }
 
-fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>) {
+pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>) {
     let why = single_line(why, 512);
     result["outcome"] = "failed".into();
     let ending = ending.unwrap_or_else(|| json!({"kind":"crashed","why":why}));
-    result["failure"] = json!({"turn_id":j.turn_id,"task":j.task(),"why":why,"ending":ending});
+    result["failure"] = json!({"turn_id":j.turn_id,"why":why,"ending":ending});
+    if !j.taskless() {
+        result["failure"]["task"] = j.task();
+    }
 }
 
 pub async fn turn(
@@ -545,7 +603,28 @@ async fn execute(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
+    if j.closes() {
+        return crate::distil::turn(env, j, out, control).await;
+    }
+    if j.triage.is_some() {
+        return crate::triage::turn(env, j, out, control).await;
+    }
+    if j.deputy() {
+        return crate::deputy::turn(env, j, out, control).await;
+    }
+    if j.has_lines() {
+        return crate::lines::turn(env, j, out, control).await;
+    }
+    if j.debugs() {
+        return crate::debug::turn(env, j, out, control).await;
+    }
+    if j.test_writer() {
+        return test_writer::turn(env, j, out, control).await;
+    }
+    if j.apart() {
+        return crate::escalate::turn(env, j, out, control).await;
+    }
+    let key = j.key();
     let _claim = claim_lock(env, &key)?;
     // A role can be killed while its run goes on. End that run before tree
     // refreshes the checkout or a round end commits what it is still writing.
@@ -566,7 +645,15 @@ async fn execute(
         // An ended make can have taken the tree: free it below.
         _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
-        Err(e) => return Err(e),
+        Err(e) => {
+            let why = e.to_string();
+            let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
+                Some("removed") => way::removed(j),
+                Some("not-clean") => way::renew(&j.key()),
+                _ => return Err(e),
+            };
+            anyhow::bail!(way::with(&why, &way));
+        }
     };
     let early = control.ended();
     // Even a rejected task file or a busy local lock owes this user a free.
@@ -641,19 +728,22 @@ async fn run_held(
     control: &mut Control<'_>,
 ) -> Result<Value> {
     let mut ck = Checkout::lock_primary(made, j)?;
-    ck.trees.git.stop = control.stop.clone();
+    ck.trees.git.under(control.stop.clone());
     if let Some(review) = &j.review {
         return review_turn(env, j, review, &ck, idle, out, control).await;
     }
     let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
-    let prior = ck.reconcile(j)?;
+    let prior = ck.reconcile(j).map_err(|e| way::unread(e, &j.key()))?;
     let mut start = ck.trees.head()?;
     // A local writer id is not its bridge end envelope id. Leave the
     // durable journal alone until the bridge supplies the latter.
     ensure!(
         prior.active.is_none() || j.owed.is_some(),
-        "unfinished writer needs the bridge's owed.turn end id"
+        way::with(
+            "unfinished writer needs the bridge's owed.turn end id",
+            &way::renew(&j.key())
+        )
     );
     // Nobody has seen a merge that a dead role left before its launch. One that it was
     // committing is its round end's.
@@ -670,7 +760,7 @@ async fn run_held(
             .trees
             .off_branch(&ck.trees.checkout, ck.file.local().unwrap())?
     {
-        anyhow::bail!("{reason}");
+        anyhow::bail!(way::with(&reason, &way::renew(&j.key())));
     }
     let mut held = j
         .owed
@@ -694,7 +784,10 @@ async fn run_held(
         let kept = kept.map(|c| c.committed);
         ensure!(
             owed.committed.is_none() || kept.is_none() || owed.committed == kept,
-            "the owed round end has another commit in the journal than at the bridge"
+            way::with(
+                "the owed round end has another commit in the journal than at the bridge",
+                &way::renew(&j.key())
+            )
         );
         ck.recover(j, &writer)?;
         let (mut end, mut committed) = match owed.committed.as_ref().or(kept.as_ref()) {
@@ -761,13 +854,14 @@ async fn run_held(
             let why = end["refusal"].as_str();
             let told = match &unmade {
                 // The turn that owes it has said the same refusal already.
-                Some(Unmade::Refused(hits)) if owed.refusal.as_deref() != why => {
-                    Some(hits.event(&j.turn_id))
-                }
+                Some(Unmade::Refused(hits)) if owed.refusal.as_deref() != why => Some(hits),
                 _ => None,
             };
-            if let Some(told) = told {
-                result["messages"] = json!([told]);
+            // Nothing is prepared here, so a bound turn may send no message: its failure has
+            // the rule, the file and the line (hgl-ai#4260).
+            let bound = control.bridge.is_some();
+            if let Some(hits) = told.filter(|_| !bound) {
+                result["messages"] = json!([hits.event(&j.turn_id)]);
             }
             if let Some((why, ending)) = ended {
                 fail(j, &mut result, &why, Some(ending));
@@ -782,6 +876,12 @@ async fn run_held(
                         "the work is in the checkout and not committed"
                     };
                     fail(j, &mut result, &format!("{left}: {reason}"), None);
+                } else if told.is_some() && bound {
+                    fail(j, &mut result, &reason, None);
+                } else if end["pushed"] == true {
+                    // The journal or the checkout is of another turn's work, and the debt is
+                    // paid all the same: a new place would change nothing.
+                    fail(j, &mut result, &way::with(&reason, &way::paid(j)), None);
                 } else {
                     unpaid_end(j, &mut result, &reason, unmade.as_ref());
                 }
@@ -805,6 +905,10 @@ async fn run_held(
     if !j.pins.is_empty() {
         return pin_turn(j, &ck, (start, checkpoint), (result, draft), control).await;
     }
+    let kept = ck.journal(|rec| {
+        rec.pr = j.pr().or(rec.pr);
+        rec.clone()
+    })?;
     if result.get("owed_end").is_none_or(|e| e["pushed"] == true)
         && let Some(ready) = control.step(ck.unsent(j, &start)).await
         && control.ended().is_none()
@@ -813,8 +917,20 @@ async fn run_held(
     }
     // This is a read-only turn. A stale pass must never publish edits it
     // discovered, or push a head to make its own precondition true.
-    if let Some(pass) = j.pass() {
-        let pushed = control.step(ck.trees.check_ready(&ck.file, &start)).await;
+    let over = j.ready.as_ref();
+    let over = over.map(|o| Cause::Override(&o.request, kept.pr));
+    if let Some(cause) = j.pass().map(Cause::Pass).or(over) {
+        let pushed = match &j.ready {
+            Some(o) => {
+                let trees = &ck.trees;
+                let check = trees.check_override(&ck.dir, &ck.file, &o.head, kept.pr);
+                control.step(check).await
+            }
+            None => {
+                let check = ck.trees.check_ready(&ck.dir, &ck.file, &start);
+                control.step(check).await
+            }
+        };
         let failed = match (control.ended(), pushed) {
             (Some((why, ending)), _) => Some((why, Some(ending))),
             (None, Err(why)) => Some((why, None)),
@@ -846,8 +962,23 @@ async fn run_held(
         }
         let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
         draft.round_end(&end, true);
-        match (check_pass(j, pass, &start), &ck.file.branch) {
+        let waiting = ask::waiting(j, &Outbox::default(), &kept);
+        let fits = match cause {
+            Cause::Pass(pass) => check_pass(j, pass, &start),
+            // Its head is checked, and an open question holds it as it does a pass. The
+            // operator asked, so the turn says that no Ready went out.
+            Cause::Override(..) if waiting.is_empty() => Ok(()),
+            Cause::Override(..) => {
+                let why = way::question(&waiting, j.repo(), j.issue());
+                Err(anyhow::anyhow!(why))
+            }
+        };
+        match (fits, &ck.file.branch) {
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
+            // The answer starts a turn of the model, which can change the work or ask again.
+            (Ok(()), _) if !waiting.is_empty() => {
+                tracing::warn!("the pass makes no Ready. {}", ask::refusal(&waiting));
+            }
             // The branch that `check_ready` read on the forge.
             (Ok(()), Some(branch)) => {
                 let work = work::read_work(&ck.dir)?;
@@ -857,7 +988,7 @@ async fn run_held(
                 };
                 let (said, headline) = (here(work.ready), here(work.headline));
                 let (said, headline) = (said.as_deref(), headline.as_deref());
-                let ready = note_send::stamp_ready(j, pass, branch, &start, said, headline);
+                let ready = note_send::stamp_ready(j, &cause, branch, &start, said, headline);
                 result["messages"] = json!([ready]);
             }
             (Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
@@ -867,6 +998,11 @@ async fn run_held(
         result["round_end"] = end;
         result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
         return Ok(result);
+    }
+    // Only a read, so it waits for no leave, and an end meanwhile leaves no debt.
+    let base = base::start(env, j, control).await;
+    if control.ended().is_some() {
+        return Ok(ck.held_back(j, result, draft, &start, "", control));
     }
     let next = Successor {
         turn: j.turn_id.clone(),
@@ -886,27 +1022,37 @@ async fn run_held(
         return Ok(ck.held_back(j, result, draft, &start, &why, control));
     }
     let handler = TurnHandler {
+        env,
         job: j,
         trees: &ck.trees,
+        dir: &ck.dir,
         scope: None,
+        kept: &kept,
+        tests: None,
         out: Default::default(),
     };
     let mut run = Run::default();
+    let limits = Limits::read(env);
     // From here every way out is through the round end.
     if control.ended().is_none() {
         let launched = async {
             let merge = control.step(ck.merge(env, j)).await?;
             ensure!(control.ended().is_none(), "ended before the run");
             record::reset_audit(&ck.dir);
+            ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
             let ready = Ask::of(&ck.trees, main.as_deref())?;
-            let prompt = prompt::build(prompt::Context {
+            let task = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
                 held: held.as_deref(),
                 merge: merge.as_ref(),
                 ready: &ready,
+                given: kept.given.get(&j.session_name()),
+                limits: &limits,
+                relay: control.bridge.is_some(),
             });
+            let prompt = prompt::start(&base) + &task;
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };
         if let Err(e) = launched.await {
@@ -957,7 +1103,12 @@ async fn run_held(
         previous.insert("pushed".into(), true.into());
         previous.remove("refusal");
     }
+    ck.keep_given(j, &run, control, &limits);
+    base.state(env, j, &mut result, &run);
     let mut events = handler.out.into_inner();
+    if let Err(e) = ck.journal(|rec| ask::keep(j, &events, rec)) {
+        tracing::warn!("a question for another issue will hold this task's Ready: {e}");
+    }
     // Another git held up the commit. The round end that pays it later can send nothing, so
     // only a worker that said something else, and asked for no Ready, is not left standing.
     let stands = matches!(unmade, Some(Unmade::Busy))
@@ -985,7 +1136,8 @@ async fn run_held(
             None
         }
         Some((choice, said)) if end["refusal"].is_null() => {
-            let checked = control.step(ck.trees.check_ready(&ck.file, head)).await;
+            let check = ck.trees.check_ready(&ck.dir, &ck.file, head);
+            let checked = control.step(check).await;
             Some(checked.and_then(|()| {
                 let build = choice.at(&ck.trees, head);
                 let asked = build.and_then(|build| ck.ask_build(j, head, build, said));
@@ -1064,8 +1216,9 @@ async fn unsent_turn(
     Ok(result)
 }
 
-/// The pin updater's turn (hgl-ai#3100): one commit that sets the pins, one push. No
-/// model runs. `at` is the start, with the checkpoint of an owed round end.
+/// The pin updater's turn (hgl-ai#3100): one commit that sets the pins, one push, and the
+/// Ready at that head. No model runs. `at` is the start, with the checkpoint of an owed
+/// round end.
 async fn pin_turn(
     j: &Job,
     ck: &Checkout,
@@ -1113,10 +1266,34 @@ async fn pin_turn(
     if end["pushed"] != true || end["head"] != start.as_str() {
         draft.wrote(&start);
     }
+    let ready = match end["head"].as_str() {
+        Some(head) if end["pushed"] == true && control.ended().is_none() => {
+            control.step(ck.pin_ready(j, head)).await
+        }
+        _ => Ok(None),
+    };
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
     } else if let Some(why) = end["refusal"].as_str() {
-        unpaid_end(j, &mut result, why, ck.unmade.take().as_ref());
+        match ck.unmade.take() {
+            // The round end that pays this one has no note, so it sets no pin. A failed
+            // turn's request comes again (hgl-ai#4661).
+            Some(Unmade::Busy) => {
+                let why = format!("the pins are not committed and pushed: {why}");
+                fail(j, &mut result, &why, None);
+            }
+            unmade => unpaid_end(j, &mut result, why, unmade.as_ref()),
+        }
+    } else {
+        match ready {
+            Ok(Some(ready)) => result["messages"] = json!([ready]),
+            Ok(None) => {}
+            // The request of a failed turn comes again, and its replay sends the Ready.
+            Err(why) => {
+                let why = format!("the pins are pushed, and no Ready was sent: {why}");
+                fail(j, &mut result, &why, None);
+            }
+        }
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
     result["round_end"] = end;
@@ -1133,7 +1310,7 @@ async fn review_turn(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    let prior = work::read_work(&ck.dir)?;
+    let prior = work::read_work(&ck.dir).map_err(|e| way::unread(e.into(), &j.key()))?;
     ensure!(
         prior.active.is_none()
             && prior.held.is_none()
@@ -1146,6 +1323,8 @@ async fn review_turn(
             &ck.trees, &ck.file, &ck.meta, review,
         ))
         .await?;
+    ensure!(control.ended().is_none(), "ended before the run");
+    let base = base::start(env, j, control).await;
     ensure!(control.ended().is_none(), "ended before the run");
     let draft = record::Draft::new(j);
     let prepared = prepared::request(
@@ -1160,24 +1339,37 @@ async fn review_turn(
         return Ok(ck.held_back(j, result, draft, &review.head, &why, control));
     }
     let handler = TurnHandler {
+        env,
         job: j,
         trees: &ck.trees,
+        dir: &ck.dir,
         scope: Some(&scope),
+        kept: &prior,
+        tests: None,
         out: Default::default(),
     };
-    let mut prompt = if review.signoff {
-        prompt::signoff(j, review, &scope, control.bridge.is_some())
-    } else {
-        prompt::review(j, review, &scope)
+    let limits = Limits::read(env);
+    let relay = control.bridge.is_some();
+    let task = match review.kind {
+        Kind::Review => {
+            let given = prior.given.get(&j.session_name());
+            prompt::review(j, review, &scope, given, &limits)
+        }
+        Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
+        Kind::Read => prompt::read(j, review, &scope, &limits, relay),
     };
+    let mut prompt = prompt::start(&base) + &task;
     scope.append_diff(&ck.trees, review, &mut prompt)?;
+    ck.forget_given(j)?;
     let mut run = Run::default();
     if let Err(e) =
         launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
     {
         run.failed(e);
     }
+    ck.keep_given(j, &run, control, &limits);
     let mut result = json!({"outcome":"clean","messages":[]});
+    base.state(env, j, &mut result, &run);
     let mut messages = handler.out.into_inner().messages;
     // An accepted draft is provisional until cap and the adaptor finish
     // successfully and the checkout is still the one reviewed.
@@ -1188,16 +1380,17 @@ async fn review_turn(
         result["why"] = json!("allowance spent");
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
-    } else if messages.is_empty() {
-        let why = if review.signoff {
-            "missing sign-off"
-        } else {
-            "missing review receipt"
+    } else if messages.iter().all(ask::is_words) {
+        let why = match review.kind {
+            Kind::Review => "missing review receipt",
+            Kind::Signoff => "missing sign-off",
+            Kind::Read => "missing answer to the contract read",
         };
-        fail(j, &mut result, why, None);
+        fail(j, &mut result, &way::with(why, &way::unanswered(j)), None);
     }
     if result["outcome"] != "clean" {
-        messages.clear();
+        // What a control seat said to the owner is no answer to the request, and stands.
+        messages.retain(ask::is_words);
     }
     if let Some(proof) = run.proof.take() {
         result["run"] = proof;

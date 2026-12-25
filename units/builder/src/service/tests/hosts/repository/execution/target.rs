@@ -4,9 +4,8 @@ use super::*;
 use crate::lane::Prepared;
 use std::collections::BTreeMap;
 
-const HOME: &str = "hgl-ai";
+pub(super) const HOME: &str = "hgl-ai";
 const PLANS: &str = "units/builder/plans/hgl-ai";
-const FOURTH: &str = "20261218-163500-4c2a22";
 
 fn recipe(unit: &str, steps: &str) -> String {
     format!("repo='{HOME}'\nunit='{unit}'\n{steps}")
@@ -16,16 +15,18 @@ fn step(name: &str) -> String {
     format!("[[step]]\nname='{name}'\nrun='pwd >> $HGL_AI_BUILD_DIR/ran'\n")
 }
 
-struct Home {
+pub(super) struct Home {
     _place: tempfile::TempDir,
-    site: Site,
-    origin: std::path::PathBuf,
+    pub(super) memory: MemoryHub,
+    pub(super) clock: ScriptedClock,
+    pub(super) site: Site,
+    pub(super) origin: std::path::PathBuf,
 }
 
 impl Home {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let place = tempfile::tempdir().unwrap();
-        let (memory, _) = fleet();
+        let (memory, clock) = fleet();
         let mut site = Site::new(&memory, LINUX).await;
         let root = site.root.path().canonicalize().unwrap();
         // A test can leave the answer of a link's program beside it.
@@ -74,17 +75,19 @@ impl Home {
         commit(&origin, "first");
         Self {
             _place: place,
+            memory,
+            clock,
             site,
             origin,
         }
     }
 
-    fn main(&self) -> String {
+    pub(super) fn main(&self) -> String {
         git(&self.origin, &["rev-parse", "main"])
     }
 
     /// Main itself moves.
-    fn land(&self, files: &[(&str, &str)]) -> String {
+    pub(super) fn land(&self, files: &[(&str, &str)]) -> String {
         for (path, text) in files {
             write(&self.origin, path, text);
         }
@@ -107,11 +110,11 @@ impl Home {
         head
     }
 
-    fn change(&self, files: &[(&str, Option<&str>)]) -> String {
+    pub(super) fn change(&self, files: &[(&str, Option<&str>)]) -> String {
         self.change_at("main", files)
     }
 
-    fn asked(&self, purpose: &str, unit: &str, id: &str, head: &str) -> Value {
+    pub(super) fn asked(&self, purpose: &str, unit: &str, id: &str, head: &str) -> Value {
         let base = self.main();
         let at = if purpose == "gate" {
             git(&self.origin, &["switch", "-qC", "merged", "main"]);
@@ -154,7 +157,7 @@ impl Home {
         edit(&mut asked["request"]["body"]);
         let worker = &self.site.worker;
         let row = worker.initial(self.site.h.as_ref(), FIRST, asked);
-        let job = worker.lane.prepare(&row, Value::Null, &Default::default());
+        let job = worker.lane.prepare(&row, &[], &Default::default());
         assert!(worker.lane.free_owned(FIRST).unwrap());
         job
     }
@@ -166,7 +169,7 @@ impl Home {
         }
     }
 
-    async fn build(&self, purpose: &str, unit: &str, id: &str, head: &str) -> Value {
+    pub(super) async fn build(&self, purpose: &str, unit: &str, id: &str, head: &str) -> Value {
         self.site.build(self.asked(purpose, unit, id, head)).await
     }
 
@@ -178,7 +181,7 @@ impl Home {
 }
 
 impl Site {
-    async fn set_checks(&mut self, checks: std::path::PathBuf) {
+    pub(super) async fn set_checks(&mut self, checks: std::path::PathBuf) {
         let mut cfg = self.worker.lane.cfg.clone();
         cfg.checks = checks;
         let mut lane = Lane::for_shell(cfg).await.unwrap();
@@ -422,6 +425,18 @@ async fn the_kit_and_the_contracts_have_the_plan_of_the_pinned_main() {
         why,
         "step suite names gate.sh, which is not in its reviewed plan"
     );
+    // Nor is a pin the candidate's (hgl-ai#4140).
+    let pinned = |rev: char| {
+        let rev = rev.to_string().repeat(40);
+        let pin = format!("[[git]]\nname='compiler'\nrepo='hgl-compiler'\nrev='{rev}'\n");
+        recipe("kit", &(pin + &step("suite")))
+    };
+    home.land(&[(&format!("{PLANS}/kit/recipe.toml"), &pinned('a'))]);
+    let head = home.change(&[("kit/recipe.toml", Some(&pinned('b')))]);
+    for purpose in ["ready", "gate"] {
+        let job = home.prepare(purpose, "kit", &head).unwrap();
+        assert_eq!(job.recipe.git_dependencies[0].rev, "a".repeat(40));
+    }
 }
 
 /// A Ready branch from before the plan changed is built by the new plan. The work of a
@@ -684,49 +699,36 @@ async fn a_plan_that_does_not_prove_the_whole_unit_is_refused() {
     assert_eq!(found, format!("{PLANS}/fresh holds a link or a submodule"));
 }
 
-/// Until their packs can run (hgl-ai#2689), no build of the kit or the contracts passes.
 #[tokio::test]
 async fn a_refused_target_ends_as_not_run_and_gives_its_tree_back() {
     let home = Home::new().await;
     let kit = home.change(&[("kit/src/lib.rs", Some("b"))]);
     let demo = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
-    for (purpose, unit, id, head, why, cause) in [
-        (
-            "ready",
-            "kit",
-            FIRST,
-            &kit,
-            "the builder cannot pack kit yet (hgl-ai#2689)",
-            Value::Null,
-        ),
-        (
-            "gate",
-            "kit",
-            SECOND,
-            &kit,
-            "the builder cannot pack kit yet (hgl-ai#2689)",
-            Value::Null,
-        ),
+    for (purpose, unit, id, head, why) in [
         (
             "ready",
             "next",
-            THIRD,
+            FIRST,
             &demo,
             "the change is one of demo, not of next",
-            "invalid-request".into(),
+        ),
+        (
+            "gate",
+            "contracts",
+            SECOND,
+            &kit,
+            "the change is one of kit, not of contracts",
         ),
     ] {
         let row = home.build(purpose, unit, id, head).await;
         assert_eq!(row["status"], "not-run", "{row}");
-        assert_eq!(
-            (&row["reason"], &row["not_run_cause"]),
-            (&why.into(), &cause)
-        );
+        assert_eq!(row["reason"], why);
+        assert_eq!(row["not_run_cause"], "invalid-request");
         assert!(row["taking_tree"].is_null());
         assert!(!home.site.worker.lane.holds(id));
     }
     // A unit builds on the tree of a kit change.
-    let row = home.build("gate", "next", FOURTH, &kit).await;
+    let row = home.build("gate", "next", THIRD, &kit).await;
     assert_eq!(row["status"], "pass", "{row}");
 }
 

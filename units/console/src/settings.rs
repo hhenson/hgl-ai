@@ -10,15 +10,18 @@ use std::{
     time::Duration,
 };
 
-use hgl_ai_kit::{Check, settings};
+use hgl_ai_kit::{Check, redact::single_line, settings};
 use toml::{Table, Value};
 
-use crate::{
-    redact::single_line,
-    signin::{guarded, settings::SignIn},
-};
+use crate::signin::{Unguarded, guarded, settings::SignIn};
 
 const FIX: &str = "correct [console] in the host file, no restart is needed";
+/// While others can write the host file. What they wrote is still in it once it is closed, and
+/// who had it open can go on writing: a mode ends no open file.
+pub(crate) const OPEN_FIX: &str = "stop the console; let only root or its login write the \
+    directories that lead to the host file; put a copy in the file's place as a new file, with \
+    [console.sign_in] read and corrected; look for a strange one in `hgl-ai console passkeys`; \
+    then start the console";
 
 /// `[console.tuning]`, each figure with a default and a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,12 +36,20 @@ pub struct Tuning {
     /// Seconds without a change after which the page is told that all is well. It takes
     /// the console for lost after three of them.
     pub beat_seconds: u32,
-    /// Seconds for which unit owner's reply to an answer is awaited.
+    /// Seconds for which unit owner's reply to an answer, a message or a search is awaited.
     pub answer_seconds: u32,
     /// Milliseconds for which the page gathers changes before it draws again.
     pub draw_ms: u32,
     /// Milliseconds that a movement on the page takes. 0: nothing moves.
     pub glide_ms: u32,
+    /// Days from now within which a time on another day has its weekday, not its date.
+    /// At most 6: a week away the weekday is today's.
+    pub weekday_days: u32,
+    /// Hours without a word after which a message from the first screen starts a new thread.
+    pub quiet_hours: u32,
+    /// Minutes for which unit owner may still take a message of the chat, as after a stop. The
+    /// page itself is told after `answer_seconds` that no reply has come.
+    pub message_minutes: u32,
 }
 
 impl Default for Tuning {
@@ -51,6 +62,9 @@ impl Default for Tuning {
             answer_seconds: 15,
             draw_ms: 1000,
             glide_ms: 300,
+            weekday_days: 6,
+            quiet_hours: 4,
+            message_minutes: 60,
         }
     }
 }
@@ -61,7 +75,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 7] = [
+const KEYS: [Key; 10] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -96,6 +110,21 @@ const KEYS: [Key; 7] = [
         name: "glide_ms",
         range: 0..=2000,
         slot: |t| &mut t.glide_ms,
+    },
+    Key {
+        name: "weekday_days",
+        range: 0..=6,
+        slot: |t| &mut t.weekday_days,
+    },
+    Key {
+        name: "quiet_hours",
+        range: 1..=168,
+        slot: |t| &mut t.quiet_hours,
+    },
+    Key {
+        name: "message_minutes",
+        range: 1..=600,
+        slot: |t| &mut t.message_minutes,
     },
 ];
 
@@ -146,6 +175,10 @@ impl Tuning {
 
     pub fn answer(&self) -> Duration {
         Duration::from_secs(self.answer_seconds.into())
+    }
+
+    pub fn message(&self) -> Duration {
+        Duration::from_secs(u64::from(self.message_minutes) * 60)
     }
 
     fn shown(mut self) -> String {
@@ -256,6 +289,8 @@ impl Settings {
 #[derive(Default)]
 pub struct Live {
     path: Option<PathBuf>,
+    /// Where the look at who can change the file begins: the root, but for a test.
+    top: PathBuf,
     state: Mutex<InForce>,
 }
 
@@ -263,13 +298,24 @@ pub struct Live {
 struct InForce {
     settings: Settings,
     bad: Vec<String>,
+    /// Others can write the file.
+    open: bool,
 }
 
 impl Live {
+    /// Each directory on the way to the file counts, from the root on.
     pub fn at(path: PathBuf) -> Self {
+        Self::below(Path::new("/"), path)
+    }
+
+    /// For a test alone, whose temporary directory can lie below one that others can write:
+    /// what is above `top`, a path without links, is not judged.
+    #[doc(hidden)]
+    pub fn below(top: &Path, path: PathBuf) -> Self {
         let live = Self {
             path: Some(path),
-            ..Self::default()
+            top: top.to_owned(),
+            state: Mutex::default(),
         };
         live.refresh();
         live
@@ -279,11 +325,11 @@ impl Live {
     pub fn fixed(settings: Settings) -> Self {
         let state = InForce {
             settings,
-            bad: Vec::new(),
+            ..InForce::default()
         };
         Self {
-            path: None,
             state: Mutex::new(state),
+            ..Self::default()
         }
     }
 
@@ -291,9 +337,9 @@ impl Live {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The host file, but for a test without one.
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+    /// Whether nobody else can change the host file. A test without one has nothing to guard.
+    pub(crate) fn guarded(&self) -> Result<(), Unguarded> {
+        (self.path.as_ref()).map_or(Ok(()), |path| guarded(&self.top, path))
     }
 
     /// The values in force, as the file was last read.
@@ -304,17 +350,21 @@ impl Live {
     /// Read the file again. One that cannot be read whole, such as one half written,
     /// changes nothing.
     pub fn refresh(&self) -> Settings {
-        // Looked at first: what others wrote is then not taken, also once it is closed.
+        // Looked at first: a file that is closed between the two is not taken yet.
         let read = self.path.as_ref().map(|path| {
-            let open = guarded(path).err().map(|e| e.to_string());
-            settings::load_from::<Table>(path, "console").map(|table| (table, open))
+            let unguarded = self.guarded().err();
+            settings::load_from::<Table>(path, "console").map(|table| (table, unguarded))
         });
         let mut state = self.state();
         match read {
             None => {}
-            Some(Ok((table, open))) => state.bad = state.settings.apply(&table, open),
+            Some(Ok((table, unguarded))) => {
+                state.open = unguarded.as_ref().is_some_and(|e| e.open);
+                state.bad = (state.settings).apply(&table, unguarded.map(|e| e.to_string()));
+            }
             // The parser's error can quote the file, so it is not shown.
             Some(Err(_)) => {
+                state.open = false;
                 state.bad = vec!["the host file does not hold a readable [console]".into()];
             }
         }
@@ -324,12 +374,13 @@ impl Live {
     /// The values in force, and what the file asks for in vain.
     pub fn check(&self) -> Check {
         let shown = self.refresh().shown();
-        match &self.state().bad[..] {
+        let state = self.state();
+        match &state.bad[..] {
             [] => Check::ok("settings", shown),
             bad => Check::warn(
                 "settings",
                 format!("{}; in force: {shown}", bad.join("; ")),
-                FIX,
+                if state.open { OPEN_FIX } else { FIX },
             ),
         }
     }
@@ -374,6 +425,26 @@ mod tests {
         // A key that is gone has its default again.
         assert_eq!(s.apply(&Table::new(), None), ["port is not set"]);
         assert_eq!(s, Settings::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_console_judges_each_directory_above_the_host_file_too() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        let (open, own) = crate::signin::below_open();
+        let file = own.join("host.toml");
+        fs::write(&file, "[console]\nport = 0\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        Live::below(&own, file.clone()).guarded().unwrap();
+
+        let live = Live::at(file);
+        let e = live.guarded().unwrap_err();
+        assert!(e.open, "{e}");
+        // It names the first such directory from the root on: this one, or one above it.
+        let open = open.path().canonicalize().unwrap();
+        let named = |dir: &Path| e.to_string().starts_with(&format!("{}: ", dir.display()));
+        assert!(open.ancestors().any(named), "{e}");
+        assert!(live.check().detail.contains("sign_in is not read"));
     }
 
     #[test]

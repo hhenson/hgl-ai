@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 
 pub(super) enum OpenFailure {
     NotCreated(Stop),
+    /// Nor did this create make it, but the forge says that the branch has one.
+    Exists(Stop),
     Uncertain,
 }
 
@@ -107,7 +109,7 @@ fn a_refusal_names_the_first_twenty_paths_that_are_outside() {
 }
 
 impl Ready<'_> {
-    fn api(&self) -> Result<String> {
+    pub(super) fn api(&self) -> Result<String> {
         api(self.repo)
     }
 
@@ -279,6 +281,26 @@ impl Ready<'_> {
         Err(unusable())
     }
 
+    /// As [`Self::lost`], if it is closed.
+    pub(super) async fn lost_closed(&self, intent: &Intent) -> Result<Option<u64>> {
+        let lost = self.lost(intent).await?;
+        Ok(lost.and_then(|(number, open)| (!open).then_some(number)))
+    }
+
+    /// The pull request of a create whose answer was lost, and whether it is open. Only
+    /// the claim's marker tells whose it is. It is newer than its task.
+    pub(super) async fn lost(&self, intent: &Intent) -> Result<Option<(u64, bool)>> {
+        let pulls = format!("{}/pulls", self.api()?);
+        let pulls = self.pulls_after(&pulls, self.work.issue).await?;
+        // The newest comes first, as for the start.
+        let own = pulls.iter().find_map(|pull| {
+            let number = pull["number"].as_u64()?;
+            let own = intent.matches_identity(number, pull);
+            own.then_some((number, pull))
+        });
+        Ok(own.map(|(number, pull)| (number, pull["state"] != "closed")))
+    }
+
     /// As [`Self::own`], of the one at `path`. None also if the forge has none there.
     async fn own_pull(&self, path: &str) -> Result<Option<u64>> {
         let pull = self
@@ -289,8 +311,8 @@ impl Ready<'_> {
         pull.map_or(Ok(None), |pull| self.own(&pull))
     }
 
-    /// Its number, if it is of the branch in this repository. A closed one is
-    /// refused: after a lost response it still spent the claim.
+    /// Its number, if it is of the branch in this repository and of the task's life
+    /// now. A closed one is refused: after a lost response it still spent the claim.
     fn own(&self, pull: &Value) -> Result<Option<u64>> {
         let unusable = || unread("the branch's pull request");
         let branch = &self.work.branch;
@@ -316,11 +338,15 @@ impl Ready<'_> {
             .as_u64()
             .filter(|&n| n > 0)
             .ok_or_else(unusable)?;
-        if pull["state"] != "open" {
+        let open = pull["state"] == "open";
+        if !open && self.past.contains(&number) {
+            return Ok(None);
+        }
+        if !open {
             return Err(refuse(
                 Cause::Branch,
                 format!(
-                    "pull request #{number} of branch {branch} is closed: a branch and a task have one pull request, so the operator has to act"
+                    "pull request #{number} of branch {branch} is closed, and a branch and a task have one: the operator has to open it again on the forge, then send a new Ready, or make a new issue for the work"
                 ),
             ));
         }
@@ -371,7 +397,7 @@ impl Ready<'_> {
         base: &str,
         files: &[String],
     ) -> std::result::Result<(), OpenFailure> {
-        use OpenFailure::{NotCreated, Uncertain};
+        use OpenFailure::{Exists, NotCreated, Uncertain};
 
         // The claim may have waited behind other hub writes. Recheck
         // live evidence with no hub round trip before the POST.
@@ -416,10 +442,12 @@ impl Ready<'_> {
             // Explicit request, permission, or protocol rejections. Avoid
             // treating arbitrary client-range proxy codes as proof.
             400..=407 | 409..=415 | 417 | 422..=424 | 426 | 428 | 431 | 451 | 501 | 505 => {
-                return Err(NotCreated(refuse(
-                    Cause::Forge,
-                    format!("forge rejected PR creation (HTTP {})", reply.status),
-                )));
+                let why = format!("forge rejected PR creation (HTTP {})", reply.status);
+                let why = refuse(Cause::Forge, why);
+                return Err(match reply.status {
+                    409 => Exists(why),
+                    _ => NotCreated(why),
+                });
             }
             // A gateway or internal failure can follow a committed write.
             _ => return Err(Uncertain),
@@ -440,6 +468,7 @@ impl Ready<'_> {
             } else {
                 // A different reported tip can be the opening or a later
                 // update. Reconcile it with the feed on the next attempt.
+                intent.told = Some(intent.tips.len());
                 intent.tips.push(head.to_owned());
             }
         }
@@ -481,6 +510,6 @@ impl Intent {
             && pull["user"]["id"] == self.writer_id
             && pull["head"]["ref"] == self.branch
             && pull["base"]["ref"] == self.base
-            && (self.pr.is_some() || self.wrote(&pull["body"]))
+            && (self.pr.is_some() || self.create_of(&pull["body"]).is_some())
     }
 }

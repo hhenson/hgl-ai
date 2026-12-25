@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "fw-20261218-301",
+    "kind": "req.forge.write",
+    "v": 3,
+    "time": "20261218T170000Z",
+    "sender": "release",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.release.fw-20261218-301"
+  },
+  "body": {
+    "op": "create_issue",
+    "key": "release gh 311",
+    "first_attempt": "2026-12-18T17:00:00Z",
+    "repo": "hgl-ai",
+    "title": "From GitHub: install fails on a fresh host",
+    "body": "Opened on GitHub as #311.",
+    "labels": [
+      "triage"
+    ]
+  }
+}

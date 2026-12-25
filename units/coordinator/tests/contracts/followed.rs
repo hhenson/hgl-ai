@@ -58,6 +58,11 @@ async fn an_operators_step_is_refused_in_a_followed_repository() {
         let why = refusal(follows().way(&ctx, &ask, &ov).await);
         assert!(why.contains("hgl-ai is followed"), "{why}");
     }
+    // An end starts and lands nothing there, so only its own terms hold.
+    let ask = request("ov-3", 2385, json!({"step":"closed"}));
+    let ov: Override = serde_json::from_value(ask.body.clone()).unwrap();
+    let why = refusal(follows().way(&ctx, &ask, &ov).await);
+    assert!(why.contains("close it first"), "{why}");
     assert!(p.hub.stored().is_empty());
 }
 

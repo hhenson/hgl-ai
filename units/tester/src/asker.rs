@@ -178,10 +178,8 @@ pub fn check_build(r: &Value, b: &Value) -> Result<()> {
     );
     // The result names the event's commits, and the pack is of the record's.
     ensure!(b["base_sha"] == r["base_sha"], "build is on another base");
-    ensure!(
-        [&b["tree"], &r["tree"]].iter().any(|t| t.is_null()) || b["tree"] == r["tree"],
-        "build is of another tree"
-    );
+    // The event is a copy of the record, so both name the tree or neither does.
+    ensure!(b["tree"] == r["tree"], "build is of another tree");
     crate::plan::same_plan(r, b)?;
     let Some(asker) = of(r)? else {
         return Ok(());
@@ -241,6 +239,22 @@ pub fn check_build(r: &Value, b: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The `bad` examples of `doc.tester.run.v2` that are wrong in who asked. Others
+/// there can be wrong in something that `of` does not check.
+#[cfg(test)]
+pub(crate) const WRONG_ASKER: [&str; 10] = [
+    "custom-without-target.json",
+    "event-control-in-parts.json",
+    "event-incomplete-worker.json",
+    "event-two-targets.json",
+    "gate-event-with-target.json",
+    "gate-summary-with-target.json",
+    "iterate-without-target.json",
+    "ready-without-ask.json",
+    "ready-without-target.json",
+    "summary-two-targets.json",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,11 +281,12 @@ mod tests {
                 }
             }
         }
-        // Each of these is wrong in who asked. v1 accepts three of them.
+        // v1 accepts three of these.
         let (_, bad) = p.contracts.examples("doc.tester.run.v2").unwrap();
-        assert_eq!(bad.len(), 10);
-        for e in bad {
-            assert!(of(&e.value).is_err(), "{:?}", e.file);
+        for file in WRONG_ASKER {
+            let e = bad.iter().find(|e| e.file.ends_with(file));
+            let e = e.unwrap_or_else(|| panic!("no bad example {file}"));
+            assert!(of(&e.value).is_err(), "{file}");
         }
     }
 
@@ -364,7 +379,7 @@ mod tests {
         let examples = crate::examples::Examples::new();
         let p = Player::new(&examples.roots()).unwrap();
         let mut run = example(&p, "doc.tester.run.v2", "ready-worker.json");
-        let good = example(&p, "doc.builder.build.v2", "ready-worker.json");
+        let mut good = example(&p, "doc.builder.build.v2", "ready-worker.json");
         run["about"] = good["asked"]["request"]["env"]["about"].clone();
         check_build(&run, &good).unwrap();
         let landed = example(
@@ -404,7 +419,9 @@ mod tests {
             assert!(check_build(&run, &b).is_err(), "{at}");
         }
         // The event can state another scope than the record has.
-        run["tree"] = json!("d".repeat(40));
+        for v in [&mut run, &mut good] {
+            v["tree"] = json!("d".repeat(40));
+        }
         let plan = json!([{"name":"unit"}]);
         for (k, v, why) in [
             (
@@ -413,6 +430,7 @@ mod tests {
                 "build is on another base",
             ),
             ("tree", json!("c".repeat(40)), "build is of another tree"),
+            ("tree", Value::Null, "build is of another tree"),
             (
                 "test_plan",
                 plan,
@@ -423,8 +441,11 @@ mod tests {
             b[k] = v;
             assert_eq!(check_build(&run, &b).unwrap_err().to_string(), why);
         }
-        // An older builder records no tree.
         check_build(&run, &good).unwrap();
+        let mut unnamed = run.clone();
+        unnamed.as_object_mut().unwrap().remove("tree");
+        let e = check_build(&unnamed, &good).unwrap_err().to_string();
+        assert_eq!(e, "build is of another tree");
         // The envelope of the event names the commit that the task was at.
         let mut moved = run.clone();
         moved["about"]["head"] = "other".into();

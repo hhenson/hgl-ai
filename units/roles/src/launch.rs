@@ -4,9 +4,11 @@ use crate::{
     Env,
     child::Stop,
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
+    issue::{LAYERS_ENV, REPO_ENV, TURN_ENV},
     job::Job,
+    limits::{Limits, TURN_GIB},
     note_send::TurnHandler,
-    redact::single_line,
+    redact::{redact, single_line},
     soft_limit,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -60,6 +62,22 @@ fn command(env: &Env, name: &str) -> Result<Command> {
     Ok(cmd)
 }
 
+/// The refusal of a command of another unit, with its code.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+pub struct Refusal {
+    pub code: String,
+    why: String,
+}
+
+/// Tree's `in-use`. Without a `holder` tree does not say who has the tree, and that is no
+/// word that nobody has it: another command can hold the place's lock for a moment.
+#[derive(Debug, thiserror::Error)]
+#[error("in-use")]
+pub struct InUse {
+    pub holder: Option<Value>,
+}
+
 /// One command of another unit. It has no limit, and `stop` ends it.
 pub async fn request(
     env: &Env,
@@ -74,6 +92,18 @@ pub async fn request(
         .arg("--request")
         .arg(req.path())
         .arg("--json");
+    answered(cmd, program, words, stop).await
+}
+
+/// `hgl-ai tree list --json`: the row of each tree of this host.
+pub async fn trees(env: &Env, stop: &Stop) -> Result<Value> {
+    let words = ["tree", "list"];
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(words).arg("--json");
+    answered(cmd, "hgl-ai", &words, stop).await
+}
+
+async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
     let out = crate::child::output(&mut cmd, stop, None)
         .await
         .with_context(|| format!("running {program}"))?
@@ -81,12 +111,16 @@ pub async fn request(
     let value: Value = serde_json::from_slice(&out.stdout).context("bad command response")?;
     if !out.status.success() {
         if value["code"] == "in-use" {
-            bail!("in-use");
+            let holder = value.get("holder").filter(|h| h.is_object()).cloned();
+            return Err(InUse { holder }.into());
         }
-        bail!(
-            "{}",
-            single_line(value["error"].as_str().unwrap_or("command failed"), 512)
-        );
+        let why = value["error"].as_str().unwrap_or("command failed");
+        if let Some(code) = value["code"].as_str() {
+            // Not escaped here: the turn makes its reason one line, once.
+            let (code, why) = (code.to_owned(), redact(why));
+            return Err(Refusal { code, why }.into());
+        }
+        bail!("{}", single_line(why, 512));
     }
     Ok(value)
 }
@@ -115,18 +149,22 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result<Command> {
+/// `reads` is a directory beside the checkout that the run may read.
+fn cap(
+    env: &Env,
+    j: &Job,
+    (cwd, reads): (&Path, Option<&Path>),
+    session: &Path,
+    binding: &Path,
+) -> Result<Command> {
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
-    let profile = if j.role == "architect" {
-        "seat"
-    } else {
-        &j.role
-    };
+    let profile = if j.control() { "seat" } else { &j.role };
+    let gib = Limits::read(env).count(&TURN_GIB);
     let mut cmd = command(env, "hgl-ai")?;
     cmd.args([
         "cap",
-        "96G",
+        &format!("{gib}G"),
         "--time",
         &soft_limit::HARD_SECS.to_string(),
         "--soft-time",
@@ -134,25 +172,33 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
         "--profile",
         profile,
     ]);
-    if j.review.is_none() {
+    if j.edits() {
         cmd.arg("--writable").arg(cwd);
     }
-    cmd.arg("--writable")
-        .arg(session)
-        .args([
-            "--",
-            &format!("seat-{}", b.runtime),
-            "run",
-            "--account",
-            &b.account,
-            "--serves",
-            &j.serves(),
-            "--binding",
-        ])
-        .arg(binding)
-        .arg("--cwd")
-        .arg(cwd)
-        .args(["--model", &b.model]);
+    cmd.arg("--writable").arg(session);
+    if let Some(dir) = reads {
+        cmd.arg("--readable").arg(dir);
+    }
+    // Agy opens a pseudo-terminal for each command of its agent. Without this the
+    // sandbox on Linux refuses it, and the agent can read but not run anything.
+    // A debugger opens one for the program that it starts.
+    if b.runtime == "agy" || j.debugs() {
+        cmd.arg("--terminal");
+    }
+    cmd.args([
+        "--",
+        &format!("seat-{}", b.runtime),
+        "run",
+        "--account",
+        &b.account,
+        "--serves",
+        &j.serves(),
+        "--binding",
+    ])
+    .arg(binding)
+    .arg("--cwd")
+    .arg(cwd)
+    .args(["--model", &b.model]);
     if let Some(effort) = &b.effort {
         cmd.args(["--effort", effort]);
     }
@@ -302,7 +348,7 @@ impl Run {
         if cap.is_null() {
             // Exit 1 can be a supervisor failure after the command started.
             ensure!(
-                matches!(code, 2 | 126 | 127),
+                matches!(code, 2 | 125 | 126 | 127),
                 "{}",
                 diagnostic
                     .as_deref()
@@ -448,6 +494,15 @@ async fn lines(
     error
 }
 
+/// The failure of a launch that the controller ended before cap was started.
+fn unless_ended(control: &soft_limit::Control<'_>, run: &mut Run) -> Result<()> {
+    if let Some((why, ending)) = control.ended() {
+        run.ending = Some(ending);
+        bail!("{why}");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn launch(
     env: &Env,
@@ -461,45 +516,61 @@ pub async fn launch(
 ) -> Result<()> {
     let j = handler.job;
     let copy = j.copy();
-    let where_ = request(
-        env,
-        &format!("seat-{}", j.binding.runtime),
-        &["where"],
-        &json!({"account":j.binding.account,"binding":copy}),
-        &Stop::new(env),
-    )
-    .await?;
-    let mut session = path(&where_)?;
+    let stop = control.stop.clone();
+    let where_ = control
+        .step(request(
+            env,
+            &format!("seat-{}", j.binding.runtime),
+            &["where"],
+            &json!({"account":j.binding.account,"binding":copy}),
+            &stop,
+        ))
+        .await;
+    unless_ended(control, run)?;
+    let mut session = path(&where_?)?;
     let binding = file(&copy)?;
     let cwd = &handler.trees.checkout;
-    if j.review.is_some() {
+    if !j.edits() {
         session = session
             .canonicalize()
             .context("missing binding directory")?;
-        let git = &handler.trees.git;
-        let git_dir = git
-            .checkout_git_dir(cwd)?
-            .context("missing Git directory")?;
-        let common = git.run_bytes_env(
-            cwd,
-            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            &[],
-        )?;
-        let common = OsStr::from_bytes(
-            common
-                .strip_suffix(b"\n")
-                .context("missing common Git directory")?,
-        );
-        let common = Path::new(common).canonicalize()?;
+        let mut apart = vec![dir.to_owned(), cwd.clone()];
+        if j.review.is_some() {
+            let git = &handler.trees.git;
+            let git_dir = git
+                .checkout_git_dir(cwd)?
+                .context("missing Git directory")?;
+            let common = control
+                .step(git.stoppable_bytes(
+                    cwd,
+                    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                ))
+                .await;
+            unless_ended(control, run)?;
+            let common = common?;
+            let common = OsStr::from_bytes(
+                common
+                    .strip_suffix(b"\n")
+                    .context("missing common Git directory")?,
+            );
+            apart.extend([git_dir, Path::new(common).canonicalize()?]);
+        }
         ensure!(
             session.is_dir()
-                && [dir, cwd, &git_dir, &common]
-                    .into_iter()
+                && apart
+                    .iter()
                     .all(|path| !session.starts_with(path) && !path.starts_with(&session)),
             "reviewer session overlaps the task tree"
         );
     }
-    let mut cmd = cap(env, j, cwd, &session, binding.path())?;
+    let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
+    let mut cmd = cap(
+        env,
+        j,
+        (cwd.as_path(), output.as_deref()),
+        &session,
+        binding.path(),
+    )?;
     let endpoint = Endpoint::bind().await?;
     cmd.env("HGL_AI_SEAT", j.serves())
         .env("HGL_AI_ROLE", &j.role)
@@ -515,13 +586,25 @@ pub async fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    if j.review.is_none() {
+    if j.writes() {
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
     }
     let bridge = control.bridge.clone();
-    if j.control() && bridge.is_some() {
+    if bridge.is_some() {
         cmd.env(RELAY_ENV, endpoint.address());
+        // Where the run may propose an issue: a control seat only for a layer.
+        if j.has_lines() {
+            if let Some(plan) = j.lines.get() {
+                cmd.env(TURN_ENV, &j.turn_id)
+                    .env(LAYERS_ENV, plan.env_json());
+            }
+        } else if !j.control() {
+            cmd.env(TURN_ENV, &j.turn_id).env(REPO_ENV, j.repo());
+        }
     }
+    // Nothing waits from here to the spawn. A later end stops the run.
+    control.heard().await;
+    unless_ended(control, run)?;
     idle.give(&mut cmd)?;
     let child = cmd.spawn();
     // From here only the run holds its lock.
@@ -586,10 +669,10 @@ pub async fn launch(
     // Only result_ok=true can prove a task-only binding.
     run.proof = run.session.as_ref().map(|id| {
         // The adaptor tags its vendor id under this binding's session name.
-        let session = if j.review.is_some() {
-            j.session_name()
-        } else {
+        let session = if j.edits() {
             id.clone()
+        } else {
+            j.session_name()
         };
         json!({"session":session,"result_ok":run.result["result_ok"]})
     });
@@ -696,6 +779,18 @@ mod tests {
         json!({"started":true,"status":code,"command_status":code,"method":"scope",
             "memory_limit":false,"time_limit":false,"stopped":false,
             "oom_kills":oom_kills,"local_oom":false})
+    }
+
+    #[test]
+    fn exit_125_is_a_non_start_only_without_a_result() {
+        let run = judged(125, &Value::Null, None);
+        assert_eq!(run.ending.unwrap()["kind"], "start-failed");
+        let mut run = Run::default();
+        assert_eq!(
+            run.complete_cap(Some(125), scope(125, 0), None).unwrap(),
+            125
+        );
+        assert!(run.ending.is_none());
     }
 
     #[test]

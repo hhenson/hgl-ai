@@ -10,6 +10,9 @@
 //! It never runs rustup in the checkout, and never installs from a `path` or a
 //! `profile` the file names: the install is `--profile minimal` plus `rustfmt`,
 //! `clippy` and what the file lists, as the builder images install their pins.
+//!
+//! Without rustup nothing can install a pin (hgl-ai#4539): the Rust on the builder's
+//! `PATH` is what every step gets, so a build whose checkout names another ends there.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -38,6 +41,20 @@ pub(crate) struct Pin {
     /// Sorted, with [`BASE_COMPONENTS`].
     pub components: Vec<String>,
     pub targets: Vec<String>,
+}
+
+/// Whose pin holds for `src`: the nearest directory with one, up to `checkout`, as rustup
+/// has it. A unit has none of its own.
+pub(crate) fn pin_dir<'a>(src: &'a Path, checkout: &'a Path) -> &'a Path {
+    let has = |dir: &Path| {
+        ["rust-toolchain", "rust-toolchain.toml"]
+            .iter()
+            .any(|name| dir.join(name).symlink_metadata().is_ok())
+    };
+    src.ancestors()
+        .take_while(|dir| dir.starts_with(checkout))
+        .find(|dir| has(dir))
+        .unwrap_or(checkout)
 }
 
 /// The pin of the checkout at `src`, if it has one: `rust-toolchain` before
@@ -207,12 +224,17 @@ pub(crate) enum Provisioned {
 /// The labels of rustup's invocations, so the names of their logs (`rustup-LABEL.log`).
 const LABELS: [&str; 4] = ["list", "components", "targets", "install"];
 
-/// Whether `name` is the name of one of an install's logs in a build's log directory
-/// (`build log` reads them: the error of a failed install names one).
+/// The log of [`check_rustc`]'s `rustc`.
+const RUSTC_LOG: &str = "rustc-version.log";
+
+/// Whether `name` is the name of one of an install's logs in a build's log directory, or
+/// of the version check's (`build log` reads them: the error of a failed one names it).
 pub(crate) fn is_log(name: &str) -> bool {
-    name.strip_prefix("rustup-")
-        .and_then(|s| s.strip_suffix(".log"))
-        .is_some_and(|label| LABELS.contains(&label))
+    name == RUSTC_LOG
+        || name
+            .strip_prefix("rustup-")
+            .and_then(|s| s.strip_suffix(".log"))
+            .is_some_and(|label| LABELS.contains(&label))
 }
 
 /// Why the pin could not be provisioned, and the invocation whose log says more.
@@ -336,7 +358,7 @@ fn component_listed(installed: &str, name: &str) -> bool {
 
 /// What [`ensure`] reads and writes.
 pub(crate) struct Ensure<'a> {
-    /// The checkout.
+    /// The directory whose pin holds ([`pin_dir`]).
     pub src: &'a Path,
     /// The builder's `cargo`.
     pub cargo: Option<&'a Path>,
@@ -355,9 +377,9 @@ pub(crate) struct Ensure<'a> {
 }
 
 /// The builder's install of the checkout's pin, before the first step: nothing when
-/// the checkout pins none, or `cargo` is not a rustup proxy. One install at a time on a
-/// builder, under a lock in `root` (the supervisor's), and each rustup invocation a
-/// capped child with its output in `log_dir`.
+/// the checkout pins none. One install at a time on a builder, under a lock in `root`
+/// (the supervisor's), and each rustup invocation a capped child with its output in
+/// `log_dir`. Where `cargo` is not a rustup proxy, [`check_rustc`] instead.
 pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
     let Ensure {
         src,
@@ -373,11 +395,11 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
     let Some(cargo) = cargo else {
         return Ok(());
     };
-    let Some(rustup) = crate::cache::fetch_env::rustup_proxy(cargo, path) else {
-        return Ok(());
-    };
     let Some(pin) = read_pin(src)? else {
         return Ok(());
+    };
+    let Some(rustup) = crate::cache::fetch_env::rustup_proxy(cargo, path) else {
+        return check_rustc(e, &pin.channel, cancel);
     };
     let rustup_home = rustup_home.ok_or_else(|| {
         "cargo is a rustup proxy with no usable rustup home for the builder account. \
@@ -402,6 +424,130 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
     })?;
     tracing::info!(channel = %pin.channel, ?how, "the pinned Rust toolchain");
     Ok(())
+}
+
+/// The directories of the Rust distribution that `program` belongs to: its `bin`, links
+/// resolved, and `lib` and `libexec` beside it. Not the directory above them, which can hold
+/// other files: an installer can have had `$HOME/.local` or `$HOME/.cargo` as its prefix.
+/// Only of one that holds Rust's own `lib/rustlib`, and never of `home` or a directory
+/// above it: a `cargo` in `$HOME/bin` has none.
+pub(crate) fn distribution(program: &Path, home: &Path) -> Vec<PathBuf> {
+    let root = || {
+        let program = program.canonicalize().ok()?;
+        let root = program
+            .parent()
+            .filter(|dir| dir.ends_with("bin"))?
+            .parent()?;
+        let home = home.canonicalize().ok()?;
+        (!home.starts_with(root) && root.join("lib/rustlib").is_dir()).then(|| root.to_owned())
+    };
+    let dirs = root().map(|root| ["bin", "lib", "libexec"].map(|dir| root.join(dir)));
+    let mut dirs: Vec<_> = dirs.into_iter().flatten().collect();
+    dirs.retain(|dir| dir.is_dir());
+    dirs
+}
+
+/// Without rustup: the `rustc` on the builder's `PATH` must be the `channel` that the
+/// checkout names, as `ci/v3-gate.sh` has it.
+fn check_rustc(e: &Ensure<'_>, channel: &str, cancel: &Cancel) -> Result<(), String> {
+    let release = rustc_release(e, cancel).map_err(|why| {
+        if cancel.is_cancelled() {
+            return why;
+        }
+        format!(
+            "the checkout names Rust {channel}, and {why}. {}",
+            repair(channel)
+        )
+    })?;
+    if !channel_allows(channel, &release) {
+        return Err(format!(
+            "the checkout names Rust {channel}, and the rustc on the builder's PATH is \
+             {release}. {}",
+            repair(channel)
+        ));
+    }
+    tracing::info!(
+        channel,
+        release,
+        "the Rust on PATH is what the checkout names"
+    );
+    Ok(())
+}
+
+/// What the operator does about a Rust that is not `channel`.
+fn repair(channel: &str) -> String {
+    format!(
+        "The builder has no rustup to install it: the operator puts the Rust {channel} \
+         distribution in place of the one on its PATH ($HOME/toolchain in a Mac build home), \
+         or installs rustup"
+    )
+}
+
+/// The `release:` of `rustc -vV`, run from the fetch cache's root and not in the checkout.
+fn rustc_release(e: &Ensure<'_>, cancel: &Cancel) -> Result<String, String> {
+    let rustc = crate::cache::fetch_env::find_on_path(e.path, "rustc")
+        .ok_or("there is no rustc on the builder's PATH")?;
+    let vars = [("HOME", e.home.as_os_str().to_owned())];
+    let mut cmd = crate::cache::fetch_env::command(&rustc, e.root, &vars);
+    cmd.arg("-vV");
+    let readable: Vec<PathBuf> = super::program_dirs(&rustc)
+        .chain(distribution(&rustc, e.home))
+        .collect();
+    let readable: Vec<&Path> = readable.iter().map(PathBuf::as_path).collect();
+    let log = e.log_dir.join(RUSTC_LOG);
+    let failed = |why: &str| format!("the rustc on the builder's PATH {why} (log: {RUSTC_LOG})");
+    let r = e
+        .launcher
+        .start("toolchain", &[e.root], &readable)
+        .map_err(|e| failed(&format!("could not be recorded: {e}")))?
+        .run_piped(
+            &cmd,
+            CapSpec::new(8 << 30).with_time(QUERY_TIME),
+            &log,
+            cancel,
+        );
+    if r.stopped || cancel.is_cancelled() {
+        return Err("stopped".into());
+    }
+    if let Some(why) = r.error {
+        return Err(failed(&format!("did not start: {why}")));
+    }
+    if r.exit != Some(0) || r.limit.is_some() {
+        return Err(failed("does not run"));
+    }
+    parse_release(&read_log(&log)).ok_or_else(|| failed("names no release"))
+}
+
+/// The release in the output of `rustc -vV`: a bounded run of version characters.
+fn parse_release(out: &str) -> Option<String> {
+    let release = out
+        .lines()
+        .find_map(|l| l.strip_prefix("release: "))?
+        .trim();
+    let ok = (1..=64).contains(&release.len())
+        && release
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b));
+    ok.then(|| release.to_owned())
+}
+
+/// Whether `release` is a Rust of `channel`: `1.100` allows each `1.100.N`, and `stable`,
+/// `beta` and `nightly` each release of their kind. No release says a dated channel's
+/// date, so none is allowed for one.
+fn channel_allows(channel: &str, release: &str) -> bool {
+    let (version, kind) = match release.split_once('-') {
+        Some((version, kind)) => (version, kind.split('.').next().unwrap_or_default()),
+        None => (release, "stable"),
+    };
+    match channel {
+        "stable" | "beta" | "nightly" => kind == channel,
+        _ => {
+            kind == "stable"
+                && version
+                    .strip_prefix(channel)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        }
+    }
 }
 
 /// How the builder runs rustup on one rustup home: each invocation a recorded, capped
@@ -836,12 +982,15 @@ mod tests {
     }
 
     #[test]
-    fn the_install_logs_are_four_fixed_names() {
+    fn the_logs_are_five_fixed_names() {
+        assert!(is_log("rustc-version.log"));
         for name in ["list", "components", "targets", "install"] {
             assert!(is_log(&format!("rustup-{name}.log")), "{name}");
         }
         for name in [
             "rustup-other.log",
+            "rustup-rustc-version.log",
+            "rustc-other.log",
             "rustup-install.log.bak",
             "rustup-.log",
             "rustup-*.log",
@@ -850,6 +999,103 @@ mod tests {
         ] {
             assert!(!is_log(name), "{name}");
         }
+    }
+
+    /// hgl-ai#4539: the rule of `ci/v3-gate.sh`, and the channels it does not take.
+    #[test]
+    fn a_channel_allows_only_its_own_releases() {
+        for (channel, release, allowed) in [
+            ("1.100", "1.100.0", true),
+            ("1.100", "1.100.3", true),
+            ("1.100.1", "1.100.1", true),
+            ("1.100.1", "1.100.0", false),
+            ("1.100", "1.99.0", false),
+            ("1.10", "1.100.0", false),
+            ("1.100", "1.1000.0", false),
+            ("1.100", "1.100.0-nightly", false),
+            ("1.100", "1.100.0-beta.2", false),
+            ("stable", "1.99.0", true),
+            ("stable", "1.101.0-beta.1", false),
+            ("beta", "1.101.0-beta.1", true),
+            ("nightly", "1.102.0-nightly", true),
+            ("nightly", "1.100.0", false),
+            ("nightly-2026-12-01", "1.102.0-nightly", false),
+        ] {
+            assert_eq!(
+                channel_allows(channel, release),
+                allowed,
+                "{channel} {release}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_release_is_one_bounded_version() {
+        let out = "rustc 1.100.0 (abc 2026-12-01)\nbinary: rustc\nrelease: 1.100.0\n";
+        assert_eq!(parse_release(out).as_deref(), Some("1.100.0"));
+        for out in [
+            "",
+            "rustc 1.100.0\n",
+            "release: \n",
+            "release: 1.100 $(x)\n",
+        ] {
+            assert_eq!(parse_release(out), None, "{out}");
+        }
+    }
+
+    /// hgl-ai#4539: what a fetch may read of a plain Rust is its own directories, and no
+    /// other: not the home, nothing above it, and no directory of other files.
+    #[test]
+    fn a_distribution_is_what_rust_needs_beside_its_bin_and_never_the_home() {
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path().canonicalize().unwrap();
+        let home = top.join("home");
+        let put = |root: &Path, dir: &str| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            let cargo = root.join(dir).join("cargo");
+            std::fs::write(&cargo, "").unwrap();
+            cargo
+        };
+        for root in [&top, &home, &home.join("toolchain"), &home.join("other")] {
+            std::fs::create_dir_all(root.join("lib/rustlib")).unwrap();
+        }
+        let toolchain = home.join("toolchain");
+        let cargo = put(&toolchain, "bin");
+        let whole = ["bin", "lib"].map(|dir| toolchain.join(dir));
+        assert_eq!(distribution(&cargo, &home), whole);
+        // By a link it is the same one, and not the directory of the link.
+        std::fs::create_dir_all(home.join("links/bin")).unwrap();
+        let link = home.join("links/bin/cargo");
+        std::os::unix::fs::symlink(&cargo, &link).unwrap();
+        assert_eq!(distribution(&link, &home), whole);
+        std::fs::create_dir(toolchain.join("libexec")).unwrap();
+        assert_eq!(distribution(&cargo, &home)[2], toolchain.join("libexec"));
+        for (cargo, why) in [
+            (put(&home, "bin"), "the home"),
+            (put(&top, "bin"), "above the home"),
+            (put(&home.join("other"), "tools"), "no bin"),
+            (put(&home.join(".cargo"), "bin"), "no Rust in it"),
+            (home.join("missing/bin/cargo"), "no program"),
+        ] {
+            assert_eq!(distribution(&cargo, &home), Vec::<PathBuf>::new(), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_unit_has_the_pin_of_its_checkout_unless_it_has_its_own() {
+        let outside = tempfile::tempdir().unwrap();
+        let checkout = outside.path().join("src");
+        let unit = checkout.join("units/demo");
+        std::fs::create_dir_all(&unit).unwrap();
+        for (dir, holds) in [
+            (outside.path(), &checkout),
+            (&checkout, &checkout),
+            (&unit, &unit),
+        ] {
+            std::fs::write(dir.join("rust-toolchain.toml"), "").unwrap();
+            assert_eq!(pin_dir(&unit, &checkout), holds);
+        }
+        assert_eq!(pin_dir(&checkout, &checkout), checkout);
     }
 
     #[test]
@@ -1186,6 +1432,7 @@ mod tests {
 #[cfg(all(test, feature = "integration"))]
 mod live {
     use super::*;
+    use crate::program::executable;
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1208,6 +1455,7 @@ exit 1
     struct Builder {
         dir: tempfile::TempDir,
         path: OsString,
+        cargo: PathBuf,
     }
 
     impl Builder {
@@ -1218,12 +1466,12 @@ exit 1
                 fs::create_dir_all(dir.path().join(d)).unwrap();
             }
             let rustup = bin.join("rustup");
-            fs::write(&rustup, RUSTUP).unwrap();
-            fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+            executable(&rustup, RUSTUP);
             // rustup-init's proxy: a link to rustup.
             std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
             Builder {
-                path: bin.clone().into_os_string(),
+                cargo: bin.join("cargo"),
+                path: bin.into_os_string(),
                 dir,
             }
         }
@@ -1234,10 +1482,9 @@ exit 1
 
         fn ensure(&self) -> Result<(), String> {
             let d = self.dir.path();
-            let cargo = d.join("bin/cargo");
             let e = Ensure {
                 src: &d.join("src"),
-                cargo: Some(&cargo),
+                cargo: Some(&self.cargo),
                 home: &d.join("home"),
                 rustup_home: Some(&d.join("rustup")),
                 path: &self.path,
@@ -1326,7 +1573,7 @@ exit 1
     }
 
     /// A pin the builder will not name to rustup stops the build, named, and rustup is
-    /// not run; a checkout with no pin, or a cargo that is not rustup's, runs nothing.
+    /// not run; a checkout with no pin runs nothing.
     #[test]
     fn an_unsupported_pin_stops_and_no_pin_runs_nothing() {
         let b = Builder::new();
@@ -1335,23 +1582,65 @@ exit 1
         assert!(err.contains("channel is not"), "{err}");
         fs::remove_file(b.dir.path().join("src/rust-toolchain.toml")).unwrap();
         b.ensure().unwrap();
-        b.pin("[toolchain]\nchannel = \"1.100.0\"\n");
-        let d = b.dir.path();
-        let other = d.join("other");
-        fs::create_dir_all(&other).unwrap();
-        fs::write(other.join("cargo"), "#!/bin/sh\n").unwrap();
-        let e = Ensure {
-            src: &d.join("src"),
-            cargo: Some(&other.join("cargo")),
-            home: &d.join("home"),
-            rustup_home: Some(&d.join("rustup")),
-            path: &b.path,
-            root: &d.join("root"),
-            lock: &d.join("root/rustup-toolchain.lock"),
-            log_dir: &d.join("logs"),
-            launcher: &Launcher::unrecorded(),
+        assert!(b.calls().is_empty(), "{:?}", b.calls());
+    }
+
+    /// hgl-ai#4539: without rustup the Rust on `PATH` must be what the checkout names. One
+    /// that is not, or does not run, ends the build with both versions and the repair.
+    #[test]
+    fn without_rustup_the_rustc_on_path_is_what_the_checkout_names() {
+        let mut b = Builder::new();
+        let d = b.dir.path().to_owned();
+        let bin = d.join("home/toolchain/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = |name: &str, text: &str, mode| {
+            executable(&bin.join(name), text);
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(mode)).unwrap();
         };
-        ensure(&e, &Cancel::default()).unwrap();
+        // It says where it ran: not in the checkout, whose files are untrusted.
+        let rustc = |release: &str| {
+            let ran = d.join("ran");
+            format!(
+                "#!/bin/sh\n[ \"$*\" = -vV ] || exit 9\npwd > '{}'\necho 'release: {release}'\n",
+                ran.display()
+            )
+        };
+        program("cargo", "#!/bin/sh\n", 0o755);
+        // The rustup of the fixture is on PATH too, and this Cargo is not its proxy.
+        b.path = std::env::join_paths([&bin, &d.join("bin")]).unwrap();
+        b.cargo = bin.join("cargo");
+
+        b.pin("[toolchain]\nchannel = \"1.100\"\n");
+        program("rustc", &rustc("1.100.2"), 0o755);
+        b.ensure().unwrap();
+        let ran = fs::read_to_string(d.join("ran")).unwrap();
+        let root = d.join("root").canonicalize().unwrap();
+        assert_eq!(Path::new(ran.trim()).canonicalize().unwrap(), root);
+
+        program("rustc", &rustc("1.99.0"), 0o755);
+        let err = b.ensure().unwrap_err();
+        for part in ["names Rust 1.100,", "is 1.99.0.", "the operator puts"] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+
+        for (text, mode) in [("#!/bin/sh\nexit 1\n", 0o755), (&*rustc("1.100.2"), 0o644)] {
+            program("rustc", text, mode);
+            let err = b.ensure().unwrap_err();
+            for part in [
+                "names Rust 1.100,",
+                "(log: rustc-version.log)",
+                "the operator puts",
+            ] {
+                assert!(err.contains(part), "{part}: {err}");
+            }
+        }
+        fs::remove_file(bin.join("rustc")).unwrap();
+        let err = b.ensure().unwrap_err();
+        assert!(err.contains("no rustc on the builder's PATH"), "{err}");
+
+        // A checkout that names none is as before, whatever is on PATH.
+        fs::remove_file(d.join("src/rust-toolchain.toml")).unwrap();
+        b.ensure().unwrap();
         assert!(b.calls().is_empty(), "{:?}", b.calls());
     }
 

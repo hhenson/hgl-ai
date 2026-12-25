@@ -17,11 +17,32 @@
         "normal",
         "high"
       ],
-      "description": "v2 NotePriority; absent is normal."
+      "description": "Has no effect and is sent by nothing: notes run in stream order. What starts first is the issue's label `priority`. Not carried into the next major version."
+    },
+    "closed": {
+      "type": "boolean",
+      "description": "Added (hgl-ai#4731): true where the operator closed the question with no answer (override.owner, `close`). It ends the wait on `env.about.ask` and starts a turn, as an answer does. It is no answer: `text` gives the operator's reason and states no word of the owner, there is no `by`, and a reader takes no choice, approval or decision from it and owes no outcome in the thread. Absent or false: the owner's answer."
     }
   },
+  "oneOf": [
+    {
+      "description": "With `by` beside `closed` true this fails both ways: a close is no word of the owner.",
+      "required": [
+        "closed",
+        "by"
+      ],
+      "properties": {
+        "closed": {
+          "const": true
+        }
+      }
+    },
+    {
+      "description": "Every other note."
+    }
+  ],
   "required": [
     "text"
   ],
-  "description": "note.answer: the owner's: an answer to the seat that asked. From v2 kind `answer` from the owner (crates/owner/src/event.rs Effects.notes). Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about; Note.body is `text`. Left out: kind (the envelope's kind), id and v (the envelope's). env.about.ask is the thread answered (v2's `q-` id, in the text in v2)."
+  "description": "note.answer: the owner's: an answer to the seat that asked, or word that its question was closed without one (`closed`). From v2 kind `answer` from the owner (crates/owner/src/event.rs Effects.notes). Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about; Note.body is `text`. Left out: kind (the envelope's kind), id and v (the envelope's). env.about.ask is the thread answered (v2's `q-` id, in the text in v2). Added (hgl-ai#4731), optional: `closed`."
 }

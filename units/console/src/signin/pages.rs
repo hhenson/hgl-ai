@@ -6,13 +6,13 @@ use axum::Json;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
-
-use super::auth::{
-    AuthError, FLOW_COOKIE, LOGIN_COOKIE, OWN_COOKIES, Provider, SESSION_COOKIE, Session,
+use webauthn_rs::prelude::{
+    PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse,
 };
+
+use super::auth::{AuthError, FLOW_COOKIE, LOGIN_COOKIE, OWN_COOKIES, Provider, Session};
 use super::settings::Identity;
 use super::store::Known;
 use crate::web::App;
@@ -93,9 +93,9 @@ pub fn session(app: &App, h: &HeaderMap) -> Option<Session> {
     app.auth.session(cookies(h), page_key(h))
 }
 
-/// Why [`poster`] takes a request for nobody's.
+/// Why [`poster`] takes a request for nobody's, or a route that acts for the user refuses them.
 #[derive(Debug)]
-pub struct Refused(StatusCode, &'static str);
+pub struct Refused(pub(crate) StatusCode, pub(crate) &'static str);
 
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
@@ -116,15 +116,23 @@ pub fn poster(app: &App, h: &HeaderMap) -> Result<Session, Refused> {
     Ok(s)
 }
 
-/// `GET /api/session`: who is signed in, by the handle and never the email. Without a
-/// session, whether there is a sign-in at all.
+/// `GET /api/session`: who is signed in, by the handle and never the email. `id` tells two
+/// users apart, since a handle can go to another one, and some have none (hgl-ai#4654). Without
+/// a session, whether there is a sign-in at all.
 pub async fn session_info(State(app): AppState, h: HeaderMap) -> Response {
     match session(&app, &h) {
-        Some(s) => Json(json!({
-            "user": app.auth.handle_only(&s.user),
-            "may_enrol": app.auth.may_enrol(&s),
-        }))
-        .into_response(),
+        Some(s) => match app.auth.id_of(&s.user) {
+            Some(id) => Json(json!({
+                "id": id,
+                "user": app.auth.handle_only(&s.user),
+                "may_enrol": app.auth.may_enrol(&s),
+            }))
+            .into_response(),
+            None => json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the console cannot read who you are; try again",
+            ),
+        },
         None => {
             let ready = app.auth.ready().is_ok();
             let answer = json!({ "error": "not signed in", "sign_in": ready });
@@ -212,10 +220,9 @@ pub async fn google_callback(
     if !q.error.is_empty() {
         return auth_failure(AuthError::Bad(format!("Google: {}", q.error)));
     }
-    let binding = app.auth.cookie(cookies(&h), FLOW_COOKIE);
     match app
         .auth
-        .google_callback(&q.code, &q.state, binding.as_deref())
+        .google_callback(&q.code, &q.state, cookies(&h))
         .await
     {
         Ok(id) => enrol_page(&app, id),
@@ -307,10 +314,9 @@ pub async fn github_callback(
     if !q.error.is_empty() {
         return auth_failure(AuthError::Bad(format!("GitHub: {}", q.error)));
     }
-    let binding = app.auth.cookie(cookies(&h), FLOW_COOKIE);
     match app
         .auth
-        .github_callback(&q.code, &q.state, binding.as_deref())
+        .github_callback(&q.code, &q.state, cookies(&h))
         .await
     {
         Ok(id) => enrol_page(&app, id),
@@ -326,10 +332,9 @@ pub async fn apple_callback(
     if !q.error.is_empty() {
         return auth_failure(AuthError::Bad(format!("Apple: {}", q.error)));
     }
-    let binding = app.auth.cookie(cookies(&h), FLOW_COOKIE);
     match app
         .auth
-        .apple_callback(&q.code, &q.state, binding.as_deref())
+        .apple_callback(&q.code, &q.state, cookies(&h))
         .await
     {
         Ok(id) => enrol_page(&app, id),
@@ -341,7 +346,7 @@ fn json_error(status: StatusCode, m: &str) -> Response {
     (status, Json::<Value>(json!({ "error": m }))).into_response()
 }
 
-fn json_auth_error(e: AuthError) -> Response {
+pub(crate) fn json_auth_error(e: AuthError) -> Response {
     let status = match e {
         AuthError::NotAllowed(_) => StatusCode::FORBIDDEN,
         AuthError::Setup(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -404,31 +409,55 @@ pub async fn register_finish(
     }
 }
 
+/// The challenge, and what the page sends back with the passkey's answer.
+#[derive(Serialize)]
+struct Asked {
+    #[serde(flatten)]
+    ask: RequestChallengeResponse,
+    started: String,
+}
+
+#[derive(Deserialize)]
+pub struct Answered {
+    started: String,
+    credential: PublicKeyCredential,
+}
+
 pub async fn login_start(State(app): AppState, h: HeaderMap) -> Response {
     if !same_origin(&app, &h) {
         return json_error(StatusCode::FORBIDDEN, "not from the console's page");
     }
     match app.auth.login_start() {
-        Ok((rcr, login)) => with_cookies(
-            Json(rcr).into_response(),
-            [app.auth.pending_cookie(LOGIN_COOKIE, &login)],
+        Ok((ask, login)) => with_cookies(
+            Json(Asked {
+                ask,
+                started: login.sealed,
+            })
+            .into_response(),
+            [app.auth.pending_cookie(LOGIN_COOKIE, &login.id)],
         ),
         Err(e) => json_auth_error(e),
     }
 }
 
-pub async fn login_finish(
-    State(app): AppState,
-    h: HeaderMap,
-    Json(cred): Json<PublicKeyCredential>,
-) -> Response {
+/// The challenge for a new touch, which a tap on what the deputy may do needs
+/// ([`crate::tap`]). Its answer goes with the tap.
+pub async fn touch_start(State(app): AppState, h: HeaderMap) -> Response {
+    match poster(&app, &h).map(|s| app.auth.touch_start(&s)) {
+        Ok(Ok((ask, started))) => Json(Asked { ask, started }).into_response(),
+        Ok(Err(e)) => json_auth_error(e),
+        Err(refused) => refused.into_response(),
+    }
+}
+
+pub async fn login_finish(State(app): AppState, h: HeaderMap, Json(r): Json<Answered>) -> Response {
     if !same_origin(&app, &h) {
         return json_error(StatusCode::FORBIDDEN, "not from the console's page");
     }
-    let Some(l) = app.auth.cookie(cookies(&h), LOGIN_COOKIE) else {
+    let Some(login) = app.auth.started_login(cookies(&h), r.started) else {
         return json_error(StatusCode::BAD_REQUEST, "the sign-in expired; try again");
     };
-    match app.auth.login_finish(&l, &cred) {
+    match app.auth.login_finish(&login, &r.credential) {
         Ok(s) => signed_in(&app, &h, &s),
         Err(e) => json_auth_error(e),
     }
@@ -482,18 +511,17 @@ pub async fn remove(State(app): AppState, h: HeaderMap, Json(r): Json<Removal>) 
     }
 }
 
+/// End the session of the request. Its cookie stays, and opens nothing: an answer that takes it
+/// away can reach the browser after a new sign-in, and would take that one's (hgl-ai#5000).
 pub async fn signout(State(app): AppState, h: HeaderMap) -> Response {
     let s = match poster(&app, &h) {
         Ok(s) => s,
         Err(r) => return r.into_response(),
     };
-    if let Err(e) = app.auth.sign_out(&s) {
-        return json_auth_error(e);
+    match app.auth.sign_out(&s) {
+        Ok(()) => Redirect::to("/").into_response(),
+        Err(e) => json_auth_error(e),
     }
-    with_cookies(
-        Redirect::to("/").into_response(),
-        [Ok(app.auth.clear_cookie(SESSION_COOKIE))],
-    )
 }
 
 #[cfg(test)]

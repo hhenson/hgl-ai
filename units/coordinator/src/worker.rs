@@ -2,7 +2,7 @@
 //! an ordered group of eligible accounts, in place of a standing seat pool.
 use crate::{
     Cause, Complexity, Counts, NotInMix, Policy, Refusal, Snapshot, Task, Tuning, UsageRecord,
-    allowance::Offered,
+    allowance::{Login, Offered},
     cause,
     review_facts::{Change, Fact},
     review_judge::possible,
@@ -70,9 +70,31 @@ pub struct Rules {
     pub usage_dispatch: Policy,
     /// By repository, the labels that its tasks start by.
     pub start_labels: BTreeMap<String, Vec<String>>,
+    pub triage: Triage,
     /// Absent, or not readable: no reviewer of a writer's family counts.
     #[serde(deserialize_with = "review_rows")]
     pub review: Option<review_policy::Policy>,
+}
+
+/// When the triage seat goes through a repository's open issues.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Triage {
+    /// None: no pass starts.
+    pub repos: BTreeSet<String>,
+    pub new_issues: usize,
+    pub schedule: String,
+}
+
+/// The contract's values for what the rules leave out.
+impl Default for Triage {
+    fn default() -> Self {
+        Self {
+            repos: BTreeSet::new(),
+            new_issues: 10,
+            schedule: "triage".into(),
+        }
+    }
 }
 
 /// The limits of the rules that the coordinator itself keeps.
@@ -80,6 +102,8 @@ pub struct Rules {
 #[serde(default)]
 pub struct StallLimits {
     pub not_run_wait: Option<String>,
+    /// None: the host file's figure holds.
+    pub not_run_tries: Option<usize>,
 }
 
 fn review_rows<'de, D: serde::Deserializer<'de>>(
@@ -120,6 +144,13 @@ pub struct Account {
 #[derive(Debug, Deserialize)]
 pub struct Limit {
     pub workers: usize,
+}
+
+impl Account {
+    /// Whether this account, by its name in the rules, is one of `out`.
+    pub(crate) fn signed_out(&self, name: &str, out: &BTreeSet<Login>) -> bool {
+        out.iter().any(|l| l.host == self.host && l.login == name)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +230,8 @@ pub struct Pool<'a> {
     pub rules: &'a Rules,
     pub snapshot: &'a Snapshot,
     pub usage: &'a [UsageRecord],
+    /// These get no worker, whatever their last figures say.
+    pub signed_out: &'a BTreeSet<Login>,
     pub now: Time,
 }
 
@@ -223,6 +256,8 @@ pub enum Request {
 pub(crate) struct Named<'a> {
     pub account: Option<&'a str>,
     pub model: Option<&'a str>,
+    /// The host that is owed a round end does not answer, so another is taken.
+    pub over: bool,
 }
 
 impl Named<'_> {
@@ -340,18 +375,32 @@ impl Rules {
         None
     }
 
-    /// Whether usage lets this model take work on this account now.
-    pub(crate) fn usable(&self, o: &Offered, usage: &[UsageRecord], now: Time) -> bool {
+    /// Whether usage lets this model take work on this account now, and its
+    /// login is signed in.
+    pub(crate) fn usable(
+        &self,
+        o: &Offered,
+        usage: &[UsageRecord],
+        out: &BTreeSet<Login>,
+        now: Time,
+    ) -> bool {
         self.accounts.get(&o.account).is_some_and(|account| {
-            self.usage_dispatch
-                .against(&o.account, account, &o.model, usage, now)
-                .is_ok()
+            !account.signed_out(&o.account, out)
+                && self
+                    .usage_dispatch
+                    .against(&o.account, account, &o.model, usage, now)
+                    .is_ok()
         })
     }
 
-    /// What the mix offers and usage holds back now, for any role: a task also
-    /// waits for the accounts of its reviews.
-    pub(crate) fn spent(&self, usage: &[UsageRecord], now: Time) -> BTreeSet<Offered> {
+    /// What the mix offers and usage or a sign-out holds back now, for any
+    /// role: a task also waits for the accounts of its reviews.
+    pub(crate) fn spent(
+        &self,
+        usage: &[UsageRecord],
+        out: &BTreeSet<Login>,
+        now: Time,
+    ) -> BTreeSet<Offered> {
         let offers = self.mix.iter().flat_map(|row| &row.models);
         offers
             .flat_map(|offer| {
@@ -360,7 +409,7 @@ impl Rules {
                     model: offer.model.clone(),
                 })
             })
-            .filter(|o| !self.usable(o, usage, now))
+            .filter(|o| !self.usable(o, usage, out, now))
             .collect()
     }
 
@@ -380,24 +429,14 @@ impl Pool<'_> {
             .family(model.ok_or_else(|| Refusal::wrong("missing implementor model"))?)
     }
 
-    fn actual_writers(&self, task: &Task) -> Result<BTreeSet<String>, Refusal> {
+    /// The families that wrote, a control seat's too, as the turns show.
+    fn actual_writers(&self, task: &Task) -> BTreeSet<String> {
         let work = self.snapshot.tasks.get(task);
-        let mut writers = work.map(|w| w.writers.clone()).unwrap_or_default();
-        if let Some(name) = work.and_then(|w| w.control.as_ref()) {
-            let model = self
-                .rules
-                .seat
-                .iter()
-                .find(|s| s.name == *name)
-                .and_then(|s| s.model.as_ref())
-                .ok_or_else(|| Refusal::wrong("missing control model"))?;
-            writers.insert(self.rules.family(model)?.into());
-        }
-        Ok(writers)
+        work.map(|w| w.writers.clone()).unwrap_or_default()
     }
 
     fn writers(&self, task: &Task) -> Result<BTreeSet<String>, Refusal> {
-        let mut writers = self.actual_writers(task)?;
+        let mut writers = self.actual_writers(task);
         for binding in self.snapshot.bindings(&task.worker("impl")) {
             writers.insert(self.implementor_family(binding)?.into());
         }
@@ -488,6 +527,7 @@ impl Pool<'_> {
                 Some(Named {
                     account: Some(account),
                     model,
+                    ..
                 }) => {
                     let model = model.unwrap_or("model for this class");
                     format!("the mix gives no {model} on {account}")
@@ -529,6 +569,7 @@ impl Pool<'_> {
             return Err(Refusal::plain("no previous binding"));
         }
         let owed = history.and_then(|h| h.owed.as_deref());
+        let owed = owed.filter(|_| !named.is_some_and(|n| n.over));
         let permitted =
             |host: &str| owed.is_none_or(|h| h == host) && required_host.is_none_or(|h| h == host);
         let load = |host: &str| counts.hosts.get(host).copied().unwrap_or_default();
@@ -635,7 +676,9 @@ impl Pool<'_> {
                         },
                     };
                     let mut aside = Vec::new();
-                    if named.is_some() {
+                    // No turn starts there until a person signs in, so an
+                    // operator's step cannot set that aside.
+                    if named.is_some() && !standing.is_signed_out() {
                         aside.extend(against.iter().map(|why| format!("{login}: {why}")));
                     } else if let Some(why) = cause::all_told(against) {
                         let binding = Some(binding);
@@ -701,8 +744,11 @@ impl Pool<'_> {
         if current.is_none() {
             let full = self.check_admission(&w.task, &active).err();
             aside.extend(full.map(String::from));
+        }
+        if current.is_none() || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
+        let active = s.readable(active);
         let counts = self.counts(Some(w), &BTreeSet::new());
         let own = self.kept(&w.task, w, None);
         let none = BTreeSet::new();
@@ -871,8 +917,11 @@ impl Pool<'_> {
             if let Some(why) = admission.take_if(|why| why.cause.is_none()) {
                 return Err(why);
             }
+        }
+        if start || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
+        let active = s.readable(active);
         let choice = self.choose(w, class, request, host, &active, filter);
         let Some(full) = admission else {
             return choice;
@@ -1022,7 +1071,7 @@ impl Pool<'_> {
             .transpose()?;
         // Replace the prospective implementor. Actual writers survive a handover.
         let mut writers = if author.is_some() {
-            self.actual_writers(task)?
+            self.actual_writers(task)
         } else {
             self.writers(task)?
         };
@@ -1117,7 +1166,7 @@ impl Pool<'_> {
                 .and_then(|options| {
                     room.reserve(self.rules, counts, stage, &options)
                         .then_some(())
-                        .ok_or_else(|| Refusal::new(Cause::Full, "no room in limits"))
+                        .ok_or_else(|| Refusal::new(Cause::Full, self.shared(counts, &options)))
                 })
                 .err()
                 .map(|why| {
@@ -1130,6 +1179,30 @@ impl Pool<'_> {
                 })
         });
         cause::all(refused).map_or(Ok(()), Err)
+    }
+
+    /// Each of these accounts has a place, and other reviews need them all.
+    fn shared(&self, counts: &Counts, options: &[Binding]) -> String {
+        let mut limits = BTreeSet::new();
+        for b in options {
+            let (Some(login), Some(model)) = (&b.account, &b.model) else {
+                continue;
+            };
+            let row = &self.rules.accounts[login];
+            if let Some(limit) = row.workers {
+                let taken = counts.account(login);
+                limits.insert(format!("{login} has {taken} of {limit} workers"));
+            }
+            if let Some(limit) = row.models.get(model).map(|l| l.workers) {
+                let taken = counts.model(login, model);
+                limits.insert(format!("{login} has {taken} of {limit} workers of {model}"));
+            }
+        }
+        let limits: Vec<_> = limits.into_iter().collect();
+        format!(
+            "no room in limits beside the other reviews: {}",
+            limits.join(", ")
+        )
     }
 
     /// The places of the control seats and of this task's own workers, with

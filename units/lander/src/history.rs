@@ -10,31 +10,32 @@
 use crate::{
     evidence::Target,
     loss::{self, Lost, Turns},
+    queue::NotNow,
     risk::{Issues, short},
+    settings::Figures,
+    unread,
     visits::{Name, Pull},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, HubError, Message, Place, Revision, Time, hub};
+use hgl_ai_kit::{EventStep, Hub, HubError, Message, Place, Revision, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 mod index;
-use index::{Changes, Index, Lately, Old, Ref, WIDE};
+mod mend;
+use index::{Changes, Index, Lately, Old, Ref};
 
+/// Every document of the lander.
+const OWN: &str = "doc.lander.";
 const HEAD: &str = "doc.lander.evidence";
 const PAGES: &str = "doc.lander.evidence.page.";
 /// The head of a copy whose EVT is gone, by the time when that was made.
 const ENDED: &str = "doc.lander.evidence.before.";
-
-/// The head names this many pages itself, and their facts are in memory. The
-/// next page moves them into the index.
-const LISTED: usize = 16;
-/// Pages kept in memory after a read, for the next look at the same asks.
-const KEPT: usize = 32;
 
 /// The kinds of keys in the index: a fact under a subject, what Forge told of
 /// a pull request, and each pull request that is open by that.
@@ -58,8 +59,8 @@ const FACTS: [&str; 11] = [
     "evt.tester.verdict",
 ];
 const NOT_RUN: &str = "evt.tester.not_run";
-/// The designer's word on a contract, and the requests for it and for the
-/// reviews. Only a change of the contracts rests on them.
+/// The designer's word on a change, and the requests for it and for the
+/// reviews. Only a change that needs the designer's read rests on them.
 const READS: [&str; 3] = ["evt.roles.done", "evt.roles.blocked", DECISION];
 const DECISION: &str = "evt.coordinator.decision";
 /// The rule of the request for the designer's read. That and each request for a
@@ -67,10 +68,10 @@ const DECISION: &str = "evt.coordinator.decision";
 /// says, and would wake it for nothing.
 pub(crate) const READ_RULE: &str = "contract-read";
 
-/// The kinds that a landing rests on, each a subject of EVT. `contracts`: it
-/// changes them.
-pub(crate) fn kinds(contracts: bool) -> impl Iterator<Item = &'static str> {
-    let reads = READS.into_iter().filter(move |_| contracts);
+/// The kinds that a landing rests on, each a subject of EVT. `read`: it
+/// needs the designer's read.
+pub(crate) fn kinds(read: bool) -> impl Iterator<Item = &'static str> {
+    let reads = READS.into_iter().filter(move |_| read);
     FACTS.into_iter().chain([NOT_RUN]).chain(reads)
 }
 
@@ -82,10 +83,31 @@ pub fn is_fact(m: &Message) -> bool {
     FACTS.contains(&kind) || kind == NOT_RUN || READS.contains(&kind)
 }
 
+/// The facts that can change a judgement without naming the change. The risk
+/// document is out of date after an issue, a comment or a review of an unknown
+/// number (`risk::begins`), and the work of a gate is found by its own ID
+/// (`plan.rs`). Of every other kind the judge takes only what names the change.
+const UNNAMED: [&str; 7] = [
+    "evt.forge.comment",
+    "evt.forge.issue",
+    "evt.forge.review",
+    "evt.builder.built",
+    "evt.builder.not_run",
+    "evt.tester.verdict",
+    NOT_RUN,
+];
+
+/// Whether a fact can be about any change at all. A turn of a control seat
+/// names none, and wakes no loop.
+pub(crate) fn is_news(m: &Message) -> bool {
+    is_fact(m) && (UNNAMED.contains(&m.env.kind.as_str()) || !names(m).1.is_empty())
+}
+
 /// Whether a fact can bear on this change. One that names other work only
-/// cannot. One that names none, or no repository, always can.
+/// cannot. One that names none, or no repository, can where its kind needs no
+/// name ([UNNAMED]).
 pub fn concerns(m: &Message, repo: &str, issue: u64, pr: u64) -> bool {
-    if !is_fact(m) {
+    if !is_news(m) {
         return false;
     }
     let (home, named) = names(m);
@@ -176,6 +198,15 @@ pub(crate) struct Seats {
     /// The EVT tail, read after that time. It says nothing of a loss that
     /// begins earlier: the bridge's stream can have been another one then.
     after: u64,
+    /// A head made anew misses places up to `after` that the old one had read, and lost no
+    /// fact. So nothing that such a place held can be about a change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read: bool,
+    /// That stream was there before the first event of this EVT, so its documents have
+    /// every turn that EVT tells of, also those up to `after`. A copy that follows another
+    /// has it always: without it, a lander from before hgl-ai#5259 took the time unproved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    older: bool,
 }
 
 /// The copy that this one follows, of an EVT that is gone.
@@ -212,6 +243,9 @@ struct Head {
     /// All that this one's EVT held is lost to this copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     before: Option<Before>,
+    /// When it was made anew for one that could not be read (`mend.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebuilt: Option<Time>,
 }
 
 impl Head {
@@ -226,33 +260,48 @@ impl Head {
             indexed: 0,
             seats: None,
             before: None,
+            rebuilt: None,
         }
     }
 
     fn read(value: Value) -> Result<Self> {
-        serde_json::from_value(value).context("invalid evidence head")
+        let head: Self = serde_json::from_value(value).context("invalid evidence head")?;
+        ensure!(
+            in_order(&head.missing, head.through),
+            "invalid evidence head: its missing places are not in order up to {}",
+            head.through
+        );
+        Ok(head)
     }
 
-    /// One that follows another has what was saved before the loss.
+    /// One that follows another, or was made anew, has what was saved before the loss.
     fn lacks_seats(&self) -> bool {
-        self.seats.is_none() && self.before.is_none()
+        self.seats.is_none() && self.before.is_none() && self.rebuilt.is_none()
     }
 
     /// When the bridge's stream was made, if that was saved before every loss.
     fn seats(&self) -> Option<Time> {
-        let seats = self.seats?;
+        let seats = self.seats.filter(|s| s.older || self.before.is_none())?;
         let later = self.missing.iter().all(|(a, _)| *a > seats.after);
-        later.then_some(seats.made)
+        (later || seats.read).then_some(seats.made)
     }
 
     /// The first head of a copy of the EVT made at `made`, which follows this
     /// one. No place of this one is in it.
     fn follow(&self, made: Time) -> Self {
-        // What came after `through` is lost too.
-        let read = self.seats.is_some_and(|s| self.through >= s.after);
-        let seats = self.seats().filter(|_| read);
+        // What came after `through` is lost too. So are the facts up to `after`: a turn from
+        // before the bridge's stream was made is then in no document (hgl-ai#5259).
+        let covers = self.seats.is_some_and(|s| {
+            self.through >= s.after && (s.after == 0 || s.older || s.made < self.made)
+        });
+        let seats = self.seats().filter(|_| covers);
         Self {
-            seats: seats.map(|made| Seats { made, after: 0 }),
+            seats: seats.map(|made| Seats {
+                made,
+                after: 0,
+                read: false,
+                older: true,
+            }),
             before: Some(Before {
                 made: self.made,
                 through: self.through,
@@ -278,6 +327,16 @@ impl Head {
     fn lacks(&self, seq: u64) -> bool {
         seq > self.through || self.missing.iter().any(|(a, b)| (*a..=*b).contains(&seq))
     }
+}
+
+/// Whether these ranges are in order, each after the one before and none past `through`.
+fn in_order(ranges: &[(u64, u64)], through: u64) -> bool {
+    let mut last = 0;
+    ranges.iter().all(|&(a, b)| {
+        let after = last < a && a <= b && b <= through;
+        last = b;
+        after
+    })
 }
 
 /// EVT was deleted and made again since the copy was begun. Its places start
@@ -312,16 +371,101 @@ pub async fn same_evt(hub: &dyn Hub, saved: Time) -> Result<()> {
     Ok(())
 }
 
+/// The facts of the copy that name this pull request, then each `evt.forge.pr` after them
+/// up to the EVT tail. The copy can be behind. A [Remade] if EVT is not, or no longer, the one
+/// of the copy, whatever else fails: a caller can go on without evidence that cannot be read.
+pub(crate) async fn pulls_now(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+) -> Result<Vec<Message>> {
+    let made = history.lock().await.made();
+    let read = pulls_read(hub, history, repo, pr).await;
+    // Asked last: then all that was read is of that EVT.
+    let other = NotNow("the evidence is not known to be of this EVT");
+    same_evt(hub, made).await.context(other)?;
+    read
+}
+
+async fn pulls_read(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+) -> Result<Vec<Message>> {
+    let (mut facts, through) = {
+        let mut history = history.lock().await;
+        let facts = history.of_pull(repo, pr).await;
+        let facts = facts.context(NotNow("the lander cannot read its evidence"))?;
+        (facts, history.through())
+    };
+    let tail = hub.events_tail().await?;
+    let pulls = ["evt.forge.pr".to_owned()];
+    let mut at = Place::new(hub::EVENTS, through);
+    loop {
+        let step = hub.event_next(&pulls, &at, &tail).await?;
+        let Some(place) = step.place() else { break };
+        at = place.clone();
+        if let EventStep::Event(m) = step {
+            facts.push(*m);
+        }
+    }
+    Ok(facts)
+}
+
+/// The task that Forge names for this pull request, by [pulls_now].
+pub(crate) async fn task_now(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+) -> Result<Option<u64>> {
+    let pulls = pulls_now(hub, history, repo, pr).await?;
+    let mut pull = Pull::default();
+    for m in &pulls {
+        if let Some((name, new)) = Pull::of(m)
+            && name == (repo.to_owned(), pr)
+        {
+            pull.add(&new);
+        }
+    }
+    Ok(pull.task())
+}
+
+/// [seats] from these states of the bridge's stream and of EVT. `None`: EVT is not, or no
+/// longer, the one made at `made`.
+async fn seats_of(
+    hub: &dyn Hub,
+    made: Time,
+    seats: &hub::StreamState,
+    evt: &hub::StreamState,
+) -> Result<Option<Seats>, HubError> {
+    let (all, tail) = (["evt.>".to_owned()], Place::new(hub::EVENTS, evt.last));
+    let start = Place::new(hub::EVENTS, 0);
+    // Where the first event is gone, nothing shows when it came.
+    let first = match hub.event_next(&all, &start, &tail).await? {
+        EventStep::Event(m) => m.accepted_at(),
+        _ => None,
+    };
+    // Asked last: the event is then of the EVT that `evt` tells of.
+    let same = evt.created == made && evt_made(hub).await? == made;
+    Ok(same.then_some(Seats {
+        made: seats.created,
+        after: evt.last,
+        read: false,
+        // Equal times show no order.
+        older: first.is_some_and(|at| at > seats.created),
+    }))
+}
+
 /// `None`: it cannot be read now. Until it is saved, no loss is got past.
 pub(crate) async fn seats(hub: &dyn Hub, made: Time) -> Option<Seats> {
     let read = async {
         let seats = hub.stream_state(loss::SEATS).await?;
         // Read second: what comes after it was published beside that stream.
         let evt = hub.stream_state("evt.>").await?;
-        Ok::<_, HubError>((evt.created == made).then_some(Seats {
-            made: seats.created,
-            after: evt.last,
-        }))
+        seats_of(hub, made, &seats, &evt).await
     };
     read.await.unwrap_or_else(|e| {
         let why = crate::redact::redact(&e.to_string());
@@ -346,11 +490,41 @@ async fn keep(hub: &dyn Hub, made: Time, head: Value) -> Result<()> {
     Ok(())
 }
 
+/// Whether this lander has read EVT before, where its evidence has no head.
+async fn begun(hub: &dyn Hub) -> Result<bool> {
+    // A first start saves the head before anything else, so any other document came later.
+    if !hub.doc_keys(OWN).await?.is_empty() {
+        return Ok(true);
+    }
+    let (all, tail) = (["evt.>".to_owned()], hub.events_tail().await?);
+    let mut at = Place::new(hub::EVENTS, 0);
+    loop {
+        let step = hub.event_next(&all, &at, &tail).await?;
+        // The hub also knows of a place that it no longer has that it was acknowledged. The
+        // later ones of a gap can have aged out unread.
+        let (first, last) = match &step {
+            EventStep::Gap { first, last } => (first, Some(last)),
+            step => match step.place() {
+                Some(place) => (place, None),
+                None => return Ok(false),
+            },
+        };
+        // The kit reads the events under the name of the unit.
+        let settled = hub.settled("lander", "lander", first).await?;
+        let Some(last) = last.filter(|_| !settled) else {
+            return Ok(settled);
+        };
+        at = last.clone();
+    }
+}
+
 pub struct History {
     hub: Arc<dyn Hub>,
     head: Head,
     head_revision: Revision,
     index: Index,
+    /// How many pages the head names itself before they move into the index.
+    listed: usize,
     /// The facts of the pages that the head names, each with its page.
     recent: BTreeMap<u64, (String, Message)>,
     /// The last page: its revision and its rows.
@@ -358,6 +532,8 @@ pub struct History {
     page: Vec<Value>,
     /// Earlier pages read lately.
     read: Lately<Arc<BTreeMap<u64, Message>>>,
+    /// Why and how the head was made anew for this one.
+    mended: Option<String>,
 }
 
 fn row(m: &Message) -> Value {
@@ -375,6 +551,12 @@ fn fact(row: &Value) -> Result<Message> {
         .map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))
 }
 
+/// A page of the copy of the EVT made at `made`. A repair tells by that time whose places
+/// its rows have, also where EVT was made again within one second.
+fn page_of(made: Time, rows: &[Value]) -> Value {
+    json!({"made": made, "facts": rows})
+}
+
 async fn rows(hub: &dyn Hub, id: &str) -> Result<(Vec<Value>, Revision)> {
     let doc = hub.doc_get(&format!("{PAGES}{id}")).await?;
     let doc = doc.with_context(|| format!("lost evidence page {id}"))?;
@@ -390,20 +572,54 @@ fn pulls<'a>(facts: impl Iterator<Item = &'a Message>) -> BTreeMap<Name, Pull> {
     pulls
 }
 
+/// The rows of the index for these facts, each with its page.
+fn fact_rows<'a>(facts: impl Iterator<Item = (&'a str, &'a Message)>) -> Changes {
+    let mut changes = Changes::new();
+    for (page, m) in facts {
+        for subject in subjects(m) {
+            let key = format!("{FACT}{subject}!{:020}", m.place.seq);
+            changes.insert(key, Some(json!(page)));
+        }
+    }
+    changes
+}
+
+/// The rows of the index for all that Forge told of this pull request.
+fn pull_rows(changes: &mut Changes, (repo, pr): &Name, pull: &Pull) {
+    let open = matches!(pull.told(), Some(Some(_)));
+    let key = pull_key(OPEN, repo, Some(*pr));
+    changes.insert(key, open.then_some(Value::Bool(true)));
+    changes.insert(pull_key(PULL, repo, Some(*pr)), Some(json!(pull)));
+}
+
 impl History {
+    /// Apply live figure updates for inline head pages, index fanout and caches.
+    pub fn configure(&mut self, figures: &Figures) {
+        self.listed = figures.evidence_head_pages.max(1);
+        self.index
+            .configure(figures.evidence_index_rows, figures.evidence_index_cache);
+        self.read.resize(figures.evidence_page_cache);
+    }
+
     /// [Self::load] at the start of the lander. It begins the copy, also where
     /// EVT was made again: the old one is kept beside it, and none of its
-    /// facts and places is in the new one.
-    pub async fn open(hub: Arc<dyn Hub>) -> Result<Self> {
+    /// facts and places is in the new one. A copy that cannot be read is made anew.
+    pub async fn open(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let written = match hub.doc_get(HEAD).await? {
             None => {
+                if begun(hub.as_ref()).await? {
+                    // The head is lost, and what was acknowledged does not come again.
+                    return Self::reload(hub, figures).await;
+                }
                 let made = evt_made(hub.as_ref()).await?;
                 let mut head = Head::new(made);
                 head.seats = seats(hub.as_ref(), made).await;
                 hub.doc_create(HEAD, json!(head)).await
             }
             Some(saved) => {
-                let old = Head::read(saved.value.clone())?;
+                let Ok(old) = Head::read(saved.value.clone()) else {
+                    return Self::reload(hub, figures).await;
+                };
                 let next = match evt_made(hub.as_ref()).await {
                     Ok(made) if made != old.made => {
                         keep(hub.as_ref(), old.made, saved.value).await?;
@@ -427,17 +643,70 @@ impl History {
         };
         match written {
             // Another instance was first.
-            Ok(_) | Err(HubError::Conflict { .. }) => Self::load(hub).await,
+            Ok(_) | Err(HubError::Conflict { .. }) => Self::reload(hub, figures).await,
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// [Self::load], where each part of the index is there and unchanged too. Without one,
+    /// no later page can be put away.
+    async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        loop {
+            let mut history = Self::load(hub.clone(), figures).await?;
+            let root = history.head.root.clone();
+            let Err(e) = history.index.check(root.as_ref()).await else {
+                return Ok(history);
+            };
+            if !unread::is_unreadable(&e) {
+                // It shows no fault of the index. What rests on that part fails by itself.
+                let why = crate::redact::redact(&e.to_string());
+                tracing::warn!(%why, "the evidence index is not checked");
+                return Ok(history);
+            }
+            // Another instance can have made a new root since, and taken the old parts away.
+            let now = hub.doc_get(HEAD).await?;
+            if now.is_some_and(|doc| doc.revision == history.head_revision) {
+                return Err(e);
+            }
+        }
+    }
+
+    /// [Self::load], where a head that cannot be read, or a page or a part of the index
+    /// that it rests on, is made anew first.
+    pub async fn reload(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        let why = match Self::whole(hub.clone(), figures).await {
+            Err(why) if unread::is_unreadable(&why) => why,
+            loaded => return loaded,
+        };
+        let mended = match Box::pin(mend::mend(&hub, &why, figures)).await {
+            Ok(how) => Some(how),
+            // Another instance was first.
+            Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => None,
+            Err(e) => return Err(e.context(format!("{why:#}, and it is not rebuilt"))),
+        };
+        let mut history = Self::load(hub, figures).await?;
+        history.mended = mended;
+        Ok(history)
+    }
+
+    /// The document that was made anew for this one, and what the health check says of it.
+    pub(crate) fn mended(&self) -> Option<(&'static str, &str)> {
+        self.mended.as_deref().map(|how| (HEAD, how))
     }
 
     /// A page is written before the head that counts it. A row the head does
     /// not count yet is delivered again. A counted one that is gone is an
     /// error: its place would read as passed.
-    pub async fn load(hub: Arc<dyn Hub>) -> Result<Self> {
+    pub async fn load(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let saved = hub.doc_get(HEAD).await?.context("lost evidence head")?;
         let head = Head::read(saved.value)?;
+        // Without the root no fact in the index is found, and its place would read as passed.
+        ensure!(
+            head.root.is_some() == (head.indexed > 0),
+            "lost evidence: {} facts in the index, and its root is {}",
+            head.indexed,
+            if head.root.is_some() { "named" } else { "gone" }
+        );
         // A row can be in two pages, where a reader that lost wrote it into the
         // earlier one. It counts in the later.
         let mut recent = BTreeMap::<u64, (String, Message)>::new();
@@ -464,14 +733,20 @@ impl History {
             head.facts
         );
         Ok(Self {
-            index: Index::new(hub.clone(), WIDE),
+            index: Index::new(
+                hub.clone(),
+                figures.evidence_index_rows,
+                figures.evidence_index_cache,
+            ),
+            listed: figures.evidence_head_pages.max(1),
             hub,
             head,
             head_revision: saved.revision,
             recent,
             page_revision,
             page,
-            read: Lately::new(KEPT),
+            read: Lately::new(figures.evidence_page_cache),
+            mended: None,
         })
     }
 
@@ -630,7 +905,8 @@ impl History {
     /// Save one delivery at its place. `true`: a new fact. A copy delivered
     /// again changes nothing. A revision another instance wrote is a
     /// [HubError::Conflict]: load again, then take the message again.
-    pub async fn take(&mut self, m: &Message, page_bytes: usize) -> Result<bool> {
+    pub async fn take(&mut self, m: &Message, figures: &Figures) -> Result<bool> {
+        self.configure(figures);
         ensure!(
             m.place.stream == hub::EVENTS && m.place.seq > 0,
             "not an EVT delivery"
@@ -655,20 +931,20 @@ impl History {
             // One written before an interruption that lost the head.
             rows.retain(|r| r["seq"] != seq);
             rows.push(row(m));
-            let mut value = json!({"facts": rows});
-            let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= page_bytes;
+            let mut value = page_of(head.made, &rows);
+            let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= figures.page_bytes;
             let mut revision = self.page_revision;
             let mut away = BTreeSet::new();
             let mut old = Old::new();
             if head.pages.is_empty() || !fits {
-                if head.pages.len() >= LISTED {
+                if head.pages.len() >= self.listed {
                     (away, old) = self.put_away(&mut head).await?;
                 }
                 // Under a new id, so that two readers never write one page
                 // from different heads. The head decides whose counts.
                 head.pages.push(hub::new_id());
                 rows = vec![row(m)];
-                value = json!({"facts": rows});
+                value = page_of(head.made, &rows);
                 revision = None;
             }
             head.facts += 1;
@@ -690,24 +966,17 @@ impl History {
     /// Move the first pages that this next head names into its index. A head
     /// from before there was one can name many: some go each time.
     async fn put_away(&mut self, head: &mut Head) -> Result<(BTreeSet<String>, Old)> {
-        let away: BTreeSet<String> = head.pages.drain(..LISTED).collect();
-        let mut changes = Changes::new();
+        let count = self.listed.min(head.pages.len());
+        let away: BTreeSet<String> = head.pages.drain(..count).collect();
         let of = |(page, _): &&(String, Message)| away.contains(page);
-        for (page, m) in self.recent.values().filter(of) {
-            for subject in subjects(m) {
-                let key = format!("{FACT}{subject}!{:020}", m.place.seq);
-                changes.insert(key, Some(json!(page)));
-            }
-            head.indexed += 1;
-        }
+        let facts = self.recent.values().filter(of);
+        head.indexed += facts.clone().count() as u64;
+        let mut changes = fact_rows(facts.map(|(page, m)| (page.as_str(), m)));
         let new = pulls(self.recent.values().filter(of).map(|(_, m)| m));
-        for ((repo, pr), new) in new {
-            let mut pull = self.indexed_pull(&repo, pr).await?;
+        for (name, new) in new {
+            let mut pull = self.indexed_pull(&name.0, name.1).await?;
             pull.add(&new);
-            let open = matches!(pull.told(), Some(Some(_)));
-            let key = pull_key(OPEN, &repo, Some(pr));
-            changes.insert(key, open.then_some(Value::Bool(true)));
-            changes.insert(pull_key(PULL, &repo, Some(pr)), Some(json!(pull)));
+            pull_rows(&mut changes, &name, &pull);
         }
         let (root, old) = self.index.update(head.root.as_ref(), changes).await?;
         head.root = root;

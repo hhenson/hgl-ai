@@ -1,10 +1,11 @@
 //! Inside a task turn the endpoint owns every header. It checks a review
-//! receipt or a sign-off here, and a Ready request at the writer's round end.
+//! receipt or a control seat's answer here, and a Ready request at the writer's round end.
 use crate::{
     Trees,
     endpoint::{self, ENDPOINT_ENV, TOKEN_ENV},
     job::{Job, build_id},
     redact::redact,
+    review::Kind,
     target::Choice,
     utc_now_stamp,
 };
@@ -17,7 +18,7 @@ use std::{cell::RefCell, collections::BTreeMap, ffi::OsStr, io::BufRead};
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
-    kind: String,
+    pub kind: String,
     body: String,
     headline: Option<String>,
     to: Option<String>,
@@ -27,6 +28,40 @@ pub struct Draft {
     times: Option<u64>,
     unit: Option<String>,
     platform: Option<String>,
+    /// The ask that a helper's report answers.
+    ask: Option<String>,
+}
+
+impl Draft {
+    pub fn text(&self) -> &str {
+        &self.body
+    }
+
+    /// Check a test writer's note, and give the ask that it names.
+    pub fn check_tests(&self) -> Result<Option<&str>> {
+        ensure!(
+            self.priority.as_deref().is_none_or(|p| p == "normal"),
+            "a worker cannot prioritize"
+        );
+        ensure!(
+            !self.body.trim().is_empty() && self.body.len() <= MAX_REQUEST_BYTES,
+            "empty or oversized body"
+        );
+        ensure!(
+            self.to.is_none(),
+            "name no seat: a report goes to the one that asked"
+        );
+        ensure!(
+            self.headline.is_none()
+                && self.build.is_none()
+                && self.run.is_none()
+                && self.times.is_none()
+                && self.unit.is_none()
+                && self.platform.is_none(),
+            "a test writer's note takes no option but --ask"
+        );
+        Ok(self.ask.as_deref())
+    }
 }
 
 pub struct TurnSend<'a> {
@@ -48,6 +83,10 @@ impl<'a> TurnSend<'a> {
         })
     }
 
+    pub fn token(&self) -> &'a str {
+        self.token
+    }
+
     pub async fn submit(&self, name: &str, asked: &impl Serialize) -> Result<Value> {
         endpoint::submit(self.endpoint, self.token, name, asked).await
     }
@@ -61,7 +100,11 @@ pub async fn send_in_turn(
     let turn = TurnSend::detect(env, "note send")?;
     let draft = parse(args, input)?;
     let sent = turn.submit("draft", &draft).await?;
-    let text = if sent["deferred"] == true {
+    // A debugger's report waits for no push.
+    let text = if sent["note"]["env"]["kind"] == "note.report" && sent["deferred"] == true {
+        "Report deferred to the round end: it goes to the seat that asked, after the push."
+            .to_owned()
+    } else if sent["deferred"] == true {
         let part = |key: &str| sent["build"][key].as_str().unwrap_or("any");
         format!(
             "Ready build of {} ({}, {}) deferred to the round end, after the push. This is no result.",
@@ -91,7 +134,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
             // A task turn always drops these claims.
             "--repo" | "--issue" | "--head" | "--from" => continue,
             "--kind" | "--to" | "--body" | "--body-file" | "--priority" | "--build" | "--run"
-            | "--times" | "--unit" | "--platform" | "--headline" => {}
+            | "--times" | "--unit" | "--platform" | "--headline" | "--ask" => {}
             _ => bail!("unsupported note option"),
         }
         ensure!(
@@ -120,6 +163,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
         times: opts.remove("--times").map(|s| s.parse()).transpose()?,
         unit: opts.remove("--unit"),
         platform: opts.remove("--platform"),
+        ask: opts.remove("--ask"),
     })
 }
 
@@ -142,7 +186,8 @@ fn headline(given: Option<&str>) -> Result<String> {
     Ok(masked)
 }
 
-fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()> {
+/// What holds for a message of any kind.
+fn check_draft(d: &Draft) -> Result<()> {
     ensure!(
         d.priority.as_deref().is_none_or(|p| p == "normal"),
         "a worker cannot prioritize"
@@ -159,17 +204,43 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
         d.kind == "ready" || d.headline.is_none(),
         "--headline is for a Ready alone"
     );
+    Ok(())
+}
+
+/// What a debugger may send: its one report, to the seat that asked, on the work that it was
+/// asked about. The role fills both in.
+fn check_report(d: &Draft, asked: &crate::debug::Asked) -> Result<()> {
+    ensure!(d.kind == "report", crate::debug::REPORT_ALONE);
+    check_draft(d)?;
+    ensure!(
+        d.to.is_none() && d.build.is_none() && d.run.is_none() && d.times.is_none(),
+        "a report goes to the seat that asked, on what it asked about: give the text alone"
+    );
+    ensure!(
+        d.ask.as_ref().is_none_or(|ask| *ask == asked.ask),
+        "this turn answers the ask {}",
+        asked.ask
+    );
+    Ok(())
+}
+
+fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()> {
+    check_draft(d)?;
+    ensure!(d.ask.is_none(), "--ask is for a helper's report alone");
     if let Some(review) = review {
-        let (kinds, expected): (&[&str], _) = if review.signoff {
-            (
+        let (kinds, expected): (&[&str], _) = match review.kind {
+            Kind::Signoff => (
                 &["signoff", "blocked"],
                 "expected a sign-off or a blocked note for the coordinator",
-            )
-        } else {
-            (
+            ),
+            Kind::Read => (
+                &["done", "blocked"],
+                "expected a done or a blocked note for the coordinator",
+            ),
+            Kind::Review => (
                 &["receipt"],
                 "expected a reviewer receipt for the coordinator",
-            )
+            ),
         };
         ensure!(
             kinds.contains(&d.kind.as_str())
@@ -207,9 +278,9 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
     Ok(())
 }
 
-/// Why an ask for a helper is refused (hgl-ai#4206). The coordinator routes no such ask yet
-/// and this program runs no helper's turn (`Job::parse`), so one that went out would wait for
-/// nobody. The change that starts helpers sends `evt.roles.asked` here instead.
+/// Why an ask for a helper is refused (hgl-ai#4206). The coordinator routes no such ask yet,
+/// so one that went out would wait for nobody. The change that starts helpers sends
+/// `evt.roles.asked` here instead.
 fn no_helper(kind: &str) -> String {
     let helper = if kind == "debug" {
         "debugger"
@@ -234,26 +305,102 @@ pub struct Outbox {
     pub messages: Vec<Value>,
     /// The build to ask for, and what the author says with it.
     pub ready: Option<(Choice, Said)>,
+    /// How a test writer's turn ends.
+    pub tests: Option<crate::test_writer::End>,
+    /// The threads that a woken deputy found for the subject of its event.
+    pub found: std::collections::BTreeSet<String>,
+    /// Every thread that its searches returned.
+    pub searched: std::collections::BTreeSet<String>,
 }
 
 pub struct TurnHandler<'a> {
+    /// Names the host file with the settings.
+    pub env: &'a crate::Env,
     pub job: &'a Job,
     pub trees: &'a Trees,
+    /// Where the journal is.
+    pub dir: &'a std::path::Path,
     pub scope: Option<&'a crate::review::Scope>,
+    /// The journal as the turn began.
+    pub kept: &'a crate::work::WorkRecord,
+    /// The ask that a test writer works on.
+    pub tests: Option<&'a crate::test_writer::Open>,
     pub out: RefCell<Outbox>,
 }
 
-fn new_id(prefix: &str) -> String {
+pub(crate) fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
 }
 
 impl TurnHandler<'_> {
+    /// The count that ends a triage pass. It names no task and no head.
+    fn count(&self, d: Draft) -> Result<Value> {
+        let (j, b) = (self.job, &self.job.binding);
+        ensure!(d.kind == "done", crate::triage::COUNT_ALONE);
+        check_target(&d, None)?;
+        let mut out = self.out.borrow_mut();
+        ensure!(out.messages.is_empty(), "this pass has given its count");
+        let (kind, about) = ("evt.roles.done", j.about());
+        let body = json!({"text":d.body});
+        out.messages
+            .push(json!({"kind":kind,"body":body,"about":about}));
+        let env = json!({"id":new_id("evt"),"kind":kind,"v":2,"about":about,
+            "time":utc_now_stamp(),"sender":format!("bridge.{}",b.host),
+            "seat":j.seat["name"],"role":j.role});
+        Ok(
+            json!({"seq":0,"duplicate":false,"note":{"env":env,"body":body},"repo":j.repo(),
+            "family":b.family,"model":b.model,"runtime":b.runtime,"comment_head":null,
+            "deferred":false}),
+        )
+    }
+
+    /// The report of a debugger's turn (hgl-ai#5371).
+    fn report(&self, d: &Draft, asked: &crate::debug::Asked) -> Result<Value> {
+        let (j, b) = (self.job, &self.job.binding);
+        check_report(d, asked)?;
+        let mut out = self.out.borrow_mut();
+        ensure!(out.messages.is_empty(), "this turn has given its report");
+        let message = crate::debug::report(j, asked, &redact(&d.body));
+        let to = &asked.asker;
+        let named = to["name"].as_str().or(to["role"].as_str());
+        let env = json!({"id":new_id("note"),"kind":message["kind"],"v":1,
+            "about":message["about"],"time":utc_now_stamp(),
+            "sender":format!("bridge.{}",b.host),"to":named,"seat":"debug","worker":j.seat,
+            "role":j.role});
+        let note = json!({"env":env,"body":message["body"]});
+        out.messages.push(message);
+        Ok(
+            json!({"seq":0,"duplicate":false,"note":note,"repo":j.repo(),"issue":j.issue(),
+            "head":null,"main":null,"family":b.family,"model":b.model,"runtime":b.runtime,
+            "comment_head":null,"deferred":false}),
+        )
+    }
+
     pub fn send(&self, d: Draft) -> Result<Value, String> {
         self.publish_for_task(d).map_err(|e| e.to_string())
     }
 
     fn publish_for_task(&self, d: Draft) -> Result<Value> {
         let j = self.job;
+        if let Some(why) = j.silent() {
+            anyhow::bail!(why);
+        }
+        ensure!(!j.escalated(), crate::escalate::NO_NOTE);
+        let no_note = if crate::said::closed(j) {
+            crate::said::NO_NOTE_CLOSED
+        } else {
+            crate::said::NO_NOTE
+        };
+        ensure!(!j.owners_words() && !j.woken(), no_note);
+        if j.triage.is_some() {
+            return self.count(d);
+        }
+        if let Some(asked) = &j.debug {
+            return self.report(&d, asked);
+        }
+        if j.test_writer() {
+            return self.tests_note(d);
+        }
         check_target(&d, j.review.as_ref())?;
         let b = &j.binding;
         let head = self.trees.head()?;
@@ -265,9 +412,12 @@ impl TurnHandler<'_> {
         let mut build = Value::Null;
         if let Some(review) = &j.review {
             let scope = self.scope.context("no review checkout")?;
-            ensure!(out.messages.is_empty(), "already answered the request");
+            ensure!(
+                out.messages.iter().all(crate::ask::is_words),
+                "already answered the request"
+            );
             scope.check(self.trees, review)?;
-            about["pr"] = json!(review.pr);
+            about = review.about.clone();
             if d.kind != "blocked" {
                 body = scope.receipt(j, review, &d.body)?;
             }
@@ -277,6 +427,8 @@ impl TurnHandler<'_> {
             "signoff" => "evt.roles.signoff",
             "debug" | "write-tests" => bail!(no_helper(&d.kind)),
             "ready" => {
+                let waiting = crate::ask::waiting(j, &out, self.kept);
+                ensure!(waiting.is_empty(), crate::ask::refusal(&waiting));
                 ensure!(out.ready.is_none(), "already requested a Ready build");
                 let headline = headline(d.headline.as_deref())?;
                 let choice = Choice::new(d.unit, d.platform)?;
@@ -308,15 +460,19 @@ impl TurnHandler<'_> {
     }
 }
 
-/// `build` names the unit and its platform at `head`.
-pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
+pub(crate) fn new_build_id() -> String {
     let now = utc_now_stamp();
-    let id = format!(
+    format!(
         "{}-{}-{}",
         &now[..8],
         &now[9..15],
         &uuid::Uuid::new_v4().simple().to_string()[..6]
-    );
+    )
+}
+
+/// `build` names the unit and its platform at `head`.
+pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
+    let id = new_build_id();
     let mut about = job.task();
     about["head"] = json!(head);
     let mut body = about.clone();
@@ -329,12 +485,20 @@ pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
     json!({"kind":"req.builder.run","about":about,"body":body})
 }
 
+/// Why a Ready goes out.
+pub enum Cause<'a> {
+    /// The note of the tester's matched release pass.
+    Pass(&'a Value),
+    /// The request of an override, which set the pass aside, and the task's pull request.
+    Override(&'a str, Option<u64>),
+}
+
 /// `branch` is the remote branch that has `head`. A first Ready has no pull request. The
 /// author's words, from the ask at this head, go to the reviewer with it (hgl-ai#3108).
 /// The headline comes first in them, and in a field of its own for the owner's page.
 pub fn stamp_ready(
     job: &Job,
-    note: &Value,
+    cause: &Cause<'_>,
     branch: &str,
     head: &str,
     said: Option<&str>,
@@ -342,7 +506,18 @@ pub fn stamp_ready(
 ) -> Value {
     let mut about = job.task();
     about["head"] = json!(head);
-    if let Some(pr) = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0) {
+    let (pr, tests) = match cause {
+        Cause::Pass(note) => {
+            let build = note["body"]["build"].as_str().unwrap();
+            let pr = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0);
+            (pr, format!("Release tests passed on build {build}."))
+        }
+        Cause::Override(request, pr) => {
+            let text = "The operator set the release tests aside with override";
+            (*pr, format!("{text} {request}: no pass is stated."))
+        }
+    };
+    if let Some(pr) = pr {
         about["pr"] = json!(pr);
     }
     let b = &job.binding;
@@ -352,20 +527,39 @@ pub fn stamp_ready(
     };
     let first = headline.map(|h| format!("{h}\n\n")).unwrap_or_default();
     let text = format!(
-        "[{}] {ready} {}#{} at {head}\n\n{first}Family {}, model {}. Release tests passed on build {}.\n\n{}",
+        "[{}] {ready} {}#{} at {head}\n\n{first}Family {}, model {}. {tests}\n\n{}",
         b.runtime,
         job.repo(),
         number,
         b.family,
         b.model,
-        note["body"]["build"].as_str().unwrap(),
         said.unwrap_or("The author's text for this head is not at hand.")
     );
     let mut body = json!({"text":text,"branch":branch});
     if let Some(headline) = headline {
         body["headline"] = json!(headline);
     }
+    if let Cause::Override(request, _) = cause {
+        body["override"] = json!(request);
+    }
     json!({"kind":"evt.roles.ready","about":about,"body":body})
+}
+
+/// The Ready of a pin updater's turn at `head`, which `branch` has on the forge. No model
+/// ran, so it names no account, model or family (hgl-ai#3081).
+pub fn pin_ready(job: &Job, branch: &str, head: &str) -> Value {
+    let mut about = job.task();
+    about["head"] = json!(head);
+    let (ready, number) = match job.pr() {
+        Some(pr) => {
+            about["pr"] = json!(pr);
+            ("Ready:", pr)
+        }
+        None => ("Ready for", job.issue()),
+    };
+    let (role, repo) = (&job.role, job.repo());
+    let text = format!("[{role}] {ready} {repo}#{number} at {head}.");
+    json!({"kind":"evt.roles.ready","about":about,"body":{"text":text,"branch":branch}})
 }
 
 #[cfg(test)]
@@ -414,6 +608,9 @@ mod tests {
             "--kind blocked --platform linux",
             "--kind done --unit demo",
             "--kind done --headline Faster.",
+            "--kind done --ask evt-0034-7c1e",
+            "--kind report",
+            "--kind report --ask evt-0034-7c1e",
         ] {
             let args = format!("{draft} --body x")
                 .split_whitespace()
@@ -423,6 +620,40 @@ mod tests {
                 check_target(&parse(&args, &mut std::io::empty()).unwrap(), None).is_err(),
                 "{draft}"
             );
+        }
+    }
+    #[test]
+    fn a_debugger_sends_its_report_alone() {
+        let asked = crate::debug::Asked {
+            field: "run",
+            work: "20261218-170500-9c2e41".into(),
+            ask: "evt-0034-7c1e".into(),
+            asker: json!({"kind":"control","name":"designer"}),
+        };
+        let checked = |text: &str| {
+            let args = format!("{text} --body x")
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            check_report(&parse(&args, &mut std::io::empty()).unwrap(), &asked)
+        };
+        for good in ["--kind report", "--kind report --ask evt-0034-7c1e"] {
+            checked(good).unwrap();
+        }
+        for kind in ["ready", "receipt", "signoff", "blocked", "done", "debug"] {
+            let why = checked(&format!("--kind {kind}")).unwrap_err().to_string();
+            assert!(why.contains("one report and nothing else"), "{kind}: {why}");
+        }
+        for bad in [
+            "--ask evt-other",
+            "--to seat-a",
+            "--priority high",
+            "--run 20261218-170500-9c2e41",
+            "--times 2",
+            "--unit demo",
+            "--headline Faster.",
+        ] {
+            assert!(checked(&format!("--kind report {bad}")).is_err(), "{bad}");
         }
     }
     #[test]

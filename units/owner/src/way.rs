@@ -18,6 +18,11 @@ use crate::schema;
 pub const CLOSE: &str = "close";
 const WAYS: [&str; 3] = [CLOSE, SKIP, UNSKIP];
 
+/// The command that ends the thread `id`, for the texts that name it.
+pub(crate) fn close(id: &str) -> String {
+    format!("`hgl-ai thread override close {id} --reason TEXT`")
+}
+
 const TEXT: &str = "usage: hgl-ai thread override close THREAD --reason REASON [--thread ID] \
 [--id ID]
        hgl-ai thread override <skip|unskip> MESSAGE --reason REASON [--thread ID] [--id ID]";
@@ -118,6 +123,10 @@ impl Order {
         if let Some(id) = &self.id {
             draft = draft.id(id);
         }
+        // The owner's tap is of the second version alone.
+        if matches!(self.body["type"].as_str(), Some("accept" | "decline")) {
+            draft = draft.v(2);
+        }
         match hub.request(draft, hub.clock().now() + wait).await? {
             Answer::Reply(m) => {
                 let (id, reply) = Reply::of(&m.body).context("invalid reply")?;
@@ -146,7 +155,7 @@ impl Order {
         &self,
         hub: &dyn Hub,
         wait: Duration,
-        printed: fn(&Value) -> String,
+        printed: impl Fn(&Value) -> String,
     ) -> Result<Done> {
         let (id, reply) = self.ask(hub, wait).await?;
         let Some(reply) = reply else {

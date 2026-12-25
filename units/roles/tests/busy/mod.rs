@@ -233,3 +233,50 @@ fn a_held_up_turn_that_spoke_and_asked_for_no_ready_ends_busy() {
     assert!(find(&r, "evt.roles.blocked").is_some());
     assert!(!f.journal_has("unsent"));
 }
+
+/// hgl-ai#4504: the withdrawal of the turn that kept the Ready can be lost with that turn.
+#[test]
+fn a_kept_ready_is_not_sent_while_a_question_is_open() {
+    let f = Fixture::new();
+    let (first, git) = f.held_up();
+    finish(git);
+    assert_eq!(f.unprepared(&alone(&first, 2))["outcome"], "clean");
+    assert!(f.journal_has("unsent"));
+    let mut next = again(&assign(), 3);
+    next["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    next["handoff"]["record"]["role"]["asked"] = json!(["q-0123abcd"]);
+    // Its writer: the Ready that the fixture's agent sends is refused, and ends its run.
+    let r = f.prepared(&next, true);
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    assert!(!f.journal_has("unsent"));
+}
+
+/// hgl-ai#4661: the round end that pays has no note, and so no pins.
+#[test]
+fn a_held_up_pin_turn_fails_and_its_note_sets_the_pin_when_it_comes_again() {
+    let f = Fixture::pinned();
+    f.settings("[roles]\ncheckout_git = \"0s\"\n");
+    let request = |turn: u64| {
+        let mut j = pin::pin();
+        j["turn_id"] = format!("20261219T110000Z-host-a-pin-demo-12-1-{turn}").into();
+        j
+    };
+    let git = f.other_git();
+    let first = f.prepared(&request(1), true);
+    finish(git);
+    assert_eq!(first["outcome"], "failed", "{first}");
+    let why = first["failure"]["why"].as_str().unwrap();
+    assert!(why.contains("the pins are not committed"), "{why}");
+    assert_eq!(first["round_end"]["pushed"], false);
+
+    let mut alone = owing(request(2), &first);
+    alone.as_object_mut().unwrap().remove("notes");
+    let paid = f.unprepared(&alone);
+    assert_eq!(paid["owed_end"]["pushed"], true, "{paid}");
+    assert_eq!(f.gitlink("vendor/demo"), pin::AT);
+
+    let r = f.prepared(&request(3), true);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!(f.gitlink("vendor/demo"), pin::WANT);
+}

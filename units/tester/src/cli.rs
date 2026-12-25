@@ -1,25 +1,57 @@
 //! Command front end. A run returns its accepted id. Results arrive on
 //! the hub, including the note that starts the next turn.
 use crate::{
-    build::{check_build_id, new_build_id},
+    build::{Platform, StepStatus, check_build_id, check_repo, new_build_id},
     lane::{Lane, Settings},
     lock::FileLock,
-    service::{Tester, Worker, records},
+    service::{Tester, Worker, records, resources::IN_FORCE, way_out},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, Running, State, UtcClock,
-    command::{Command, Ctx, Done},
+    command::{self, Command, Ctx, Done},
     hub::nats::NatsHub,
     settings::{self, HubSettings},
     testing::player::Contracts,
     way::{self, SKIP, UNSKIP},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{sync::Arc, task::Poll};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    task::Poll,
+};
 pub struct Test;
+/// What `--help` prints.
+const HELP: &str = "\
+hgl-ai test COMMAND [--json]
+status RUN                                  a run, and the command that gets past its state
+list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]
+                                            the runs
+speed [UNIT] [--platform PLATFORM]          the times of the runs that passed
+flakes [UNIT]                               how often each test gives another result
+log RUN [--step STEP] [--bytes START-END]   the output of a step, at most 64 KiB, by default
+                                            the end of the first step that did not pass.
+                                            STEP@first: its first attempt
+again RUN                                   run it again
+run --repo REPO --build BUILD [--steps A,B] [--times N] [--keep-going]
+                                            run the tests of a build
+override                                    the ways past a stall
+resources [HOST]                            the step figures in force, and what was refused
+recipe FILE                                 read a tests.toml
+health                                      check the settings of this host
+serve                                       be this host's tester
+A worker reads the logs of its own task alone.";
+/// `test override` alone. `skip` and `unskip` are the kit's.
+const WAYS: &str = "\
+end RUN [--host HOST]    end it as not run; HOST: a tester that acts for one that is gone
+fresh RUN [--host HOST]  run its tests again and replace its verdict; HOST: as for end
+skip MESSAGE             set aside a message that the tester cannot get past
+unskip MESSAGE           give it to the tester again
+Each takes --reason TEXT [--thread THREAD] [--id ID].";
 impl Command for Test {
     fn unit(&self) -> &str {
         "tester"
@@ -49,9 +81,12 @@ impl Command for Test {
             args = &args[1..];
         }
         let (cmd, args) = args.split_first().context("expected test command")?;
+        if matches!(cmd.as_str(), "--help" | "-h") {
+            return Ok(Done::new(json!({"help":HELP}), HELP));
+        }
         if cmd == "override" && args.is_empty() && ctx.request.is_none() {
             let ways = [Tester::WAYS, &[SKIP, UNSKIP]].concat();
-            return Ok(Done::new(json!(ways), ways.join("\n")));
+            return Ok(Done::new(json!(ways), WAYS));
         }
         if cmd == "recipe" && args.len() == 1 {
             let r = crate::Recipe::parse(&crate::recipe::read(args[0].as_ref())?)?;
@@ -69,22 +104,26 @@ impl Command for Test {
             }
             return display(value);
         }
-        let path = ctx.host_file()?;
-        let config: HubSettings = settings::load_from(&path, "hub")?;
+        if cmd == "list" {
+            parse_list_args(args)?;
+        } else if cmd == "speed" {
+            parse_speed_args(args)?;
+        }
         tokio::runtime::Runtime::new()?.block_on(async {
-            let hub = Arc::new(
-                NatsHub::connect(&config.url, &config.credential_path()?, Arc::new(UtcClock))
-                    .await?,
-            );
-            match cmd.as_str() {
-                "serve" => {
-                    ensure!(args.is_empty(), "unexpected arguments");
-                    let mut cfg: Settings = settings::load_from(&path, "tester")?;
-                    cfg.host_file = Some(path);
-                    serve(hub, cfg, stops()?).await
-                }
-                _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
+            if cmd != "serve" {
+                // In a turn this is the turn's relay, and no setting is read.
+                let hub = command::hub(ctx, || Ok(settings::load_from(&ctx.host_file()?, "hub")?))
+                    .await?;
+                return client(hub.as_ref(), cmd, args, ctx.request.clone()).await;
             }
+            ensure!(args.is_empty(), "unexpected arguments");
+            let path = ctx.host_file()?;
+            let config: HubSettings = settings::load_from(&path, "hub")?;
+            let credential = config.credential_path()?;
+            let hub = NatsHub::connect(&config.url, &credential, Arc::new(UtcClock)).await?;
+            let mut cfg: Settings = settings::load_from(&path, "tester")?;
+            cfg.host_file = Some(path);
+            serve(Arc::new(hub), cfg, stops()?).await
         })
     }
 }
@@ -110,19 +149,28 @@ fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
     cfg: Settings,
+    stops: impl Stream<Item = ()> + Unpin,
+) -> Result<Done> {
+    serve_lane(h, cfg, stops, Lane::new).await
+}
+/// `serve`, with the lane that `lane` makes of the settings once `tester.lock` was tried.
+pub(crate) async fn serve_lane(
+    h: Arc<dyn Hub>,
+    cfg: Settings,
     mut stops: impl Stream<Item = ()> + Unpin,
+    lane: impl FnOnce(Settings) -> Result<Lane>,
 ) -> Result<Done> {
     let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("tester.lock");
     let mut lock = FileLock::try_lock(&path)?;
     let host = cfg.host.clone();
-    let worker = Worker::new(Lane::new(cfg)?);
+    let worker = Worker::new(lane(cfg)?);
     let served: Result<()> = async {
         let (hub, open) = if lock.is_some() {
             // A start waits for a cap that an earlier process left.
             tokio::select! {
-                started = worker.start(h.clone()) => started?,
+                started = begin(&worker, &h) => started?,
                 Some(()) = stops.next() => return Ok(()),
             }
             (h.clone(), None)
@@ -141,13 +189,13 @@ pub(crate) async fn serve(
             .start(Tester::new(contracts, worker.clone()))
             .await?;
         if let Some(open) = open {
-            let begin = async {
+            let take = async {
                 lock = Some(FileLock::wait(path).await?);
                 tracing::info!("the other tester has ended: taking work");
-                worker.start(h.clone()).await
+                begin(&worker, &h).await
             };
             let begun = tokio::select! {
-                begun = begin => begun,
+                begun = take => begun,
                 _ = running.wait(|_| false) => return Ok(running.join().await?),
                 Some(()) = stops.next() => return Ok(running.stop().await?),
             };
@@ -165,11 +213,20 @@ pub(crate) async fn serve(
         Ok(())
     }
     .await;
-    // Keep tester.lock until any work dispatched before the error has ended.
+    // Keep tester.lock until any work dispatched before the error has ended,
+    // and a takeover that a stop interrupted.
     worker.shutdown().await;
     drop(lock);
     served?;
     display(json!({"stopped":true}))
+}
+/// Take work, with `tester.lock` held. The step figures come first, however long the hub
+/// takes to give them, so that no queued run starts under those of the host file alone.
+pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+    // Before the host's row is written, which may be another host's.
+    worker.check_identity(h.as_ref())?;
+    worker.follow_figures(h.clone()).await;
+    worker.start(h.clone()).await
 }
 /// Take no more messages and begin no more runs, and wait for those that run.
 async fn finish(
@@ -208,30 +265,43 @@ fn override_id(value: &str) -> Result<&str> {
     Ok(value)
 }
 
-fn override_args(args: &[String], request: Option<Value>) -> Result<(Value, Option<&str>)> {
+/// What the operator says of the request of an override, beside its body.
+#[derive(Debug, Default, PartialEq)]
+struct Asked<'a> {
+    /// The id of the request that is asked again.
+    id: Option<&'a str>,
+    /// The tester that is to act for the run's own.
+    host: Option<&'a str>,
+}
+
+fn override_args(args: &[String], request: Option<Value>) -> Result<(Value, Asked<'_>)> {
+    let mut asked = Asked::default();
     // A request file supplies the entire body. Only the envelope ID can
     // accompany it, so a retry preserves every field of the original ask.
     if let Some(body) = request {
-        let id = match args {
+        asked.id = match args {
             [] => None,
             [flag, value] if flag == "--id" => Some(override_id(value)?),
             _ => bail!("override --request FILE [--id ID]"),
         };
-        return Ok((body, id));
+        return Ok((body, asked));
     }
     let [way, item, rest @ ..] = args else {
-        bail!("override WAY ITEM --reason REASON [--thread THREAD] [--id ID]")
+        bail!("override WAY ITEM --reason TEXT\n{WAYS}")
     };
     let mut b = json!({"way":way,"item":{"id":item}});
-    let mut request_id = None;
     let mut tail = rest;
     while let [flag, value, rest @ ..] = tail {
         match flag.as_str() {
             "--reason" => b["reason"] = value.clone().into(),
             "--thread" => b["thread"] = value.clone().into(),
             "--id" => {
-                ensure!(request_id.is_none(), "duplicate --id");
-                request_id = Some(override_id(value)?);
+                ensure!(asked.id.is_none(), "duplicate --id");
+                asked.id = Some(override_id(value)?);
+            }
+            "--host" if matches!(way.as_str(), "end" | "fresh") => {
+                ensure!(hgl_ai_kit::hub::is_host(value), "invalid --host");
+                asked.host = Some(value);
             }
             _ => bail!("unexpected option {flag}"),
         }
@@ -241,22 +311,327 @@ fn override_args(args: &[String], request: Option<Value>) -> Result<(Value, Opti
         tail.is_empty() && b["reason"].as_str().is_some_and(|s| !s.trim().is_empty()),
         "override requires --reason"
     );
-    Ok((b, request_id))
+    Ok((b, asked))
 }
 /// The host of the run that `end` or `fresh` names. The kit passes no override
-/// on, so it goes to the owner at once. The other ways are of a message.
-async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
+/// on, so it goes to the owner at once. The other ways are of a message. A run with no
+/// record can be one that `fresh` promised, which any tester can look up. The request
+/// `again` goes where it went first, by the kit's claim: that very request may have made
+/// the record, and the kit takes one with another host for another request.
+async fn override_host(h: &dyn Hub, body: &Value, again: Option<&str>) -> Result<Option<String>> {
     if !matches!(body["way"].as_str(), Some("end" | "fresh")) {
         return Ok(None);
+    }
+    if let Some(request) = again
+        && let Some(claim) = h
+            .doc_get(&format!("doc.tester.override-claim.{request}"))
+            .await?
+    {
+        // The kit's own document: read it as its type, so that a change there is an error.
+        let claim: hgl_ai_kit::Claim = serde_json::from_value(claim.value)
+            .with_context(|| format!("override claim of {request} is not the kit's"))?;
+        return Ok(claim.env["host"].as_str().map(str::to_owned));
     }
     let id = body["item"]["id"].as_str().context("missing run id")?;
     check_build_id(id)?;
     let run = h.doc_get(&format!("doc.tester.run.{id}")).await?;
-    let run = run.context("unknown run")?.value;
+    let Some(run) = run.map(|d| d.value) else {
+        return Ok(None);
+    };
     let host = run["host"].as_str().context("run names no host")?;
     ensure!(hgl_ai_kit::hub::is_host(host), "run names no valid host");
     Ok(Some(host.to_owned()))
 }
+fn usage(why: impl Into<String>) -> anyhow::Error {
+    command::Usage(why.into()).into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlatformFilter {
+    platform: Platform,
+    arch: Option<&'static str>,
+}
+
+impl PlatformFilter {
+    fn parse(value: &str) -> Result<Self> {
+        let (os, arch) = match value.split_once('-') {
+            Some((os, arch)) => (os, Some(arch)),
+            None => (value, None),
+        };
+        let bad = || {
+            usage(format!(
+                "invalid --platform {value:?}: expected linux, macos, windows, or <os>-<arch>"
+            ))
+        };
+        let Ok(platform) = os.parse::<Platform>() else {
+            return Err(bad());
+        };
+        let arch = match arch {
+            None => None,
+            Some("x86_64") => Some("x86_64"),
+            Some("aarch64" | "arm64") => Some("aarch64"),
+            Some(_) => return Err(bad()),
+        };
+        Ok(Self { platform, arch })
+    }
+
+    fn matches(self, row: &Value) -> bool {
+        row["platform"].as_str() == Some(self.platform.as_str())
+            && self.arch.is_none_or(|a| row["arch"].as_str() == Some(a))
+    }
+}
+
+fn parse_status(value: &str) -> Result<crate::build::BuildStatus> {
+    use crate::build::BuildStatus;
+    match value {
+        "queued" => Ok(BuildStatus::Queued),
+        "paused" => Ok(BuildStatus::Paused),
+        "running" => Ok(BuildStatus::Running),
+        "pass" => Ok(BuildStatus::Pass),
+        "fail" => Ok(BuildStatus::Fail),
+        "not-run" => Ok(BuildStatus::NotRun),
+        "stopped" => Ok(BuildStatus::Stopped),
+        _ => Err(usage(format!(
+            "invalid --status {value:?}: expected queued, paused, running, pass, fail, \
+             not-run, or stopped"
+        ))),
+    }
+}
+
+fn next_value<'a>(
+    flag: &str,
+    inline: Option<&'a str>,
+    iter: &mut std::slice::Iter<'a, String>,
+) -> Result<&'a str> {
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    match iter.next().map(String::as_str) {
+        Some(value) if !value.starts_with('-') => Ok(value),
+        _ => Err(usage(format!("{flag} needs a value"))),
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ListFilter<'a> {
+    unit: Option<&'a str>,
+    repo: Option<&'a str>,
+    status: Option<crate::build::BuildStatus>,
+    platform: Option<PlatformFilter>,
+    limit: Option<usize>,
+}
+
+fn parse_list_args(args: &[String]) -> Result<ListFilter<'_>> {
+    let mut filter = ListFilter::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if !arg.starts_with('-') {
+            if filter.unit.is_some() {
+                return Err(usage(format!("unexpected argument {arg:?}")));
+            }
+            filter.unit = Some(arg.as_str());
+            continue;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--repo" => {
+                if filter.repo.is_some() {
+                    return Err(usage("duplicate --repo"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                if check_repo(value).is_err() {
+                    return Err(usage(format!("invalid --repo {value:?}")));
+                }
+                filter.repo = Some(value);
+            }
+            "--status" => {
+                if filter.status.is_some() {
+                    return Err(usage("duplicate --status"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                filter.status = Some(parse_status(value)?);
+            }
+            "--platform" => {
+                if filter.platform.is_some() {
+                    return Err(usage("duplicate --platform"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                filter.platform = Some(PlatformFilter::parse(value)?);
+            }
+            "--limit" => {
+                if filter.limit.is_some() {
+                    return Err(usage("duplicate --limit"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                let Ok(n) = value.parse::<usize>() else {
+                    return Err(usage(format!("invalid --limit {value:?}")));
+                };
+                if n == 0 {
+                    return Err(usage("--limit must be at least 1"));
+                }
+                filter.limit = Some(n);
+            }
+            _ => return Err(usage(format!("unknown option {flag:?}"))),
+        }
+    }
+    Ok(filter)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SpeedFilter<'a> {
+    unit: Option<&'a str>,
+    platform: Option<PlatformFilter>,
+}
+
+fn parse_speed_args(args: &[String]) -> Result<SpeedFilter<'_>> {
+    let mut filter = SpeedFilter::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if !arg.starts_with('-') {
+            if filter.unit.is_some() {
+                return Err(usage(format!("unexpected argument {arg:?}")));
+            }
+            filter.unit = Some(arg.as_str());
+            continue;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--platform" => {
+                if filter.platform.is_some() {
+                    return Err(usage("duplicate --platform"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                filter.platform = Some(PlatformFilter::parse(value)?);
+            }
+            _ => return Err(usage(format!("unknown option {flag:?}"))),
+        }
+    }
+    Ok(filter)
+}
+
+#[derive(Debug, Default, Serialize)]
+struct StepStats {
+    count: usize,
+    median_ms: Option<f64>,
+    p90_ms: Option<u64>,
+    max_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct Stats {
+    count: usize,
+    median_ms: Option<f64>,
+    p90_ms: Option<u64>,
+    max_ms: Option<u64>,
+    hosts: BTreeSet<String>,
+    steps: BTreeMap<String, StepStats>,
+}
+
+fn timing(times: &mut [u64]) -> StepStats {
+    times.sort_unstable();
+    let count = times.len();
+    StepStats {
+        count,
+        median_ms: (count > 0)
+            .then(|| (times[(count - 1) / 2] as f64 + times[count / 2] as f64) / 2.0),
+        // Nearest rank: ceil(0.9 * count), one-based.
+        p90_ms: (count > 0).then(|| times[count - count / 10 - 1]),
+        max_ms: times.last().copied(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SpeedStep {
+    name: String,
+    status: StepStatus,
+    #[serde(default)]
+    wall_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SpeedRun {
+    host: String,
+    #[serde(default)]
+    wall_ms: Option<u64>,
+    #[serde(default)]
+    steps: Vec<SpeedStep>,
+}
+
+fn summarize(runs: &[SpeedRun]) -> Option<Stats> {
+    let mut run_times = Vec::new();
+    let mut by_step: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    let mut hosts = BTreeSet::new();
+    for run in runs {
+        let mut measured = false;
+        if let Some(ms) = run.wall_ms {
+            run_times.push(ms);
+            measured = true;
+        }
+        for step in &run.steps {
+            if let (StepStatus::Pass, Some(ms)) = (step.status, step.wall_ms) {
+                by_step.entry(&step.name).or_default().push(ms);
+                measured = true;
+            }
+        }
+        if measured && hgl_ai_kit::hub::is_seat(&run.host) {
+            hosts.insert(run.host.clone());
+        }
+    }
+    if run_times.is_empty() && by_step.is_empty() {
+        return None;
+    }
+    let overall = timing(&mut run_times);
+    let mut steps = BTreeMap::new();
+    for (name, mut times) in by_step {
+        steps.insert(name.to_owned(), timing(&mut times));
+    }
+    Some(Stats {
+        count: overall.count,
+        median_ms: overall.median_ms,
+        p90_ms: overall.p90_ms,
+        max_ms: overall.max_ms,
+        hosts,
+        steps,
+    })
+}
+
+fn speed_key(r: &Value) -> String {
+    let repo = r["repo"].as_str().unwrap_or("unknown");
+    let unit = r["unit"].as_str().or_else(|| r["kind"].as_str());
+    let unit = unit.unwrap_or("unknown");
+    let platform = r["platform"].as_str().unwrap_or("unknown");
+    match r["arch"].as_str() {
+        Some(arch) => format!("{repo}/{unit}/{platform}-{arch}"),
+        None => format!("{repo}/{unit}/{platform}"),
+    }
+}
+
+fn speed_report(rows: &[Value], filter: &SpeedFilter<'_>) -> Result<Value> {
+    let mut groups: BTreeMap<String, Vec<SpeedRun>> = BTreeMap::new();
+    for r in rows.iter().filter(|r| {
+        r["status"] == "pass"
+            && r["reused"].is_null()
+            && r["replaced"].is_null()
+            && r["without"].is_null()
+            && filter.unit.is_none_or(|u| r["unit"] == u)
+            && filter.platform.is_none_or(|p| p.matches(r))
+    }) {
+        let run: SpeedRun = serde_json::from_value(r.clone())?;
+        groups.entry(speed_key(r)).or_default().push(run);
+    }
+    let mut report = BTreeMap::new();
+    for (k, runs) in &groups {
+        if let Some(stats) = summarize(runs) {
+            report.insert(k.as_str(), stats);
+        }
+    }
+    Ok(serde_json::to_value(report)?)
+}
+
 pub(crate) async fn client(
     h: &dyn Hub,
     cmd: &str,
@@ -264,32 +639,67 @@ pub(crate) async fn client(
     request: Option<Value>,
 ) -> Result<Done> {
     match cmd {
-        "list" | "flakes" => {
+        "list" => {
+            let filter = parse_list_args(args)?;
+            let mut rows = records(h).await?;
+            rows.retain(|r| {
+                filter.unit.is_none_or(|u| r["unit"].as_str() == Some(u))
+                    && filter.repo.is_none_or(|v| r["repo"].as_str() == Some(v))
+                    && filter.status.is_none_or(|s| r["status"] == s.as_str())
+                    && filter.platform.is_none_or(|p| p.matches(r))
+            });
+            if let Some(drop) = filter.limit.and_then(|n| rows.len().checked_sub(n)) {
+                rows.drain(..drop);
+            }
+            display(rows.into())
+        }
+        "speed" => {
+            let filter = parse_speed_args(args)?;
+            let rows = records(h).await?;
+            display(speed_report(&rows, &filter)?)
+        }
+        "flakes" => {
             let mut rows = records(h).await?;
             if let Some(unit) = args.first() {
                 rows.retain(|r| r["unit"] == unit.as_str())
             }
-            if cmd == "flakes" {
-                return display(crate::flakes::rates(rows, h.clock().now())?);
+            display(crate::flakes::rates(rows, h.clock().now())?)
+        }
+        // By host: each tester writes its own.
+        "resources" => {
+            let names = match args {
+                [] => h.doc_keys(IN_FORCE).await?,
+                [host] if hgl_ai_kit::hub::is_host(host) => vec![format!("{IN_FORCE}{host}")],
+                _ => bail!("resources [HOST]"),
+            };
+            let mut rows = Vec::new();
+            for name in names {
+                let doc = h.doc_get(&name).await?;
+                rows.push(doc.with_context(|| format!("no {name}"))?.value);
             }
             display(rows.into())
         }
         "status" => {
             let id = args.first().context("status RUN")?;
             check_build_id(id)?;
-            let r = h
+            let mut r = h
                 .doc_get(&format!("doc.tester.run.{id}"))
                 .await?
                 .context("unknown run")?
                 .value;
             let s = serde_json::from_value(r.clone())?;
-            Ok(Done::new(r, crate::summary::render(&s)))
+            let mut text = crate::summary::render(&s);
+            if let Some(way) = way_out(&r) {
+                text = format!("{}\nway out: {way}\n", text.trim_end());
+                r["way_out"] = way.into();
+            }
+            Ok(Done::new(r, text))
         }
         "run" | "again" | "log" | "override" => {
-            let (mut b, request_id) = if cmd == "override" {
+            let (mut b, asked) = if cmd == "override" {
                 override_args(args, request)?
             } else {
-                (request.unwrap_or_else(|| json!({})), None)
+                (request.unwrap_or_else(|| json!({})), Asked::default())
             };
             ensure!(b.is_object(), "expected a request object");
             let mut args = if cmd == "override" {
@@ -335,11 +745,13 @@ pub(crate) async fn client(
             }
             let version = if cmd == "override" { 2 } else { 1 };
             let mut draft = Draft::new(format!("req.tester.{cmd}"), b).v(version);
-            if let Some(id) = request_id {
+            if let Some(id) = asked.id {
                 draft = draft.id(id);
             }
-            if cmd == "override"
-                && let Some(host) = override_host(h, &draft.body).await?
+            if let Some(host) = asked.host {
+                draft = draft.host(host);
+            } else if cmd == "override"
+                && let Some(host) = override_host(h, &draft.body, asked.id).await?
             {
                 draft = draft.host(host);
             }
@@ -348,6 +760,11 @@ pub(crate) async fn client(
                 .await?
             {
                 Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
+                Answer::NoAnswer { id } if cmd == "override" => bail!(
+                    "outcome unknown for {id}: ask again with --id {id}. If that tester will \
+                     not come back, take it out of [tester.peers] on the host of another one, \
+                     and send a new request with --host of that one"
+                ),
                 Answer::NoAnswer { id } => bail!("outcome unknown for {id}"),
             };
             ensure!(
@@ -387,5 +804,859 @@ fn bare_override_lists_ways_without_a_hub() {
     let done = Test.run(&ctx).unwrap();
     let ways = ["end", "fresh", "skip", "unskip"];
     assert_eq!(done.value, json!(ways));
-    assert_eq!(done.text.lines().collect::<Vec<_>>(), ways);
+    let first = |line: &str| line.split(' ').next().unwrap().to_owned();
+    let shown: Vec<_> = done.text.lines().map(first).collect();
+    assert_eq!(shown[..4], ways);
+}
+
+#[test]
+fn help_reads_no_host_file_and_no_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    for flag in ["--help", "-h"] {
+        let ctx = Ctx {
+            args: vec!["test".into(), flag.into()],
+            host_file: Some(dir.path().join("missing.toml")),
+            env: [("HGL_AI_RELAY".into(), "nothing".into())].into(),
+            ..Ctx::default()
+        };
+        let done = Test.run(&ctx).unwrap();
+        for command in [
+            "status RUN",
+            "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]",
+            "speed [UNIT] [--platform PLATFORM]",
+            "log RUN [--step STEP]",
+            "again RUN",
+        ] {
+            assert!(done.text.contains(command), "{}", done.text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod in_a_turn {
+    use super::*;
+    use hgl_ai_kit::{
+        ScriptedClock,
+        hub::memory::{MemoryClient, MemoryHub},
+        testing::relay::PlayedRelay,
+    };
+
+    const RUN: &str = "20261218-181500-6e7f80";
+
+    /// A hub with the tester's rights and one run, and a controller's turn on it.
+    async fn turn() -> (MemoryHub, ScriptedClock, MemoryClient, PlayedRelay) {
+        let (hub, clock) = MemoryHub::scripted();
+        let rights = include_str!("../../../contracts/tester/hub.toml");
+        let mut rights: Value = toml::from_str(rights).unwrap();
+        rights["per_host"] = true.into();
+        hub.rights(&rights);
+        hub.unit("bridge", "bridge", true);
+        let run = include_str!(
+            "../../../contracts/tester/doc.tester.run.v2.examples/ok/ready-from-built.json"
+        );
+        let mut run: Value = serde_json::from_str(run).unwrap();
+        run["id"] = RUN.into();
+        let tester = hub.connect("tester.test-a");
+        let name = format!("doc.tester.run.{RUN}");
+        tester.doc_create(&name, run).await.unwrap();
+        let sends = [("req.tester.log", 1), ("req.tester.again", 1)];
+        let bridge = Arc::new(hub.connect("bridge.host-a"));
+        let relay = PlayedRelay::serve(bridge, "desk", "controller", &sends).await;
+        (hub, clock, tester, relay.unwrap())
+    }
+
+    /// The command as the turn runs it. It has no host file.
+    async fn run(relay: &PlayedRelay, args: &[&str]) -> Result<Done> {
+        let words = ["test"].iter().chain(args);
+        let ctx = Ctx {
+            args: words.map(|a| (*a).to_owned()).collect(),
+            host_file: Some("missing.toml".into()),
+            env: relay.env(),
+            ..Ctx::default()
+        };
+        let run = tokio::task::spawn_blocking(move || Test.run(&ctx));
+        run.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_command_gives_what_it_gives_on_the_hub() {
+        let (hub, _clock, tester, relay) = turn().await;
+        let mut requests = tester.requests("tester").await.unwrap();
+        tokio::spawn(async move {
+            while let Some(given) = requests.next().await {
+                let given = given.unwrap();
+                let m = given.message.clone().unwrap();
+                let value = match m.env.kind.as_str() {
+                    "req.tester.log" => json!({"data":STANDARD.encode("test unit ... ok\n")}),
+                    _ => json!({"id":"20261218-181501-6e7f80"}),
+                };
+                let reply = Reply::value(value).body(&m.env.id);
+                tester.answer(&m, reply).await.unwrap();
+                given.ack().await.unwrap();
+            }
+        });
+        let operator = hub.connect("operator");
+        for args in [
+            &["status", RUN][..],
+            &["list"],
+            &["list", "builder"],
+            &["list", "--status", "pass", "--platform", "linux"],
+            &["speed"],
+            &["speed", "builder", "--platform", "linux-x86_64"],
+            &["log", RUN, "--step", "unit"],
+            &["again", RUN],
+        ] {
+            let given: Vec<_> = args[1..].iter().map(|a| (*a).to_owned()).collect();
+            let on_the_hub = client(&operator, args[0], &given, None).await.unwrap();
+            // An empty list is `[]` and an empty speed map is `{}`.
+            assert!(on_the_hub.text.len() > 2, "{args:?}");
+            let before = relay.exchanges().len();
+            assert_eq!(run(&relay, args).await.unwrap(), on_the_hub, "{args:?}");
+            assert!(relay.exchanges().len() > before, "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn json_output_works_for_list_and_speed() {
+        let (_hub, _clock, _tester, relay) = turn().await;
+        for args in [
+            &["test", "list", "--repo", "hgl-ai", "--limit", "1", "--json"][..],
+            &["test", "speed", "builder", "--platform", "linux", "--json"],
+        ] {
+            let env = relay.env();
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let (code, out, err) = tokio::task::spawn_blocking(move || {
+                let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
+                ctx.host_file = Some("missing.toml".into());
+                ctx.env = env;
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let code = command::run_parsed(
+                    &Test,
+                    &args,
+                    Ok(ctx),
+                    &mut std::io::empty(),
+                    &mut out,
+                    &mut err,
+                );
+                let out = String::from_utf8(out).unwrap();
+                let err = String::from_utf8(err).unwrap();
+                (code, out, err)
+            })
+            .await
+            .unwrap();
+            assert_eq!(code, command::EXIT_OK, "{err}");
+            assert!(err.is_empty(), "{err}");
+            let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+            assert!(parsed.is_array() || parsed.is_object(), "{parsed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_again_with_no_answer_names_its_request() {
+        let (_hub, clock, tester, relay) = turn().await;
+        let mut requests = tester.requests("tester").await.unwrap();
+        let taken = async {
+            let given = requests.next().await.unwrap().unwrap();
+            let id = given.message.as_ref().unwrap().env.id.clone();
+            given.ack().await.unwrap();
+            clock.advance(chrono::Duration::minutes(5));
+            id
+        };
+        let (lost, id) = tokio::join!(run(&relay, &["again", RUN]), taken);
+        let lost = lost.unwrap_err().to_string();
+        assert_eq!(lost, format!("outcome unknown for {id}"));
+    }
+}
+
+#[test]
+fn an_override_can_name_the_tester_that_acts() {
+    let parse = |args: &str| {
+        let args: Vec<_> = args.split(' ').map(str::to_owned).collect();
+        let (b, asked) = override_args(&args, None)?;
+        Ok::<_, anyhow::Error>((
+            b,
+            asked.id.map(str::to_owned),
+            asked.host.map(str::to_owned),
+        ))
+    };
+    let run = "20261218-181500-6e7f80";
+    let (b, id, host) = parse(&format!("end {run} --host test-b --reason gone --id o-1")).unwrap();
+    assert_eq!(b, json!({"way":"end","item":{"id":run},"reason":"gone"}));
+    assert_eq!(
+        (id.as_deref(), host.as_deref()),
+        (Some("o-1"), Some("test-b"))
+    );
+    assert!(parse(&format!("end {run} --host Test --reason gone")).is_err());
+    assert!(parse("skip m-1 --host test-b --reason gone").is_err());
+}
+
+/// hgl-ai#4458: the first request made the record of a run that `fresh` had promised.
+#[tokio::test(start_paused = true)]
+async fn an_override_asked_again_goes_where_it_went_first() {
+    let run = "20261218-181500-6e7f80";
+    for (before, first) in [(None, None), (Some("test-z"), Some("test-z"))] {
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.only("req.tester.override", &["operator"]);
+        let (operator, tester) = (hub.connect("operator"), hub.connect("tester"));
+        let record = |host: &str| json!({"id":run,"host":host});
+        let name = format!("doc.tester.run.{run}");
+        if let Some(host) = before {
+            tester.doc_create(&name, record(host)).await.unwrap();
+        }
+        let mut requests = tester.requests("tester").await.unwrap();
+        let mut args = ["end", run, "--reason", "gone"].map(String::from).to_vec();
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let given = args.clone();
+            let ask = client(&operator, "override", &given, None);
+            let take = async {
+                let given = requests.next().await.unwrap().unwrap();
+                let request = given.message.clone().unwrap();
+                given.ack().await.unwrap();
+                clock.advance(chrono::Duration::minutes(5));
+                request
+            };
+            tokio::pin!(ask);
+            let request = tokio::select! {
+                biased;
+                done = &mut ask => panic!("no request was given: {done:?}"),
+                request = take => request,
+            };
+            let lost = ask.await.unwrap_err().to_string();
+            assert!(lost.contains(&format!("--id {}", request.env.id)), "{lost}");
+            if sent.is_empty() {
+                let claim = hgl_ai_kit::Claim {
+                    request: request.env.id.clone(),
+                    by: request.env.sender.clone(),
+                    way: Some("end".into()),
+                    env: request.env.fixed(),
+                    body: request.body.clone(),
+                    event: format!("{}-event", request.env.id),
+                    refusal: None,
+                    acts: false,
+                    published: false,
+                };
+                let claim = serde_json::to_value(claim).unwrap();
+                let claimed = format!("doc.tester.override-claim.{}", request.env.id);
+                tester.doc_create(&claimed, claim).await.unwrap();
+                if before.is_none() {
+                    tester.doc_create(&name, record("test-z")).await.unwrap();
+                }
+                args.extend(["--id".into(), request.env.id.clone()]);
+            }
+            sent.push(request.env);
+        }
+        assert_eq!(sent[0].host.as_deref(), first);
+        // The kit binds the request to these.
+        assert_eq!(sent[0].fixed(), sent[1].fixed());
+    }
+}
+
+/// hgl-ai#4562: a claim that is not the kit's type is an error. Read by field names it
+/// gave no host, and the retry went out as another request, which the kit refuses.
+#[tokio::test]
+async fn a_claim_that_is_not_the_kits_is_an_error_and_no_other_request() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let tester = hub.connect("tester");
+    let again = "20261218-181500-6e7f81";
+    let name = format!("doc.tester.override-claim.{again}");
+    tester
+        .doc_create(&name, json!({"env":{"host":"test-b"},"body":{}}))
+        .await
+        .unwrap();
+    let body = json!({"way":"end","item":{"id":"20261218-181500-6e7f80"},"reason":"gone"});
+    let e = override_host(&tester, &body, Some(again))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not the kit's"), "{e}");
+}
+
+#[tokio::test]
+async fn status_names_the_command_that_gets_past_the_state() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let tester = hub.connect("tester");
+    let run = include_str!(
+        "../../../contracts/tester/doc.tester.run.v2.examples/ok/ready-from-built.json"
+    );
+    let first = "20261218-181500-000000";
+    let waits = format!("waits for test run {first} of the same build");
+    for (n, (edit, way)) in [
+        (
+            json!({"status":"running"}),
+            Some("override end 20261218-181500-000000"),
+        ),
+        (
+            json!({"status":"queued"}),
+            Some("override end 20261218-181500-000001"),
+        ),
+        (
+            json!({"status":"queued","reason":waits}),
+            Some("override end 20261218-181500-000000"),
+        ),
+        (
+            json!({"status":"not-run"}),
+            Some("again 20261218-181500-000003"),
+        ),
+        (
+            json!({"status":"fail"}),
+            Some("override fresh 20261218-181500-000004"),
+        ),
+        (
+            json!({"status":"fail","replaced":{"by":first}}),
+            Some("again 20261218-181500-000005"),
+        ),
+        (json!({"status":"pass"}), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row: Value = serde_json::from_str(run).unwrap();
+        let id = format!("20261218-181500-00000{n}");
+        row["id"] = id.clone().into();
+        for (k, v) in edit.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        let name = format!("doc.tester.run.{id}");
+        tester.doc_create(&name, row).await.unwrap();
+        let shown = client(&tester, "status", &[id], None).await.unwrap();
+        let said = shown.value["way_out"].as_str();
+        assert_eq!(said.is_some(), way.is_some(), "{edit}");
+        if let (Some(said), Some(way)) = (said, way) {
+            assert!(
+                said.starts_with(&format!("hgl-ai test {way}")),
+                "{edit}: {said}"
+            );
+            assert!(shown.text.ends_with(&format!("\nway out: {said}\n")));
+        }
+    }
+}
+
+#[cfg(test)]
+mod list_and_speed {
+    use super::*;
+    use hgl_ai_kit::hub::memory::MemoryHub;
+
+    struct Fixture<'a> {
+        id: &'a str,
+        repo: &'a str,
+        unit: &'a str,
+        host: &'a str,
+        platform: &'a str,
+        arch: &'a str,
+        status: &'a str,
+        wall_ms: u64,
+    }
+
+    fn run_row(f: Fixture<'_>, steps: Value) -> Value {
+        json!({
+            "v": 1,
+            "id": f.id,
+            "repo": f.repo,
+            "unit": f.unit,
+            "host": f.host,
+            "platform": f.platform,
+            "arch": f.arch,
+            "executor": "local",
+            "status": f.status,
+            "started_at": "20261218T172233Z",
+            "ended_at": "20261218T172419Z",
+            "wall_ms": f.wall_ms,
+            "log_dir": "",
+            "steps": steps,
+        })
+    }
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn list_filters_and_limit() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let rows = [
+            run_row(
+                Fixture {
+                    id: "20261218-100001-000001",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "pass",
+                    wall_ms: 1000,
+                },
+                json!([]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-100002-000002",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "fail",
+                    wall_ms: 2000,
+                },
+                json!([]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-100003-000003",
+                    repo: "hgl-ai",
+                    unit: "tester",
+                    host: "test-b",
+                    platform: "macos",
+                    arch: "aarch64",
+                    status: "pass",
+                    wall_ms: 3000,
+                },
+                json!([]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-100004-000004",
+                    repo: "other",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "windows",
+                    arch: "x86_64",
+                    status: "not-run",
+                    wall_ms: 0,
+                },
+                json!([]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-100005-000005",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "pass",
+                    wall_ms: 1500,
+                },
+                json!([]),
+            ),
+        ];
+        for row in rows {
+            let name = format!("doc.tester.run.{}", row["id"].as_str().unwrap());
+            tester.doc_create(&name, row).await.unwrap();
+        }
+        let list = async |args: &[&str]| -> Vec<String> {
+            let w = words(args);
+            let done = client(&tester, "list", &w, None).await.unwrap();
+            done.value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        assert_eq!(
+            list(&[]).await,
+            [
+                "20261218-100001-000001",
+                "20261218-100002-000002",
+                "20261218-100003-000003",
+                "20261218-100004-000004",
+                "20261218-100005-000005",
+            ]
+        );
+        assert_eq!(
+            list(&["builder"]).await,
+            [
+                "20261218-100001-000001",
+                "20261218-100002-000002",
+                "20261218-100004-000004",
+                "20261218-100005-000005",
+            ]
+        );
+        let got = list(&["--repo", "other"]).await;
+        assert_eq!(got, ["20261218-100004-000004"]);
+        let got = list(&["--status", "fail"]).await;
+        assert_eq!(got, ["20261218-100002-000002"]);
+        let got = list(&["--platform", "macos"]).await;
+        assert_eq!(got, ["20261218-100003-000003"]);
+        let got = list(&["--platform", "macos-arm64"]).await;
+        assert_eq!(got, ["20261218-100003-000003"]);
+        let got = list(&["--platform=macos-aarch64"]).await;
+        assert_eq!(got, ["20261218-100003-000003"]);
+        let got = list(&["--limit", "2"]).await;
+        let two = ["20261218-100004-000004", "20261218-100005-000005"];
+        assert_eq!(got, two);
+        let combined = [
+            "--repo=hgl-ai",
+            "--status=pass",
+            "--platform=linux-x86_64",
+            "--limit=1",
+            "builder",
+        ];
+        let got = list(&combined).await;
+        assert_eq!(got, ["20261218-100005-000005"]);
+    }
+
+    #[test]
+    fn invalid_list_and_speed_flags_return_usage() {
+        let cases: &[&[&str]] = &[
+            &["test", "list", "--unknown"],
+            &["test", "list", "-x"],
+            &["test", "list", "a", "b"],
+            &["test", "list", "--repo"],
+            &["test", "list", "--repo", "--unknown"],
+            &["test", "list", "--repo", "--status"],
+            &["test", "list", "--repo", "--status", "pass"],
+            &["test", "list", "--repo", "-x"],
+            &["test", "list", "--repo", ""],
+            &["test", "list", "--repo", ".bad"],
+            &["test", "list", "--repo", "a", "--repo", "b"],
+            &["test", "list", "--status"],
+            &["test", "list", "--status", "bogus"],
+            &["test", "list", "--status", "pass", "--status", "fail"],
+            &["test", "list", "--platform"],
+            &["test", "list", "--platform", "bsd"],
+            &["test", "list", "--platform", "linux-ppc"],
+            &["test", "list", "--platform", "linux", "--platform", "macos"],
+            &["test", "list", "--limit"],
+            &["test", "list", "--limit", "0"],
+            &["test", "list", "--limit", "-1"],
+            &["test", "list", "--limit", "many"],
+            &["test", "list", "--limit", "1", "--limit", "2"],
+            &["test", "speed", "--unknown"],
+            &["test", "speed", "--repo", "hgl-ai"],
+            &["test", "speed", "a", "b"],
+            &["test", "speed", "--platform"],
+            &["test", "speed", "--platform", "--unknown"],
+            &["test", "speed", "--platform", "plan9"],
+            &[
+                "test",
+                "speed",
+                "--platform",
+                "linux",
+                "--platform",
+                "macos",
+            ],
+        ];
+        for case in cases {
+            let args = words(case);
+            let mut empty = std::io::empty();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = command::run(&Test, &args, &mut empty, &mut out, &mut err);
+            let stderr = String::from_utf8_lossy(&err);
+            assert_eq!(code, command::EXIT_USAGE, "{case:?}: {stderr}");
+            assert!(out.is_empty(), "{case:?}");
+            assert!(!err.is_empty(), "{case:?}");
+        }
+        let err = parse_list_args(&words(&["--limit", "0"])).unwrap_err();
+        assert!(err.is::<command::Usage>(), "{err:?}");
+        let err = parse_speed_args(&words(&["--bad"])).unwrap_err();
+        assert!(err.is::<command::Usage>(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn speed_summarizes_passed_runs_excludes_non_passing_and_skips() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let speed = async |args: &[&str]| -> Value {
+            let w = words(args);
+            let done = client(&tester, "speed", &w, None).await.unwrap();
+            done.value
+        };
+
+        // Empty hub produces an empty object.
+        assert_eq!(speed(&[]).await, json!({}));
+
+        // Failed, not-run, stopped, reused, and replaced runs are excluded.
+        let mut reused = run_row(
+            Fixture {
+                id: "20261218-090001-000001",
+                repo: "hgl-ai",
+                unit: "builder",
+                host: "test-a",
+                platform: "linux",
+                arch: "x86_64",
+                status: "pass",
+                wall_ms: 99999,
+            },
+            json!([{"name": "unit", "status": "pass", "wall_ms": 99999}]),
+        );
+        reused["reused"] = json!({
+            "from": "20261218-090000-000000",
+            "host": "test-a",
+            "how": "pass"
+        });
+        let mut replaced = run_row(
+            Fixture {
+                id: "20261218-090002-000002",
+                repo: "hgl-ai",
+                unit: "builder",
+                host: "test-a",
+                platform: "linux",
+                arch: "x86_64",
+                status: "pass",
+                wall_ms: 88888,
+            },
+            json!([{"name": "unit", "status": "pass", "wall_ms": 88888}]),
+        );
+        replaced["replaced"] = json!({"by": "20261218-100001-000001"});
+        let excluded = [
+            run_row(
+                Fixture {
+                    id: "20261218-090003-000003",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "fail",
+                    wall_ms: 77777,
+                },
+                json!([{"name": "unit", "status": "pass", "wall_ms": 77777}]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-090004-000004",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "not-run",
+                    wall_ms: 0,
+                },
+                json!([]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-090005-000005",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "stopped",
+                    wall_ms: 55555,
+                },
+                json!([{"name": "unit", "status": "stopped", "wall_ms": 55555}]),
+            ),
+            reused,
+            replaced,
+        ];
+        for row in excluded {
+            let name = format!("doc.tester.run.{}", row["id"].as_str().unwrap());
+            tester.doc_create(&name, row).await.unwrap();
+        }
+        assert_eq!(speed(&[]).await, json!({}));
+
+        // Ten passed runs on linux-x86_64 across two hosts, with skipped steps.
+        for i in 1u64..=10 {
+            let host = if i % 2 == 0 { "test-b" } else { "test-a" };
+            let integration = if i <= 5 {
+                json!({"name": "integration", "status": "pass", "wall_ms": i * 500})
+            } else {
+                json!({"name": "integration", "status": "skipped", "wall_ms": 0})
+            };
+            let steps = json!([
+                {"name": "unit", "status": "pass", "wall_ms": i * 100},
+                integration,
+                {"name": "nightly", "status": "skipped", "wall_ms": 0},
+            ]);
+            let id = format!("20261218-1000{i:02}-0000{i:02}");
+            let row = run_row(
+                Fixture {
+                    id: &id,
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host,
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "pass",
+                    wall_ms: i * 1000,
+                },
+                steps,
+            );
+            let name = format!("doc.tester.run.{id}");
+            tester.doc_create(&name, row).await.unwrap();
+        }
+
+        // A passed run whose only step was skipped (e.g., path-filtered plan).
+        let all_skipped = run_row(
+            Fixture {
+                id: "20261218-110001-000001",
+                repo: "hgl-ai",
+                unit: "tester",
+                host: "mac-a",
+                platform: "macos",
+                arch: "aarch64",
+                status: "pass",
+                wall_ms: 50,
+            },
+            json!([{"name": "only", "status": "skipped", "wall_ms": 0}]),
+        );
+        let name = "doc.tester.run.20261218-110001-000001";
+        tester.doc_create(name, all_skipped).await.unwrap();
+
+        let report = speed(&[]).await;
+        assert_eq!(
+            report["hgl-ai/builder/linux-x86_64"],
+            json!({
+                "count": 10,
+                "median_ms": 5500.0,
+                "p90_ms": 9000,
+                "max_ms": 10000,
+                "hosts": ["test-a", "test-b"],
+                "steps": {
+                    "integration": {
+                        "count": 5,
+                        "median_ms": 1500.0,
+                        "p90_ms": 2500,
+                        "max_ms": 2500
+                    },
+                    "unit": {
+                        "count": 10,
+                        "median_ms": 550.0,
+                        "p90_ms": 900,
+                        "max_ms": 1000
+                    }
+                }
+            })
+        );
+        let steps = &report["hgl-ai/builder/linux-x86_64"]["steps"];
+        assert!(steps.get("nightly").is_none());
+        assert_eq!(
+            report["hgl-ai/tester/macos-aarch64"],
+            json!({
+                "count": 1,
+                "median_ms": 50.0,
+                "p90_ms": 50,
+                "max_ms": 50,
+                "hosts": ["mac-a"],
+                "steps": {}
+            })
+        );
+
+        let by_unit = speed(&["builder"]).await;
+        assert_eq!(by_unit.as_object().unwrap().len(), 1);
+        assert!(by_unit.get("hgl-ai/builder/linux-x86_64").is_some());
+
+        let by_platform = speed(&["--platform", "macos-arm64"]).await;
+        assert_eq!(by_platform.as_object().unwrap().len(), 1);
+        assert!(by_platform.get("hgl-ai/tester/macos-aarch64").is_some());
+
+        let none = speed(&["builder", "--platform", "macos"]).await;
+        assert_eq!(none, json!({}));
+    }
+
+    #[tokio::test]
+    async fn speed_ignores_missing_wall_ms_and_keeps_explicit_zero() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let speed = async |args: &[&str]| -> Value {
+            let w = words(args);
+            let done = client(&tester, "speed", &w, None).await.unwrap();
+            done.value
+        };
+
+        // Valid contract example with neither run wall_ms nor step wall_ms.
+        let unmeasured = include_str!(
+            "../../../contracts/tester/doc.tester.run.v2.examples/ok/ready-worker.json"
+        );
+        let unmeasured: Value = serde_json::from_str(unmeasured).unwrap();
+        let id = unmeasured["id"].as_str().unwrap();
+        let name = format!("doc.tester.run.{id}");
+        tester.doc_create(&name, unmeasured).await.unwrap();
+        assert_eq!(speed(&[]).await, json!({}));
+
+        // Same group: one run with measured wall_ms but stripped step wall_ms,
+        // and one run with measured run and step durations.
+        let stripped = run_row(
+            Fixture {
+                id: "20261220-020300-cd0001",
+                repo: "demo",
+                unit: "demo",
+                host: "test-a",
+                platform: "linux",
+                arch: "x86_64",
+                status: "pass",
+                wall_ms: 4000,
+            },
+            json!([{"name": "unit", "status": "pass"}]),
+        );
+        let name = "doc.tester.run.20261220-020300-cd0001";
+        tester.doc_create(name, stripped).await.unwrap();
+
+        let measured = run_row(
+            Fixture {
+                id: "20261220-020400-cd0002",
+                repo: "demo",
+                unit: "demo",
+                host: "test-b",
+                platform: "linux",
+                arch: "x86_64",
+                status: "pass",
+                wall_ms: 2000,
+            },
+            json!([{"name": "unit", "status": "pass", "wall_ms": 1500}]),
+        );
+        let name = "doc.tester.run.20261220-020400-cd0002";
+        tester.doc_create(name, measured).await.unwrap();
+
+        // Explicit zero durations are measured and must be counted.
+        let zero = run_row(
+            Fixture {
+                id: "20261220-020500-cd0003",
+                repo: "zero",
+                unit: "fast",
+                host: "test-z",
+                platform: "linux",
+                arch: "x86_64",
+                status: "pass",
+                wall_ms: 0,
+            },
+            json!([{"name": "unit", "status": "pass", "wall_ms": 0}]),
+        );
+        let name = "doc.tester.run.20261220-020500-cd0003";
+        tester.doc_create(name, zero).await.unwrap();
+
+        let report = speed(&[]).await;
+        assert_eq!(
+            report["demo/demo/linux-x86_64"],
+            json!({
+                "count": 2,
+                "median_ms": 3000.0,
+                "p90_ms": 4000,
+                "max_ms": 4000,
+                "hosts": ["test-a", "test-b"],
+                "steps": {
+                    "unit": {
+                        "count": 1,
+                        "median_ms": 1500.0,
+                        "p90_ms": 1500,
+                        "max_ms": 1500
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            report["zero/fast/linux-x86_64"],
+            json!({
+                "count": 1,
+                "median_ms": 0.0,
+                "p90_ms": 0,
+                "max_ms": 0,
+                "hosts": ["test-z"],
+                "steps": {
+                    "unit": {
+                        "count": 1,
+                        "median_ms": 0.0,
+                        "p90_ms": 0,
+                        "max_ms": 0
+                    }
+                }
+            })
+        );
+    }
 }

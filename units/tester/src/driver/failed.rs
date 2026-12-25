@@ -13,7 +13,8 @@ use crate::parse::{self, Outcome, TestCase};
 /// names none counts as one failure under the step's own name: 0 would say that none failed.
 pub(super) fn tell(opts: &Options, log: &Path, done: &mut Completion) {
     let (row, parsed) = (&done.summary, &mut done.parsed);
-    let text = read_log(log);
+    // Without a name in the row, the file is not this result's output.
+    let text = row.log.as_ref().map(|_| read_log(log)).unwrap_or_default();
     if !parsed.has_failed()
         && let Some(found) = parse::failed_tests(&text, opts.times)
     {
@@ -30,7 +31,10 @@ pub(super) fn tell(opts: &Options, log: &Path, done: &mut Completion) {
             xml_id: None,
             name: row.name.clone(),
             outcome: Outcome::Fail,
-            message: format!("{why}; its output names no failed test"),
+            message: match row.log {
+                Some(_) => format!("{why}; its output names no failed test"),
+                None => format!("{why}; its output was not saved"),
+            },
             start: 0,
             end: text.len() as u64,
             source: None,

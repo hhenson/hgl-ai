@@ -28,6 +28,7 @@ fn note(title: &str, priority: Priority) -> Notification {
         title: title.into(),
         priority,
         link: LINK.into(),
+        said: None,
     }
 }
 
@@ -324,7 +325,7 @@ async fn ntfy_request_shape() {
     let token = secret_file(dir.path(), "ntfy.token", &format!("  {TOKEN}\n"), 0o600);
     let fake = FakeHttp::start(200, "{}").await;
     let notifier = notifier_of(vec![ntfy(fake.url("/hgl-topic"), Some(token))]).unwrap();
-    let title = "Merge ü\n& <ok>?";
+    let title = "Merge ü\t& <ok>?\nThe second line";
     assert_eq!(
         notifier.send(&note(title, Priority::Urgent)).await.unwrap(),
         "ntfy"
@@ -345,6 +346,25 @@ async fn ntfy_request_shape() {
         String::from_utf8(r.body.clone()).unwrap(),
         format!("{title}\n{LINK}\n")
     );
+}
+
+/// The deputy's message goes above the event. The header is the event's own title.
+#[tokio::test]
+async fn what_the_deputy_said_stands_above_the_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeHttp::start(200, "ok").await;
+    let hook = secret_file(dir.path(), "slack.url", &fake.url(HOOK_PATH), 0o600);
+    let mut n = note("It was rolled back", Priority::Urgent);
+    n.said = Some("Harmless.\nDo nothing.".into());
+    for channel in [ntfy(fake.url("/t"), None), slack(hook)] {
+        notifier_of(vec![channel]).unwrap().send(&n).await.unwrap();
+    }
+    let reqs = fake.requests();
+    let text = format!("Harmless.\nDo nothing.\n\nIt was rolled back\n{LINK}");
+    assert_eq!(reqs[0].header("title"), Some("It was rolled back"));
+    assert_eq!(reqs[0].body, format!("{text}\n").into_bytes());
+    let body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert_eq!(body["text"], text);
 }
 
 #[tokio::test]
@@ -398,7 +418,10 @@ async fn email_request_shape() {
     let notifier = notifier_of(vec![email(fake.smtp(), SmtpTls::None, Some(pw))]).unwrap();
     assert_eq!(
         notifier
-            .send(&note("Question: pick a name", Priority::Urgent))
+            .send(&note(
+                "Question: pick a name\nThe second line",
+                Priority::Urgent
+            ))
             .await
             .unwrap(),
         "email"
@@ -424,7 +447,11 @@ async fn email_request_shape() {
     );
     assert!(head.contains("Message-ID: <"), "{head}");
     assert!(head.contains("@example.com>"), "{head}");
-    assert_eq!(body, format!("Question: pick a name\r\n\r\n{LINK}\r\n"));
+    // The subject has the first line alone, and the body has them all.
+    assert_eq!(
+        body,
+        format!("Question: pick a name\r\nThe second line\r\n\r\n{LINK}\r\n")
+    );
 }
 
 #[tokio::test]

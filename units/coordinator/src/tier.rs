@@ -96,6 +96,9 @@ struct Gate {
     owner_bar: bool,
     bar: Bar,
     signoff_paths: Vec<String>,
+    /// Prefixes whose change the designer reads, as one of `contracts/`.
+    #[serde(deserialize_with = "read_paths")]
+    read_paths: Vec<String>,
     /// Another lander lands there, so nothing is started or asked for.
     followed: bool,
     #[serde(rename = "gpt_review_waiver")]
@@ -112,11 +115,20 @@ struct Gate {
 fn tier3_paths<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<Option<Vec<String>>, D::Error> {
+    prefixes(input, "empty tier3_paths prefix").map(Some)
+}
+
+fn read_paths<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    prefixes(input, "empty read_paths prefix")
+}
+
+// An empty prefix would match every path.
+fn prefixes<'de, D: Deserializer<'de>>(input: D, empty: &str) -> Result<Vec<String>, D::Error> {
     let paths = Vec::<String>::deserialize(input)?;
     if paths.iter().any(String::is_empty) {
-        return Err(serde::de::Error::custom("empty tier3_paths prefix"));
+        return Err(D::Error::custom(empty));
     }
-    Ok(Some(paths))
+    Ok(paths)
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,8 +164,6 @@ struct Unit {
 const REPOSITORY: &str = "repository";
 const KIT: &str = "kit";
 const CONTRACTS: &str = "contracts";
-/// The lander refuses this unit whatever the rows say.
-const RELEASE: &str = "release";
 
 impl Gate {
     /// The settings say that the repository has no `units/`.
@@ -206,9 +216,6 @@ impl Gate {
         if let Some(other) = targets.next() {
             return Err(format!("the change needs two gates, {target} and {other}"));
         }
-        if target == RELEASE {
-            return Err("the lander has no gate for the unit release".into());
-        }
         let row = self.units.get(target);
         if row.is_none_or(|row| row.verdicts.is_empty()) {
             return Err(format!("the landing settings have no gate for {target}"));
@@ -256,6 +263,9 @@ pub struct Area {
     /// It touches `contracts/`, so the designer reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contracts: bool,
+    /// It touches one of `read_paths`, so the designer reads it too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
     /// Why no single gate serves it. Then nothing asks for its landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unserved: Option<String>,
@@ -264,6 +274,11 @@ pub struct Area {
 impl Area {
     pub(crate) fn plain(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether the designer reads it before its last review.
+    pub(crate) fn needs_read(&self) -> bool {
+        self.contracts || self.read
     }
 }
 
@@ -343,13 +358,14 @@ impl LandingSettings {
     pub(crate) fn area(&self, repo: &str, files: &[String]) -> Area {
         let Some(gate) = self.github.gate.get(repo) else {
             return Area {
-                contracts: false,
                 unserved: Some("missing landing settings".into()),
+                ..Area::default()
             };
         };
         let contract = |p: &String| p.split_once('/').is_some_and(|(top, _)| top == CONTRACTS);
         Area {
             contracts: !gate.whole() && files.iter().any(contract),
+            read: touches(files, &gate.read_paths),
             unserved: gate.serves(files).err(),
         }
     }
@@ -425,6 +441,95 @@ mod tests {
                 "{paths}"
             );
         }
+    }
+
+    #[test]
+    fn read_paths_are_an_optional_array_of_nonempty_strings() {
+        use serde_json::json;
+        let read = |paths: serde_json::Value| {
+            serde_json::from_value::<LandingSettings>(json!({
+                "github":{"gate":{"demo":{"read_paths":paths}}},
+                "landing":{"overriders":[]}
+            }))
+        };
+        for bad in [
+            json!(null),
+            json!("path"),
+            json!([1]),
+            json!([""]),
+            json!(["context/core.md", ""]),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+        assert!(read(json!([])).is_ok());
+        assert!(read(json!(["context/core.md"])).is_ok());
+        let toml = |line: &str| {
+            toml::from_str::<LandingSettings>(&format!(
+                "[github.gate.demo]\n{line}\n[landing]\noverriders = []"
+            ))
+        };
+        assert!(toml("").unwrap().github.gate["demo"].read_paths.is_empty());
+        let why = toml("read_paths = [\"\"]").unwrap_err().to_string();
+        assert!(why.contains("empty read_paths prefix"), "{why}");
+    }
+
+    #[test]
+    fn a_read_path_needs_the_read_in_every_repository() {
+        use serde_json::json;
+        let row = json!({"verdicts":["linux-x86_64"]});
+        let alone = json!({"repository":row});
+        let units = json!({"repository":row,"contracts":row,"tree":row});
+        let set = json!(["context/core.md", "units/tree/layer/"]);
+        let none = json!([]);
+        // (rows, read_paths, files, contracts, read)
+        for (rows, paths, files, contracts, read) in [
+            (&alone, &set, vec!["context/core.md"], false, true),
+            (&units, &set, vec!["context/core.md"], false, true),
+            (&units, &set, vec!["units/tree/layer/a"], false, true),
+            (&alone, &set, vec!["src/a", "context/core.md"], false, true),
+            // A prefix, as an entry of signoff_paths is.
+            (&alone, &set, vec!["context/core.md.old"], false, true),
+            (&alone, &set, vec!["context/other.md"], false, false),
+            (&alone, &set, vec!["a/context/core.md"], false, false),
+            (&units, &set, vec!["units/tree/a"], false, false),
+            (&units, &set, vec!["contracts/a"], true, false),
+            (&units, &none, vec!["contracts/a"], true, false),
+            (&alone, &none, vec!["contracts/a"], false, false),
+            (&alone, &none, vec!["context/core.md"], false, false),
+        ] {
+            let settings: LandingSettings = serde_json::from_value(json!({
+                "github":{"gate":{"demo":{"read_paths":paths,"units":rows}}},
+                "landing":{"overriders":[]}
+            }))
+            .unwrap();
+            let files: Vec<String> = files.into_iter().map(str::to_owned).collect();
+            let area = settings.area("demo", &files);
+            assert_eq!((area.contracts, area.read), (contracts, read), "{files:?}");
+            assert_eq!(area.needs_read(), contracts || read, "{files:?}");
+            assert_eq!(area.unserved, None, "{files:?}");
+        }
+    }
+
+    #[test]
+    fn an_area_saved_before_read_paths_reads_as_before() {
+        use serde_json::json;
+        for (saved, needs) in [
+            (json!({}), false),
+            (json!({"contracts":true}), true),
+            (json!({"unserved":"no gate"}), false),
+            (json!({"contracts":true,"unserved":"no gate"}), true),
+        ] {
+            let area: Area = serde_json::from_value(saved.clone()).unwrap();
+            assert!(!area.read);
+            assert_eq!(area.needs_read(), needs, "{saved}");
+            assert_eq!(serde_json::to_value(&area).unwrap(), saved);
+        }
+        let area = Area {
+            read: true,
+            ..Area::default()
+        };
+        assert!(!area.plain());
+        assert_eq!(serde_json::to_value(&area).unwrap(), json!({"read":true}));
     }
 
     #[test]
@@ -734,8 +839,7 @@ mod tests {
             (&["units/other/a"], false, Some("no gate for other")),
             (&["units/none/a"], false, Some("no gate for none")),
             (&["units/contracts/a"], false, Some("reserved name")),
-            // Its row does not help.
-            (&["units/release/a"], false, Some("unit release")),
+            (&["units/release/a"], false, None),
             (&["src/a"], false, Some("no gate covers src/a")),
         ];
         for &(files, contracts, why) in cases {
@@ -746,6 +850,14 @@ mod tests {
                 None => assert_eq!(text, "", "{files:?}"),
                 Some(why) => assert!(text.contains(why), "{files:?}: {text}"),
             }
+        }
+        // The unit release is judged by its row, as each other unit.
+        for units in [
+            json!({"tree":row}),
+            json!({"tree":row,"release":{"verdicts":[]}}),
+        ] {
+            let why = area(&units, &["units/release/a"]).unserved.unwrap();
+            assert!(why.contains("no gate for release"), "{why}");
         }
         // Without a row for it, a contract change still needs its read.
         for units in [json!({"tree":row}), json!({})] {

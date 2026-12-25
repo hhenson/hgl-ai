@@ -42,6 +42,39 @@ fn disabled_and_foreground_runs_leave_the_store_alone() {
     assert!(!tmp.path().join("lane/fetch.1").exists());
 }
 
+/// hgl-ai#2189: a build holds its place here, so it never waits for another's lock.
+#[test]
+fn a_taken_lock_is_an_answer_at_once_and_the_next_try_has_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    let mirror = root.join("mirror.git");
+    let held = [open().root.join("store.lock"), root.join("mirror.lock")]
+        .map(|path| FileLock::lock(&path).unwrap());
+    let local = Local::new(root.join("lane"), Default::default(), Default::default());
+    let ws = workspace(root);
+    // With a wait in any of the three, this thread, which holds the locks, stops here.
+    for error in [
+        open().select(&history).err().unwrap(),
+        open().publish(&ws, &tree, true).unwrap_err(),
+        local
+            .main_history(&mirror, "", &Cancel::default())
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    }
+    assert!(!mirror.exists(), "the fetch began without its lock");
+    assert!(Path::new(&ws.build).join("ccache").exists());
+    drop(held);
+    open().publish(&ws, &tree, true).unwrap();
+    let seed = open().select(&history).unwrap();
+    assert!(seed.is_some());
+    drop(seed);
+    discard(&open().root).unwrap();
+}
+
 #[test]
 fn promotions_follow_main_and_eviction_respects_readers_across_reopens() {
     let tmp = tempfile::tempdir().unwrap();

@@ -173,10 +173,12 @@ if [[ $HGL_AI_CXX_HOST == linux ]]; then
     frontend=$(resolve cc1plus) && assembler=$(resolve as) || bypass oth "$@"
     export CCACHE_EXTRAFILES="$frontend:$assembler"
 elif [[ $HGL_AI_CXX_HOST == macos ]]; then
-    # Only Apple's system drivers dispatch to the clang++ hashed by xcrun.
+    # Only the clang++ that xcrun named and hashed, and Apple's system drivers that
+    # dispatch to it.
     # A PATH-selected GNU compiler would also need the GCC checks above.
     case "$(type -P -- "$compiler")" in
         /usr/bin/clang++|/usr/bin/c++) ;;
+        "${HGL_AI_CXX_APPLE:-/usr/bin}"/clang++|"${HGL_AI_CXX_APPLE:-/usr/bin}"/c++) ;;
         *) bypass oth "$@" ;;
     esac
 else
@@ -194,7 +196,12 @@ elif [[ $saw_bypass == true && -n ${CCACHE_STATSLOG:-} ]]; then
     export CCACHE_STATSLOG="$CCACHE_STATSLOG.literal"
 fi
 
-# Ninja requests full dependencies. Map debug paths only. Keep semantic
-# paths intact. ccache handles misses and propagates the compiler's status.
-export CCACHE_DEPEND=1
+# Key each call on its preprocessed source. The direct and depend modes trust
+# the list of headers of an earlier compile: -MMD leaves system headers out of
+# it, and no list names a new header that now hides one of them.
+# Map debug paths only and keep semantic paths intact. The mapped directory is
+# the only one that the debug information holds, so it is not part of the key.
+# ccache handles misses and propagates the compiler's status.
+unset CCACHE_DEPEND CCACHE_DIRECT CCACHE_HASHDIR
+export CCACHE_NODIRECT=1 CCACHE_NOHASHDIR=1
 exec "$HGL_AI_CCACHE" "$compiler" "-fdebug-prefix-map=$PWD=." "$@"

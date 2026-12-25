@@ -424,7 +424,16 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     };
     // The bridge calls this at its own interval, which renews an idle account's login too,
     // and deletes the transcripts whose time is up.
-    settle(cfg, &login)?;
+    // The CLI runs in the login's own directory and can renew and note there, so the lock is
+    // held until it has ended, also where settling failed: no sign-in comes in between.
+    let _held = match runtime(renewal::settle(cfg, &login, renewal::now()))? {
+        Ok(held) => held,
+        Err(e) => {
+            tracing::warn!("the login's sign-in: {e}");
+            renewal::Held::lock(&login)
+                .map_err(|e| refuse(None, format!("the lock of the login {account}: {e}")))?
+        }
+    };
     expire(cfg, &login);
     let got = runtime(crate::claude::usage::collect(&src, &cfg.host, account))?;
     match got {
@@ -553,16 +562,7 @@ fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 }
 
 fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let mut buf = Vec::new();
-    f.take(session::MAX_BUNDLE + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
-    if buf.len() as u64 > session::MAX_BUNDLE {
-        return Err(format!("{} is too large for a bundle", p.display()));
-    }
-    Ok(buf)
+    session::read_regular(p, session::MAX_BUNDLE).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// The binding's directory, made ready: cap is given it before the run.
@@ -790,23 +790,21 @@ mod tests {
         assert_eq!(code(&accepts(&bad).unwrap_err()), "bad-tags");
     }
 
-    /// Item 9 of the #2416 ruling: where and forget refuse a seat that is a control seat
-    /// alone, and name the login that is missing.
+    /// #4801: where and forget refuse a control seat that has a repo and an issue (that is
+    /// a topic sent with the wrong kind), and name the login that is missing.
     #[test]
-    fn where_and_forget_refuse_a_control_seat_alone() {
+    fn where_and_forget_refuse_a_control_seat_with_a_topic() {
         let d = tempfile::tempdir().unwrap();
         let cfg = cfg(d.path());
         cfg.logins.create("claude-a").unwrap();
         let control = json!({"account": "claude-a",
-                             "binding": binding(json!({"kind": "control", "name": "controller"}))});
+                             "binding": binding(json!({"kind": "control", "name": "triage",
+                                                       "repo": "demo", "issue": 12}))});
         for f in [where_, forget] {
             let e = f(&cfg, &control).unwrap_err();
             let v = &e.downcast_ref::<WithValue>().unwrap().value;
             assert!(
-                v["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("a control seat alone"),
+                v["error"].as_str().unwrap().contains("a control seat"),
                 "{v}"
             );
         }
@@ -847,5 +845,159 @@ mod tests {
         assert_eq!(code(&import(&cfg, &req).unwrap_err()), "not-accepted");
         req["tags"]["runtime"] = "claude".into();
         assert_eq!(code(&import(&cfg, &req).unwrap_err()), "bad-bundle");
+    }
+
+    #[test]
+    fn read_bundle_refuses_symlinks_fifos_and_directories() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        cfg.logins.create("claude-b").unwrap();
+
+        let regular = d.path().join("bundle.jsonl");
+        std::fs::write(&regular, b"{\"sessionId\":\"id-1\"}\n").unwrap();
+        assert_eq!(
+            read_bundle(&regular).unwrap(),
+            b"{\"sessionId\":\"id-1\"}\n"
+        );
+
+        let link = d.path().join("link.jsonl");
+        symlink(&regular, &link).unwrap();
+        assert!(read_bundle(&link).is_err());
+
+        let fifo = d.path().join("bundle.fifo");
+        let raw = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `raw` is a live NUL-terminated path in the test's temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        assert!(read_bundle(&fifo).is_err());
+
+        let dir = d.path().join("bundle.dir");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(read_bundle(&dir).is_err());
+
+        for bad in [&link, &fifo, &dir] {
+            let req = json!({
+                "account": "claude-b",
+                "binding": worker(),
+                "level": "full",
+                "in": bad.to_string_lossy(),
+                "tags": {
+                    "runtime": "claude",
+                    "runtime_version": "2.1.0",
+                    "model": "claude-opus-5-5",
+                    "account": "claude-a",
+                },
+            });
+            assert_eq!(code(&import(&cfg, &req).unwrap_err()), "bad-bundle");
+        }
+    }
+
+    #[test]
+    fn oversized_bundle_import_preserves_prior_binding() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let login = cfg.logins.create("claude-b").unwrap();
+        let b = Binding::from_value(&worker()).unwrap();
+        let original = "{\"type\":\"user\",\"sessionId\":\"id-1\"}\n";
+        let prior = session::import(
+            &login,
+            &b,
+            original.as_bytes(),
+            Level::Full,
+            "claude-opus-5-5",
+            "2.1.0",
+            "claude-opus-5-5",
+        )
+        .unwrap();
+        let dir = binding_dir(&login, &b);
+        let huge = d.path().join("huge.jsonl");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(session::MAX_BUNDLE + 1).unwrap();
+        let req = json!({
+            "account": "claude-b",
+            "binding": worker(),
+            "level": "full",
+            "in": huge.to_string_lossy(),
+            "tags": {
+                "runtime": "claude",
+                "runtime_version": "2.1.0",
+                "model": "claude-opus-5-5",
+                "account": "claude-a",
+            },
+        });
+        assert_eq!(code(&import(&cfg, &req).unwrap_err()), "bad-bundle");
+        assert_eq!(session::read_tag(&dir), Some(prior));
+        let kept = session::find(&dir, "id-1").unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), original);
+    }
+
+    #[test]
+    fn where_and_forget_separate_mixed_case_bindings_from_unsuffixed_paths() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let login = cfg.logins.create("claude-a").unwrap();
+
+        let legacy_dir = login.join("sessions/worker.impl.Demo.12.2");
+        private_dir(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("legacy.txt"), "legacy session").unwrap();
+        let legacy_mark = login.join("sessions/.forgotten/worker.impl.Demo.12.2");
+        private_dir(legacy_mark.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_mark, "legacy-id\n").unwrap();
+
+        let mixed = binding(json!({
+            "kind": "worker",
+            "role": "impl",
+            "repo": "Demo",
+            "issue": 12,
+        }));
+        let mixed_req = json!({"account": "claude-a", "binding": mixed});
+        let out = where_(&cfg, &mixed_req).unwrap();
+        let mixed_dir = PathBuf::from(out["dir"].as_str().unwrap());
+        assert!(mixed_dir.is_dir());
+        assert!(
+            mixed_dir.ends_with("sessions/worker.impl.demo.12.2~8"),
+            "{}",
+            mixed_dir.display()
+        );
+        let b = Binding::from_value(&mixed).unwrap();
+        session::write_tag(
+            &mixed_dir,
+            &session::Tag {
+                name: b.session_name("claude-opus-5-5"),
+                id: "mixed-id".into(),
+                model: "claude-opus-5-5".into(),
+                runtime_version: Some("2.1.0".into()),
+            },
+        )
+        .unwrap();
+
+        let forgotten = forget(&cfg, &mixed_req).unwrap();
+        assert_eq!(forgotten, json!({"forgotten": true}));
+        assert!(!mixed_dir.exists());
+        let mixed_mark = login.join("sessions/.forgotten/worker.impl.demo.12.2~8");
+        let mark_text = std::fs::read_to_string(&mixed_mark).unwrap();
+        assert!(mark_text.contains("mixed-id"));
+        let legacy_text = std::fs::read_to_string(legacy_dir.join("legacy.txt")).unwrap();
+        assert_eq!(legacy_text, "legacy session");
+        let legacy_mark_text = std::fs::read_to_string(&legacy_mark).unwrap();
+        assert_eq!(legacy_mark_text, "legacy-id\n");
+
+        // On case-insensitive volumes an unsuffixed legacy mixed-case entry aliases
+        // the all-lowercase binding's path; on case-sensitive volumes they stay separate.
+        let lower_path = login.join("sessions/worker.impl.demo.12.2");
+        let aliases_legacy = lower_path.exists();
+        let lower_req = json!({"account": "claude-a", "binding": worker()});
+        let out = where_(&cfg, &lower_req).unwrap();
+        let lower_dir = PathBuf::from(out["dir"].as_str().unwrap());
+        assert!(lower_dir.ends_with("sessions/worker.impl.demo.12.2"));
+        assert_ne!(lower_dir, mixed_dir);
+        assert_eq!(lower_dir.join("legacy.txt").exists(), aliases_legacy);
+        let forgotten = forget(&cfg, &lower_req).unwrap();
+        assert_eq!(forgotten, json!({"forgotten": true}));
+        assert_eq!(legacy_dir.exists(), !aliases_legacy);
     }
 }

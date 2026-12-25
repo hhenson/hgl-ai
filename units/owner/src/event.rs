@@ -5,11 +5,14 @@
 //! reverse.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::ask;
+use crate::links;
 use crate::model::{
-    Answer, Choice, Decision, DecisionRef, Fate, Message, OPERATOR, OWNER, Priority, QOption,
-    Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title, decision_id,
-    decision_line, issue_ref, quote_date, valid_label,
+    Act, Answer, Choice, Decision, DecisionRef, Fate, Link, Message, OPERATOR, OWNER, Priority,
+    QOption, Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title,
+    decision_id, decision_line, issue_ref, quote_date, valid_label,
 };
 
 /// Characters of a title at most, as `evt.roles.question.v1` has it.
@@ -54,6 +57,23 @@ impl Ask {
         }
         Ok(())
     }
+
+    /// Refuse a bare `#n` in the texts of a seat's question, and as its issue. That of a release is not checked: it
+    /// quotes the titles of what landed.
+    pub fn check_references(&self) -> Result<(), String> {
+        let own = [
+            &self.title,
+            &self.context,
+            &self.question,
+            &self.reason,
+            &self.example,
+        ];
+        let options = self.options.iter().flat_map(|o| [&o.line, &o.consequence]);
+        own.into_iter()
+            .chain(&self.issue)
+            .chain(options)
+            .try_for_each(|s| links::check(s))
+    }
 }
 
 fn check_title(title: &str) -> Result<(), String> {
@@ -66,7 +86,7 @@ fn check_title(title: &str) -> Result<(), String> {
 }
 
 /// The words of one message. An agent's: `ask`, `message`, `withdraw`. The owner's:
-/// `answer`, `owner_message`, `start`, `close`, `decide`, `correct`, `strike`. The operator's way
+/// `answer`, `owner_message`, `start`, `close`, `accept`, `decline`, `act`, `decide`, `correct`, `strike`. The operator's way
 /// out: `Closed`. `record` has the words of either.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -77,6 +97,19 @@ pub enum Body {
         /// It says what came of the owner's answer.
         #[serde(default)]
         outcome: bool,
+        /// The records that it rests on, or what stands in their place.
+        #[serde(default)]
+        links: Vec<Link>,
+        #[serde(default)]
+        unknown: bool,
+        #[serde(default)]
+        asks_back: bool,
+        /// The owner gets no word of it outside the thread.
+        #[serde(default)]
+        thread_only: bool,
+        /// Never read from a body: the envelope says which model said it.
+        #[serde(skip)]
+        model: Option<String>,
     },
     Withdraw {
         #[serde(default)]
@@ -93,6 +126,13 @@ pub enum Body {
     },
     OwnerMessage {
         body: String,
+        /// The model for this message, and with `model_stays` for the thread from now on.
+        #[serde(default)]
+        model: Option<String>,
+        /// Never read with the rest of a body: v1 has no such field, so the unit takes it from
+        /// v2 alone.
+        #[serde(skip)]
+        model_stays: bool,
     },
     Start {
         /// The seat to talk to, which the unit takes from the rules.
@@ -102,8 +142,32 @@ pub enum Body {
         #[serde(default)]
         issue: Option<String>,
         body: String,
+        /// The model for the thread.
+        #[serde(default)]
+        model: Option<String>,
     },
     Close,
+    /// The owner's tap on a proposal ([`crate::gate`]): no message of the thread.
+    Accept {
+        proposal: String,
+        /// A rule's: the value that the card had, null too.
+        #[serde(default, deserialize_with = "present")]
+        shown: Option<serde_json::Value>,
+        /// When the passkey was touched anew for this tap.
+        #[serde(default)]
+        touched_at: Option<String>,
+    },
+    Decline {
+        proposal: String,
+    },
+    /// A plain button of a page, which counts as the tap: no message of the thread either.
+    Act {
+        act: Act,
+        request: Value,
+        /// When the passkey was touched anew for this button.
+        #[serde(default)]
+        touched_at: Option<String>,
+    },
     /// A decision of the owner in one line.
     Decide {
         line: String,
@@ -140,7 +204,14 @@ pub enum Body {
     #[serde(skip)]
     Closed {
         reason: String,
+        /// The record could not be read, and was written anew ([`crate::mend`]).
+        mended: bool,
     },
+}
+
+/// A field that is there, also where it is null.
+fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(de).map(Some)
 }
 
 /// Whose words a message carries.
@@ -157,6 +228,14 @@ impl Body {
         match self {
             Body::Answer { .. } | Body::Decide { .. } => Some(decision_id(id)),
             Body::Correct { decision, .. } | Body::Strike { decision } => Some(decision.clone()),
+            _ => None,
+        }
+    }
+
+    /// The model that the owner chose with these words.
+    pub fn model(&self) -> Option<&str> {
+        match self {
+            Body::OwnerMessage { model, .. } | Body::Start { model, .. } => model.as_deref(),
             _ => None,
         }
     }
@@ -196,6 +275,10 @@ pub struct Signed {
     /// Never read from a body: the hub's sender says it.
     #[serde(skip)]
     pub via: Option<Via>,
+    /// The page's session, which a passkey opened. Never read with the rest of a body: the
+    /// unit takes it from the page alone.
+    #[serde(skip)]
+    pub session: Option<String>,
 }
 
 impl Signed {
@@ -283,8 +366,9 @@ pub fn validate_event(ev: &Event) -> Result<(), Refused> {
 
 /// Fold `ev` into `rec` (absent before the thread's first event); `seat` is the one that a
 /// conversation starts with. The new record, or why the event is refused. Pure: no I/O.
-/// The caller has seen that the record does not have the event yet ([`Thread::has`]), and has
-/// put the decision that the event is about into `rec`.
+/// The caller has seen that the record does not have the event yet ([`Thread::has`]) and that
+/// the thread is not v2's ([`crate::store::is_v2s`]), and has put the decision that the event
+/// is about into `rec`.
 pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refused> {
     let mut t = folded(rec, ev, seat)?;
     t.find_projects();
@@ -303,6 +387,10 @@ pub(crate) fn answer_line(t: &Thread, a: &Answer) -> String {
     let mark = if title.ends_with('?') { "" } else { ":" };
     decision_line(&format!("{title}{mark} {taken}"))
 }
+
+/// What the card of an act says that was on its way when the operator closed its thread.
+pub(crate) const CUT_OFF: &str = "ended by the operator with its thread: whether it was done is not known, and \
+                     a request that went out is not taken back";
 
 /// Stands in the place of what is missing of a message of the terminal.
 const LEFT_OUT: &str = "pasted text, left out";
@@ -340,7 +428,9 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             links: Vec::new(),
             unknown: false,
             asks_back: false,
+            thread_only: false,
             model: None,
+            asked_model: None,
             left_out: false,
         }
     };
@@ -372,6 +462,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
         day: None,
         decisions: Vec::new(),
         changes: Vec::new(),
+        proposals: Vec::new(),
         seq: ev.seq.unwrap_or(0),
         older: 0,
         cut: false,
@@ -397,7 +488,11 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             }
             (
                 Body::Start {
-                    title, issue, body, ..
+                    title,
+                    issue,
+                    body,
+                    model,
+                    ..
                 },
                 _,
             ) => {
@@ -410,8 +505,14 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                 }
                 Ok(Thread {
                     messages: vec![message(body.clone())],
+                    model: model.clone(),
                     ..opened(ThreadKind::Conversation, seat, title, issue)
                 })
+            }
+            (Body::Act { act, request, .. }, _) => {
+                let said = ask::sentence(*act, request);
+                let title: String = said.chars().take(TITLE_MAX).collect();
+                Ok(opened(ThreadKind::Conversation, seat, &title, &None))
             }
             (Body::Record { day, .. }, _) => {
                 let title = day_title(day).ok_or_else(|| refuse(format!("no day {day:?}")))?;
@@ -425,13 +526,6 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
         };
     };
 
-    if old.is_v2s() && !matches!(ev.body, Body::Closed { .. }) {
-        return Err(refuse(format!(
-            "{} is v2's until v2 is retired: answer it there, and what is said there comes in \
-             with the next import",
-            old.id
-        )));
-    }
     let mut t = old.clone();
     // An event that an `unskip` gives comes after later ones, and sets nothing back.
     t.seq = t.seq.max(ev.seq.unwrap_or(0));
@@ -440,12 +534,25 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
         Body::Ask(_) | Body::Start { .. } => {
             return Err(refuse(format!("thread {} exists", ev.thread)));
         }
-        Body::Message { text, outcome } => {
+        Body::Message {
+            text,
+            outcome,
+            links,
+            unknown,
+            asks_back,
+            thread_only,
+            model,
+        } => {
             if text.trim().is_empty() {
                 return Err(refuse("an empty message"));
             }
             t.messages.push(Message {
                 outcome: *outcome && t.owner_spoke(),
+                links: links.clone(),
+                unknown: *unknown,
+                asks_back: *asks_back,
+                thread_only: *thread_only,
+                model: model.clone(),
                 ..message(text.clone())
             });
         }
@@ -531,7 +638,11 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             t.answer = Some(a);
             t.messages.push(message(format!("Answer: {said}")));
         }
-        Body::OwnerMessage { body } => {
+        Body::OwnerMessage {
+            body,
+            model,
+            model_stays,
+        } => {
             // Its seat is the operator's, which no bridge serves: a note would wait for ever.
             if let Some(day) = &t.day {
                 return Err(refuse(format!(
@@ -543,6 +654,14 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             if body.trim().is_empty() {
                 return Err(refuse("an empty message"));
             }
+            if *model_stays {
+                if model.is_none() {
+                    return Err(refuse(
+                        "`model_stays` goes with a `model`, and there is none",
+                    ));
+                }
+                t.model.clone_from(model);
+            }
             t.messages.push(message(body.clone()));
         }
         Body::Close => {
@@ -550,7 +669,11 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                 return Err(refuse("only an open conversation is closed"));
             }
             t.state = ThreadState::Closed;
+            t.close_proposals(&ev.at);
             t.messages.push(message("closed".into()));
+        }
+        Body::Accept { .. } | Body::Decline { .. } | Body::Act { .. } => {
+            return Err(refuse("a tap is no message of the thread"));
         }
         Body::Decide {
             line,
@@ -620,13 +743,24 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                 ..message(recorded(body, *left_out)?)
             });
         }
-        Body::Closed { reason } => {
-            if !t.is_open() {
-                return Err(refuse(format!("{} is not open: it is {}", t.id, t.state)));
+        Body::Closed { reason, mended } => {
+            let ended = t.end_proposals(&ev.at, CUT_OFF);
+            // A thread that has its end keeps it.
+            let what = match (t.is_open(), ended, *mended) {
+                (true, ..) => "closed by the operator",
+                (_, true, _) => "what was still open here is ended by the operator",
+                (_, _, true) => "the record is mended by the operator",
+                _ => {
+                    return Err(refuse(format!(
+                        "{} is not open: it is {}, and no act of it is on its way",
+                        t.id, t.state
+                    )));
+                }
+            };
+            if t.is_open() {
+                t.state = ThreadState::Closed;
             }
-            t.state = ThreadState::Closed;
-            t.messages
-                .push(message(format!("closed by the operator: {reason}")));
+            t.messages.push(message(format!("{what}: {reason}")));
         }
     }
     Ok(t)
@@ -662,8 +796,8 @@ pub fn note_text(
     );
     match body {
         Body::Answer { .. } => Some(format!(
-            "[owner] Answer from {from}: {} {} ({}): {}\n\nQuestion: {}\n\nPost the ruling once \
-             on the owning issue. {cite}\n\nWhen you have acted on it, say what changed with \
+            "[owner] Answer from {from}: {} {} ({}): {}\n\nQuestion: {}\n\nThe answer is recorded \
+             on its issue without you. When you have acted on it, say what changed with \
              `hgl-ai ask reply {} --outcome --body-file FILE`.",
             t.id,
             t.title,
@@ -672,7 +806,7 @@ pub fn note_text(
             clipped(t.question.trim(), quote),
             t.id,
         )),
-        Body::OwnerMessage { body } => Some(format!(
+        Body::OwnerMessage { body, .. } => Some(format!(
             "[owner] Message from {from} in {} {}:\n\n{}\n\nReply with `hgl-ai ask reply {}`. \
              {cite}",
             t.id,
@@ -690,6 +824,35 @@ pub fn note_text(
         )),
         _ => None,
     }
+}
+
+/// The text of the note that tells an asker the operator closed its question with no answer
+/// (hgl-ai#4731). It states the operator's reason and no word of the owner.
+pub fn closed_note_text(thread: &str, reason: &str, quote: usize) -> String {
+    format!(
+        "[operator] Question {thread} was closed with no answer: {}\n",
+        clipped(reason.trim(), quote)
+    )
+}
+
+/// The text of the note that passes the owner's message `m` of `t` on to another seat. The
+/// deputy's `sentence` stands apart from it and says whose it is.
+pub fn passed_text(t: &Thread, m: &Message, sentence: &str) -> String {
+    let relayed = if m.relayed {
+        ", relayed by the operator"
+    } else {
+        ""
+    };
+    format!(
+        "[owner] Message from {}{relayed} in {} {}, passed on to you:\n\n{}\n\n---\nWhy it comes to \
+         you, in the words of the deputy, not the owner's: {sentence}\n\nAnswer in the thread with \
+         `hgl-ai ask reply {}`.",
+        m.author(),
+        t.id,
+        t.title,
+        m.body.trim_end(),
+        t.id,
+    )
 }
 
 #[cfg(test)]
@@ -741,6 +904,7 @@ mod tests {
             handle: Some("HPH".into()),
             relayed: false,
             via: None,
+            session: None,
         }
     }
 
@@ -770,6 +934,7 @@ mod tests {
             title: "Release timing".into(),
             issue: None,
             body: "Can we tag this week?".into(),
+            model: None,
         }
     }
 
@@ -803,7 +968,8 @@ mod tests {
             ),
             "{n}"
         );
-        assert!(n.contains("`HPH, 2026-11-27: \"...\"`"), "{n}");
+        // The forge adaptor records it on its issue, so the seat is not asked to.
+        assert!(!n.contains("owning issue"), "{n}");
         assert_eq!(t2.messages.last().unwrap().signature(), "HPH, 27 Nov 11:00");
 
         // A second answer is refused, and the record has the first.
@@ -823,9 +989,17 @@ mod tests {
         let text = || Body::Message {
             text: "hi".into(),
             outcome: false,
+            links: vec![],
+            unknown: false,
+            asks_back: false,
+            thread_only: false,
+            model: None,
         };
         assert!(fold(Some(&t), &owner(ID, "r-1", text()), "").is_err());
-        let closed = || Body::Closed { reason: "r".into() };
+        let closed = || Body::Closed {
+            reason: "r".into(),
+            mended: false,
+        };
         assert!(fold(Some(&t), &owner(ID, "r-1", closed()), "").is_err());
         // The way out states nothing but the close.
         let mut way = owner(ID, "r-1", closed());
@@ -869,6 +1043,11 @@ mod tests {
             Body::Message {
                 text: "Thursday, after #980 lands.".into(),
                 outcome: false,
+                links: vec![],
+                unknown: false,
+                asks_back: false,
+                thread_only: false,
+                model: None,
             },
         );
         reply.thread = C.into();
@@ -876,6 +1055,8 @@ mod tests {
         assert_eq!((t.messages.len(), t.seq), (2, 6));
         let good = Body::OwnerMessage {
             body: "Good.".into(),
+            model: None,
+            model_stays: false,
         };
         let more = owner(C, "r-2", good);
         let t = fold(Some(&t), &more, "").unwrap();
@@ -947,6 +1128,11 @@ mod tests {
             let body = Body::Message {
                 text,
                 outcome: false,
+                links: vec![],
+                unknown: false,
+                asks_back: false,
+                thread_only: false,
+                model: None,
             };
             let ev = agent(&format!("m-{i}"), 2 + i, body);
             fold(Some(t), &ev, "").unwrap()
@@ -992,5 +1178,19 @@ mod tests {
         assert_eq!(j["priority"], "p1");
         j["type"] = "ask".into();
         assert_eq!(serde_json::from_value::<Body>(j).unwrap(), Body::Ask(ask));
+    }
+
+    #[test]
+    fn closed_note_states_only_the_operators_reason() {
+        let text = closed_note_text("q-feedf00d", "  asked again as q-feedf00e.  ", 1024);
+        assert_eq!(
+            text,
+            "[operator] Question q-feedf00d was closed with no answer: asked again as q-feedf00e.\n"
+        );
+        let long = format!("{}END", "r".repeat(2048));
+        let cut = closed_note_text("q-feedf00d", &long, 1024);
+        assert!(cut.starts_with("[operator] Question q-feedf00d was closed with no answer: "));
+        assert!(cut.ends_with('\n'));
+        assert!(!cut.contains("END") && cut.contains(CLIPPED));
     }
 }

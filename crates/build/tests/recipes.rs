@@ -43,7 +43,7 @@ fn compiler_job_budgets_follow_the_platform() {
         ("runtime-plain-test", 128, 1024, 2),
         ("runtime-sanitize", 1536, 12288, 14),
         ("runtime-sanitize-test", 256, 1024, 2),
-        ("sdk-plain", 768, 15360, 18),
+        ("sdk-plain", 768, 15360, 26),
         ("sdk-full", 768, 15360, 20),
         ("sdk-sanitize", 1024, 20480, 29),
         ("sdk-sanitize-full", 1536, 30720, 44),
@@ -3014,8 +3014,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        80,
-        "80 Linux steps in recipes/hgl-ai.toml"
+        81,
+        "81 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -3027,8 +3027,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        73,
-        "73 applicable Linux steps for PR builds (excluding musl, test-schedule and v3's integration steps)"
+        74,
+        "74 applicable Linux steps for PR builds (excluding musl, test-schedule and v3's integration steps)"
     );
     for name in [
         "release-back-credentials",

@@ -3,12 +3,33 @@ if [ "$1" = health ]; then
   printf '%s\n' '{"unit":"cap","version":"1","checks":[]}'
   exit 0
 fi
+# As cap does, take a TERM from the start on, and say so only once the command has ended.
+# Until its id is known, the TERM is only noted.
+child=
+stop=
+trap 'stop=1; [ -z "$child" ] || kill "$child" 2>/dev/null' TERM
+stopped() {
+  printf '%s\n' '{"cap":"result","status":143,"command_status":143,"memory_limit":false,"time_limit":false,"stopped":true}' >&2
+  exit 143
+}
 # A disposable clone can name the real cap (hgl-ai#2999). Its own runs start in
 # the clone, and a checkout's runs in a worktree of it. An SDK installer's start
 # two levels below the directory that names it (hgl-ai#3810).
 for dir in . ../.. "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
-  if [ -f "$dir/real-cap" ]; then exec "$(cat "$dir/real-cap")" cap "$@"; fi
+  if [ -f "$dir/real-cap" ]; then
+    real=$(cat "$dir/real-cap")
+    # From here on a TERM ends this shell. One from before was only noted.
+    trap - TERM
+    [ -z "$stop" ] || stopped
+    exec "$real" cap "$@"
+  fi
 done
+# What an SDK installer's cap is told of the pool, for a test that asks (hgl-ai#5015).
+if [ -f ../../pooled ]; then
+  case "$*" in
+    */provision-hgraph-sdk.sh*) printf '%s\n' "${HGL_AI_STEP_POOLED-unset}" >> ../../pooled ;;
+  esac
+fi
 # Exercise actual children in the integration tier. The cap boundary supplies
 # the command result as cmd.cap.run would.
 common=
@@ -87,10 +108,17 @@ elif [ "$op" = write-tree ] || [ "$op" = merge-tree ]; then
 elif [ "$op" = status ]; then
   [ "$optional" = off ] || exit 1
 fi
-trap 'kill "$child" 2>/dev/null; wait "$child"; exit 143' TERM
+[ -z "$stop" ] || stopped
 "$@" &
 child=$!
+[ -z "$stop" ] || kill "$child" 2>/dev/null
 wait "$child"
 status=$?
-printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":false}\n' "$status" "$status" >&2
+trap '' TERM
+if [ -n "$stop" ]; then
+  # The TERM can have ended the first wait.
+  wait "$child"
+  stopped
+fi
+printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":false,"peak_bytes":67108864}\n' "$status" "$status" >&2
 exit "$status"

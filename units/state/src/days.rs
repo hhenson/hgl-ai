@@ -2,8 +2,8 @@
 //! changed rule of a day (hgl-ai#3950). The day is that of the hub's time, in
 //! UTC, which the index keeps, so a replay gives the same days.
 use super::*;
-use crate::redact::redact;
-use hgl_ai_kit::clock::parse_stamp;
+use hgl_ai_kit::{clock::parse_stamp, redact::redact};
+use serde::{Deserialize, Serialize};
 
 /// How long the hub keeps an event. A day that began before that cannot be
 /// folded again from the stream.
@@ -31,7 +31,7 @@ pub fn left_alone(key: &str) -> String {
 }
 
 /// One version of a unit on one day.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Deploy {
     line: usize,
     /// The hosts that have it, by the events of the day so far.
@@ -42,6 +42,7 @@ struct Deploy {
     backs: Vec<Back>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Back {
     host: String,
     reason: String,
@@ -49,15 +50,16 @@ struct Back {
     same: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Day {
     folded: Value,
     /// Every line, also those that the document leaves out.
     lines: Vec<Value>,
+    #[serde(with = "saved::pairs")]
     deploys: BTreeMap<(String, String), Deploy>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Days {
     days: BTreeMap<String, Day>,
     changed: BTreeSet<String>,

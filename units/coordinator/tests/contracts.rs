@@ -35,6 +35,8 @@ fn contracts() -> Vec<PathBuf> {
         "roles",
         "builder",
         "tester",
+        "owner",
+        "scheduler",
     ]
     .map(|name| root.join(name))
     .into()
@@ -52,17 +54,8 @@ fn fixtures(player: &mut Player) {
     let event = labelled();
     let mut ready = example("state/doc.state.task.v1.examples/ok/ready.json");
     ready["issue"] = event["body"]["number"].clone();
-    let mut rules = example("rules/doc.rules.v2.examples/ok/v3-accounts-mix-and-holds.json");
+    let mut rules = example("rules/doc.rules.v2.examples/ok/v3-mix-with-model-families.json");
     rules["mix"][0]["class"] = json!("complex");
-    for (i, offer) in rules["mix"][0]["models"]
-        .clone()
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
-        rules["models"][offer["model"].as_str().unwrap()] = json!({"family":format!("family-{i}")});
-    }
     let mut f = Fixtures::new()
         .doc("doc.state.task.v1", "ready", ready)
         .doc("doc.rules.v2", "rules", rules.clone())
@@ -70,6 +63,12 @@ fn fixtures(player: &mut Player) {
             "doc.bridge.seat.v2",
             "control.designer",
             example("bridge/doc.bridge.seat.v2.examples/ok/control-seat.json"),
+        )
+        // The same document: without one, the player writes each v3 example.
+        .doc(
+            "doc.bridge.seat.v3",
+            "control.designer",
+            example("bridge/doc.bridge.seat.v3.examples/ok/control-seat.json"),
         )
         .reply("req.bridge.bind.v1", Reply::done())
         .reply("req.lander.land.v1", Reply::accepted())
@@ -121,6 +120,7 @@ fn dispatch() -> Dispatch {
         .unwrap(),
         bind_seconds: 30,
         tuning: Default::default(),
+        kept: Default::default(),
     }
 }
 
@@ -185,6 +185,18 @@ async fn play_examples(roots: &[PathBuf]) -> contract::Report {
         .findings
         .retain(|f| !(f.contains(good) && f.contains("there is no escalation")));
     assert_eq!(all - report.findings.len(), 1, "{:?}", report.findings);
+    // Nor does an example prove whose pull request the good requests for the
+    // review of a landed head name. review/routing/landed.rs plays those in full.
+    let good = "req.coordinator.review.v1.examples/ok/";
+    let right = [
+        "are not known: it is proved to be of no task yet",
+        "not read yet",
+    ];
+    let all = report.findings.len();
+    report
+        .findings
+        .retain(|f| !(f.contains(good) && right.iter().any(|why| f.contains(why))));
+    assert_eq!(all - report.findings.len(), 3, "{:?}", report.findings);
     report
 }
 
@@ -308,6 +320,22 @@ async fn revise(p: &Player, unit: &str, key: &str, edit: impl FnOnce(&mut Value)
     let mut d = h.doc_get(key).await.unwrap().unwrap();
     edit(&mut d.value);
     h.doc_update(key, d.value, d.revision).await.unwrap();
+}
+
+/// A bridge's reading of the login `name` on its host.
+fn read_login(seq: u64, host: &str, name: &str, signed_in: bool) -> Message {
+    let file = if signed_in { "claude" } else { "not-signed-in" };
+    let mut e = example(&format!(
+        "bridge/evt.bridge.account.v1.examples/ok/{file}.json"
+    ));
+    e["env"]["sender"] = json!(format!("bridge.{host}"));
+    e["env"]["id"] = json!(format!("login-{seq}"));
+    e["body"]["login"] = json!(name);
+    if signed_in {
+        e["body"]["host"] = json!(host);
+    }
+    let bytes = serde_json::to_vec(&e).unwrap();
+    Message::decode(&bytes, Place::new("EVT", seq)).unwrap()
 }
 
 fn inject(p: &Player, m: &mut Message) {
@@ -594,7 +622,10 @@ async fn binds_due(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
         sent.filter(|m| m.body["rule"] == "bind-again")
             .collect::<Vec<_>>()
     };
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     p.hub.until(|_| due().len() >= n).await;
     watch.abort();
     due()
@@ -1908,10 +1939,16 @@ mod accounts;
 mod allowance;
 #[path = "contracts/followed.rs"]
 mod followed;
+#[path = "contracts/helper.rs"]
+mod helper;
 #[path = "contracts/landing.rs"]
 mod landing;
 #[path = "contracts/late_state.rs"]
 mod late_state;
+#[path = "contracts/question.rs"]
+mod question;
+#[path = "contracts/reads.rs"]
+mod reads;
 #[path = "contracts/review.rs"]
 mod review;
 #[path = "contracts/room.rs"]
@@ -1920,6 +1957,8 @@ mod room;
 mod start_labels;
 #[path = "contracts/step.rs"]
 mod step;
+#[path = "contracts/triage.rs"]
+mod triage;
 #[path = "contracts/why.rs"]
 mod why;
 
@@ -1965,7 +2004,7 @@ async fn retained_closed_and_landed_pulls_take_no_slot_and_an_open_pull_takes_on
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
     assert_eq!(
         p.hub.stored()[0].decode().unwrap().body["reason"],
-        "cap reached: hgl-ai 1 of 1"
+        "cap reached: hgl-ai 1 of 1 open pull requests, with the started tasks that have none yet"
     );
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["fleet"]["open_prs"]["hgl-ai"] = json!(2)

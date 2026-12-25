@@ -3,19 +3,22 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
 use futures::StreamExt;
 use hgl_ai_kit::{
     Check, Doc, Hub, HubError, Time,
     clock::{parse_stamp, utc_stamp},
+    redact::{redact, single_line},
 };
+use hmac::{Hmac, Mac};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
+use sha2::Sha256;
 use tokio::sync::watch;
 
 use crate::{
-    redact::{redact, single_line},
     schema,
     settings::{Live, Settings},
 };
@@ -55,15 +58,21 @@ const fn live(of: &'static str, contract: &'static str, fields: &'static [&'stat
     }
 }
 
+/// Who gave an answer or said a message: the name of a login.
+pub(crate) const LOGIN: &[&str] = &["user", "handle"];
+
 /// Where the services of each unit say that they run.
 const ALIVE: &[&str] = include!(concat!(env!("OUT_DIR"), "/alive.rs"));
+
+/// The owner's threads: the questions, and what the deputy proposed.
+const ASKED: &str = "doc.owner.thread.";
 
 pub fn sources() -> impl Iterator<Item = Source> {
     let alive = ALIVE.iter().map(|of| all(of, "alive.v1", &[]));
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 10] = [
+const SOURCES: [Source; 15] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -71,7 +80,44 @@ const SOURCES: [Source; 10] = [
         "doc.state.thread.v2",
         &["issue_text.title"],
     ),
-    all("doc.rules.rules", "doc.rules.v2", &["queue_priority"]),
+    all(
+        "doc.rules.rules",
+        "doc.rules.v2",
+        &[
+            "queue_priority",
+            "repos",
+            "start_labels",
+            "freezes",
+            "tasks_in_hand",
+            "schedules",
+            "screen_rules",
+            "stall_limits",
+            "triage",
+            "fleet.open_prs",
+            "fleet.nightly_repos",
+            "fleet.feature_intake",
+            "fleet.idle_intake_minutes",
+            "fleet.priority_idle_minutes",
+            "fleet.status_post_every",
+            "fleet.builder_drains",
+            "ways",
+            "powers",
+            "wakes",
+            // It is there wherever there is a deputy.
+            "deputy.host",
+            "deputy.name",
+            "deputy.limits",
+            // The menu of the chat, each row with its accounts, which say whether it is free.
+            "deputy.models",
+            "deputy.default",
+        ],
+    ),
+    // The control seats. The page says of the one that answers a thread what it does now.
+    all(
+        "doc.state.seat.control.",
+        "doc.state.seat.v2",
+        &["role", "state", "turn", "held", "activity"],
+    ),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
     live(
@@ -121,9 +167,16 @@ const SOURCES: [Source; 10] = [
     // Its questions, and the answers with what came of them.
     // Not who gave them: reading needs no sign-in, and that is the name of a login.
     Source {
-        without: &["user", "handle"],
-        ..all("doc.owner.thread.", "doc.owner.thread.v1", &[])
+        without: LOGIN,
+        ..all(ASKED, "doc.owner.thread.v1", &[])
     },
+    // One document: how each act of the deputy did by its cards.
+    all("doc.owner.acts", "doc.owner.acts.v1", &["rows"]),
+    // One document: how often each row of the rules' `wakes` counted, by day. The rest of it is
+    // the notifier's own.
+    all("doc.notifier.wakes", "doc.notifier.wakes.v1", &["days"]),
+    // The turns of each day. The page shows the deputy's, whose name is in the rules.
+    all("doc.usage.seat.", "doc.usage.seat.v1", &["days"]),
     all(
         "doc.usage.account.",
         "doc.usage.account.v1",
@@ -143,6 +196,12 @@ const SOURCES: [Source; 10] = [
         ],
     ),
     all("doc.bridge.load.", "doc.bridge.load.v1", &[]),
+    // One document: whether each account gets work now, and if not why.
+    all(
+        "doc.coordinator.accounts",
+        "doc.coordinator.accounts.v1",
+        &["accounts"],
+    ),
 ];
 
 impl Source {
@@ -171,7 +230,7 @@ impl Source {
             fields => pick(&value, fields),
         };
         leave_out(&mut value, self.without);
-        mask(&mut value);
+        mask_doc(self.contract, &mut value);
         Ok((value != json!({})).then_some(value))
     }
 }
@@ -181,7 +240,7 @@ pub fn read(contract: &str, mut value: Value) -> Result<Value, String> {
     if !schema::accepts(contract, &value) {
         return Err(format!("not {contract}"));
     }
-    mask(&mut value);
+    mask_doc(contract, &mut value);
     Ok(value)
 }
 
@@ -196,20 +255,109 @@ fn pick(value: &Value, fields: &[&str]) -> Value {
     out
 }
 
-fn leave_out(v: &mut Value, names: &[&str]) {
+/// What a proposal's card `shows` stays whole: a rule can have a field of such a name, and the
+/// owner sees all that a tap changes.
+pub(crate) fn leave_out(v: &mut Value, names: &[&str]) {
     match v {
         Value::Object(m) => {
             m.retain(|name, _| !names.contains(&name.as_str()));
-            m.values_mut().for_each(|v| leave_out(v, names));
+            (m.iter_mut().filter(|(name, _)| *name != "shows"))
+                .for_each(|(_, v)| leave_out(v, names));
         }
         Value::Array(a) => a.iter_mut().for_each(|v| leave_out(v, names)),
         _ => {}
     }
 }
 
-fn mask(v: &mut Value) {
+/// Process-local key for stable masked map keys: the same original key maps to the same
+/// `[redacted]#<tag>` across `/api/live` and `/api/ways` without exposing an offline hash oracle.
+static KEY_SALT: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut key = [0u8; 32];
+    let rng = SystemRandom::new();
+    rng.fill(&mut key).expect("system randomness");
+    key
+});
+
+/// Stable masked form of an object key. Keys untouched by `redact` stay as they are; a key that
+/// `redact` changes gets a keyed digest suffix so distinct redacted keys keep stable identities
+/// across responses regardless of which other keys are present.
+pub fn mask_key(key: &str) -> String {
+    let masked = redact(key);
+    if masked == key {
+        return masked;
+    }
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(KEY_SALT.as_slice())
+        .expect("HMAC takes any key length");
+    mac.update(key.as_bytes());
+    let tag = hex::encode(&mac.finalize().into_bytes()[..6]);
+    format!("{masked}#{tag}")
+}
+
+fn mask_doc(contract: &str, value: &mut Value) {
+    match contract {
+        "doc.rules.v2" => mask_repo_lists(value),
+        "doc.state.task.v1" | "doc.builder.build.v2" | "doc.tester.run.v2" => {
+            if let Some(Value::String(repo)) = value.get_mut("repo") {
+                *repo = mask_key(repo);
+            }
+        }
+        _ => {}
+    }
+    mask(value);
+}
+
+/// Repository lists in `doc.rules.v2` share identity with repository-keyed maps
+/// (`fleet.open_prs`, `freezes`, `start_labels`), so both use [`mask_key`].
+fn mask_repo_lists(value: &mut Value) {
+    let mask_list = |slot: Option<&mut Value>| {
+        if let Some(Value::Array(items)) = slot {
+            for item in items {
+                if let Value::String(s) = item {
+                    *s = mask_key(s);
+                }
+            }
+        }
+    };
+    mask_list(value.get_mut("repos"));
+    mask_list(value.get_mut("queue_priority"));
+    if let Some(fleet) = value.get_mut("fleet") {
+        mask_list(fleet.get_mut("nightly_repos"));
+    }
+    if let Some(triage) = value.get_mut("triage") {
+        mask_list(triage.get_mut("repos"));
+    }
+}
+
+pub(crate) fn mask(v: &mut Value) {
     match v {
-        Value::Object(m) => m.values_mut().for_each(mask),
+        Value::Object(m) => {
+            if m.keys().any(|k| redact(k) != k.as_str()) {
+                let old = std::mem::take(m);
+                let mut masked_keys = Vec::new();
+                for (k, mut v) in old {
+                    mask(&mut v);
+                    let masked = mask_key(&k);
+                    if masked == k {
+                        m.insert(k, v);
+                    } else {
+                        masked_keys.push((masked, v));
+                    }
+                }
+                for (masked, v) in masked_keys {
+                    let key = if !m.contains_key(&masked) {
+                        masked
+                    } else {
+                        (2usize..)
+                            .map(|n| format!("{masked}#{n}"))
+                            .find(|candidate| !m.contains_key(candidate))
+                            .expect("unbounded range")
+                    };
+                    m.insert(key, v);
+                }
+            } else {
+                m.values_mut().for_each(mask);
+            }
+        }
         Value::Array(a) => a.iter_mut().for_each(mask),
         Value::String(s) => *s = redact(s),
         _ => {}
@@ -266,6 +414,11 @@ impl Feed {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A document as the pages have it, with secrets masked.
+    pub(crate) fn doc(&self, name: &str) -> Option<Value> {
+        self.state().docs.get(name)?.value.clone()
+    }
+
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
@@ -309,6 +462,8 @@ impl Feed {
                 "beat_seconds": s.tuning.beat_seconds,
                 "draw_ms": s.tuning.draw_ms,
                 "glide_ms": s.tuning.glide_ms,
+                "weekday_days": s.tuning.weekday_days,
+                "quiet_hours": s.tuning.quiet_hours,
             });
         }
         let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
@@ -462,6 +617,19 @@ fn over(task: &Value, old: Time) -> bool {
         && (state["since"].as_str())
             .and_then(parse_stamp)
             .is_some_and(|at| at < old)
+}
+
+/// A thread of the owner's as the hub has it now, and the same as a page is given it.
+pub async fn thread(hub: &dyn Hub, id: &str) -> Result<Option<(Value, Value)>, HubError> {
+    let Some(doc) = hub.doc_get(&format!("{ASKED}{id}")).await? else {
+        return Ok(None);
+    };
+    let source = SOURCES
+        .into_iter()
+        .find(|s| s.of == ASKED)
+        .expect("a source");
+    let shown = source.read(doc.value.clone()).map_err(HubError::Invalid)?;
+    Ok(shown.map(|shown| (doc.value, shown)))
 }
 
 /// Read when a page asks for one, and not followed.

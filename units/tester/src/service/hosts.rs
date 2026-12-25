@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 impl Worker {
     /// Runs are found by the host that they name, so it has to be the one
     /// that the hub proves.
-    pub(super) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
+    pub(crate) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
         ensure!(
             h.host().is_none_or(|host| host == self.lane.cfg.host),
             "[tester] host is not the host of the hub identity"
@@ -18,7 +18,7 @@ impl Worker {
         Ok(())
     }
 
-    fn peers(&self, h: &dyn Hub) -> BTreeMap<String, Peer> {
+    pub(super) fn peers(&self, h: &dyn Hub) -> BTreeMap<String, Peer> {
         if h.host().is_none() {
             return BTreeMap::new();
         }
@@ -46,11 +46,14 @@ impl Worker {
         able.retain(|_, p| p.runs(v));
         let mut able: Vec<String> = able.into_keys().collect();
         if able.len() > 1 {
-            let rows = records(h).await?;
-            able.sort_by_cached_key(|host| {
-                let of = |r: &&Value| pending(r) && r["host"] == **host;
-                rows.iter().filter(of).count()
-            });
+            // The load only ranks those that can: without it the first one is as good.
+            match records(h).await {
+                Ok(rows) => able.sort_by_cached_key(|host| {
+                    let of = |r: &&Value| pending(r) && r["host"] == **host;
+                    rows.iter().filter(of).count()
+                }),
+                Err(e) => tracing::warn!(%e, "cannot compare the load of the testers"),
+            }
         }
         Ok(able.into_iter().next())
     }
@@ -111,16 +114,6 @@ impl Worker {
             self.lane.cfg.host,
             r["platform"].as_str().unwrap_or("unknown"),
             r["arch"].as_str().unwrap_or("unknown")
-        );
-        Ok(())
-    }
-
-    /// Before an override saves or changes anything of the run.
-    pub(super) fn check_owner(&self, h: &dyn Hub, r: &Value) -> Result<()> {
-        ensure!(
-            h.host().is_none() || self.owns(r),
-            "run belongs to tester {}, address the override to it",
-            r["host"].as_str().unwrap_or("unknown")
         );
         Ok(())
     }

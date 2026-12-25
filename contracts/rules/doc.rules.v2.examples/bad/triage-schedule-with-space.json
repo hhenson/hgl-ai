@@ -1,0 +1,11 @@
+{
+  "repos": [
+    "hgl-ai"
+  ],
+  "triage": {
+    "repos": [
+      "hgl-ai"
+    ],
+    "schedule": "every morning"
+  }
+}

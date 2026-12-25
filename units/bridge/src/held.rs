@@ -1,12 +1,13 @@
 //! The notes that an inbox has given and no turn has taken. A worker's inbox
 //! gives later notes while earlier ones are unacknowledged (hgl-ai#2538), so a
-//! reply or a closure passes a note that waits. Here are the bounds that
-//! follow: the order of the other notes, and how many stay whole in memory.
+//! reply or a closure passes a note that waits. Here is the order of the
+//! others. Each stays whole in memory until it has its end: the hub drops a
+//! note at the age limit of its stream, also one that waits (hgl-ai#3539).
 use super::*;
 use kit::hub::{NoteInbox, nats::ACK_WAIT};
 
-/// The kinds that can end a wait or a task (unit.toml). They stay whole, and
-/// they pass the notes that wait.
+/// The kinds that can end a wait or a task (unit.toml). They pass the
+/// notes that wait.
 pub(super) fn reply(msg: &Message) -> bool {
     matches!(
         msg.env.kind.as_str(),
@@ -22,39 +23,6 @@ pub(super) fn queue(queue: &mut VecDeque<Delivery>, d: Delivery) {
     queue.insert(after.map_or(0, |i| i + 1), d);
 }
 
-/// Keep the first `window` other notes of `queue` whole. A later one keeps its
-/// envelope, which says whether it waits, and [`whole`] reads it again when a
-/// turn takes it.
-pub(super) fn trim(queue: &mut VecDeque<Delivery>, window: u32) {
-    let mut kept = 0;
-    for d in queue {
-        let Ok(msg) = &mut d.message else {
-            continue;
-        };
-        if reply(msg) || msg.body.is_null() {
-            continue;
-        }
-        if kept < window {
-            kept += 1;
-        } else {
-            msg.body = Value::Null;
-        }
-    }
-}
-
-/// `msg` with the body that [`trim`] let go. None: the hub holds it no longer.
-pub(super) async fn whole(bus: &Bus, msg: &Message) -> Result<Option<Message>> {
-    if !msg.body.is_null() {
-        return Ok(Some(msg.clone()));
-    }
-    let read = bus.hub.read_at(&msg.place).await?;
-    // The place stays the one that the delivery gave.
-    Ok(read.map(|read| Message {
-        body: read.body,
-        ..msg.clone()
-    }))
-}
-
 /// What an inbox had given and not settled when it opened, as after a bridge
 /// that stopped. Each comes again once its acknowledgement wait ends. Until all
 /// have, only replies pass, so that the other notes keep their order.
@@ -65,6 +33,9 @@ pub(super) struct Owed {
     given: std::collections::BTreeSet<u64>,
     /// No acknowledgement wait that began before the opening goes on past this.
     until: Time,
+    /// The inbox was not read for a time before this: what came meanwhile is all here
+    /// from then on.
+    behind: Time,
 }
 
 impl Owed {
@@ -74,12 +45,31 @@ impl Owed {
             through: inbox.opened_through,
             given: Default::default(),
             until: now + ACK_WAIT,
+            behind: now,
         }
+    }
+
+    /// The inbox is read again after a hold. What it gave meanwhile can have to come again.
+    pub fn resumed(&mut self, now: Time) {
+        self.behind = now + ACK_WAIT;
+    }
+
+    /// Whether every note that the inbox had is here.
+    pub fn current(&self, now: Time) -> bool {
+        !self.out(now) && now >= self.behind
     }
 
     pub fn given(&mut self, d: &Delivery) {
         let seq = d.place().seq;
         if d.delivered > 1 && seq <= self.through {
+            self.given.insert(seq);
+        }
+    }
+
+    /// The note at `seq` was here before the inbox was opened again, which counts it
+    /// and does not give it again.
+    pub fn here(&mut self, seq: u64) {
+        if seq <= self.through {
             self.given.insert(seq);
         }
     }
@@ -108,18 +98,8 @@ mod tests {
         d
     }
 
-    fn places(queue: &VecDeque<Delivery>) -> Vec<(u64, bool)> {
-        queue
-            .iter()
-            .map(|d| {
-                let msg = d.message.as_ref().unwrap();
-                (msg.place.seq, !msg.body.is_null())
-            })
-            .collect()
-    }
-
     #[test]
-    fn a_queue_is_in_stream_order_with_a_bounded_number_of_bodies() {
+    fn a_queue_is_in_stream_order() {
         let mut notes = VecDeque::new();
         for (kind, seq) in [
             ("note.assign", 2),
@@ -131,22 +111,8 @@ mod tests {
         ] {
             queue(&mut notes, delivery(kind, seq, 1));
         }
-        trim(&mut notes, 2);
-        assert_eq!(
-            places(&notes),
-            [
-                (1, true),
-                (2, true),
-                (3, false),
-                (4, false),
-                (5, true),
-                (6, true)
-            ]
-        );
-        // A body once let go counts for nothing: the next one is kept.
-        notes.pop_front();
-        trim(&mut notes, 2);
-        assert_eq!(places(&notes)[..3], [(2, true), (3, false), (4, false)]);
+        let places: Vec<_> = notes.iter().map(|d| d.place().seq).collect();
+        assert_eq!(places, [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -179,9 +145,29 @@ mod tests {
         owed.given(&delivery("note.assign", 7, 2));
         assert!(!owed.out(now));
 
+        // One that was kept here since before the opening is not waited for.
+        let mut owed = Owed::open(&inbox, now);
+        owed.here(3);
+        owed.here(8);
+        assert!(owed.out(now));
+        owed.given(&delivery("note.assign", 7, 2));
+        assert!(!owed.out(now));
+
         // One that another holder settled never comes: the wait has its end.
         let owed = Owed::open(&inbox, now);
         assert!(owed.out(now + ACK_WAIT - chrono::Duration::seconds(1)));
         assert!(!owed.out(now + ACK_WAIT));
+
+        // An inbox that was not read for a time is behind, and holds no note for that.
+        let inbox = NoteInbox {
+            opened_pending: 0,
+            opened_through: 0,
+            deliveries: futures::stream::pending().boxed(),
+        };
+        let mut owed = Owed::open(&inbox, now);
+        assert!(owed.current(now));
+        owed.resumed(now);
+        assert!(!owed.current(now) && !owed.out(now));
+        assert!(owed.current(now + ACK_WAIT));
     }
 }

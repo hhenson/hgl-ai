@@ -382,7 +382,31 @@ pub fn describe_value(version: Option<&str>, proven: &[(&str, &str, &str)]) -> V
 }
 
 fn describe(cfg: &Config) -> anyhow::Result<Value> {
-    let version = runtime(async { crate::agy::version(cfg).await })?;
+    describe_with(cfg, |confined| {
+        runtime(async { crate::agy::version(confined).await })
+    })
+}
+
+fn describe_tempdir(cfg: &Config) -> io::Result<tempfile::TempDir> {
+    if let Some((_, dir)) = cfg.env.iter().find(|(k, v)| k == "TMPDIR" && !v.is_empty()) {
+        return tempfile::tempdir_in(dir);
+    }
+    tempfile::tempdir()
+}
+
+fn describe_with(
+    cfg: &Config,
+    probe: impl FnOnce(&Config) -> anyhow::Result<Result<String, crate::agy::NoVersion>>,
+) -> anyhow::Result<Value> {
+    // Run with a disposable empty HOME so Seatbelt does not fail on an ungranted
+    // `[seat-agy] home` (#2847).
+    let empty =
+        describe_tempdir(cfg).map_err(|e| refuse(None, format!("version probe directory: {e}")))?;
+    let mut confined = cfg.clone();
+    confined.home = empty.path().to_path_buf();
+    confined.env.retain(|(key, _)| key != "HOME");
+    confined.env.push(("HOME".into(), empty.path().into()));
+    let version = probe(&confined)?;
     let version = version.map_err(|e| {
         // `not-installed` only where it is so; any other failure has no code.
         refuse(e.not_installed.then_some("not-installed"), e.why)
@@ -439,6 +463,8 @@ fn str_of<'a>(req: &'a Value, k: &str) -> &'a str {
 }
 
 fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
+    // The bridge calls this at its own interval, so nothing outstays its time for long.
+    expire(cfg, account);
     login_of(cfg, account, Some("no-login"))?;
     let got = runtime(crate::agy::usage::collect(cfg, account))?;
     match got {
@@ -448,6 +474,32 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
             format!("the login {account} is not signed in"),
         )),
         Err(s) => Err(refuse(s.code, s.why)),
+    }
+}
+
+/// Delete the transcripts of ended tasks whose time is up; nothing waits for it. As for
+/// forget, the account's store is enough: the native login may be gone.
+fn expire(cfg: &Config, account: &str) {
+    if cfg.account.as_deref() != Some(account) {
+        return;
+    }
+    let gone = match (&cfg.kept.unsure, cfg.logins.checked(account)) {
+        (_, Err(LoginError::Missing(_))) => return,
+        (Some(why), _) => Err(io::Error::other(why.clone())),
+        (None, Err(e)) => Err(io::Error::other(e.to_string())),
+        (None, Ok(login)) => session::expire(&login, cfg.keep_transcripts(), chrono::Utc::now()),
+    };
+    if let Err(e) = gone {
+        tracing::warn!("deleting the old transcripts: {e}");
+    }
+}
+
+/// A time in its largest whole unit, as the host file has it.
+fn in_words(time: std::time::Duration) -> String {
+    match time.as_secs() {
+        t if t % 86_400 == 0 => format!("{}d", t / 86_400),
+        t if t % 3600 == 0 => format!("{}h", t / 3600),
+        t => format!("{t}s"),
     }
 }
 
@@ -550,7 +602,16 @@ fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 
 fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(p)
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    let meta = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", p.display()));
+    }
     let mut buf = Vec::new();
     f.take(session::MAX_BUNDLE + 1)
         .read_to_end(&mut buf)
@@ -565,6 +626,7 @@ fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
 fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let account = str_of(req, "account");
+    expire(cfg, account);
     let login = login_of(cfg, account, Some("no-login"))?;
     let unusable = |e| refuse(None, format!("the binding's directory: {e}"));
     // A busy binding is refused before the CLI is asked for its version.
@@ -594,9 +656,13 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
-    let forgotten = match store_of(cfg, str_of(req, "account"), "no-login")? {
+    let account = str_of(req, "account");
+    let forgotten = match store_of(cfg, account, "no-login")? {
         Some(login) => {
-            session::forget(&login, &b).map_err(|e| refuse(None, format!("forgetting: {e}")))?
+            let forgotten = session::forget(&login, &b, chrono::Utc::now())
+                .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
+            expire(cfg, account);
+            forgotten
         }
         None => false,
     };
@@ -616,8 +682,12 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
     };
     let cleanup = cfg.cleanup();
     let in_force = format!(
-        "usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}",
-        cfg.usage_timeout, cleanup.gone, cleanup.drain
+        "usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}, \
+         keep_transcripts {}",
+        cfg.usage_timeout,
+        cleanup.gone,
+        cleanup.drain,
+        in_words(cfg.keep_transcripts())
     );
     let bad: Vec<_> = cfg
         .kept
@@ -633,6 +703,17 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             format!("correct [{UNIT}] of the host file"),
         )
     }];
+    if let Some(why) = &cfg.kept.unsure {
+        let file = cfg.logins.root.join(crate::agy::kept::FILE);
+        out.push(Check::warn(
+            "transcripts",
+            format!("no transcript of an ended task is deleted: {why}"),
+            format!(
+                "correct [{UNIT}] of the host file, and make {} a file that can be replaced",
+                file.display()
+            ),
+        ));
+    }
     let spec = proc::CmdSpec {
         program: cfg.program.clone(),
         args: Vec::new(),
@@ -653,17 +734,23 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             "set account in [seat-agy]",
         )
     });
-    out.push(
-        match std::fs::symlink_metadata(cfg.home.join(crate::agy::auth::NATIVE)) {
-            Ok(m) if m.is_dir() => Check::ok("logins", "the logins' directory is there"),
-            Ok(_) => Check::fail(
-                "logins",
-                "the logins' path is not a directory",
-                "check the native login",
-            ),
-            Err(_) => Check::warn("logins", "no login yet", "seat-agy login"),
-        },
-    );
+    let native = cfg.home.join(crate::agy::auth::NATIVE);
+    out.push(match crate::agy::auth::check_dirs(&native) {
+        Ok(()) if crate::agy::auth::safe_login(&native) => {
+            Check::ok("logins", "the logins' directory is there")
+        }
+        Ok(()) => Check::fail(
+            "logins",
+            "the native login is unsafe",
+            "check permissions, ownership and symlinks in the native login",
+        ),
+        Err(LoginError::Missing(_)) => Check::warn("logins", "no login yet", "seat-agy login"),
+        Err(LoginError::Unusable(_)) => Check::fail(
+            "logins",
+            "the native login directory is unsafe",
+            "check the native login",
+        ),
+    });
     out
 }
 
@@ -689,6 +776,7 @@ mod tests {
     }
 
     fn cfg(root: &Path) -> Config {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         Config::resolve(
             &crate::agy::Settings {
                 account: Some("agy-a".into()),
@@ -785,23 +873,21 @@ mod tests {
         assert_eq!(code(&accepts(&bad).unwrap_err()), "bad-tags");
     }
 
-    /// Item 9 of the #2416 ruling: where and forget refuse a seat that is a control seat
-    /// alone, and name the login that is missing.
+    /// #4801: where and forget refuse a control seat that has a repo and an issue (that is
+    /// a topic sent with the wrong kind), and name the login that is missing.
     #[test]
-    fn where_and_forget_refuse_a_control_seat_alone() {
+    fn where_and_forget_refuse_a_control_seat_with_a_topic() {
         let d = tempfile::tempdir().unwrap();
         let cfg = cfg(d.path());
         hgl_ai_kit::adaptor::login::private_dir(&cfg.home.join(crate::agy::auth::NATIVE)).unwrap();
         let control = json!({"account": "agy-a",
-                             "binding": binding(json!({"kind": "control", "name": "controller"}))});
+                             "binding": binding(json!({"kind": "control", "name": "triage",
+                                                       "repo": "demo", "issue": 12}))});
         for f in [where_, forget] {
             let e = f(&cfg, &control).unwrap_err();
             let v = &e.downcast_ref::<WithValue>().unwrap().value;
             assert!(
-                v["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("a control seat alone"),
+                v["error"].as_str().unwrap().contains("a control seat"),
                 "{v}"
             );
         }
@@ -865,5 +951,124 @@ mod tests {
         assert_eq!(code(&import(&cfg, &req).unwrap_err()), "not-accepted");
         req["tags"]["runtime"] = "agy".into();
         assert_eq!(code(&import(&cfg, &req).unwrap_err()), "bad-bundle");
+    }
+
+    /// #2816: `read_bundle` refuses FIFOs, symlinks and directories immediately.
+    #[test]
+    fn read_bundle_refuses_fifo_symlink_and_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        hgl_ai_kit::adaptor::login::private_dir(&cfg.home.join(crate::agy::auth::NATIVE)).unwrap();
+        let regular = d.path().join("bundle.bin");
+        std::fs::write(&regular, b"C1\ndata").unwrap();
+        assert_eq!(read_bundle(&regular).unwrap(), b"C1\ndata");
+
+        let fifo = d.path().join("bundle.fifo");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: the name is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let link = d.path().join("bundle.link");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        for bad in [fifo.as_path(), link.as_path(), d.path()] {
+            assert!(read_bundle(bad).is_err(), "{}", bad.display());
+            let req = json!({
+                "account": "agy-a",
+                "binding": worker(),
+                "level": "full",
+                "in": bad.to_string_lossy(),
+                "tags": {
+                    "runtime": "agy",
+                    "runtime_version": "1.6.1",
+                    "model": "gemini-4-neon",
+                    "account": "agy-a"
+                }
+            });
+            let err = import(&cfg, &req).unwrap_err();
+            assert_eq!(code(&err), "bad-bundle", "{}", bad.display());
+        }
+    }
+
+    /// #2816: `health` runs `auth::safe_login` when the native login directory exists.
+    #[test]
+    fn health_checks_validate_native_login_safety() {
+        use hgl_ai_kit::way::Level as CheckLevel;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let native = cfg.home.join(crate::agy::auth::NATIVE);
+        let login_level = || {
+            checks(Ok(cfg.clone()))
+                .into_iter()
+                .find(|c| c.name == "logins")
+                .unwrap()
+                .level
+        };
+        assert_eq!(login_level(), CheckLevel::Warn);
+
+        hgl_ai_kit::adaptor::login::private_dir(&native).unwrap();
+        assert_eq!(login_level(), CheckLevel::Ok);
+
+        let token = native.join(crate::agy::auth::UNIFIED);
+        std::fs::write(&token, "fixture").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(login_level(), CheckLevel::Ok);
+
+        // Unsafe token permissions fail the check.
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(login_level(), CheckLevel::Fail);
+        std::fs::remove_file(&token).unwrap();
+
+        // A foreign token symlink fails the check.
+        let outside = d.path().join("outside");
+        std::fs::write(&outside, "secret").unwrap();
+        symlink(&outside, &token).unwrap();
+        assert_eq!(login_level(), CheckLevel::Fail);
+        std::fs::remove_file(&token).unwrap();
+
+        // Unsafe directory permissions fail the check.
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(login_level(), CheckLevel::Fail);
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(login_level(), CheckLevel::Ok);
+    }
+
+    /// #2847: `describe` probes the CLI with a disposable empty HOME rather than `cfg.home`.
+    #[test]
+    fn describe_uses_an_empty_disposable_home() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let unreadable = root.join("unreadable");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut cfg = cfg(&unreadable);
+        cfg.env.push(("TMPDIR".into(), root.clone().into()));
+        let mut seen_home = None;
+        let result = describe_with(&cfg, |confined| {
+            assert_ne!(confined.home, cfg.home);
+            assert!(confined.home.starts_with(&root));
+            assert_eq!(std::fs::read_dir(&confined.home).unwrap().count(), 0);
+            let homes: Vec<_> = confined
+                .env
+                .iter()
+                .filter(|(k, _)| k == "HOME")
+                .map(|(_, v)| PathBuf::from(v))
+                .collect();
+            assert_eq!(homes, vec![confined.home.clone()]);
+            seen_home = Some(confined.home.clone());
+            Ok(Ok("1.6.4".into()))
+        });
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap(), describe_value(Some("1.6.4"), PROVEN));
+        assert!(!seen_home.unwrap().exists());
+
+        let missing = describe_with(&cfg, |_| {
+            Ok(Err(crate::agy::NoVersion {
+                not_installed: true,
+                why: "the CLI is not installed".into(),
+            }))
+        })
+        .unwrap_err();
+        assert_eq!(code(&missing), "not-installed");
     }
 }

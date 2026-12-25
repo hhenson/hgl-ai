@@ -24,7 +24,7 @@ pub(in crate::dispatch) struct Report {
     to: Option<Seat>,
     reason: String,
     text: String,
-    /// Its decision is out. The live service has no note for it yet.
+    /// Its decision is out; its note was held before #3677.
     decided: bool,
     /// The worker had its one more turn at this head, so the owner decides and
     /// nobody is sent a note.
@@ -69,6 +69,21 @@ enum Halt {
         /// How often its request went out again before this turn.
         tries: usize,
     },
+    /// A reviewer's turn failed for the same reason again, and does not go out
+    /// again (#5302).
+    Repeated {
+        /// How many failed turns had this reason since the last clean turn.
+        times: usize,
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
+    /// Its turn ended `prep-failed` or `busy`, and does not go out again.
+    Unprepared {
+        /// How many: `prep-failed` in a row, `busy` since the last clean turn.
+        times: usize,
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
     /// A person or the controller ended its turn.
     Settled {
         /// What the task waits for now, if this turn left anything open.
@@ -89,6 +104,8 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
         return None;
     }
     let halt = match b["phase"].as_str()? {
+        // It has no `idle`, which only a clean turn gets (#4419).
+        "ended" if failed::not_run(b) => Halt::Failed { tries: 0 },
         "ended" => {
             let refused = b.get("idle")?["refused"].as_array();
             let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -110,7 +127,7 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
 }
 
 /// What a failed turn says of its failure.
-fn failure(b: &Value) -> Vec<(String, String)> {
+pub(super) fn failure(b: &Value) -> Vec<(String, String)> {
     let ending = &b["ending"];
     [
         ("error", &b["error"]),
@@ -150,7 +167,10 @@ impl Row {
             return false;
         };
         let back = self.routing.sendback.as_ref().is_some_and(|o| {
-            o.intent.action == "sendback" && o.intent.head == head && self.visits(o)
+            o.intent.action == "sendback"
+                && o.intent.head == head
+                && self.visits(o)
+                && !self.withdrawn(&o.intent)
         });
         // One that went to the controller is still reviewed if its PR is open.
         let refused = self.refused_ready.as_ref().is_some_and(|r| {
@@ -190,9 +210,14 @@ impl Row {
         }
     }
 
-    /// What starts the work again that this worker's settled turn left. None if
+    /// What starts the work again that this worker's last turn left. None if
     /// it left nothing: the Ready is in hand, or no review is owed.
-    async fn next_step(&self, hub: &dyn Hub, worker: &Worker, b: &Value) -> Result<Option<String>> {
+    pub(super) async fn next_step(
+        &self,
+        hub: &dyn Hub,
+        worker: &Worker,
+        b: &Value,
+    ) -> Result<Option<String>> {
         if crate::worker::review(&worker.role) {
             // An assign goes to the implementor alone.
             let order = self.owed_review(hub, worker, &b["notes"]).await?;
@@ -205,8 +230,14 @@ impl Row {
                 )
             }));
         }
-        let waits = worker.role == "impl" && !self.in_hand(b["end_head"].as_str());
-        Ok(waits.then(|| "the task waits for an assign or a note".into()))
+        let waits = worker.role == "impl" && !self.in_hand(self.end_head(b));
+        let Task { repo, issue } = &self.task;
+        Ok(waits.then(|| {
+            format!(
+                "the task waits for an assign or a note: \
+                 `hgl-ai coordinator override step {repo}#{issue} assign --reason TEXT`"
+            )
+        }))
     }
 
     /// The review requests to this reviewer that stand, the newest first.
@@ -276,6 +307,36 @@ impl Halted {
                 );
                 if let Some(next) = next {
                     what += &format!(", and {next}");
+                }
+                ("turn-failed", what, failure(b))
+            }
+            Halt::Unprepared { times, next } => {
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!("turn {turn} of {name} ended {outcome}");
+                if times > 1 && failed::busy(b) {
+                    what += &format!(", {times} times since its last clean turn");
+                } else if times > 1 {
+                    what += &format!(", {times} in a row");
+                }
+                what += ": it is not run again";
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
+                }
+                ("turn-failed", what, failure(b))
+            }
+            Halt::Repeated { times, next } => {
+                let end = b["ending"]["kind"].as_str().filter(|s| !s.is_empty());
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!(
+                    "turn {turn} of {name} failed for the same reason ({times} times), \
+                     outcome {outcome}"
+                );
+                if let Some(end) = end {
+                    what += &format!(", ending {end}");
+                }
+                what += ": it is not run again";
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
                 }
                 ("turn-failed", what, failure(b))
             }
@@ -437,7 +498,7 @@ pub(super) fn id(task: &Task, trigger: u64) -> String {
     format!("halted-{trigger}-{}", crate::review::scope(task))
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep what the controller has to know of this event of a worker, if it
     /// is anything. The caller saves the row.
     pub(in crate::dispatch) async fn halted(
@@ -456,6 +517,8 @@ impl Dispatch {
             row.reports.retain(|r| {
                 !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
             });
+            row.drop_unserved_escalations(hub, trigger, &m.body["seat"])
+                .await?;
         }
         row.one_more.observe(&row.task, m);
         if !started {
@@ -489,10 +552,29 @@ impl Dispatch {
             if Box::pin(self.turn_again(hub, row, m, &worker)).await? {
                 return Ok(());
             }
-            *tries = row.failures.get(&worker.role).map_or(0, |f| f.tries);
-            if failed::ended_on_purpose(&m.body) {
+            let last = row.failures.get(&worker.role);
+            *tries = last.map_or(0, |f| f.tries);
+            let repeated = last.and_then(|f| failed::repeated(f, &m.body));
+            let prep_again = failed::prep_failed(&m.body)
+                && last.is_some_and(|f| f.unprepared >= failed::UNPREPARED);
+            if failed::not_run(&m.body)
+                && (failed::busy(&m.body) || prep_again || repeated.is_none())
+            {
+                let times = last.map_or(0, |f| {
+                    if failed::busy(&m.body) {
+                        f.busy
+                    } else {
+                        f.unprepared
+                    }
+                });
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Unprepared { times, next };
+            } else if failed::ended_on_purpose(&m.body) {
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Settled { next };
+            } else if let Some(times) = repeated {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Repeated { times, next };
             }
         }
         if let Halt::Idle { owed, .. } = &mut halt
@@ -505,6 +587,10 @@ impl Dispatch {
             }
         } else if let Halt::Idle { .. } = halt {
             if row.in_hand(m.body["end_head"].as_str()) {
+                return Ok(());
+            }
+            // The builder's refusal of its Ready starts the next one.
+            if worker.role == "impl" && row.unbuilt.is_some() {
                 return Ok(());
             }
             // A note that this turn did not take in starts the next one. It
@@ -561,7 +647,7 @@ impl Dispatch {
         while at < j.row.reports.len() {
             let report = &j.row.reports[at];
             let over = j.row.work.ended;
-            if report.held.is_some() && !over {
+            if (report.held.is_some() || (report.decided && !j.row.unjudged.is_empty())) && !over {
                 at += 1;
                 continue;
             }
@@ -573,7 +659,9 @@ impl Dispatch {
             }
             let body = json!({"text":report.text});
             let to = report.to.as_ref().filter(|_| !over);
-            if let Some(to) = to {
+            if let Some(to) = to
+                && control(&rules(hub).await?, "controller").as_ref() == Some(to)
+            {
                 match self.notes.escalation(body) {
                     Some(note) => {
                         let id = report.id();

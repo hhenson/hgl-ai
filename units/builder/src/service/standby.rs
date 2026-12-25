@@ -1,0 +1,238 @@
+//! A builder that starts beside the one it replaces (hgl-ai#4090). It is up and healthy
+//! at once, and until it has `builder.lock` it is given no work and touches nothing of
+//! the lane. Moved from `units/tester/src/service/standby.rs`.
+use super::Builder;
+use crate::{lock::FileLock, waits::Live};
+use async_trait::async_trait;
+use futures::{StreamExt, stream};
+use hgl_ai_kit::{
+    Answer, Check, Clock, Ctx, Deliveries, Doc, Draft, Handled, Hub, HubError, Message, Override,
+    Place, Reply, Revision, Revisions, Seat, SendReceipt, Time, Unit, WayOutcome, hub::Result,
+};
+use serde_json::Value;
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
+use tokio::sync::watch;
+
+const HEALTH: &str = "req.builder.health";
+const NO_WORK: &str = "no build until the other builder ends";
+
+/// `hub` for the service of a standby, and what opens it once this builder has started.
+pub(crate) fn hub(hub: Arc<dyn Hub>, waits: Live) -> (Arc<dyn Hub>, watch::Sender<bool>) {
+    let (open, live) = watch::channel(false);
+    (Arc::new(Standby { hub, live, waits }), open)
+}
+
+/// Wait for the lock on `path`. If nobody waits any longer, it is let go.
+pub(crate) async fn lock(path: PathBuf) -> std::io::Result<FileLock> {
+    crate::lock::apart(move || FileLock::lock(&path)).await?
+}
+
+/// The unit of a service that can start before its builder, which needs the lane.
+#[derive(Clone, Default)]
+pub(crate) struct Late(Arc<OnceLock<Builder>>);
+
+impl Late {
+    /// The builder has started. Called once.
+    pub(crate) fn begin(&self, builder: Builder) {
+        let _ = self.0.set(builder);
+    }
+}
+
+#[async_trait]
+impl Unit for Late {
+    async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
+        match self.0.get() {
+            Some(builder) => builder.checks(ctx).await,
+            None => vec![Check::ok("standby", NO_WORK)],
+        }
+    }
+    async fn request_host(&self, ctx: &Ctx, m: &Message) -> Result<Option<String>> {
+        match self.0.get() {
+            Some(builder) => builder.request_host(ctx, m).await,
+            // [`Standby`] lets none through. An error leaves it to the hub.
+            None => Err(HubError::Invalid(NO_WORK.into())),
+        }
+    }
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        match self.0.get() {
+            Some(builder) => builder.request(ctx, m).await,
+            None => Reply::refused(NO_WORK),
+        }
+    }
+    async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
+        match self.0.get() {
+            Some(builder) => builder.way(ctx, m, ov).await,
+            None => WayOutcome::Refused(NO_WORK.into()),
+        }
+    }
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        match self.0.get() {
+            Some(builder) => builder.handle(ctx, m).await,
+            None => Handled::Stuck(NO_WORK.into()),
+        }
+    }
+}
+
+struct Standby {
+    hub: Arc<dyn Hub>,
+    live: watch::Receiver<bool>,
+    waits: Live,
+}
+
+#[async_trait]
+impl Hub for Standby {
+    /// Both builders read one consumer, so either can be given a request. This one
+    /// returns all but health, for the other or for itself later.
+    async fn requests(&self, unit: &str) -> Result<Deliveries> {
+        let (live, waits) = (self.live.clone(), self.waits.clone());
+        let given = self.hub.requests(unit).await?;
+        let mine = given.filter_map(move |d| {
+            let (live, waits) = (live.clone(), waits.clone());
+            async move {
+                let health = |m: &Message| m.env.kind == HEALTH;
+                let d = match d {
+                    Ok(d) if !*live.borrow() && !d.message.as_ref().is_ok_and(health) => d,
+                    d => return Some(d),
+                };
+                // One that is not returned comes again after the hub's own wait.
+                if let Err(e) = d.nak(waits.get().standby_return).await {
+                    tracing::warn!(place = ?d.place(), %e, "cannot return a request");
+                }
+                None
+            }
+        });
+        Ok(mine.boxed())
+    }
+    /// Opened late, as an open consumer would take events from the other builder.
+    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        let (hub, mut live) = (self.hub.clone(), self.live.clone());
+        let (durable, filters) = (durable.to_owned(), filters.to_vec());
+        let opened = async move {
+            if live.wait_for(|live| *live).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            match hub.consume(&durable, &filters).await {
+                Ok(events) => events,
+                Err(e) => stream::iter([Err(e)]).boxed(),
+            }
+        };
+        Ok(stream::once(opened).flatten().boxed())
+    }
+
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock()
+    }
+    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        self.hub.publish(event).await
+    }
+    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note_to(seat, note).await
+    }
+    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
+        self.hub.request(request, until).await
+    }
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        self.hub.pass(request, host).await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer(request, body).await
+    }
+    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
+        self.hub.answer_first(request, body).await
+    }
+    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        self.hub.fetch(id).await
+    }
+    async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
+        self.hub.read_at(place).await
+    }
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.hub.doc_get(name).await
+    }
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.hub.doc_create(name, value).await
+    }
+    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        self.hub.doc_update(name, value, revision).await
+    }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        self.hub.doc_delete(name, revision).await
+    }
+    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        self.hub.doc_watch(name).await
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+        self.hub.doc_watch_all(prefix).await
+    }
+    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.hub.doc_keys(prefix).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::hub::memory::MemoryHub;
+    use serde_json::json;
+
+    /// A wait that is given up does not keep the lock that it then gets.
+    #[tokio::test]
+    async fn the_lock_is_waited_for_and_not_kept_by_a_wait_that_is_given_up() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.lock");
+        let a = FileLock::try_lock(&p).unwrap().unwrap();
+        let mut given_up = Box::pin(lock(p.clone()));
+        assert!(futures::poll!(&mut given_up).is_pending());
+        drop(given_up);
+        let mut b = Box::pin(lock(p.clone()));
+        assert!(futures::poll!(&mut b).is_pending());
+        drop(a);
+        let _b = b.await.unwrap();
+        assert!(FileLock::try_lock(&p).unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_a_standby_returned_is_its_own_once_it_is_opened() {
+        let (memory, clock) = MemoryHub::scripted();
+        memory.rights(&crate::rights(false));
+        memory.unit("bridge", "bridge", true);
+        let (standby, open) = hub(Arc::new(memory.connect("builder")), Live::default());
+        let mut requests = standby.requests("builder").await.unwrap();
+        let bridge = memory.connect("bridge.host-a");
+        let until = clock.now() + chrono::Duration::hours(1);
+        let ask = json!({"id":"20261218-163500-4c2a19","step":null});
+        let ask = Draft::new("req.builder.log", ask);
+        let asked = tokio::spawn(async move { bridge.request(ask, until).await });
+        let is_log = |s: &hgl_ai_kit::hub::memory::Stored| s.subject == "req.builder.log";
+        memory.until(|h| h.stored().iter().any(is_log)).await;
+        assert!(futures::poll!(requests.next()).is_pending());
+
+        open.send_replace(true);
+        assert!(futures::poll!(requests.next()).is_pending());
+        clock.advance(chrono::Duration::seconds(2));
+        let given = requests.next().await.unwrap().unwrap();
+        assert_eq!(
+            (given.subject.as_str(), given.delivered),
+            ("req.builder.log", 2)
+        );
+        asked.abort();
+    }
+}

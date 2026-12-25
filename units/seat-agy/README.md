@@ -14,23 +14,29 @@ on both platforms. `usage` checks `models` before the structured `/usage` call.
 Only the CLI's own request to sign in makes that `not-signed-in`: any other failure has
 no code, and ends a run as `spawn-failed` (#3031).
 
-Optional settings are `program` (default `agy` on PATH), `host` (hostname),
+Optional settings are `program` (default `agy` on PATH; must be a bare command
+name or an absolute path, #2816), `host` (hostname),
 `max_line` (16 MiB), `usage_timeout` (2m), `cleanup_timeout` (5s, for the CLI’s
 killed process group to go), `drain_timeout` (2s, for output still open after the
-CLI’s exit), `home` (the user’s absolute home, default `$HOME`) and `logins` (the
+CLI’s exit), `keep_transcripts` (14d, see below), `home` (the user’s absolute home, default `$HOME`) and `logins` (the
 binding root, the home’s `.config/hgl-ai/seat-agy/logins`). The native login
 stays under the home’s `.gemini/antigravity-cli`. `~/`, Cargo’s path and the
 default `RUSTUP_HOME` follow the home (an inherited absolute `CARGO_HOME` or
-`RUSTUP_HOME` wins). `login`, `usage` and the version check run with it as
-`HOME`; a turn and its `models` preflight use the binding’s directory, and the
-turn’s version probe an empty one. Set `home` where a confined launch replaces
-`HOME` with a scratch directory, as macOS Seatbelt does (#2793), so `where` and a
-confined command agree on the login. Cap already restores the service `HOME` for
-`run` only. Write `home` as cap’s service `HOME` is spelled: the adaptor refuses
-`.`, `..` and repeated or trailing `/`, and cap compares login link targets byte
-for byte, so a symlinked alias grants no token read. The adaptor checks
-ownership, file type and write permissions. Even with a single file, the CLI
-version selects the legacy token before 1.6 and unified from 1.6 onward. Only the
+`RUSTUP_HOME` wins). `login`, `usage` and `where`’s version check run with it as
+`HOME`; a turn and its `models` preflight use the binding’s directory; `describe`
+and a turn’s version probe run with a disposable empty `HOME` (#2847). Set `home`
+where a confined launch replaces `HOME` with a scratch directory, as macOS
+Seatbelt does (#2793), so `where` and a confined command agree on the login. Cap
+already restores the service `HOME` for `run` only. Write `home` as cap’s service
+`HOME` is spelled: the adaptor refuses `/`, `.`, `..`, repeated or trailing `/`,
+and symlinked path components (#2846), because cap compares login link targets
+byte for byte and opens them without following symlinks, so a symlinked alias
+grants no token read. The adaptor checks
+ownership, file type and write permissions. It then takes the token file that the
+CLI itself reads. Before 1.6 that is `antigravity-oauth-token`. From 1.6 on it is
+`antigravity-oauth-token-unified` while `antigravity-oauth-token-unified-session` is
+beside it, and the plain name without that file, whatever else is there (seen with
+1.6.1 and 1.6.4). A sign-in may leave either layout. Only the
 #2458 migration link from the legacy name to the same directory’s checked unified
 file is allowed. A missing or blank active token leaves the binding signed out
 even if the other file still holds an old token. `where` then unlinks the
@@ -42,15 +48,25 @@ group (#2804). `health` shows the times in force. A bad `cleanup_timeout` or
 updates that file reads the host file again under a lock, so an older value never
 replaces a newer one. `where` copies it into the binding for a confined run.
 
-`where` prepares `<logins>/<account>/sessions/<binding>`. Keys with uppercase
-letters use `case-` plus the key’s lowercase SHA-256 digest so case-insensitive
-storage separates both homes and forgotten-session records. Only that directory
-becomes HOME for a turn, including its `models` preflight. It links the
-selected native token and its optional unified session file. Cap needs the
-checked file reads in #2730 before confined deployment. A denied read stops
+`where` prepares and returns `<logins>/<account>/sessions/<binding>` (use
+`where`’s answer rather than assembling the path). `<binding>` is the kit’s
+lowercase binding key (`<kind>.<role-or-name>.<repo>.<issue>.<number>`, or
+`control.<name>.<number>`); when the repository name contains uppercase letters,
+the key is lowercased with a `~<mask>` hex suffix encoding the uppercase
+positions so case-insensitive storage keeps session directories, locks
+(`sessions/.locks/<binding>`) and forgotten marks
+(`sessions/.forgotten/<binding>`) separate (#2765, #2769). Prior mixed-case
+session directories and forgotten marks written under the earlier
+`case-<sha256>` layout are not migrated automatically and are not read by the
+new key. Only that directory becomes HOME for a turn, including its `models`
+preflight. It links the
+selected native token, and with the unified one its session file. A confined turn
+reads them through cap, which grants the regular files that these links name
+(#2730). A denied read stops
 the turn. Under Seatbelt the turn validates the prepared links and reads
-only the pinned native token. The optional session file may be gone, large or
-unreadable (#2806). A regular file the CLI writes at a token or
+only the pinned native token. The session file may be large or unreadable
+(#2806). Without it the CLI would read the plain name, so a turn that finds it
+gone asks for `where`. A regular file the CLI writes at a token or
 session name in the binding, as a refresh does, is never a login: `where` and an
 unconfined turn unlink it and relink the native file, and a Seatbelt turn asks
 for `where` (#2794). A directory or other link there is refused. Each name is
@@ -63,11 +79,42 @@ account’s existing sessions after the native login is removed.
 Cargo’s executable path and the Rust toolchain stay available. Cargo state,
 Git configuration and GitHub CLI configuration follow the binding home.
 
+## The transcript of an ended task
+
+`forget` moves the conversations of the binding (`<id>.db`, earlier `<id>.pb`) to
+`<login>/sessions/.ended/<binding>.<end, UTC>/` and deletes the rest of the
+directory, the login names too (#4655). A person reads them there. No run
+continues them. Links, files with a second name and anything else there go. A
+second end in the same millisecond is `<binding>.again-2.<end, UTC>`.
+
+- `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or
+  longer (default `14d`), also after the native login is removed. The bridge
+  calls `usage` at its own interval. A new time holds for what is there already;
+  `0d` keeps nothing.
+- With a bad value the last good one stays in force, as for the two waits above,
+  and `health` shows both. If the last good values cannot be read or kept,
+  nothing is deleted, and `health` warns.
+- An earlier version refuses the key and deletes none of these: before a roll
+  back, take the key out of the host file and remove `sessions/.ended/`.
+
 ## Known limit: a checkout's MCP servers
 
 A run starts the MCP servers that its checkout names in `.agents/mcp_config.json` and
 `.agents/plugins/*/mcp_config.json`. The operator accepted this (hgl-ai#3661): the
 checkouts are our own repositories, and no account app is involved.
+
+## Known limit: a checkout's `AGENTS.md`
+
+A run loads `AGENTS.md`, `GEMINI.md` and `.agents/rules/*.md` from the checkout up to
+the repository root, so in a session where `roles` supplies the project's layer, the
+model also gets the checkout's `AGENTS.md` from the CLI (hgl-ai#5119). `seat-agy` pins
+no CLI version of its own (`containers/versions.toml` pins `1.5.20` for v2's
+`Containerfile.seats`); v3 tracks the host's 1.6 CLI (`1.6.1`, `1.6.4`; #5171, #5313).
+Checked on `agy` 1.6.4 (1.5.x was not checked): no CLI flag, `settings.json` key,
+environment variable or global `rules.json` entry turns this off, `agy inspect` does
+not exist in 1.6.4, and a custom `--agent` with `inheritCustomizations: false` or
+`inheritScopes: none` replaces the built-in coding agent's system prompt and drops its
+file-edit and shell tools.
 
 ## Source and proof
 
@@ -83,8 +130,10 @@ management and handover. The stand-in keeps one conversation in
 `.gemini/antigravity-cli/conversations/<id>.pb` under the binding. Export
 prefixes the file with its id and a newline. Full import restores the bytes.
 Replay takes only user and assistant text from the stand-in’s message list
-and refuses opaque data. Real CLI layout, refresh and transfer remain for
-#2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
+and refuses opaque data. The real CLI keeps
+`<id>.db`, a SQLite file, from 1.6 on (#5313): both are found, the database first.
+An export is refused while its log `<id>.db-wal` is not empty. Refresh and
+transfer remain for #2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
 
 One command at a time holds a binding: a turn to its end, `where`, `export`,
 `import` and `forget`. Another is refused at once (#2801). It locks

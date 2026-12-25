@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000507",
+    "kind": "req.builder.override",
+    "v": 3,
+    "time": "20261224T070000Z",
+    "sender": "operator",
+    "until": "20261224T070500Z",
+    "reply": "_INBOX.operator.507"
+  },
+  "body": {
+    "way": "resume",
+    "item": {
+      "host": "host-b"
+    },
+    "reason": "the host is the item's id"
+  }
+}

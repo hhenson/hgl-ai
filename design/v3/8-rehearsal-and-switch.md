@@ -1192,7 +1192,7 @@ pilot is live on v3 by then, so each step covers both stacks.
      and the repository's cap, in which the task's pull request counted under v2 already.
      The coordinator makes for it the rest of the check that it makes before it starts any
      task ([page 2](2-architecture.md#seats-and-workers), point 3): the limit of the
-     account and of the model has room, and every review that the tasks already started
+     account and of the model has room, and every review that the tasks with a place of N
      will ask for, and this task's own, can still be bound outside its writers. Where one
      fails, the coordinator refuses the step and names what stands in the way, and the
      task stays under its hold with no worker. Two things here are new, and the card gains

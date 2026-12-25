@@ -1,7 +1,7 @@
 //! Where each guarded ref last went, kept outside the repository. A backup put
 //! back in place has the same directory and so the same identity, but its refs
 //! are not where this receiver left them.
-use super::{MARK, Place, Update, hold, none, refs};
+use super::{MARK, Place, Update, hold, none, refs, report};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, os::fd::OwnedFd, path::PathBuf};
@@ -24,6 +24,8 @@ pub(super) struct Record {
     repo: u64,
     moves: BTreeMap<String, Move>,
     push: u32,
+    /// The file cannot be parsed and is still in place, so it refuses every push.
+    unread: bool,
     _one: File,
 }
 
@@ -75,7 +77,12 @@ impl Record {
         let _one = place.lock(&format!("{repo}.lock"))?;
         let file = Self::file(place, repo);
         let moves = match std::fs::read_to_string(&file) {
-            Ok(text) => serde_json::from_str(&text)?,
+            Ok(text) => serde_json::from_str(&text).with_context(|| {
+                format!(
+                    "the record of where main and the mark went is not readable. Nothing lands \
+                     until the operator has checked the repository and run `renew {repo}`"
+                )
+            })?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(err) => return Err(err.into()),
         };
@@ -84,8 +91,142 @@ impl Record {
             repo,
             moves,
             push: place.push,
+            unread: false,
             _one,
         })
+    }
+
+    /// As [`Self::open`], for `renew` alone. For a record that cannot be parsed an empty
+    /// one is given: it would lock `renew` too, which is the way past it. The file stays
+    /// in place until [`Self::forget`], so an interrupted `renew` lets no push pass.
+    pub fn open_to_renew(place: &Place, repo: u64) -> Result<Self> {
+        let _one = place.lock(&format!("{repo}.lock"))?;
+        let file = Self::file(place, repo);
+        let moves = match std::fs::read(&file) {
+            Ok(text) => serde_json::from_slice(&text).ok(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(BTreeMap::new()),
+            Err(err) => return Err(err.into()),
+        };
+        // It cannot say which push is open. A landing's holder still can.
+        if moves.is_none()
+            && let Some(push) = hold::any(place)?
+        {
+            anyhow::bail!(
+                "the record is not readable, and process {push} may be a push that was \
+                 accepted. Run this again once it has ended. If it is no push, remove \
+                 {push}.wait in the state directory"
+            );
+        }
+        Ok(Self {
+            file,
+            repo,
+            unread: moves.is_none(),
+            moves: moves.unwrap_or_default(),
+            push: place.push,
+            _one,
+        })
+    }
+
+    /// The record in one line, for the log.
+    pub fn line(&self) -> Result<String> {
+        Ok(serde_json::to_string(&self.moves)?)
+    }
+
+    /// What stalls, and the way past it. `now`: where each guarded ref is.
+    pub fn case(&self, now: &BTreeMap<String, String>, runs: Option<u32>) -> String {
+        let repo = self.repo;
+        if let Some(push) = runs {
+            return format!(
+                "Push {push} has passed its check and has not ended. Wait for it. If it hangs, end \
+                 process {push} and ask again."
+            );
+        }
+        let at = |name: &str| now.get(name).map(String::as_str).unwrap_or_default();
+        let next = |m: &Move| m.next.as_ref().map(|(next, _)| next.clone());
+        let stalls = |(name, m): &(&String, &Move)| {
+            let here = at(name);
+            match next(m) {
+                Some(next) => next != here,
+                None => m.last != here,
+            }
+        };
+        let stalled: Vec<_> = self.moves.iter().filter(stalls).collect();
+        if stalled.is_empty() {
+            return "Nothing is stalled: the next push goes on.".into();
+        }
+        let elsewhere = |(name, m): &&(&String, &Move)| m.last != at(name);
+        if let Some((name, m)) = stalled.iter().find(elsewhere) {
+            let left = next(m).unwrap_or_else(|| m.last.clone());
+            return format!(
+                "{name} is not where a push left it: a backup was put back, or someone moved it \
+                 outside the forge. If {left} is not in it, a landing is missing: recover that \
+                 first, or accept its loss. Then run `renew {repo}`."
+            );
+        }
+        // Each stalled one is where it was before a push whose end nobody recorded.
+        let moved = self
+            .moves
+            .iter()
+            .any(|(name, m)| next(m).is_some_and(|next| next == at(name) && next != m.last));
+        if moved {
+            return format!(
+                "The push was killed between its two refs: only one has moved. Decide whether it \
+                 counts. If it does, put each ref where it would have gone, in the repository:\n{}\
+                 If it does not, put each back where it was:\n{}\
+                 Do all of one list and none of the other. Then run `renew {repo}`.",
+                self.puts(now, |m| m.next.as_ref().map(|(next, _)| next)),
+                self.puts(now, |m| m.next.as_ref().map(|_| &m.last)),
+            );
+        }
+        format!(
+            "A push was killed, and no ref shows its move. If no backup was put back since, it \
+             never landed and nothing is missing. If one was, recover the landing first, or \
+             accept its loss. Then run `renew {repo}`."
+        )
+    }
+
+    /// A command for each ref that is not where `to` has it. Main and the mark never
+    /// share a commit, so each has its own. Git refuses one if the ref has moved since.
+    fn puts(
+        &self,
+        now: &BTreeMap<String, String>,
+        to: impl Fn(&Move) -> Option<&String>,
+    ) -> String {
+        const GIT: &str = "git -c core.hooksPath=/dev/null update-ref";
+        let mut text = String::new();
+        for (name, m) in &self.moves {
+            let here = now.get(name).map(String::as_str).unwrap_or_default();
+            let Some(to) = to(m).filter(|to| *to != here) else {
+                continue;
+            };
+            text += &match (to.as_str(), here) {
+                ("", here) => format!("  {GIT} -d {name} {here}\n"),
+                // Git's own word for a ref that must not be there.
+                (to, "") => format!("  {GIT} {name} {to} {}\n", "0".repeat(40)),
+                (to, here) => format!("  {GIT} {name} {to} {here}\n"),
+            };
+        }
+        text
+    }
+
+    /// A line for each guarded ref: where it is, was and would have gone.
+    pub fn places(&self, now: &BTreeMap<String, String>) -> String {
+        let shown = |oid: &str| if oid.is_empty() { "nothing" } else { oid }.to_owned();
+        let mut text = String::new();
+        for (name, m) in &self.moves {
+            let here = shown(now.get(name).map(String::as_str).unwrap_or_default());
+            text += &format!("{name}: now {here}, last {}", shown(&m.last));
+            if let Some((next, push)) = &m.next {
+                text += &format!(", and push {push} would put it at {}", shown(next));
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    /// The names of the refs that it follows.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.moves.keys()
     }
 
     fn save(&self) -> Result<()> {
@@ -120,15 +261,15 @@ impl Record {
         ensure!(
             next.is_none() || next == Some(now) || m.last != now,
             "the end of a push to {name} is not recorded. Try again. If this stays, that push \
-             was killed: nothing lands until the operator has checked the repository and run \
-             `renew {}` (units/forge/README.md, \"A push with no recorded end\")",
+             was killed: nothing lands until the operator has asked `state {0}`, done what it \
+             says and run `renew {0}` (units/forge/README.md, \"A push with no recorded end\")",
             self.repo
         );
         ensure!(
             next == Some(now) || m.last == now,
             "{name} is not where this receiver left it: the repository was restored, or \
-             changed outside the forge. Nothing lands until the operator has checked it \
-             and run `renew {}`",
+             changed outside the forge. Nothing lands until the operator has asked `state {0}`, \
+             done what it says and run `renew {0}`",
             self.repo
         );
         Ok(())
@@ -239,8 +380,22 @@ impl Record {
         Ok(None)
     }
 
-    /// The next moves start a new record.
-    pub fn forget(self) -> Result<()> {
+    /// The next moves start a new record. Only once the new identity is durable: the
+    /// old one's attempts pass without the record.
+    pub fn forget(self, place: &Place) -> Result<()> {
+        if self.unread {
+            std::fs::rename(&self.file, self.file.with_extension("refs.unread"))?;
+            report::note(
+                place,
+                &format!(
+                    "the record of repository {} was not readable: it is kept beside. A \
+                     fence or an owner's merge that was accepted and has not ended cannot be \
+                     seen without it, and can still move a ref: see that no push runs there",
+                    self.repo
+                ),
+            );
+            return Ok(());
+        }
         match std::fs::remove_file(&self.file) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
             _ => Ok(()),
@@ -509,5 +664,114 @@ mod tests {
             };
             assert_eq!(holds(u, &seen), own, "{u:?} {now} {lock:?}");
         }
+    }
+
+    /// Each state of the record gets its own next step (#4307).
+    #[test]
+    fn the_state_of_a_stalled_record_says_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place {
+            file: dir.path().join("receiver.toml"),
+            state: dir.path().into(),
+            push: 1,
+            nonce: Default::default(),
+        };
+        let [a, b, c] = ["a", "b", "c"].map(|x| x.repeat(40));
+        // Main and the mark, each with whether the push that was killed had it.
+        let case = |open: bool, main: &str, mark: &str| {
+            let mut r = Record::open(&place, 7).unwrap();
+            for name in [MAIN, MARK] {
+                let m = Move {
+                    last: a.clone(),
+                    next: open.then(|| (b.clone(), 5)),
+                    started: None,
+                };
+                r.moves.insert(name.into(), m);
+            }
+            let now = [(MAIN, main), (MARK, mark)];
+            let now = now.map(|(name, oid)| (name.to_owned(), oid.to_owned()));
+            r.case(&now.into(), None)
+        };
+        for (open, main, mark, says, renews) in [
+            (false, &a, &a, "Nothing is stalled", false),
+            (true, &b, &b, "Nothing is stalled", false),
+            (true, &a, &a, "no ref shows its move", true),
+            (true, &b, &a, "only one has moved", true),
+            (true, &c, &a, "refs/heads/main is not where", true),
+            (false, &a, &c, "refs/lander/mark is not where", true),
+        ] {
+            let said = case(open, main, mark);
+            assert!(said.contains(says), "{said}");
+            assert_eq!(said.contains("`renew 7`"), renews, "{said}");
+        }
+        // Main and the mark go to different commits, so each command names its own.
+        let [m, n] = ["d", "e"].map(|x| x.repeat(40));
+        let mut r = Record::open(&place, 7).unwrap();
+        for (name, last, next) in [(MAIN, &a, &b), (MARK, &m, &n)] {
+            let m = Move {
+                last: last.clone(),
+                next: Some((next.clone(), 5)),
+                started: None,
+            };
+            r.moves.insert(name.into(), m);
+        }
+        let git = "git -c core.hooksPath=/dev/null update-ref";
+        for (main, mark, counts, not) in [
+            (&b, &m, format!("{MARK} {n} {m}"), format!("{MAIN} {a} {b}")),
+            (&a, &n, format!("{MAIN} {b} {a}"), format!("{MARK} {m} {n}")),
+        ] {
+            let now = [(MAIN, main), (MARK, mark)];
+            let now = now.map(|(name, oid)| (name.to_owned(), oid.clone()));
+            let said = r.case(&now.into(), None);
+            let (yes, no) = said.split_once("If it does not").unwrap();
+            for (list, command) in [(yes, counts), (no, not)] {
+                assert!(list.contains(&format!("  {git} {command}\n")), "{said}");
+                assert_eq!(list.matches(git).count(), 1, "{said}");
+            }
+        }
+        // The first mark: there was none before.
+        r.moves.get_mut(MARK).unwrap().last.clear();
+        let now = [(MAIN.to_owned(), a.clone()), (MARK.to_owned(), n.clone())];
+        let said = r.case(&now.into(), None);
+        assert!(said.contains(&format!("{git} -d {MARK} {n}\n")), "{said}");
+        // It has the record's lock until then, and the next one waits for that.
+        drop(r);
+        let r = Record::open(&place, 7).unwrap();
+        assert!(r.case(&BTreeMap::new(), Some(5)).contains("process 5"));
+    }
+
+    #[test]
+    fn a_record_that_is_not_readable_locks_all_but_a_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place {
+            file: dir.path().join("receiver.toml"),
+            state: dir.path().into(),
+            push: 1,
+            nonce: Default::default(),
+        };
+        std::fs::write(dir.path().join("7.refs"), "{").unwrap();
+        let said = format!("{:#}", Record::open(&place, 7).err().unwrap());
+        assert!(said.contains("run `renew 7`"), "{said}");
+        // A landing may still be under way: this process stands for its push.
+        let own = std::process::id();
+        let wait = dir.path().join(format!("{own}.wait"));
+        std::fs::write(&wait, "2s").unwrap();
+        let said = format!("{:#}", Record::open_to_renew(&place, 7).err().unwrap());
+        assert!(said.contains(&format!("remove {own}.wait")), "{said}");
+        assert!(Record::open(&place, 7).is_err());
+        std::fs::remove_file(&wait).unwrap();
+        let r = Record::open_to_renew(&place, 7).unwrap();
+        assert!(r.moves.is_empty());
+        // Until it is forgotten the file refuses every push.
+        drop(r);
+        assert!(Record::open(&place, 7).is_err());
+        let r = Record::open_to_renew(&place, 7).unwrap();
+        // The lock that it was read under is still held.
+        let lock = File::open(dir.path().join("7.lock")).unwrap();
+        assert!(lock.try_lock().is_err());
+        r.forget(&place).unwrap();
+        assert!(Record::open(&place, 7).is_ok());
+        let kept = std::fs::read_to_string(dir.path().join("7.refs.unread"));
+        assert_eq!(kept.unwrap(), "{");
     }
 }

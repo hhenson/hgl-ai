@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "note.triage: the coordinator's, to the control seat whose role is `triage`: one pass over the open issues of one repository (hgl-ai#4061). env.about names `repo` and no issue, so it opens no topic at the seat, as note.distil: its turn runs in a session of its own, which is forgotten when the turn ends. A reader refuses a note whose env.about has no `repo` or has an `issue`. env.id is made from the id of what caused the pass (the tick, or the event that reached the count) and the repository, since one tick starts a pass for each: so a repeat is the same note, and two repositories never share one. It asks for the same work whatever the cause. v2 has no such kind.",
+  "type": "object",
+  "properties": {
+    "cause": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "What started the pass: the tick of the schedule that doc.rules `triage` names, or the count of new issues there. For a person: a reader does the pass for any. Open list: `daily`, `new-issues`; a reader takes any other as \"other\"."
+    },
+    "since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the pass before this one was started. Absent: there was none."
+    },
+    "opened": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "How many issues of the repository were opened since then and are still open. Absent: not counted."
+    }
+  },
+  "required": [
+    "cause"
+  ]
+}

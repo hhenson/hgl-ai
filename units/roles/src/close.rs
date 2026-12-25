@@ -7,6 +7,7 @@ use crate::{
     job::{check_handoff, id, matches, turn_id},
     prepared::{self, Answer, Bridge},
     redact::single_line,
+    way,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -26,15 +27,17 @@ pub struct Closing {
     unpaid: bool,
 }
 
-/// Whether the request carries a closing note. Such a request is this
-/// module's alone: a closing note never reaches a model's turn.
+/// Whether the request carries a closing note for a worker. Such a request is
+/// this module's alone: it never reaches a model's turn. A control seat's is
+/// [`crate::distil`]'s.
 pub fn is_closing(v: &Value) -> bool {
-    v["notes"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|i| closing_kind(&i["note"])))
+    v["seat"]["kind"] != "control"
+        && v["notes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|i| closing_kind(&i["note"])))
 }
 
-fn closing_kind(note: &Value) -> bool {
+pub(crate) fn closing_kind(note: &Value) -> bool {
     note["env"]["kind"]
         .as_str()
         .is_some_and(|k| CLOSING.contains(&k))
@@ -44,7 +47,7 @@ fn closing_kind(note: &Value) -> bool {
 /// name in `to`, or `to_parts` naming this worker by kind, role (with its
 /// stage), repository and issue. Parts that a reader does not know are
 /// ignored (V5); a name conflicts with a worker's parts.
-fn addressed(env: &Value, seat: &Value) -> bool {
+pub(crate) fn addressed(env: &Value, seat: &Value) -> bool {
     match (env.get("to"), env.get("to_parts")) {
         (Some(to), None) => text(to, r"^[a-z0-9][a-z0-9_-]{0,31}$"),
         (None, Some(p)) => {
@@ -413,10 +416,8 @@ pub async fn turn(
     // A closing note cannot erase an unpaid round end: the bridge runs the
     // owed round end alone first, and then this note again.
     if c.unpaid {
-        return c.failed(
-            "an owed round end must be paid before the place is removed",
-            None,
-        );
+        let why = "an owed round end must be paid before the place is removed";
+        return c.failed(&way::with(why, &way::renew(&key)), None);
     }
     // Never `--salvage`: work not on the forge keeps the place (#2609).
     // The place is the task's whole place, by its unsuffixed key.
@@ -444,7 +445,7 @@ pub async fn turn(
         .and_then(|(exit, v)| removal(&key, exit, &v))
     {
         Ok(()) => json!({"outcome":"clean","place_removed":true,"messages":c.distil()}),
-        Err(why) => c.failed(&why, None),
+        Err(why) => c.failed(&way::with(&why, &way::remove(&key)), None),
     }
 }
 

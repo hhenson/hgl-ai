@@ -2,17 +2,19 @@
 use super::*;
 use std::sync::Mutex;
 
-type Event = futures::future::BoxFuture<'static, ()>;
+pub(crate) type Event = futures::future::BoxFuture<'static, ()>;
 
-/// What this unit reads (a name and null) or has written (with its value).
-type Call = fn(&str, &Value) -> bool;
+/// What this unit reads (a name, or a prefix, and null) or has written (with its
+/// value).
+pub(crate) type Call = fn(&str, &Value) -> bool;
 
 pub(super) struct Altered {
     pub hub: Arc<dyn hgl_ai_kit::Hub>,
     // The first write of the waits document lands while its watch opens,
     // after the watch found no key and before it began.
     pub race: Mutex<Option<Event>>,
-    // This happens once, before the first such read or after such a write.
+    // This happens once, before the first such read, after such a list or write, or
+    // before such a prefix is held, so before its first look.
     pub during: Mutex<Option<(Call, Event)>>,
     // EVT places the stream no longer holds.
     pub expired: std::collections::BTreeSet<u64>,
@@ -21,9 +23,13 @@ pub(super) struct Altered {
     pub kept: Mutex<Option<Message>>,
     // Reads by place in hand now, and the most at once.
     pub reads: Arc<Mutex<(usize, usize)>>,
+    // The same for reads of a document.
+    pub gets: Arc<Mutex<(usize, usize)>>,
     // Told each time a reader of this document's watch has all there is and
     // waits for more.
     pub idle: Option<(&'static str, Arc<tokio::sync::Notify>)>,
+    // Each operation, with what it is of.
+    pub calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl Altered {
@@ -35,8 +41,14 @@ impl Altered {
             expired: Default::default(),
             kept: Mutex::new(None),
             reads: Default::default(),
+            gets: Default::default(),
             idle: None,
+            calls: Default::default(),
         }
+    }
+
+    fn call(&self, what: &str, of: &str) {
+        self.calls.lock().unwrap().push(format!("{what} {of}"));
     }
 
     async fn meet(&self, name: &str, value: &Value) {
@@ -55,8 +67,18 @@ impl Altered {
     }
 }
 
+/// Count a read, and let every one asked for beside it begin.
+async fn begin(reads: &Mutex<(usize, usize)>) {
+    {
+        let mut reads = reads.lock().unwrap();
+        reads.0 += 1;
+        reads.1 = reads.1.max(reads.0);
+    }
+    tokio::task::yield_now().await;
+}
+
 /// The same unit, with this event during its first such call.
-pub(super) fn during(ctx: &Ctx, call: Call, event: Event) -> Ctx {
+pub(crate) fn during(ctx: &Ctx, call: Call, event: Event) -> Ctx {
     let mut ctx = ctx.clone();
     ctx.hub = Arc::new(Altered {
         during: Mutex::new(Some((call, event))),
@@ -86,6 +108,65 @@ pub(crate) fn idling(ctx: &Ctx, name: &'static str) -> (Ctx, Arc<tokio::sync::No
     (ctx, idle)
 }
 
+/// The same unit, and each operation that it asks of the hub.
+pub(crate) fn counted(ctx: &Ctx) -> (Ctx, Arc<Mutex<Vec<String>>>) {
+    let altered = Altered::new(ctx);
+    let calls = altered.calls.clone();
+    let mut ctx = ctx.clone();
+    ctx.hub = Arc::new(altered);
+    (ctx, calls)
+}
+
+/// Do this. Gives how often the held set of each prefix was asked for meanwhile.
+pub(crate) async fn looks<T, const N: usize>(
+    p: &Player,
+    prefixes: [&str; N],
+    work: impl Future<Output = T>,
+) -> (T, [usize; N]) {
+    const MOST: usize = 100;
+    for prefix in prefixes {
+        p.hub.cut(&format!("newest:{prefix}"), MOST);
+    }
+    let done = work.await;
+    let own = p.connect("coordinator");
+    let mut looks = [0; N];
+    for (looks, prefix) in looks.iter_mut().zip(prefixes) {
+        // What the work left of them is used up, and then the cut comes.
+        let held = own.doc_hold(prefix).await.unwrap();
+        for left in 0..=MOST {
+            if held.newest().await.is_err() {
+                *looks = MOST - left;
+                break;
+            }
+        }
+    }
+    (done, looks)
+}
+
+/// Do this, with the event between the first look at the held set of the prefix and
+/// the second.
+pub(super) async fn after_a_look<T>(
+    p: &Player,
+    prefix: &str,
+    event: Event,
+    work: impl Future<Output = T>,
+) -> T {
+    let point = format!("newest:{prefix}");
+    let [first, second] = [p.hub.gate(&point), p.hub.gate(&point)];
+    let between = async {
+        first.reached().await;
+        first.open();
+        second.reached().await;
+        event.await;
+        second.open();
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        done = work => done,
+        () = between => unreachable!(),
+    }
+}
+
 /// The same unit once EVT has lost these places.
 pub(super) fn expire(ctx: &Ctx, places: impl IntoIterator<Item = u64>) -> Ctx {
     let mut ctx = ctx.clone();
@@ -111,6 +192,7 @@ impl hgl_ai_kit::Hub for Altered {
         &self,
         event: hgl_ai_kit::Draft,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.call("publish", &event.kind);
         self.hub.publish(event).await
     }
     async fn send_note(
@@ -118,6 +200,7 @@ impl hgl_ai_kit::Hub for Altered {
         seat: &str,
         note: hgl_ai_kit::Draft,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.call("send_note", seat);
         self.hub.send_note(seat, note).await
     }
     async fn send_note_to(
@@ -125,6 +208,7 @@ impl hgl_ai_kit::Hub for Altered {
         seat: &hgl_ai_kit::Seat,
         note: hgl_ai_kit::Draft,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.call("send_note_to", &note.kind);
         self.hub.send_note_to(seat, note).await
     }
     async fn request(
@@ -132,6 +216,7 @@ impl hgl_ai_kit::Hub for Altered {
         request: hgl_ai_kit::Draft,
         until: hgl_ai_kit::Time,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
+        self.call("request", &request.kind);
         let kept = self.kept.lock().unwrap().take();
         let sent = self.hub.request(request, until);
         let Some(reply) = kept else {
@@ -162,23 +247,30 @@ impl hgl_ai_kit::Hub for Altered {
         self.hub.consume(durable, filters).await
     }
     async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<Message>> {
+        self.call("fetch", id);
         let found = self.hub.fetch(id).await?;
         Ok(found.filter(|m| self.holds(&m.place)))
     }
     async fn read_at(&self, place: &hgl_ai_kit::Place) -> hgl_ai_kit::hub::Result<Option<Message>> {
+        self.call("read_at", &place.seq.to_string());
         if !self.holds(place) {
             return Ok(None);
         }
-        {
-            let mut reads = self.reads.lock().unwrap();
-            reads.0 += 1;
-            reads.1 = reads.1.max(reads.0);
-        }
-        // Let every read asked for beside this one begin.
-        tokio::task::yield_now().await;
+        begin(&self.reads).await;
         let read = self.hub.read_at(place).await;
         self.reads.lock().unwrap().0 -= 1;
         read
+    }
+    async fn events_tail(&self) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Place> {
+        self.hub.events_tail().await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
     async fn settled(
         &self,
@@ -189,14 +281,19 @@ impl hgl_ai_kit::Hub for Altered {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        self.call("doc_get", name);
         self.meet(name, &Value::Null).await;
-        self.hub.doc_get(name).await
+        begin(&self.gets).await;
+        let read = self.hub.doc_get(name).await;
+        self.gets.lock().unwrap().0 -= 1;
+        read
     }
     async fn doc_get_at(
         &self,
         name: &str,
         revision: hgl_ai_kit::Revision,
     ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        self.call("doc_get_at", name);
         self.hub.doc_get_at(name, revision).await
     }
     async fn doc_create(
@@ -204,6 +301,7 @@ impl hgl_ai_kit::Hub for Altered {
         name: &str,
         value: Value,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+        self.call("doc_create", name);
         self.hub.doc_create(name, value).await
     }
     async fn doc_update(
@@ -212,9 +310,18 @@ impl hgl_ai_kit::Hub for Altered {
         value: Value,
         revision: hgl_ai_kit::Revision,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+        self.call("doc_update", name);
         let saved = self.hub.doc_update(name, value.clone(), revision).await?;
         self.meet(name, &value).await;
         Ok(saved)
+    }
+    async fn doc_delete(
+        &self,
+        name: &str,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<()> {
+        self.call("doc_delete", name);
+        self.hub.doc_delete(name, revision).await
     }
     async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
         if let Some((_, idle)) = self.idle.as_ref().filter(|(n, _)| *n == name) {
@@ -245,7 +352,18 @@ impl hgl_ai_kit::Hub for Altered {
         }
         Ok(docs)
     }
+    async fn doc_watch_all(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        self.hub.doc_watch_all(prefix).await
+    }
+    async fn doc_hold(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Held> {
+        self.call("doc_hold", prefix);
+        self.meet(prefix, &Value::Null).await;
+        self.hub.doc_hold(prefix).await
+    }
     async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
-        self.hub.doc_keys(prefix).await
+        self.call("doc_keys", prefix);
+        let keys = self.hub.doc_keys(prefix).await?;
+        self.meet(prefix, &Value::Null).await;
+        Ok(keys)
     }
 }

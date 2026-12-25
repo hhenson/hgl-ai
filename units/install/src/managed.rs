@@ -1,6 +1,6 @@
 // Keep the directories checked at preflight open. Walk from the service home
 // without following links and reject a different directory on subsequent use.
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use hgl_ai_kit::hub::new_id;
 use rustix::{
     fs::{
@@ -130,10 +130,21 @@ impl Managed {
             Err(e) => return Err(e.into()),
         };
         let m = file.metadata()?;
-        ensure!(
-            m.is_file() && m.uid() == self.uid && m.mode() & 0o777 == 0o600 && m.nlink() == 1,
-            "unsafe managed file"
-        );
+        let mode = m.mode() & 0o777;
+        let wrong = if !m.is_file() {
+            Some("it is no plain file".to_owned())
+        } else if m.uid() != self.uid {
+            Some(format!("UID {} owns it, not {}", m.uid(), self.uid))
+        } else if mode != 0o600 {
+            Some(format!("its mode is {mode:04o}, not 0600"))
+        } else if m.nlink() != 1 {
+            Some("it has another hard link".into())
+        } else {
+            None
+        };
+        if let Some(wrong) = wrong {
+            bail!("unsafe managed file: {wrong}");
+        }
         let mut text = String::new();
         file.take(READ_LIMIT as u64 + 1).read_to_string(&mut text)?;
         ensure!(text.len() <= READ_LIMIT, "oversized managed file");

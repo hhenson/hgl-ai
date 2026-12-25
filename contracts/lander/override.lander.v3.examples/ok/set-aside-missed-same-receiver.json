@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "ov-20261224-006",
+    "kind": "req.lander.override",
+    "v": 3,
+    "time": "20261224T080000Z",
+    "sender": "operator",
+    "until": "20261224T080500Z",
+    "reply": "_INBOX.operator.ov-20261224-006"
+  },
+  "body": {
+    "way": "set-aside",
+    "item": {
+      "repo": "hgl-ai",
+      "pr": 2376,
+      "head": "2e1f00112233445566778899aabbccddeeff0011",
+      "at": 1,
+      "id": "land-2376-4",
+      "attempt": "01JFX432200000000000000001",
+      "was": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+      "receiver": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+      "outcome": "missed"
+    },
+    "reason": "the backup has no mark of the attempt"
+  }
+}

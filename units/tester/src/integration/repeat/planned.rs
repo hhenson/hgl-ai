@@ -1,4 +1,5 @@
 //! A gate or Ready build of a whole repository says which of its tests run.
+use super::stated::another;
 use super::*;
 
 const BUILT: &str = "evt.builder.built.v2";
@@ -226,4 +227,99 @@ async fn a_restart_and_a_retry_follow_the_same_plan() {
         w.shutdown().await;
         server.abort();
     }
+}
+
+/// hgl-ai#3685: the steps follow the read that comes with the artifacts, not the run's first.
+#[tokio::test]
+async fn a_record_that_changes_after_the_first_read_is_not_run() {
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 3] = [
+        ("build leaves out other steps", |doc| {
+            doc["test_plan"][1] = json!({"name":"docs","trigger_skip":"main-only"});
+        }),
+        ("names no compared commit", |doc| {
+            doc.as_object_mut().unwrap().remove("compared").unwrap();
+        }),
+        ("build is of another tree", |doc| {
+            doc.as_object_mut().unwrap().remove("tree").unwrap();
+        }),
+    ];
+    for (why, change) in changes {
+        let e = Examples::new();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut built, server) = repository(&p, &by_path()).await;
+        built["body"]["tree"] = "d".repeat(40).into();
+        record(&p, &built, |_| {}).await;
+        let (w, mut service) = start(&p, &e, dir.path()).await;
+        let first = hold_run(&p, &built);
+        deliver(&mut p, &mut service, BUILT, &built).await;
+        // The held read has the record as it was.
+        first.reached().await;
+        record(&p, &built, change).await;
+        first.open();
+        w.drained().await;
+        assert!(events(&p, "evt.tester.verdict").is_empty(), "{why}");
+        let ended = events(&p, "evt.tester.not_run");
+        assert_eq!(ended.len(), 1, "{why}");
+        let reason = ended[0].body["reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{reason}");
+        // The first read was in order, so the run had started.
+        assert_eq!(events(&p, "evt.tester.run")[0].body["event"], "started");
+        assert!(events(&p, "req.builder.artifact").is_empty(), "{why}");
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+    }
+}
+
+/// Two gates state the same work, and the plan of the second one runs a step more.
+#[tokio::test]
+async fn a_result_is_reused_only_for_the_same_plan() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = repository(&p, &by_path()).await;
+    let more = json!([
+        {"name":"unit"},
+        {"name":"docs"},
+        {"name":"night","trigger_skip":"trigger-mismatch"},
+    ]);
+    let mut turned = by_path();
+    turned.as_array_mut().unwrap().reverse();
+    let from = &built["body"]["id"];
+    let mut builds = vec![built.clone()];
+    for (id, plan) in [
+        ("20261219-090501-ab12cd", &more),
+        ("20261219-090502-ab12cd", &turned),
+    ] {
+        let other = another(&p, &built, id, |b| {
+            b["reused"] = json!({"from":from,"host":"host-a","how":"pass"});
+            b["test_plan"] = plan.clone();
+        });
+        builds.push(other.await);
+    }
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    for build in &builds {
+        deliver(&mut p, &mut service, BUILT, build).await;
+        w.drained().await;
+    }
+    let verdicts = events(&p, "evt.tester.verdict");
+    assert_eq!(verdicts.len(), 3, "{:?}", events(&p, "evt.tester.not_run"));
+    assert_eq!(verdicts[0].body["word"], "pass");
+    // The step that the first one left out has no program, so it ran here and failed.
+    let second = &verdicts[1].body;
+    assert_eq!(second["word"], "fail", "{second}");
+    assert_eq!(rows(second), more);
+    assert!(second["reused"].is_null());
+    assert_eq!(second["full"], true);
+    // The order of the rows says nothing.
+    assert_eq!(verdicts[2].body["reused"]["from"], verdicts[0].body["id"]);
+    assert_eq!(verdicts[2].body["full"], false);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
 }

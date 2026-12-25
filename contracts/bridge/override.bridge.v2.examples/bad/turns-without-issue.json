@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "req-0036-7c1e",
+    "kind": "req.bridge.override",
+    "v": 2,
+    "time": "20261218T163400Z",
+    "sender": "operator",
+    "until": "20261218T163900Z",
+    "reply": "_INBOX.operator.7c1e"
+  },
+  "body": {
+    "way": "turns",
+    "item": {
+      "repo": "demo"
+    },
+    "reason": "the lander's chain breaks at a lost turn",
+    "thread": "q-0123abcd"
+  }
+}

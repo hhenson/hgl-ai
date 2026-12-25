@@ -10,16 +10,18 @@ pub(crate) struct MissingStart {
     seq: Option<u64>,
 }
 
-async fn retained(bus: &Bus, kind: &str, v: u32, id: &str) -> Result<Option<Value>> {
+async fn retained(bus: &Bus, kind: &str, versions: &[u32], id: &str) -> Result<Option<Value>> {
     let Some(event) = bus.hub.fetch(id).await? else {
         return Ok(None);
     };
     let sender = event.env.sender.strip_prefix("bridge.");
     ensure!(
-        event.env.kind == kind && event.env.v == v && sender.is_some_and(kit::hub::is_host),
+        event.env.kind == kind
+            && versions.contains(&event.env.v)
+            && sender.is_some_and(kit::hub::is_host),
         "foreign recovery event"
     );
-    bus.check(&format!("{kind}.v{v}"), &event.body)?;
+    bus.check(&format!("{kind}.v{}", event.env.v), &event.body)?;
     Ok(Some(event.body))
 }
 
@@ -36,6 +38,26 @@ fn merge(target: &mut Value, source: &Value, field: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check the notice that a turn without a start keeps, before anything is written:
+/// [`MissingStart::read`] would refuse a wrong one at each try.
+pub(super) fn noticed(bus: &Bus, value: &Value) -> Result<()> {
+    let turn = &value["turn"];
+    let Some(body) = turn.get("notice") else {
+        return Ok(());
+    };
+    let (seat, note) = (&value["seat"], &turn["notes"][0]);
+    ensure!(
+        body["state"] == "taken" && body["note"] == *note && body["seat"] == *seat,
+        "foreign notice"
+    );
+    let mut ended = json!({"seat":seat,"note":note,"state":"ended","end":"turn","turn":turn["id"]});
+    merge(&mut ended, turn, "task")?;
+    for field in ["kind", "sender", "task"] {
+        merge(&mut ended, body, field)?;
+    }
+    bus.check("evt.bridge.note.v1", &ended)
+}
+
 impl MissingStart {
     pub async fn read(bus: &Bus, value: &Value, admission: &Value) -> Result<Self> {
         let turn = &value["turn"];
@@ -43,8 +65,8 @@ impl MissingStart {
         let id = turn["id"].as_str().context("missing turn id")?;
         let note = turn["notes"][0].as_str().context("missing note")?;
         let msg = bus.hub.fetch(note).await?;
-        let start = retained(bus, "evt.bridge.turn", 2, id).await?;
-        let published = retained(bus, "evt.bridge.note", 1, &notice_id(id)).await?;
+        let start = retained(bus, "evt.bridge.turn", &[2, 3], id).await?;
+        let published = retained(bus, "evt.bridge.note", &[1], &notice_id(id)).await?;
         let mut ended = json!({"seat":seat,"note":note,"state":"ended","end":"turn","turn":id});
         merge(&mut ended, turn, "task")?;
         if let Some(start) = &start {
@@ -63,7 +85,7 @@ impl MissingStart {
         }
         let taken = if msg.is_none() && turn.get("notice").is_none() {
             let name = seat["name"].as_str().context("missing control seat")?;
-            retained(bus, "evt.bridge.note", 1, &taken_id(name, note)).await?
+            retained(bus, "evt.bridge.note", &[1], &taken_id(name, note)).await?
         } else {
             None
         };
@@ -166,7 +188,7 @@ impl MissingStart {
                 .publish(Draft::new("evt.bridge.note", self.ended.clone()).id(&key))
                 .await?;
             if receipt.duplicate {
-                let winner = retained(bus, "evt.bridge.note", 1, &key)
+                let winner = retained(bus, "evt.bridge.note", &[1], &key)
                     .await?
                     .context("missing duplicate notice")?;
                 self.accept_notice(&winner)?;
@@ -194,16 +216,16 @@ impl MissingStart {
             body["family"] = Value::Null;
             body
         };
-        bus.check("evt.bridge.turn.v2", &start)?;
+        bus.check("evt.bridge.turn.v3", &start)?;
         let receipt = bus
             .hub
-            .publish(Draft::new("evt.bridge.turn", start.clone()).v(2).id(id))
+            .publish(Draft::new("evt.bridge.turn", start.clone()).v(3).id(id))
             .await?;
         if !receipt.duplicate {
             return Ok(start);
         }
         // A delayed publish from the old holder won. Use its binding for the end.
-        let winner = retained(bus, "evt.bridge.turn", 2, id)
+        let winner = retained(bus, "evt.bridge.turn", &[2, 3], id)
             .await?
             .context("missing duplicate start")?;
         if self.msg.is_none() {

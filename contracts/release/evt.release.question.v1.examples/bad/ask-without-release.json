@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "01JFX434400000000000000005",
+    "kind": "evt.release.question",
+    "v": 1,
+    "time": "20261224T070000Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph",
+      "ask": "q-0123abcd"
+    }
+  },
+  "body": {
+    "type": "ask",
+    "title": "Release hgraph 0.9.42",
+    "priority": "p2",
+    "question": "Release hgraph 0.9.42 at 89abcdef?",
+    "options": [
+      {
+        "label": "yes",
+        "line": "Release 0.9.42"
+      },
+      {
+        "label": "not_now",
+        "line": "Not now"
+      }
+    ]
+  }
+}

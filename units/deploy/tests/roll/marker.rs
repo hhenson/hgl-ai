@@ -181,6 +181,28 @@ async fn an_agent_that_never_ends_for_the_new_one_rolls_back() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_wait_for_an_agent_to_end_is_a_setting_of_a_running_agent() {
+    let (f, running, p, local) = own().await;
+    f.apply(&p, &local).await.unwrap();
+    limits::write_limits(&f, "own_end_seconds = 500");
+    let clock = &f.memory.as_ref().unwrap().1;
+    // Past `health_seconds`, and within the setting: the roll waits.
+    clock.advance(chrono::Duration::seconds(400));
+    f.apply(&p, &local).await.unwrap();
+    assert_ne!(unit(&f).await["installed"], OLD);
+    assert!(!local.calls.lock().unwrap().contains(&"rollback"));
+    assert_eq!(f.report().await["limits"]["own_end_seconds"], 500);
+    clock.advance(chrono::Duration::seconds(100));
+    let ((), pin) = tokio::join!(
+        async { f.apply(&p, &local).await.unwrap() },
+        f.answer("rules", "req.rules.set", json!({"changed":1}))
+    );
+    assert_eq!(pin.body["value"]["reason"], "the new agent did not start");
+    assert!(local.calls.lock().unwrap().contains(&"rollback"));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_broken_roll_keeps_its_way_back_until_the_order_is_ended() {
     let (f, mut running, p, mut local) = own().await;
     let flight = p.flight.as_ref().unwrap().id().to_owned();
@@ -275,6 +297,37 @@ async fn a_refusal_stays_one_while_the_marker_cannot_go() {
     assert_eq!(ended["interrupted"], Value::Null);
     assert_eq!(*local.calls.lock().unwrap(), ["check"]);
     running.stop().await.unwrap();
+}
+
+/// The marker is gone and the report does not say yet that the order is over. The next
+/// agent ends it as refused, and not as one that was cut off and can be given again.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_stays_one_if_the_agent_is_killed_at_the_removal() {
+    use futures::FutureExt;
+    for there in [false, true] {
+        let (f, running, p, mut local) = own().await;
+        if there {
+            std::fs::write(path(&f), STAMP).unwrap();
+        }
+        (local.refuse, local.killed) = (true, true);
+        let cut = std::panic::AssertUnwindSafe(f.apply(&p, &local));
+        assert!(cut.catch_unwind().await.is_err(), "not killed");
+        assert!(noted(&f).is_none());
+        let id = p.flight.as_ref().unwrap().id();
+        assert_ne!(unit(&f).await["completed"], json!(id));
+
+        (local.refuse, local.killed) = (false, false);
+        f.apply(&p, &local).await.unwrap();
+        let ended = unit(&f).await;
+        assert_eq!(
+            (&ended["state"], &ended["installed"], &ended["completed"]),
+            (&json!("idle"), &json!(OLD), &json!(id))
+        );
+        assert_eq!(ended["reason"], "check refused");
+        assert_eq!(ended["interrupted"], Value::Null);
+        assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+        running.stop().await.unwrap();
+    }
 }
 
 /// The answer to `override end` goes out with the end of the order, also where the disk

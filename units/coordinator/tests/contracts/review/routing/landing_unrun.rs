@@ -44,7 +44,10 @@ async fn woken(p: &Player, ctx: &Ctx, n: usize) {
         found.retain(|m| m.body["rule"] == "land-again");
         found
     };
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     p.hub.until(|_| all().len() >= n).await;
     watch.abort();
     give(ctx, all().last().unwrap()).await;
@@ -190,6 +193,57 @@ async fn a_gate_whose_request_the_builder_refused_is_asked_again_the_same_way() 
 }
 
 #[tokio::test]
+async fn the_tries_of_the_rules_count_and_a_change_needs_no_restart() {
+    let file = HostFile::new("not-run-tries-rules");
+    file.set("not_run_tries = 1");
+    let (mut p, unit, ctx, _a) = queued(|r| {
+        carries(r);
+        r["stall_limits"]["not_run_tries"] = json!(3);
+    })
+    .await;
+    let d = file.start(lands());
+    let done = async |m: &Message| assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+    let ends = async |seq| {
+        let no = re(&p, no_gate(seq));
+        queue(&p, None).await;
+        done(&no).await;
+    };
+    let shows = async |tries: &str| {
+        let shown = health(&ctx, &d).await.1;
+        assert!(shown.contains(tries), "{shown}");
+    };
+    ends(42).await;
+    assert!(waits(&p).pop().unwrap().ends_with("try 1 of 3"));
+    shows(" 3 tries").await;
+    p.clock.advance(seconds(60));
+    done(&changed(43)).await;
+    assert_eq!((asked(&p).len(), told(&p).len()), (2, 0));
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["stall_limits"]["not_run_tries"] = json!(2);
+    })
+    .await;
+    shows(" 2 tries").await;
+    ends(44).await;
+    assert!(waits(&p).pop().unwrap().ends_with("try 2 of 2"));
+    p.clock.advance(seconds(120));
+    done(&changed(45)).await;
+    assert_eq!((asked(&p).len(), told(&p).len()), (3, 0));
+    ends(46).await;
+    let said = told(&p);
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("again 2 times"), "{}", said[0]);
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let stall = r["stall_limits"].as_object_mut().unwrap();
+        stall.remove("not_run_tries");
+    })
+    .await;
+    shows(" 1 tries").await;
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
 async fn a_cut_at_each_write_of_a_wait_and_its_end_gives_one_ask() {
     let mut cuts = 0;
     for point in [
@@ -236,15 +290,17 @@ fn wants(id: &str, pr: u64, head: &str) -> Message {
     });
     Message::decode(&serde_json::to_vec(&e).unwrap(), Place::new("REQ", 1)).unwrap()
 }
-async fn take(ctx: &Ctx, m: &Message) -> Result<(), String> {
+async fn aside(ctx: &Ctx, m: &Message) -> Result<Vec<String>, String> {
     let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
     match lands().way(ctx, m, &ov).await {
-        WayOutcome::Done(done) => {
-            assert!(done.set_aside.is_empty());
-            Ok(())
-        }
+        WayOutcome::Done(done) => Ok(done.set_aside),
         WayOutcome::Refused(why) => Err(why),
     }
+}
+async fn take(ctx: &Ctx, m: &Message) -> Result<(), String> {
+    let aside = aside(ctx, m).await?;
+    assert!(aside.is_empty(), "{aside:?}");
+    Ok(())
 }
 
 #[tokio::test]
@@ -276,6 +332,36 @@ async fn the_operator_asks_for_the_landing_again_without_a_new_review() {
     // Its tries are counted anew.
     ends(&p, &ctx, 60).await;
     assert!(waits(&p).pop().unwrap().ends_with("try 1 of 3"));
+    keeps_contracts(&mut p, &unit);
+}
+
+/// An open question holds back each try but the operator's own (#4503).
+#[tokio::test]
+async fn a_step_lands_a_change_that_a_question_to_the_owner_holds() {
+    use crate::question::{answer, ask};
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    ends(&p, &ctx, 42).await;
+    ask(&p, "q-0123abcd", Some("demo#12")).await;
+    p.clock.advance(seconds(60));
+    give(&ctx, &changed(43)).await;
+    assert_eq!(asked(&p).len(), 1);
+
+    let named = aside(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap();
+    assert!(named[0].contains("q-0123abcd"), "{named:?}");
+    assert_eq!((asked(&p).len(), asks(&p).len()), (2, 1));
+    // It was that one step. The next try waits for the answer again.
+    queue(&p, asked(&p).last()).await;
+    ends(&p, &ctx, 44).await;
+    p.clock.advance(seconds(60));
+    give(&ctx, &changed(45)).await;
+    assert_eq!(asked(&p).len(), 2);
+    answer(&p, "q-0123abcd", "answered").await;
+    // The wait of a gate that was not run begins once nothing holds it.
+    give(&ctx, &changed(46)).await;
+    assert_eq!(asked(&p).len(), 2);
+    p.clock.advance(seconds(60));
+    give(&ctx, &changed(47)).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (3, 1));
     keeps_contracts(&mut p, &unit);
 }
 

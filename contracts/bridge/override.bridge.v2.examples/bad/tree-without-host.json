@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "req-0041-7c1e",
+    "kind": "req.bridge.override",
+    "v": 2,
+    "time": "20261218T163400Z",
+    "sender": "operator",
+    "until": "20261218T163900Z",
+    "reply": "_INBOX.operator.7c1e"
+  },
+  "body": {
+    "way": "tree-remove",
+    "item": {
+      "id": "host-a=demo=12"
+    },
+    "reason": "stale"
+  }
+}

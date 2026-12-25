@@ -14,17 +14,20 @@ use hgl_ai_kit::{
     Changed, Check, Ctx, Handled, Hub, HubError, Message, Override, Reply, Running, Service, Unit,
     WayOutcome, clock::utc_stamp, hub,
 };
-use serde_json::{Value, json, to_value};
+use serde_json::{Value, json};
 
 use crate::{
+    ask::{LANDED, NOT_LANDED, ROLLED, ROLLED_BACK},
     event::{Body, Event, Sender},
-    find, import,
+    find,
+    gate::{self, Work},
+    import,
     index::{Index, Noted},
     model::OPERATOR,
     schema,
     settings::Live,
-    store::{self, ANSWER, Error, Outcome, SAID, Taken},
-    way::CLOSE,
+    store::{self, ANSWER, Error, Outcome, RELEASE_QUESTION, SAID, Taken},
+    way::{CLOSE, close},
 };
 
 const QUESTION: &str = "evt.roles.question";
@@ -32,7 +35,21 @@ const QUESTION: &str = "evt.roles.question";
 const NOTE: &str = "evt.bridge.note";
 /// A change of the rules, which can name the thread that it comes from.
 const RULES_CHANGED: &str = "evt.rules.changed";
-const READ: [&str; 5] = [QUESTION, ANSWER, SAID, NOTE, RULES_CHANGED];
+/// What the deputy wants done.
+const PROPOSED: &str = "evt.roles.proposed";
+const READ: [&str; 11] = [
+    QUESTION,
+    RELEASE_QUESTION,
+    ANSWER,
+    SAID,
+    NOTE,
+    RULES_CHANGED,
+    PROPOSED,
+    LANDED,
+    NOT_LANDED,
+    ROLLED,
+    ROLLED_BACK,
+];
 const INPUT: &str = "req.owner.answer";
 const FIND: &str = "req.owner.find";
 const IMPORT: &str = "req.owner.import";
@@ -42,8 +59,11 @@ struct Owner {
     /// An input may be between its steps: [`store::resume`] before anything else.
     unfinished: AtomicBool,
     index: Arc<Index>,
-    /// It ends with the service.
+    work: Arc<Work>,
+    /// They end with the service.
     _days: Following,
+    _acts: Following,
+    _cards: Following,
 }
 
 /// The reply to what is recorded.
@@ -59,7 +79,20 @@ fn done(taken: Taken) -> Reply {
     }
 }
 
-/// The task that follows the lines of the day.
+/// The unit cannot get past the message `id`. The kit's check gives the text, and does not name
+/// the command.
+fn stuck(id: &str, e: &HubError) -> Handled {
+    Handled::Stuck(match e {
+        HubError::Unreachable { .. } => e.to_string(),
+        _ => format!(
+            "{e}. Where that cannot be mended, `hgl-ai thread override skip {id} --reason TEXT` \
+             sets the message aside"
+        ),
+    })
+}
+
+/// A task beside the service: the one that follows the lines of the day, the one that
+/// sends the acts, and the one that counts their cards.
 struct Following(tokio::task::JoinHandle<()>);
 
 impl Drop for Following {
@@ -71,9 +104,11 @@ impl Drop for Following {
 pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
     let index = Arc::new(Index::new(hub.clock().now()));
     let ready = async {
-        store::resume(hub.as_ref(), &live.refresh().limits()).await?;
+        let limits = live.refresh().limits();
+        store::resume(hub.as_ref(), &limits, live.console().as_deref()).await?;
         store::find_projects(hub.as_ref()).await?;
-        index.load(hub.as_ref()).await
+        index.load(hub.as_ref()).await?;
+        index.acts.load(hub.as_ref()).await
     };
     match ready.await {
         Ok(()) => {}
@@ -88,11 +123,23 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
         let (hub, live, index) = (hub.clone(), live.clone(), index.clone());
         tokio::spawn(async move { index.follow_days(hub.as_ref(), &live).await })
     };
+    let work = Arc::new(Work::default());
+    let acts = {
+        let (hub, live, index, work) = (hub.clone(), live.clone(), index.clone(), work.clone());
+        tokio::spawn(async move { work.run(hub.as_ref(), &live, &index).await })
+    };
+    let cards = {
+        let (hub, live, index) = (hub.clone(), live.clone(), index.clone());
+        tokio::spawn(async move { index.acts.run(hub.as_ref(), &live).await })
+    };
     let unit = Owner {
         live,
         unfinished: AtomicBool::new(false),
         index,
+        work,
         _days: Following(days),
+        _acts: Following(acts),
+        _cards: Following(cards),
     };
     // Its own events too: each is sent to its seat as a note, and tried again until it is.
     Service::new("owner", env!("CARGO_PKG_VERSION"), hub)
@@ -112,7 +159,11 @@ impl Owner {
 
     async fn resume(&self, hub: &dyn Hub) -> store::Result<()> {
         if self.unfinished.load(Ordering::Relaxed) {
-            store::resume(hub, &self.live.refresh().limits()).await?;
+            let limits = self.live.refresh().limits();
+            let done = store::resume(hub, &limits, self.live.console().as_deref()).await;
+            // A tap among them has put its act on its way, also where a later input failed.
+            self.work.wake();
+            done?;
             self.unfinished.store(false, Ordering::Relaxed);
         }
         Ok(())
@@ -170,7 +221,11 @@ impl Unit for Owner {
             (Ok(()), Ok(names)) => Check::warn(
                 "inputs",
                 format!("{} not finished: {}", names.len(), names.join(", ")),
-                "restart the owner unit, which goes on with them",
+                format!(
+                    "restart the owner unit, which goes on with them. Where one stays, say it \
+                     again, or end its thread: {}",
+                    close("THREAD")
+                ),
             ),
             (Err(e), _) | (_, Err(e)) => Check::warn(
                 "inputs",
@@ -179,14 +234,30 @@ impl Unit for Owner {
             ),
         };
         let seat = match store::conversation_seat(hub, None).await {
-            Ok(seat) => Check::ok(
+            Ok((seat, _)) => Check::ok(
                 "controller",
                 format!("a conversation goes to {}", seat.written()),
             ),
-            Err(e) => Check::warn("controller", e.to_string(), "see hgl-ai rules show"),
+            Err(e) => Check::warn(
+                "controller",
+                e.to_string(),
+                "see hgl-ai rules show; the owner or the operator corrects them with \
+                 `hgl-ai rules set seat JSON --reason TEXT`",
+            ),
         };
-        let [search, texts] = self.index.checks(self.live.refresh().slow());
-        vec![self.live.check(), inputs, seat, search, texts]
+        // What was mended since is not told of any more.
+        let read = self.index.catch_up(hub).await;
+        let [search, mut texts] = self.index.checks(self.live.refresh().slow());
+        if let Err(e) = read {
+            texts = Check::warn(
+                "texts",
+                format!("a changed thread cannot be read: {e}"),
+                "ask for health again once the hub answers",
+            );
+        }
+        let acts = self.work.check(hub).await;
+        let cards = self.index.acts.check();
+        vec![self.live.check(), inputs, seat, acts, cards, search, texts]
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
@@ -203,15 +274,35 @@ impl Unit for Owner {
         }
         let limits = self.live.refresh().limits();
         let done = match kind {
-            QUESTION => store::question(hub, msg, &limits).await,
+            QUESTION | RELEASE_QUESTION => store::question(hub, msg, &limits).await,
             NOTE => store::ended(hub, msg).await,
             RULES_CHANGED => store::rules_changed(hub, msg, &limits).await,
-            _ => store::deliver(hub, msg, &limits).await,
+            LANDED | NOT_LANDED | ROLLED | ROLLED_BACK => {
+                let done = gate::came(hub, msg, &limits).await;
+                // One that has its end now is no longer late.
+                self.work.wake();
+                done
+            }
+            PROPOSED => {
+                let (console, forge) = (self.live.console(), self.live.forge());
+                let (console, forge) = (console.as_deref(), forge.as_deref());
+                let done = gate::proposed(hub, msg, &limits, console, forge).await;
+                self.work.wake();
+                done
+            }
+            _ => store::deliver(hub, msg, &limits, self.live.forge().as_deref()).await,
+        };
+        let done = match done {
+            // It can take back what a card did.
+            Ok(()) if [RULES_CHANGED, ROLLED, ROLLED_BACK].contains(&kind) => {
+                self.index.acts.heard(hub, msg).await
+            }
+            done => done,
         };
         match done {
             Ok(()) => Handled::Done,
             Err(Error::Refused(why)) => Handled::Refused(why.0),
-            Err(Error::Hub(e)) => Handled::Stuck(e.to_string()),
+            Err(Error::Hub(e)) => stuck(&msg.env.id, &e),
         }
     }
 
@@ -220,8 +311,13 @@ impl Unit for Owner {
         if ![INPUT, FIND, IMPORT].contains(&kind) {
             return Reply::refused(format!("{kind} is not a request of this unit"));
         }
-        if msg.env.v != 1 || !schema::accepts(&format!("{kind}.v1"), &msg.body) {
-            return Reply::refused(format!("not {kind}.v1"));
+        // v2 of the owner's words has the page's session. v1 stays while a face sends it.
+        let v = match msg.env.v {
+            2 if kind == INPUT => 2,
+            _ => 1,
+        };
+        if msg.env.v != v || !schema::accepts(&format!("{kind}.v{v}"), &msg.body) {
+            return Reply::refused(format!("not {kind}.v{v}"));
         }
         let hub = &self.noted(ctx);
         if kind == FIND {
@@ -234,7 +330,10 @@ impl Unit for Owner {
         if let Err(e) = self.resume(hub).await {
             return Reply::refused(format!("the hub does not answer, {again}: {e}"));
         }
-        match store::take(hub, msg, &self.live.refresh().limits()).await {
+        let limits = self.live.refresh().limits();
+        let taken = store::take(hub, msg, &limits, self.live.console().as_deref()).await;
+        self.work.wake();
+        match taken {
             Ok(Outcome::Taken(taken)) => done(taken),
             Ok(Outcome::Unfinished(e)) => {
                 tracing::warn!(request = msg.env.id, "an input is not finished: {e}");
@@ -250,10 +349,13 @@ impl Unit for Owner {
         }
     }
 
-    /// `close THREAD`: closed with no answer. It states no word of the owner.
-    async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
+    /// `close THREAD`: closed with no answer, and each act of it that is on its way ended. It
+    /// states no word of the owner. While the hub is away it is `None`: the kit asks again under
+    /// the same request, which goes on with what it began, and its one record says how it ended.
+    async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         if ov.way != CLOSE {
-            return WayOutcome::Refused(format!("{} is not a way of this unit", ov.way));
+            let why = format!("{} is not a way of this unit", ov.way);
+            return Some(WayOutcome::Refused(why));
         }
         let ev = Event {
             thread: ov.item.id.clone().unwrap_or_default(),
@@ -263,17 +365,35 @@ impl Unit for Owner {
             seq: None,
             body: Body::Closed {
                 reason: ov.reason.clone(),
+                mended: false,
             },
         };
         let limits = self.live.refresh().limits();
-        match store::record(&self.noted(ctx), &ev, &limits).await {
-            Ok(r) => WayOutcome::Done(Changed {
-                before: r.before,
-                after: to_value(&r.after).ok(),
-                revision: Some(r.revision.0),
-                ..Changed::default()
-            }),
+        let hub = &self.noted(ctx);
+        Some(match store::close_thread(hub, &ev, &limits).await {
+            Ok(r) => {
+                // The task that sends the acts does it too, once it comes to them.
+                if let Err(e) = gate::clear(hub, &r.now).await {
+                    tracing::warn!(
+                        thread = ev.thread,
+                        "an ended act is not cleared up yet: {e}"
+                    );
+                }
+                self.work.wake();
+                // An input that could not go on in this thread has its end now.
+                self.unfinished.store(true, Ordering::Relaxed);
+                WayOutcome::Done(Changed {
+                    before: r.before,
+                    after: Some(r.after),
+                    revision: r.revision,
+                    ..Changed::default()
+                })
+            }
+            Err(Error::Hub(e @ (HubError::Unreachable { .. } | HubError::Denied { .. }))) => {
+                tracing::warn!(thread = ev.thread, "a close is not finished: {e}");
+                return None;
+            }
             Err(e) => WayOutcome::Refused(e.to_string()),
-        }
+        })
     }
 }

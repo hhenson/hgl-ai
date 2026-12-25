@@ -1,12 +1,15 @@
 //! The private send endpoint from v2's bridge. The role checks and queues a
 //! draft before answering. Publication belongs to the bridge after the turn.
-//! A control seat's reads and requests go to the bridge at once ([`relay`]).
+//! What a run reads and requests through its relay goes to the bridge at once ([`relay`]).
 use crate::{
     ask::Words,
+    merge_again::Again,
     note_send::{Draft, TurnHandler},
+    open::Wanted,
     prepared::Bridge,
-    relay,
+    relay, test_writer,
 };
+use futures::FutureExt as _;
 use hgl_ai_kit::command::MAX_REQUEST_BYTES as MAX_NOTE_BYTES;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -21,6 +24,12 @@ pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = MAX_NOTE_BYTES * 7 + 64 * 1024;
 const MAX_REPLY: usize = MAX_NOTE_BYTES * 7 + 128 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
+/// For a command that waits while Git merges, or looks up a link of the deputy on the forge.
+/// Once it is gone, no merge begins for it and no message is sent.
+const GIT_TIMEOUT: Duration = Duration::from_secs(600);
+/// For a command that waits for the forge. The role answers first, by `record_answer`: this is
+/// over the longest of it with the waits that end its Git.
+const RECORD_TIMEOUT: Duration = Duration::from_secs(780);
 
 #[derive(Deserialize)]
 struct Request {
@@ -28,10 +37,15 @@ struct Request {
     #[serde(flatten)]
     asked: Map<String, Value>,
 }
-/// `draft` is `note send`'s, `ask` is `ask`'s. The others are the bridge's.
-const OPERATIONS: [&str; 9] = [
+/// `draft` is `note send`'s, `ask` is `ask`'s, `merge_again` is `roles merge-again`'s,
+/// `run_tests` is `roles run-tests`'s and `record` is `record`'s.
+/// The others are the bridge's.
+const OPERATIONS: [&str; 12] = [
     "draft",
     "ask",
+    "merge_again",
+    "run_tests",
+    "record",
     "read",
     "list",
     "send",
@@ -124,7 +138,15 @@ impl Endpoint {
         let mut line = Vec::new();
         // The wait for the bridge is not in these: it has a setting of its own.
         timeout(EXCHANGE_TIMEOUT, reader.read_until(b'\n', &mut line)).await??;
-        let reply = match self.answer(&line, handler, bridge).await {
+        // A command sends one line, and keeps the connection until it has its answer.
+        let gone = async {
+            let mut more = [0];
+            while reader.read(&mut more).await.is_ok_and(|n| n > 0) {}
+        };
+        tokio::pin!(gone);
+        let mut read = None;
+        let answer = self.answer(&line, handler, bridge, gone.as_mut(), &mut read);
+        let reply = match answer.await {
             Ok(Some(line)) => line,
             Ok(None) => return Ok(()),
             Err(msg) => line_of(&Reply {
@@ -132,16 +154,28 @@ impl Endpoint {
                 error: Some(crate::redact::single_line(&msg, 1024)),
             })?,
         };
+        // What the run did not get, it has not read. Only a read leaves `gone` unasked.
+        let read = read.filter(|_| gone.now_or_never().is_none());
         timeout(EXCHANGE_TIMEOUT, write.write_all(&reply)).await??;
+        if let Some((name, value)) = read {
+            handler.job.reads.reply(handler.job, &name, &value, &reply);
+            let (found, searched) = crate::deputy::found(handler.job, &value, &reply);
+            let mut out = handler.out.borrow_mut();
+            out.found.extend(found);
+            out.searched.extend(searched);
+        }
         Ok(())
     }
 
-    /// The line to give back, or none where the connection just closes.
+    /// The line to give back, or none where the connection just closes. `read` takes the
+    /// operation whose answer counts as read by the deputy once the run has it.
     async fn answer(
         &self,
         line: &[u8],
         handler: &TurnHandler<'_>,
         bridge: Option<&Bridge>,
+        gone: impl Future<Output = ()>,
+        read: &mut Option<(String, Value)>,
     ) -> Result<Option<Vec<u8>>, String> {
         if line.len() > MAX_REQUEST {
             return Err("the turn request is over the size limit".into());
@@ -153,9 +187,20 @@ impl Endpoint {
         let (name, value) = operation(request.asked).ok_or(NO_REQUEST)?;
         let sent = match name.as_str() {
             "draft" => handler.send(given::<Draft>(value)?)?,
-            "ask" => handler.ask(given::<Words>(value)?)?,
+            "ask" => {
+                let words = given::<Words>(value)?;
+                crate::deputy::look(bridge, handler.job, &handler.out, words.thread()).await?;
+                handler.ask(words, gone).await?
+            }
+            "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
+            "run_tests" => handler.run_tests(given::<test_writer::Wanted>(value)?)?,
+            "record" => handler.record(given::<Wanted>(value)?, gone).await?,
             "read" | "list" | "send" => {
-                return relay::pass(bridge, handler.job, &name, &value).await;
+                let line = relay::pass(bridge, handler.job, &name, &value).await?;
+                if line.is_some() && handler.job.deputy() {
+                    *read = Some((name, value));
+                }
+                return Ok(line);
             }
             _ => return Err(NO_REQUEST.into()),
         };
@@ -204,7 +249,12 @@ pub async fn submit(
             _ => anyhow::bail!("malformed note send answer"),
         }
     };
-    timeout(EXCHANGE_TIMEOUT, exchange).await?
+    let longest = match name {
+        "merge_again" | "ask" => GIT_TIMEOUT,
+        "record" => RECORD_TIMEOUT,
+        _ => EXCHANGE_TIMEOUT,
+    };
+    timeout(longest, exchange).await?
 }
 
 /// Compare the per-turn token without an early exit on a mismatch.

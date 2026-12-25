@@ -15,13 +15,14 @@ use std::{
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Check, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
-    SendReceipt, Time, hub,
+    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, HubError, Message, Place,
+    Revision, Seat, SendReceipt, Time, hub,
 };
 use serde_json::{Value, json};
 
 use crate::{
-    model::{Thread, check_id, derived, message_id},
+    acts::Acts,
+    model::{Thread, check_id, day_title, derived, message_id},
     schema,
     settings::Live,
     store::{self, Error},
@@ -145,6 +146,8 @@ pub struct Index {
     /// Of this start of the unit: a search does not go on in the next.
     pub boot: String,
     held: Mutex<Held>,
+    /// The cards of the same threads, which are read for themselves.
+    pub(crate) acts: Acts,
     /// The days read so far, for a test to wait on.
     days: tokio::sync::watch::Sender<u64>,
 }
@@ -157,6 +160,7 @@ impl Index {
         Self {
             boot: derived("start", &start)[..8].to_owned(),
             held: Mutex::default(),
+            acts: Acts::default(),
             days: tokio::sync::watch::Sender::new(0),
         }
     }
@@ -181,13 +185,17 @@ impl Index {
             let Some(id) = self.held().touched.pop_first() else {
                 return Ok(());
             };
-            let read = store::show_full(hub, &id).await;
+            let read = store::show_checked(hub, &id).await;
             let mut held = self.held();
             held.unread.remove(&id);
             held.version += 1;
             let version = held.version;
             match read {
-                Ok(Some(t)) => {
+                Ok(Some((t, flaw))) => {
+                    // It is searched all the same.
+                    if let Some(why) = flaw {
+                        held.unread.insert(id.clone(), why);
+                    }
                     let before = held.threads.remove(&id);
                     held.threads.insert(id, Entry::new(t, version, before));
                 }
@@ -197,6 +205,11 @@ impl Index {
                 Err(Error::Hub(HubError::Invalid(why))) => {
                     tracing::warn!(thread = id, %why, "a thread is not searched");
                     held.threads.remove(&id);
+                    held.unread.insert(id, why);
+                }
+                Err(Error::Refused(_)) => {
+                    held.threads.remove(&id);
+                    let why = store::no_key(&id);
                     held.unread.insert(id, why);
                 }
                 Err(e) => {
@@ -303,7 +316,9 @@ impl Index {
             held.days.len()
         );
         let mut wrong = Vec::new();
-        if let Some((name, why)) = held.unread.first_key_value() {
+        // A thread before a day: it stops the landings.
+        let first = held.unread.iter();
+        if let Some((name, why)) = first.min_by_key(|(name, _)| day_title(name).is_some()) {
             let n = held.unread.len();
             wrong.push(format!("{n} cannot be read, first {name}: {why}"));
         }
@@ -314,8 +329,8 @@ impl Index {
             true => Check::ok("texts", said),
             false => {
                 said.push_str(&format!("; {}", wrong.join("; ")));
-                let fix = "the days come back by themselves; the unit that writes a document \
-                           corrects it";
+                let fix = "the days come back by themselves, and unit state corrects one; for a \
+                           thread the detail says what to do";
                 Check::warn("texts", said, fix)
             }
         };
@@ -324,18 +339,28 @@ impl Index {
 }
 
 /// The hub as the unit writes to it: each thread that a write is of is read again before
-/// the next search. It is noted before the write, whose outcome can stay unknown.
+/// the next search. It is noted before the write, whose outcome can stay unknown. The cards
+/// are counted again at once, so for them it is noted after the write.
 pub struct Noted<'a> {
     pub hub: &'a dyn Hub,
     pub index: &'a Arc<Index>,
 }
 
+/// `doc.owner.<kind>.<thread>`, and more tokens for what is kept beside a record.
+fn thread_of(name: &str) -> Option<&str> {
+    name.split('.').nth(3).filter(|id| check_id(id).is_ok())
+}
+
 impl Noted<'_> {
     fn note(&self, name: &str) {
-        // `doc.owner.<kind>.<thread>`, and more tokens for what is kept beside a record.
-        let thread = name.split('.').nth(3);
-        if let Some(id) = thread.filter(|id| check_id(id).is_ok()) {
+        if let Some(id) = thread_of(name) {
             self.index.held().touched.insert(id.to_owned());
+        }
+    }
+
+    fn wrote(&self, name: &str) {
+        if let Some(id) = thread_of(name) {
+            self.index.acts.touch(id);
         }
     }
 }
@@ -390,6 +415,19 @@ impl Hub for Noted<'_> {
         self.hub.fetch(id).await
     }
 
+    async fn events_tail(&self) -> hub::Result<Place> {
+        self.hub.events_tail().await
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> hub::Result<EventStep> {
+        self.hub.event_next(filters, after, through).await
+    }
+
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
@@ -404,7 +442,9 @@ impl Hub for Noted<'_> {
 
     async fn doc_create(&self, name: &str, value: Value) -> hub::Result<Revision> {
         self.note(name);
-        self.hub.doc_create(name, value).await
+        let done = self.hub.doc_create(name, value).await;
+        self.wrote(name);
+        done
     }
 
     async fn doc_update(
@@ -414,12 +454,16 @@ impl Hub for Noted<'_> {
         revision: Revision,
     ) -> hub::Result<Revision> {
         self.note(name);
-        self.hub.doc_update(name, value, revision).await
+        let done = self.hub.doc_update(name, value, revision).await;
+        self.wrote(name);
+        done
     }
 
     async fn doc_delete(&self, name: &str, revision: Revision) -> hub::Result<()> {
         self.note(name);
-        self.hub.doc_delete(name, revision).await
+        let done = self.hub.doc_delete(name, revision).await;
+        self.wrote(name);
+        done
     }
 
     async fn doc_watch(&self, name: &str) -> hub::Result<hgl_ai_kit::Revisions> {

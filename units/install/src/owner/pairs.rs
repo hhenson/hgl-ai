@@ -314,9 +314,10 @@ impl Owner<'_> {
         // The helper's own lock, and nothing of a roll under way: its next step could want
         // the words that it started with.
         let state = self.at(&dir.join("private"));
-        let lock = fs::File::open(&state)?;
-        lock.try_lock()
-            .map_err(|_| anyhow::anyhow!("the helper of {name} is at work. Run this again"))?;
+        let _lock = locked(
+            &state,
+            &format!("the helper of {name} is at work. Run this again"),
+        )?;
         let phase = fs::read_to_string(state.join("live/phase"))?;
         let slot = fs::read_to_string(state.join("slot"))?;
         ensure!(

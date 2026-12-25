@@ -173,6 +173,32 @@ async fn setup_unopened(
     (p, unit, ctx)
 }
 
+/// Rules under which N alone limits the tasks in hand, and a mix that offers
+/// an implementor.
+async fn counts(p: &Player, n: u64) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(n);
+        r["dispatch_hold"]["holds"] = json!([]);
+        let account = r["accounts"]["claude-a"].as_object_mut().unwrap();
+        account.insert("workers".into(), json!(9));
+        account.remove("models");
+        let offer = json!({"model":"claude-opus-5-5","accounts":["claude-a"]});
+        let row = json!({"role":"impl","class":"complex","models":[offer]});
+        r["mix"].as_array_mut().unwrap().push(row);
+    })
+    .await;
+}
+
+/// Label another issue of demo ready, in the queue.
+async fn queued(p: &Player, seq: u64, issue: u64) -> Message {
+    let m = event("forge/evt.forge.issue.v1.examples/ok/labelled", seq);
+    let m = crate::room::label(p, &m, seq, ("demo", issue)).await;
+    let ready = example("state/doc.state.task.v1.examples/ok/ready.json");
+    let key = format!("doc.state.task.demo.{issue}");
+    revise(p, "state", &key, |r| r["queue"] = ready["queue"].clone()).await;
+    m
+}
+
 // The bridge's document for the worker that wrote the change.
 async fn implementor(p: &Player, issue: u64) {
     let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":issue});
@@ -518,16 +544,13 @@ async fn seat_effort_cannot_fill_in_a_missing_or_low_receipt_effort() {
     }
 }
 
-// The live inbox has no safe control note until #2947. Play the recipient
-// and lose its acknowledgement after the NOTE write, then start afresh.
+// Check the controller's escalation note and optionally lose its
+// acknowledgement after the NOTE write, then start afresh.
 struct PlayedController {
     lose_ack: bool,
 }
 #[async_trait::async_trait]
 impl Notes for PlayedController {
-    fn escalation(&self, body: Value) -> Option<Draft> {
-        Some(Draft::new("note.escalate", body))
-    }
     async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
         let escalate = note.kind == "note.escalate";
         if escalate {
@@ -559,6 +582,25 @@ fn played(lose_ack: bool) -> Dispatch {
     }
 }
 
+// A pre-#3677 coordinator, whose live service kept `note.escalate` pending.
+struct HeldEscalations;
+#[async_trait::async_trait]
+impl Notes for HeldEscalations {
+    fn escalation(&self, _body: Value) -> Option<Draft> {
+        None
+    }
+    async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+        Inbox.send(hub, seat, note).await
+    }
+}
+
+fn pre_upgrade() -> Dispatch {
+    Dispatch {
+        notes: Arc::new(HeldEscalations),
+        ..service()
+    }
+}
+
 #[tokio::test]
 async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes() {
     for pending in [false, true] {
@@ -570,9 +612,9 @@ async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes
         for event in [sol, effort(42, "low"), effort(43, "high")] {
             for _ in 0..2 {
                 let d = if pending && event.place.seq < 43 {
-                    service()
+                    pre_upgrade()
                 } else {
-                    played(false)
+                    service()
                 };
                 assert_eq!(d.handle(&ctx, &event).await, Handled::Done);
                 assert_eq!(
@@ -624,14 +666,14 @@ async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes
 
 #[tokio::test]
 async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
-    let (p, unit, ctx, m) = setup_route(19, true, true).await;
+    let (mut p, unit, ctx, m) = setup_route(19, true, true).await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["mix"][0]["models"].as_array_mut().unwrap().truncate(2)
     })
     .await;
-    play(&ctx, &m).await;
-    play(&ctx, &m).await;
-    play(&ctx, &changed(8)).await;
+    for event in [&m, &m, &changed(8)] {
+        assert_eq!(pre_upgrade().handle(&ctx, event).await, Handled::Done);
+    }
     assert!(asks(&p).is_empty());
     assert_eq!(all(&p, "note.signoff").len(), 1);
     assert_eq!(decisions(&p, "escalate").len(), 1);
@@ -641,8 +683,8 @@ async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
         played(true).handle(&ctx, &m).await,
         Handled::Stuck(_)
     ));
-    assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
-    assert_eq!(played(false).handle(&ctx, &changed(8)).await, Handled::Done);
+    play(&ctx, &m).await;
+    play(&ctx, &changed(8)).await;
     let alerts = all(&p, "note.escalate");
     assert_eq!(decisions(&p, "escalate").len(), 1);
     let calls = p.hub.sent_calls();
@@ -670,15 +712,212 @@ async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
         r["review"]["rule"][0]["path"][0]["stage"] = json!([])
     })
     .await;
-    assert_eq!(
-        played(false).handle(&ctx, &changed(10)).await,
-        Handled::Done
-    );
+    play(&ctx, &changed(10)).await;
     assert_eq!(all(&p, "note.escalate").len(), 2);
     assert!(all(&p, "note.assign").is_empty());
     assert_eq!(asks(&p).len(), 1);
     assert_eq!(all(&p, "note.signoff").len(), 1);
     assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_pending_review_escalation_sends_once_unless_overtaken_or_ended() {
+    for case in ["stands", "rules", "ended-before", "ended-after"] {
+        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["mix"][0]["models"].as_array_mut().unwrap().truncate(2)
+        })
+        .await;
+        assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(decisions(&p, "escalate").len(), 1, "{case}");
+        assert!(all(&p, "note.escalate").is_empty(), "{case}");
+        let answering = p.answer_requests(&unit).await;
+        match case {
+            "stands" => {
+                // First visit after upgrade sends once; a second restart sends none.
+                play(&ctx, &changed(8)).await;
+                play(&ctx, &changed(8)).await;
+                let said = decisions(&p, "escalate");
+                let notes = all(&p, "note.escalate");
+                assert_eq!((said.len(), notes.len()), (1, 1));
+                assert_eq!(notes[0].env.id, format!("note-{}", said[0].env.id));
+                assert_eq!(
+                    notes[0].env.about.as_ref().unwrap().step.as_ref(),
+                    Some(&said[0].env.id)
+                );
+                assert_eq!(notes[0].env.to.as_deref(), Some("controller"));
+                let calls = p.hub.sent_calls();
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|(_, id)| id == &notes[0].env.id)
+                        .count(),
+                    1
+                );
+            }
+            "rules" => {
+                revise(&p, "rules", "doc.rules.rules", |r| {
+                    r["review"]["rule"][0]["path"][0]["stage"][0]["reviewer"] = json!("carbon")
+                })
+                .await;
+                play(&ctx, &changed(8)).await;
+                assert_eq!(asks(&p).len(), 1);
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+            "ended-before" => {
+                assert_eq!(
+                    pre_upgrade().handle(&ctx, &landing::landed(8)).await,
+                    Handled::Done
+                );
+                play(&ctx, &changed(9)).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+            _ => {
+                play(&ctx, &landing::landed(8)).await;
+                play(&ctx, &changed(9)).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+        }
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+    for seats in [0usize, 2] {
+        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["mix"][0]["models"].as_array_mut().unwrap().truncate(2);
+            let list = r["seat"].as_array_mut().unwrap();
+            list.retain(|s| s["role"] != "controller");
+            for n in 0..seats {
+                list.push(json!({
+                    "name": format!("controller-{n}"),
+                    "role": "controller",
+                    "account": "claude-a",
+                    "model": "claude-opus-5-5"
+                }));
+            }
+        })
+        .await;
+        play(&ctx, &m).await;
+        let said = decisions(&p, "escalate");
+        assert_eq!(said.len(), 1, "seats {seats}");
+        assert_eq!(said[0].body["to"], Value::Null, "seats {seats}");
+        assert_eq!(said[0].body["state"], "not-acted", "seats {seats}");
+        assert!(all(&p, "note.escalate").is_empty(), "seats {seats}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// No new task waits, so only the sign-in itself can bring the review.
+#[tokio::test]
+async fn a_review_waits_for_a_login_that_is_signed_out_and_goes_out_at_the_sign_in() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &read_login(6, "host-b", "codex-b", false)).await;
+    play(&ctx, &m).await;
+    assert!(asks(&p).is_empty());
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    let back = read_login(8, "host-b", "codex-b", true);
+    play(&ctx, &back).await;
+    play(&ctx, &back).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+/// The coordinator has the sign-in before usage does. Usage then holds figures
+/// that are too old for a guard, a limit that is over, or nothing yet.
+#[tokio::test]
+async fn a_review_goes_out_once_usage_has_the_reading_of_the_sign_in() {
+    const KEY: &str = "doc.usage.account.codex.00000000abcd";
+    for before in ["stale", "spent", "absent"] {
+        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let usage = p.connect("usage");
+        let now = ctx.hub.clock().now();
+        let mut doc = Value::Null;
+        for key in ctx.hub.doc_keys("doc.usage.account.").await.unwrap() {
+            let d = usage.doc_get(&key).await.unwrap().unwrap();
+            if d.value["login"] == "codex-b" {
+                doc = d.value;
+                usage.doc_delete(&key, d.revision).await.unwrap();
+            }
+        }
+        doc["account"] = json!("00000000abcd");
+        let record = |place: u64, read: hgl_ai_kit::Time| {
+            let mut doc = doc.clone();
+            doc["place"] = json!(place);
+            for field in ["observed_at", "collected_at"] {
+                doc[field] = json!(hgl_ai_kit::clock::utc_stamp(read));
+            }
+            doc
+        };
+        match before {
+            "stale" => {
+                let guard = |model: &str| {
+                    json!({"runtime":"codex","profile":"codex-b","model":model,
+                        "account":"00000000abcd","max_age_s":1800,
+                        "limits":[{"scope":"all","window":"week"}]})
+                };
+                revise(&p, "rules", "doc.rules.rules", |r| {
+                    r["usage_dispatch"] = json!({"guards":{"sol":guard(SOL),
+                        "neon":guard(NEON),"carbon":guard(CARBON),"astra":guard(ASTRA)},
+                        "reservations":[]});
+                })
+                .await;
+                let old = record(5, now - chrono::Duration::hours(1));
+                usage.doc_create(KEY, old).await.unwrap();
+            }
+            "spent" => {
+                let mut old = record(5, now);
+                old["limit_reached"] = json!("primary");
+                usage.doc_create(KEY, old).await.unwrap();
+            }
+            _ => (),
+        }
+        let mut back = read_login(8, "host-b", "codex-b", true);
+        back.body["runtime"] = json!("codex");
+        back.body["account"] = json!("00000000abcd");
+        play(&ctx, &read_login(6, "host-b", "codex-b", false)).await;
+        play(&ctx, &m).await;
+        // The login alone holds it back, and not the rules.
+        let held = decisions(&p, "escalate").remove(0);
+        let why = held.body["reason"].as_str().unwrap();
+        assert!(why.contains("codex-b: signed-out"), "{before}: {why}");
+        play(&ctx, &back).await;
+        assert!(asks(&p).is_empty(), "{before}");
+        let resets = |p: &Player| {
+            let mut sent = decisions(p, "again");
+            sent.retain(|m| m.body["rule"] == "allowance-reset");
+            sent
+        };
+        // Usage is still behind, so there is nothing to wake for.
+        hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        assert!(resets(&p).is_empty(), "{before}");
+
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            ctx.hub.clone(),
+            Default::default(),
+        ));
+        let new = record(8, now);
+        match usage.doc_get(KEY).await.unwrap() {
+            Some(d) => usage.doc_update(KEY, new, d.revision).await.unwrap(),
+            None => usage.doc_create(KEY, new).await.unwrap(),
+        };
+        p.hub.until(|_| !resets(&p).is_empty()).await;
+        watch.abort();
+        let mut wake = resets(&p).remove(0);
+        wake.place.seq = 9;
+        play(&ctx, &wake).await;
+        play(&ctx, &wake).await;
+        assert_eq!(asks(&p).len(), 1, "{before}");
+        // It wakes once.
+        for _ in 0..2 {
+            hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        }
+        assert_eq!(resets(&p).len(), 1, "{before}");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
 }
 
 #[tokio::test]
@@ -759,7 +998,7 @@ fn arch(seq: u64, head: &str) -> Message {
         name: "arch".into()
     });
     m.body["head"] = json!(head);
-    m.body["family"] = json!("family-0");
+    m.body["family"] = json!("claude");
     m
 }
 #[tokio::test]
@@ -1101,10 +1340,13 @@ async fn a_new_writer_invalidates_an_outstanding_stage() {
 
 #[path = "routing/altered.rs"]
 pub(crate) mod altered;
-use altered::{Altered, during, expire, keeping};
+use altered::{Altered, counted, during, expire, keeping};
 
 #[path = "routing/recovery.rs"]
 mod recovery;
+
+#[path = "routing/seats.rs"]
+mod seats;
 
 #[path = "routing/originals.rs"]
 mod originals;
@@ -1129,6 +1371,9 @@ mod landing;
 
 #[path = "routing/unserved.rs"]
 mod unserved;
+
+#[path = "routing/question.rs"]
+mod question;
 
 #[path = "routing/report.rs"]
 mod report;

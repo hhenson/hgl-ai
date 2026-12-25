@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.forge.find, v2 (hgl-ai#4061): the issues in the copy that the forge adaptor keeps (hgl-ai#3948; design/v3/9-chat.md, \"Search\"), in one of three forms: a search by words, as v1; a list by repository, state and labels; and one issue whole. v1 stays while a sender sends it. It reads nothing on the forge and changes nothing. The reply is `done` with forge-find-result.v2 as its value, or `refused` with the reason: also for an issue that the copy does not have, and for one that the sender may not read.",
+  "type": "object",
+  "properties": {
+    "words": {
+      "description": "Every word must be in the issue, in any order, also inside a longer word. Words in double quotes are one phrase. Absent: a list, by the other fields alone, which needs `repos` and `state`.",
+      "type": "string",
+      "minLength": 1
+    },
+    "repos": {
+      "description": "In these repositories, at least one. Absent: in every one that the adaptor serves.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+      },
+      "oneOf": [
+        {
+          "const": [],
+          "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf."
+        },
+        {
+          "type": "array",
+          "description": "A list with at least one item."
+        }
+      ]
+    },
+    "state": {
+      "description": "Absent: both.",
+      "type": "string",
+      "enum": [
+        "open",
+        "closed"
+      ]
+    },
+    "labels": {
+      "description": "Only issues that have every one of these labels.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A label's whole name on the forge, such as unit:state."
+      }
+    },
+    "without_labels": {
+      "description": "Only issues that have none of these labels.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A label's whole name on the forge, such as unit:state."
+      }
+    },
+    "from": {
+      "description": "Issues updated from this time on.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "to": {
+      "description": "Issues updated before this time.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "limit": {
+      "description": "At most so many issues. Absent: the adaptor's setting, which also bounds it.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "after": {
+      "description": "`next` of the reply before, with the other fields as they were: for the issues after it, or for the next part of `issue`.",
+      "type": "string",
+      "minLength": 1
+    },
+    "issue": {
+      "description": "This one issue, with its whole text and comments, in place of a search.",
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "repo",
+        "number"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "description": "A search by words.",
+      "required": [
+        "words"
+      ],
+      "properties": {
+        "issue": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    },
+    {
+      "description": "A list.",
+      "required": [
+        "repos",
+        "state"
+      ],
+      "properties": {
+        "words": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "issue": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    },
+    {
+      "description": "One issue, whole.",
+      "required": [
+        "issue"
+      ],
+      "properties": {
+        "words": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "repos": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "state": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "labels": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "without_labels": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "from": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "to": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "limit": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    }
+  ]
+}

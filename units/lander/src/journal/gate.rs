@@ -10,7 +10,9 @@ use crate::{
     },
     follow,
     git::full_head,
-    history, plan,
+    history,
+    past::{Base, Past},
+    plan,
     required::Source,
     review_facts::MainFact,
     review_judge::{Judgement, Limits, Outcome, judge_early, judge_with},
@@ -39,6 +41,8 @@ pub struct Work {
     pub build_recipe: u64,
     pub test_recipe: u64,
     pub packed: BTreeMap<String, String>,
+    /// Of a gate on an earlier main. `None`: on the staged one.
+    pub base: Option<Base>,
 }
 
 /// What the forge's receiver said of the pull request, asked before the
@@ -106,6 +110,8 @@ pub(super) struct Decision {
     targets: Vec<GateUnit>,
     /// Of each target on each of its platforms, in that order.
     passes: Vec<DispatchPass>,
+    /// The earlier main of each, if it was not on the staged one.
+    bases: Vec<Option<Base>>,
     pub read: Option<contract_read::Read>,
     settings: String,
     questions: Questions,
@@ -183,12 +189,13 @@ impl Decision {
     pub(super) fn proofs(&self) -> Vec<Proved> {
         let targets = self.targets.iter();
         let each = targets.flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
-        each.zip(&self.passes)
-            .map(|((unit, platform), pass)| Proved {
+        each.zip(self.passes.iter().zip(&self.bases))
+            .map(|((unit, platform), (pass, base))| Proved {
                 unit: unit.clone(),
                 platform: platform.clone(),
                 build: pass.build,
                 verdict: pass.verdict,
+                main: base.as_ref().map(|base| base.main.clone()),
                 records: pass
                     .records
                     .iter()
@@ -353,7 +360,7 @@ fn revocations(file: &Value) -> Result<impl Fn(&str, u64) -> bool> {
 
 impl Gate<'_> {
     /// Have the forge read the risk again for this one dispatch, no longer
-    /// than the lease lasts. Every retry asks again.
+    /// than the lease lasts. Every retry asks again. See [super::Proving].
     pub(super) async fn prove(
         &self,
         hub: &dyn Hub,
@@ -505,15 +512,19 @@ impl Gate<'_> {
         };
         // On line 1: the coordinator asks for the read itself, and would take
         // another line for a missing review or sign-off.
-        let read = match self.unit {
-            plan::CONTRACTS => {
+        let contract = self.unit == plan::CONTRACTS;
+        let needed = match contract {
+            true => Ok(true),
+            false => Box::pin(read_needed(remote, target, staged, &file)).await,
+        };
+        let read = match st.take(1, needed) {
+            Some(true) => {
                 // By the rules read above, at each check: they can name another
                 // designer while the gate runs.
                 let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
                 let read = revocations(&file).and_then(|listed| {
-                    contract_read::check(target, &originals, present, designer, |who, seq| {
-                        (self.revoked)(who, seq) || listed(who, seq)
-                    })
+                    let revoked = |who: &str, seq| (self.revoked)(who, seq) || listed(who, seq);
+                    contract_read::check(target, &originals, present, designer, contract, revoked)
                 });
                 st.take(1, read)
             }
@@ -587,6 +598,13 @@ impl Gate<'_> {
             .passes(hub, remote, target, staged, &originals, after, &file)
             .await;
         let gate = st.take(5, gate);
+        let bases = gate.iter().flat_map(|(_, _, bases)| bases.iter().flatten());
+        let mains: BTreeSet<_> = bases.map(Base::name).collect();
+        if !mains.is_empty() {
+            let mains = mains.into_iter().collect::<Vec<_>>().join(", ");
+            let why = format!("ok: passed on {mains}, and its inputs are the same now");
+            st.says(5, &why);
+        }
         let tier = tier.and_then(|tier| st.take(1, tier));
         let current =
             async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
@@ -640,7 +658,7 @@ impl Gate<'_> {
         let (
             Some(facts),
             Some(review),
-            Some((targets, passes)),
+            Some((targets, passes, bases)),
             Some(questions),
             Some((risk, _)),
             None,
@@ -652,6 +670,7 @@ impl Gate<'_> {
             review,
             targets,
             passes,
+            bases,
             read,
             settings,
             questions,
@@ -802,7 +821,7 @@ impl Gate<'_> {
         originals: &[&Message],
         after: u64,
         file: &Value,
-    ) -> Result<(Vec<GateUnit>, Vec<DispatchPass>)> {
+    ) -> Result<(Vec<GateUnit>, Vec<DispatchPass>, Vec<Option<Base>>)> {
         let source = Source {
             ws: &remote.ws,
             file,
@@ -829,18 +848,31 @@ impl Gate<'_> {
             plan::REPOSITORY => Some(Change::read(&remote.ws, staged).await?),
             _ => None,
         };
-        let mut passes = Vec::new();
+        let past = Past::new(&remote.ws, staged, self.unit, &[]);
+        let (mut passes, mut bases) = (Vec::new(), Vec::new());
         let each = targets
             .iter()
             .flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
         for (unit, platform) in each {
             let work = self.work.get(&(unit.clone(), platform.clone()));
             let work = work.context("missing gate platform")?;
+            // Worked out again at each check, as the targets are.
+            let (main, tree) = match &work.base {
+                Some(base) => {
+                    past.require(base).await?;
+                    ensure!(
+                        at(work.build)?.body["tree"] == *base.tree,
+                        "the build states another tree"
+                    );
+                    (base.main.as_str(), &base.tree)
+                }
+                None => (target.main, &staged.tree),
+            };
             let want = Want {
-                target,
+                target: Target { main, ..target },
                 unit,
                 platform,
-                tree: &staged.tree,
+                tree,
                 build_recipe: work.build_recipe,
                 test_recipe: work.test_recipe,
                 packed: &work.packed,
@@ -850,8 +882,9 @@ impl Gate<'_> {
                 want.verdict_state(hub, at(work.build)?, at(work.verdict)?)
                     .await?,
             );
+            bases.push(work.base.clone());
         }
-        Ok((targets, passes))
+        Ok((targets, passes, bases))
     }
 }
 
@@ -870,6 +903,22 @@ pub(crate) fn platforms(file: &Value, repo: &str, unit: &str) -> Result<Vec<Stri
     }
     ensure!(!platforms.is_empty(), "incomplete platform plan");
     Ok(platforms)
+}
+
+/// Whether the merge touches a path of the owner's `read_paths`, by the settings
+/// of this check.
+async fn read_needed(
+    remote: &Remotes,
+    target: Target<'_>,
+    staged: &Staged,
+    file: &Value,
+) -> Result<bool> {
+    let listed = crate::tier::read_paths(file, target.repo)?;
+    if listed.is_empty() {
+        return Ok(false);
+    }
+    let paths = remote.landing_paths(target, &staged.merge).await?;
+    Ok(crate::tier::touches(&paths, &listed))
 }
 
 /// Restatements have their own build/run IDs. Re-enveloping a previous

@@ -175,3 +175,33 @@ fn a_visit_is_told_once_its_second_is_over() {
     // The clock went back: the same second can come again.
     assert!(left(6, 999).is_err());
 }
+
+#[test]
+fn an_interrupted_renewal_leaves_an_unreadable_record_in_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place {
+        file: dir.path().join("receiver.toml"),
+        state: dir.path().into(),
+        push: 1,
+        nonce: Arc::default(),
+    };
+    let [id, refs, beside] = ["7.id", "7.refs", "7.refs.unread"].map(|n| dir.path().join(n));
+    std::fs::write(&id, "old\n").unwrap();
+    std::fs::write(&refs, "{").unwrap();
+    // The new identity cannot be written, so the renewal stops there.
+    let block = id.with_extension(format!("{}.new", std::process::id()));
+    std::fs::create_dir(&block).unwrap();
+    assert!(renew(&place, 7, "test").is_err());
+    assert_eq!(std::fs::read_to_string(&id).unwrap(), "old\n");
+    assert!(
+        record::Record::open(&place, 7).is_err(),
+        "an old push passes"
+    );
+    assert!(!beside.exists());
+    // Run again, it ends.
+    std::fs::remove_dir(&block).unwrap();
+    renew(&place, 7, "test").unwrap();
+    assert_ne!(std::fs::read_to_string(&id).unwrap(), "old\n");
+    assert_eq!(std::fs::read_to_string(&beside).unwrap(), "{");
+    assert!(record::Record::open(&place, 7).is_ok());
+}

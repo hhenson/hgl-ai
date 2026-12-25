@@ -13,6 +13,28 @@ pub(super) struct Job {
     pub id: String,
     pub turn: Value,
     pub request: Value,
+    /// The seat is held or its login barred: only a `deliver` of the note, in
+    /// the revision of its document that the turn claims, lets it start.
+    pub delivered: bool,
+    /// The login is barred: only as the pass that makes Ready, which runs no model,
+    /// does the note start it.
+    pub ready: bool,
+    /// What the answer is about, where the note asks a designer's topic for a contract
+    /// read ([`work::contract_read`]).
+    pub read: Option<kit::About>,
+}
+
+impl Job {
+    /// Keep the vendor account fingerprint from the login reading that let the
+    /// model start with the turn in the seat's document, or explicit `null`
+    /// when no reading stood at start so a later reading cannot fill in for a
+    /// new turn (hgl-ai#5247).
+    pub fn with_account(&mut self, account: Option<&str>) {
+        let value = account
+            .filter(|s| accounts::is_fingerprint(s))
+            .map_or(Value::Null, |s| json!(s));
+        self.turn[accounts::TURN_ACCOUNT] = value;
+    }
 }
 
 pub(super) struct TurnOut {
@@ -53,26 +75,14 @@ pub(super) async fn turn(
     };
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let result = result?;
-    let mut out = job.outcome(&handler.bus, &result)?;
-    if let Some(beyond) = handler.beyond(&result).await {
-        // Nothing that it says of its own work is taken, nor sent.
-        let mut failed = TurnOut::failed("crashed");
-        let why = match beyond {
-            prepared::Beyond::Unprepared => {
-                failed.result = json!({});
-                if let Some(paid) = result.get("owed_end") {
-                    failed.result["owed_end"] = paid.clone();
-                }
-                "the turn acted without preparing"
-            }
-            // It gives no result: what the model left in the tree is unknown.
-            prepared::Beyond::Model => {
-                failed.model_ran = true;
-                "the turn ran a model that it had not prepared"
-            }
-        };
-        failed.diagnostics.insert("error".into(), json!(why));
-        return Ok(failed);
+    finish_result(&job, &handler, result).await
+}
+
+/// Apply the command's result and deliver its messages through `handler`.
+pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -> Result<TurnOut> {
+    let (mut out, sends) = take(job, handler, &result).await?;
+    if !sends {
+        return Ok(out);
     }
     // A close may run again: its notes keep their ids, one per place in
     // its list, so each goes once (roles, close: the layers in order).
@@ -82,6 +92,10 @@ pub(super) async fn turn(
         .and(job.turn["notes"][0].as_str().or(job.turn["again"].as_str()));
     let messages = result["messages"].as_array().context("missing messages")?;
     for (i, message) in messages.iter().enumerate() {
+        if handler.unfinished(message, &out.outcome) {
+            tracing::warn!("{} did not end clean: its done is not sent", job.id);
+            continue;
+        }
         let stable = closing.map(|note| {
             format!(
                 "close-{:x}",
@@ -89,6 +103,9 @@ pub(super) async fn turn(
             )
         });
         if let Err(error) = handler.send_as(message, stable).await {
+            if error.is::<note_send::NoAccount>() {
+                continue;
+            }
             let mut failed = TurnOut::failed("crashed");
             failed.model_ran = out.model_ran;
             // The round end and the session stand, whatever became of the message.
@@ -103,12 +120,68 @@ pub(super) async fn turn(
                     .diagnostics
                     .insert("error".into(), json!(unknown.to_string()));
             }
+            if let Some(unfit) = error.downcast_ref::<ways::Unfit>() {
+                failed
+                    .diagnostics
+                    .insert("error".into(), json!(unfit.to_string()));
+            }
             out = failed;
             break;
         }
     }
     out.said = handler.said();
     Ok(out)
+}
+
+/// What stands of the command's result, and whether its messages may go. Its
+/// own work counts only under a preparation that was accepted.
+pub(super) async fn take(job: &Job, handler: &Handler, result: &Value) -> Result<(TurnOut, bool)> {
+    use prepared::Beyond;
+    let mut out = job.outcome(&handler.bus, result)?;
+    if handler.unconfirmed() {
+        // Whatever it says, a close has not run: [`work::ended`] has it again.
+        out.result["unconfirmed"] = json!(true);
+    }
+    let Some(beyond) = handler.beyond(result).await else {
+        return Ok((out, true));
+    };
+    let handoff = handler.recovered(&job.turn, result).await;
+    let mut failed = TurnOut::failed("crashed");
+    let why = match beyond {
+        Beyond::Stated => {
+            let kept = out.result.as_object_mut().context("no result")?;
+            for key in ["handoff", "layers", "record"] {
+                kept.remove(key);
+            }
+            if let Some(handoff) = handoff {
+                kept.insert("handoff".into(), handoff);
+            }
+            return Ok((out, true));
+        }
+        // Only the recovery of its debt stands.
+        Beyond::Unprepared => {
+            failed.result = json!({});
+            if let Some(paid) = result.get("owed_end") {
+                failed.result["owed_end"] = paid.clone();
+            }
+            if let Some(handoff) = handoff {
+                failed.result["handoff"] = handoff;
+            }
+            "the turn acted without preparing"
+        }
+        // These give no result: what was left in the tree is unknown, and the
+        // saved start and checkpoint are what the recovery goes by.
+        Beyond::Unconfirmed => {
+            failed.model_ran = out.model_ran;
+            "the turn acted before its preparation was confirmed"
+        }
+        Beyond::Model => {
+            failed.model_ran = true;
+            "the turn ran a model that it had not prepared"
+        }
+    };
+    failed.diagnostics.insert("error".into(), json!(why));
+    Ok((failed, false))
 }
 
 impl Job {
@@ -172,7 +245,7 @@ impl Job {
             );
         }
         bus.check(
-            "evt.bridge.turn.v2",
+            "evt.bridge.turn.v3",
             &out.end_event(&self.turn, bus.hub.clock().now())?,
         )?;
         Ok(out)
@@ -249,7 +322,7 @@ async fn run_command(
     let result = result.context("no result")?;
     let args = [&["--request", "turn.json"], flags].concat();
     handler.bus.check(
-        "cmd.roles.turn.v2",
+        "cmd.roles.turn.v3",
         &json!({"args":args,"request":job.request,"exit":0,"result":result}),
     )?;
     Ok(result)
@@ -340,6 +413,65 @@ mod tests {
         assert_eq!(end["can_write"], false);
         blocked["record"]["files_changed"] = json!(-1);
         assert!(job.outcome(&bus, &blocked).is_err());
+    }
+
+    #[test]
+    fn a_refused_ending_is_checked_and_carries_its_message() {
+        let paths = [PathBuf::from("../../contracts")];
+        let p = kit::testing::player::Player::new(&paths).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let cfg = SeatConfig {
+            name: "desk".into(),
+            role: "designer".into(),
+            binding: json!({
+                "host":"host-a","runtime":"codex","family":"gpt","account":"login","model":"model-a"
+            }),
+            text: String::new(),
+        };
+        let clock = bus.hub.clock();
+        let (env, body) = Draft::new("note.assign", json!({})).stamp("coordinator", clock.as_ref());
+        let msg = Message {
+            env,
+            body,
+            place: kit::Place::new("notes", 1),
+        };
+        let job = Job::new(&cfg, &Value::Null, 1, &msg, 1, clock.now());
+        let why = "provider refused: content policy";
+        let ending = json!({"kind":"refused","why":why});
+        let record = json!({"phase":"failed","id":job.id,"host":"host-a","seat":cfg.seat(),
+            "started_at":job.turn["started_at"],"ended_at":utc_stamp(clock.now()),"notes":[],
+            "family":"gpt","can_write":false,"outcome":"failed","ending":ending});
+        let mut result = json!({"outcome":"failed","messages":[],"record":record,
+            "failure":{"turn_id":job.id,"why":why,"ending":ending}});
+        let args = ["--request", "turn.json", "--json"];
+        bus.check(
+            "cmd.roles.turn.v3",
+            &json!({"args":args,"request":job.request,"exit":0,"result":result}),
+        )
+        .unwrap();
+        let end = job
+            .outcome(&bus, &result)
+            .unwrap()
+            .end_event(&job.turn, clock.now())
+            .unwrap();
+        assert_eq!(end["phase"], "failed");
+        assert_eq!(end["outcome"], "failed");
+        assert_eq!(end["ending"], ending);
+        assert_eq!(end["error"], why);
+        for bad in [
+            json!({"kind":"refused"}),
+            json!({"kind":"refused","why":""}),
+        ] {
+            result["failure"]["ending"] = bad;
+            assert!(job.outcome(&bus, &result).is_err());
+        }
     }
 
     #[tokio::test(start_paused = true)]

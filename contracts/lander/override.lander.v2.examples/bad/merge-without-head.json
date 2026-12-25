@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "ov-20261224-009",
+    "kind": "req.lander.override",
+    "v": 2,
+    "time": "20261224T080000Z",
+    "sender": "operator",
+    "until": "20261224T080500Z",
+    "reply": "_INBOX.operator.ov-20261224-009"
+  },
+  "body": {
+    "way": "merge",
+    "item": {
+      "repo": "hgl-ai",
+      "pr": 2411
+    },
+    "reason": "a defect in the one-unit check"
+  }
+}

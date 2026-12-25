@@ -282,9 +282,11 @@ impl Forge {
             tokens.push((name, token));
         }
         // A socket's address has room for about 100 bytes and the path of a step's
-        // directory can be longer, so it goes through a descriptor of the directory.
-        let open = std::fs::File::open(root).unwrap();
-        let at_ready = format!("/proc/{}/fd/{}/ready", std::process::id(), open.as_raw_fd());
+        // directory can be longer, so it goes through a descriptor of the directory. The
+        // tester's sandbox takes only a process's own `self/fd`, so the forge inherits
+        // this descriptor: a duplicate stays open across exec.
+        let open = rustix::io::dup(std::fs::File::open(root).unwrap()).unwrap();
+        let at_ready = format!("/proc/self/fd/{}/ready", open.as_raw_fd());
         let ready = UnixDatagram::bind(&at_ready).unwrap();
         let log = std::fs::File::create(root.join("web.log")).unwrap();
         let server = Self::command(root, &["web"])
@@ -1564,9 +1566,36 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     assert_eq!(event["env"]["about"]["head"], r.head);
     // Both refs are where they were. A backup put back looks the same.
     r.assert_unrecorded(&mark);
+    // The operator is told what this case needs. To ask changes nothing.
+    let said = ok_both(&mut r.receive("state"));
+    assert!(said.contains("no ref shows its move"), "{said}");
+    assert!(said.contains(&format!("{MAIN}: now {}", r.base)), "{said}");
+    assert!(said.contains(&format!("`renew {}`", r.id)), "{said}");
+    // Refs below a deleted one are not taken for it.
+    let below = [format!("{MAIN}/a"), format!("{MAIN}/b")];
+    let set = |args: &[&str]| {
+        let git = &["-c", "core.hooksPath=/dev/null", "update-ref"][..];
+        let args = [git, args].concat();
+        let out = r.local("owner", &args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+    };
+    set(&["-d", MAIN]);
+    for name in &below {
+        set(&[name, &r.head]);
+    }
+    let said = ok_both(&mut r.receive("state"));
+    let gone = format!("{MAIN}: now nothing, last {}", r.base);
+    assert!(said.contains(&gone), "{said}");
+    for name in &below {
+        set(&["-d", name]);
+    }
+    set(&[MAIN, &r.base]);
+    r.assert_unrecorded(&mark);
     let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:refs/heads/other")));
-    ok(&mut r.receive("renew"));
+    ok(r.receive("renew").args(["--reason", "no backup came back"]));
+    let said = r.reports();
+    assert!(said.contains("was renewed: no backup came back"), "{said}");
     r.receiver = r.probe(None).receiver;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     ok(&mut r.landing(&mark));
@@ -1776,7 +1805,7 @@ async fn a_landing_that_lost_a_lock_is_reported() {
 #[tokio::test]
 async fn an_end_that_cannot_be_recorded_is_reported() {
     let forge = Forge::start().await;
-    let r = Repo::new(&forge, "unrecorded", false).await;
+    let mut r = Repo::new(&forge, "unrecorded", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
     let mut push = Repo::spawn(&mut r.landing(&mark));
@@ -1794,6 +1823,17 @@ async fn an_end_that_cannot_be_recorded_is_reported() {
         "{said}"
     );
     assert!(r.reports().contains(said), "{}", r.reports());
+    // A renewal is the way past it, though it cannot read the record either.
+    let out = r.fence(&r.mark_after(&mark, None)).output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out).contains(&format!("`renew {}`", r.id)),
+        "{}",
+        text(&out)
+    );
+    ok(&mut r.receive("renew"));
+    r.receiver = r.probe(None).receiver;
+    ok(&mut r.fence(&r.mark_after(&mark, None)));
 }
 
 /// The hub is away when a landing loses a lock, and at the next question. Once it

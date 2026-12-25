@@ -7,20 +7,27 @@ set -eu
 src=$(cd "$(dirname "$0")" && pwd)
 . "$src/rehearse-setup.sh"
 
-# Told to stop, a process says so, works on, and in the end fails.
+# The helper tells versions by the program that runs, so each is a real one: a shell
+# with its name behind it. Told to stop, a process says so, works on, and in the end
+# fails.
 program() {
-    printf '#!/bin/sh\n# %s\n' "$1"
-    cat <<SCRIPT
+    if [ "$1" = script ]; then printf '#!/bin/sh\nexit 1\n'; return; fi
+    cat "$(readlink -f /bin/sh)"
+    printf '\n%s\n' "$1"
+}
+cat > run.sh <<SCRIPT
 trap 'echo told > $base/home/\$1.told; read -r go < $base/home/\$1.end; exit 3' TERM
-echo "$1 \$\$" > $base/home/\$1.runs
-echo "$1 \$\$" > $base/home/\$1.up
+version=\$(tail -n 1 /proc/\$\$/exe)
+echo "\$version \$\$" > $base/home/\$1.runs
+echo "\$version \$\$" > $base/home/\$1.up
 systemd-notify --ready
 tail -f /dev/null & wait
 SCRIPT
-}
+chmod 644 run.sh
 for slot in a b; do
     mkfifo "home/$slot.told" "home/$slot.end" "home/$slot.up"
     sed -i 's/^\[Service\]/&\nKillMode=mixed\nTimeoutStopSec=infinity/; s/^RestartSec=.*/RestartSec=0/' "$units/v3-$slot.service"
+    sed -i "s|^ExecStart=.*|ExecStart=$base/program $base/run.sh $slot|" "$units/v3-$slot.service"
 done
 exec 6<> home/a.up 7<> home/b.up
 chown -R 1:1 home
@@ -37,10 +44,12 @@ is() {
     [ "$(ctl show -P MainPID "v3-$1.service")" = "${2#* }" ]
     [ "$(ctl show -P ActiveState "v3-$1.service")" = "$3" ]
 }
-# Kill the process LAST of slot a, which systemd then starts again.
+# Kill the process LAST of slot a, which systemd then starts again. Its line can be
+# read already.
 crash() {
+    ctl reset-failed v3-a.service
     ctl kill --signal=SIGKILL --kill-whom=all v3-a.service
-    until read -r up <&6 && [ "$up" = "$1" ]; do :; done
+    until [ "$up" = "$1" ]; do read -r up <&6; done
     read -r up <&6
     ctl start v3-a.service
     is a "$up" active
@@ -65,6 +74,9 @@ ctl enable --now v3-a.service
 "$helper" verify > out
 grep -Fx 'hands_over yes' out
 old=$(cat home/a.runs)
+# A script runs as its interpreter, so nothing would tell its version.
+refuse 'is no ELF program' stage script 9
+is a "$old" active
 
 # The new version fails, and is not given time to finish. The old process goes
 # on, however often it is asked.
@@ -118,11 +130,6 @@ stage two 2
 "$helper" start-b
 crash "$old"
 came_back
-# The same after a reboot in between, with the uptime counted from zero.
-stage two 2
-echo 'another-boot 99999999999' > "private/$(readlink private/live)/from"
-crash "$old"
-came_back
 # One that crashes after the file was put back has the right version.
 stage two 2
 "$helper" start-b
@@ -132,9 +139,116 @@ old=$up
 [ "${old% *}" = one ]
 "$helper" abandon
 is a "$old" active
-echo 'another-boot 99999999999' > "private/$(readlink private/live)/until"
 "$helper" abandon
 is a "$old" active
+
+# Nor is one ended that crashes right before the new file is renamed into place, or
+# right after the old one is back, also where that rollback is cut off and comes again.
+# At that rename, `how` says what happens.
+mkfifo placing placed
+exec 8<> placing 9<> placed
+cp /usr/bin/mv real/mv
+cat > mv <<SCRIPT
+#!/bin/sh
+case "\$*" in
+    *" $base/program") read -r how < $base/how ;;
+    *) how=go ;;
+esac
+case \$how in
+    wait) echo placing > $base/placing; read -r go < $base/placed ;;
+    cut) $base/real/mv "\$@"; exit 1 ;;
+esac
+exec $base/real/mv "\$@"
+SCRIPT
+chmod 755 mv
+mount --bind mv /usr/bin/mv
+right_version() {
+    old=$up
+    [ "${old% *}" = one ]
+}
+left_alone() {
+    "$helper" rollback
+    "$helper" abandon
+    selected a
+    idle b
+    is a "$old" active
+}
+echo wait > how
+{ stage two 2 || { echo failed >&8; false; }; } 9>&- &
+staging=$!
+read -r word <&8
+[ "$word" = placing ]
+crash "$old"
+right_version
+echo go >&9
+wait "$staging"
+echo go > how
+"$helper" start-b
+left_alone
+stage two 2
+"$helper" start-b
+echo cut > how
+if "$helper" rollback; then echo 'the rollback was not cut off' >&2; exit 1; fi
+[ "$(cat private/live/phase)" = rollback ]
+crash "$old"
+right_version
+echo go > how
+left_alone
+umount /usr/bin/mv
+
+# The rejected process crashes while its program is looked at. The one that systemd
+# starts then has the version put back, and is not ended for the other.
+chown 1 placing placed
+cp /usr/bin/sha256sum real/sha256sum
+cat > sha256sum <<SCRIPT
+#!/bin/sh
+sum=\$($base/real/sha256sum "\$@") || exit
+case \$1 in
+    /proc/*)
+        read -r look < $base/look
+        case \$look in
+            wait) echo placing > $base/placing; read -r go < $base/placed ;;
+            other) sum=0 ;;
+        esac ;;
+esac
+printf '%s\n' "\$sum"
+SCRIPT
+chmod 755 sha256sum
+echo wait > look
+chmod 644 look
+stage two 2
+crash "$old"
+[ "${up% *}" = two ]
+"$helper" rollback
+mount --bind sha256sum /usr/bin/sha256sum
+{ "$helper" abandon || { echo failed >&8; false; }; } 9>&- &
+looking=$!
+read -r word <&8
+[ "$word" = placing ]
+crash "$up"
+right_version
+echo go > look
+echo go >&9
+wait "$looking"
+is a "$old" active
+# A program that is neither version is no success, and is not ended.
+echo other > look
+refuse 'runs neither' "$helper" abandon
+is a "$old" active
+# The same where the two releases have the same bytes. A process with those is left alone.
+echo go > look
+stage one 2
+"$helper" rollback
+cmp private/live/new/program private/live/old/program
+"$helper" abandon
+is a "$old" active
+echo other > look
+refuse 'runs neither' "$helper" abandon
+is a "$old" active
+umount /usr/bin/sha256sum
+"$helper" abandon
+is a "$old" active
+exec 8>&- 9>&-
 
 # The switch ends while the old process works on. No roll until it has ended.
 stage two 2

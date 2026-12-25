@@ -8,11 +8,12 @@ use async_nats::jetstream::{
 use hgl_ai_kit::{
     Hub, HubError, Place, UtcClock,
     hub::{
+        covers,
         cred::Credential,
         is_host,
         nats::{self, NatsHub, REPLIES, REQUESTS},
     },
-    testing::layout::{DUPLICATE_WINDOW, Layout, MAX_AGE, MAX_PAYLOAD},
+    testing::layout::{DUPLICATE_WINDOW, Layout, MAX_AGE, MAX_PAYLOAD, local_subject},
 };
 use sha2::{Digest, Sha256};
 
@@ -65,11 +66,21 @@ pub const APPLICATIONS: &[&str] = &[
 /// stays here until the corrections to its sign-in are read again (hgl-ai#3931).
 const ASK_NOTHING: &[&str] = &["console"];
 
+pub fn asks_nothing(unit: &str) -> bool {
+    ASK_NOTHING.contains(&unit)
+}
+
 /// Services with a login of their own, under which no agent runs, and which alone holds
 /// their key (`install console`, hgl-ai#3931). Root keeps the public half. While the hub's
 /// login still holds a whole key, an agent might too, so that key sends no request, whatever
 /// the contracts let it ask.
-pub const APART: &[&str] = &["console"];
+pub const APART: &[&str] = &["console", "release"];
+
+/// Those of [`APART`] that never have a key in the hub's login, so no agent ever could have
+/// held one, and that the hub knows only once root keeps their public half: the release holds
+/// what publishes to GitHub (`install release`, hgl-ai#4347). Stage puts their command alone
+/// into that login (hgl-ai#4444).
+pub const NEVER_HERE: &[&str] = &["release"];
 
 /// What root keeps of a key that is with a login of its own: the public half, and whose hub
 /// it is for. A host can have further v3 homes, and those have nothing to do with it.
@@ -136,6 +147,19 @@ pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
     Ok(Some(public_key(&kept.key)?))
 }
 
+/// The identities of `NEVER_HERE` that this home's hub is to know, each with its public key.
+pub fn never_here(layout: &Layout, home: &Path) -> Result<Vec<(String, String)>> {
+    let mut out = vec![];
+    for name in NEVER_HERE {
+        if let Some(key) = apart(home, name)? {
+            let unit = layout.units.iter().find(|u| u.unit == *name);
+            let id = unit.and_then(|u| u.identity.clone());
+            out.push((id.context("missing service contract")?, key));
+        }
+    }
+    Ok(out)
+}
+
 /// A user's public key, and no seed.
 pub fn public_key(text: &str) -> Result<String> {
     let key = text.trim();
@@ -149,6 +173,10 @@ pub fn public_key(text: &str) -> Result<String> {
 /// Identities with a key and no service here. Forgejo runs the receiver as a
 /// Git hook, under its own login, so its key goes there (`install landing`).
 pub const KEYS_ONLY: &[&str] = &["receiver"];
+
+/// The longest host name of a builder or a tester. `summary.v1` caps `host` there, so the
+/// lander takes no result of a longer one (contracts/README.md, "Identities").
+const WORKER_HOST_MAX: usize = 24;
 
 pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, String)>> {
     let mut out = vec![("operator".into(), layout.operator.clone())];
@@ -175,6 +203,12 @@ pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, Stri
             );
             for host in hosts {
                 ensure!(is_host(host), "invalid host");
+                ensure!(
+                    role == "bridge" || host.len() <= WORKER_HOST_MAX,
+                    "host name {host} has {} characters. The host of a {role} has at most \
+                     {WORKER_HOST_MAX}, since the lander takes no result with a longer one",
+                    host.len()
+                );
                 let identity = format!("{id}.{host}");
                 ensure!(
                     layout.account_of(&identity).as_deref() == Some(account),
@@ -191,6 +225,33 @@ pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, Stri
         }
     }
     Ok(out)
+}
+
+/// The deploy unit, its one identity, and the principal of its agent on the hub's host.
+pub const DEPLOY: &str = "deploy";
+pub const AGENT: &str = "deploy-agent";
+
+/// The principal of the deploy agent on another host. Its key is its own, under the one
+/// identity of deploy, so it can be revoked alone (hgl-ai#2777).
+pub fn agent_on(host: &str) -> String {
+    format!("{AGENT}.{host}")
+}
+
+/// The principals of the deploy agents on these other hosts, in one order for every caller.
+/// A host has one only where the profile names it, not because it has a bridge.
+pub fn remote_agents(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, String)>> {
+    let deploy = layout.units.iter().find(|u| u.unit == DEPLOY);
+    let deploy = deploy.context("missing service contract")?;
+    ensure!(
+        !deploy.per_host && deploy.identity.as_deref() == Some(DEPLOY),
+        "unexpected host scope"
+    );
+    let hosts: BTreeSet<_> = hosts.iter().collect();
+    let named = hosts.into_iter().map(|host| {
+        ensure!(is_host(host), "invalid host");
+        Ok((agent_on(host), DEPLOY.to_owned()))
+    });
+    named.collect()
 }
 
 pub struct Keys {
@@ -246,10 +307,11 @@ impl Keys {
             line.flatten().map(str::to_owned)
         };
         let full = render(layout)?;
-        Ok(full
+        let full: String = full
             .lines()
             .map(|line| narrow(line).unwrap_or_else(|| line.into()) + "\n")
-            .collect())
+            .collect();
+        Ok(single_imports(&full))
     }
     pub fn audit(&self, layout: &Layout, conf: &str) -> Result<()> {
         let accounts = self.accounts(layout)?;
@@ -270,6 +332,7 @@ jetstream {{
   store_dir: "{root}/store"
   max_memory_store: {memory}
   max_file_store: {file}
+  limits {{ default_max_consumers: {consumers} }}
 }}
 {accounts}"#,
             listen = profile.listen,
@@ -277,7 +340,8 @@ jetstream {{
             monitor = profile.monitor_addr(),
             root = root.display(),
             memory = profile.memory_bytes(),
-            file = profile.file_bytes()
+            file = profile.file_bytes(),
+            consumers = profile.stream_consumers
         )
     }
 
@@ -428,6 +492,55 @@ fn is_generation(name: &str) -> bool {
 /// Before the identity at the end of a key's line.
 const MARK: &str = "  # ";
 
+/// Each key of `conf`, after whose it is.
+pub fn keys(conf: &str) -> BTreeSet<(&str, &str)> {
+    let found = conf.lines().filter_map(|line| {
+        let (head, id) = line.split_once(MARK)?;
+        let (_, key) = head.split_once("nkey: \"")?;
+        Some((id, key.split_once('"')?.0))
+    });
+    found.collect()
+}
+
+/// Whether an import of `wide` does all that one of `narrow` does. Both have to go by their own
+/// names, or both by names under the API's prefix: `$JS.>` has every subject of `$JS.API.>` at
+/// the hub, and none of the names that a unit calls those by.
+pub fn carries(wide: &str, narrow: &str) -> bool {
+    let renamed = |subject: &str| local_subject(subject) != subject;
+    covers(wide, narrow) && renamed(wide) == renamed(narrow)
+}
+
+/// `accounts` without each import that is within another of the same account: both would carry
+/// a message to the hub. The hub exports a subject and lets a key publish it all the same.
+fn single_imports(accounts: &str) -> String {
+    let quoted = |line: &str, before: &str| -> Option<String> {
+        let (_, rest) = line.split_once(before)?;
+        Some(rest.split_once('"')?.0.to_owned())
+    };
+    let exports = accounts
+        .lines()
+        .filter(|l| l.contains("response_type: stream"));
+    let streams: BTreeSet<_> = exports.filter_map(|l| quoted(l, "{ service: \"")).collect();
+    let import = |line: &str| quoted(line, "{ service: { account: HUB, subject: \"");
+    let lines: Vec<_> = accounts.lines().map(|l| (l, import(l))).collect();
+    let mut out = String::new();
+    // The imports of one account stand together.
+    for block in lines.chunk_by(|a, b| a.1.is_some() == b.1.is_some()) {
+        for (line, subject) in block {
+            let within = subject.as_ref().is_some_and(|s| {
+                let mut others = block.iter().filter_map(|(_, o)| o.as_ref());
+                others
+                    .any(|o| o != s && carries(o, s) && streams.contains(o) == streams.contains(s))
+            });
+            if !within {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 /// The configuration that follows the one in force.
 pub struct Next {
     pub conf: String,
@@ -438,8 +551,16 @@ pub struct Next {
 /// reload changes its name. So the name stays, with the generation of the new body beside
 /// it. Any other change gets a name that no server from before can have: `earlier` are those
 /// that may run now, and one that has taken more by a reload still has the name of what it
-/// was started with.
-pub fn next(old: &str, conf: &str, earlier: &[&str]) -> Result<Next> {
+/// was started with. A reload also takes rights away. Only `takes` does that, for a caller that
+/// knows that no version in use needs them. The keys of `ended` go by a reload too: each is
+/// one of several of its identity, so no other principal loses anything with it.
+pub fn next(
+    old: &str,
+    conf: &str,
+    earlier: &[&str],
+    takes: bool,
+    ended: &[String],
+) -> Result<Next> {
     let name = checked_name(old)?;
     let body = |conf: &'_ str| conf.split_once('\n').map(|(_, body)| body.to_owned());
     let (was, body) = body(old).zip(body(conf)).context("unknown config")?;
@@ -447,12 +568,13 @@ pub fn next(old: &str, conf: &str, earlier: &[&str]) -> Result<Next> {
         let (conf, change) = (old.into(), Change::default());
         return Ok(Next { conf, change });
     }
-    let change = change::between(old, conf).unwrap_or_else(|e| Change {
+    let change = change::ending(old, conf, ended).unwrap_or_else(|e| Change {
         settings: vec![format!("the file in force cannot be compared: {e}")],
         ..Default::default()
     });
     let own = generation(&body);
-    let name = if change.only_adds() {
+    let by_reload = takes && change.settings.is_empty() && !change.ends;
+    let name = if by_reload || change.only_adds() {
         name
     } else if own == name || earlier.contains(&&*own) {
         generation(&format!("{old}{body}"))
@@ -740,6 +862,49 @@ mod tests {
         assert_eq!(local_url("0.0.0.0", 4222), "nats://127.0.0.1:4222");
         assert_eq!(local_url("2001:db8::1", 4222), "nats://[2001:db8::1]:4222");
         assert_eq!(connect_host("::"), "::1");
+    }
+
+    /// hgl-ai#4716: the lander takes no result of a worker whose host has a longer name.
+    #[test]
+    fn a_worker_gets_no_identity_on_a_host_with_a_name_over_24_characters() {
+        let (fits, long) = ("a".repeat(24), "a".repeat(25));
+        for worker in crate::requests::WORKERS {
+            let mut layout = contracts().unwrap();
+            for u in &mut layout.units {
+                if crate::requests::WORKERS.contains(&u.unit.as_str()) {
+                    u.per_host = u.unit == worker;
+                }
+            }
+            let made = principals(&layout, &["one".into(), fits.clone()]).unwrap();
+            assert!(made.iter().any(|(_, id)| *id == format!("{worker}.{fits}")));
+            let why = principals(&layout, &["one".into(), long.clone()])
+                .unwrap_err()
+                .to_string();
+            for part in [&long, "25 characters", worker, "at most 24", "lander"] {
+                assert!(why.contains(part), "{part}: {why}");
+            }
+        }
+        // A bridge states its host in no such result.
+        let mut layout = contracts().unwrap();
+        for u in &mut layout.units {
+            u.per_host = u.unit == "bridge";
+        }
+        let made = principals(&layout, std::slice::from_ref(&long)).unwrap();
+        assert!(made.iter().any(|(_, id)| *id == format!("bridge.{long}")));
+    }
+
+    /// hgl-ai#2777: a bridge brings no agent, and an agent no identity.
+    #[test]
+    fn a_remote_agent_is_selected_and_has_the_one_identity_of_deploy() {
+        let layout = contracts().unwrap();
+        let hosts = ["one", "two", "three"].map(String::from);
+        let made = principals(&layout, &hosts).unwrap();
+        assert!(made.iter().all(|(p, _)| !p.starts_with("deploy-agent.")));
+        let agents = remote_agents(&layout, &["two".into(), "three".into()]).unwrap();
+        let wanted =
+            ["deploy-agent.three", "deploy-agent.two"].map(|p| (p.into(), "deploy".into()));
+        assert_eq!(agents, wanted);
+        assert!(remote_agents(&layout, &["../two".into()]).is_err());
     }
 
     /// hgl-ai#3931: which key of the console may ask, now and once `ASK_NOTHING` lets it.

@@ -26,8 +26,24 @@ fn err(out: &Output) -> String {
 }
 
 fn cap(args: &[&str]) -> Command {
-    let mut cmd = Command::new(binary());
+    let mut cmd = in_step(Command::new(binary()));
     cmd.arg("cap").args(args);
+    cmd
+}
+
+/// `cmd` in the step that runs this test. In a sandbox its caps can take no share, and the
+/// cap of the step, which holds them, may be of a version without shares. So they run as in
+/// a step that was admitted. The cases of the admission itself skip themselves there.
+#[cfg(target_os = "linux")]
+fn in_step(mut cmd: Command) -> Command {
+    if hgl_ai_cap::admission::confined() {
+        cmd.env(hgl_ai_cap::POOLED_ENV, "1");
+    }
+    cmd
+}
+
+#[cfg(not(target_os = "linux"))]
+fn in_step(cmd: Command) -> Command {
     cmd
 }
 
@@ -40,6 +56,10 @@ fn check(args: &[&str], out: &Output) -> Value {
     let mut lines = stderr.lines().collect::<Vec<_>>();
     let last = lines.pop().expect("no result or error");
     for line in lines {
+        // A busy host makes a cap wait, and it says so.
+        if line.starts_with("hgl-ai cap: ") {
+            continue;
+        }
         let soft: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("{stderr}"));
         assert_eq!(soft["cap"], "soft");
         record["lines"].as_array_mut().unwrap().push(soft);
@@ -59,11 +79,19 @@ fn check(args: &[&str], out: &Output) -> Value {
     }
     let inputs = inputs::Inputs::new();
     let unit = UnitToml::load(&inputs.unit_toml()).unwrap();
-    assert_eq!(unit.provides, ["cmd.cap.run.v1"]);
+    assert_eq!(unit.provides, ["cmd.cap.run.v1", "cmd.cap.run.v2"]);
     assert!(unit.consumes.is_empty());
     let mut schemas = Contracts::open(&[inputs.contracts()]).unwrap();
-    let errors = schemas.check(&unit.provides[0], &record);
-    assert!(errors.is_empty(), "{errors:?} {record}");
+    // A 125 without a result is v2's alone. A command's own 125 is in both.
+    let not_admitted = code == 125 && record.get("result").is_none();
+    for id in &unit.provides {
+        let errors = schemas.check(id, &record);
+        if not_admitted && id == "cmd.cap.run.v1" {
+            assert!(!errors.is_empty(), "{id} takes {record}");
+            continue;
+        }
+        assert!(errors.is_empty(), "{id}: {errors:?} {record}");
+    }
     record
 }
 
@@ -71,7 +99,7 @@ fn check(args: &[&str], out: &Output) -> Value {
 fn a_cap_child_argument_that_is_not_utf8_still_runs() {
     use std::os::unix::ffi::OsStrExt as _;
     let arg = std::ffi::OsStr::from_bytes(b"a\xffb");
-    let out = std::process::Command::new(binary())
+    let out = in_step(Command::new(binary()))
         .args(["cap", "1G", "--time", "20s", "--", "/bin/echo"])
         .arg(arg)
         .output()
@@ -86,7 +114,7 @@ fn a_cap_child_argument_that_is_not_utf8_still_runs() {
 #[test]
 fn cap_passes_status_and_reports_limits() {
     let cap = |args: &[&str]| {
-        Command::new(binary())
+        in_step(Command::new(binary()))
             .arg("cap")
             .args(args)
             .output()
@@ -293,7 +321,7 @@ fn a_command_that_loses_the_scope_report_runs_once() {
 #[cfg(target_os = "linux")]
 fn an_unwritable_scope_report_falls_back_before_the_command_runs() {
     let args = ["512M", "--", "sh", "-c", "echo ran; exit 5"];
-    let out = Command::new("sh")
+    let out = in_step(Command::new("sh"))
         .args(["-c", r#"trap '' XFSZ; ulimit -f 0; exec "$@""#, "sh"])
         .arg(binary())
         .arg("cap")
@@ -483,16 +511,42 @@ fn every_writable_grant_of_a_fetch_is_writable() {
     }
 }
 
+/// What a change of a file's metadata would alter. Any change sets the last two.
+fn state(path: &std::path::Path) -> [i64; 6] {
+    use std::os::unix::fs::MetadataExt;
+    let m = path.symlink_metadata().unwrap();
+    let (mode, owner) = (m.mode().into(), m.uid().into());
+    [
+        mode,
+        owner,
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ]
+}
+
 /// The listing and the extraction of a recipe source, as the builder runs them.
 #[test]
 fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for name in ["made/tree", "run/tree", "other"] {
         std::fs::create_dir_all(root.join(name)).unwrap();
     }
-    std::fs::write(root.join("made/tree/file"), "fixture").unwrap();
+    let file = root.join("made/tree/file");
+    std::fs::write(&file, "fixture").unwrap();
+    // The archive's mode and time, which the extraction sets.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let times = std::fs::FileTimes::new().set_modified(old);
+    std::fs::File::open(&file)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
     std::fs::write(root.join("other/private"), "private").unwrap();
+    let before = ["other", "other/private"].map(|name| state(&root.join(name)));
     let made = Command::new("tar")
         .args(["-czf", "run/archive", "-C", "made/tree", "file"])
         // On macOS, no second entry for the file's attributes.
@@ -518,6 +572,9 @@ fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
             std::fs::read(root.join("run/tree/file")).unwrap(),
             b"fixture"
         );
+        let made = root.join("run/tree/file").metadata().unwrap();
+        assert_eq!(made.permissions().mode() & 0o7777, 0o500);
+        assert_eq!(made.modified().unwrap(), old);
     }
     run(&[
         "sh",
@@ -525,14 +582,273 @@ fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
         r#"if tar -xf run/archive -C other 2>/dev/null; then exit 11; fi
         if (echo no > other/new) 2>/dev/null; then exit 12; fi
         if (echo no > new) 2>/dev/null; then exit 13; fi
-        if cat other/private 2>/dev/null; then exit 14; fi"#,
+        if cat other/private 2>/dev/null; then exit 14; fi
+        for name in other other/private; do
+            if chmod 700 "$name" 2>/dev/null; then exit 15; fi
+            if touch -t 200001010000 "$name" 2>/dev/null; then exit 16; fi
+        done
+        chmod 700 run/tree/file
+        touch -t 200001010000 run/tree/file"#,
     ]);
+    let after = ["other", "other/private"].map(|name| state(&root.join(name)));
+    assert_eq!(after, before);
     assert!(!root.join("new").exists());
     let left: Vec<_> = std::fs::read_dir(root.join("other"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(left, ["private"]);
+}
+
+/// Runs only as the command of the test below, with `run` writable, and `other/file`
+/// outside it both by name and as standard input.
+#[test]
+#[cfg(target_os = "linux")]
+fn metadata_helper() {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let Some(root) = std::env::var_os("CAP_METADATA").map(PathBuf::from) else {
+        return;
+    };
+    // FS_IOC_SETFLAGS, and the number of fchmodat2, which libc may not wrap.
+    const SET_FLAGS: usize = 0x4008_6602;
+    const FCHMODAT2: libc::c_long = 452;
+    let call = |nr: libc::c_long, args: [usize; 5]| {
+        let [a, b, c, d, e] = args;
+        // SAFETY: each pointer among the arguments is null or to a value that is live.
+        errno(unsafe { libc::syscall(nr, a, b, c, d, e) })
+    };
+    let here = libc::AT_FDCWD as usize;
+    let (itself, empty) = (
+        libc::AT_SYMLINK_NOFOLLOW as usize,
+        libc::AT_EMPTY_PATH as usize,
+    );
+    let times = [0i64; 4];
+    let times = times.as_ptr() as usize;
+
+    let dir = std::fs::File::open(root.join("run")).unwrap();
+    let dir = dir.as_raw_fd() as usize;
+    let absolute = root.join("other/file");
+    // `run/leads` is a link to the file outside.
+    for (at, name) in [
+        (here, absolute.to_str().unwrap()),
+        (here, "other/file"),
+        (here, "other"),
+        (here, "run/leads"),
+        (here, "run/../other/file"),
+        (here, "/proc/self/cwd/other/file"),
+        (here, "/proc/self/fd/0"),
+        (dir, "../other/file"),
+        (dir, "leads"),
+        (dir, ".."),
+    ] {
+        let path = CString::new(name).unwrap();
+        let path = path.as_ptr() as usize;
+        for (nr, args) in [
+            (libc::SYS_fchmodat, [at, path, 0o700, 0, 0]),
+            (FCHMODAT2, [at, path, 0o700, 0, 0]),
+            (libc::SYS_utimensat, [at, path, times, 0, 0]),
+            (libc::SYS_utimensat, [at, path, 0, 0, 0]),
+        ] {
+            assert_eq!(call(nr, args), libc::EPERM, "{name} {nr}");
+        }
+        #[cfg(target_arch = "x86_64")]
+        if at == here {
+            assert_eq!(
+                call(libc::SYS_chmod, [path, 0o700, 0, 0, 0]),
+                libc::EPERM,
+                "{name}"
+            );
+        }
+    }
+
+    // Open files: standard input, and one opened by its place only.
+    let pinned = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(&absolute)
+        .unwrap();
+    let none = c"".as_ptr() as usize;
+    for fd in [0, pinned.as_raw_fd() as usize] {
+        for (nr, args) in [
+            (libc::SYS_fchmod, [fd, 0o700, 0, 0, 0]),
+            (FCHMODAT2, [fd, none, 0o700, empty, 0]),
+            (libc::SYS_utimensat, [fd, 0, times, 0, 0]),
+            (libc::SYS_utimensat, [fd, none, times, empty, 0]),
+        ] {
+            assert_eq!(call(nr, args), libc::EPERM, "{fd} {nr}");
+        }
+    }
+
+    // Refused for every file, the run's own too.
+    let file = root.join("run/file");
+    let path = CString::new(file.to_str().unwrap()).unwrap();
+    let path = path.as_ptr() as usize;
+    let name = c"user.cap".as_ptr() as usize;
+    let keep = usize::MAX;
+    for (nr, args) in [
+        (libc::SYS_fchownat, [here, path, keep, keep, 0]),
+        (libc::SYS_fchown, [0, keep, keep, 0, 0]),
+        (libc::SYS_setxattr, [path, name, name, 1, 0]),
+        (libc::SYS_fsetxattr, [0, name, name, 1, 0]),
+        (libc::SYS_removexattr, [path, name, 0, 0, 0]),
+    ] {
+        assert_eq!(call(nr, args), libc::EPERM, "{nr}");
+    }
+    let flags = 0i64;
+    let flags = &raw const flags as usize;
+    assert_eq!(
+        call(libc::SYS_ioctl, [0, SET_FLAGS, flags, 0, 0]),
+        libc::ENOTTY
+    );
+    // A listener of its own. The kernel would refuse the null filter with EFAULT.
+    let listener = [
+        libc::SECCOMP_SET_MODE_FILTER as usize,
+        libc::SECCOMP_FILTER_FLAG_NEW_LISTENER as usize,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(call(libc::SYS_seccomp, listener), libc::EACCES);
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(call(libc::SYS_utimes, [path, 0, 0, 0, 0]), libc::EPERM);
+        // fchmod, fchown and utimensat.
+        for (nr, args) in [(94, [0, 0o700, 0]), (95, [0, -1, -1]), (320, [0, 0, 0])] {
+            assert_eq!(call32(nr, args), -libc::EPERM, "{nr}");
+        }
+        assert_eq!(call32(54, [0, 0x4004_6602, 0]), -libc::ENOTTY);
+    }
+
+    // What stays, by each way to name a file of the run.
+    let mode = |path: &std::path::Path| path.metadata().unwrap().mode() & 0o7777;
+    let set = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(&file, 0o640);
+    assert_eq!(mode(&file), 0o640);
+    let open = std::fs::File::open(&file).unwrap();
+    open.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    assert_eq!(mode(&file), 0o600);
+    let fd = open.as_raw_fd() as usize;
+    assert_eq!(call(libc::SYS_utimensat, [fd, 0, times, 0, 0]), 0);
+    assert_eq!(file.metadata().unwrap().mtime(), 0);
+    let by_fd = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+    let by_fd = [here, by_fd.as_ptr() as usize, 0o640, 0, 0];
+    assert_eq!(call(libc::SYS_fchmodat, by_fd), 0);
+    let short = c"file".as_ptr() as usize;
+    assert_eq!(call(FCHMODAT2, [dir, short, 0o400, itself, 0]), 0);
+    assert_eq!(mode(&file), 0o400);
+    // A link itself has times and no mode.
+    let link = c"leads".as_ptr() as usize;
+    assert_eq!(call(libc::SYS_utimensat, [dir, link, times, itself, 0]), 0);
+    let leads = root.join("run/leads").symlink_metadata().unwrap();
+    assert_eq!((leads.mtime(), leads.mtime_nsec()), (0, 0));
+    let link = [dir, link, 0o700, itself, 0];
+    assert_eq!(call(FCHMODAT2, link), libc::EOPNOTSUPP);
+    // A directory that its mode closes can be opened again.
+    let sub = root.join("run/sub");
+    std::fs::create_dir(&sub).unwrap();
+    set(&sub, 0);
+    set(&sub, 0o700);
+    let dot = c".".as_ptr() as usize;
+    assert_eq!(call(libc::SYS_utimensat, [dir, dot, times, 0, 0]), 0);
+
+    // Only a directory can have a last slash.
+    let change = |path: &str, mode| {
+        let path = CString::new(path).unwrap();
+        call(FCHMODAT2, [here, path.as_ptr() as usize, mode, 0, 0])
+    };
+    assert_eq!(change("run/sub/", 0o710), 0);
+    assert_eq!(change("run/sub/.", 0o700), 0);
+    let before = state(&file);
+    for name in ["run/file", &format!("/proc/self/fd/{fd}")] {
+        for end in ["/", "/."] {
+            let path = CString::new(format!("{name}{end}")).unwrap();
+            let path = path.as_ptr() as usize;
+            for (nr, args) in [
+                (libc::SYS_fchmodat, [here, path, 0o700, 0, 0]),
+                (FCHMODAT2, [here, path, 0o700, itself, 0]),
+                (libc::SYS_utimensat, [here, path, 0, 0, 0]),
+                (libc::SYS_utimensat, [here, path, 0, itself, 0]),
+            ] {
+                assert_eq!(call(nr, args), libc::ENOTDIR, "{name}{end} {nr}");
+            }
+        }
+    }
+    assert_eq!(state(&file), before);
+
+    // The longest path, and one byte more. Neither starts at the start of a page.
+    let mut pages = vec![0u8; 3 * 4096];
+    let start = 4096 - pages.as_ptr() as usize % 4096 + 100;
+    for (first, dots, want) in [("run//", 2043, 0), ("run/", 2044, libc::ENAMETOOLONG)] {
+        let path = format!("{first}{}file", "./".repeat(dots));
+        assert_eq!(path.len(), if want == 0 { 4095 } else { 4096 });
+        pages[start..start + path.len()].copy_from_slice(path.as_bytes());
+        let path = pages[start..].as_ptr() as usize;
+        assert_eq!(call(FCHMODAT2, [here, path, 0o440, 0, 0]), want);
+    }
+
+    // Its own working directory, which is not cap's. The same name exists below both.
+    let near = sub.join("run/file");
+    std::fs::create_dir(sub.join("run")).unwrap();
+    std::fs::write(&near, "near").unwrap();
+    std::os::unix::fs::symlink("/proc/self/cwd", sub.join("here")).unwrap();
+    std::env::set_current_dir(&sub).unwrap();
+    let before = state(&file);
+    for (path, bits) in [
+        ("run/file", 0o711),
+        ("/proc/self/cwd/run/file", 0o722),
+        ("/proc/thread-self/cwd/run/file", 0o733),
+    ] {
+        assert_eq!(change(path, bits), 0, "{path}");
+        assert_eq!(mode(&near), bits as u32, "{path}");
+    }
+    // Through a link cap would find its own, so this is refused.
+    assert_eq!(change("here/run/file", 0o744), libc::ELOOP);
+    assert_eq!(mode(&near), 0o733);
+    assert_eq!(state(&file), before);
+}
+
+/// Neither by name, through a link nor by an open file. What the run owns it can change.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_source_run_changes_metadata_in_its_own_directory_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["run", "other"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("file"), dir).unwrap();
+    }
+    std::os::unix::fs::symlink("../other/file", root.join("run/leads")).unwrap();
+    let outside = ["", "other", "other/file"].map(|name| root.join(name));
+    let before = outside.each_ref().map(|path| state(path));
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "1G",
+        "--profile",
+        "source",
+        "--writable",
+        "run",
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "metadata_helper",
+        // The process's first thread, which any kernel lets cap serve.
+        "--test-threads=1",
+    ];
+    let out = cap(&args)
+        .current_dir(&root)
+        .env("CAP_METADATA", &root)
+        .stdin(std::fs::File::open(root.join("other/file")).unwrap())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{out:?}");
+    check(&args, &out);
+    assert_eq!(outside.each_ref().map(|path| state(path)), before);
 }
 
 /// Runs only as the command of the test below, which gives the address it listens on.
@@ -679,6 +995,260 @@ fn a_readable_directory_is_never_writable_and_can_hold_a_writable_one() {
     }
     for name in ["src/file", "clone/file"] {
         assert_eq!(std::fs::read(root.join(name)).unwrap(), b"fixture");
+    }
+}
+
+/// A HOME as the single-user install makes it, with a credential, and the person's own.
+#[cfg(target_os = "macos")]
+fn single_user_home(root: &std::path::Path) -> PathBuf {
+    let home = root.join("stack");
+    for dir in [home.join("single-user"), root.join("person")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for file in [
+        home.join("single-user/credential"),
+        root.join("person/file"),
+    ] {
+        std::fs::write(file, "private").unwrap();
+    }
+    home
+}
+
+// What the single-user install asks of cap before it starts a service (hgl-ai#5423).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_single_user_stack_hides_its_credential_the_person_and_launchctl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = single_user_home(&root);
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let script = r#"for file do
+    if (cat "$file") >/dev/null 2>&1; then exit 11; fi
+done
+code=0
+/bin/launchctl version >/dev/null 2>&1 || code=$?
+test "$code" = 126 || exit 12
+echo ok > "$WORK/out""#;
+    let script = format!("WORK=$1; shift; {script}");
+    for profile in [
+        "seat",
+        "implementor",
+        "reviewer",
+        "build",
+        "test",
+        "fetch",
+        "source",
+    ] {
+        let (credential, person) = (
+            home.join("single-user/credential"),
+            root.join("person/file"),
+        );
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--writable",
+            work.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-ceu",
+            &script,
+            "sh",
+            work.to_str().unwrap(),
+            credential.to_str().unwrap(),
+            person.to_str().unwrap(),
+        ];
+        let out = cap(&args)
+            .env("HOME", &home)
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        if checked_sandbox_run(&args, &out) {
+            std::fs::remove_file(work.join("out")).unwrap();
+        }
+    }
+}
+
+// A plain cap in the run is under the rules itself and can read no process.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_plain_cap_works_inside_a_single_user_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = single_user_home(&root);
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let bin = binary();
+    // The worker holds the output open, so the substitution ends only once it is gone.
+    // Nobody writes to the fifo: a reader of it ends by a signal alone.
+    let script = r#"mkfifo hold
+"$1" cap 64M -- /bin/sh -c 'exit 0' 2>clean || exit 11
+code=0
+"$1" cap 64M -- /bin/sh -c 'exit 7' 2>failed || code=$?
+test "$code" = 7 || exit 12
+out=$("$1" cap 64M -- /bin/sh -c '/bin/cat hold & echo started' 2>left) || exit 13
+test "$out" = started || exit 14
+code=0
+"$1" cap 64M -- /bin/sh -c 'kill -TERM $PPID; exec /bin/cat hold' 2>stopped || code=$?
+test "$code" = 143 || exit 15"#;
+    let args = [
+        "1G",
+        // Only a guard against a worker that is never stopped.
+        "--time",
+        "120s",
+        "--profile",
+        "implementor",
+        "--writable",
+        work.to_str().unwrap(),
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+        "sh",
+        bin.to_str().unwrap(),
+    ];
+    let out = cap(&args)
+        .env("HOME", &home)
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    if !checked_sandbox_run(&args, &out) {
+        return;
+    }
+    for (name, status, stopped) in [
+        ("clean", 0, false),
+        ("failed", 7, false),
+        ("left", 0, false),
+        ("stopped", 143, true),
+    ] {
+        let text = std::fs::read_to_string(work.join(name)).unwrap();
+        let result: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(result["cap"], "result", "{name}: {text}");
+        assert_eq!(result["status"], status, "{name}: {text}");
+        assert_eq!(result["stopped"], stopped, "{name}: {text}");
+    }
+}
+
+// The rules deny process information to the run, not to cap, which is outside them.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_memory_limit_holds_under_the_single_user_rules() {
+    if hgl_ai_cap::seatbelt::probe::is_confined().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = single_user_home(&dir.path().canonicalize().unwrap());
+    let exe = std::env::current_exe().unwrap();
+    // The process over the limit is a child of the command.
+    let args = [
+        "16M",
+        "--no-address-limit",
+        "--profile",
+        "build",
+        "--readable",
+        exe.parent().unwrap().to_str().unwrap(),
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"exec 2>/dev/null; "$1" --exact resident_helper; exit 3"#,
+        "sh",
+        exe.to_str().unwrap(),
+    ];
+    let out = cap(&args)
+        .env("HOME", &home)
+        .env("CAP_RESIDENT_HELPER", "1")
+        .current_dir(exe.parent().unwrap())
+        .output()
+        .unwrap();
+    let record = check(&args, &out);
+    assert_eq!(record["exit"], 137, "{record}");
+    assert_eq!(record["result"]["memory_limit"], true, "{record}");
+}
+
+// A seat reaches its turn's bridge on loopback, and no other service of the person.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_single_user_seat_reaches_only_its_endpoint_on_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = single_user_home(&root);
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let listen = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let (bridge, other) = (listen(), listen());
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port().to_string();
+    let (reached, refused) = (port(&bridge), port(&other));
+    let script = r#"(exec 3<>"/dev/tcp/127.0.0.1/$1") || exit 11
+if (exec 3<>"/dev/tcp/127.0.0.1/$2") 2>/dev/null; then exit 12; fi"#;
+    let args = [
+        "1G",
+        "--profile",
+        "implementor",
+        "--writable",
+        work.to_str().unwrap(),
+        "--",
+        "/bin/bash",
+        "-c",
+        script,
+        "bash",
+        &reached,
+        &refused,
+    ];
+    let out = cap(&args)
+        .env("HOME", &home)
+        .env("HGL_AI_NOTE_ENDPOINT", format!("127.0.0.1:{reached}"))
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    checked_sandbox_run(&args, &out);
+}
+
+// The Rust of a Mac build home (hgl-ai#4540): `$HOME/toolchain` runs under build and
+// test, cannot be changed there, and is refused under fetch and source. A link
+// grants nothing.
+#[test]
+fn the_toolchain_of_the_home_runs_under_build_and_test_and_nowhere_else() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let program = |tree: &std::path::Path| {
+        std::fs::create_dir_all(tree.join("bin")).unwrap();
+        let tool = tree.join("bin/tool");
+        std::fs::write(&tool, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let real = root.join("real-home");
+    program(&real.join("toolchain"));
+    let linked = root.join("linked-home");
+    program(&root.join("elsewhere"));
+    std::fs::create_dir(&linked).unwrap();
+    symlink(root.join("elsewhere"), linked.join("toolchain")).unwrap();
+    let runs = r#"out=$("$1/toolchain/bin/tool") || exit 11
+test "$out" = ok || exit 12
+if (echo x >> "$1/toolchain/bin/tool") 2>/dev/null; then exit 13; fi"#;
+    let refused = r#"if "$1/toolchain/bin/tool" >/dev/null 2>&1; then exit 14; fi"#;
+    for (home, profile, script) in [
+        (&real, "build", runs),
+        (&real, "test", runs),
+        (&real, "fetch", refused),
+        (&real, "source", refused),
+        (&linked, "build", refused),
+        (&linked, "test", refused),
+    ] {
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--",
+            "sh",
+            "-c",
+            script,
+            "sh",
+            home.to_str().unwrap(),
+        ];
+        let out = cap(&args).env("HOME", home).output().unwrap();
+        checked_sandbox_run(&args, &out);
     }
 }
 
@@ -927,6 +1497,476 @@ if (echo forbidden > login/sessions/other/out) 2>/dev/null; then exit 15; fi
             }
         }
     }
+}
+
+#[test]
+fn reviewer_reads_linked_worktree_git_history_without_store_writes() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let empty_config = root.join("gitconfig");
+    fs::write(&empty_config, "").unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    let seed = root.join("seed");
+    let standalone = root.join("standalone");
+    let work = root.join("work");
+    let common = work.join("clones/demo");
+    let locks = work.join("clones/.locks");
+    let other_clone = work.join("clones/other");
+    let other_src = work.join("other/other-src");
+    let src = work.join(".tasks/demo#1/demo#1/src");
+    let login = root.join("login");
+    let session = login.join("sessions/mine");
+    for path in [
+        &seed,
+        &standalone,
+        &locks,
+        &other_clone,
+        other_src.parent().unwrap(),
+        src.parent().unwrap(),
+        &session,
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    git(&standalone, &["init", "--quiet"]);
+    fs::write(standalone.join("solo.txt"), "solo\n").unwrap();
+    git(&standalone, &["add", "solo.txt"]);
+    git(&standalone, &["commit", "--quiet", "-m", "solo"]);
+    let standalone_rev = git(&standalone, &["rev-parse", "HEAD"]);
+    git(&seed, &["init", "--quiet"]);
+    git(&seed, &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(seed.join("file.txt"), "first\n").unwrap();
+    git(&seed, &["add", "file.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "first"]);
+    let rev_a = git(&seed, &["rev-parse", "HEAD"]);
+    fs::write(seed.join("file.txt"), "second\n").unwrap();
+    git(&seed, &["add", "file.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "second"]);
+    let rev_b = git(&seed, &["rev-parse", "HEAD"]);
+    let seed_s = seed.to_str().unwrap();
+    let common_s = common.to_str().unwrap();
+    let other_s = other_src.to_str().unwrap();
+    let src_s = src.to_str().unwrap();
+    git(&root, &["clone", "--quiet", "--bare", seed_s, common_s]);
+    let o_args = ["worktree", "add", "--quiet", "-b", "café", other_s, &rev_a];
+    let s_args = ["worktree", "add", "--quiet", "--detach", src_s, &rev_b];
+    git(&common, &o_args);
+    git(&common, &s_args);
+    let gitdir_of = |checkout: &std::path::Path| {
+        let text = fs::read_to_string(checkout.join(".git")).unwrap();
+        std::path::PathBuf::from(text.trim_end().strip_prefix("gitdir: ").unwrap())
+    };
+    let gitdir = gitdir_of(&src);
+    let other_gitdir = gitdir_of(&other_src);
+    fs::write(locks.join("demo.lock"), "lock-fixture").unwrap();
+    fs::write(work.join("clones/credential"), "secret-fixture").unwrap();
+    fs::write(common.join("credential"), "secret-fixture").unwrap();
+    fs::write(other_clone.join("secret"), "other-clone-secret").unwrap();
+    fs::write(login.join("service.key"), "login-secret").unwrap();
+    fs::write(
+        gitdir.join("FETCH_HEAD"),
+        format!("{rev_b}\t\tbranch 'topic' of https://user:secret@forge.invalid/demo.git\n"),
+    )
+    .unwrap();
+    fs::write(
+        gitdir.join("config.worktree"),
+        "[http]\n\textraHeader = Authorization: Bearer worktree-secret\n",
+    )
+    .unwrap();
+    fs::create_dir_all(gitdir.join("refs/bisect")).unwrap();
+    fs::write(gitdir.join("refs/bisect/bad"), format!("{rev_b}\n")).unwrap();
+
+    let script = r#"set -eu
+export HOME="$SESSION"
+head_log=$(git -C "$SRC" log -1 --format=%H)
+test "$head_log" = "$REV_B"
+diff_out=$(git -C "$SRC" diff "$REV_A" "$REV_B")
+printf '%s\n' "$diff_out" | grep -q -- '-first'
+printf '%s\n' "$diff_out" | grep -q -- '+second'
+test "$(git -C "$SRC" rev-parse refs/heads/topic)" = "$REV_B"
+test "$(git -C "$SRC" rev-parse refs/bisect/bad)" = "$REV_B"
+test "$(git -C "$SRC" ls-files)" = "file.txt"
+status_out=$(git -C "$SRC" status --porcelain)
+test -z "$status_out"
+if git -C "$SRC" rev-parse --verify FETCH_HEAD >/dev/null 2>&1; then exit 25; fi
+if git -C "$SESSION" log -1 >/dev/null 2>&1; then exit 10; fi
+test "$(git -C "$STANDALONE" log -1 --format=%H)" = "$STANDALONE_REV"
+if printf 'forbidden-store-write-canary\n' | git -C "$SRC" hash-object -w --stdin >/dev/null 2>&1; then exit 11; fi
+if git -C "$SRC" update-ref refs/heads/forbidden "$REV_B" 2>/dev/null; then exit 12; fi
+if git -C "$SRC" tag forbidden "$REV_B" 2>/dev/null; then exit 13; fi
+if (echo no > "$COMMON/objects/forbidden") 2>/dev/null; then exit 14; fi
+if (echo no > "$COMMON/refs/forbidden") 2>/dev/null; then exit 15; fi
+if (echo no > "$GITDIR/forbidden") 2>/dev/null; then exit 16; fi
+if (echo no > "$SRC/forbidden") 2>/dev/null; then exit 17; fi
+for file in "$COMMON/config" "$LOCKS/demo.lock" "$WORK/clones/credential" "$COMMON/credential" "$GITDIR/FETCH_HEAD" "$GITDIR/config.worktree" "$GITDIR/HEAD" "$GITDIR/commondir" "$GITDIR/gitdir" "$OTHER_GITDIR/HEAD" "$OTHER_CLONE/secret" "$LOGIN/service.key"; do
+    if cat "$file" >/dev/null 2>&1; then exit 18; fi
+done
+for d in "$WORK/clones" "$LOCKS" "$COMMON/worktrees" "$GITDIR"; do
+    if ls "$d" >/dev/null 2>&1; then exit 19; fi
+done
+printf '%s' "$head_log"
+"#;
+    let seat = root.join("seat-example");
+    fs::write(&seat, format!("#!/bin/sh\n{script}")).unwrap();
+    fs::set_permissions(&seat, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for pack in [false, true] {
+        if pack {
+            git(&common, &["pack-refs", "--all"]);
+        }
+        let cases = [
+            vec![
+                "1G",
+                "--profile",
+                "reviewer",
+                "--writable",
+                session.to_str().unwrap(),
+                "--readable",
+                standalone.to_str().unwrap(),
+                "--",
+                "./seat-example",
+                "run",
+                "--cwd",
+                src.to_str().unwrap(),
+            ],
+            vec![
+                "1G",
+                "--profile",
+                "reviewer",
+                "--writable",
+                session.to_str().unwrap(),
+                "--readable",
+                src.to_str().unwrap(),
+                "--readable",
+                standalone.to_str().unwrap(),
+                "--",
+                "sh",
+                "-c",
+                script,
+            ],
+        ];
+        for args in cases {
+            let out = cap(&args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_CONFIG_GLOBAL")
+                .env_remove("HGL_AI_HOST_FILE")
+                .env_remove("XDG_CONFIG_HOME")
+                .env("SESSION", &session)
+                .env("SRC", &src)
+                .env("STANDALONE", &standalone)
+                .env("STANDALONE_REV", &standalone_rev)
+                .env("WORK", &work)
+                .env("COMMON", &common)
+                .env("GITDIR", &gitdir)
+                .env("OTHER_GITDIR", &other_gitdir)
+                .env("OTHER_CLONE", &other_clone)
+                .env("LOCKS", &locks)
+                .env("LOGIN", &login)
+                .env("REV_A", &rev_a)
+                .env("REV_B", &rev_b)
+                .output()
+                .unwrap();
+            if checked_sandbox_run(&args, &out) {
+                assert_eq!(out.stdout, rev_b.as_bytes());
+            }
+        }
+    }
+
+    // Two distinct readable linked checkouts work side-by-side without
+    // interfering with each other, a standalone repo, or `$SESSION`.
+    let two_script = r#"set -eu
+export HOME="$SESSION"
+test "$(git -C "$SRC" log -1 --format=%H)" = "$REV_B"
+test "$(git -C "$OTHER_SRC" log -1 --format=%H)" = "$REV_A"
+test "$(git -C "$OTHER_SRC" symbolic-ref HEAD)" = "refs/heads/café"
+git -C "$OTHER_SRC" diff "$REV_A" "$REV_B" | grep -q -- '+second'
+test "$(git -C "$STANDALONE" log -1 --format=%H)" = "$STANDALONE_REV"
+if git -C "$SESSION" log -1 >/dev/null 2>&1; then exit 20; fi
+echo both
+"#;
+    let two_args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--readable",
+        other_src.to_str().unwrap(),
+        "--readable",
+        standalone.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        two_script,
+    ];
+    let out = cap(&two_args)
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("SESSION", &session)
+        .env("SRC", &src)
+        .env("OTHER_SRC", &other_src)
+        .env("STANDALONE", &standalone)
+        .env("STANDALONE_REV", &standalone_rev)
+        .env("REV_A", &rev_a)
+        .env("REV_B", &rev_b)
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&two_args, &out) {
+        assert_eq!(out.stdout, b"both\n");
+    }
+
+    // Direct `git` invocation preserves the caller's chosen executable: both bare
+    // `git` and an explicit `./custom/git` (with system `git` first on `PATH`, and
+    // with no `git` on `PATH` at all) run the requested binary with the Git view.
+    let direct_args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        "git",
+        "-C",
+        src.to_str().unwrap(),
+        "log",
+        "-1",
+        "--format=%H",
+    ];
+    let out = cap(&direct_args)
+        .current_dir(&root)
+        .env("HOME", &session)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&direct_args, &out) {
+        assert_eq!(out.stdout, format!("{rev_b}\n").as_bytes());
+    }
+    let real_git = hgl_ai_cap::sandbox::executable(std::ffi::OsStr::new("git")).unwrap();
+    let custom_dir = root.join("custom");
+    fs::create_dir(&custom_dir).unwrap();
+    let custom_git = custom_dir.join("git");
+    let wrapper = "#!/bin/sh\nprintf 'custom:'\nexec \"$REAL_GIT\" \"$@\"\n";
+    fs::write(&custom_git, wrapper).unwrap();
+    fs::set_permissions(&custom_git, fs::Permissions::from_mode(0o700)).unwrap();
+    let custom_args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        custom_git.to_str().unwrap(),
+        "-C",
+        src.to_str().unwrap(),
+        "log",
+        "-1",
+        "--format=%H",
+    ];
+    let empty_path = root.join("empty-path");
+    fs::create_dir(&empty_path).unwrap();
+    for path_override in [None, Some(empty_path.as_os_str())] {
+        let mut cmd = cap(&custom_args);
+        cmd.current_dir(&root)
+            .env("HOME", &session)
+            .env("REAL_GIT", &real_git)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("HGL_AI_HOST_FILE")
+            .env_remove("XDG_CONFIG_HOME");
+        if let Some(p) = path_override {
+            cmd.env("PATH", p);
+        }
+        let out = cmd.output().unwrap();
+        if checked_sandbox_run(&custom_args, &out) {
+            assert_eq!(out.stdout, format!("custom:{rev_b}\n").as_bytes());
+        }
+    }
+    for path in [
+        common.join("objects/forbidden"),
+        common.join("refs/forbidden"),
+        common.join("refs/heads/forbidden"),
+        common.join("refs/tags/forbidden"),
+        gitdir.join("forbidden"),
+        src.join("forbidden"),
+    ] {
+        assert!(!path.exists(), "{path:?}");
+    }
+
+    // A writable grant overlapping the protected Git store or worktree metadata is refused.
+    let confined_macos =
+        cfg!(target_os = "macos") && hgl_ai_cap::seatbelt::probe::is_confined().unwrap();
+    let expected_overlap_error = if confined_macos {
+        "hgl-ai cap: cannot apply a nested Seatbelt profile"
+    } else {
+        "hgl-ai cap: a writable directory overlaps the reviewer Git store"
+    };
+    for overlap in [
+        common.clone(),
+        common.join("objects"),
+        gitdir.clone(),
+        locks.clone(),
+    ] {
+        let args = [
+            "1G",
+            "--profile",
+            "reviewer",
+            "--readable",
+            src.to_str().unwrap(),
+            "--writable",
+            overlap.to_str().unwrap(),
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{overlap:?}: {record}");
+        assert_eq!(record["error"], expected_overlap_error, "{overlap:?}");
+        assert!(out.stdout.is_empty(), "{overlap:?}");
+    }
+
+    // Even when `<common>/config` holds URL credentials (in a value or subsection)
+    // and `http.extraHeader`, the projected config hides them and `<common>/config`
+    // stays unreadable while `git log -1` and `git diff` still work.
+    let saved_config = fs::read_to_string(common.join("config")).unwrap();
+    let cred_cfg = format!(
+        "{saved_config}\
+         [remote \"https://user:secret@forge.invalid/demo.git\"]\n\
+         \turl = https://user:secret@forge.invalid/demo.git\n\
+         \tfetch = +refs/heads/*:refs/remotes/origin/*\n\
+         [http]\n\textraHeader = Authorization: Bearer secret\n"
+    );
+    fs::write(common.join("config"), &cred_cfg).unwrap();
+    let cred_probe = r#"set -eu
+export HOME="$SESSION"
+if cat "$COMMON/config" >/dev/null 2>&1; then exit 21; fi
+if git -C "$SRC" config --list | grep -iE 'secret|extraHeader|forge\.invalid' >/dev/null; then exit 22; fi
+test "$(git -C "$SRC" log -1 --format=%H)" = "$REV_B"
+git -C "$SRC" diff "$REV_A" "$REV_B" | grep -q -- '+second'
+echo clean
+"#;
+    let args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        cred_probe,
+    ];
+    let out = cap(&args)
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("SESSION", &session)
+        .env("SRC", &src)
+        .env("COMMON", &common)
+        .env("REV_A", &rev_a)
+        .env("REV_B", &rev_b)
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&args, &out) {
+        assert_eq!(out.stdout, b"clean\n");
+    }
+
+    // When `<common>/config` fails closed (unknown required extension), no Git
+    // grant is given, yet writable overlaps with the registered store stay refused.
+    let bad_ext = "[core]\n\tbare = true\n\trepositoryformatversion = 1\n\
+                   [extensions]\n\tunknownExt = true\n";
+    fs::write(common.join("config"), bad_ext).unwrap();
+    let closed_probe = r#"set -eu
+export HOME="$SESSION"
+if cat "$COMMON/config" >/dev/null 2>&1; then exit 23; fi
+if git -C "$SRC" log -1 >/dev/null 2>&1; then exit 24; fi
+echo closed
+"#;
+    let args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        closed_probe,
+    ];
+    let out = cap(&args)
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HGL_AI_HOST_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("SESSION", &session)
+        .env("SRC", &src)
+        .env("COMMON", &common)
+        .output()
+        .unwrap();
+    if checked_sandbox_run(&args, &out) {
+        assert_eq!(out.stdout, b"closed\n");
+    }
+    for overlap in [common.clone(), common.join("objects"), gitdir.clone()] {
+        let args = [
+            "1G",
+            "--profile",
+            "reviewer",
+            "--readable",
+            src.to_str().unwrap(),
+            "--writable",
+            overlap.to_str().unwrap(),
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{overlap:?}: {record}");
+        assert_eq!(record["error"], expected_overlap_error, "{overlap:?}");
+        assert!(out.stdout.is_empty(), "{overlap:?}");
+    }
+    fs::write(common.join("config"), saved_config).unwrap();
 }
 
 #[test]
@@ -1554,6 +2594,95 @@ fn every_profile_refuses_each_way_to_a_named_socket() {
     }
 }
 
+/// The script of a process that says its number and lives until it reads a line. The mark
+/// is the argument after it.
+#[cfg(target_os = "linux")]
+const WAITS: &str = "echo $$; read line; echo lived";
+
+/// Runs only as the command of the test below: signals the two processes that have the
+/// mark, as `pkill -f` would. One is its own, the other is outside its sandbox. It scans
+/// for no others: were the sandbox broken, a pattern could end a process of another run.
+#[test]
+#[cfg(target_os = "linux")]
+fn pattern_kill_helper() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let Ok(mark) = std::env::var("CAP_KILL_MARK") else {
+        return;
+    };
+    let other: i32 = std::env::var("CAP_KILL_OTHER").unwrap().parse().unwrap();
+    let mut own = Command::new("sh")
+        .args(["-c", WAITS, &mark])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(own.stdout.as_mut().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let own_pid = own.id() as i32;
+    assert_eq!(ready.trim(), own_pid.to_string());
+    let signal = |pid: i32| {
+        // The whole argument, so that a pid taken by another process is left alone.
+        let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let last = line.split(|b| *b == 0).rfind(|arg| !arg.is_empty());
+        assert_eq!(last, Some(mark.as_bytes()), "{pid}");
+        // SAFETY: kill has no memory-safety preconditions.
+        errno(unsafe { libc::kill(pid, libc::SIGTERM) }.into())
+    };
+    assert_eq!(signal(other), libc::EPERM);
+    assert_eq!(signal(own_pid), 0);
+    assert_eq!(own.wait().unwrap().signal(), Some(libc::SIGTERM));
+}
+
+/// Two runs each have a process with the same command line. One run signals both: it ends
+/// its own and leaves the other run's alone (hgl-ai#3067).
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pattern_kill_in_one_run_leaves_the_other_runs_process_alone() {
+    let mark = format!("cap-kill-mark-{}", std::process::id());
+    let args = ["1G", "--profile", "build", "--", "sh", "-c", WAITS, &mark];
+    let mut other = cap(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(other.stdout.take().unwrap());
+    let mut pid = String::new();
+    said.read_line(&mut pid).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    for profile in [
+        "seat", "reviewer", "debugger", "build", "test", "fetch", "source",
+    ] {
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--",
+            exe.to_str().unwrap(),
+            "--exact",
+            "pattern_kill_helper",
+        ];
+        // Under the share of the other run, which holds it until this loop ends: on a host
+        // with room for one, a share of its own would be waited for without end.
+        let out = cap(&args)
+            .env(hgl_ai_cap::POOLED_ENV, "1")
+            .env("CAP_KILL_MARK", &mark)
+            .env("CAP_KILL_OTHER", pid.trim())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{profile}: {out:?}");
+    }
+    other.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let mut rest = String::new();
+    said.read_line(&mut rest).unwrap();
+    let out = other.wait_with_output().unwrap();
+    assert_eq!(rest, "lived\n", "{out:?}");
+    assert_eq!(check(&args, &out)["exit"], 0, "{out:?}");
+}
+
 /// Runs only as the command of the test below, with a socket `s` in each of the
 /// directories `in` and `out`, the first of which is the one it asked for.
 #[test]
@@ -1638,6 +2767,32 @@ fn asked_sockets_helper() {
     let made = UnixStream::connect("absent").map(drop).map_err(code);
     assert_eq!(made, Err(libc::ENOENT));
 
+    // With such an option on, the kernel names an unnamed socket when it connects or sends.
+    let set = |socket: &UnixDatagram, name, on: libc::c_int| {
+        // SAFETY: the kernel reads one live integer of the size given.
+        let done = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw const on).cast(),
+                size_of_val(&on) as libc::socklen_t,
+            )
+        };
+        errno(done.into())
+    };
+    let unnamed = UnixDatagram::unbound().unwrap();
+    // The second is SO_PASSPIDFD.
+    for name in [libc::SO_PASSCRED, 76] {
+        assert_eq!(set(&unnamed, name, 1), libc::EACCES, "{name}");
+        assert_eq!(set(&unnamed, name, 0), 0, "{name}");
+        assert_eq!(set(&ready, name, 1), 0, "{name}");
+    }
+    assert_eq!(set(&unnamed, libc::SO_RCVBUF, 4096), 0);
+    unnamed.connect("ready").unwrap();
+    unnamed.send(b"x").unwrap();
+    assert!(unnamed.local_addr().unwrap().is_unnamed());
+
     let none = std::ptr::null::<libc::c_void>();
     // SAFETY: the filter refuses each before the kernel looks at the null pointer.
     let [message, messages, listener] = unsafe {
@@ -1662,6 +2817,8 @@ fn asked_sockets_helper() {
         (369, [0; 3]),
         (370, [0; 3]),
         (345, [0; 3]),
+        (366, [0, libc::SOL_SOCKET, libc::SO_PASSCRED]),
+        (366, [0, libc::SOL_SOCKET, 76]),
         (102, [1, 0, 0]),
     ] {
         assert_eq!(call32(nr, args), -libc::EACCES, "{nr}");
@@ -1709,6 +2866,27 @@ fn change_the_address_during_the_call(good: &Path, bad: &Path) {
         }
         done.store(true, Relaxed);
     });
+}
+
+/// Whether this kernel is too old for a run that asks. Then such a run was refused before
+/// its command started, and said why.
+#[cfg(target_os = "linux")]
+fn refused_by_an_old_kernel(args: &[&str], out: &Output) -> bool {
+    // PIDFD_THREAD, of Linux 6.9.
+    // SAFETY: the call takes two integers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), libc::O_EXCL) };
+    if fd >= 0 {
+        // SAFETY: the kernel returned a new descriptor, which nothing else holds.
+        unsafe { libc::close(fd as i32) };
+        return false;
+    }
+    assert_eq!(errno(fd), libc::EINVAL);
+    let record = check(args, out);
+    assert_eq!(record["exit"], 1, "{record}");
+    let want = "hgl-ai cap: --sockets needs Linux 6.9 or later";
+    assert_eq!(record["error"], want, "{record}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    true
 }
 
 /// A run that asks has named sockets below that one directory, and nowhere else.
@@ -1763,6 +2941,9 @@ fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
         }
         out
     });
+    if refused_by_an_old_kernel(&args, &out) {
+        return;
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("1 passed"), "{out:?}");
     check(&args, &out);
@@ -1775,6 +2956,88 @@ fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
             "a socket outside the directory was reached"
         );
     }
+}
+
+/// Runs only as the command of the test below, in the directory it asked for, where cap
+/// holds two calls at once.
+#[test]
+#[cfg(target_os = "linux")]
+fn held_calls_helper() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let Some(work) = std::env::var_os("CAP_HELD_CALLS").map(PathBuf::from) else {
+        return;
+    };
+    let path = work.join("full");
+    let listener = UnixListener::bind(&path).unwrap();
+    // Room for one connection. The next ones wait until it is accepted.
+    // SAFETY: the call takes two integers.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _first = UnixStream::connect(&path).unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            let (tell, path) = (tell.clone(), &path);
+            scope.spawn(move || tell.send(UnixStream::connect(path)).unwrap());
+        }
+        // Two wait, so the first to end is the one that was refused.
+        let refused = told.recv().unwrap().unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EAGAIN));
+        for _ in 0..3 {
+            listener.accept().unwrap();
+        }
+        for _ in 0..2 {
+            told.recv().unwrap().unwrap();
+        }
+    });
+    // Their places are free again.
+    UnixStream::connect(&path).unwrap();
+}
+
+/// A call that waits is held outside the run's memory limit, so there is a limit on them.
+#[test]
+#[cfg(target_os = "linux")]
+fn socket_calls_over_the_limit_are_refused_and_the_result_names_the_setting() {
+    if std::os::unix::net::UnixDatagram::unbound().is_err() {
+        return; // An outer sandbox without sockets: a run inside it gets none.
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (work, host) = (root.join("in"), root.join("host.toml"));
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(&host, "[cap]\nsocket_calls = 2\n").unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "1G",
+        // Ends a helper that hangs because no call was refused. The error is what is tested.
+        // test-sleeps: exception: a hang guard around the helper's event waits
+        "--time",
+        "5m",
+        "--profile",
+        "test",
+        "--writable",
+        work.to_str().unwrap(),
+        "--sockets",
+        work.to_str().unwrap(),
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "held_calls_helper",
+    ];
+    let out = cap(&args)
+        .env("CAP_HELD_CALLS", &work)
+        .env("HGL_AI_HOST_FILE", &host)
+        .output()
+        .unwrap();
+    if refused_by_an_old_kernel(&args, &out) {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{out:?}");
+    let record = check(&args, &out);
+    let text = record["result"]["text"].as_str().unwrap();
+    let want = "1 socket call(s) refused, too many were waiting at once: [cap] socket_calls is 2";
+    assert!(text.ends_with(want), "{text}");
 }
 
 #[test]
@@ -1802,6 +3065,109 @@ fn a_source_run_cannot_ask_for_sockets() {
         "hgl-ai cap: the source profile has no sockets"
     );
     assert!(out.stdout.is_empty(), "{record}");
+}
+
+#[cfg(target_os = "linux")]
+fn open_terminal(path: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)
+}
+
+/// Runs only as the command of the test below.
+#[test]
+#[cfg(target_os = "linux")]
+fn terminal_helper() {
+    use std::os::fd::AsRawFd;
+    let Some(want) = std::env::var_os("CAP_TERMINAL_HELPER") else {
+        return;
+    };
+    let code = |e: std::io::Error| e.raw_os_error().unwrap();
+    // Refused with the flag too.
+    let listed = std::fs::read_dir("/dev/pts").map(drop).map_err(code);
+    assert_eq!(listed, Err(libc::EACCES));
+    let own = open_terminal("/dev/tty").map(drop).map_err(code);
+    assert_eq!(own, Err(libc::EACCES));
+    let opened = open_terminal("/dev/ptmx");
+    if want == "closed" {
+        assert_eq!(opened.map(drop).map_err(code), Err(libc::EACCES));
+        return;
+    }
+    let mut near = opened.unwrap();
+    let mut name = [0; 64];
+    // SAFETY: a live descriptor, and a live buffer with its length.
+    unsafe {
+        assert_eq!(libc::unlockpt(near.as_raw_fd()), 0);
+        let named = libc::ptsname_r(near.as_raw_fd(), name.as_mut_ptr(), name.len());
+        assert_eq!(named, 0);
+    }
+    // SAFETY: ptsname_r ended the name with a zero.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let far = open_terminal(name.to_str().unwrap()).unwrap();
+    near.write_all(b"a line\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(far).read_line(&mut line).unwrap();
+    assert_eq!(line, "a line\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn only_a_run_that_asks_opens_a_terminal() {
+    // An outer sandbox without the flag keeps terminals from every run inside it.
+    let asked = match open_terminal("/dev/ptmx") {
+        Ok(_) => "open",
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => "closed",
+        Err(e) => panic!("{e}"),
+    };
+    let exe = std::env::current_exe().unwrap();
+    for (flags, want) in [
+        (&["--profile", "seat", "--terminal"][..], asked),
+        (&["--profile", "reviewer", "--terminal"], asked),
+        (&["--profile", "debugger", "--terminal"], asked),
+        (&["--profile", "build", "--terminal"], asked),
+        (&["--profile", "test", "--terminal"], asked),
+        // Alone it applies a sandbox: the helper cannot list /dev/pts.
+        (&["--terminal"], asked),
+        (&["--profile", "seat"], "closed"),
+        (&["--profile", "test"], "closed"),
+    ] {
+        let mut args = vec!["1G"];
+        args.extend(flags);
+        args.extend(["--", exe.to_str().unwrap(), "--exact", "terminal_helper"]);
+        let out = cap(&args)
+            .env("CAP_TERMINAL_HELPER", want)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{flags:?}: {out:?}");
+        check(&args, &out);
+    }
+}
+
+#[test]
+fn a_source_or_fetch_run_cannot_ask_for_a_terminal() {
+    for profile in ["source", "fetch"] {
+        let args = [
+            "512M",
+            "--profile",
+            profile,
+            "--terminal",
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{record}");
+        assert_eq!(
+            record["error"],
+            format!("hgl-ai cap: the {profile} profile has no terminals")
+        );
+        assert!(out.stdout.is_empty(), "{record}");
+    }
 }
 
 #[test]
@@ -1871,6 +3237,148 @@ fn a_sandboxed_command_inherits_no_descriptor_its_caller_left_open() {
     }
 }
 
+/// Whether this test is in a cap's sandbox, where a cap takes no share of the host.
+#[cfg(target_os = "linux")]
+fn confined() -> bool {
+    let confined = hgl_ai_cap::admission::confined();
+    if confined {
+        eprintln!("skipped: this test is in a cap's sandbox, which can take no share");
+    }
+    confined
+}
+
+/// `cmd` as a cap in no other: the one that runs this test has no say in its admission.
+#[cfg(target_os = "linux")]
+fn outermost(mut cmd: Command) -> Command {
+    for name in [
+        hgl_ai_cap::SHARE_ENV,
+        hgl_ai_cap::SLICE_ENV,
+        hgl_ai_cap::POOLED_ENV,
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
+/// A host file with these lines in `[cap]`, for a cap's `HGL_AI_HOST_FILE`.
+#[cfg(target_os = "linux")]
+fn host_file(dir: &Path, name: &str, lines: &str) -> PathBuf {
+    let file = dir.join(name);
+    std::fs::write(&file, format!("[cap]\n{lines}\n")).unwrap();
+    file
+}
+
+/// The status 125 and one error line: the command did not run.
+#[cfg(target_os = "linux")]
+fn not_admitted(args: &[&str], out: &Output, why: &str) {
+    let record = check(args, out);
+    assert!(record.get("result").is_none(), "{record}");
+    let text = err(out);
+    assert_eq!(out.status.code(), Some(125), "{text}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with("hgl-ai cap: "), "{text}");
+    assert!(last.contains(why), "{text}");
+    assert!(last.ends_with("; the command did not run"), "{text}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_cap_the_host_can_never_hold_does_not_run() {
+    if confined() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (lines, why) in [
+        (
+            "total_gib = 1\ncount_percent = 100",
+            "all caps together have 1G (cap.total_gib)",
+        ),
+        ("reserve_gib = 4000000", "a cap of 2G never fits this host"),
+    ] {
+        let file = host_file(dir.path(), "host.toml", lines);
+        let args = ["2G", "--", "echo", "ran"];
+        let mut cmd = outermost(cap(&args));
+        cmd.env("HGL_AI_HOST_FILE", file);
+        not_admitted(&args, &cmd.output().unwrap(), why);
+        // The pool of v2's builder has admitted the step.
+        let out = cmd.env(hgl_ai_cap::POOLED_ENV, "1").output().unwrap();
+        check(&args, &out);
+        assert_eq!(out.stdout, b"ran\n", "{out:?}");
+    }
+}
+
+/// The second of two caps that do not fit together waits. A signal ends the wait, also
+/// where the caller had TERM ignored, as the builder's gate has. Changed settings let the
+/// next one run.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
+    if confined() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ample = "total_gib = 4000000\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"";
+    let ample_file = host_file(dir.path(), "ample.toml", ample);
+    let mut first = outermost(cap(&["1G", "--", "sh", "-c", "echo ready; exec cat"]))
+        .env("HGL_AI_HOST_FILE", ample_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(first.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "ready\n");
+    let full = "total_gib = 1\ncount_percent = 100\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
+                recheck = \"1s\"";
+    for signal in [true, false] {
+        let args = ["1G", "--", "echo", "ran"];
+        let file = host_file(dir.path(), "full.toml", full);
+        let mut second = outermost(Command::new("sh"))
+            .args(["-c", r#"trap '' TERM; exec "$@""#, "sh"])
+            .arg(binary())
+            .arg("cap")
+            .args(args)
+            .env("HGL_AI_HOST_FILE", file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(second.stderr.take().unwrap());
+        let mut text = String::new();
+        stderr.read_line(&mut text).unwrap();
+        assert!(
+            text.starts_with("hgl-ai cap: waiting for memory for ")
+                && text.contains(": this cap needs 1G and "),
+            "{text}"
+        );
+        if signal {
+            // SAFETY: the waiting cap is our unreaped child.
+            assert_eq!(unsafe { libc::kill(second.id() as i32, libc::SIGTERM) }, 0);
+        } else {
+            // Another file in its place, so that no half of it is read.
+            let changed = host_file(dir.path(), "changed.toml", ample);
+            std::fs::rename(changed, dir.path().join("full.toml")).unwrap();
+        }
+        std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();
+        let mut out = second.wait_with_output().unwrap();
+        out.stderr = text.into_bytes();
+        if signal {
+            not_admitted(&args, &out, "stopped while it waited for the host");
+        } else {
+            check(&args, &out);
+            let text = err(&out);
+            assert_eq!(out.status.code(), Some(0), "{text}");
+            assert_eq!(out.stdout, b"ran\n");
+            assert!(text.contains("hgl-ai cap: the host has room; "), "{text}");
+        }
+    }
+    drop(first.stdin.take());
+    assert!(first.wait().unwrap().success());
+}
+
 /// A cap inside a sandboxed run has no bus. It takes the other method and does not fail.
 #[test]
 #[cfg(target_os = "linux")]
@@ -1895,19 +3403,34 @@ fn a_cap_inside_a_sandboxed_run_falls_back() {
         binary.to_str().unwrap(),
         work,
     ];
-    let out = cap(&args).output().unwrap();
+    // Without a slice the outer cap does not hold this one's share, and the sandbox lets it
+    // take none. In a sandbox both are in the step that runs this test.
+    let confined = hgl_ai_cap::admission::confined();
+    let loose = !confined && method() == "rlimit";
+    let mut cmd = cap(&args);
+    if !confined {
+        cmd = outermost(cmd);
+    }
+    let out = cmd.output().unwrap();
     let record = check(&args, &out);
+    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    if loose {
+        assert!(out.stdout.is_empty(), "{record}");
+        assert_eq!(record["exit"], 125, "{record}");
+        assert!(log.contains("no slice of a cap with one"), "{log}");
+        return;
+    }
     assert_eq!(out.stdout, b"ran\n", "{record}");
     assert_eq!(record["exit"], 5, "{record}");
-    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
     let inner: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert_eq!(inner["method"], "rlimit", "{log}");
 }
 
-/// Where the filter cannot be installed there is no command, under either method.
+/// Where the filter cannot be installed, or the kernel is too old for the signal scope,
+/// there is no command, under either method.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_host_without_the_filter_starts_no_sandboxed_command() {
+fn a_host_without_the_filter_or_the_signal_scope_starts_no_sandboxed_command() {
     use std::os::unix::process::CommandExt;
     let dir = tempfile::tempdir().unwrap();
     let op = |code: u32, k: u32, jf: u8| libc::sock_filter {
@@ -1916,22 +3439,33 @@ fn a_host_without_the_filter_starts_no_sandboxed_command() {
         jf,
         k,
     };
-    // An outer filter that answers seccomp(2) as a kernel without it does.
-    let outer = [
-        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
-        op(
-            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-            libc::SYS_seccomp as u32,
-            1,
-        ),
-        op(
-            libc::BPF_RET | libc::BPF_K,
-            libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
-            0,
-        ),
-        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
-    ];
-    for scope in [true, false] {
+    // An outer filter that answers one call as a kernel without the feature does.
+    let without = |call: libc::c_long, error: i32| {
+        [
+            op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+            op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, call as u32, 1),
+            op(
+                libc::BPF_RET | libc::BPF_K,
+                libc::SECCOMP_RET_ERRNO | error as u32,
+                0,
+            ),
+            op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
+        ]
+    };
+    let filter = (
+        without(libc::SYS_seccomp, libc::EINVAL),
+        "hgl-ai cap: cannot apply the sandbox: ",
+    );
+    let signals = (
+        without(libc::SYS_landlock_create_ruleset, libc::E2BIG),
+        "hgl-ai cap: the sandbox needs Linux 6.12 or later",
+    );
+    for ((outer, want), scope) in [
+        (filter, true),
+        (filter, false),
+        (signals, true),
+        (signals, false),
+    ] {
         let args = ["512M", "--profile", "build", "--", "echo", "ran"];
         let mut cmd = cap(&args);
         if !scope {
@@ -1957,10 +3491,7 @@ fn a_host_without_the_filter_starts_no_sandboxed_command() {
         assert!(out.stdout.is_empty(), "{record}");
         assert_eq!(record["exit"], 1, "{record}");
         let error = record["error"].as_str().unwrap();
-        assert!(
-            error.starts_with("hgl-ai cap: cannot apply the sandbox: "),
-            "{error}"
-        );
+        assert!(error.starts_with(want), "{error}");
     }
 }
 

@@ -99,17 +99,26 @@ pub fn full(r: &Value, b: &Value) -> bool {
     r["kind"] == "release" && b["without"].is_null() && !test_plan(r, b).is_some_and(by_path)
 }
 
-fn initial(h: &dyn Hub, host: &str, id: &str, kind: &str, asked: Value, b: &Value) -> Value {
+/// The run of a build, which names its unit: the contract of a build does not require one.
+fn initial(
+    h: &dyn Hub,
+    host: &str,
+    id: &str,
+    kind: &str,
+    asked: Value,
+    b: &Value,
+) -> Result<Value> {
+    field(b, "unit")?;
     let mut r = json!({"v":1,"id":id,"kind":kind,"repo":b["repo"],"host":host,"arch":b["arch"],
         "platform":b["platform"],"executor":"local","started_at":utc_stamp(h.clock().now()),
         "log_dir":"","steps":[],"status":"queued","asked":asked,"build":b["id"],"builder":b["host"],
         "unit":b["unit"],"purpose":b["purpose"]});
-    for k in ["head", "base_sha", "tree", "for"] {
+    for k in ["head", "base_sha", "tree", "for", "version"] {
         if !b[k].is_null() {
             r[k] = b[k].clone()
         }
     }
-    r
+    Ok(r)
 }
 
 pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Result<Value> {
@@ -159,7 +168,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
         if custom { "custom" } else { "release" },
         json!({"event":event}),
         b,
-    );
+    )?;
     for k in [
         "purpose",
         "notify",
@@ -207,7 +216,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         body.get("repo").is_none_or(|repo| repo == &b["repo"]),
         "wrong repository"
     );
-    let mut r = initial(h, host, id, kind, asked, &b);
+    let mut r = initial(h, host, id, kind, asked, &b)?;
     if let Some(a) = &m.env.about {
         ensure!(
             a.repo.as_deref().is_none_or(|repo| repo == b["repo"]),
@@ -254,6 +263,7 @@ pub fn repeat(h: &dyn Hub, host: &str, id: &str, old: &Value) -> Value {
         "head",
         "tree",
         "base_sha",
+        "version",
         "for",
         "times",
         "purpose",
@@ -266,6 +276,11 @@ pub fn repeat(h: &dyn Hub, host: &str, id: &str, old: &Value) -> Value {
         if let Some(v) = old.get(k) {
             r[k] = v.clone()
         }
+    }
+    // A record can name the build under test in its event alone.
+    let under_test = &old["asked"]["event"]["for"];
+    if r["for"].is_null() && !under_test.is_null() {
+        r["for"] = under_test.clone();
     }
     r
 }
@@ -397,4 +412,19 @@ fn a_plan_is_only_for_a_whole_repository_and_a_path_needs_a_comparison() {
         b.as_object_mut().unwrap().remove("test_plan");
         check_plan(&release, &b).unwrap();
     }
+}
+
+#[test]
+fn a_retry_finds_the_build_under_test_in_the_event_alone() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let h = hub.connect("tester");
+    let again = |old: &Value| repeat(&h, "test-a", "20261224-160000-abcdef", old);
+    let mut old = json!({"build":"carrier","asked":{"event":{"build":"carrier","for":"tested"}}});
+    let r = again(&old);
+    assert_eq!(
+        (&r["build"], &r["for"]),
+        (&json!("carrier"), &json!("tested"))
+    );
+    old["asked"]["event"]["for"] = Value::Null;
+    assert!(again(&old).get("for").is_none());
 }

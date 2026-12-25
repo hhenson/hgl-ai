@@ -18,6 +18,7 @@ const KEPT: &str = "settings.json";
 const LOCK: &str = "settings.lock";
 
 /// One wait, in seconds.
+#[derive(Debug)]
 pub struct Wait {
     name: &'static str,
     default: u64,
@@ -70,7 +71,7 @@ pub const BRIDGE_ANSWER: Wait = Wait {
     least: 5,
     most: 600,
 };
-/// For the bridge's answer to what a control seat's run asks (hgl-ai#3671). The bridge itself
+/// For the bridge's answer to what a run asks (hgl-ai#3671). The bridge itself
 /// waits 60 s for a unit, and its answer has to come first.
 pub const RELAY_ANSWER: Wait = Wait {
     name: "relay_answer",
@@ -93,7 +94,14 @@ pub const CHECKOUT_GIT_RETRY: Wait = Wait {
     least: 1,
     most: 60,
 };
-const ALL: [&Wait; 9] = [
+/// For the forge to give a file that a run asked for. The command waits as long.
+pub const RECORD_ANSWER: Wait = Wait {
+    name: "record_answer",
+    default: 60,
+    least: 5,
+    most: 600,
+};
+const ALL: [&Wait; 10] = [
     &RUN_GRACE,
     &RUN_KILL_WAIT,
     &FORGE_ANSWER,
@@ -103,7 +111,106 @@ const ALL: [&Wait; 9] = [
     &RELAY_ANSWER,
     &CHECKOUT_GIT,
     &CHECKOUT_GIT_RETRY,
+    &RECORD_ANSWER,
 ];
+
+/// A number that is no wait.
+pub struct Count {
+    name: &'static str,
+    default: u64,
+    least: u64,
+    most: u64,
+}
+
+/// The size of a bundle, in issues.
+pub const BUNDLE_LEAST: Count = Count {
+    name: "bundle_least",
+    default: 4,
+    least: 2,
+    most: 50,
+};
+pub const BUNDLE_MOST: Count = Count {
+    name: "bundle_most",
+    default: 8,
+    least: 2,
+    most: 50,
+};
+/// The numbers of triage's rule on bundles (hgl-ai#4061).
+const BUNDLES: [&Count; 2] = [&BUNDLE_LEAST, &BUNDLE_MOST];
+/// The bytes of a task's comments that one prompt has at most (hgl-ai#4107).
+pub const COMMENT_BYTES: Count = Count {
+    name: "comment_bytes",
+    default: 64 << 10,
+    least: 1 << 10,
+    most: 8 << 20,
+};
+/// The bytes that the deputy's prompt has at most of what was done since its last turn.
+pub const SINCE_BYTES: Count = Count {
+    name: "since_bytes",
+    default: 32 << 10,
+    least: 1 << 10,
+    most: 1 << 20,
+};
+/// Between two looks at whether a run that outlived its role is gone, in milliseconds.
+pub const RUN_POLL_MS: Count = Count {
+    name: "run_poll_ms",
+    default: 50,
+    least: 10,
+    most: 1000,
+};
+/// How often a git program that another process has open for writing is started.
+pub const GIT_BUSY_TRIES: Count = Count {
+    name: "git_busy_tries",
+    default: 200,
+    least: 1,
+    most: 10_000,
+};
+/// The bytes that a message has at most of what git said of a failure.
+pub const DIAGNOSTIC_BYTES: Count = Count {
+    name: "diagnostic_bytes",
+    default: 300,
+    least: 100,
+    most: 2048,
+};
+/// The memory limit of a turn, in GiB. cap counts all of it as held for as long as the
+/// turn runs, against what every cap of the host may have together (cap's ADMISSION.md).
+pub const TURN_GIB: Count = Count {
+    name: "turn_gib",
+    default: 16,
+    least: 2,
+    most: 512,
+};
+/// The bytes that `hgl-ai record` prints at most of a file. An agent's tool cuts what a
+/// command prints at about 30,000, and the last line has to be seen.
+pub const RECORD_BYTES: Count = Count {
+    name: "record_bytes",
+    default: 24 << 10,
+    least: 1 << 10,
+    most: 1 << 20,
+};
+/// The words that a question to the owner (`hgl-ai ask`) has at most (hgl-ai#5351).
+pub const ASK_WORDS: Count = Count {
+    name: "ask_words",
+    default: 150,
+    least: 10,
+    most: 2000,
+};
+const COUNTS: [&Count; 10] = [
+    &BUNDLE_LEAST,
+    &BUNDLE_MOST,
+    &COMMENT_BYTES,
+    &SINCE_BYTES,
+    &RUN_POLL_MS,
+    &GIT_BUSY_TRIES,
+    &DIAGNOSTIC_BYTES,
+    &TURN_GIB,
+    &RECORD_BYTES,
+    &ASK_WORDS,
+];
+
+/// Counts that a kept file of an earlier version may have. The coordinator acts on them now
+/// (hgl-ai#4555), and the rest of the file still holds.
+const GONE: [&str; 2] = ["bundle_passes", "bundle_new_issues"];
 
 /// Something that is done unless the host file says no.
 pub struct Switch {
@@ -113,7 +220,27 @@ pub struct Switch {
 /// The role's own merge of main into the task's branch (hgl-ai#3793).
 pub const MERGE_MAIN: Switch = Switch { name: "merge_main" };
 
-/// Seconds of a wait, or a switch's boolean.
+/// Where the forge has a repository, for the context layers (hgl-ai#3433). It has no default.
+const CLONE_URL: &str = "clone_url";
+
+/// An address without the repository's place would give one repository's text for every other's.
+fn names_repo(value: &Value) -> bool {
+    value.as_str().is_some_and(|url| url.contains("{repo}"))
+}
+
+/// The repositories that a turn may read beside its own (hgl-ai#5150). The role's login on the
+/// forge may see private ones, so each is named.
+const RECORD_REPOS: &str = "record_repos";
+
+fn names_repos(value: &Value) -> bool {
+    let name = |repo: &Value| {
+        repo.as_str()
+            .is_some_and(|repo| crate::job::matches(repo, crate::lines::REPO))
+    };
+    value.as_array().is_some_and(|repos| repos.iter().all(name))
+}
+
+/// Seconds of a wait, a count, a switch's boolean, the forge's address, or the repositories.
 type Set = BTreeMap<String, Value>;
 
 /// The settings in force now.
@@ -130,7 +257,7 @@ impl Limits {
             .and_then(Kept::open)
             .inspect_err(|e| tracing::warn!("the last good [roles] settings: {e}"))
             .ok();
-        match host_table(env).and_then(|t| of(&t)) {
+        match host_table(env, "roles").and_then(|t| of(&t)) {
             Ok(set) => {
                 if let Some(kept) = kept
                     && let Err(e) = kept.keep(&set)
@@ -152,6 +279,41 @@ impl Limits {
     pub fn get(&self, wait: &Wait) -> Duration {
         let set = self.set.get(wait.name).and_then(Value::as_u64);
         Duration::from_secs(set.unwrap_or(wait.default))
+    }
+
+    pub fn count(&self, count: &Count) -> u64 {
+        count.of(&self.set)
+    }
+
+    /// The address of `repo` on the forge, or why there is none.
+    pub fn clone_url(&self, repo: &str) -> Result<String, String> {
+        let url = self.set.get(CLONE_URL).and_then(Value::as_str);
+        url.map(|url| url.replace("{repo}", repo))
+            .ok_or_else(|| self.last_good(format!("[roles] {CLONE_URL} is not set")))
+    }
+
+    /// The forge's address, with `{repo}` in the place of a repository.
+    pub fn forge(&self) -> Option<&str> {
+        self.set.get(CLONE_URL).and_then(Value::as_str)
+    }
+
+    /// What [`RECORD_REPOS`] names; none by default.
+    pub fn record_repos(&self) -> impl Iterator<Item = &str> {
+        let repos = self.set.get(RECORD_REPOS).and_then(Value::as_array);
+        repos.into_iter().flatten().filter_map(Value::as_str)
+    }
+
+    /// The numbers on bundles in force, for the prompt that has them.
+    pub fn counts(&self) -> String {
+        self.shown_counts(&BUNDLES)
+    }
+
+    pub fn shown_counts(&self, counts: &[&Count]) -> String {
+        let each = counts.iter();
+        let each: Vec<_> = each
+            .map(|c| format!("{} is {}", c.name, self.count(c)))
+            .collect();
+        self.last_good(format!("[roles] {}", each.join(", ")))
     }
 
     /// Why the switch is off, if it is.
@@ -177,12 +339,29 @@ impl Limits {
     }
 }
 
-fn host_table(env: &Env) -> Result<BTreeMap<String, Value>, String> {
+impl Count {
+    fn of(&self, set: &Set) -> u64 {
+        let set = set.get(self.name).and_then(Value::as_u64);
+        set.unwrap_or(self.default)
+    }
+}
+
+/// Each size of a bundle has a range of its own, and together they are one.
+fn sizes(set: &Set) -> Result<(), String> {
+    if BUNDLE_LEAST.of(set) > BUNDLE_MOST.of(set) {
+        let (least, most) = (BUNDLE_LEAST.name, BUNDLE_MOST.name);
+        return Err(format!("{least} is more than {most}"));
+    }
+    Ok(())
+}
+
+/// The table `[unit]` of the host file. It is empty where there is none.
+pub fn host_table(env: &Env, unit: &str) -> Result<BTreeMap<String, Value>, String> {
     let Ok(path) = settings::host_file_from(|key| env.get(OsStr::new(key)).cloned()) else {
         return Ok(BTreeMap::new());
     };
     let table = match read_file(&path) {
-        Ok(text) => settings::parse_at(&text, &path, "roles"),
+        Ok(text) => settings::parse_at(&text, &path, unit),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(source) => Err(ConfigError::Read { path, source }),
     };
@@ -193,9 +372,10 @@ fn host_table(env: &Env) -> Result<BTreeMap<String, Value>, String> {
     })
 }
 
-/// Nothing at the path may hold a turn up: a FIFO without a writer would.
+/// The whole file: a part of it could read as a good table that lacks settings. Nothing at
+/// the path may hold a turn up: a FIFO without a writer would.
 fn read_file(path: &Path) -> io::Result<String> {
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
@@ -203,7 +383,7 @@ fn read_file(path: &Path) -> io::Result<String> {
         return Err(io::Error::other("not a regular file"));
     }
     let mut text = String::new();
-    file.take(1 << 20).read_to_string(&mut text)?;
+    file.read_to_string(&mut text)?;
     Ok(text)
 }
 
@@ -214,6 +394,30 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
         if key == MERGE_MAIN.name {
             if !value.is_boolean() {
                 return Err(format!("{key} is not true or false"));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
+        if key == CLONE_URL {
+            if !names_repo(value) {
+                return Err(format!("{key} is not an address with {{repo}}"));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
+        if key == RECORD_REPOS {
+            if !names_repos(value) {
+                return Err(format!("{key} is not a list of names of repositories"));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
+        if let Some(Count { least, most, .. }) = COUNTS.iter().find(|c| c.name == key) {
+            if !value
+                .as_u64()
+                .is_some_and(|n| (*least..=*most).contains(&n))
+            {
+                return Err(format!("{key} is not a number from {least} to {most}"));
             }
             set.insert(key.clone(), value.clone());
             continue;
@@ -233,6 +437,7 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
         }
         set.insert(key.clone(), seconds.into());
     }
+    sizes(&set)?;
     Ok(set)
 }
 
@@ -250,14 +455,23 @@ impl Kept {
         Ok(Self { dir, _lock: lock })
     }
     fn last(&self) -> Option<Set> {
-        let set: Set = serde_json::from_str(&read_file(&self.dir.join(KEPT)).ok()?).ok()?;
+        let mut set: Set = serde_json::from_str(&read_file(&self.dir.join(KEPT)).ok()?).ok()?;
+        set.retain(|key, _| !GONE.contains(&key.as_str()));
         let fits = |(key, value): (&String, &Value)| match value.as_u64() {
-            Some(seconds) => ALL
-                .iter()
-                .any(|w| w.name == key && (w.least..=w.most).contains(&seconds)),
-            None => key == MERGE_MAIN.name && value.is_boolean(),
+            Some(n) => {
+                let waits = ALL.iter().map(|w| (w.name, w.least..=w.most));
+                let counts = COUNTS.iter().map(|c| (c.name, c.least..=c.most));
+                waits
+                    .chain(counts)
+                    .any(|(name, range)| name == key && range.contains(&n))
+            }
+            None => {
+                key == MERGE_MAIN.name && value.is_boolean()
+                    || key == CLONE_URL && names_repo(value)
+                    || key == RECORD_REPOS && names_repos(value)
+            }
         };
-        set.iter().all(fits).then_some(set)
+        (set.iter().all(fits) && sizes(&set).is_ok()).then_some(set)
     }
     fn keep(&self, set: &Set) -> io::Result<()> {
         // No kept file reads as the defaults.
@@ -326,5 +540,193 @@ mod tests {
         assert!(why.ends_with("merge_main is not true or false"), "{why}");
         std::fs::write(&file, "[roles]\nmerge_main = true\n").unwrap();
         assert_eq!(off(), None);
+    }
+
+    #[test]
+    fn a_table_behind_a_long_comment_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let long = format!("# {}\n[roles]\n", "x".repeat(1 << 20));
+        std::fs::write(&file, format!("{long}run_grace = \"2m\"\n")).unwrap();
+        assert_eq!(Limits::read(&env).get(&RUN_GRACE).as_secs(), 120);
+        std::fs::write(&file, format!("{long}run_grace = 1\n")).unwrap();
+        let text = Limits::read(&env).shown(&RUN_GRACE);
+        assert!(text.starts_with("[roles] run_grace is 120s, the last good value"));
+    }
+
+    #[test]
+    fn the_forge_s_address_has_a_place_for_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let now = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            Limits::read(&env).clone_url("demo")
+        };
+        let unset = "[roles] clone_url is not set";
+        // Another unit's table is not read.
+        let tree = "[tree]\nclone_url = \"https://s3cret.invalid/{repo}\"\n";
+        assert_eq!(now(tree).unwrap_err(), unset);
+        let fixed = "[roles]\nclone_url = \"https://s3cret.invalid/other\"\n";
+        assert_eq!(
+            now(fixed).unwrap_err(),
+            format!(
+                "{unset}, the last good value; the host file is refused: \
+                 clone_url is not an address with {{repo}}"
+            )
+        );
+        let good = "[roles]\nclone_url = \"https://forge.invalid/{repo}.git\"\n";
+        assert_eq!(now(good).unwrap(), "https://forge.invalid/demo.git");
+        assert_eq!(now(fixed).unwrap(), "https://forge.invalid/demo.git");
+    }
+
+    #[test]
+    fn the_repositories_to_read_are_none_or_a_list_of_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let now = |table: &str| {
+            std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
+            let limits = Limits::read(&env);
+            limits.record_repos().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(now(""), "");
+        assert_eq!(now("record_repos = [\"demo\", \"rules\"]"), "demo rules");
+        // The last good list stays in force.
+        for bad in [
+            "\"demo\"",
+            "[1]",
+            "[\"../demo\"]",
+            "[\"demo\", \"\"]",
+            "true",
+        ] {
+            assert_eq!(now(&format!("record_repos = {bad}")), "demo rules", "{bad}");
+        }
+        assert_eq!(now("record_repos = []"), "");
+    }
+
+    #[test]
+    fn a_kept_file_with_the_counts_that_are_gone_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let good = "[roles]\nmerge_main = false\nbundle_least = 3\nbundle_most = 6\n";
+        std::fs::write(&file, good).unwrap();
+        Limits::read(&env);
+        // As the version before kept it, whose host file still has the two.
+        let kept = crate::turn::state_dir(&env).unwrap().join(KEPT);
+        let text = std::fs::read_to_string(&kept).unwrap();
+        let mut set: Set = serde_json::from_str(&text).unwrap();
+        for (key, n) in GONE.into_iter().zip([2, 20]) {
+            set.insert(key.into(), n.into());
+        }
+        std::fs::write(&kept, serde_json::to_vec(&set).unwrap()).unwrap();
+        std::fs::write(&file, format!("{good}bundle_passes = 2\n")).unwrap();
+        let limits = Limits::read(&env);
+        let off = limits.off(&MERGE_MAIN).unwrap();
+        assert!(off.starts_with("[roles] merge_main is false, the last good value"));
+        assert!(
+            limits
+                .counts()
+                .contains("bundle_least is 3, bundle_most is 6")
+        );
+    }
+
+    #[test]
+    fn a_bad_count_keeps_the_last_good_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let now = |table: &str| {
+            std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
+            Limits::read(&env).counts()
+        };
+        let text = |least, most| format!("[roles] bundle_least is {least}, bundle_most is {most}");
+        assert_eq!(now(""), text(4, 8));
+        assert_eq!(now("bundle_least = 9\nbundle_most = 9"), text(9, 9));
+        let good = text(3, 6);
+        assert_eq!(now("bundle_least = 3\nbundle_most = 6"), good);
+        for (bad, why) in [
+            // The coordinator acts on these two, by the rules (hgl-ai#4555).
+            ("bundle_passes = 1", "it has a key that is not known"),
+            ("bundle_new_issues = 10", "it has a key that is not known"),
+            (
+                "bundle_least = \"s3cret\"",
+                "bundle_least is not a number from 2 to 50",
+            ),
+            (
+                "bundle_least = -1",
+                "bundle_least is not a number from 2 to 50",
+            ),
+            (
+                "bundle_least = 1",
+                "bundle_least is not a number from 2 to 50",
+            ),
+            (
+                "bundle_most = 51",
+                "bundle_most is not a number from 2 to 50",
+            ),
+            (
+                "bundle_most = 6.5",
+                "bundle_most is not a number from 2 to 50",
+            ),
+            // Against the default of the other one.
+            ("bundle_most = 3", "bundle_least is more than bundle_most"),
+            ("bundle_least = 9", "bundle_least is more than bundle_most"),
+        ] {
+            let refused = format!("{good}, the last good value; the host file is refused: {why}");
+            assert_eq!(now(bad), refused, "{bad}");
+        }
+        assert_eq!(now("bundle_least = 5"), text(5, 8));
+        for (set, bytes) in [
+            ("", 65536),
+            ("comment_bytes = 2048", 2048),
+            ("comment_bytes = 1023", 2048),
+        ] {
+            now(set);
+            assert_eq!(Limits::read(&env).count(&COMMENT_BYTES), bytes, "{set}");
+        }
+        for (count, default, good, bad) in [
+            (&SINCE_BYTES, 32768, 2048, 1023),
+            (&RUN_POLL_MS, 50, 100, 9),
+            (&GIT_BUSY_TRIES, 200, 5, 0),
+            (&DIAGNOSTIC_BYTES, 300, 1000, 4096),
+            (&TURN_GIB, 16, 96, 1),
+            (&RECORD_BYTES, 24576, 2048, 1023),
+            (&ASK_WORDS, 150, 80, 9),
+        ] {
+            let name = count.name;
+            for (set, held) in [
+                (String::new(), default),
+                (format!("{name} = {good}"), good),
+                (format!("{name} = {bad}"), good),
+            ] {
+                now(&set);
+                assert_eq!(Limits::read(&env).count(count), held, "{set}");
+            }
+        }
+        now("ask_words = 2001");
+        assert_eq!(Limits::read(&env).count(&ASK_WORDS), 80);
     }
 }

@@ -1,13 +1,13 @@
 {
   "name": "owner-terminal",
-  "version": "0.1.0",
-  "description": "Records what the owner types in the operator's session, without what is pasted. Off until /terminal-words on.",
+  "version": "0.2.0",
+  "description": "Records what the owner types in the operator's session, without what is pasted: off until /terminal-words on. Tells the session what the chat decided and changed.",
   "author": { "name": "HGL" },
   "userConfig": {
     "command": {
       "type": "string",
       "title": "Command",
-      "description": "The program that takes `thread record`.",
+      "description": "The program that takes `thread record` and `thread since`.",
       "default": "hgl-ai"
     },
     "undo_steps": {
@@ -17,6 +17,22 @@
       "default": 5000,
       "min": 0,
       "max": 100000
+    },
+    "list_wait_ms": {
+      "type": "number",
+      "title": "Wait for the chat's list",
+      "description": "Milliseconds for which a message waits at most for what the chat decided and changed. After that it goes without.",
+      "default": 5000,
+      "min": 100,
+      "max": 600000
+    },
+    "list_again_seconds": {
+      "type": "number",
+      "title": "Pause after a failure",
+      "description": "Seconds for which no message asks for that list again after it did not come.",
+      "default": 60,
+      "min": 0,
+      "max": 3600
     }
   }
 }

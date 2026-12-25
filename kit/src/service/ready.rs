@@ -5,7 +5,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::clock::Clock;
 use crate::settings::{self, Every};
@@ -52,14 +52,38 @@ async fn until_told(mut ready: Ready, clock: &dyn Clock) {
     }
 }
 
+/// Why the notice is not sent, once it was tried; for `health`.
+#[derive(Clone, Default)]
+pub(super) struct Trouble(Arc<Mutex<Option<String>>>);
+
+impl Trouble {
+    /// Logged as it changes, not at each try.
+    fn set(&self, now: Option<String>) {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last != now {
+            match &now {
+                Some(why) => tracing::warn!(%why, "ready"),
+                None => tracing::info!("ready: nothing holds the notice up"),
+            }
+            *last = now;
+        }
+    }
+
+    /// A warning, so that it never holds the notice up itself.
+    pub(super) fn check(&self) -> Option<Check> {
+        let why = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let fix = "mend the failing checks, or [kit] ready_every of the host file";
+        why.as_ref().map(|why| Check::warn("ready", why, fix))
+    }
+}
+
 /// The notice that is still to be sent.
 pub(super) struct Ready {
     socket: OsString,
     every: Every,
     /// When health is asked next, on the hub's clock.
     pub(super) again: crate::Time,
-    /// Why it is not sent, once it was tried.
-    why: Option<String>,
+    pub(super) trouble: Trouble,
 }
 
 impl Ready {
@@ -68,7 +92,7 @@ impl Ready {
             socket,
             every: Every::new(file, "ready_every", DEFAULT, MOST),
             again: now,
-            why: None,
+            trouble: Trouble::default(),
         }
     }
 
@@ -82,6 +106,7 @@ impl Ready {
         let why = match failing.is_empty() {
             true => match send(&self.socket) {
                 Ok(()) => {
+                    self.trouble.set(None);
                     tracing::info!("ready: the service manager is told");
                     return true;
                 }
@@ -96,18 +121,8 @@ impl Ready {
             Some(refused) => format!("{why}; {refused}"),
             None => format!("{why}; tried again every {every}s"),
         };
-        // Logged as it changes, not at each try.
-        if self.why.as_ref() != Some(&why) {
-            tracing::warn!(%why, "ready");
-            self.why = Some(why);
-        }
+        self.trouble.set(Some(why));
         false
-    }
-
-    /// For `health`. A warning, so that it never holds the notice up itself.
-    pub(super) fn check(&self) -> Option<Check> {
-        let fix = "mend the failing checks, or [kit] ready_every of the host file";
-        self.why.as_ref().map(|why| Check::warn("ready", why, fix))
     }
 }
 

@@ -73,6 +73,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     let mut elements = Vec::new();
     let mut suite = false;
     let mut suite_id = None;
+    let mut counted = 0;
     let mut parents = Vec::new();
     let mut case: Option<Case> = None;
     while let Some(tok) = r.next(None) {
@@ -228,6 +229,9 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
             },
         }
         if source.is_none() && suite && elements.is_empty() {
+            // A standalone suite of the log is a report of its own, if it gave cases.
+            p.inline_suites += u64::from(p.tests.len() > counted);
+            counted = p.tests.len();
             if !r.seek_report(&mut p.incomplete_xml) {
                 break;
             }

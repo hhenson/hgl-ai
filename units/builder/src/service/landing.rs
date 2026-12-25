@@ -3,8 +3,13 @@
 //! The same row remembers a place held for unpushed work across a restart.
 use super::*;
 
-const CLAIMS: &str = "doc.builder.artifact-owner.";
+pub(crate) const CLAIMS: &str = "doc.builder.artifact-owner.";
 pub(super) const WAKE: &str = "doc.builder.artifact-change";
+
+/// The election of a builder for the landed artifact `id`.
+pub(crate) fn claim_doc(id: &str) -> String {
+    format!("{CLAIMS}{id}")
+}
 
 // Cleanup belongs to a place on one host. The list it waits for is the
 // entire landing on every host, including builds not submitted yet.
@@ -16,6 +21,25 @@ fn prefix(h: &dyn Hub) -> String {
 }
 fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
     format!("{}{repo}.{issue}", prefix(h))
+}
+
+/// The build that is to replace an input of a release.
+pub(super) struct Replacement {
+    pub(super) id: String,
+    /// While it has no record of its own: the document that saved it, and the build.
+    saved: Option<(String, Value)>,
+}
+
+/// The replacement that `r` has saved, while no record in `rows` is that build. The
+/// pointer is written first, and another build can have taken its ID.
+fn unsubmitted<'a>(r: &'a Value, rows: &[Value]) -> Option<&'a Value> {
+    let by = r["replaced"]["by"].as_str()?;
+    let next = &r["replacement"];
+    let host = next["host"].as_str()?;
+    let submitted = rows
+        .iter()
+        .any(|v| v["id"] == by && same_build(v, next, host));
+    (!submitted).then_some(next)
 }
 
 impl Worker {
@@ -54,24 +78,79 @@ impl Worker {
         if producer["head"] == body["head"] {
             return Ok(true);
         }
+        // Missing comparison data is not proof of a different version.
+        let actual = self.version_of(h, producer, head, platform).await?;
+        Ok(actual.is_none_or(|actual| actual == version))
+    }
+
+    /// The version that `producer`, which has none yet, builds at `head`, where a
+    /// snapshot or the Git history tells it.
+    async fn version_of(
+        &self,
+        h: &dyn Hub,
+        producer: &Value,
+        head: &str,
+        platform: &str,
+    ) -> Result<Option<String>> {
+        let unit = field(producer, "unit")?;
         if let Some(index) = self.package_snapshot(h, head).await?
             && let Some(actual) = index[platform][unit].as_str()
         {
-            return Ok(actual == version);
+            return Ok(Some(actual.to_owned()));
         }
-        if let Some(src) = self.lane.cfg.placement_sources.get(field(body, "repo")?)
+        let sources = &self.lane.cfg.placement_sources;
+        if let Some(src) = sources.get(field(producer, "repo")?)
             && crate::recipe::unit_ok(unit)
         {
             let lane = self.lane.clone();
             let (src, dir, head) = (src.clone(), crate::unit::dir(unit), head.to_owned());
-            if let Ok(actual) =
-                tokio::task::spawn_blocking(move || lane.version_at(&src, &dir, &head)).await?
+            let found = tokio::task::spawn_blocking(move || lane.version_at(&src, &dir, &head));
+            return Ok(found.await?.ok());
+        }
+        Ok(None)
+    }
+
+    /// The pending builds of other commits that are known to make a package that
+    /// `packages`, the list of the commit of `body`, requires.
+    pub(super) async fn coming_packages(
+        &self,
+        h: &dyn Hub,
+        body: &Value,
+        packages: &Value,
+        rows: &[Value],
+    ) -> Result<BTreeSet<String>> {
+        let mut coming = BTreeSet::new();
+        for r in rows {
+            if !pending(r)
+                || r["purpose"] != "artifact"
+                || r["repo"] != body["repo"]
+                || r["head"] == body["head"]
+                || !r["without"].is_null()
             {
-                return Ok(actual == version);
+                continue;
+            }
+            let (Some(id), Some(unit), Some(os), Some(arch)) = (
+                r["id"].as_str(),
+                r["unit"].as_str(),
+                r["platform"].as_str(),
+                r["arch"].as_str(),
+            ) else {
+                continue;
+            };
+            let platform = format!("{os}-{arch}");
+            let Some(required) = packages[&platform][unit].as_str() else {
+                continue;
+            };
+            let version = match (r["version"].as_str(), r["head"].as_str()) {
+                (Some(version), _) => Some(version.to_owned()),
+                (None, Some(head)) => self.version_of(h, r, head, &platform).await?,
+                (None, None) => None,
+            };
+            if version.as_deref() == Some(required) {
+                coming.insert(id.to_owned());
             }
         }
-        // Missing comparison data is not proof of a different version.
-        Ok(true)
+        Ok(coming)
     }
 
     // Wait without holding the main tree, an execution slot or a queue
@@ -86,6 +165,12 @@ impl Worker {
         let platform = format!("{}-{}", field(body, "platform")?, field(body, "arch")?);
         for row in rows {
             if pending(row) && self.can_supply(h, body, packages, &platform, row).await? {
+                return Ok(true);
+            }
+            if let Some(next) = unsubmitted(row, rows)
+                && self.can_supply(h, body, packages, &platform, next).await?
+                && !self.is_gone(h, field(next, "host")?).await?
+            {
                 return Ok(true);
             }
         }
@@ -104,6 +189,131 @@ impl Worker {
         Ok(false)
     }
 
+    /// A build of this host that replaces an input of the release `r` and is pending, or
+    /// saved and not submitted yet. The input itself counts for nothing any more, so the
+    /// release cannot be packed yet, unless another package of the same version is here.
+    pub(super) async fn replaced_input(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+    ) -> Result<Option<Replacement>> {
+        self.replaced_among(h, r, &records(h).await?).await
+    }
+
+    /// [`Self::replaced_input`] by the records `rows`.
+    pub(super) async fn replaced_among(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        rows: &[Value],
+    ) -> Result<Option<Replacement>> {
+        let find = |id: &str| rows.iter().find(|v| v["id"] == id);
+        // `fresh` marks the build that did the work, which can be a gate that `v` reused.
+        let marked = |v: &Value| {
+            [v["id"].as_str(), Some(work(v))]
+                .into_iter()
+                .flatten()
+                .filter_map(find)
+                .find(|v| v["replaced"]["by"].is_string())
+        };
+        let (os, arch) = (field(r, "platform")?, field(r, "arch")?);
+        let platform = format!("{os}-{arch}");
+        let packed = |unit: &Value, version: &Value| {
+            version.is_string()
+                && rows.iter().any(|v| {
+                    v["unit"] == *unit
+                        && v["version"] == *version
+                        && package_available(rows, v, r, &self.lane.cfg.host, os, arch)
+                        && self.has_package(work(v))
+                })
+        };
+        let mut packages = None;
+        for old in rows.iter().filter(|v| v["host"] == r["host"]) {
+            let mut seen = BTreeSet::new();
+            let mut last = old;
+            let mut saved = None;
+            while let Some(from) = marked(last)
+                && let Some(by) = from["replaced"]["by"].as_str()
+                && seen.insert(by)
+            {
+                if let Some(next) = unsubmitted(from, rows) {
+                    saved = Some((key(field(from, "id")?), next.clone()));
+                    last = next;
+                    break;
+                }
+                let Some(next) = find(by) else { break };
+                last = next;
+            }
+            // The new build of a gate itself makes no package.
+            if seen.is_empty() || !pending(last) || last["purpose"] != "artifact" {
+                continue;
+            }
+            if packages.is_none() {
+                packages = Some(
+                    match self.placement_data(h, asked_body(&r["asked"])).await {
+                        Ok(data) => data.packages,
+                        Err(error) if is_away(&error) => return Err(error),
+                        // The checkout tells what is wrong with it.
+                        Err(_) => Value::Null,
+                    },
+                );
+            }
+            let packages = packages.as_ref().unwrap();
+            let needed = packages[&platform]
+                .get(field(old, "unit")?)
+                .unwrap_or(&old["version"]);
+            if self.can_supply(h, r, packages, &platform, old).await?
+                && !packed(&old["unit"], needed)
+            {
+                let id = field(last, "id")?.to_owned();
+                return Ok(Some(Replacement { id, saved }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Wait until [`Self::replaced_input`] can have another answer than `input`.
+    pub(super) async fn replacement_changed(
+        &self,
+        h: &dyn Hub,
+        input: &Replacement,
+        stop: &tokio::sync::Notify,
+    ) -> Result<()> {
+        // Each watch gives the current revision first, so no write is missed.
+        let mut builds = h.doc_watch(&key(&input.id)).await?;
+        let Some((from, next)) = &input.saved else {
+            loop {
+                tokio::select! {
+                    () = stop.notified() => return Ok(()),
+                    row = builds.next() => {
+                        if !pending(&row.context("build stream ended")??.value) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        };
+        let mut marks = h.doc_watch(from).await?;
+        loop {
+            tokio::select! {
+                () = stop.notified() => return Ok(()),
+                row = builds.next() => {
+                    let row = row.context("build stream ended")??.value;
+                    // Not where another build has the ID: the mark then gets a new one.
+                    if same_build(&row, next, &self.lane.cfg.host) {
+                        return Ok(());
+                    }
+                }
+                row = marks.next() => {
+                    let row = row.context("build stream ended")??.value;
+                    if row["replaced"]["by"] != input.id.as_str() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) async fn place_artifact(
         &self,
         h: Bus,
@@ -111,7 +321,7 @@ impl Worker {
         issue: u64,
         asked: Value,
     ) -> Result<()> {
-        let name = format!("{CLAIMS}{id}");
+        let name = claim_doc(id);
         if h.doc_get(&name).await?.is_none() {
             let selected = if let Some(old) = h.doc_get(&key(id)).await? {
                 ensure!(
@@ -136,7 +346,13 @@ impl Worker {
     // Commit the entire queue entry (or terminal result) on the same
     // revision as the election. The build key is an idempotent projection
     // of that decision, including after a crash between the two writes.
-    async fn submit_owned(&self, h: Bus, name: &str, asked: &Value, issue: u64) -> Result<()> {
+    pub(super) async fn submit_owned(
+        &self,
+        h: Bus,
+        name: &str,
+        asked: &Value,
+        issue: u64,
+    ) -> Result<()> {
         let body = asked_body(asked);
         let id = field(body, "id")?;
         let here = &self.lane.cfg.host;
@@ -269,7 +485,7 @@ impl Worker {
             r["landing"] = issue.into();
             let unavailable = claim.value["unsupported"] == true;
             if unavailable {
-                unsupported(h.as_ref(), &mut r);
+                self.end_unsupported(h.as_ref(), &mut r).await?;
             }
             claim.value["submission"] = r;
             match h.doc_update(name, claim.value, claim.revision).await {
@@ -349,6 +565,14 @@ impl Worker {
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
+        }
+    }
+
+    /// Resume the saved landings. A listing that fails is tried again, also at the start.
+    pub(super) async fn look_at_landings(&self, h: &dyn Hub) {
+        if let Err(error) = self.resume_landings(h).await {
+            tracing::warn!(%error, "listing the landings needs retry");
+            self.retry_landing.notify_one();
         }
     }
 
@@ -435,9 +659,12 @@ impl Worker {
                     "wrong landing artifact"
                 );
             }
-            // It ended while its builders were away. Once all that could still run it are
-            // retired, no retry can use the place.
-            let over = build.value["away"].is_string() && !self.can_retry(h, &build.value).await?;
+            // It ended while its builders were away, or its builder is gone since. Once all
+            // that could still run it are retired, no retry can use the place.
+            let r = &build.value;
+            let left = r["away"].is_string()
+                || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?;
+            let over = left && !self.can_retry(h, r).await?;
             if !judged(&build.value)
                 && build.value["not_run_cause"] != "no-builder"
                 && !over
@@ -456,7 +683,9 @@ impl Worker {
             if !e.is::<crate::lane::NotOnForge>() {
                 return Err(e);
             }
-            tracing::warn!(%name, %e, "task cleanup awaits a tree-remove override");
+            let place = format!("{}={repo}={issue}", self.lane.cfg.host);
+            tracing::warn!(%name, %e, "task cleanup waits for \
+                `hgl-ai build override tree-remove {place} --reason TEXT`, which saves the work");
             row.value["waiting_for_salvage"] = true.into();
             h.doc_update(name, row.value, row.revision).await?;
             return Ok(());

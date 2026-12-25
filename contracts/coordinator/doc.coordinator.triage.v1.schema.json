@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.coordinator.triage.<repo>, the repository in the form of key-token.v1: the last triage pass of a repository of doc.rules `triage`, and what counts for the next (hgl-ai#4061). Not from v2. It is of a repository, and of no task and no worker. The coordinator writes `pass` before it sends the note, so that after a restart it sends the same note again under the same id. While `pass` has no `ended` no other pass of the repository starts.",
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "pass": {
+      "type": "object",
+      "description": "The last pass. Absent: there was none yet.",
+      "properties": {
+        "note": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The id of its note.triage."
+        },
+        "to": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "The control seat that the note is for."
+        },
+        "cause": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "description": "As the note has it. Open list: `daily`, `new-issues`; a reader takes any other as \"other\"."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When it was started: the note's env.time, and `since` of the next one."
+        },
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The place in EVT (evt.>) of the event that caused it, never a note's NOTE place. An issue opened after it counts for the next pass."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "As the note has it."
+        },
+        "opened": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "As the note has it."
+        },
+        "ended": {
+          "type": "object",
+          "description": "Its end, whatever `how` says. Absent: the note still waits, or its turn runs.",
+          "properties": {
+            "at": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+            },
+            "how": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "description": "How it ended: its turn ended well, its turn failed or was cut, or its note was dropped and had no turn. For a person: no reader decides by it. Open list: `done`, `failed`, `dropped`; a reader takes any other as \"other\"."
+            }
+          },
+          "required": [
+            "at",
+            "how"
+          ]
+        }
+      },
+      "required": [
+        "note",
+        "cause",
+        "at",
+        "place"
+      ]
+    },
+    "opened": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "description": "The numbers of the issues opened since `pass`, or since the coordinator began to count where there is none, that are still open: each once, lowest first. No pull request, and no issue that was only opened again. As many as doc.rules `triage.new_issues` start the next pass."
+    }
+  },
+  "required": [
+    "repo",
+    "opened"
+  ]
+}

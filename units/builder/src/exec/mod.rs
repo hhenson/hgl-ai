@@ -8,6 +8,7 @@
 pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
+mod memory;
 pub use local::ccache::CxxStore;
 pub mod record;
 pub use crate::cap::remote_helper;
@@ -38,6 +39,8 @@ struct CancelState {
     cancelled: bool,
     next: u64,
     hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
+    #[cfg(all(test, feature = "integration"))]
+    refused: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// Removes its hook when dropped.
@@ -72,6 +75,14 @@ impl Cancel {
                 h();
             }
         }
+    }
+
+    /// Told each time that a [`ResourceWait`] with this request finds its resource taken.
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) fn refusals(&self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.0.lock().unwrap().refused = Some(tx);
+        rx
     }
 
     /// The same request (a clone of it).
@@ -219,6 +230,10 @@ impl ResourceWait {
             if let Some(guard) = take().map_err(|e| format!("{} lock: {e}", self.what))? {
                 return Ok(guard);
             }
+            #[cfg(all(test, feature = "integration"))]
+            if let Some(refused) = &self.cancel.0.lock().unwrap().refused {
+                let _ = refused.send(());
+            }
             self.again()?;
         }
     }
@@ -269,6 +284,9 @@ impl Workspace {
     }
 }
 
+/// In a build's scratch: its own checks program, which its steps only read.
+pub(crate) const JUDGE_DIR: &str = "checks";
+
 /// Short, unique within this plan, including on case-insensitive hosts.
 pub(crate) fn step_tmp(root: &str, index: usize) -> String {
     format!("{root}/s{index}")
@@ -308,6 +326,8 @@ pub struct StepSpec {
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
     pub address_limit: bool,
+    /// The pool admitted this step, so its cap takes no share of the host.
+    pub pooled: bool,
     /// Allow debugging within the same sandbox for a profiled macOS step.
     pub macos_debug: bool,
 }
@@ -330,6 +350,8 @@ pub struct StepRun {
     pub wall: Duration,
     pub cpu: Option<Duration>,
     pub peak: Option<u64>,
+    /// The most it was sampled to hold that the kernel cannot take back (`memory`).
+    pub held: Option<u64>,
     pub cap: Option<u64>,
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
@@ -378,6 +400,13 @@ pub enum HostError {
     Failed(String),
 }
 
+impl HostError {
+    pub(crate) fn into_reason(self) -> String {
+        let (Self::Unreachable(why) | Self::Failed(why)) = self;
+        why
+    }
+}
+
 /// What one cleanup pass could not do: each step is tried, then all are reported, one
 /// failure a line.
 #[derive(Default)]
@@ -424,6 +453,24 @@ impl From<HostError> for Prep {
 pub struct Spent {
     pub files: usize,
     pub bytes: u64,
+    /// Each file has the whole limit of bytes for itself.
+    pub each: bool,
+}
+
+impl Spent {
+    /// For files that no step declared: the bytes of one count for no other.
+    pub fn each() -> Self {
+        Self {
+            each: true,
+            ..Self::default()
+        }
+    }
+    fn add(&mut self, bytes: u64) {
+        self.files += 1;
+        if !self.each {
+            self.bytes += bytes;
+        }
+    }
 }
 
 /// Keep the source versions across attempts, while saving each attempt's
@@ -647,7 +694,8 @@ pub trait Executor: Send + Sync {
     fn hgraph_inventory(&self) -> Option<std::collections::BTreeMap<String, String>> {
         self.hgraph_sdks().map(|sdk| sdk.commits)
     }
-    /// Return the selected (tag, commit) for revalidation before each use.
+    /// Return the selected (tag, commit) for revalidation before each use. `waiting` gets
+    /// what an installation waits for at the step pool, and `None` when that ends.
     fn provision_hgraph_sdk(
         &self,
         _ws: &Workspace,
@@ -655,6 +703,7 @@ pub trait Executor: Send + Sync {
         _opts: &crate::driver::Options,
         _compiler: Option<&str>,
         _cancel: &Cancel,
+        _waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
         Ok(None)
     }
@@ -667,6 +716,11 @@ pub trait Executor: Send + Sync {
     }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
+    /// [`Executor::git`] for a fetch, which writes only `cwd`. It has the limit
+    /// `waits.fetch_main`, and a cancel ends it: no command of it writes there then.
+    fn git_until(&self, cwd: &str, args: &[&str], _cancel: &Cancel) -> Result<Out, HostError> {
+        self.git(cwd, args)
+    }
     /// Read the tree represented by the checkout's index.
     fn index_tree(&self, src: &str, _repo: &str) -> Result<Out, HostError> {
         self.git(src, INDEX_TREE)
@@ -682,8 +736,8 @@ pub trait Executor: Send + Sync {
         self.git(src, &merge_tree_args(start, head))
     }
     /// Update origin/main in a checkout registered by tree.
-    fn fetch_main(&self, src: &str, _repo: &str, _cancel: &Cancel) -> Result<(), HostError> {
-        if self.git(src, FETCH_MAIN)?.ok {
+    fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
+        if self.git_until(src, FETCH_MAIN, cancel)?.ok {
             Ok(())
         } else {
             Err(HostError::Failed("cannot fetch origin/main".into()))
@@ -717,12 +771,15 @@ pub trait Executor: Send + Sync {
     /// never inside a step's profile, with network, and running no project code (no
     /// build scripts, no package scripts, no checkout configuration). Its logs go into
     /// `log_dir`. `Err` says why; the build is then not run, never failed (hgl-ai#555).
+    /// `dir` is the unit's directory in the checkout, `.` for the checkout itself. It has
+    /// the lockfiles; its manifests can name packages elsewhere in the checkout.
     /// It also stages `sources` (hgl-ai#636) and returns each one's variable and
     /// directory; an executor that does not stage them returns none, and a step that
     /// needs one is not run.
     fn fetch_dependencies(
         &self,
         _ws: &Workspace,
+        _dir: &str,
         _cargo: Option<&CargoPaths>,
         _sources: &[crate::recipe::Source],
         _log_dir: &Path,
@@ -751,7 +808,14 @@ pub trait Executor: Send + Sync {
         None
     }
     /// Check a gate checkout for executor-specific prerequisites before its recipe starts.
-    fn gate_preflight(&self, _ws: &Workspace, _log: &Path, _cancel: &Cancel) -> Option<String> {
+    /// `dir` is as for [`Executor::fetch_dependencies`].
+    fn gate_preflight(
+        &self,
+        _ws: &Workspace,
+        _dir: &str,
+        _log: &Path,
+        _cancel: &Cancel,
+    ) -> Option<String> {
         None
     }
     /// Prepare the selected step directories and return their parent on this
@@ -787,15 +851,37 @@ pub trait Executor: Send + Sync {
     fn settle_outside(&self, _others: &[String]) -> Result<(), HostError> {
         Ok(())
     }
+    /// The same for every command of tree, which may still take a checkout.
+    fn settle_tree(&self) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Whether some command is not proven gone, before another try to end it.
     fn unsettled(&self) -> bool {
         false
+    }
+    /// Its `changed` returns when `unsettled` may have changed, where that is told.
+    fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
+    /// Whether this executor keeps the record `nonce` of a former command that is not
+    /// proven gone. An error: a process of it still runs.
+    fn keeps(&self, _nonce: &str) -> Result<bool, HostError> {
+        Ok(false)
+    }
+    /// Set aside the missing proof for that record: it holds no checkout any more.
+    fn set_aside(&self, _nonce: &str) -> Result<(), HostError> {
+        Ok(())
     }
     /// Bind the lane's hub lease `(locks, generation)` to this executor before its takeover
     /// (BUILD-19: `owner/<locks>.<generation>` on a remote). No-op for executors that do
     /// not use remote owner markers.
     fn set_owner(&self, _locks: i128, _generation: u64) -> Result<(), HostError> {
         Ok(())
+    }
+    /// The `locks` of the highest owner marker on a remote, which a rebuilt hub no longer
+    /// knows. `None` without one.
+    fn last_owner(&self) -> Result<Option<u128>, HostError> {
+        Ok(None)
     }
     /// Whether the remote has refused a command of this owner for a higher one.
     fn superseded(&self) -> bool {
@@ -819,6 +905,13 @@ pub trait Executor: Send + Sync {
     /// `cancel` stops it where it waits or runs a child (a provisioning), at a shutdown.
     fn take_over(&self, _cancel: &Cancel) -> Result<Takeover, HostError> {
         Ok(Takeover::default())
+    }
+    /// End what the builder process `owner` left running, which has ended beside this one.
+    /// Unlike [`Executor::take_over`] this leaves the roots alone, so builds can run meanwhile
+    /// (hgl-ai#4955). `true`: a command that is not proven gone may still write in them, so
+    /// no build may start before the next `take_over`, and that one waits for those that run.
+    fn end_left(&self, _owner: u32) -> Result<bool, HostError> {
+        Ok(false)
     }
     /// Remove every job directory left by an earlier run of this builder, but those named
     /// in `keep` (an outgoing builder's, hgl-ai#1122).

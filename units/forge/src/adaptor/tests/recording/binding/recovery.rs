@@ -456,6 +456,17 @@ async fn a_created_pr_closed_before_its_first_publication_is_found_by_its_claim(
         let mut msg = ready_note(&service);
         assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
         assert!(bus.stored().is_empty());
+        let keys = service.hub.doc_keys("doc.forge.binding.").await.unwrap();
+        let claim = service.hub.doc_get(&keys[0]).await.unwrap().unwrap().value;
+        assert_eq!(claim["created"].is_null(), lose_reply);
+        assert!(claim["pr"].is_null());
+        // While it is open, a push to its branch is the way on.
+        msg.body["branch"] = json!("tasks/demo-12b");
+        let outcome = apply(&service, &msg).await;
+        assert!(
+            matches!(&outcome, Handled::Refused(why) if why.contains("push the work there")),
+            "{outcome:?}"
+        );
         {
             let mut f = state.lock().unwrap();
             f.open_items = json!([]);
@@ -476,15 +487,58 @@ async fn a_created_pr_closed_before_its_first_publication_is_found_by_its_claim(
             assert_eq!(closed.body["kind"], "pull-request-closed");
             assert_eq!(closed.env.about.unwrap().pr, Some(40));
         }
-        if !lose_reply {
-            // Another branch would not help, so the refusal sends nobody there.
-            msg.body["branch"] = json!("tasks/demo-12b");
-            let outcome = apply(&start(&bus, &state), &msg).await;
-            assert!(
-                matches!(&outcome, Handled::Refused(why)
-                    if why.contains("#40 of branch tasks/demo-12 is closed") && why.contains("the operator")),
-                "{outcome:?}"
-            );
-        }
+        // Another branch would not help, so the refusal sends nobody there.
+        let outcome = apply(&start(&bus, &state), &msg).await;
+        assert!(
+            matches!(&outcome, Handled::Refused(why)
+                if why.contains("#40 of branch tasks/demo-12 is closed") && why.contains("the operator")),
+            "{outcome:?}"
+        );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_behind_an_unfinished_unskip_says_so() {
+    let (_bus, _state, ingress) = super::transitions::opened().await;
+    let hub = ingress.hub.as_ref();
+    let pending = record::key("demo", 40);
+    let doc = hub.doc_get(&pending).await.unwrap().unwrap();
+    let held = json!({"request":"unskip:other"});
+    hub.doc_update(&pending, held, doc.revision).await.unwrap();
+    let ready = ready_note(&ingress);
+    let outcome = apply(&ingress, &ready).await;
+    assert!(
+        matches!(&outcome, Handled::Stuck(why)
+            if why.contains("an unskip of the pull request has yet to finish")),
+        "{outcome:?}"
+    );
+    // The unskip's receipt is of another item: the hub's record is not usable.
+    let receipt = format!("doc.forge.read.{}", crate::fact::digest("unskip:other"));
+    hub.doc_create(&receipt, json!("another")).await.unwrap();
+    let outcome = apply(&ingress, &ready).await;
+    assert!(
+        matches!(&outcome, Handled::Stuck(why) if why.contains("a record on the hub")),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_of_a_reopened_pull_request_is_the_forges() {
+    let (_bus, state, ingress) = super::transitions::opened().await;
+    let hub = ingress.hub.as_ref();
+    let key = format!(
+        "doc.forge.last.{}",
+        crate::fact::digest(&("demo", None::<u64>, 40, "open"))
+    );
+    // The stream last said that it is closed.
+    let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+    doc.value["closed_head"] = json!(HEAD);
+    hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+    state.lock().unwrap().pull_unavailable = true;
+    let outcome = apply(&ingress, &ready_note(&ingress)).await;
+    assert!(
+        matches!(&outcome, Handled::Stuck(why)
+            if why.contains("the forge gave no usable answer on the pull request's head")),
+        "{outcome:?}"
+    );
 }

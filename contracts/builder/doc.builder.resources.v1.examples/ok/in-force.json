@@ -1,0 +1,38 @@
+{
+  "host": "build-2",
+  "owner": 14,
+  "in_force": {
+    "figures": {
+      "step_pool_gib": 0,
+      "step_reserve_gib": 12,
+      "step_backfill_seconds": 60,
+      "step_small_mib": 1024,
+      "step_small_total_mib": 4096,
+      "step_growth_percent": 50,
+      "step_growth_largest_percent": 100,
+      "step_peak_margin_percent": 10,
+      "step_peak_margin_mib": 256,
+      "step_unmeasured_gib": 32,
+      "step_peak_runs": 10,
+      "step_peaks_kept": 50,
+      "step_min_jobs": 2,
+      "step_sdk_jobs": 4,
+      "step_max_parallel": 8,
+      "step_cpu_sample_ms": 2000,
+      "step_cpu_burst_ms": 250,
+      "step_poll_ms": 1000,
+      "step_reprobe_heartbeats": 32,
+      "step_artifacts_mib": 256
+    },
+    "pool_bytes": 124554051584,
+    "since": "20261224T093000Z",
+    "rules_revision": 812,
+    "set": {
+      "step_growth_percent": 50,
+      "step_reserve_gib": 12
+    }
+  },
+  "refused": null,
+  "unknown": [],
+  "retry": "30s"
+}

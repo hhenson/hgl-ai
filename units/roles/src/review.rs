@@ -1,5 +1,6 @@
-//! One coordinator request, one worker and one receipt, or one architect and
-//! one sign-off. Neither the checkout's
+//! One coordinator request, one worker and one receipt, or one control seat and its one
+//! answer: an architect's sign-off, or a designer's read of a change
+//! (hgl-ai#2692). Neither the checkout's
 //! old sessions nor the agent's headers select the worker or the pull request.
 use crate::{
     TaskFile, Trees, check_head,
@@ -11,9 +12,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// What the turn is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A worker's `note.review`, answered by a receipt.
+    Review,
+    /// The architect's `note.signoff`, answered by a sign-off or a blocked note.
+    Signoff,
+    /// The designer's `note.assign` for the read of a change, answered by a done or a
+    /// blocked note.
+    Read,
+}
+
+impl Kind {
+    /// `kind` of the JSON that the model sends.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Signoff => "signoff",
+            Self::Read => "contract-read",
+        }
+    }
+}
+
 pub struct Review {
-    /// The architect's: a `note.signoff`, answered by a sign-off or a blocked note.
-    pub signoff: bool,
+    pub kind: Kind,
+    /// What each message of the turn is about. A read's has the coordinator's step, and in
+    /// `ask` its note, by which the answer is matched. Neither comes from the model.
+    pub about: Value,
     pub pr: u64,
     pub head: String,
     pub stamp: ReviewStamp,
@@ -52,11 +78,27 @@ impl Review {
         let env = &item.note["env"];
         let about = &env["about"];
         let body = &item.note["body"];
-        let signoff = j.role == "architect";
+        let kind = match j.role.as_str() {
+            "architect" => Kind::Signoff,
+            "designer" => Kind::Read,
+            _ => Kind::Review,
+        };
+        let control = kind != Kind::Review;
+        if kind == Kind::Read {
+            // The coordinator gives the note its step's name. Any other word to a designer
+            // is no request for a read.
+            let note = about["step"].as_str().map(|step| format!("note-{step}"));
+            ensure!(
+                env["kind"] == "note.assign"
+                    && note.is_some()
+                    && env["id"].as_str() == note.as_deref(),
+                "a designer's turn takes the coordinator's request for a contract read alone"
+            );
+        }
         let addressed = match (env.get("to"), env.get("to_parts")) {
-            (Some(to), None) => signoff && *to == j.seat["name"],
+            (Some(to), None) => control && *to == j.seat["name"],
             (None, Some(p)) => *p == j.seat || *p == j.reviewer(),
-            (None, None) => !signoff,
+            (None, None) => !control,
             _ => false,
         };
         ensure!(
@@ -65,10 +107,10 @@ impl Review {
                 && item.delivery > 0
                 && item.seq > 0
                 && env["id"].as_str().is_some_and(id)
-                && if signoff {
-                    env["kind"] == "note.signoff" && env["v"] == 1
-                } else {
-                    env["kind"] == "note.review" && env["v"] == 2
+                && match kind {
+                    Kind::Review => env["kind"] == "note.review" && env["v"] == 2,
+                    Kind::Signoff => env["kind"] == "note.signoff" && env["v"] == 1,
+                    Kind::Read => env["v"] == 1,
                 }
                 && env["sender"] == "coordinator"
                 && addressed
@@ -80,9 +122,9 @@ impl Review {
                 && body["review"].get("set").is_none(),
             "bad or foreign review request"
         );
-        // A sign-off is of the whole change on main. Its note has text alone.
+        // A control seat judges the whole change on main, and its note has text alone.
         let text_only = json!({});
-        let body = if signoff { &text_only } else { body };
+        let body = if control { &text_only } else { body };
         let pr = about["pr"]
             .as_u64()
             .filter(|n| *n > 0)
@@ -116,8 +158,16 @@ impl Review {
         if let Some(session) = &j.binding.session {
             ensure!(session == &j.session_name(), "foreign reviewer session");
         }
+        let mut subject = j.task();
+        subject["pr"] = json!(pr);
+        subject["head"] = json!(head);
+        if kind == Kind::Read {
+            subject["step"] = about["step"].clone();
+            subject["ask"] = env["id"].clone();
+        }
         Ok(Self {
-            signoff,
+            kind,
+            about: subject,
             pr,
             head: head.into(),
             stamp,
@@ -187,20 +237,15 @@ pub struct Scope {
     pub earlier_fetched: bool,
     /// None where the reviewer has to read the whole assigned diff.
     pub delta: Option<Delta>,
+    /// Whether a designer's read is of a change to `contracts/`. False in any other turn.
+    pub contract: bool,
     branch: Option<String>,
 }
 
-/// File names for the prompt: escaped, and bounded with the rest counted.
+/// File names for the prompt, all of them and escaped. [`fits`] bounds the whole.
 fn listed(names: &[String]) -> String {
-    const MAX: usize = 20;
-    let mut out: Vec<_> = names
-        .iter()
-        .take(MAX)
-        .map(|n| crate::redact::single_line(n, 200))
-        .collect();
-    if names.len() > MAX {
-        out.push(format!("and {} more", names.len() - MAX));
-    }
+    use crate::redact::{escape, redact};
+    let out: Vec<_> = names.iter().map(|n| escape(&redact(n))).collect();
     out.join(", ")
 }
 
@@ -208,7 +253,8 @@ fn listed(names: &[String]) -> String {
 fn fits(patch: u64, prompt: &str) -> Result<()> {
     ensure!(
         patch + prompt.len() as u64 <= 16 << 20,
-        "review prompt with diff is too large"
+        "review prompt with diff is too large: over 16 MiB. Make the change smaller, or the \
+         operator lands it with `hgl-ai land override merge REPO#PR HEAD --reason TEXT`"
     );
     Ok(())
 }
@@ -300,11 +346,59 @@ impl Scope {
             main,
             earlier_fetched,
             delta: None,
+            contract: false,
             branch: file.local().map(str::to_owned),
         };
         scope.check(trees, review)?;
         scope.delta = scope.since(trees, review)?;
+        if review.kind == Kind::Read {
+            scope.has_change(trees, review)?;
+            scope.contract = scope.touches_contract(trees, review)?;
+        }
         Ok(scope)
+    }
+
+    /// Refuse the read of a change that is on main already: there is nothing to agree to.
+    /// Which changes are read is the coordinator's to say (hgl-ai#5143).
+    fn has_change(&self, trees: &Trees, review: &Review) -> Result<()> {
+        // The diff from the merge base still shows a change that landed as another commit.
+        let (tree, conflicts) = self.merge(trees, &review.head)?;
+        let args = [
+            "--no-replace-objects",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            &self.main,
+            &tree,
+            "--",
+        ];
+        // A conflict can leave main's own files in the tree, and is a change all the same.
+        ensure!(
+            conflicts.is_some() || !trees.git.run(&trees.checkout, args)?.is_empty(),
+            "the change is on main already: merged onto it, it changes no file"
+        );
+        Ok(())
+    }
+
+    /// Whether the assigned diff has a file of `contracts/`.
+    fn touches_contract(&self, trees: &Trees, review: &Review) -> Result<bool> {
+        let merged = self.merged_tree(trees, review)?;
+        let mut args = vec![
+            "--no-replace-objects",
+            "diff",
+            "--name-only",
+            "--no-renames",
+        ];
+        let to = match &merged {
+            Some((tree, _)) => tree,
+            None => {
+                args.push("--merge-base");
+                &review.head
+            }
+        };
+        args.extend([self.main.as_str(), to, "--", "contracts"]);
+        Ok(!trees.git.run(&trees.checkout, args)?.is_empty())
     }
 
     /// The delta since the round before. None for another stack predecessor, for a commit
@@ -483,7 +577,7 @@ impl Scope {
         ensure!(
             matches!(out.code, Some(0 | 1)),
             "merging main and the head for their diff failed: {}",
-            crate::redact::single_line(out.stderr.trim(), 300)
+            trees.diagnostic(&out.stderr)
         );
         let mut fields = out.stdout.split_terminator('\0').map(str::to_owned);
         let tree = fields.next().context("missing merge tree")?;
@@ -549,7 +643,7 @@ impl Scope {
         let receipt: ReviewReceipt =
             serde_json::from_str(text).context("invalid review receipt")?;
         ensure!(
-            receipt.kind == if review.signoff { "signoff" } else { "review" }
+            receipt.kind == review.kind.word()
                 && receipt.repo == j.repo()
                 && receipt.pr == review.pr
                 && receipt.reviewer == j.reviewer()
@@ -572,16 +666,37 @@ impl Scope {
             "missing receipt evidence or finding rule"
         );
         ensure!(
-            !review.signoff || matches!(receipt.verdict, Verdict::Clean),
-            "a sign-off is clean. Send a blocked note with the objections instead"
+            review.kind == Kind::Review || matches!(receipt.verdict, Verdict::Clean),
+            "this answer is clean. Send a blocked note with the objections instead"
         );
         ensure!(
-            review.signoff || receipt.request.is_none(),
+            review.kind != Kind::Review || receipt.request.is_none(),
             "the role states the request of a receipt"
         );
+        if review.kind == Kind::Read {
+            ensure!(
+                receipt.findings.is_empty() && receipt.disputes.is_empty(),
+                "an agreement has no findings and no disputes. Send them with --kind blocked instead"
+            );
+            // evt.roles.done has text alone. Its `about` names the request.
+            let what = if self.contract { "contract" } else { "change" };
+            let mut text = format!(
+                "[{}] (designer) The {what} is right: {}#{} at {}, read against main {}.\n\n{}",
+                j.binding.runtime,
+                j.repo(),
+                review.pr,
+                review.head,
+                self.main,
+                receipt.evidence.trim()
+            );
+            if !receipt.limitations.trim().is_empty() {
+                text += &format!("\n\nLimitations: {}", receipt.limitations.trim());
+            }
+            return Ok(json!({"text":crate::redact::redact(&text)}));
+        }
         let mut body = serde_json::to_value(receipt)?;
         let request = j.items()[0].seq;
-        if review.signoff {
+        if review.kind == Kind::Signoff {
             body["request"] = json!(request);
             return Ok(body);
         }
@@ -597,7 +712,7 @@ impl Scope {
     }
 }
 
-// v2 ReviewReceipt, also the shape of a sign-off. One turn takes no batch and
+// v2 ReviewReceipt, also the shape in which a control seat answers. One turn takes no batch and
 // no agent-supplied bridge stamps. A reviewer is identified by all its parts.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -617,7 +732,7 @@ struct ReviewReceipt {
     evidence: String,
     #[serde(default)]
     limitations: String,
-    /// A sign-off's, which the role sets: what the model wrote is not used.
+    /// A control seat's, which the role sets: what the model wrote is not used.
     #[serde(default, skip_serializing)]
     request: Option<serde::de::IgnoredAny>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -653,7 +768,7 @@ enum DisputeOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{job::example, prompt};
+    use crate::{job::example, limits::Limits, prompt};
 
     fn request() -> Value {
         let mut j = example("assign");
@@ -691,6 +806,15 @@ mod tests {
     }
 
     #[test]
+    fn a_list_of_files_is_whole() {
+        let long = "d/".repeat(200);
+        let names: Vec<_> = (0..30).map(|n| format!("{long}{n}\n")).collect();
+        let text = listed(&names);
+        assert_eq!(text.matches(&long).count(), 30);
+        assert!(text.ends_with("29\\n"), "{text}");
+    }
+
+    #[test]
     fn the_prompt_limit_counts_the_converted_patch() {
         let patch = vec![0xff; 6 << 20];
         assert!(fits(patch.len() as u64, "").is_ok());
@@ -704,6 +828,10 @@ mod tests {
         let job = Job::parse(&j).unwrap();
         assert_eq!(job.make()["at"], j["target"]["head"]);
         assert_eq!(job.make()["task"], json!({"repo":"demo","issue":12}));
+        assert!(job.make().get("life").is_none());
+        let mut later = j.clone();
+        later["life"] = json!(118204);
+        assert_eq!(Job::parse(&later).unwrap().make()["life"], 118204);
         for (path, value) in [
             ("/binding/number", json!(0)),
             ("/binding/model", Value::Null),
@@ -772,10 +900,14 @@ mod tests {
             json!({"task":{"repo":"demo","issue":12},"at":head,
                 "user":{"kind":"turn","seat":v["topic"]["seat"],"turn":v["turn_id"]}})
         );
+        let mut later = v.clone();
+        later["life"] = json!(118204);
+        assert_eq!(Job::parse(&later).unwrap().make()["life"], 118204);
         assert_eq!(j.serves(), "arch-demo#12");
         assert_eq!(j.reviewer(), v["seat"]);
         for (path, value) in [
             ("/role", json!("designer")),
+            ("/role", json!("triage")),
             ("/role", json!("reviewer")),
             ("/seat", v["topic"]["seat"].clone()),
             ("/seat/name", json!("other")),
@@ -816,6 +948,124 @@ mod tests {
         }
     }
 
+    /// As the coordinator writes it (`contract_read.rs`) and the bridge delivers it.
+    fn contract_read() -> Value {
+        let mut j = signoff();
+        j["role"] = json!("designer");
+        j["seat"]["name"] = json!("designer");
+        j["topic"]["seat"]["name"] = json!("designer");
+        j["topics"] = json!([j["topic"]["seat"]]);
+        let step = "read-41-7-demo-12";
+        let topic = j["topic"]["seat"].clone();
+        let env = &mut j["notes"][0]["note"]["env"];
+        env.as_object_mut().unwrap().remove("to");
+        env["to_parts"] = topic;
+        env["kind"] = json!("note.assign");
+        env["id"] = json!(format!("note-{step}"));
+        env["about"]["step"] = json!(step);
+        j
+    }
+
+    #[test]
+    fn a_designer_takes_the_coordinators_request_for_a_read_and_nothing_else() {
+        let v = contract_read();
+        let j = Job::parse(&v).unwrap();
+        let review = j.review.as_ref().unwrap();
+        let env = &v["notes"][0]["note"]["env"];
+        assert_eq!(review.kind, Kind::Read);
+        let mut about = env["about"].clone();
+        about["ask"] = env["id"].clone();
+        assert_eq!(review.about, about);
+        assert_eq!(j.make()["at"], about["head"]);
+        assert_eq!(j.serves(), "designer-demo#12");
+        for (path, value) in [
+            ("/role", json!("architect")),
+            ("/role", json!("reviewer")),
+            ("/topic", Value::Null),
+            ("/topic/seat/issue", json!(40)),
+            ("/thread", Value::Null),
+            ("/notes/0/note/env/kind", json!("note.said")),
+            ("/notes/0/note/env/kind", json!("note.signoff")),
+            ("/notes/0/note/env/v", json!(2)),
+            ("/notes/0/note/env/sender", json!("controller")),
+            ("/notes/0/note/env/sender", json!("bridge.host-a")),
+            ("/notes/0/note/env/id", json!("note-read-40-7-demo-12")),
+            ("/notes/0/note/env/about/step", Value::Null),
+            ("/notes/0/note/env/about/step", json!("read-40-7-demo-12")),
+            ("/notes/0/note/env/about/pr", Value::Null),
+            ("/notes/0/note/env/about/head", json!("abcd")),
+            ("/notes/0/note/env/about/issue", json!(40)),
+            ("/notes/0/note/env/to_parts/issue", json!(40)),
+        ] {
+            let mut bad = v.clone();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            bad.pointer_mut(parent).unwrap()[key] = value.clone();
+            assert!(Job::parse(&bad).is_err(), "{path} {value}");
+        }
+        // Its work on a design is no read.
+        let why = Job::parse(&example("control-seat-topic")).err().unwrap();
+        assert!(why.to_string().contains("contract read alone"), "{why}");
+    }
+
+    #[test]
+    fn only_an_explicit_agreement_at_the_asked_head_is_a_done() {
+        let j = Job::parse(&contract_read()).unwrap();
+        let review = j.review.as_ref().unwrap();
+        let mut scope = scope();
+        scope.contract = true;
+        let valid = json!({"kind":"contract-read","repo":"demo","pr":40,"head":review.head,
+            "main":scope.main,"reviewer":{"kind":"control","name":"designer"},
+            "family":j.binding.family,"model":j.binding.model,"verdict":"clean",
+            "evidence":"Held against the card of cap.","limitations":"No token=abc read."});
+        let check = |v: &Value| scope.receipt(&j, review, &v.to_string());
+        let body = check(&valid).unwrap();
+        // No `for` and no `ask`: it is no helper's completion.
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        let text = body["text"].as_str().unwrap();
+        for part in [
+            "[claude] (designer) The contract is right: demo#40 at ",
+            "Held against the card of cap.",
+            "Limitations: No [redacted] read.",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        for (key, value) in [
+            ("kind", json!("signoff")),
+            ("verdict", json!("findings")),
+            ("evidence", json!(" ")),
+            ("head", json!("f".repeat(40))),
+            ("main", json!("f".repeat(40))),
+            ("pr", json!(12)),
+            ("reviewer", j.seat.clone()),
+            // A correlation of the model's own.
+            ("step", json!("read-40-7-demo-12")),
+            ("ask", json!("note-read-40-7-demo-12")),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert!(check(&bad).is_err(), "{key}");
+        }
+        // An agreement has no place for these, so they are not dropped in silence.
+        for (key, value, none) in [
+            ("findings", json!([{"rule":"PC-4"}]), json!([])),
+            ("findings", json!([{}]), json!([])),
+            ("disputes", json!({"PC-4":"upheld"}), json!({})),
+        ] {
+            let mut other = valid.clone();
+            other[key] = value;
+            let why = check(&other).unwrap_err().to_string();
+            assert!(why.contains("--kind blocked"), "{key}: {why}");
+            other[key] = none;
+            assert_eq!(check(&other).unwrap(), body, "{key}");
+        }
+        assert!(scope.receipt(&j, review, "Done, it is all right.").is_err());
+        // The same JSON agrees to a change without a contract.
+        scope.contract = false;
+        let other = scope.receipt(&j, review, &valid.to_string()).unwrap();
+        let text = text.replace("The contract is right", "The change is right");
+        assert_eq!(other, json!({"text":text}));
+    }
+
     #[test]
     fn a_topic_with_a_session_resumes_it_without_the_thread() {
         let mut v = signoff();
@@ -823,7 +1073,13 @@ mod tests {
         v.as_object_mut().unwrap().remove("thread");
         let j = Job::parse(&v).unwrap();
         assert_eq!(j.resume(), v["topic"]["session"].as_str());
-        let prompt = prompt::signoff(&j, j.review.as_ref().unwrap(), &scope(), false);
+        let prompt = prompt::signoff(
+            &j,
+            j.review.as_ref().unwrap(),
+            &scope(),
+            &Limits::default(),
+            false,
+        );
         assert!(!prompt.contains("Task thread") && prompt.contains("covers its own head only"));
         assert!(!prompt.contains("hgl-ai status"));
         v["binding"]["session"] = json!("another-session");
@@ -875,6 +1131,7 @@ mod tests {
             main: "b".repeat(40),
             earlier_fetched: true,
             delta: None,
+            contract: false,
             branch: None,
         }
     }
@@ -911,7 +1168,13 @@ mod tests {
         j["notes"][0]["note"]["body"]["review"] = json!({"round":2, "earlier":"d".repeat(40),
             "findings":[{"seq":41,"reviewer":j["seat"],"link":link,"text":text}]});
         let job = Job::parse(&j).unwrap();
-        let prompt = prompt::review(&job, job.review.as_ref().unwrap(), &scope());
+        let prompt = prompt::review(
+            &job,
+            job.review.as_ref().unwrap(),
+            &scope(),
+            None,
+            &Limits::default(),
+        );
         assert!(prompt.contains(&link) && prompt.contains(&text));
         for (field, value) in [("link", link), ("text", text)] {
             let mut bad = j.clone();
@@ -925,7 +1188,13 @@ mod tests {
         let mut j = request();
         let render = |j: &Value, scope: &Scope| {
             let job = Job::parse(j).unwrap();
-            prompt::review(&job, job.review.as_ref().unwrap(), scope)
+            prompt::review(
+                &job,
+                job.review.as_ref().unwrap(),
+                scope,
+                None,
+                &Limits::default(),
+            )
         };
         let mut scope = scope();
         let first = render(&j, &scope);
@@ -972,56 +1241,42 @@ mod tests {
     }
 
     #[test]
-    fn a_later_round_has_the_comments_since_the_note_of_the_round_before() {
+    fn a_later_round_has_the_comments_that_the_session_was_not_given() {
         let mut j = request();
-        let at =
-            |id: u64, at: &str| json!({"id":id,"author":"alex","body":format!("say {id}"),"at":at});
-        let mut edited = at(3, "2026-12-19T09:00:00Z");
-        edited["revision"] =
-            json!({"updated_at":"2026-12-19T12:00:00.500Z","fingerprint":"a".repeat(64)});
-        let mut undated = at(4, "");
-        undated.as_object_mut().unwrap().remove("at");
-        j["thread"]["text"]["comments"] = json!([
-            at(1, "2026-12-19T09:00:00Z"),
-            at(2, "2026-12-19T11:00:00Z"),
-            edited,
-            undated,
-            at(5, "2026-12-19T12:00:00Z"),
-        ]);
+        let say = |id: u64, text: &str| json!({"id":id,"author":"alex","body":text,"at":"2026-12-19T09:00:00Z"});
+        j["thread"]["text"]["comments"] = json!([say(1, "one"), say(3, "three")]);
+        let given = prompt::given(&j["thread"], None, &Limits::default());
+        // The second was made before the third, and state folded it later.
+        j["thread"]["text"]["comments"] =
+            json!([say(1, "one"), say(2, "two"), say(3, "three, edited")]);
         let session = Job::parse(&j).unwrap().session_name();
         j["binding"]["session"] = json!(session);
-        let note = |id: &str, kind: &str, time: &str| json!({"env":{"id":id,"kind":kind,"time":time},"body":{}});
-        // A retry's own note is not the round before, and neither is another kind.
-        let own = j["notes"][0]["note"]["env"]["id"].clone();
-        j["history"] = json!([
-            note("round-one", "note.review", "20261219T100000Z"),
-            note("round-two", "note.review", "20261219T120000Z"),
-            note("other", "note.said", "20261219T130000Z"),
-            note(own.as_str().unwrap(), "note.review", "20261219T130000Z"),
-        ]);
         j["notes"][0]["note"]["body"]["review"] = json!({"round":3,"earlier":"d".repeat(40)});
-        let said = |j: &Value| {
+        let said = |j: &Value, given: Option<&crate::work::Given>| {
             let job = Job::parse(j).unwrap();
-            let prompt = prompt::review(&job, job.review.as_ref().unwrap(), &scope());
-            let ids = (1..=5).filter(|n| prompt.contains(&format!("say {n}\"")));
-            (ids.collect::<Vec<_>>(), prompt)
+            let prompt = prompt::review(
+                &job,
+                job.review.as_ref().unwrap(),
+                &scope(),
+                given,
+                &Limits::default(),
+            );
+            let said = ["\"one\"", "\"two\"", "\"three, edited\""];
+            let ids = (1..=3).filter(|n| prompt.contains(said[n - 1]));
+            (ids.collect::<Vec<usize>>(), prompt)
         };
-        let (ids, prompt) = said(&j);
-        assert_eq!(ids, [3, 4, 5]);
-        assert!(!prompt.contains("Task thread") && !prompt.contains("Earlier note"));
-        let mut quiet = j.clone();
-        quiet["thread"]["text"]
-            .as_object_mut()
-            .unwrap()
-            .remove("comments");
-        assert!(said(&quiet).1.contains("No comment on the task"));
-        // Without that note every comment may be new, and a new session reads the thread.
-        let mut lost = j.clone();
-        lost.as_object_mut().unwrap().remove("history");
-        assert_eq!(said(&lost).0, [1, 2, 3, 4, 5]);
+        let (ids, prompt) = said(&j, Some(&given));
+        assert_eq!(ids, [2, 3]);
+        assert!(prompt.contains("three, edited") && prompt.contains("since your last round"));
+        assert!(!prompt.contains("Task thread"));
+        let all = prompt::given(&j["thread"], Some(&given), &Limits::default());
+        let quiet = said(&j, Some(&all)).1;
+        assert!(quiet.contains("No comment on the task is new"), "{quiet}");
+        // Where nothing is known every comment may be new, and a new session reads the thread.
+        assert_eq!(said(&j, None).0, [1, 2, 3]);
         j["binding"].as_object_mut().unwrap().remove("session");
-        let (ids, prompt) = said(&j);
-        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        let (ids, prompt) = said(&j, None);
+        assert_eq!(ids, [1, 2, 3]);
         assert!(prompt.contains("Task thread") && !prompt.contains("since your last round"));
     }
 

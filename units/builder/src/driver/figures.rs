@@ -1,12 +1,15 @@
 //! Every figure of the step admission rules is a setting (hgl-ai#3128): `resources` of
 //! the host file at the start, then `builder.<figure>.<host>` of the rules document,
 //! which applies to waiting steps while the builder runs. 0 switches a rule off.
-use crate::{config::Builder, exec::ARTIFACT_LIMIT};
+use crate::{build::AdmissionWait, config::Builder, exec::ARTIFACT_LIMIT};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// The limit of a step without `memcap_gb`.
+const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
+
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 18] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 21] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
@@ -15,6 +18,9 @@ pub(crate) const FIGURES: [(&str, u32, u32); 18] = [
     ("step_growth_percent", 0, 100),
     ("step_growth_largest_percent", 0, 100),
     ("step_peak_margin_percent", 0, u32::MAX),
+    ("step_peak_margin_mib", 0, 1 << 20),
+    // More than its limit no step can use.
+    ("step_unmeasured_gib", 1, LIMIT_GIB),
     ("step_peak_runs", 0, 1000),
     ("step_peaks_kept", 0, 1000),
     ("step_min_jobs", 0, 1024),
@@ -24,8 +30,9 @@ pub(crate) const FIGURES: [(&str, u32, u32); 18] = [
     ("step_cpu_sample_ms", 100, 60_000),
     ("step_cpu_burst_ms", 10, 60_000),
     ("step_poll_ms", 100, 60_000),
-    ("step_reprobe_heartbeats", 0, 1024),
     ("step_artifacts_mib", 0, 1 << 20),
+    ("step_wait_report_gib", 0, 65_536),
+    ("step_wait_report_cores", 0, 1024),
 ];
 
 /// How idle cores are sampled, and how often a waiting build looks again.
@@ -71,10 +78,14 @@ pub(super) struct Rules {
     pub growth_percent: u32,
     /// The least held back, as a share of the largest growth of one step.
     pub largest_percent: u32,
-    /// Added to the highest of a step's last `peak_runs` passing peaks.
+    /// Added to the highest of a step's last `peak_runs` measured peaks, in percent of it.
     pub margin: u32,
+    /// The least that is added, in bytes.
+    pub least_margin: u64,
     pub peak_runs: usize,
-    /// The passing runs kept for each step, so that a higher `peak_runs` finds them. Never
+    /// What a step without a measured run reserves where its recipe sets no `memcap_gb`.
+    pub unmeasured: u64,
+    /// The measured runs kept for each step, so that a higher `peak_runs` finds them. Never
     /// fewer than that.
     pub peaks_kept: usize,
     /// The least jobs of a step without `min_jobs`.
@@ -84,11 +95,12 @@ pub(super) struct Rules {
     /// Steps that one build runs at a time.
     pub parallel: usize,
     pub times: Times,
-    /// The longest wait, in heartbeats, between two probes of a serial macOS pool.
-    /// 0: no probe.
-    pub reprobe: u32,
     /// See [`artifacts`]. Admission does not use it.
     pub artifacts: u64,
+    /// How far a memory figure of the pool, in bytes, and the idle cores move before a
+    /// waiting build shows them again ([`Rules::wait_moved`]).
+    pub report_bytes: u64,
+    pub report_cores: u32,
 }
 
 impl Rules {
@@ -104,14 +116,17 @@ impl Rules {
             growth_percent: 25,
             largest_percent: 100,
             margin: 10,
+            least_margin: 256 << 20,
+            unmeasured: u64::from(LIMIT_GIB) << 30,
             peak_runs: 10,
             peaks_kept: 50,
             min_jobs: 2,
             sdk_jobs: 4,
             parallel: 8,
             times: Times::default(),
-            reprobe: 32,
             artifacts: ARTIFACT_LIMIT,
+            report_bytes: 4 << 30,
+            report_cores: 16,
         }
     }
 
@@ -151,6 +166,8 @@ impl Rules {
             growth_percent: cfg.step_growth_percent.unwrap_or(was.growth_percent),
             largest_percent: (cfg.step_growth_largest_percent).unwrap_or(was.largest_percent),
             margin: cfg.step_peak_margin_percent.unwrap_or(was.margin),
+            least_margin: mib(cfg.step_peak_margin_mib, was.least_margin),
+            unmeasured: (cfg.step_unmeasured_gib).map_or(was.unmeasured, |n| u64::from(n) << 30),
             peak_runs,
             peaks_kept: runs(cfg.step_peaks_kept, was.peaks_kept).max(peak_runs),
             min_jobs: cfg.step_min_jobs.map_or(was.min_jobs, |n| n as usize),
@@ -161,9 +178,44 @@ impl Rules {
                 recent: ms(cfg.step_cpu_burst_ms, was.times.recent),
                 poll: ms(cfg.step_poll_ms, was.times.poll),
             },
-            reprobe: cfg.step_reprobe_heartbeats.unwrap_or(was.reprobe),
             artifacts: artifacts(cfg)?,
+            report_bytes: (cfg.step_wait_report_gib)
+                .map_or(was.report_bytes, |n| u64::from(n) << 30),
+            report_cores: cfg.step_wait_report_cores.unwrap_or(was.report_cores),
         })
+    }
+
+    /// A measured `peak` with its margin.
+    pub fn above(&self, peak: u64) -> u64 {
+        let share = peak.saturating_mul(self.margin.into()).div_ceil(100);
+        peak.saturating_add(share.max(self.least_margin))
+    }
+
+    /// Whether a build whose record shows the wait `shown` writes `new`: what holds the
+    /// step changed, or a figure moved far enough, so that a long wait does not rewrite
+    /// the record at each look. One that did not move never counts, also with 0.
+    pub fn wait_moved(&self, new: Option<&AdmissionWait>, shown: Option<&AdmissionWait>) -> bool {
+        let (new, old) = match (new, shown) {
+            (Some(new), Some(old)) => (new, old),
+            (new, old) => return new.is_some() != old.is_some(),
+        };
+        // A figure that appears or goes away is a change too.
+        let far = |a: Option<u64>, b: Option<u64>, least: u64| match (a, b) {
+            (Some(a), Some(b)) => a.abs_diff(b) >= least.max(1),
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        let bytes = |a, b| far(a, b, self.report_bytes);
+        let cores = |w: &AdmissionWait| w.idle_cores.map(u64::from);
+        new.step != old.step
+            || new.reason != old.reason
+            || new.request_bytes != old.request_bytes
+            || new.pool_bytes != old.pool_bytes
+            || new.ahead_bytes != old.ahead_bytes
+            || new.unread_steps != old.unread_steps
+            || far(cores(new), cores(old), self.report_cores.into())
+            || bytes(new.charged_bytes, old.charged_bytes)
+            || bytes(new.resident_bytes, old.resident_bytes)
+            || bytes(new.available_bytes, old.available_bytes)
     }
 
     /// The figures under their settings' names.
@@ -186,6 +238,8 @@ impl Rules {
             "step_growth_percent": self.growth_percent,
             "step_growth_largest_percent": self.largest_percent,
             "step_peak_margin_percent": self.margin,
+            "step_peak_margin_mib": self.least_margin >> 20,
+            "step_unmeasured_gib": self.unmeasured >> 30,
             "step_peak_runs": self.peak_runs,
             "step_peaks_kept": self.peaks_kept,
             "step_min_jobs": self.min_jobs,
@@ -194,8 +248,9 @@ impl Rules {
             "step_cpu_sample_ms": self.times.average.as_millis() as u64,
             "step_cpu_burst_ms": self.times.recent.as_millis() as u64,
             "step_poll_ms": self.times.poll.as_millis() as u64,
-            "step_reprobe_heartbeats": self.reprobe,
             "step_artifacts_mib": artifacts_mib(self.artifacts),
+            "step_wait_report_gib": self.report_bytes >> 30,
+            "step_wait_report_cores": self.report_cores,
         })
     }
 }
@@ -345,10 +400,12 @@ mod tests {
             rules.report(),
             json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,
                 "step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
-                "step_growth_largest_percent":100,"step_reprobe_heartbeats":32,
-                "step_peak_margin_percent":10,"step_peak_runs":10,"step_peaks_kept":50,"step_min_jobs":2,
+                "step_growth_largest_percent":100,
+                "step_peak_margin_percent":10,"step_peak_margin_mib":256,"step_unmeasured_gib":32,
+                "step_peak_runs":10,"step_peaks_kept":50,"step_min_jobs":2,
                 "step_sdk_jobs":4,"step_max_parallel":8,"step_cpu_sample_ms":average,
-                "step_cpu_burst_ms":250,"step_poll_ms":1000,"step_artifacts_mib":256})
+                "step_cpu_burst_ms":250,"step_poll_ms":1000,"step_artifacts_mib":256,
+                "step_wait_report_gib":4,"step_wait_report_cores":16})
         );
     }
 
@@ -377,9 +434,13 @@ mod tests {
         let rules = Rules::new(&cfg, RAM).unwrap();
         assert_eq!((rules.total, rules.reserve), (RAM, 0));
         assert_eq!(rules.backfill, Duration::MAX);
-        assert_eq!((rules.small, rules.passed, rules.margin), (0, 0, 0));
+        assert_eq!((rules.small, rules.passed, rules.above(5)), (0, 0, 5));
         assert_eq!((rules.sdk_jobs, rules.parallel), (usize::MAX, usize::MAX));
         assert_eq!(rules.artifacts, u64::MAX);
+        // The share of a large peak, and at least the set amount of a small one.
+        let usual = Rules::of(RAM);
+        assert_eq!(usual.above(20 << 30), 22 << 30);
+        assert_eq!(usual.above(100 << 20), 356 << 20);
         let more = Builder {
             step_peak_runs: Some(80),
             ..Default::default()

@@ -1,6 +1,7 @@
 //! v2 bus/hosts.rs and bus/power.rs, projected from heartbeats, service
 //! starts, turn records and drains. A heartbeat replaces that host's trees.
 use super::*;
+use serde::{Deserialize, Serialize};
 
 pub fn address(seat: &Value) -> String {
     if let Some(s) = seat.as_str() {
@@ -87,12 +88,13 @@ fn fullest(reading: &Value, model: &str, now: &str) -> Option<String> {
     Some(format!("{scope} {window} is {level}, {reset}"))
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Binding {
     pub row: Value,
     pub place: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Fleet {
     hosts: BTreeMap<String, Value>,
     seats: BTreeMap<String, Value>,
@@ -100,13 +102,16 @@ pub struct Fleet {
     unit_parts: BTreeMap<String, usize>,
     topics: BTreeMap<String, Vec<Value>>,
     active_turns: BTreeMap<String, String>,
+    #[serde(with = "saved::pairs")]
     trees: BTreeMap<TreeKey, Value>,
+    #[serde(with = "saved::pairs")]
     handoffs: BTreeMap<TreeKey, Value>,
     // By tree key, from a turn in that tree. It can precede the inventory.
     tree_seats: BTreeMap<String, Value>,
     bindings: BTreeMap<String, Binding>,
     bridge_waits: BTreeMap<String, Value>,
     // The last reading of each login, by host and login name.
+    #[serde(with = "saved::pairs")]
     logins: BTreeMap<Login, Value>,
     // The seats that the bridge last called limited, with their login.
     limited: BTreeMap<String, Login>,
@@ -124,6 +129,17 @@ impl Fleet {
         aside.retain(|a| a["message"]["env"]["id"] != wire["env"]["id"]);
         aside.push(json!({"message":wire,"place":Place::new(EVENTS,seq),"since":e.msg.place,"skip":e.b["request"]}));
         v["aside"] = json!(aside);
+    }
+    /// Whether the bridge calls the seat with this note address `waiting`. A
+    /// topic's notes come to its control seat's address. That seat's own asks
+    /// can be of another task, so they do not count.
+    pub fn awaits(&self, t: &Task, address: &str) -> bool {
+        let topic = address
+            .strip_prefix("control.")
+            .map(|name| format!("topic.{name}.{}", t.key()));
+        self.seats
+            .get(topic.as_deref().unwrap_or(address))
+            .is_some_and(|s| s["state"] == "waiting")
     }
     pub fn binding(&self, parts: &Value) -> Option<&Binding> {
         self.bindings.get(&address(parts))
@@ -484,6 +500,10 @@ impl Fleet {
                 self.active_turns.insert(key.clone(), text(&b["id"]).into());
                 s["turn"] = pick(b, &["started_at", "task", "runbook"]);
                 s["state"] = json!("busy");
+                if parts["kind"] == "worker" {
+                    let assign = e.admitted.iter().any(|n| n["kind"] == "assign");
+                    self.requests.turn(&key, text(&b["id"]), assign);
+                }
             } else if s["turn"].is_object()
                 && s["turn"]["started_at"].is_string()
                 && s["turn"]["started_at"] == b["started_at"]
@@ -492,6 +512,12 @@ impl Fleet {
                 self.active_turns.remove(&key);
                 remove(s, &["turn"]);
                 s["state"] = json!("idle");
+            }
+            // Not each end: only one that says so, which `valid_turn` checked.
+            // The seat's own state can come before it, or be another than
+            // `idle` for another cause.
+            if b["idle"].is_object() {
+                self.requests.ended_idle(&key, text(&b["id"]));
             }
             self.requests.admit(&key, e);
         } else {
@@ -532,6 +558,7 @@ impl Fleet {
             } else {
                 self.bridge_waits.remove(&key);
             }
+            self.requests.stated(&key, state);
             if state == "cleared" {
                 self.requests.clear(&key);
             } else if state == "bound" {

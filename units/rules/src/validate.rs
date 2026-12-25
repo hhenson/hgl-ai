@@ -10,6 +10,7 @@ use crate::{
     screen::{ScreenMode, ScreenRule},
     store,
     usage_dispatch::Policy,
+    ways,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message, clock::parse_stamp, hub, key_token};
@@ -49,13 +50,13 @@ pub async fn observe(h: &dyn Hub, host: &str, m: &Message) -> Result<()> {
     anyhow::bail!("login report changed concurrently")
 }
 
-fn rows(v: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn rows(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
-fn map(v: &Value) -> impl Iterator<Item = (&String, &Value)> {
+pub(crate) fn map(v: &Value) -> impl Iterator<Item = (&String, &Value)> {
     v.as_object().into_iter().flatten()
 }
-fn text(v: &Value) -> &str {
+pub(crate) fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
@@ -257,17 +258,35 @@ fn is_unit(s: &str) -> bool {
     hub::is_host(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
-/// A role of a `seat` row, or a worker's role in `seat-parts.v1`.
-fn is_role(s: &str) -> bool {
+/// The role of the turns of a worker with the role `s`, where `s` is a worker's role in
+/// `seat-parts.v1`. Each review stage has the reviewer's.
+fn turn_role(s: &str) -> Option<&'static str> {
+    let worker = hub::Seat::Worker {
+        role: s.into(),
+        repo: "any".into(),
+        issue: 1,
+    };
+    worker.check().ok()?;
+    match s {
+        "impl" => Some("implementor"),
+        "debug" => Some("debugger"),
+        "test" => Some("test-writer"),
+        "pin" => Some("pin-updater"),
+        _ => s.starts_with("review").then_some("reviewer"),
+    }
+}
+
+/// A layer goes by the role of a turn, the one name that its reader looks up: a role of a
+/// `seat` row, or the deputy.
+fn layer_role(role: &str) -> Result<()> {
     let seat = &schema::sections()["seat"]["items"]["properties"]["role"]["enum"];
-    rows(seat).any(|role| role == s)
-        || hub::Seat::Worker {
-            role: s.into(),
-            repo: "any".into(),
-            issue: 1,
-        }
-        .check()
-        .is_ok()
+    if role == "deputy" || rows(seat).any(|r| r == role) {
+        return Ok(());
+    }
+    if let Some(turn) = turn_role(role) {
+        anyhow::bail!("context.layers.{role} is a worker's role: use context.layers.{turn}");
+    }
+    anyhow::bail!("undefined role: context.layers.{role}")
 }
 
 /// Whether every field of `v` is one that its reader kept, at every depth.
@@ -292,7 +311,7 @@ fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
         map(new).filter(move |(name, row)| old.get(name.as_str()) != Some(*row))
     }
     for (role, _) in changed(&doc["context"]["layers"], &old["context"]["layers"]) {
-        ensure!(is_role(role), "undefined role: context.layers.{role}");
+        layer_role(role)?;
     }
     for (name, _) in changed(&doc["pins"], &old["pins"]) {
         ensure!(is_unit(name), "a pin needs a unit name: pins.{name}");
@@ -317,6 +336,41 @@ fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
             known(row, &serde_json::to_value(entry)?),
             "unknown field: schedules.{name}"
         );
+    }
+    Ok(())
+}
+
+/// The words on `repos` and `triage.repos` that the schema cannot hold (hgl-ai#4579). As
+/// with [`changed_rows`], a stored document that breaks one blocks no other change: a
+/// list is checked when it changes, and a pair when either of its lists does.
+fn repositories(doc: &Value, old: &Value) -> Result<()> {
+    let repos = &doc["repos"];
+    let moved = *repos != old["repos"];
+    let triage = &doc["triage"]["repos"];
+    let triage_moved = *triage != old["triage"]["repos"];
+    for (list, names, changed) in [
+        ("repos", repos, moved),
+        ("triage.repos", triage, triage_moved),
+    ] {
+        let mut seen = BTreeSet::new();
+        for name in rows(names).map(text).filter(|_| changed) {
+            ensure!(seen.insert(name), "{list} names {name} twice");
+        }
+    }
+    let queue = &doc["queue_priority"];
+    // Without `repos` no order is configured, and any name may have priority.
+    let queue_checked = repos.is_array() && (moved || *queue != old["queue_priority"]);
+    for (list, names, checked) in [
+        ("queue_priority", queue, queue_checked),
+        ("triage.repos", triage, moved || triage_moved),
+    ] {
+        for name in rows(names).filter(|_| checked) {
+            ensure!(
+                rows(repos).any(|repo| repo == name),
+                "{list} names {}, which is not in repos",
+                text(name)
+            );
+        }
     }
     Ok(())
 }
@@ -493,9 +547,11 @@ async fn acting(
 }
 
 pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
+    ways::check(doc, old)?;
     typed(doc)?;
     builder_hosts(doc, old)?;
     changed_rows(doc, old)?;
+    repositories(doc, old)?;
     deputy(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
         let rule: ScreenRule = serde_json::from_value(v.clone())?;

@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.integration.v1: the ways out of the unit integration (hgl-ai#5152), as the body of `req.integration.override`: `override.v2`, with what each way names. No way out runs a commit that is not on `main`, and none makes a run pass. The reply and the record are `reply.v1` and `override-record.v1`.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "type": "string",
+      "enum": [
+        "end",
+        "skip",
+        "unskip"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "description": "`end RUN` (rewrite a record): the run under way is stopped, with all that it started. Its result is `not_run`, with the operator's reason.",
+      "properties": {
+        "way": {
+          "const": "end"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, which the kit serves. The item is the message's envelope id.",
+      "properties": {
+        "way": {
+          "enum": [
+            "skip",
+            "unskip"
+          ]
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -215,7 +215,8 @@ impl SourceLock {
             lock.say.read_line(&mut line)?;
             ensure!(
                 line.trim() == want,
-                "the head moved, or its branch is in use"
+                "the head moved, or its branch is in use. If this stays and no push to it runs, a \
+                 killed one left the branch's `.lock` file in the source repository: remove it"
             );
         }
         Ok(Self(lock))
@@ -261,6 +262,20 @@ pub(super) fn running(pid: u32, since: Option<u64>) -> Result<Option<OwnedFd>> {
     // It ran after `now` was read, so that is its own.
     let now = now?;
     Ok(since.is_none_or(|t| t == now).then_some(process))
+}
+
+/// A process with the number of a landing's push that has a holder here.
+pub(super) fn any(place: &Place) -> Result<Option<u32>> {
+    for entry in std::fs::read_dir(&place.state)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|end| end == "wait")
+            && let Some(push) = path.file_stem().and_then(|s| s.to_str()?.parse().ok())
+            && running(push, None)?.is_some()
+        {
+            return Ok(Some(push));
+        }
+    }
+    Ok(None)
 }
 
 /// Which descriptor is ready first, or `None` when the time is over.

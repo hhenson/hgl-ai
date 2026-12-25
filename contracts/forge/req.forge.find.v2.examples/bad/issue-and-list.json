@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "req-4549-0019",
+    "kind": "req.forge.find",
+    "v": 2,
+    "time": "20261225T060100Z",
+    "sender": "bridge.host-a",
+    "seat": "triage",
+    "role": "triage",
+    "until": "20261225T060300Z"
+  },
+  "body": {
+    "repos": [
+      "demo"
+    ],
+    "state": "open",
+    "issue": {
+      "repo": "demo",
+      "number": 12
+    }
+  }
+}

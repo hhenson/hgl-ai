@@ -17,12 +17,27 @@ use axum::{
 };
 
 pub use auth::{Auth, Session};
-pub(crate) use pages::only_own_cookies;
 pub use pages::{PAGE_KEY_HEADER, Refused, poster, session};
-pub(crate) use store::guarded;
+pub(crate) use pages::{json_auth_error, only_own_cookies};
 pub use store::{Known, passkeys, remove_passkey};
+pub(crate) use store::{Unguarded, guarded};
 
 use crate::web::App;
+
+/// A test's own directory, by a path without links, in one that others can write: a farm
+/// builder has its temporary directories below such a one. It goes with the first value.
+#[cfg(test)]
+pub(crate) fn below_open() -> (tempfile::TempDir, std::path::PathBuf) {
+    let open = tempfile::tempdir().unwrap();
+    let own = open.path().canonicalize().unwrap().join("test");
+    std::fs::create_dir(&own).unwrap();
+    #[cfg(unix)]
+    for (dir, mode) in [(open.path(), 0o775), (own.as_path(), 0o755)] {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    (open, own)
+}
 
 pub fn routes() -> Router<Arc<App>> {
     let file = |kind: &'static str, text: &'static str| {
@@ -35,6 +50,7 @@ pub fn routes() -> Router<Arc<App>> {
             file(css, include_str!("../../web/signin.css")),
         )
         .route("/key.js", file(js, include_str!("../../web/key.js")))
+        .route("/proof.js", file(js, include_str!("../../web/proof.js")))
         .route(
             "/passkey.js",
             file(js, include_str!("../../web/passkey.js")),
@@ -59,6 +75,7 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route("/auth/passkey/login/start", post(pages::login_start))
         .route("/auth/passkey/login/finish", post(pages::login_finish))
+        .route("/auth/passkey/touch/start", post(pages::touch_start))
         .route("/auth/passkey/enrol", post(pages::enrol_known))
         .route("/auth/device", get(pages::device))
         .route("/auth/passkeys", get(pages::passkeys))

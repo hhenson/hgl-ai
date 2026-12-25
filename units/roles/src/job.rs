@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 #[derive(Deserialize)]
 pub struct Binding {
     pub host: String,
+    /// 0 where the request has none, as a control seat's turn without a topic. Every other turn
+    /// has one, and [`Job::take_seat`] takes one from the note.
+    #[serde(default)]
     pub number: u64,
     /// This and the next three are empty for the pin updater, whose binding has none.
     #[serde(default)]
@@ -39,6 +42,22 @@ pub struct Owed {
     pub committed: Option<String>,
 }
 
+/// The operator's way past a release test or a check that is itself at fault.
+#[derive(Deserialize)]
+pub struct Override {
+    pub request: String,
+    way: String,
+    repo: String,
+    issue: u64,
+    pub head: String,
+}
+
+#[derive(Deserialize)]
+pub struct TextRules {
+    pub revision: u64,
+    pub text: String,
+}
+
 #[derive(Deserialize)]
 pub struct Job {
     pub turn_id: String,
@@ -48,17 +67,57 @@ pub struct Job {
     pub role: String,
     #[serde(skip)]
     pub review: Option<crate::review::Review>,
+    /// The one ask of a debugger's turn.
+    #[serde(skip)]
+    pub debug: Option<crate::debug::Asked>,
     /// Each `note.pin` of a pin updater's turn, in delivery order.
     #[serde(skip)]
     pub pins: Vec<crate::pin::Pin>,
+    /// The ask of a test writer's `note.write-tests`.
+    #[serde(skip)]
+    pub tests: Option<crate::test_writer::Ask>,
+    /// The layers of a `note.distil` turn, once the turn has prepared them.
+    #[serde(skip)]
+    pub lines: std::cell::OnceCell<crate::lines::Plan>,
+    /// The layers that its session starts from.
+    #[serde(skip)]
+    pub base: std::cell::OnceCell<crate::base::Base>,
+    /// The versions of the base layers that the session has. A new session reads them at
+    /// these, and without one at `main`'s.
+    #[serde(default)]
+    pub layers: Value,
+    /// A control seat's open topics.
+    pub topics: Option<Vec<Value>>,
+    /// The one `note.triage` of a triage turn.
+    #[serde(skip)]
+    pub triage: Option<crate::triage::Pass>,
     pub create: Option<Value>,
+    /// The EVT place at which the task's issue was opened again. Absent: its first life.
+    pub life: Option<u64>,
     pub notes: Option<Vec<Item>>,
     pub owed: Option<Owed>,
+    /// The turn makes the Ready at its head, and nothing else (hgl-ai#4378).
+    #[serde(rename = "override")]
+    pub ready: Option<Override>,
     pub thread: Option<Value>,
     pub history: Option<Vec<Value>>,
     pub handoff: Option<Value>,
     pub notes_stream: Option<i128>,
     pub hold: Option<String>,
+    /// The controller's text rules. No other role is given them.
+    pub rules: Option<TextRules>,
+    /// This and the next two fields are the deputy's.
+    pub owner_thread: Option<crate::deputy::Thread>,
+    /// The deputy's messages, whole, that the turn read beside that record.
+    #[serde(skip)]
+    pub whole: std::cell::OnceCell<Vec<Value>>,
+    /// What the deputy's message may link.
+    #[serde(skip)]
+    pub reads: crate::links::Reads,
+    /// When the seat's last turn started.
+    pub since: Option<String>,
+    /// The owner's ways of working that are for the role.
+    pub ways: Option<crate::owner_ways::Ways>,
     pub mode: Option<String>,
 }
 
@@ -112,17 +171,37 @@ impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let reviewer = j.role == "reviewer";
-        let signoff = j.role == "architect";
+        let triage = j.role == "triage";
+        let deputy = j.deputy();
+        let control =
+            triage || deputy || matches!(j.role.as_str(), "architect" | "designer" | "controller");
         let pins = j.role == "pin-updater";
-        if signoff {
-            j.take_topic(&v["topic"])?;
+        let debugs = j.debugs();
+        let tests = j.test_writer();
+        let lines = crate::lines::is(v);
+        if triage {
+            j.triage = Some(crate::triage::Pass::parse(&j, v)?);
+        } else if lines {
+            j.take_seat(v)?;
+        } else if deputy {
+            j.take_seat(v)?;
+            // The number under which the bridge has the session forgotten after each turn.
+            j.binding.number = 1;
+        } else if control {
+            if v["topic"].is_null() && j.owners_words() {
+                j.take_seat(v)?;
+            } else {
+                j.take_topic(&v["topic"])?;
+            }
         }
         let b = &j.binding;
         let worker = j.seat["role"].as_str().unwrap_or_default();
         ensure!(
-            signoff
+            control
                 || ((j.role == "implementor" && worker == "impl")
                     || (pins && worker == "pin")
+                    || (debugs && worker == "debug")
+                    || (tests && worker == "test")
                     || (reviewer && matches(worker, r"^review(-[a-z][a-z0-9-]{0,30})?$")))
                     && j.seat["kind"] == "worker"
                     && j.seat.get("name").is_none()
@@ -130,7 +209,8 @@ impl Job {
                     && j.target
                         .get("review")
                         .is_none_or(|r| r == false || (reviewer && r == true))
-                    && j.target.get("tree").is_none()
+                    && j.target.get("tree")
+                        == (tests || debugs).then(|| json!(j.tree_key())).as_ref()
                     && j.target["repo"] == j.seat["repo"]
                     && j.target["issue"] == j.seat["issue"]
                     && matches(j.repo(), r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")
@@ -156,18 +236,34 @@ impl Job {
         };
         ensure!(
             turn_id(&j.turn_id)
-                && b.number > 0
+                && (b.number > 0) != triage
                 && matches(&b.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
                 && runs,
             "invalid turn id or binding"
         );
         ensure!(
-            v["probe"].is_null()
-                && v["override"].is_null()
-                && (signoff || v["topic"].is_null())
-                && v["set_trees"].is_null(),
+            v["probe"].is_null() && (control || v["topic"].is_null()) && v["set_trees"].is_null(),
             "expected a task turn"
         );
+        ensure!(
+            v.get("life")
+                .is_none_or(|l| l.as_u64().is_some_and(|n| n > 0)),
+            "invalid life"
+        );
+        if let Some(o) = &j.ready {
+            ensure!(
+                j.role == "implementor" && j.notes.is_none() && j.owed.is_none(),
+                "an override is an implementor's turn of its own"
+            );
+            ensure!(
+                id(&o.request)
+                    && o.way == "ready"
+                    && o.repo == j.repo()
+                    && o.issue == j.issue()
+                    && crate::check_head(&o.head).is_ok(),
+                "expected a `ready` override of this task"
+            );
+        }
         if let Some(owed) = &j.owed {
             ensure!(
                 id(&owed.turn)
@@ -182,6 +278,9 @@ impl Job {
         if let Some(h) = &j.handoff {
             check_handoff(h)?;
         }
+        if let Some(ways) = &j.ways {
+            ways.check()?;
+        }
         if let Some(t) = &j.thread {
             ensure!(
                 t["revision"].is_u64() && t["text"].is_object(),
@@ -195,14 +294,41 @@ impl Job {
                 "bad history"
             );
         }
-        if reviewer || signoff {
-            j.review = Some(crate::review::Review::parse(&j)?);
+        if lines {
+            crate::lines::check(&j)?;
+            return Ok(j);
+        }
+        if triage {
+            return Ok(j);
+        }
+        if deputy {
+            crate::deputy::check(&j)?;
+            return Ok(j);
+        }
+        if debugs {
+            j.debug = crate::debug::parse(&j)?;
+            return Ok(j);
+        }
+        if reviewer || control {
+            if j.closes() {
+                crate::distil::check(&j)?;
+            } else if j.owners_words() {
+                crate::said::check(&j)?;
+            } else if j.escalated() {
+                crate::escalate::check(&j)?;
+            } else {
+                j.review = Some(crate::review::Review::parse(&j)?);
+            }
             ensure!(
-                j.resume().is_some() || j.thread.is_some(),
+                j.inbox() || j.resume().is_some() || j.thread.is_some(),
                 "new session needs the task thread"
             );
             return Ok(j);
         }
+        ensure!(
+            !tests || j.create.is_none(),
+            "a test writer's tree is a copy, and creates nothing"
+        );
         if let Some(create) = &j.create {
             let d = &create["delivery"];
             ensure!(
@@ -229,6 +355,9 @@ impl Job {
                         && e["id"].as_str().is_some_and(id)
                         && if pins {
                             e["kind"] == "note.pin" && e["v"] == 1 && e["sender"] == "coordinator"
+                        } else if tests {
+                            // Which kinds, and what an ask has, is `test_writer::check`'s.
+                            true
                         } else {
                             matches!(
                                 e["kind"].as_str(),
@@ -269,14 +398,41 @@ impl Job {
                 let parse = |i: &Item| crate::pin::Pin::parse(&i.note["body"]);
                 j.pins = sent.into_iter().map(parse).collect::<Result<_>>()?;
             }
+            // The ask itself says what to test, so a new session can start without the thread.
+            if tests {
+                j.tests = crate::test_writer::check(&j, notes)?;
+            }
             ensure!(
-                pins || j.pass().is_some() || j.resume().is_some() || j.thread.is_some(),
+                pins || tests || j.pass().is_some() || j.resume().is_some() || j.thread.is_some(),
                 "new session needs the task thread"
             );
         } else {
-            ensure!(j.owed.is_some(), "no note or owed round end");
+            ensure!(
+                j.owed.is_some() || j.ready.is_some(),
+                "no note, owed round end or override"
+            );
         }
         Ok(j)
+    }
+    /// Whether the seat is a control seat with a turn from its own inbox.
+    fn in_own_inbox(&self) -> bool {
+        let name = self.seat["name"].as_str();
+        self.seat["kind"] == "control"
+            && name.is_some_and(|s| matches(s, r"^[a-z0-9][a-z0-9_-]{0,31}$"))
+            && self.target["kind"] == "inbox"
+    }
+    /// A note that names no task opens no topic: the control seat itself has the turn, with
+    /// no binding of a number.
+    fn take_seat(&mut self, v: &Value) -> Result<()> {
+        ensure!(
+            self.in_own_inbox() && v["topic"].is_null() && self.binding.number == 0,
+            "expected the control seat's own turn, without a topic"
+        );
+        // The seat adaptor keeps each session in a directory by this number, which the run can
+        // read and write. A note's place in its stream gives each note one of its own.
+        self.binding.number = self.items().first().map_or(0, |i| i.seq);
+        self.seat = json!({"kind":"control","name":self.seat["name"]});
+        Ok(())
     }
     /// A control seat works on a task in that task's topic, which has the
     /// binding, the session and the tree's claim, as a worker has its own.
@@ -284,18 +440,14 @@ impl Job {
         let seat = &topic["seat"];
         let name = &self.seat["name"];
         ensure!(
-            self.seat["kind"] == "control"
-                && name
-                    .as_str()
-                    .is_some_and(|s| matches(s, r"^[a-z0-9][a-z0-9_-]{0,31}$"))
-                && self.target["kind"] == "inbox"
+            self.in_own_inbox()
                 && seat["kind"] == "topic"
                 && seat["name"] == *name
                 && seat["repo"]
                     .as_str()
                     .is_some_and(|s| matches(s, r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"))
                 && seat["issue"].as_u64().is_some_and(|n| n > 0),
-            "expected the architect's own topic of a task"
+            "expected the control seat's own topic of a task"
         );
         if let Some(session) = topic.get("session") {
             let session = session.as_str().context("invalid topic session")?;
@@ -305,9 +457,84 @@ impl Job {
         self.seat = json!({"kind":"topic","name":name,"repo":seat["repo"],"issue":seat["issue"]});
         Ok(())
     }
-    /// Whether a control seat runs the turn, in a topic of its own.
+    /// Whether a control seat runs the turn, in a topic of its own or without one.
     pub fn control(&self) -> bool {
-        self.seat["kind"] == "topic"
+        self.seat["kind"] == "topic" || self.taskless()
+    }
+    /// Whether a control seat runs the turn without a topic, and so without a task: a triage
+    /// pass, lines for a layer, an event that woke the deputy, or the owner's words that name
+    /// no task.
+    pub fn taskless(&self) -> bool {
+        self.seat["kind"] == "control"
+    }
+    /// Whether the turn is for the owner's words that name no task.
+    pub fn inbox(&self) -> bool {
+        self.taskless() && self.owners_words()
+    }
+    /// Whether a control seat's turn brings the owner's words (hgl-ai#3867). It has no
+    /// checkout. A worker gets them in its task's tree, as any other note.
+    pub fn owners_words(&self) -> bool {
+        matches!(
+            self.role.as_str(),
+            "architect" | "designer" | "controller" | crate::deputy::ROLE
+        ) && self.items().iter().any(|i| {
+            let kind = &i.note["env"]["kind"];
+            kind == "note.answer" || kind == "note.said"
+        })
+    }
+    /// Whether the deputy runs the turn, which writes to the owner in one thread.
+    pub fn deputy(&self) -> bool {
+        self.role == crate::deputy::ROLE
+    }
+    /// Whether a test writer runs the turn, in the task's test tree (hgl-ai#5372).
+    pub fn test_writer(&self) -> bool {
+        self.role == crate::test_writer::ROLE
+    }
+    /// Whether an event woke the deputy, and not the owner's words (hgl-ai#3986).
+    pub fn woken(&self) -> bool {
+        self.deputy()
+            && self
+                .items()
+                .iter()
+                .any(|i| i.note["env"]["kind"] == crate::deputy::WAKE)
+    }
+    /// Whether the architect runs the turn, for `note.distil` notes.
+    pub fn has_lines(&self) -> bool {
+        self.taskless() && self.triage.is_none() && !self.owners_words() && !self.deputy()
+    }
+    /// Why the turn may send no note and no question, if it may send neither.
+    pub fn silent(&self) -> Option<&'static str> {
+        if self.has_lines() {
+            return Some(crate::lines::NOTHING_SENT);
+        }
+        self.closes().then_some(crate::distil::NOTHING_SENT)
+    }
+    /// Whether the controller runs the turn, for one `note.escalate`. It has no checkout.
+    pub fn escalated(&self) -> bool {
+        self.role == "controller" && !self.owners_words() && !self.closes()
+    }
+    /// Whether the note ends the task of a control seat's topic (hgl-ai#3424). The turn
+    /// has no checkout.
+    pub fn closes(&self) -> bool {
+        let closing = |i: &Item| crate::close::closing_kind(&i.note);
+        self.control() && self.items().iter().any(closing)
+    }
+    /// Whether the turn has no checkout, and so no round end.
+    pub fn apart(&self) -> bool {
+        self.escalated() || self.owners_words() || self.closes() || self.taskless()
+    }
+    /// Whether the run may write its tree: the task's, or a test writer's own copy.
+    pub fn writes(&self) -> bool {
+        self.review.is_none() && !self.apart() && !self.debugs()
+    }
+    /// Whether the run may write the checkout that it starts in: the task's tree, or a
+    /// debugger's own copy.
+    pub fn edits(&self) -> bool {
+        self.writes() || self.debugs()
+    }
+    /// Whether a debugger runs the turn, in the task's debug tree (hgl-ai#5371).
+    pub fn debugs(&self) -> bool {
+        self.role == crate::debug::ROLE
     }
     /// Who answers for a verdict: a worker, or the control seat of a topic.
     pub fn reviewer(&self) -> Value {
@@ -319,23 +546,43 @@ impl Job {
     pub fn resume(&self) -> Option<&str> {
         // The bridge records every run, even if it produced no receipt.
         // A first review (including a retry) always starts with the thread.
-        // A sign-off has no rounds. The bridge gives its topic one or the other.
+        // A control seat has no rounds. The bridge gives its topic one or the other.
         if self
             .review
             .as_ref()
-            .is_some_and(|r| !r.signoff && r.stamp.round == 1)
+            .is_some_and(|r| r.kind == crate::review::Kind::Review && r.stamp.round == 1)
         {
             return None;
         }
         self.binding.session.as_deref()
     }
+    /// The task's place on the binding's host, as tree names it.
+    pub fn key(&self) -> String {
+        format!("{}={}={}", self.binding.host, self.repo(), self.issue())
+    }
+    /// The tree that the worker's turns use there: a test writer and a debugger have copies.
+    pub fn tree_key(&self) -> String {
+        if self.test_writer() {
+            return format!("{}=test", self.key());
+        }
+        if self.debugs() {
+            return format!("{}=debug", self.key());
+        }
+        self.key()
+    }
     pub fn repo(&self) -> &str {
-        self.seat["repo"].as_str().unwrap_or_default()
+        match &self.triage {
+            Some(pass) => &pass.repo,
+            None => self.seat["repo"].as_str().unwrap_or_default(),
+        }
     }
     pub fn issue(&self) -> u64 {
         self.seat["issue"].as_u64().unwrap_or_default()
     }
     pub fn serves(&self) -> String {
+        if self.taskless() {
+            return self.seat["name"].as_str().unwrap_or_default().into();
+        }
         format!(
             "{}-{}#{}",
             self.seat["role"]
@@ -349,14 +596,42 @@ impl Job {
     pub fn session_name(&self) -> String {
         hgl_ai_kit::adaptor::binding::session_name(&self.binding.model, &self.serves())
     }
+    /// Null in a turn without a task.
     pub fn task(&self) -> Value {
+        if self.taskless() {
+            return Value::Null;
+        }
         json!({"repo":self.repo(),"issue":self.issue()})
     }
+    /// What the turn's messages are about: its task, or for a triage pass the repository.
+    /// Null in any other turn without a task, whose messages leave it out ([`Job::told`]).
+    pub fn about(&self) -> Value {
+        match &self.triage {
+            Some(pass) => json!({"repo":pass.repo}),
+            None => self.task(),
+        }
+    }
+    /// `message` with what it is about, where the turn has that.
+    pub fn told(&self, mut message: Value) -> Value {
+        let about = self.about();
+        if !about.is_null() {
+            message["about"] = about;
+        }
+        message
+    }
+    /// The binding as the seat adaptors take it. A triage pass has no number, and they need
+    /// one: its session is forgotten after each turn, so it is always the first.
     pub fn copy(&self) -> Value {
-        json!({"seat":self.seat,"number":self.binding.number})
+        json!({"seat":self.seat,"number":self.binding.number.max(1)})
     }
     pub fn items(&self) -> &[Item] {
         self.notes.as_deref().unwrap_or_default()
+    }
+    /// The task's pull request, where a note names it: this turn's before an earlier one.
+    pub fn pr(&self) -> Option<u64> {
+        let now = self.items().iter().rev().map(|i| &i.note);
+        now.chain(self.history.iter().flatten().rev())
+            .find_map(|n| n["env"]["about"]["pr"].as_u64().filter(|n| *n > 0))
     }
     /// The seat's outstanding asks before this turn.
     pub fn asked(&self) -> Vec<Value> {
@@ -429,7 +704,15 @@ impl Job {
             }
         })
     }
+    /// The request to `tree make`. Without its `life`, tree refuses a reopened task's place.
     pub fn make(&self) -> Value {
+        let mut ask = self.place();
+        if let Some(life) = self.life {
+            ask["life"] = life.into();
+        }
+        ask
+    }
+    fn place(&self) -> Value {
         let user = json!({"kind":"turn","seat":self.seat,"turn":self.turn_id});
         if let Some(review) = &self.review {
             return json!({"task":self.task(),"user":user,"at":review.head});
@@ -498,6 +781,56 @@ mod tests {
         resume["binding"]["session"] = "continued".into();
         assert!(Job::parse(&resume).is_ok());
         assert!(Job::parse(&example("round-end-alone")).is_ok());
+    }
+
+    #[test]
+    fn a_reopened_tasks_life_goes_to_tree_make_and_a_first_life_names_none() {
+        let mut v = example("assign");
+        let first = Job::parse(&v).unwrap().make();
+        assert!(first.get("life").is_none());
+        v["life"] = json!(118204);
+        let mut make = Job::parse(&v).unwrap().make();
+        assert_eq!(make["life"], 118204);
+        make.as_object_mut().unwrap().remove("life");
+        assert_eq!(make, first);
+        for life in [json!(0), json!(-1), json!("118204"), Value::Null] {
+            let mut bad = v.clone();
+            bad["life"] = life.clone();
+            assert!(Job::parse(&bad).is_err(), "{life}");
+        }
+    }
+
+    #[test]
+    fn an_override_is_of_the_implementors_own_task_and_comes_alone() {
+        let v = example("ready-override");
+        assert!(Job::parse(&v).unwrap().ready.is_some());
+        for (key, value) in [
+            ("request", json!("two words")),
+            ("way", json!("drop")),
+            ("repo", json!("other")),
+            ("issue", json!(25)),
+            ("head", json!("fa52335")),
+            ("head", Value::Null),
+        ] {
+            let mut bad = v.clone();
+            bad["override"][key] = value.clone();
+            assert!(Job::parse(&bad).is_err(), "{key} {value}");
+        }
+        for (key, value) in [
+            ("owed", json!({"turn":"evt-1"})),
+            ("notes", example("assign")["notes"].clone()),
+            ("probe", json!({})),
+        ] {
+            let mut bad = v.clone();
+            bad[key] = value;
+            assert!(Job::parse(&bad).is_err(), "{key}");
+        }
+        let mut pins = example("pin-worker");
+        pins.as_object_mut().unwrap().remove("notes");
+        pins["override"] = v["override"].clone();
+        pins["override"]["repo"] = pins["seat"]["repo"].clone();
+        pins["override"]["issue"] = pins["seat"]["issue"].clone();
+        assert!(Job::parse(&pins).is_err());
     }
 
     #[test]

@@ -1,0 +1,200 @@
+//! The figures that the running service follows: `[tester]` of the host file, which is read
+//! again before each use, and over its `resources` what the rules document sets.
+use super::Settings;
+use crate::{
+    config::{Builder, Figures},
+    driver::figures::{self, Rules},
+};
+use hgl_ai_kit::settings::load_from;
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Mutex, MutexGuard},
+};
+use tokio::sync::watch;
+
+/// The figures last read well, and why the host file was refused since.
+pub(super) struct InForce {
+    pub figures: Figures,
+    /// `resources` of the host file.
+    resources: Builder,
+    /// What the rules document sets in their place, by figure.
+    set: Value,
+    /// Both together.
+    pub rules: Rules,
+    pub refused: Option<String>,
+}
+
+impl std::fmt::Display for InForce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.rules, self.figures)
+    }
+}
+
+pub(super) struct Followed {
+    file: Option<PathBuf>,
+    /// The host's memory.
+    ram: u64,
+    /// What of it the start's settings keep for scratch.
+    scratch: u64,
+    now: Mutex<InForce>,
+    /// Told when the host file changed a step figure.
+    changed: watch::Sender<()>,
+}
+
+impl Followed {
+    /// The figures of the start, by the host file alone.
+    pub fn new(cfg: &Settings, ram: u64) -> Result<Self, String> {
+        cfg.figures.check()?;
+        cfg.check_scratch()?;
+        let scratch = cfg.scratch_memory();
+        let set = json!({});
+        let now = InForce {
+            figures: cfg.figures.clone(),
+            resources: cfg.resources.clone(),
+            rules: together(&cfg.resources, &set, ram, scratch)?,
+            set,
+            refused: None,
+        };
+        tracing::info!(figures = %now, "settings in force");
+        Ok(Self {
+            file: cfg.host_file.clone(),
+            ram,
+            scratch,
+            now: Mutex::new(now),
+            changed: watch::channel(()).0,
+        })
+    }
+
+    /// The figures in force. A host file that cannot be read, or that has a
+    /// figure out of its range, leaves the last good ones.
+    pub fn read(&self) -> MutexGuard<'_, InForce> {
+        let mut now = self.now.lock().unwrap();
+        let Some(path) = &self.file else {
+            return now;
+        };
+        // All settings, so that a file cut short does not pass for defaults.
+        let read = load_from::<Settings>(path, "tester")
+            .map_err(|e| e.to_string())
+            .and_then(|s| {
+                s.figures.check()?;
+                s.check_scratch()?;
+                // It must be good alone too, as at a start: the rules document may take
+                // back what it sets at any time.
+                together(&s.resources, &json!({}), self.ram, self.scratch)?;
+                let rules = together(&s.resources, &now.set, self.ram, self.scratch)?;
+                Ok((s, rules))
+            });
+        match read {
+            Ok((s, rules)) => {
+                if s.figures != now.figures || rules != now.rules {
+                    let from = now.to_string();
+                    let steps = rules != now.rules;
+                    (now.figures, now.rules) = (s.figures, rules);
+                    tracing::info!(%from, to = %*now, "settings changed");
+                    if steps {
+                        self.changed.send_replace(());
+                    }
+                }
+                now.resources = s.resources;
+                now.refused = None;
+            }
+            Err(e) => {
+                let e = crate::redact::single_line(&e, crate::client::summary::HUB_MESSAGE);
+                if now.refused.as_ref() != Some(&e) {
+                    tracing::warn!(why = %e, in_force = %*now, "settings refused");
+                    now.refused = Some(e);
+                }
+            }
+        }
+        now
+    }
+
+    /// Put `set` in the place of the host file's step figures. A bad set changes nothing.
+    pub fn set(&self, set: Value) -> Result<(), String> {
+        let mut now = self.read();
+        let both = figures::over(&now.resources, &set)?;
+        now.rules = Rules::new(&both, self.ram)?.without(self.scratch)?;
+        now.set = set;
+        Ok(())
+    }
+
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+}
+
+/// The step figures of the host file with those of `set` in their place, and the pool
+/// without the memory for `scratch`.
+fn together(file: &Builder, set: &Value, ram: u64, scratch: u64) -> Result<Rules, String> {
+    figures::over(file, set)
+        .and_then(|both| Rules::new(&both, ram))
+        .map_err(|e| format!("resources.{e}"))
+        .and_then(|rules| rules.without(scratch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const RAM: u64 = 128 << 30;
+    const SENTINEL: &str = "SECRETMARK";
+
+    fn host_toml(root: &Path, body: &str) -> String {
+        format!("[tester]\nhost='test-a'\nroot={root:?}\n{body}")
+    }
+
+    fn setup() -> (tempfile::TempDir, PathBuf, Followed) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.toml");
+        std::fs::write(&path, host_toml(dir.path(), "artifact_tries = 5\n")).unwrap();
+        let mut cfg: Settings = load_from(&path, "tester").unwrap();
+        cfg.host_file = Some(path.clone());
+        let followed = Followed::new(&cfg, RAM).unwrap();
+        (dir, path, followed)
+    }
+
+    #[test]
+    fn parse_error_refusal_omits_raw_file_text() {
+        let (_dir, path, followed) = setup();
+        for text in [
+            format!("[other]\nok = 1\nbroken line {SENTINEL}\n"),
+            format!("[other]\nkey = \"{SENTINEL}\nnext = 1\n"),
+            format!("[other]\n{SENTINEL} = 1\n{SENTINEL} = 2\n"),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let now = followed.read();
+            let refused = now.refused.as_deref().expect("parse error refused");
+            assert!(refused.starts_with("parsing "), "{refused}");
+            assert!(refused.contains("at line "), "{refused}");
+            assert!(!refused.contains(SENTINEL), "{text:?}: {refused}");
+            assert_eq!(now.figures.artifact_tries, 5);
+        }
+    }
+
+    #[test]
+    fn table_type_mismatch_refusal_omits_field_value() {
+        let (dir, path, followed) = setup();
+        for body in [
+            format!("artifact_tries = {SENTINEL:?}\n"),
+            format!("sdk = {SENTINEL:?}\n"),
+            format!("[tester.resources]\nconcurrency={SENTINEL:?}\n"),
+        ] {
+            let text = host_toml(dir.path(), &body);
+            std::fs::write(&path, text).unwrap();
+            let now = followed.read();
+            let refused = now.refused.as_deref().expect("type mismatch refused");
+            assert!(refused.starts_with("[tester] of "), "{refused}");
+            assert!(refused.contains("a value of the wrong type"), "{refused}");
+            assert!(!refused.contains(SENTINEL), "{body:?}: {refused}");
+            assert_eq!(now.figures.artifact_tries, 5);
+        }
+
+        let valid = host_toml(dir.path(), "artifact_tries = 6\n");
+        std::fs::write(&path, valid).unwrap();
+        let now = followed.read();
+        assert_eq!(now.refused, None);
+        assert_eq!(now.figures.artifact_tries, 6);
+    }
+}

@@ -39,7 +39,7 @@ fn section() -> Value {
         "limits":{"task":20},
     })
 }
-async fn refused(ctx: &Ctx, m: &Message, why: &str) {
+pub(super) async fn refused(ctx: &Ctx, m: &Message, why: &str) {
     refuse(ctx, m).await;
     let reason = Rules.request(ctx, m).await.reason.unwrap();
     assert!(reason.contains(why), "{reason}, not {why}");

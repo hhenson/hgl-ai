@@ -3,7 +3,7 @@
 //! every limit are free before any note is sent. Delivery then resumes from
 //! that record. The bridge clears each worker, and roles owns its last turn.
 use super::*;
-use crate::events::Landing;
+use crate::events::{AskedBy, Landing};
 use futures::future::BoxFuture;
 use hgl_ai_kit::{About, Draft, EventStep, Place, Seat, hub::EVENTS};
 use serde_json::json;
@@ -56,6 +56,34 @@ struct End {
     // The same of a contract read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<Box<routing::Order>>,
+    // The operator ended it by `step TASK closed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    word: Option<Box<Word>>,
+}
+
+/// The operator's word that ends a task, and the merged PRs that the lander
+/// had no record of then.
+#[derive(Serialize, Deserialize)]
+struct Word {
+    by: AskedBy,
+    merged: Vec<u64>,
+}
+
+impl Word {
+    fn pulls(&self) -> String {
+        let all: Vec<_> = self.merged.iter().map(|n| format!("#{n}")).collect();
+        all.join(", ")
+    }
+
+    fn set_aside(&self) -> Vec<String> {
+        if self.merged.is_empty() {
+            return Vec::new();
+        }
+        vec![format!(
+            "the lander has no record of the merge of {}",
+            self.pulls()
+        )]
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,7 +126,8 @@ impl Asked {
             trigger: self.trigger,
             worker: &self.worker,
             binding: &self.binding,
-            again: false,
+            life: None,
+            over: false,
         }
     }
 }
@@ -109,7 +138,16 @@ fn digest(s: &str) -> String {
 
 impl End {
     fn id(&self, task: &Task) -> String {
-        format!("end-{}-{}", self.trigger, crate::review::scope(task))
+        let scope = crate::review::scope(task);
+        match self.word() {
+            Some(word) => format!("end-{}-{scope}", word.by.key()),
+            None => format!("end-{}-{scope}", self.trigger),
+        }
+    }
+
+    /// The operator's word, until the lander's record corrects the end.
+    fn word(&self) -> Option<&Word> {
+        self.word.as_deref().filter(|_| self.landing.is_none())
     }
 
     fn add(&mut self, seat: Seat) {
@@ -148,7 +186,19 @@ impl End {
                     &l.base[..8]
                 )
             }
-            None => format!("Closed {repo}#{issue}: the issue was closed with no landing."),
+            None => match self.word() {
+                Some(word) if word.merged.is_empty() => format!(
+                    "Closed {repo}#{issue} with no landing, by the operator's word: {}",
+                    word.by.reason
+                ),
+                Some(word) => format!(
+                    "Closed {repo}#{issue} by the operator's word. {} was merged, and the lander \
+                     has no record of a landing: {}",
+                    word.pulls(),
+                    word.by.reason
+                ),
+                None => format!("Closed {repo}#{issue}: the issue was closed with no landing."),
+            },
         }
     }
 
@@ -157,6 +207,11 @@ impl End {
             "state":"applied","to":null,"candidates":[],"reason":self.text(task)});
         if let Some(old) = &self.supersedes {
             body["supersedes"] = json!(old);
+        }
+        if let Some(word) = self.word() {
+            // It answers no event.
+            body["trigger"] = json!(0);
+            word.by.mark(&mut body);
         }
         Draft::new("evt.coordinator.decision", body)
             .v(2)
@@ -181,36 +236,39 @@ impl End {
 
 /// Whether the document shows this worker or topic of the task in force. One
 /// whose key or task is not its seat's shows nothing.
-fn in_force(key: &str, doc: &Value, task: &Task) -> Result<Option<Seat>> {
-    if !matches!(doc["seat"]["kind"].as_str(), Some("worker" | "topic")) || doc["cleared"] == true {
-        return Ok(None);
+fn in_force(key: &str, doc: &Value, task: &Task) -> Option<Seat> {
+    let seat = Seat::from_key(key.strip_prefix(SEATS)?).ok()?;
+    if !owns(&seat, task) || !names(doc, task) || doc["cleared"] == true {
+        return None;
     }
-    let bound = doc["bindings"]
-        .as_array()
-        .is_some_and(|b| b.iter().any(|entry| entry["void"] != true));
-    if doc["seat"]["kind"] == "worker" && !bound {
-        return Ok(None);
+    // Parts that cannot be read leave the key, and stop no other task's end.
+    if Seat::deserialize(&doc["seat"]).is_ok_and(|parts| parts != seat) {
+        return None;
     }
-    let seat: Seat = serde_json::from_value(doc["seat"].clone())?;
-    let own = owns(&seat, task) && names(doc, task) && key == doc_key(&seat)?;
-    Ok(own.then_some(seat))
+    let bound = match &doc["bindings"] {
+        Value::Array(all) => all.iter().any(|entry| entry["void"] != true),
+        // In doubt, its worker is told.
+        other => !other.is_null(),
+    };
+    (bound || matches!(seat, Seat::Topic { .. })).then_some(seat)
 }
 
 /// The worker's own document. One that names another task or other parts
 /// proves nothing of it.
 pub(super) async fn worker_doc(hub: &dyn Hub, w: &Worker) -> Result<Option<Value>> {
     let doc = hub.doc_get(&doc_key(&w.seat())?).await?.map(|d| d.value);
-    Ok(doc.filter(|doc| {
-        serde_json::from_value::<Worker>(doc["seat"].clone()).is_ok_and(|seat| seat == *w)
-            && names(doc, &w.task)
-    }))
+    Ok(doc.filter(|doc| is_of(doc, w)))
+}
+
+pub(super) fn is_of(doc: &Value, w: &Worker) -> bool {
+    Worker::deserialize(&doc["seat"]).is_ok_and(|seat| seat == *w) && names(doc, &w.task)
 }
 
 fn names(doc: &Value, task: &Task) -> bool {
     json!({"repo":doc["repo"],"issue":doc["issue"]}) == json!(task)
 }
 
-fn doc_key(seat: &Seat) -> Result<String> {
+pub(super) fn doc_key(seat: &Seat) -> Result<String> {
     let key = seat.key().map_err(anyhow::Error::msg)?;
     Ok(format!("{SEATS}{key}"))
 }
@@ -304,10 +362,11 @@ impl Row {
         staged.pull
     }
 
-    pub(super) async fn next(&mut self, hub: &dyn Hub) -> Result<()> {
-        let mut seats = Snapshot::default();
-        for doc in documents(hub, SEATS).await? {
-            seats.seat(doc)?;
+    pub(super) async fn next(&mut self, hub: &dyn Hub, reading: &Reading) -> Result<()> {
+        let mut seats = reading.seats(hub, &[&self.task]).await?;
+        // Without its last number the earlier worker could pass for a new one.
+        if let Some(why) = seats.unread.remove(&self.task) {
+            return Err(Unreadable(why).into());
         }
         let mut next = Self::new(&self.task);
         next.work.prior = std::mem::take(&mut self.work.prior);
@@ -317,6 +376,7 @@ impl Row {
             }
         }
         next.review.issue_state = self.review.issue_state;
+        next.landed_answers = std::mem::take(&mut self.landed_answers);
         next.closing.retired = std::mem::take(&mut self.closing.retired);
         next.closing.merged = std::mem::take(&mut self.closing.merged);
         let landing = self.closing.end.as_ref().and_then(|e| e.landing.as_ref());
@@ -420,9 +480,10 @@ impl Journal {
                 .or_else(|| row.stepped.as_ref()?.open_review())
                 .cloned(),
             read: row.routing.untold_read().cloned().map(Box::new),
+            word: None,
         };
-        for (key, doc) in keyed(hub, SEATS).await? {
-            if let Some(seat) = in_force(&key, &doc, &task)? {
+        for (key, doc) in self.reading.seat_documents(hub).await?.of(&task) {
+            if let Some(seat) = in_force(key, doc, &task) {
                 end.add(seat);
             }
         }
@@ -458,6 +519,9 @@ impl Journal {
         row.awaits = None;
         row.short = None;
         row.spent = None;
+        row.refused_builds = None;
+        row.unbuilt = None;
+        row.unjudged.clear();
         row.work = Work {
             ended: true,
             prior: std::mem::take(&mut row.work.prior),
@@ -497,7 +561,82 @@ impl Journal {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
+    /// `step TASK closed`: end a task whose issue is closed and whose merge the
+    /// lander does not record. It states no landing. If the lander records one
+    /// after all, that corrects this end as it does any other without one.
+    pub(super) async fn close_by_word(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        asked: AskedBy,
+    ) -> Result<Result<Vec<String>, String>> {
+        let refused = |why: String| Ok(Err(why));
+        let Task { repo, issue } = task;
+        let reads = self.tuning.get().history_reads;
+        let (mut j, rev) = Journal::load(hub, &self.reading, task, None, reads).await?;
+        let Some(mut rev) = rev else {
+            return refused("the coordinator has no such task".into());
+        };
+        if !j.row.work.ended {
+            if j.row.closing.replay.is_some() {
+                return refused(
+                    "the issue was opened again and its events are still being read".into(),
+                );
+            }
+            // Of an open issue the next lifetime would start at once.
+            if !j.row.review.issue_state.closed() {
+                return refused(format!(
+                    "no event says that the issue is closed: close it first. If it is closed on \
+                     the forge: hgl-ai forge override read {repo} {issue} --reason TEXT"
+                ));
+            }
+            j.row.reconcile_pulls(hub).await?;
+            if let Some(n) = j.row.review.open_pull() {
+                return refused(format!(
+                    "pull request #{n} is open: close it, and the task ends by itself. If it is \
+                     closed or merged on the forge: hgl-ai forge override read {repo} {n} \
+                     --reason TEXT"
+                ));
+            }
+            // The end supersedes the row's review decision, which a stop can
+            // have kept off the record.
+            Self::publish_review(hub, &j.row).await?;
+            let at = hub.events_tail().await?.seq;
+            let word = Word {
+                by: asked.clone(),
+                merged: j.row.review.unrecorded(),
+            };
+            j.end(hub, (at, at), None).await?;
+            let end = j.row.closing.end.as_mut().context("no end")?;
+            end.word = Some(Box::new(word));
+            // The place is not this step's own, so its ID needs more.
+            if let Some(step) = &mut j.row.review.step {
+                step.scope = Some(format!("closed-{}", crate::review::scope(task)));
+            }
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        // What the end owes goes out for any request, also after a cut.
+        Self::publish_review(hub, &j.row).await?;
+        let silent = self.close_out(hub, &mut j, &mut rev).await?;
+        let end = j.row.closing.end.as_ref().context("no end")?;
+        let own = end.word.as_ref();
+        let Some(word) = own.filter(|w| w.by.request == asked.request) else {
+            return refused("the task is over".into());
+        };
+        let set_aside = word.set_aside();
+        let decision = hub.fetch(&end.id(task)).await?;
+        let at = decision.context("the end is not on record")?.place.seq;
+        // As after any end: its place is offered to what waits for one.
+        Box::pin(self.route(hub, task, at)).await?;
+        if let Some(silent) = silent {
+            self.bind_later(hub, task, at, silent.into()).await?;
+        }
+        self.route_reviews(hub, at, None, None, None).await?;
+        Box::pin(self.fill_room(hub, at, false)).await?;
+        Ok(Ok(set_aside))
+    }
+
     /// Send what the end still owes. Each note is recorded once it is sent,
     /// and its ID finds one whose answer was lost.
     pub(super) async fn close_out(
@@ -507,7 +646,9 @@ impl Dispatch {
         rev: &mut Revision,
     ) -> Result<Option<Unanswered>> {
         // What was issued before the end is on record before it.
-        self.hand_back(hub, j, rev).await?;
+        // The task is over, so nothing new goes out here.
+        self.hand_back(hub, j, rev, 0).await?;
+        self.tell_controller(hub, j, rev).await?;
         if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.told.take()) {
             self.record_told(hub, &j.row.task, &order).await?;
             *rev = j.save(hub, Some(*rev)).await?;
@@ -526,11 +667,11 @@ impl Dispatch {
             return Ok(None);
         }
         let mut silent = None;
-        let again = j.row.reopened();
+        let life = j.row.life();
         let mut open = Vec::new();
         let mut written = Vec::new();
         for asked in &end.binds {
-            match self.revoke(hub, asked, again, &mut silent).await? {
+            match self.revoke(hub, asked, life, &mut silent).await? {
                 Evidence::Written => {
                     if hub.fetch(&asked.id).await?.is_none() {
                         hub.publish(asked.decision()).await?;
@@ -592,20 +733,20 @@ impl Dispatch {
         &self,
         hub: &dyn Hub,
         asked: &Asked,
-        again: bool,
+        life: Option<u64>,
         silent: &mut Option<Unanswered>,
     ) -> Result<Evidence> {
-        let bind = asked.bind().again(again);
+        let bind = asked.bind().of_life(life);
         if hub.fetch(&asked.id).await?.is_some() {
             return Ok(Evidence::Written);
         }
-        let evidence = reconcile(hub, &bind, "", &mut None).await?;
+        let evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
         if evidence != Evidence::Unknown {
             return Ok(evidence);
         }
         let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-        let answer = hub.request(bind.void(), until).await?;
-        let evidence = reconcile(hub, &bind, "", &mut None).await?;
+        let answer = self.reading.ask(hub, bind.void(), until).await?;
+        let evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
         if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
             *silent = Some(Unanswered::of(&bind));
         }
@@ -624,7 +765,7 @@ impl Dispatch {
         let Some(doc) = hub.doc_get(&key).await? else {
             return Ok(());
         };
-        if let Some(seat) = in_force(&key, &doc.value, &j.row.task)?
+        if let Some(seat) = in_force(&key, &doc.value, &j.row.task)
             && let Some(end) = &mut j.row.closing.end
         {
             end.add(seat);
@@ -641,14 +782,28 @@ impl Dispatch {
         rev: &mut Revision,
         trigger: u64,
     ) -> Result<()> {
+        let next = Box::pin(self.next_lifetime(hub, j, rev)).await;
+        let unread = next.as_ref().is_err_and(|e| e.is::<Unreadable>());
+        if next.is_ok() || unread {
+            // Also when it has to wait: the row then keeps that the issue is open.
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
+        next?;
+        self.replay(hub, &j.row.task, trigger).await
+    }
+
+    async fn next_lifetime(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+    ) -> Result<()> {
         // The row keeps that the issue is open, and `bind_again` comes back here.
         if let Some(silent) = self.close_out(hub, j, rev).await? {
             return Err(silent.into());
         }
         self.settled(j)?;
-        j.row.next(hub).await?;
-        *rev = j.save(hub, Some(*rev)).await?;
-        self.replay(hub, &j.row.task, trigger).await
+        j.row.next(hub, &self.reading).await
     }
 
     /// Fold again what EVT holds of the task from after the opening. The row
@@ -664,7 +819,7 @@ impl Dispatch {
         Box::pin(async move {
             let load = async || {
                 let reads = self.tuning.get().history_reads;
-                Journal::load(hub, task, None, reads).await
+                Journal::load(hub, &self.reading, task, None, reads).await
             };
             let (j, _) = load().await?;
             let Some(mut at) = j.row.closing.replay else {

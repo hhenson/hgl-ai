@@ -1,7 +1,6 @@
 //! What a `req.forge.write` asks, and who may ask it.
 use crate::fact::digest;
-use crate::redact::redact;
-use hgl_ai_kit::{Message, Time, hub::is_host};
+use hgl_ai_kit::{Message, Time, hub::is_host, redact::redact};
 use serde_json::{Value, json};
 
 pub(super) enum Op {
@@ -31,6 +30,11 @@ pub(super) enum Op {
         on: (String, u64),
         set: bool,
     },
+    /// The reason goes on the issue as a comment, and then it is closed.
+    Close {
+        number: u64,
+        comment: String,
+    },
 }
 
 pub(super) struct Asked {
@@ -38,11 +42,13 @@ pub(super) struct Asked {
     pub request: String,
     /// As the hub proved it.
     pub sender: String,
+    /// As the bridge stamped it.
+    role: Option<String>,
     pub op: Op,
     pub key: String,
     /// Where it is written.
     pub repo: String,
-    /// The owner's thread is named.
+    /// The owner's thread is named, and not by blanks alone, which the schema takes.
     thread: bool,
     /// The sender, the op and the whole body.
     pub bound: String,
@@ -76,8 +82,8 @@ fn label_name(label: &str) -> Result<String, String> {
 impl Asked {
     pub fn read(msg: &Message) -> Result<Self, String> {
         let (env, body) = (&msg.env, &msg.body);
-        if !matches!(env.v, 1 | 2) {
-            return Err(format!("{} is read here in version 1 and 2 only", env.kind));
+        if !matches!(env.v, 1..=3) {
+            return Err(format!("{} is read here in version 1 to 3 only", env.kind));
         }
         if !crate::schema::accepts(&format!("{}.v{}", super::KIND, env.v), body) {
             return Err(format!("not a valid {} of version {}", env.kind, env.v));
@@ -114,6 +120,10 @@ impl Asked {
                 from: name("from")?,
                 to: name("to")?,
             },
+            "close_issue" => Op::Close {
+                number: number(&body["number"]),
+                comment: redact(&text(&body["comment"])),
+            },
             op => {
                 let (issue, on) = (&body["issue"], &body["waits_on"]);
                 repo = text(&issue["repo"]);
@@ -136,10 +146,11 @@ impl Asked {
         Ok(Self {
             request: env.id.clone(),
             sender: env.sender.clone(),
+            role: env.role.clone(),
             op,
             key: text(&body["key"]),
             repo,
-            thread: body["thread"].is_string(),
+            thread: !text(&body["thread"]).trim().is_empty(),
             bound: digest(&(&env.sender, &body["op"], body)),
             body: body.clone(),
         })
@@ -155,6 +166,15 @@ impl Asked {
         if matches!(self.op, Op::Wait { .. }) && sender != "operator" {
             return Err(format!(
                 "only the operator sets or removes a dependency, and not {sender}"
+            ));
+        }
+        if matches!(self.op, Op::Close { .. })
+            && sender != "operator"
+            && !(bridge && self.role.as_deref() == Some("triage"))
+        {
+            return Err(format!(
+                "only the operator, and a bridge for its role triage, closes an issue, and not {sender} for {}",
+                self.role.as_deref().unwrap_or("no role")
             ));
         }
         if sender == "owner" {
@@ -185,7 +205,7 @@ impl Asked {
                 }
                 Ok(())
             }
-            Op::Comment { .. } | Op::Wait { .. } => Ok(()),
+            Op::Comment { .. } | Op::Wait { .. } | Op::Close { .. } => Ok(()),
         }
     }
 
@@ -210,12 +230,21 @@ impl Asked {
     /// The writes that wait for one another: those on one issue, or on the labels of one
     /// repository. A new issue waits for none but its own key's.
     pub fn lane(&self) -> String {
+        match (self.number(), &self.op) {
+            (Some(number), _) => format!("{}#{number}", self.repo),
+            (None, Op::Rename { .. }) => format!("{} labels", self.repo),
+            (None, _) => format!("{} {}", self.repo, self.document()),
+        }
+    }
+
+    /// The issue that it is on. None: a new one, or the labels of the repository.
+    pub fn number(&self) -> Option<u64> {
         match &self.op {
-            Op::Issue { .. } => format!("{} {}", self.repo, self.document()),
-            Op::Rename { .. } => format!("{} labels", self.repo),
-            Op::Comment { number, .. } | Op::Label { number, .. } | Op::Wait { number, .. } => {
-                format!("{}#{number}", self.repo)
-            }
+            Op::Issue { .. } | Op::Rename { .. } => None,
+            Op::Comment { number, .. }
+            | Op::Label { number, .. }
+            | Op::Wait { number, .. }
+            | Op::Close { number, .. } => Some(*number),
         }
     }
 
@@ -237,8 +266,19 @@ impl Asked {
     }
 
     /// v2's marker line, by which a repeat finds the write. The key stands in public
-    /// text, so one that looks like a secret is named by its digest.
+    /// text, so one that looks like a secret is named by its digest, in a form that no key
+    /// as it stands can have. So is one that reads as such a name in [`Self::old_marker`].
     pub fn marker(&self) -> String {
+        let key = &self.key;
+        if redact(key) == *key && !key.starts_with("sha256:") {
+            format!("<!-- hgl-ai-key:{key} -->")
+        } else {
+            format!("<!-- hgl-ai-key-sha256:{} -->", digest(key))
+        }
+    }
+
+    /// The line until #4633. One key's could be another's: see [`Self::clash`].
+    pub fn old_marker(&self) -> String {
         let key = &self.key;
         if redact(key) == *key {
             format!("<!-- hgl-ai-key:{key} -->")
@@ -247,7 +287,21 @@ impl Asked {
         }
     }
 
-    /// `forge-write-result.v1`, with what is of this op.
+    /// The document of the one other key that can have had the same old marker: of a masked
+    /// key the literal one that reads as its digest, and the other way round.
+    pub fn clash(&self) -> Option<String> {
+        let key = &self.key;
+        if redact(key) != *key {
+            let literal = format!("sha256:{}", digest(key));
+            return Some(format!("{}{}", super::PREFIX, digest(&literal)));
+        }
+        let named = key.strip_prefix("sha256:")?;
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        let digest = named.len() == 64 && named.bytes().all(hex);
+        digest.then(|| format!("{}{named}", super::PREFIX))
+    }
+
+    /// `forge-write-result.v1`, or v2, which differs only in the close, with what is of this op.
     pub fn value(&self, own: &Value) -> Value {
         let mut value = json!({"op":self.op_name(),"key":self.key});
         for (field, own) in own.as_object().into_iter().flatten() {

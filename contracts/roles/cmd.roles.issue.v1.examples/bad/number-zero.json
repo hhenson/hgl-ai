@@ -1,0 +1,18 @@
+{
+  "args": [
+    "--title",
+    "The builder keeps its log after a restart",
+    "--body",
+    "Seen in the work on demo#12: the log of a build is gone after the builder restarts.",
+    "--unit",
+    "builder",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "op": "create_issue",
+    "key": "issue:0123456789abcdef",
+    "number": 0,
+    "created": true
+  }
+}

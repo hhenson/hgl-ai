@@ -17,7 +17,7 @@
     "branch": {
       "type": "string",
       "minLength": 1,
-      "description": "The remote branch from TaskFile.branch (cmd.tree.make.v1) that roles verified at exactly env.about.head. Use the checked branch, never a local alias or worker input. A first Ready names about.repo, issue and head and omits pr until a pull request exists. Older events may omit branch. In first-issue-branch, changing only body.branch to the empty string is invalid. See ready-draft.v1 bad/empty-branch for that Ready draft."
+      "description": "The remote branch from TaskFile.branch (cmd.tree.make.v1) that roles verified at exactly env.about.head. Use the checked branch, never a local alias or worker input. A first Ready names about.repo, issue and head and omits pr until a pull request exists. Older events may omit branch. An empty one is invalid: bad/empty-branch, and for the draft ready-draft.v1 bad/empty-branch."
     },
     "ready_authors": {
       "type": "object",
@@ -65,5 +65,5 @@
   "required": [
     "text"
   ],
-  "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). Every writer sends it: the implementor, and the pin updater (role `pin-updater`, a worker of role `pin`), whose Ready brings a pin update to the gate as any other change (hgl-ai#3081). The pin updater runs no model, so its message names no account, model or family. From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`. A v3 Ready carries text, its headline, the checked branch and any override. Only v2 carries ready_authors. Read authors from the turn events (hgl-ai#2466)."
+  "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). Every writer sends it: the implementor, and the pin updater (role `pin-updater`, a worker of role `pin`), whose Ready brings a pin update to the gate as any other change (hgl-ai#3081). The pin updater runs no model, so its message names no account, model or family. From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`. A v3 Ready carries text, its headline, the checked branch and any override. Only v2 carries ready_authors. The schema does not state one check of the forge adaptor: it takes a Ready only where `env.seat_parts` names the worker of the task in `env.about`, and refuses any other, also an older event without it. Read authors from the turn events (hgl-ai#2466)."
 }

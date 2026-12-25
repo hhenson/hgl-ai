@@ -1,6 +1,8 @@
 //! Adopt the account and paths prepared by the platform bootstrap. A
 //! reviewed entry point is an input, never a command line from the profile.
+pub(crate) mod build_home;
 mod launch;
+mod load;
 pub(crate) mod mac;
 mod pins;
 mod program;
@@ -52,7 +54,9 @@ pub fn keep_secret(home: &Path, path: &Path, secret: &str, replace: bool) -> Res
 pub fn secret(home: &Path, path: &Path) -> Result<String> {
     ensure!(path.starts_with(home), "a secret belongs under this home");
     let managed = Managed::new(home, unsafe { libc::geteuid() });
-    managed.read(path)?.context("the secret file is gone")
+    let text = managed.read(path);
+    let text = text.map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+    text.with_context(|| format!("{} is gone", path.display()))
 }
 
 #[derive(Deserialize)]
@@ -76,6 +80,10 @@ pub struct Stage {
     worker: Option<crate::worker::Worker>,
     /// The contract tree of the workers' build, in a Mac's build home.
     contracts: Option<Policy>,
+    /// What doctor looks for in a Mac's build home.
+    build_home: Option<build_home::BuildHome>,
+    /// The volumes that the bridge reports.
+    load: Option<load::Load>,
 }
 /// Figures of the host that the owner can stage. Each command reads those in force. All but
 /// the first are written only where staged, so that an installer from before them reads the
@@ -295,6 +303,8 @@ pub struct Settings {
     /// By worker, the digest of the contract tree that its settings name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     contracts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "build_home::BuildHome::is_default")]
+    build_home: build_home::BuildHome,
     files: BTreeMap<String, launch::Pin>,
 }
 
@@ -325,6 +335,14 @@ impl Settings {
             }
         }
         Ok(owners)
+    }
+
+    /// The program of the command `name`, if stage put it here.
+    pub fn staged_command(&self, host: &Host, name: &str) -> Option<PathBuf> {
+        let unit = host.commands().join("units").join(name);
+        let path = unit.join(format!("bin/hgl-ai-{name}"));
+        let key = path.strip_prefix(&host.home).ok()?.to_str()?;
+        self.files.contains_key(key).then_some(path)
     }
 
     pub fn skill_paths(&self, home: &Path) -> Vec<String> {
@@ -448,7 +466,7 @@ fn put_file(dir: &File, dest: &str, bytes: &[u8], replace: bool) -> Result<()> {
     r
 }
 
-const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+pub(crate) const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 pub(crate) fn service_path(home: &Path) -> String {
     let h = home.display();
@@ -518,12 +536,12 @@ fn unit_manifest(text: &str) -> Result<UnitToml> {
         .map_err(|_| anyhow::anyhow!("invalid manifest"))
 }
 
-/// The manifest beside the program that `install console` is given.
-pub fn console_manifest(text: &str) -> Result<()> {
+/// The manifest beside the program that `install console` or `install release` is given.
+pub fn own_manifest(name: &str, text: &str) -> Result<()> {
     let unit = unit_manifest(text)?;
     ensure!(
-        unit.name == crate::console::NAME && unit.platforms.iter().any(|p| p == platform()),
-        "program.manifest is not the console's for this host"
+        unit.name == name && unit.platforms.iter().any(|p| p == platform()),
+        "program.manifest is not the one of {name} for this host"
     );
     Ok(())
 }
@@ -841,6 +859,41 @@ impl Host {
         Ok(c)
     }
 
+    /// The key of `role` as the hub's installer gave it out. All keys of deploy have one
+    /// identity, so only that line tells an agent's from the service's.
+    fn issued_for(&self, role: &str) -> Result<()> {
+        let file = self.credentials().join(format!("{role}.cred"));
+        let text = self.managed.read(&file)?.context("missing credential")?;
+        let origin = text.lines().next().unwrap_or_default();
+        ensure!(
+            origin.starts_with("# issued by ") && origin.ends_with(&format!(" for {role}")),
+            "credentials/{role}.cred is not the file that the hub's install issued for {role}"
+        );
+        Ok(())
+    }
+
+    /// Refuse while a stage that replaces files is cut off: its programs and settings can be
+    /// of two builds.
+    pub(crate) fn whole(&self, settings: &Settings) -> Result<()> {
+        launch::interrupted(self, settings, &[]).map(drop)
+    }
+
+    /// Root's guard watches the lock of these settings, and its helpers have fixed places. Once
+    /// they are there, a change of the settings leaves both.
+    fn keeps_places(&self, settings: &toml::Table) -> Result<()> {
+        let deploy = crate::hub::DEPLOY;
+        if !mac::handed_over(self, deploy)? {
+            return Ok(());
+        }
+        let new = toml::Table::from_iter([(deploy.to_owned(), settings.clone().into())]);
+        let old = launch::reader_settings(self, deploy)?;
+        ensure!(
+            crate::mac_pairs::lock(self, &new)? == crate::mac_pairs::lock(self, &old)?,
+            "agent.lock stays as it is: the guard that root installed watches it"
+        );
+        Ok(())
+    }
+
     /// The public key of a service that runs under a login of its own.
     pub fn apart(&self, role: &str) -> Result<Option<String>> {
         crate::hub::apart(&self.home, role)
@@ -878,6 +931,7 @@ impl Host {
         let admin = Credential::parse(&read("admin.cred")?)
             .map_err(|_| anyhow::anyhow!("invalid administrator"))?;
         ensure!(admin.identity == "admin", "wrong admin");
+        let layout = &crate::rights::in_force(&self.managed, &root, &admin.public_key(), layout)?;
         let hosts: Vec<_> = conf
             .lines()
             .filter_map(|line| line.split_once("  # bridge.").map(|(_, h)| h.to_owned()))
@@ -886,13 +940,17 @@ impl Host {
             hosts.first() == Some(&s.host),
             "wrong local bridge identity"
         );
+        let mut principals = crate::hub::principals(layout, &hosts)?;
+        let agents = crate::plan::agents(&self.managed, &root, &conf)?;
+        principals.extend(crate::hub::remote_agents(layout, &agents)?);
         let (mut users, mut apart) = (vec![], vec![]);
-        for (role, id) in crate::hub::principals(layout, &hosts)? {
+        for (role, id) in principals {
             match self.apart(&role)? {
                 Some(key) => apart.push((id, key)),
                 None => users.push(self.credential(&role, &id)?),
             }
         }
+        apart.extend(crate::hub::never_here(layout, &self.home)?);
         let keys = crate::hub::Keys {
             admin,
             users,
@@ -957,7 +1015,13 @@ impl Host {
             sha256: r.now.clone(),
         };
         crate::doctor::landing(&policy, &self.home)?;
-        crate::doctor::readers_agree(self, &settings, &policy)?;
+        // One that reads another file, or none, would go on by other rules than the rest.
+        crate::doctor::readers_agree(self, &settings, &policy).map_err(|e| {
+            anyhow::anyhow!(
+                "a staged reader does not name this landing policy: {e:#}. Stage it again with \
+                 replace = true"
+            )
+        })?;
         if r.write && *pin != policy {
             settings.landing = Some(policy);
             self.save(&settings)?;
@@ -1009,8 +1073,12 @@ impl Host {
             "invalid hub endpoint"
         );
         ensure!(
-            !s.program.is_empty() || !s.manifests.is_empty() || s.limits.is_some_and(Figures::any),
-            "no reviewed programs, manifests or limits"
+            !s.program.is_empty()
+                || !s.manifests.is_empty()
+                || s.limits.is_some_and(Figures::any)
+                || s.build_home.as_ref().is_some_and(|b| !b.is_default())
+                || s.load.is_some(),
+            "no reviewed programs, manifests, limits, load or build_home"
         );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
@@ -1046,6 +1114,13 @@ impl Host {
         }
         if let Some(limits) = s.limits {
             settings.limits = limits.over(settings.limits, self.role)?;
+        }
+        if let Some(given) = s.build_home.clone() {
+            settings.build_home = given.over(settings.build_home)?;
+        }
+        // Without one the table that is there stays, as each save keeps every table.
+        if let Some(load) = &s.load {
+            self.tables.insert("load".into(), load.table()?);
         }
         if let Some(worker) = s.worker.clone() {
             ensure!(
@@ -1093,6 +1168,7 @@ impl Host {
         if self.role == Role::Hub {
             bundle.operator(self, &s.endpoint)?;
         }
+        let mut alone = vec![];
         for (role, input) in &s.program {
             bundle.replacing(input.replace);
             let manifest = fs::read_to_string(&input.manifest)?;
@@ -1119,13 +1195,22 @@ impl Host {
             let service = account.is_some_and(|u| u.identity.is_some());
             let per_host = account.is_some_and(|u| u.per_host);
             self.role.takes(name, service, per_host)?;
-            let principal = if per_host {
+            // A Mac has the agent of deploy alone, with the key of its own host. Its entry
+            // point is that of the bootstrap's job, `bin/deploy`.
+            let agent = self.role == Role::Seat && name == crate::hub::DEPLOY;
+            let principal = if agent {
+                crate::hub::agent_on(&s.host)
+            } else if per_host {
                 format!("{name}.{}", s.host)
             } else {
                 name.into()
             };
             ensure!(
-                *role == principal || (name == "deploy" && role == "deploy-agent"),
+                !agent || *role == principal,
+                "a Mac runs the agent of deploy and not its service: name it program.\"{principal}\""
+            );
+            ensure!(
+                *role == principal || (!agent && name == "deploy" && role == "deploy-agent"),
                 "role does not match manifest"
             );
             if crate::doctor::POLICY_READERS.contains(&name) {
@@ -1148,6 +1233,21 @@ impl Host {
                 )?;
             }
             crate::components::admit(&mut settings, name, &input.includes)?;
+            // Its service and keys stay in a login of its own. Here is the command alone,
+            // for the operator (hgl-ai#4444).
+            let command_alone = service && crate::hub::NEVER_HERE.contains(&name);
+            let service = service && !command_alone;
+            if command_alone {
+                ensure!(
+                    input.settings.is_empty(),
+                    "stage takes the command {name} alone, without settings. Those of its service go with install {name} FILE"
+                );
+                ensure!(
+                    unit.commands.iter().any(|c| c == name),
+                    "missing command group"
+                );
+                alone.push(name.to_owned());
+            }
             if service {
                 ensure!(
                     crate::hub::APPLICATIONS.contains(&name),
@@ -1180,6 +1280,10 @@ impl Host {
                     identity.clone()
                 };
                 self.credential(role, &identity)?;
+                if agent {
+                    self.issued_for(role)?;
+                    self.keeps_places(&input.settings)?;
+                }
                 if self.role == Role::Build {
                     let tree = contracts.as_ref().context("missing contract tree")?;
                     settings.contracts.insert(name.into(), tree.sha.clone());
@@ -1236,7 +1340,7 @@ impl Host {
                     "missing command group"
                 );
             }
-            if !unit.commands.is_empty() && role == &principal {
+            if !unit.commands.is_empty() && role == &principal && !agent {
                 bundle.command(self, name, manifest, input)?;
             }
             if matches!(name, "roles" | "bridge") {
@@ -1245,7 +1349,7 @@ impl Host {
                 settings.program.insert(name.into(), sha);
                 continue;
             }
-            if service {
+            if service || command_alone {
                 continue;
             }
             if name == "cli" {
@@ -1301,6 +1405,11 @@ impl Host {
         let [programs, tables] = ready.replaced(self);
         for app in &programs {
             ensure!(
+                self.role == Role::Hub || !mac::handed_over(self, app)?,
+                "{app} runs from its protected directory, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
+                self.base.join("services/bin").join(app).display()
+            );
+            ensure!(
                 self.role != Role::Hub || !crate::pair::in_use(&self.home, app),
                 "{app} runs as a pair, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
                 self.base.join("services/bin").join(app).display()
@@ -1316,13 +1425,16 @@ impl Host {
             );
         }
         // launchd starts a job that was asked for once its program is there.
-        if self.role == Role::Build {
-            for app in crate::requests::WORKERS {
-                ensure!(
-                    !ready.launches(self, app) || !mac::waits(self, app)?,
-                    "queue-{app} holds a request, so staging {app} would start it. Empty the queue first"
-                );
-            }
+        let jobs: &[&str] = match self.role {
+            Role::Hub => &[],
+            Role::Seat => &["bridge", crate::hub::DEPLOY],
+            Role::Build => &crate::requests::WORKERS,
+        };
+        for app in jobs {
+            ensure!(
+                !ready.launches(self, app) || !mac::waits(self, app)?,
+                "queue-{app} holds a request, so staging {app} would start it. Empty the queue first"
+            );
         }
         self.preflight(&settings)?;
         self.announce(prior, &ready)?;
@@ -1338,6 +1450,20 @@ impl Host {
             report!(
                 "{app}: settings replaced. Those that it reads only at its start need a restart"
             );
+        }
+        for name in alone {
+            report!("{name}: the command alone is staged. Its service is install {name} FILE");
+        }
+        if let Some(load) = &s.load {
+            let shown = load.shown();
+            report!("load.volumes: {shown}. The bridge takes them at its next sample");
+        }
+        // The operator can add a tool later, so a missing one refuses nothing.
+        if self.role == Role::Build {
+            let tools = build_home::tools(&self.system(), self, &settings.build_home);
+            if let Some(fix) = tools.fix {
+                report!("WARNING: {}: {}. To do: {fix}", tools.name, tools.detail);
+            }
         }
         report!("staged reviewed inputs, activation remains separate");
         Ok(())
@@ -1474,7 +1600,7 @@ mod tests {
 
     #[test]
     fn a_secret_is_replaced_only_when_told_so() {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("secret").unwrap();
         let home = dir.path().canonicalize().unwrap().join("svc");
         std::fs::DirBuilder::new()
@@ -1490,6 +1616,16 @@ mod tests {
         keep_secret(&home, &path, "new\n", true).unwrap();
         assert_eq!(secret(&home, &path).unwrap(), "new\n");
         assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o600);
+        // One that was put there by hand is named, with what is wrong.
+        let mode = |mode| std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o644);
+        let why = secret(&home, &path).unwrap_err().to_string();
+        let at = path.display();
+        assert_eq!(
+            why,
+            format!("{at}: unsafe managed file: its mode is 0644, not 0600")
+        );
+        mode(0o600);
         // A run that was stopped can have removed it.
         std::fs::remove_file(&path).unwrap();
         keep_secret(&home, &path, "again\n", true).unwrap();

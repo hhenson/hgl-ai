@@ -293,6 +293,7 @@ fn secret_files_and_directories_masked_from_the_service_are_named_not_shown() {
 
 // Compare the same syntax with systemd's offline unit parser where installed.
 // Only the disposable unit search path is used. No unit is installed or run.
+// `tests.toml` leaves it out: the program needs `/tmp`, which a step may not write.
 #[cfg(target_os = "linux")]
 #[test]
 fn forge_systemd_verify_launch_syntax() {

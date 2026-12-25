@@ -20,6 +20,10 @@ the command line.
 1. On Linux use the **same** TOML profile as #2675. Its fields are
    `machine`, `account`, `uid`, `home`, `host`, `listen`, `loopback`,
    `client`, `local`, `monitor`, `memory_mib` and `file_mib`.
+   `stream_consumers` (1000 to 100000, 10000 without the field) is how many
+   consumers one stream may have. The server's own default of 1000 is too few:
+   the bridge keeps one on `NOTE` for each worker, and at the limit v3 stands
+   still (hgl-ai#5403).
    `reply_age_seconds` (600 to 86400) is how long the hub keeps a reply and
    knows a request that is asked again. A new hub gets 7200. Without the field
    a hub that is there keeps its own age, so the commands that apply its own
@@ -47,8 +51,8 @@ the command line.
    `receiver` has a key and a bucket but is no service.
 2. On macOS use the verified homes and dormant launch jobs from #2663. In
    the seat home supply only that host's private 0600 bridge credential. The
-   Mac has no operator key. Remote deploy agents are deferred until each
-   agent has a separately revocable issuance. Builder and tester have a home
+   Mac has no operator key. A deploy agent is optional there and has a key of
+   its own, see "The deploy agent of a Mac". Builder and tester have a home
    of their own, see "The build home of a Mac".
 3. Feed `install stage` a separate TOML table. Set `machine` to the result of
    `uname -n`, `user` to the service login, `host` to the assigned hub label
@@ -92,6 +96,20 @@ the command line.
    there (#4021). Set them in `[limits]` alone. A host that was staged
    before this has the table from its next stage on: `[limits]` with one
    figure is enough.
+
+   `[load]` names the volumes that this host's bridge reports (units/bridge,
+   `now.volumes`), on the hub's host and in a seat home:
+
+   ```toml
+   [load]
+   volumes = [{ name = "system", path = "/" }, { name = "builds", path = "/srv/builds" }]
+   ```
+
+   At most 8. A name is 1 to 32 of `a-z`, `0-9` and `-`, a path is absolute or
+   starts with `~/`. It can be staged alone, replaces the whole list and needs no
+   restart: the bridge reads it at each sample, and its health row `load` shows
+   the list in force. A stage without the table keeps the list, `volumes = []`
+   empties it, and a refused one leaves the last.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -143,8 +161,8 @@ the command line.
    and restart the role afterwards. Until then repeating the service's
    program leaves it unchanged, and the agent's is refused. If
    `manifests` was set by hand, stage the versions together with the
-   program and without that setting. The deploy agent on macOS remains
-   refused (#2777).
+   program and without that setting. On a Mac the same holds for
+   `program."deploy-agent.<host>"`, the one part of deploy there.
 
    The command tree is `.local/bin/v3` under the role home, inside cap's
    existing read grant. Only commands, manifests and reviewed skills go
@@ -160,8 +178,11 @@ the command line.
    Stage replaces nothing that it staged before, unless the program's table
    says `replace = true`. Then the program and its settings become the ones in
    the table, which has to be complete. Stop a service before its program is
-   replaced (`systemctl --user stop hgl-v3-<component>.service`): stage refuses
-   while it is not seen stopped. Settings alone may change while it runs, and
+   replaced: stage refuses while it is not seen stopped. On Linux run
+   `systemctl --user stop hgl-v3-<component>.service`. In a Mac's seat home
+   empty `queue-bridge`, and have the launchd job `org.hgl-ai.v3.bridge`
+   stopped (`launchctl print system/org.hgl-ai.v3.bridge` says `not running`).
+   Settings alone may change while it runs, and
    those that it reads only at its start need a restart. The word may stay in
    the table. The contracts tree, the landing policy, the skills and
    `[tree]` cannot be replaced this way. The owner replaces the policy, see
@@ -229,8 +250,11 @@ the command line.
    v3 policy outside the service home and the legacy policy directory.
    Staging pins one digest and path, and refuses another policy. Each reader must declare
    `file.lander.landing.v1` and accept the landing setting. The lander
-   provides that contract, the coordinator consumes it. Doctor checks
-   both installed settings. Check remote login, hook and Git rights through their health
+   provides that contract, the coordinator and the forge adaptor consume it. Stage
+   writes the path into the settings of each: `landing_settings` for the adaptor,
+   `landing` for the others. Doctor checks them and names one that differs. An
+   adaptor that was staged without the path needs one stage with `replace = true`,
+   also in the file of `install landing`, and a restart. Check remote login, hook and Git rights through their health
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
 
@@ -243,9 +267,9 @@ directories of both is refused, and so is a host file of the other role.
 
 | | Seat home | Build home |
 | --- | --- | --- |
-| Services | `bridge.<host>` | `builder.<host>`, `tester.<host>` |
+| Services | `bridge.<host>`, `deploy-agent.<host>` | `builder.<host>`, `tester.<host>` |
 | Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
-| Refused | builder, tester, `[contracts]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `tree.shared_places` |
+| Refused | builder, tester, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `[load]`, `tree.shared_places` |
 
 Run `install stage` and `doctor` as the build user, with its `HOME`.
 
@@ -271,11 +295,122 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
 
-Doctor has a `toolchain` row and a `<worker> service` row. `inactive` with a
+**What the operator puts there** before the first gate, as the build user. Neither
+the bootstrap nor stage does it, and what is missing ends each build as not run
+(#4556):
+
+| What | Where | Doctor's row |
+| --- | --- | --- |
+| The whole Rust distribution of the series in `rust-toolchain.toml`, with `cargo`, `rustc`, `cargo-clippy`, `clippy-driver`, `cargo-fmt` and `rustfmt` | `toolchain`. No rustup is there to raise it: after a change of the series put the new one in its place, then stage the builder with its fingerprint | `toolchain`: its version, and a failure if it is not of the series that this release of `install` was built with |
+| `cc`, `git`, `jq`, `tar`, `bash`, `sqlite3`, `nats-server` | macOS and its command line tools have most of them. Put the others in `.local/bin`: the launchers do not look in `/usr/local/bin` or `/opt/homebrew/bin` | `build tools`: each that the launchers' `PATH` does not have. Those of Rust count in `toolchain/bin` alone |
+| The login that reads the forge: `http.<url>.extraHeader` | A 0600 file that the global Git configuration includes (`include.path`). Not a credential helper, nor a key file in the home: the builder's Git cannot use them | `forge read`: a `git ls-remote` as the builder's Git asks, with a copy of the Git configuration and an empty home, without a prompt or a helper. So a login in `.netrc` does not count. It says `can read` or `cannot read`, and nothing of Git's answer |
+
+`build tools` looks whether a program is there, not whether it works. Without the
+command line tools macOS has a `cc` and a `git` that only ask for them: where the workers
+would use one of these, it also asks `xcode-select -p`. Stage looks
+for the same tools, warns and goes on. The table `[build_home]` of a stage has the
+settings. It can be staged alone, acts from the next command, and keeps each key that
+it does not name. A refused value leaves the last one in force, which doctor shows:
+
+```toml
+[build_home]
+tools = ["cargo", "jq"]             # the whole list in place of the default, all of the above
+repository = "demo"                 # asked of the forge. Default: the one install was built from
+read_seconds = 30                   # the default limit of that question
+```
+
+Doctor also has a `<worker> service` row. `inactive` with a
 warning is right after staging: the job is dormant and its queue is empty. Leave
 it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
 worker that runs also reports on its own settings. Its health on the hub is
 asked on the hub's host, where the operator's key is.
+
+## The deploy agent of a Mac
+
+The seat home takes the agent of its own host, never the service, a signer or another host's
+key (#2777). Nothing here starts it.
+
+1. On the hub's host name the Mac in `deploy_agents`, see "Host changes". Put its
+   `deploy-agent.<host>.cred` in the seat home's `credentials/`, 0600, unchanged: stage
+   refuses a key that was issued for another part of deploy.
+2. As the seat login stage `[program."deploy-agent.<host>"]` with the archived manifests of its
+   units. The entry point is the bootstrap's, `bin/deploy` without arguments, and it runs
+   `deploy agent`. Stage refuses the agent while `queue-deploy` holds a request, and the
+   bridge while `queue-bridge` does, since launchd would start it. In `[….settings.agent]` `lock` is under this home,
+   `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has these two and no other, with `UNITS`
+   the directory `units` beside the home:
+
+   | Unit | `helper` | `stage` | `binary` | `service` |
+   | --- | --- | --- | --- | --- |
+   | `bridge` | `UNITS/bridge/hgl-ai-deploy` | `UNITS/bridge/stage` | `UNITS/bridge/bin/bridge` | `true` |
+   | `deploy` | `UNITS/deploy/hgl-ai-deploy` | `UNITS/deploy/stage` | `UNITS/deploy/bin/deploy` | `false` |
+
+3. Stage the bridge too, if it is not. Then print root's step as the seat login, with
+   `install mac-pairs < FILE`. It changes nothing and needs no right:
+
+   ```toml
+   git_dir = "/opt/git/bin"            # as in the bootstrap's profile
+   bridge = "COMMIT.BUILD"             # the releases that are staged now
+   deploy = "COMMIT.BUILD"
+   bridge_exit_seconds = 86400         # the default: how long the bridge may end its work
+   agent_exit_seconds = 300            # the default, for the agent
+   manager_seconds = 540               # the default, for one step of the bridge's helper
+   verify_seconds = 60                 # the default: how often root looks whether a job runs and is `ready to roll`
+
+   [helper]                            # the reviewed hgl-ai-deploy-mac, readable to this login
+   path = "/reviewed/hgl-ai-deploy-mac"
+   sha256 = "..."
+
+   [reboot]                            # the same for hgl-ai-reboot-mac
+   path = "/reviewed/hgl-ai-reboot-mac"
+   sha256 = "..."
+   ```
+
+4. **Once, by the operator:** review the script and run it as root, without arguments. It is
+   the only protected step. It takes the staged programs and the two helpers by their SHA-256 and
+   makes, with the texts that it shows, what units/deploy lists in "The helper of a Mac":
+   `UNITS/bridge` and `UNITS/deploy`, the sudo rules of the seat login's UID for exactly the
+   helper's command lines (`hgl-v3-mac-units`), the bridge's pair and the agent's guard.
+
+   For a planned restart (units/deploy, "The reboot helper of a Mac") it also puts
+   `hgl-ai-reboot-mac` at `UNITS/deploy/hgl-ai-reboot`, root's and 0755, and adds one line to
+   these rules, with `UID` the number of the seat login:
+
+   ```
+   #UID ALL=(root) NOPASSWD: NOSETENV: UNITS/deploy/hgl-ai-reboot reboot
+   ```
+
+The script disables the bootstrap's jobs `org.hgl-ai.v3.deploy` and `org.hgl-ai.v3.bridge`,
+empties their queues, asks them to stop, waits for their end however long the bridge works, and unloads
+them. Only then does it load `org.hgl-ai.v3.bridge-a` and `org.hgl-ai.v3.deploy-agent`, or starts
+one that is there and idle, and sees that each keeps its process. So no two of them run together, and there is a moment without a bridge. Cut off, also by a
+restart of the host, the Mac may be without a bridge or an agent until the script runs
+again. It then goes on, and changes nothing that a roll has changed since. Before any job is
+touched it refuses another program, login or setting than when it was printed, a file or
+directory that is not root's alone, an earlier file of another content, a stage, roll or `abandon`
+under way, a job of another definition under one of these names, and a bridge in the other slot,
+which may still have work: run it again once that has ended. If the agent's settings were staged
+again before the guard was there, print the script again.
+
+Afterwards deploy alone replaces the two programs, and stage refuses to. The agent's settings may
+change by a stage with `replace = true`, but not its `lock` or the places of its units. The bootstrap's `verify`
+no longer fits these two jobs. There is no automatic way back: root unloads the new jobs,
+removes their files in `LaunchDaemons`, the sudo rules and `UNITS`, and enables and loads the
+old jobs.
+
+A later stage may name another `reboot`, but sudo then refuses it and a planned restart fails.
+The proof of an automatic roll is #2636. The script has
+run on no Mac yet: its test plays launchd, sudo and root.
+
+From v2 at `75a88c90`:
+
+| v2 | Here |
+| --- | --- |
+| `Registry::issue`, `write_cred`, `remove`, `revoke` (`crates/install/src/users/registry.rs`) | The order: the key's file before the hub's, a retry keeps it, and it goes after the refusal. No registry file: the hub's configuration and the key's first line are the record. |
+| `finish_revocations` (`server.rs`) | `revoking-<host>` and its end in `src/plan.rs` |
+| `registry_issue_rotate_remove` (`users.rs`) | Issue, retry and removal in `src/tests/reload.rs`. Rotation is omitted: remove, then name it again. |
+| `write_plist_function` (`client/macos.rs`), `pair_config` (`client/macos-install.sh`) | The definitions and the unit directories, in `src/mac_pairs.rs` and `src/mac-pairs.sh` |
+| `macos-test.sh` | Its order of old and new jobs, retry and refusals, as fixtures in `src/mac_pairs.rs`. Its cases of v2's own services are omitted. |
 
 ## First start beside v2
 
@@ -314,6 +449,7 @@ doctor on the hub's host can ask, since the operator's key is there alone.
 | forge | The forge answers at `api_base`. | |
 | notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
 | console | It has a login of its own and a command of its own, see "The owner's page". | |
+| release | The same, see "The release". Stage takes its command alone, without the service, and deploy does not roll it. | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -348,7 +484,8 @@ v3=$HOME/.local/share/hgl-v3
 HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set KEY JSON --reason TEXT
 ```
 
-It serves `rules`, `hold`, `status`, `usage`, `build` and `test`. The lander's
+It serves `rules`, `hold`, `status`, `usage`, `build`, `test` and, once its command is
+staged (see "The release"), `release`. The lander's
 commands need its own program with the same file:
 `.local/bin/v3/units/lander/bin/hgl-ai-lander pending` or `override`.
 
@@ -464,19 +601,25 @@ proxy are yours to check before the command, which cannot see them (#4030):
   alone may. Else take it away with `tailscale set --operator=`. A sudo rule for `tailscale`
   is among the commands as root that the command prints.
 
-- **It checks first.** The login has no further group and its home is its own. sudo lets none
+- **It checks first.** The login has no further group, no login shell and no usable password,
+  as the `useradd` above makes it, and its home is its own, with mode 0700. sudo lets none
   of the logins with agents run commands as it: the hub's, those in `agents`, and each user
   as whom one of these may run any. The command reads their lists of rules. It refuses a rule
-  for all users, one whose users it cannot tell, such as an alias or a group, and an answer
-  of sudo that is not clear. It prints each command that one of them may run as root: judge
+  for all users, one whose users it cannot tell, such as an alias or a group, defaults with
+  `runas_default`, and an answer of sudo that is not clear. It says so if there is no sudo. It
+  prints each command that one of them may run as root: judge
   those yourself. A refusal has changed nothing.
 - **The key** is made by the console's login and never leaves it. Root keeps the public half
   in `/etc/hgl-v3/console-key.toml`, with the hub's login and its home. The installer takes
   the console's key from there alone, so no file of the hub's login says whose it is, and
   only for that home: another v3 home of this host keeps its own console. The host has one
-  `hgl-v3-console.service`, so the command refuses to take it over for another hub: to
-  move it, remove that file first. The hub's login gives up its earlier key.
-  The hub takes the change by a reload, so no v3 service stops.
+  `hgl-v3-console.service`, so the command refuses to take it over for another hub. The hub's
+  login gives up its earlier key. The hub takes the change by a reload, so no v3 service stops.
+- **To move it to another hub:** `systemctl disable --now hgl-v3-console`, remove that file, and
+  run the command for the other hub. The next `install apply` of the hub that it leaves gives
+  the console a new key in that hub's login, by a reload. That key asks nothing, as at the
+  first start, and the earlier one ends. Do not remove the file for less: a console that still
+  runs loses its hub with that apply, until `install console FILE` runs again.
 - **The console sends no request yet**, whatever the contracts say (`ASK_NOTHING` in
   `src/hub.rs`), until the corrections to its sign-in are read again (#3931). After that only
   a key under its own login may, and the command puts none there without a user in
@@ -488,18 +631,150 @@ proxy are yours to check before the command, which cannot see them (#4030):
 - **On v2's host name the browser sends v2's session cookie to the console.** So the proxy
   never gives that name to a console under the hub's login, where agents run. The console
   takes other services' cookies off each request before it reads one.
+- **One service for each login:** the command refuses the login or the home of the release, and
+  `install release` those of the console, before any change (#4646). Each would write its own
+  `host.toml` over the other's.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
   log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
   second fails if the hub's login can open the console's files.
 - **Again** for a new program or other settings, with the whole file. It restarts the
   console, and nobody has to sign in again. After a failure run it again too.
 - For GitHub, Apple or Google, put the secret in the login's home, 0600 and its own, before
-  the run that names it, and enter `<url>/auth/<provider>/callback` at the provider.
-- `install login` and `install root` refuse the console's login for an agent.
+  the run that names it. A file elsewhere, a link or one that others may read is refused. Enter `<url>/auth/<provider>/callback` at the provider.
+- `install login` and `install root` refuse the login of the console, and of the release, for
+  an agent. `install start console` refuses too: it would start the old service of the hub's
+  login.
 
 **Whoever the network lets reach the page reads it, without a sign-in.** Never give it to
 `tailscale funnel`. `install stage` still takes the console, under the hub's login and
 without `sign_in`, for a page that is only read.
+
+**The release.** The unit release publishes to GitHub (design on #4341, section 4). What it
+publishes with is in **a login of its own**, as for the console, and no login with agents may
+run anything as it. `install release FILE`, run as root on the hub's host, puts it there:
+
+```toml
+account = "hgl-v3"                  # the v3 service login
+login = "hgl-v3-release"            # the default: the unit's, made before by root
+agents = ["v2-user"]                # further logins here with agents; default none
+health_wait = "60s"                 # these five have the defaults of `install console`
+step_wait = "10m"
+restart_wait = "10s"
+reload_seconds = 30
+reload_check_ms = 100
+
+[program]                           # the reviewed build
+path = "/reviewed/hgl-ai-release"
+sha256 = "..."
+manifest = "/reviewed/release/unit.toml"
+
+[list]                              # the reviewed release list
+path = "/reviewed/release/release.toml"
+sha256 = "..."
+
+[github]
+app_id = 123456                     # of the release App
+key_file = "github-app.pem"         # the default, in the home of the unit's login
+
+[forge]
+api_base = "https://forge.example/api/v1"
+owner = "OWNER"                     # the owner's user, whose repositories the list names
+user = "v3-release"                 # the default
+main = "main"                       # the default
+token_file = "forge.token"          # the default, there too; this command makes it
+service = "forgejo.service"         # the default
+# database: only where the forge's settings do not say it
+
+[limits]                            # as for `install landing`, with the same defaults
+[settings]                          # further ones of the unit; default none
+```
+
+The owner's steps before the first run, as root. `$dir` is the login's home, such as
+`hgl-v3-release` in `/var/lib`, and only root may write its parents:
+
+```sh
+useradd --system --user-group --no-create-home --home-dir "$dir" \
+  --shell /usr/sbin/nologin hgl-v3-release
+own="-o hgl-v3-release -g hgl-v3-release"
+install -d -m 0700 $own "$dir"
+install -m 0600 $own APP_KEY.pem "$dir/github-app.pem"
+hgl-ai-install install release FILE
+```
+
+On GitHub the App needs contents, workflows, pull requests, actions and issues (write) and
+checks (read), on the listed repositories and the tap, and a place in the bypass list of each
+`main` rule. **The command does not ask GitHub, so it checks none of this**, and not that the
+key is this App's: the unit's own proof is #4349.
+
+- **It checks first**, as `install console` does: the login, its home, sudo, the App's key (a
+  0600 file of the login's own in PEM form; no message shows what it holds) and the hub. Then
+  it makes a temporary administrator on the forge, as `install landing` does, and checks there.
+  A refusal has changed nothing, and the last line says that the administrator is gone.
+- **Program and list must come from the same commit.** The unit has the list built in, and
+  nothing compares the two yet (#4438): with another file the rights on the forge would not be
+  those that the unit works by.
+- **The rights come from the release list.** Each `[[release]]` repository: the user may write,
+  and its release tags are protected. Each `[[sync]]` row with `from = "github"`, the tap: it
+  may push `main`. Each other `[[sync]]` row: it may read. A repository that left the list is
+  only read after the next run.
+- **Release tags:** on the forge only `user` and `owner` may make, move or delete a tag that
+  begins with a digit, with `v` and a digit, or with the list's own prefix and a digit. The
+  forge takes a tag if **one** matching rule allows it. So the command refuses another tag rule
+  that names someone else, unless its pattern begins with a letter that no release tag has, and
+  a second rule with the pattern of its own. A
+  tag that v2 or a person pushes there must come from `owner` from then on.
+- **A forge user of its own.** Each user that `install release` and `install landing` make has
+  its role in its email address, `NAME@ROLE.v3.invalid`. Both refuse a user of another role
+  before any change, since who has its token would get the new rights (#4646). A user of an
+  earlier version has `NAME@v3.invalid`. `install release` refuses that: name another user, or,
+  if it is the release's alone, set the address to `NAME@release.v3.invalid` on the forge.
+  `install landing` takes it, unless a tag protection names it or the forge does not show the
+  tag protections of each repository that it sees.
+- **No other `main`:** the `main` of every repository where the user may write must be protected
+  with a push and a merge whitelist, and only the tap's names it. After the right to write the
+  command asks the forge, as this user, whether it could move `main`. If so it takes the right
+  away and stops.
+- **The keys.** The hub's key is made in the unit's login. The hub knows no release until root
+  keeps the public half, in `/etc/hgl-v3/release-key.toml`, and takes it by a reload. The
+  forge's token goes there through a pipe. One that lacks a right is made anew: remove the
+  earlier one on the forge.
+- **What the unit reads:** `[release]` in `host.toml` of its login, named by
+  `HGL_AI_HOST_FILE`: `hub` (`url`, `credential`), `list` (the installed copy of the reviewed
+  list), `github` (`app_id`, `key_file`), `forge` (`api_base`, `owner`, `user`, `main`,
+  `token_file`), and the owner's `settings` beside them.
+- **The service** is the host's own, `hgl-v3-release.service`. The program must serve: the
+  command ends once it reports its health, and with an error if its check `list` fails: the
+  service could not verify that the installed list, which the rights on the forge came from, is
+  the one it has built in. The error says why. It only prints other failed checks. Doctor has
+  the rows `release service` and `release login`.
+- **Again** for a new program, list or setting, with the whole file, and after a failure. A new
+  version of the unit is always this step of the owner's: a roll by deploy could reach the key.
+- **The operator's command** `hgl-ai release` is the step after, each time: `install stage` as
+  the v3 service login, with the same reviewed program.
+
+  ```toml
+  [program.release]
+  path = "/reviewed/hgl-ai-release"
+  sha256 = "..."
+  manifest = "/reviewed/release/unit.toml"
+  replace = true                    # for a newer program; no service has to stop
+  ```
+
+  It puts the command alone into that login: no service, no launcher, no settings (`settings`
+  is refused) and no key of the unit. The command asks the hub with the operator's key, by
+  `operator.toml`, see "The operator's commands". The stage also works before the first
+  `install release FILE`. No other home takes it. Doctor's row `release command` warns if the
+  service starts another build, and names this stage. The older command still reads meanwhile.
+  In a home whose hub has no release it compares nothing.
+- **To take it away:**
+  1. As root: `systemctl disable --now hgl-v3-release`. Delete the user `v3-release` on the
+     forge, and the App's key on GitHub. The tag rules may stay.
+  2. As root, remove `/etc/hgl-v3/release-key.toml`. While it is there, doctor has a failed row
+     `release service` and the hub keeps the key.
+  3. Stop and disable the v3 services, since a key goes. Then apply the hub's own profile
+     again (`install profile`, `install apply`), which restarts the hub, and start them.
+  4. Remove the unit's login with its home, or `release.cred`, `forge.token` and the App's key
+     in it. A `forge.token` without its user on the forge stops the next `install release`.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
 their own, with the row above, doctor, the operator's commands, a first review by
@@ -582,8 +857,9 @@ on another. Host, user, names, models and figures here are examples:
 when the rules unit, the coordinator and the lander that all run are builds that
 know it. An older rules unit refuses the field. An older coordinator or lander
 cannot read the review rules that have it, and the coordinator's `pool` row stays
-ok all the same. One that knows it has a `writer-family` row in doctor, which
-says `on` and names the stage.
+ok all the same. A coordinator that knows it has a `writer-family` row in doctor,
+which says `on` and names the stage. That is its reading alone: the lander has no
+such row and can still refuse the field. Check the lander's build apart.
 
 Set the keys in the order of the file, since each is checked against those
 before it:
@@ -598,8 +874,9 @@ done
 
 The mix needs a row for each class and role that the first task takes. The
 first stage of every path of `review` asks for the role `review`, whatever its
-`id`. A later stage asks for `review-<id>`. Without that row the task stops at
-its Ready.
+`id`. Without that row the task stops at its Ready. A later stage asks for
+`review-<id>`. Without that one the task stops only at that stage, after the
+receipts before it, and the coordinator escalates that it has no route.
 
 **Every login has a guard.** Only a guard names the vendor account behind a
 login. Without one, a login that was signed in as another account is not
@@ -625,8 +902,11 @@ noticed.
 Before its sign-in AGY needs its account selected, see step 5. Once their logins
 are signed in, add them the same way, from a second file.
 Its keys add to the maps and replace `review` and `mix`. From then on the
-reviewer is of another family. Wait until no review is open: one that is moves
-to a reviewer of the new rules:
+reviewer is of another family. Wait until no review and no Land ask is open
+(`.local/bin/v3/units/lander/bin/hgl-ai-lander pending`). An open review moves to
+a reviewer of the new rules.
+A clean receipt whose Land ask is open does not count under them, and the change
+is reviewed again:
 
 ```json
 {
@@ -728,7 +1008,7 @@ More rows name what would stop or harm a task later:
   stop. It is read from the hub's monitor port, with no key and no request, and so shows
   on a full hub too. If the port does not answer, it warns. `doctor --json` has the same
   row for a program that watches the hub.
-- `test tools`, where the tester is staged. It reads each `tests.toml` on `main` of
+- `test tools`, where the tester is staged. It reads each `tests.toml` on `main_branch` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
   launchers do not look in `/usr/local/bin`: if the tool is there, link it in
@@ -749,7 +1029,7 @@ first, and a refusal there has changed nothing.
 
 The hub stops for a snapshot, so the v3 services must be stopped and disabled
 before the first run, and before a run that changes the hub. It is one of the
-checks. A snapshot is named for what the hub has then, `# now` of `install profile`.
+checks, also for the console and the release under their own logins, which root stops. A snapshot is named for what the hub has then, `# now` of `install profile`.
 A run that does not change the hub also takes the one of the hub's last start. The command starts those that its file names. Start the others again
 yourself.
 
@@ -866,24 +1146,32 @@ service = "forgejo.service"         # the default
   It is never one of those who may push `main` or merge into it. Forgejo lets everyone
   who may write merge, unless the rule of `main` has a merge whitelist. So the command
   refuses a rule without one, or one that names the adaptor's user (#3689) or the
-  workers'.
+  workers'. It also refuses a rule that names teams in either whitelist, since a user of
+  v3 can be in one.
 - **A stored token that lacks a right.** Each run asks the forge what the adaptor's
   token may do. If it lacks a scope, or the forge no longer knows it, the run stops
   the adaptor, makes a new token, replaces the file and starts the adaptor. The old
-  token still works: remove it on the forge. A token that may do too much is not
-  noticed, and the lander's is not asked about. For those remove the file and run
-  the command again.
+  token still works, and the run names the one to keep: remove the user's others on
+  the forge. If the run ends before that start, its last line says that the adaptor
+  may stay stopped until a run ends well. Each new token is named as it is made. One
+  that reached no file is named again in the error, to be removed. A token that may do
+  too much is not noticed, and the lander's is not asked about. For those remove the
+  file and run the command again.
 - **Pushes that the adaptor cannot see.** The adaptor proves the opening of a pull
-  request from the branch's pushes in the repository's activity feed. Forgejo leaves
-  out, without an error, those of an account that is `private` or hides its activity,
-  and the Ready then stays pending (#3657). So each run compares the newest `feed_rows`
-  rows of the feed as the administrator and as the adaptor's user see it, in each
-  repository that a ready row names. For an account that may write and has no push
-  there, it asks for these two settings. Each account that it finds is named in a
-  `WARNING` line, there and again at the end. The run goes on, since not every account
-  pushes a task's branch. Set the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
+  request from the branch's pushes and the opening itself in the repository's activity
+  feed. Forgejo leaves out, without an error, the rows of an account that is `private` or
+  hides its activity, and the Ready then stays pending (#3657). So each run compares the
+  newest `feed_rows` rows of the feed, of every kind, as the administrator and as the
+  adaptor's user see them, in each repository that a ready row names. It asks for the two
+  settings of each account with missing rows, and of each that may write and has no row.
+  Each that it finds, or cannot find out about, is named in a `WARNING` line, there and
+  again at the end. The run goes on, since not every account pushes a task's branch. Set
+  the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
   the user to `public` answers 200 and changes nothing. Only the account itself can
   show its activity again. A pending Ready then goes on by itself.
+- **As whom it asks.** For that comparison the administrator asks the forge as others
+  (`Sudo`): as the adaptor's user, and for `GET /user/settings` as each account that it
+  asks about, the owner's own included. It names them. It only reads as another user.
 - **The webhook's secret.** Forgejo 15.0.12 answers 200 to a new secret for a webhook
   and keeps the old one. So a webhook with another secret than the adaptor's file gives
   way to a new one.
@@ -945,16 +1233,19 @@ root has put there. In FILE, the file of the first landing, give `landing.path` 
 `landing.sha256` of the new reviewed rules. Nothing else in it needs to change.
 
 1. It checks the new rules against their contract, the file in force against the
-   pin, and that each staged reader (lander, coordinator) names that path. Each
-   must run and be enabled, or be stopped. A refusal has changed nothing.
+   pin, and that each staged reader (lander, coordinator, forge adaptor) names that
+   path. Each must run and be enabled, or be stopped. A refusal has changed nothing.
 2. It stops the readers. Then it replaces the file at `policy`, and then the pin.
-3. It starts the readers that ran, the lander first. Each has `health_wait` to
-   report its health.
+3. It starts the readers that ran, the lander first and the forge adaptor last. Each
+   has `health_wait` to report its health.
 
-The coordinator reads the rules only at its start, so no reader runs while they
-change: each has the new ones, or is stopped. The receiver reads the file at each
-push. It refuses a landing that was judged by the rules before, and the lander
-judges it again. v2's landings need not stop.
+The coordinator reads the rules only at its start, and the forge adaptor reads
+`followed` again at each use. So no reader runs while they change: each has the new
+ones, or is stopped. The adaptor waits for the others, since what it writes on the
+forge by a new line stays there. At its start it reads what is open on the forge,
+as after any stop. The receiver reads the file at each push. It refuses a landing that
+was judged by the rules before, and the lander judges it again. v2's landings need not
+stop.
 
 After a failure the old rules, their pin and the readers come back. If that
 fails too, or the run was killed, `/etc/hgl-v3/policy-change` keeps the old rules and
@@ -978,8 +1269,11 @@ added:
 | --- | --- |
 | A new right, key, unit with its bucket, or host in `other_hosts` | By a reload |
 | `memory_mib` or `file_mib` larger | By a reload |
+| `stream_consumers`, larger or smaller | By a reload. A consumer that is there stays |
 | `reply_age_seconds` | At once |
-| A right, a key, a unit or a host goes | Refused, and named. Which versions still use it is not known here |
+| A right goes | Refused, and named. Only `install rights` knows which versions still use it |
+| The key of a remote deploy agent goes, by `remove_deploy_agents` | By a reload |
+| Any other key, a unit or a host goes | Refused, and named |
 | `memory_mib` or `file_mib` smaller, or another setting of the server | Refused, and named |
 | Another version of the NATS server | Refused. Stop the services, then the hub, then run apply |
 | Another address, port, home, user, machine or host | Refused, also with the services stopped: that is another hub |
@@ -997,7 +1291,107 @@ It waits `reload_seconds` of the profile for that, 30 if not set, asks every
 `reload_check_ms`, 100 if not set, and prints both.
 If it is interrupted, or the hub refuses the reload, repeat it.
 
-The console's key may also change, or go to a login of its own, this way.
+The console's key may also change, or go to a login of its own and back, this way. The console
+and the release under their own logins count as services that run: prepare and apply name them
+with the others.
+
+### Records of the builder's reads
+
+`install clear-reads` takes away the documents that the kit wrote for each
+`req.builder.artifact` and `req.builder.log` (#4857). Run it on the hub's host as the
+service login; the services go on. It
+
+- purges `request-claim` and `request-host` of these two requests alone, older than an
+  hour. Those of `req.builder.run`, `again` and every other request stay;
+- leaves no markers, and takes those that an earlier deletion left;
+- goes key by key as the hub's administrator, so the builder needs no further right, and
+  the hub is never held for the whole job;
+- says how many records went and how many keys the bucket then holds, markers included.
+
+Stopped or failed, run it again: it goes on with what is left. Run it again too for the
+records that came since.
+
+### Rights from the versions in use
+
+`install rights` changes what units may do on the hub, by a reload, while they run (#4104).
+Deploy runs it on the hub's host before a roll (#4088). It reads one JSON request on
+stdin:
+
+```json
+{"in_use": {"bridge": ["<version>", "<version>"]},
+ "files": {"bridge": {"<version>": {"contracts/bridge/hub.toml": "..."}}}}
+```
+
+- `in_use` names each unit's versions that are wanted, installed or kept, on any host.
+- `files` has the `files` of each version's build record, whole. Those of a version that is
+  held already need not come again. Another text for a file that is held is refused, and so are
+  files of a version that `in_use` does not name.
+- A unit with no version named keeps what it has, as the forge's receiver does.
+- A version that nobody gave the files of is said. Its unit then loses nothing.
+
+A version brings the rights of its own unit only: its `hub.toml`, and each request row in any
+file that names it as a sender. A right goes with the last version in use that has it. Every
+unit can still read all events, notes and documents (#2479). The `unit.toml` is held for the
+change that ends that, and gives nothing yet.
+
+| Given | Left out and named |
+| --- | --- |
+| A write under the unit's own names | Any other write, such as `note.>` or `evt.roles.>` |
+| A read of events, notes and documents | An `access` row of any other kind, such as `stream` on `REQ` |
+| A request to another unit | `req.*.override`; a request to owner, rules, lander, deploy or release, or to every unit, but for `health` and `req.owner.find` |
+| | A new identity, a setting of the hub, a right of the operator's, and what this installer does not know |
+
+A left-out right that the hub has already is kept and not named. With `--json` the answer has
+`left_out`, a list of `unit`, `version`, `of` (whose right: a unit, `operator` or `hub`), `right`
+and `by_apply` (whether this installer's `install apply` can give it). Leaving rights out is no
+failure: the exit code is 0 and the rest is given. A unit has to wait only for a right that is
+its own (`of`). The console's requests are always named: its row is there, and no key of it may
+send one yet (#3931). A version of it that runs lacks them too.
+
+What the operator may ask of every unit is in the common file of each version. Such a right goes
+with the last version held that has it. While the files of a held version are not known, or lack
+the common one, those that the hub has stay. An older installer brings none back then either.
+
+`install prepare` names the left-out rights, and `install apply` gives them. Once `rights` has
+run, apply takes the rights of each unit whose files are held from those and not from its own
+build. So an older installer takes nothing back and brings back nothing that went. For a new
+identity install the installer that has it, then apply.
+
+The files and the rights given are in `nats/rights`. The first run needs a hub with exactly the
+rights of this installer, else it says to run `install apply` first. It says so also where more
+than rights would change, as a key that root keeps, or where the hub's service is not enabled.
+`verify` takes no left-out right for a drift. A run that was cut off is repeated. So is one that says `another
+installer owns the hub`: `doctor` and each other command on the hub hold its lock while they run.
+If the hub refuses the reload it keeps the old rights, and the command fails.
+
+### The hub's folder on a filesystem of its own
+
+`.local/share/hgl-v3/nats` may be a mount, such as a dataset of its own (#4200). Its `store`
+stays in it: on a third filesystem it is refused. A new hub begins without the mount, and moves
+there after its first `install apply`:
+
+1. Stop and disable the v3 services, then `install hub stop`. It refuses while one uses the
+   hub. The console and the release under their own logins are root's to stop, such as
+   `systemctl disable --now hgl-v3-console`.
+2. Make the filesystem, owned by the service login and with mode 0700. Copy the whole folder
+   with its owners and modes: `cp -a nats/. NEW/`. Keep the old one, without the name `nats`,
+   until step 4 has passed.
+3. Mount it at `nats`, and let the host mount it at each boot.
+4. `install hub start`, then `install verify` with the hub's profile (`install profile`). Then
+   start the services.
+
+**The hub must not start without the mount.** It would find an empty folder, and no
+configuration: the start fails, and `install prepare` and `apply` refuse to begin a second hub
+there. So that a boot waits for the mount, root puts this on the login's whole user manager,
+`/etc/systemd/system/user@UID.service.d/hgl-v3-nats.conf`, with the login's UID and home:
+
+```ini
+[Unit]
+RequiresMountsFor=HOME/.local/share/hgl-v3/nats
+```
+
+It cannot be on `hgl-v3-nats.service` itself: the installer refuses a hub's service with a
+drop-in, since it could change anything there.
 
 ## A service and its pair
 
@@ -1056,10 +1450,22 @@ on them: the single service ends its work with systemd's own limit.
    its `--release COMMIT.BUILD` and gives it to the helper while the single service runs on.
    Then one request to systemd stops that one and starts the selected slot, and the helper is
    asked for `ready to roll`. A slot that is not ready within `wait_seconds`, or that ended
-   since, is stopped, and the single service runs again. A slot that got ready before a later
-   check failed ends its work first, which has no limit but `stop_seconds`. The single service
+   since, is asked to stop, and the single service runs again. **The slot may end its work
+   first**, also one that never got ready: it takes requests while a check of its health still
+   fails (#4304). Neither side takes new work meanwhile, and the command waits.
+
+   | The slot | How long its end may take |
+   | --- | --- |
+   | of bridge, builder, tester, or one with `hands_over` | `stop_seconds`, by default without a limit |
+   | of another unit | 90 s, systemd's default |
+   | deploy's agent | `agent_back_seconds` |
+   | any that did not get ready | also `unready_seconds` at most. Then it is killed |
+
+   To end one that hangs, from another shell: `systemctl --user kill --signal=SIGKILL
+   --kill-whom=all hgl-v3-UNIT-SLOT.service`. Its work is lost. The single service
    stays enabled until the slot has proved itself, so a boot in the middle has a service. If the
-   command is cut off, repeat it as it was. Only a slot that does not get ready while nobody
+   command is cut off, repeat it as it was: a move that is not over takes no other release, and
+   says which one it has. Only a slot that does not get ready while nobody
    waits for it leaves nothing running, until that or a boot.
 2. Then add the unit to the staged agent, not before, and restart it. The agent reads the
    journal of each unit that it has, and would roll a unit that is no pair:
@@ -1100,12 +1506,13 @@ within `agent_start_seconds`, or fails, its own service (`ExecStopPost`) puts th
 back, before systemd starts it again. If that is cut off, the next failure repeats it. A run that
 began with the program before says nothing of the new one, so its failure puts nothing back. It acts
 only while the helper has the version that the agent noted beside its lock (`LOCK.rolling`)
-before it installed it. Its first program here must say `READY=1` and note that version (#4088,
-PR #4194): an older one notes nothing, so nothing is put back if the next version does not
+before it installed it. Its first program here must say `READY=1` and write that marker
+(#4088, PR #4194). One that does not write it ends the order before the new agent runs, and
+ends broken on a version that was put back: nothing is put back if the next version does not
 start. Nor does an older one remove the file, so do not roll to one later without watching it.
 
 `[limits.pair]` of a stage has the figures. They go into the services with the next `install
-pair`, and doctor shows them:
+pair`, which also takes its own two, the last ones, from there. Doctor shows them:
 
 | Figure | Default | Of |
 | --- | --- | --- |
@@ -1114,13 +1521,17 @@ pair`, and doctor shows them:
 | `agent_start_seconds` | 300 | How long deploy's agent, or its `serve`, may take to get ready. No helper starts them. |
 | `agent_back_seconds` | 300 | How long putting the agent's version before back may take, and the agent's own end when it is stopped. |
 | `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
+| `unready_seconds` | 3600 | How long a slot that did not get ready may take to end its work. Then `install pair` kills it. |
 
 Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and
-the agent's `reboot` helper, which nothing here supplies.
+the agent's `reboot` helper. On a Mac root's step places it, see "The deploy agent of a Mac"; on
+Linux nothing here supplies it.
 
 ## Host changes
 
-List other host labels in `other_hosts`. To revoke one, remove it from
+List other host labels in `other_hosts`. A label has at most 24 characters,
+as each host gets a builder and a tester identity and the lander takes no
+result with a longer host. Install refuses a longer one. To revoke one, remove it from
 that list and include it in `remove_hosts`. Quiesce senders, drain the
 host's deliveries and stop its readers. Keep the hub running. Apply checks
 the host's readers before recording removal and again before restart.
@@ -1134,6 +1545,21 @@ effects and replies for the pending removals. Only then run
 `install recover-removal --quiesced --effects-settled` with the same profile.
 It requires a matching journal and the revoked generation already running.
 It can discard the reconciled deliveries without restoring the old grant.
+
+`deploy_agents` lists those of `other_hosts` whose deploy agent gets a key (#2777). A bridge
+alone brings none, and the hub's own host has its agent already. Apply writes
+`nats/credentials/deploy-agent.<host>.cred`: the identity `deploy` with its rights as in
+`contracts/deploy/hub.toml`, and a key pair of its own. Copy this file, and no other, to the
+host as "The deploy agent of a Mac" says. The hub's file stays, so a repeated apply gives
+the same key.
+
+To revoke one, move the host from `deploy_agents` to `remove_deploy_agents` and run apply. It
+is a reload: every service and every other key stays, the host's bridge too. A key that is
+only left out is refused. `nats/revoking-<host>` records the removal until the hub has
+refused the key and its file is gone. If apply is interrupted, repeat it with the same
+profile: until then every other one is refused. Afterwards `remove_deploy_agents` may go. A
+host in `remove_hosts` whose agent has a key also belongs in `remove_deploy_agents`.
+A host that is named again later gets a new key.
 
 Singleton wildcard durables can cause JetStream 10100 even after a stop.
 Doctor checks each staged singleton independently. A persistent worker
@@ -1287,13 +1713,26 @@ separately before live use.
 
 The local archive checks, dump age and SQLite integrity check come from
 v2 `forge/backup.rs` at the revision above. Use a frozen 0700 staging
-directory containing only the cold `store/` and one Forgejo capture. Use
+directory containing only the cold `store/`, one Forgejo capture and, if
+wanted, the repositories in `repos/`. Use
 the v2 SQLite `.backup` output `forge.db` with optional `app.ini` (both
 0600), or the existing 0600 `forge.zip` format. The SQLite path requires
 `sqlite3` and checks the repository table and database integrity
 read-only, however long that takes. ZIP contents are opaque. Keep the
-original dump modification time. Prepare the two halves together while
+original dump modification time. Prepare all parts together while
 writes are quiescent.
+
+`repos/` holds a bare mirror of each repository as the forge names it,
+`repos/OWNER/NAME.git` in lower case. Bundles are refused. Directories are
+0700. Files are the owner's alone, with one link and no symbolic links. A
+mirror borrows nothing: no alternates, no shallow or partial clone. Each
+passes `git fsck` and has refs if it has objects. With `forge.db`, every
+repository that the database names must be there. If old history has a flaw
+that `git fsck` refuses, set `fsck.<msg-id>` in that mirror's `config`, which
+the backup keeps. The manifest records each file's SHA-256 and, of `repos/`,
+each directory and which files are executable. A backup without `repos/` has
+the same manifest as before, and older backups still restore. An older
+`install` refuses a backup with `repos/`.
 
 1. Run `install backup SRC DEST` with an empty private destination on an
    operator-mounted off-host volume. Keep the printed manifest SHA-256
@@ -1303,23 +1742,48 @@ writes are quiescent.
    `buckets`, the store is checked against that hub's buckets, else against
    today's contracts. After a restore of such a store, put that file in place of
    `nats/buckets`. The next `apply` then makes only the buckets that are new.
-2. Run `doctor backup DEST MANIFEST_SHA256 [--max-age-secs SECS] [--json]`
+2. Run `doctor backup DEST MANIFEST_SHA256 [--max-age-secs SECS]
+   [--verify-restore DIR] [--json]`
    directly against the mounted copy. This checks the inventory, file
    digests and original dump age without connecting to a service. The
    default limit is two hours with five minutes of future clock skew.
+   `--verify-restore DIR` also practises the restore: into a private directory
+   made in DIR, with every check of step 3. It reports as `forge restore` and
+   removes that directory. DIR needs room for the whole backup. If the command
+   is killed, remove `hgl-v3-restore-*` there by hand.
 3. Run `install restore SRC DEST MANIFEST_SHA256` from the mounted copy
    into an empty private recovery directory. Age never prevents recovery.
    Older file-map manifests remain restorable but cannot prove freshness.
+   The whole backup is copied to `.restore-ID` in DEST and checked there
+   (digests, hub store, SQLite, Git) before anything is moved into place. If the
+   command is killed, remove that stage by hand: no restore removes a
+   directory that it did not make.
+   With `--replace`, DEST may hold live data in the layout of a backup. Stop
+   its servers first. What the backup replaces, with the old database's
+   journals, moves to `.replaced-ID` in DEST and is never deleted. Other
+   entries stay. A bad backup or a failed move leaves DEST as it was. It is
+   refused if DEST has `repos/`, `app.ini` or `buckets` and the backup does
+   not. If the command is killed during the moves, run it again: the old data
+   is then spread over the `.replaced-ID` directories.
+4. To limit how many are kept, name each DEST by its UTC time,
+   `YYYYMMDDTHHMMSSZ`, in one private (0700) directory, and run
+   `install prune-backups DIR --keep COUNT`. It keeps the newest
+   COUNT and removes the older ones. It first checks each whole against its own
+   manifest, so a run reads them all. One that is damaged, in use or holds
+   anything else is reported, stays and does not count. Other names stay.
 
 The commands never provision, stop or import a server. The integration
 fixture restores a disposable SQLite repository table and restarts an
 isolated JetStream from the recovered store without reprovisioning.
 It exercises the data path only. Operators still own quiescence, transport,
-repository mirrors, credential recovery and a full service rehearsal.
+making the mirrors, the schedule, credential recovery and a full service
+rehearsal.
 
 Run `sh ci/v3-gate.sh install` from the checkout. Integration runs real
 programs, played peers and disposable local JetStream servers, including
 v3's hub beside a stand-in of v2's, both 10100 conflicts, interrupted retirement, a late pull across restart and
 connection loss during checks. When the recipe supplies `install-tests.tar`,
 the integration harness also runs the packed `tests.toml` steps in a fresh
-directory with four test threads. No live host setup.
+directory with four test threads. `tests.toml` names the tests that the tester's
+sandbox can never run. They run by `sh ci/v3-gate.sh --integration install` alone,
+on Linux. No live host setup.

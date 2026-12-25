@@ -6,7 +6,7 @@
 //! with git), or the files that a request gives (`Mem`), so that a fixture is an example.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -18,7 +18,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use crate::{
-    change::usable,
+    change::{owner, usable},
     diff::{self, Diff},
     options::Options,
 };
@@ -27,9 +27,57 @@ use crate::{
 pub trait Source {
     /// Every file of the tree, sorted.
     fn paths(&self) -> Result<Vec<String>>;
+    /// A file as raw bytes, or `None` where the tree has none.
+    fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>>;
     /// A file as text (invalid UTF-8 read lossily), or `None` where the tree has none.
-    fn read(&self, path: &str) -> Result<Option<String>>;
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        Ok(self
+            .read_bytes(path)?
+            .map(|data| String::from_utf8_lossy(&data).into_owned()))
+    }
+    /// Whether `path` exists in the tree (as a file or a directory), without reading any
+    /// file's content, following a link, or exposing Git metadata.
+    fn exists(&self, path: &str) -> Result<bool>;
+    /// The names of the directories under `units/` that hold a path of the tree.
+    fn units(&self) -> Result<BTreeSet<String>> {
+        Ok(self.paths()?.iter().filter_map(|p| unit_of(p)).collect())
+    }
 }
+
+/// Whether `path` names Git repository metadata (`.git`, case-insensitively on any segment).
+fn has_git_metadata(path: &str) -> bool {
+    path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
+}
+
+/// Whether a metadata lookup error means no such path can exist on this host (absent,
+/// not a directory, invalid path bytes, or an overlong component/path), as opposed to a
+/// genuine I/O or permission error.
+fn absent_path_error(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    let too_long = err.raw_os_error() == Some(36);
+    #[cfg(target_os = "macos")]
+    let too_long = err.raw_os_error() == Some(63);
+    #[cfg(windows)]
+    let too_long = err.raw_os_error() == Some(206);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let too_long = false;
+
+    too_long
+        || matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::NotADirectory
+                | std::io::ErrorKind::InvalidInput
+        )
+}
+
+fn unit_of(path: &str) -> Option<String> {
+    owner(path).strip_prefix("units/").map(str::to_owned)
+}
+
+/// For each `git diff`: a submodule's pin counts, also where `.gitmodules` or the
+/// configuration says to ignore the submodule. Edits inside it are not this repository's.
+pub const COUNT_PINS: &str = "--ignore-submodules=dirty";
 
 fn command(root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
@@ -52,6 +100,10 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn text(output: Output, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&bytes(output, args)?).into_owned())
+}
+
+fn bytes(output: Output, args: &[&str]) -> Result<Vec<u8>> {
     if !output.status.success() {
         bail!(
             "git {}: {}",
@@ -59,7 +111,7 @@ fn text(output: Output, args: &[&str]) -> Result<String> {
             String::from_utf8_lossy(&output.stderr).trim_end()
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 /// Git on a checkout whose object store may be read-only, as in a builder's sandbox. What a
@@ -97,11 +149,14 @@ impl<'a> Replay<'a> {
     }
 }
 
-/// A file at a commit, or `None` where the commit has none. Absence is git's word, from
-/// `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot be
-/// listed, is an error (the check could not judge), never an absence.
-pub fn at(root: &Path, commit: &str, path: &str) -> Result<Option<String>> {
-    let listed = git(root, &["ls-tree", "-z", commit, "--", path])?;
+/// A file at a commit as raw bytes, or `None` where the commit has none. Absence is git's
+/// word, from `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot
+/// be listed, is an error (the check could not judge), never an absence.
+fn at_bytes(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let listed = git(
+        root,
+        &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path],
+    )?;
     let Some(entry) = nul_fields(&listed).next() else {
         return Ok(None);
     };
@@ -127,7 +182,14 @@ pub fn at(root: &Path, commit: &str, path: &str) -> Result<Option<String>> {
             String::from_utf8_lossy(&out.stderr).trim_end()
         );
     }
-    Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+    Ok(Some(out.stdout))
+}
+
+/// A file at a commit, or `None` where the commit has none. Absence is git's word, from
+/// `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot be
+/// listed, is an error (the check could not judge), never an absence.
+pub fn at(root: &Path, commit: &str, path: &str) -> Result<Option<String>> {
+    Ok(at_bytes(root, commit, path)?.map(|b| String::from_utf8_lossy(&b).into_owned()))
 }
 
 pub fn nul_fields(output: &str) -> impl Iterator<Item = &str> {
@@ -150,8 +212,8 @@ impl Source for Checkout {
     /// A symlink is read as git stores it, its target's text (a 120000 blob), and never
     /// followed: a link to a host file shows none of the host. A path that is not a plain
     /// repository path, or that runs through a link, is none.
-    fn read(&self, path: &str) -> Result<Option<String>> {
-        if !usable(path) {
+    fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        if !usable(path) || has_git_metadata(path) {
             return Ok(None);
         }
         let mut here = self.0.clone();
@@ -160,7 +222,7 @@ impl Source for Checkout {
             here.push(part);
             let meta = match fs::symlink_metadata(&here) {
                 Ok(meta) => meta,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) if absent_path_error(&e) => return Ok(None),
                 Err(e) => return Err(e).with_context(|| format!("read {path}")),
             };
             let last = i + 1 == parts.len();
@@ -169,7 +231,7 @@ impl Source for Checkout {
                     return Ok(None);
                 }
                 let target = fs::read_link(&here).with_context(|| format!("read {path}"))?;
-                return Ok(Some(target.to_string_lossy().into_owned()));
+                return Ok(Some(target.into_os_string().into_encoded_bytes()));
             }
             if last && !meta.is_file() {
                 // A tracked directory (a submodule) is no file.
@@ -180,7 +242,59 @@ impl Source for Checkout {
             }
         }
         let data = fs::read(&here).with_context(|| format!("read {path}"))?;
-        Ok(Some(String::from_utf8_lossy(&data).into_owned()))
+        Ok(Some(data))
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        let want_dir = path.ends_with('/');
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if !usable(path) || has_git_metadata(path) || path.contains('\0') {
+            return Ok(false);
+        }
+        let mut here = self.0.clone();
+        let parts: Vec<&str> = path.split('/').collect();
+        for (i, part) in parts.iter().enumerate() {
+            here.push(part);
+            let meta = match fs::symlink_metadata(&here) {
+                Ok(meta) => meta,
+                Err(e) if absent_path_error(&e) => return Ok(false),
+                Err(e) => return Err(e).with_context(|| format!("stat {path}")),
+            };
+            if meta.file_type().is_symlink() {
+                return Ok(false);
+            }
+            let last = i + 1 == parts.len();
+            if last {
+                return Ok(meta.is_dir() || (!want_dir && meta.is_file()));
+            }
+            if !meta.is_dir() {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Without what is in the index and gone from the disk, by git's own word: a submodule
+    /// counts, and paths are compared as bytes, since two may be one as lossy text.
+    fn units(&self) -> Result<BTreeSet<String>> {
+        let list = |args: &[&str]| bytes(git_output(&self.0, args)?, args);
+        let tracked = list(&["ls-files", "-z", "--", "units/"])?;
+        let gone = list(&[
+            "diff",
+            COUNT_PINS,
+            "--no-renames",
+            "--diff-filter=D",
+            "--name-only",
+            "-z",
+            "--",
+            "units/",
+        ])?;
+        let gone: BTreeSet<&[u8]> = gone.split(|b| *b == 0).collect();
+        Ok(tracked
+            .split(|b| *b == 0)
+            .filter(|path| !gone.contains(path))
+            .filter_map(|path| unit_of(&String::from_utf8_lossy(path)))
+            .collect())
     }
 }
 
@@ -201,8 +315,48 @@ impl Source for Rev {
         Ok(paths)
     }
 
-    fn read(&self, path: &str) -> Result<Option<String>> {
-        at(&self.root, &self.commit, path)
+    fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        if !usable(path) || has_git_metadata(path) {
+            return Ok(None);
+        }
+        at_bytes(&self.root, &self.commit, path)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        let want_dir = path.ends_with('/');
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if !usable(path) || has_git_metadata(path) || path.contains('\0') {
+            return Ok(false);
+        }
+        let listed = git(
+            &self.root,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                &self.commit,
+                "--",
+                path,
+            ],
+        )?;
+        let Some(entry) = nul_fields(&listed).next() else {
+            return Ok(false);
+        };
+        let Some((meta, name)) = entry.split_once('\t') else {
+            bail!("git ls-tree {} {path}: unreadable entry", self.commit);
+        };
+        if name != path {
+            return Ok(false);
+        }
+        let mut parts = meta.split(' ');
+        let (Some(mode), Some(kind)) = (parts.next(), parts.next()) else {
+            bail!("git ls-tree {} {path}: unreadable entry", self.commit);
+        };
+        Ok(match kind {
+            "tree" => true,
+            "blob" => !want_dir && mode != "120000",
+            _ => false,
+        })
     }
 }
 
@@ -241,8 +395,31 @@ impl Source for Mem {
         Ok(self.0.keys().cloned().collect())
     }
 
+    fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        if has_git_metadata(path) {
+            return Ok(None);
+        }
+        Ok(self.0.get(path).map(|s| s.as_bytes().to_vec()))
+    }
+
     fn read(&self, path: &str) -> Result<Option<String>> {
+        if has_git_metadata(path) {
+            return Ok(None);
+        }
         Ok(self.0.get(path).cloned())
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        let want_dir = path.ends_with('/');
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if !usable(path) || has_git_metadata(path) || path.contains('\0') {
+            return Ok(false);
+        }
+        if !want_dir && self.0.contains_key(path) {
+            return Ok(true);
+        }
+        let prefix = format!("{path}/");
+        Ok(self.0.keys().any(|k| k.starts_with(&prefix)))
     }
 }
 
@@ -307,5 +484,26 @@ impl Input {
             bail!("there is no base to compare with");
         };
         diff::between(self.head.as_ref(), base.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn absent_path_error_excludes_genuine_io_errors() {
+        assert!(absent_path_error(&Error::from(ErrorKind::NotFound)));
+        assert!(absent_path_error(&Error::from(ErrorKind::NotADirectory)));
+        assert!(absent_path_error(&Error::from(ErrorKind::InvalidInput)));
+        #[cfg(target_os = "linux")]
+        assert!(absent_path_error(&Error::from_raw_os_error(36)));
+        #[cfg(target_os = "macos")]
+        assert!(absent_path_error(&Error::from_raw_os_error(63)));
+        assert!(!absent_path_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(!absent_path_error(&Error::other("io failure")));
     }
 }

@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "req-0031-7c1e",
+    "kind": "req.bridge.override",
+    "v": 2,
+    "time": "20261218T163400Z",
+    "sender": "operator",
+    "until": "20261218T163900Z",
+    "reply": "_INBOX.operator.7c1e"
+  },
+  "body": {
+    "way": "deliver",
+    "item": {
+      "id": "note-0013-7c1e",
+      "at": "none"
+    },
+    "reason": "the landed note must clear the tree under the hold"
+  }
+}

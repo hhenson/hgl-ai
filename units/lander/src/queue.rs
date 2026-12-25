@@ -11,8 +11,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-const OVERDUE_AFTER: u64 = 30 * 60;
-
 /// Why the lander cannot take an ask now. It says nothing of the ask, which can
 /// be taken later (#3407).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +112,18 @@ impl Accepted {
         self.joined.clone().unwrap_or_else(|| id.into())
     }
 
+    /// Of a request that opened an entry of its own.
+    pub(crate) fn opened(&self) -> bool {
+        self.joined.is_none()
+    }
+
+    /// The ask as it was first sent.
+    pub(crate) fn asked(&self, repo: &str, id: &str) -> Option<LandAsk> {
+        let ask = LandAsk::named(repo, id, &self.fixed["about"])?;
+        let asked_at = self.intake;
+        Some(LandAsk { asked_at, ..ask })
+    }
+
     pub(crate) fn spent(&self, id: &str) -> Spent {
         Spent {
             seq: self.seq,
@@ -139,6 +149,81 @@ impl Spent {
     /// The entry, if it was this very request.
     pub(crate) fn entry_of(self, m: &Message) -> Option<String> {
         (self.digest == digest(&m.env.fixed(), &m.body)).then_some(self.entry)
+    }
+}
+
+/// What can still be read of a saved queue, row by row (hgl-ai#4581).
+#[derive(Debug, Default)]
+pub(crate) struct Readable {
+    /// In dispatch order, each with its request in `accepted`.
+    pub asks: Vec<LandAsk>,
+    pub accepted: BTreeMap<String, Accepted>,
+    /// Each part that is not among these, and why.
+    pub dropped: Vec<String>,
+}
+
+impl Readable {
+    pub(crate) fn of(repo: &str, value: &Value) -> Self {
+        let mut read = Self::default();
+        read.take_accepted(repo, &value["accepted"]);
+        read.take_asks(repo, &value["asks"]);
+        read
+    }
+
+    fn take_accepted(&mut self, repo: &str, rows: &Value) {
+        let Some(rows) = rows.as_object() else {
+            self.dropped.push("accepted: it is not an object".into());
+            return;
+        };
+        let mut places = BTreeSet::new();
+        for (id, row) in rows {
+            let one = |row: &Value| -> Result<Accepted> {
+                let accepted = Accepted::deserialize(row)?;
+                // Whether the entry that it joined is here is known only after the last.
+                let alone = Accepted {
+                    gone: true,
+                    ..accepted.clone()
+                };
+                Queue::places(repo, &BTreeMap::from([(id.clone(), alone)]))?;
+                Ok(accepted)
+            };
+            match one(row) {
+                Ok(accepted) if places.insert(accepted.seq) => {
+                    self.accepted.insert(id.clone(), accepted);
+                }
+                Ok(_) => {
+                    let why = format!("accepted {id}: another request has its place");
+                    self.dropped.push(why);
+                }
+                Err(e) => self.dropped.push(format!("accepted {id}: {e:#}")),
+            }
+        }
+        let held: BTreeSet<String> = self.accepted.keys().cloned().collect();
+        for accepted in self.accepted.values_mut() {
+            accepted.gone |= accepted.joined.as_ref().is_some_and(|e| !held.contains(e));
+        }
+    }
+
+    fn take_asks(&mut self, repo: &str, rows: &Value) {
+        let Some(rows) = rows.as_array() else {
+            self.dropped.push("asks: it is not a list".into());
+            return;
+        };
+        for (i, row) in rows.iter().enumerate() {
+            let one = || -> Result<Vec<LandAsk>> {
+                let one = entries(repo, &json!({"repo":repo,"asks":[row]}))?;
+                Queue::check_asks(&one, &self.accepted)?;
+                let known = |a: &LandAsk| a.pr == one[0].pr || a.request == one[0].request;
+                ensure!(!self.asks.iter().any(known), "an earlier row is of it");
+                Ok(one)
+            };
+            match one() {
+                Ok(one) => self.asks.extend(one),
+                Err(e) => self.dropped.push(format!("asks row {}: {e:#}", i + 1)),
+            }
+        }
+        let accepted = &self.accepted;
+        self.asks.sort_by_key(|a| accepted[&a.request].seq);
     }
 }
 
@@ -258,6 +343,11 @@ fn entries(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
         .collect()
 }
 
+/// The error of a saved document names the part at fault, a field of it (hgl-ai#4371).
+pub(crate) fn in_part<T>(name: &str, read: Result<T>) -> Result<T> {
+    read.with_context(|| format!("part `{name}`"))
+}
+
 /// Read a public queue for display. The active ask can sort after another
 /// entry when both arrived in one second.
 pub fn read_document(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
@@ -312,8 +402,13 @@ fn format_age(seconds: u64) -> String {
     }
 }
 
-/// Read only the public views. Age every row at the same hub clock reading.
-pub async fn read_pending(hub: &dyn Hub, repo: Option<&str>) -> Result<Vec<PendingLandAsk>> {
+/// Read only the public views. Age every row at the same hub clock reading. One
+/// older than `overdue` seconds is overdue.
+pub async fn read_pending(
+    hub: &dyn Hub,
+    repo: Option<&str>,
+    overdue: u32,
+) -> Result<Vec<PendingLandAsk>> {
     let mut asks = Vec::new();
     if let Some(repo) = repo {
         if let Some(doc) = hub.doc_get(&public_key(repo)?).await? {
@@ -327,10 +422,10 @@ pub async fn read_pending(hub: &dyn Hub, repo: Option<&str>) -> Result<Vec<Pendi
             asks.extend(read_document(&repo, &doc.value)?);
         }
     }
-    Ok(pending(asks, hub.clock().now()))
+    Ok(pending(asks, hub.clock().now(), overdue))
 }
 
-fn pending(mut asks: Vec<LandAsk>, now: Time) -> Vec<PendingLandAsk> {
+fn pending(mut asks: Vec<LandAsk>, now: Time, overdue: u32) -> Vec<PendingLandAsk> {
     asks.sort_by(|a, b| (a.asked_at, &a.repo, a.pr).cmp(&(b.asked_at, &b.repo, b.pr)));
     asks.into_iter()
         .map(|entry| {
@@ -338,13 +433,39 @@ fn pending(mut asks: Vec<LandAsk>, now: Time) -> Vec<PendingLandAsk> {
             PendingLandAsk {
                 entry,
                 age_seconds,
-                overdue: age_seconds > OVERDUE_AFTER,
+                overdue: age_seconds > overdue.into(),
             }
         })
         .collect()
 }
 
 impl LandAsk {
+    /// The ask with this request, by the pull request, head and issue that a row or an
+    /// envelope names. It is for an event about it, and is no entry of a queue.
+    pub(crate) fn named(repo: &str, request: &str, about: &Value) -> Option<Self> {
+        let pr = about["pr"].as_u64().filter(|pr| *pr > 0)?;
+        let head = about["head"].as_str().filter(|head| full_head(head))?;
+        let issue = about["issue"].as_u64();
+        Some(Self {
+            repo: repo.into(),
+            pr,
+            issue: issue.filter(|issue| *issue > 0 && *issue != pr),
+            head: head.into(),
+            asked_at: compact::deserialize(&about["asked_at"]).unwrap_or(Time::UNIX_EPOCH),
+            request: request.into(),
+            revision: 1,
+            under_way: false,
+        })
+    }
+
+    /// The entry after an attempt at this revision that did not land.
+    pub(crate) fn waits_again(mut self, tried: u64) -> Result<Self> {
+        self.revision = self.revision.max(tried);
+        self.bump()?;
+        self.under_way = false;
+        Ok(self)
+    }
+
     pub fn task(&self) -> u64 {
         self.issue.unwrap_or(self.pr)
     }
@@ -388,16 +509,59 @@ impl Queue {
         })
     }
 
+    /// Of rows that were read one by one ([Readable]).
+    pub(crate) fn of(
+        repo: &str,
+        asks: Vec<LandAsk>,
+        accepted: BTreeMap<String, Accepted>,
+        dropping: Option<LandAsk>,
+    ) -> Self {
+        Self {
+            repo: repo.into(),
+            asks,
+            through: accepted.values().map(|a| a.seq).max().unwrap_or(0),
+            accepted,
+            dropping,
+        }
+    }
+
     pub fn asks(&self) -> &[LandAsk] {
         &self.asks
     }
 
     pub fn restore(repo: &str, value: &Value) -> Result<Self> {
-        let asks = entries(repo, value)?;
-        let through = value["through"].as_u64().context("missing REQ position")?;
-        let accepted = BTreeMap::<String, Accepted>::deserialize(&value["accepted"])?;
+        ensure!(value.is_object(), "it is not an object");
+        let named = match value["repo"] == repo {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("it does not name {repo}")),
+        };
+        in_part("repo", named)?;
+        let asks = in_part("asks", entries(repo, value))?;
+        let through = value["through"].as_u64().context("no REQ position");
+        let through = in_part("through", through)?;
+        let accepted = BTreeMap::<String, Accepted>::deserialize(&value["accepted"]);
+        let accepted = in_part("accepted", accepted.map_err(Into::into))?;
+        let places = in_part("accepted", Self::places(repo, &accepted))?;
+        let last = match places.last().copied().unwrap_or(0) == through {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("not the last place of `accepted`")),
+        };
+        in_part("through", last)?;
+        in_part("asks", Self::check_asks(&asks, &accepted))?;
+        let dropping = in_part("dropping", Self::drop_target(value, &asks))?;
+        Ok(Self {
+            repo: repo.into(),
+            asks,
+            through,
+            accepted,
+            dropping,
+        })
+    }
+
+    /// The REQ place of each accepted request.
+    fn places(repo: &str, accepted: &BTreeMap<String, Accepted>) -> Result<BTreeSet<u64>> {
         let mut places = BTreeSet::new();
-        for (id, r) in &accepted {
+        for (id, r) in accepted {
             check_land(&r.fixed, &r.body)?;
             ensure!(
                 hub::is_id(id)
@@ -412,17 +576,19 @@ impl Queue {
                 "invalid accepted Land request"
             );
         }
+        Ok(places)
+    }
+
+    fn check_asks(asks: &[LandAsk], accepted: &BTreeMap<String, Accepted>) -> Result<()> {
         ensure!(
-            places.last().copied().unwrap_or(0) == through
-                && asks
-                    .iter()
-                    .all(|a| accepted.get(&a.request).is_some_and(|r| {
-                        let about = &r.fixed["about"];
-                        about["pr"] == a.pr
-                            && about["head"] == a.head
-                            && about["issue"].as_u64().unwrap_or(a.pr) == a.task()
-                            && r.intake.timestamp() == a.asked_at.timestamp()
-                    })),
+            asks.iter()
+                .all(|a| accepted.get(&a.request).is_some_and(|r| {
+                    let about = &r.fixed["about"];
+                    about["pr"] == a.pr
+                        && about["head"] == a.head
+                        && about["issue"].as_u64().unwrap_or(a.pr) == a.task()
+                        && r.intake.timestamp() == a.asked_at.timestamp()
+                })),
             "missing or inconsistent Land history"
         );
         ensure!(
@@ -430,6 +596,11 @@ impl Queue {
                 .all(|w| accepted[&w[0].request].seq < accepted[&w[1].request].seq),
             "invalid dispatch order"
         );
+        Ok(())
+    }
+
+    /// The entry whose drop waits for its push to be settled.
+    pub(crate) fn drop_target(value: &Value, asks: &[LandAsk]) -> Result<Option<LandAsk>> {
         let drop_state = value.get("dropping").context("missing drop state")?;
         let dropping = Option::<LandAsk>::deserialize(drop_state)?;
         if let Some(target) = &dropping {
@@ -438,13 +609,7 @@ impl Queue {
                 "drop target changed"
             );
         }
-        Ok(Self {
-            repo: repo.into(),
-            asks,
-            through,
-            accepted,
-            dropping,
-        })
+        Ok(dropping)
     }
 
     fn display_order(&self) -> Vec<&LandAsk> {
@@ -650,6 +815,14 @@ impl Queue {
         Ok(())
     }
 
+    /// An override landed this head, so no entry of it is needed any more, `but` one.
+    /// An entry for another head has not what it asked for: it is judged, and refused.
+    pub(crate) fn landed(&mut self, pr: u64, head: &str, but: Option<&str>) {
+        let same = |a: &LandAsk| a.pr == pr && a.head == head;
+        self.asks
+            .retain(|a| !same(a) || a.under_way || but == Some(a.request.as_str()));
+    }
+
     /// Reconcile against fenced Git history before this transition. A
     /// successful move still owes its landed event even if a drop arrived.
     pub fn settle(&mut self, expected: &LandAsk, landed: bool) -> Result<Settlement> {
@@ -686,7 +859,7 @@ impl Queue {
         Ok(Withdrawal::Removed)
     }
 
-    pub fn pending(&self, now: Time) -> Vec<PendingLandAsk> {
-        pending(self.asks.clone(), now)
+    pub fn pending(&self, now: Time, overdue: u32) -> Vec<PendingLandAsk> {
+        pending(self.asks.clone(), now, overdue)
     }
 }

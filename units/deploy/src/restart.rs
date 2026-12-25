@@ -88,26 +88,63 @@ pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
     let row =
         json!({"id":id,"host":host,"reason":reason,"by":"deploy","at":stamp(h),"restart":true});
     let body = json!({"key":format!("dispatch_hold.{id}"),"value":row,"if_revision":doc.revision.0,"reason":reason,"by":"deploy"});
-    ask(h, Draft::new("req.rules.set", body)).await?;
+    ask(h, ask_wait(h).await, Draft::new("req.rules.set", body)).await?;
     use futures::StreamExt;
     let key = host_key(host);
     let mut reports = h.doc_watch(&key).await?;
-    while let Some(doc) = reports.next().await {
-        let doc = doc?;
-        if doc.name != key {
+    let mut rules = h.doc_watch(RULES).await?;
+    let mut cleared = false;
+    loop {
+        let report = tokio::select! {
+            biased;
+            next = reports.next() => next.context("host report watch ended")??,
+            next = rules.next() => {
+                let now = next.context("rules watch ended")??;
+                // The first one can be from before the hold.
+                if now.name != RULES
+                    || now.revision <= doc.revision
+                    || self::holds(&now.value, host)?.contains(&id)
+                {
+                    continue;
+                }
+                cleared = true;
+                h.doc_get(&key).await?.context("unknown host")?
+            }
+        };
+        if report.name != key {
             continue;
         }
-        let state = &doc.value["restarts"][id.to_string()];
+        let state = &report.value["restarts"][id.to_string()];
         if state.is_null() {
+            // The agent goes by the bridge's answer also without the hold, for as long as
+            // the host has a bridge.
+            ensure!(
+                !cleared || answered(h, host, id, &report.value).await?,
+                "hold {id} is gone, and {host} has not reported a restart for it. One can still \
+                 come, or be over: see `restarts` of {host} in `hgl-ai deploy status` before \
+                 you ask for another"
+            );
             continue;
         }
         ensure!(
             state != "Refused",
-            "bridge did not stop under hold {id}, restart refused"
+            "bridge did not stop under hold {id}, restart refused: \
+             `hgl-ai restart {host}` asks again"
         );
         return Ok(json!({"host":host,"hold":id,"restart":state}));
     }
-    bail!("host report watch ended")
+}
+
+/// The bridge has answered this hold, so the agent still reports what became of it. As in
+/// `step`: the answers count only on a host with a bridge.
+async fn answered(h: &dyn Hub, host: &str, id: u64, report: &Value) -> Result<bool> {
+    let services = report["services"].as_array();
+    if !services.is_some_and(|services| services.contains(&json!("bridge"))) {
+        return Ok(false);
+    }
+    let (p, _) = Plan::load(h).await?;
+    let answers = p.drains.get(host);
+    Ok(answers.is_some_and(|answers| answers.contains_key(&id)))
 }
 
 fn decide(
@@ -193,7 +230,8 @@ pub async fn step(
                 None => digest(("clear", id, rules.revision)),
                 Some(n) => digest(("clear", id, rules.revision, n)),
             };
-            match ask(h, Draft::new("req.rules.set", body).id(request)).await {
+            let draft = Draft::new("req.rules.set", body).id(request);
+            match ask(h, host.limits.ask_wait(), draft).await {
                 Err(e) if e.is::<Refusal>() => {
                     tracing::warn!(hold = id, error = %e, "cannot clear the hold");
                     host.refused_clears
@@ -256,7 +294,10 @@ impl FleetHealth {
             *first = at;
         }
         let silent = u64::try_from(at.1 - first.1).unwrap_or_default();
-        if units.is_none_or(|u| u.is_empty()) || silent > limits.missing_round_seconds {
+        // Its agent can wait for longer than the service's own file would let it.
+        let own = host.map_or(0, |h| h.limits.missing_round_seconds);
+        let most = limits.missing_round_seconds.max(own);
+        if units.is_none_or(|u| u.is_empty()) || silent > most {
             issues.insert(format!("missing-round-{main}"));
             self.missing.insert(name.into());
         } else {
@@ -280,7 +321,10 @@ impl FleetHealth {
             if head != main {
                 *head = main.into();
             }
-            if now.timestamp() - *since > 3600 && records.clone().all(|r| r.work.is_none()) {
+            let late = now.timestamp() - *since;
+            if u64::try_from(late).is_ok_and(|late| late > limits.behind_seconds)
+                && records.clone().all(|r| r.work.is_none())
+            {
                 issues.insert(format!("behind-{main}"));
             }
         } else {
@@ -308,6 +352,23 @@ mod tests {
     use super::*;
     use hgl_ai_kit::clock::parse_stamp;
     #[tokio::test(start_paused = true)]
+    async fn only_an_answer_of_the_bridge_keeps_a_cleared_restart_due() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let deploy = hub.connect("deploy");
+        let bridge = json!({"services":["bridge"]});
+        assert!(!answered(&deploy, "demo", 7, &bridge).await.unwrap());
+        let mut p = Plan::default();
+        let answers = p.drains.entry("demo".into()).or_default();
+        answers.insert(7, json!({"outcome":"stopped"}));
+        p.save(&deploy, Revision(0)).await.unwrap();
+        assert!(answered(&deploy, "demo", 7, &bridge).await.unwrap());
+        assert!(!answered(&deploy, "demo", 8, &bridge).await.unwrap());
+        assert!(!answered(&deploy, "other", 7, &bridge).await.unwrap());
+        let none = json!({"services":["builder"]});
+        assert!(!answered(&deploy, "demo", 7, &none).await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn each_cleared_hold_uses_the_latest_rules_revision() {
         use futures::StreamExt;
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -330,12 +391,13 @@ mod tests {
         let opts = Options {
             repo: String::new(),
             host: "demo".into(),
-            contracts: PathBuf::new(),
             manifests: PathBuf::new(),
+            taken: None,
             keys: Default::default(),
             hub: String::new(),
             credential: PathBuf::new(),
             signer: None,
+            installer: None,
             agent: None,
             file: None,
         };
@@ -481,6 +543,52 @@ mod tests {
             decide(&host, Some(&answer), intent.as_ref(), Some(&up)),
             Some(Restart::Done)
         );
+    }
+
+    #[test]
+    fn a_host_is_behind_after_the_time_in_force() {
+        let mut host = Host::default();
+        host.units.insert("unit".into(), Record::default());
+        let wanted = Map::from([("unit".into(), "main".into())]);
+        let limits = limits::Limits {
+            behind_seconds: 10,
+            ..Default::default()
+        };
+        let mut health = FleetHealth::default();
+        let start = parse_stamp(A).unwrap();
+        for (seconds, behind) in [(0, false), (10, false), (11, true)] {
+            let now = start + chrono::Duration::seconds(seconds);
+            health.observe("demo", Some(&host), "main", &wanted, now, &limits);
+            let active = &health.active["demo"];
+            assert_eq!(active.contains("behind-main"), behind, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn a_host_is_missing_after_the_longer_of_its_time_and_the_services() {
+        let mut host = Host::default();
+        host.units.insert("unit".into(), Record::default());
+        host.limits.values.helper_seconds = 1200;
+        host.limits.values.missing_round_seconds = 1500;
+        let mut health = FleetHealth::default();
+        let start = parse_stamp(A).unwrap();
+        // The service's file changes while the host is silent.
+        for (seconds, service, missing) in [
+            (0, 900, false),
+            (1000, 900, false),
+            (1500, 2000, false),
+            (1501, 2000, false),
+            (1501, 900, true),
+            (2001, 2000, true),
+        ] {
+            let limits = limits::Limits {
+                missing_round_seconds: service,
+                ..Default::default()
+            };
+            let now = start + chrono::Duration::seconds(seconds);
+            health.observe("demo", Some(&host), "main", &Map::new(), now, &limits);
+            assert_eq!(health.missing("demo"), missing, "{seconds} {service}");
+        }
     }
 
     #[test]

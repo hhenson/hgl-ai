@@ -1,19 +1,21 @@
 # checks
 
 The repository's own rules, by tool (`design/v3/3-contracts.md`, **checks**). A command
-on the kit's command part: `hgl-ai checks change|contracts|units|literals`. It builds no
-unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`: a run
-reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives, and
-prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
+on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers`. It
+builds no unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`:
+a run reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives,
+and prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
 finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
-`lock-lag`): it is reported and does not fail the run, since units land one at a time.
+`lock-lag`, `layer-near-cap`): it is reported and does not fail the run, since units land
+one at a time and a layer near its cap only calls for a back-test.
 
 | Command | Rules |
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps` |
-| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag` |
+| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
+| `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 
 `closed-list` refuses, inside a major version, a new value in an `enum`, a new branch in a
 `oneOf`, and an `enum` or a `const` that goes: a reader with the old schema refuses the new
@@ -22,32 +24,145 @@ list is a string with a `pattern` whose `description` holds ``Open list: `a`, `b
 takes any other as "other".`` `open-list` refuses one that is not written so, or that has no
 `ok` example with an unknown value (hgl-ai#4095; `contracts/README.md`, "Lists of values").
 
+Such a branch must ask for a property that is new. In a schema that others refer to, one is
+new where the schema did not name it before the change, and no caller names it before or
+after: beside the reference, or in a choice or reference around it (`src/callers.rs`,
+hgl-ai#3095). A caller that has `additionalProperties` there, or that cannot be read, names
+every property.
+
+`level` holds the state-level rule (hgl-ai#2445; `design/v3/3-contracts.md`, point 6;
+`contracts/README.md`): any top-level `description` containing `Level:` must declare
+`Level: the task's.` or `Level: the model's.` (explanatory text after it is allowed).
+Against `--base`, dropping an existing `Level:` declaration is refused, and every newly
+added task- or worker-state contract (across contract kinds, including schemas that carry
+task/worker state fields or `$ref` state targets, or a new major version of a contract that
+declared `Level:`) must carry a valid one.
+
+`recipe` also enforces the page 5 platform and release-list rules when `recipe.toml` is
+valid (`design/v3/5-build-and-change.md`):
+- Each platform in a unit's `unit.toml` `platforms`, each platform on which
+  `units/release/release.toml` carries that unit, and (for `release`) each package's
+  `made_on` platform must have a non-omitted pull-request step in the unit's `recipe.toml`
+  for that OS and architecture that reaches a non-no-op command (and, when `src/` or
+  `pack.sh` is tracked in the unit, runs `cargo build`/`cargo rustc` without help/version
+  flags, or a tracked `.sh`/`.ps1` script under the unit in `cwd = "."` via `sh`/`bash`/
+  `pwsh` without shell flags such as `-n` or `-c`, including via terminal `exec`), or be
+  recorded in `left_out` (`what = "platform"`).
+- When `units/release/release.toml` has `[[release.platform]]` rows, each carried unit's
+  `recipe.toml` must cover pull-request, main and release triggers (in one step or split
+  across steps) in `cwd = "."` with `target` equal to the release target, not omitted by
+  `left_out`, no build-altering `env`, and a `cargo build` (or `cargo rustc`) command
+  (preceded only by plain `cargo` commands, with any leading `set` limited to `-e`/`-u`/`-x`
+  and `-o errexit`/`nounset`/`pipefail`/`xtrace`) passing `--target` and the exact release
+  `options` (allowing only output-formatting flags, preserving the order of repeated
+  override flags such as `--config`), or record the target (`what = "target"`) or platform
+  (`what = "platform"`) in `left_out`.
+- When `units/release/release.toml` has `[[release.package]]` rows,
+  `units/release/recipe.toml` must cover pull-request, main and release triggers on
+  `made_on` in `cwd = "."` with `package` equal to the package name, not omitted by
+  `left_out`, and a reachable `cargo build`/`cargo rustc` (without help/version flags)
+  or tracked `.sh`/`.ps1` unit script command via `sh`/`bash`/`pwsh` (including via
+  terminal `exec`), or record the package (`what = "package"`) or `made_on` platform
+  (`what = "platform"`) in `left_out`.
+
+`release-list` checks `units/release/release.toml` for TOML syntax, required `release`
+entries (`version` with `scheme` and `tag`, `trigger` with `kind`), `sync` entries with
+`repo`, valid `platform` and `package` rows, and that every unit carried in
+`[[release.platform]]` exists under `units/`.
+
+`recipe` also refuses the recipe of a unit with the feature `integration` where, on a platform
+of its `unit.toml` that has an applicable pull-request step, no step of a pull request runs exactly
+`cargo clippy --all-targets --all-features --locked -- -D warnings` and fails with it: a lint
+error in the integration tests would land (hgl-ai#4320, hgl-ai#4712). Such a step runs in the
+unit's directory, has no `target` or `package`, and holds only plain `cargo` commands, joined
+by `&&` or on lines of their own, with comment lines and a first line `set -e` allowed. The lint
+is on the last line or, after `set -e`, alone on an earlier one. Neither the step nor the recipe
+sets `env`, which can turn a lint off. Put anything else in a step of its own. `unit-toml`
+refuses such a unit with no platform.
+
+`literals` takes the names of repositories in `units/release/release.toml`, the release list,
+and in no other file (hgl-ai#4348). Every other literal there is a finding.
+
+A new `oneOf` that only rules out values with a new field passes, where no caller of the
+schema can have known that field. That stays open, and the `oneOf` is `stricter`, where there
+is a link under `contracts/`, or where a file without the schema suffix that a schema refers
+to gains a reference that leads to the changed schema.
+
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`
 command still checks example compatibility. A change to `kit/Cargo.toml` or
-`kit/Cargo.lock` may refresh unit locks: each file is there before and after, and nothing
-else changes. No other change crosses areas, also not one that adds this unit's manifest.
+`kit/Cargo.lock` may refresh unit locks: each is a regular file before and after, and
+nothing else changes. No other change crosses areas, also not one that adds this unit's
+manifest.
+The pin of a submodule is a path of its area, also where `.gitmodules` says to ignore it.
 `unit-name` refuses the directories `units/kit`, `units/contracts` and
-`units/repository`: those names are targets that are no unit.
+`units/repository`: those names are targets that are no unit. A change may remove a
+directory with a refused name whole.
+
+## Context layers
+
+`hgl-ai checks layers [--root DIR] FILE...` checks each named context layer file whole
+(`design/v3/2-architecture.md`, "The file of a layer"), whether or not the change touches
+it. It reads only the named files and never reads the hub; for a repository path named as
+a record it checks only that the path exists. It prints each layer's token count and cap
+on every run, including a passing one (1 token = 4 bytes of the whole file, rounded up).
+
+- `layer-head`: line 1 must be `<!-- hgl-ai:layer LAYER; cap N; keeper ROLE -->` (`core`,
+  `project REPO` or `role ROLE`; `N > 0`; a role name), no two files in a run may name the
+  same layer, and every named file must exist.
+- `layer-form`: after line 1, only headings, single-line `- ` list items and blank lines
+  are allowed; paragraphs, tables, code blocks, continued or indented items and Windows
+  line ends (`CRLF`) are refused.
+- `layer-record`: every item outside `## Glossary` must end with one or more comma-divided
+  records in brackets (`[WRK-12, hgl-ai#305, docs/roles.md]`): a rule id, an issue
+  (`REPO#N`) or an existing repository path.
+- `layer-line`: an item's text without its record must be at most 400 Unicode characters.
+- `layer-glossary`: under `## Glossary`, each item is `Term: meaning` with no record in
+  brackets, and no term may appear twice in any letter case.
+- `layer-cap`: refuses a file whose token count exceeds its cap.
+- `layer-near-cap` (advisory): reported without failing the run when a file is at or under
+  its cap and over three quarters of it (where the back-test is due).
+
+A repository that holds one or more context layers checks them in a step of its recipe
+(do not name the step `checks-*`, which the builder reserves for its built-in steps on the
+main repository, and leave `paths` unset so the files are checked on every change):
+
+```toml
+[[step]]
+name = "layers"
+run = "hgl-ai checks layers --root . context/core.md context/roles/reviewer.md"
+needs = ["tool:hgl-ai"]
+time = "2m"
+```
+
+The builder host needs `tool:hgl-ai` on its `PATH` (the installed `cli` front with the
+`checks` unit beside it in the host's command tree; the builder's built-in `HGL_AI_CHECKS`
+variable is set for its own built-in steps only, not for other repositories). Passing
+`--root .` checks the checkout directly without needing `tool:git`; omit `--root` only
+when `"tool:git"` is also listed in `needs`.
 
 ## Waits in tests
 
 `test-sleeps` (hgl-ai#3250, hgl-ai#1941): the test code of a unit or of the kit, in every
-tier, gains no sleep, polling loop or time-out. v2 counts `crates/` and keeps a baseline
+tier, gains no sleep, polling loop, time-out or interval timer. v2 counts `crates/` and keeps a baseline
 file; here the base of the change is the baseline, so there is no file to keep. The counts
 are of one target, so a test may move between its files; a new file or unit starts at
 none, also where its tests are copied from v2. A rise is a finding on each file that rose.
 
 A time-out that only guards a hang around an event wait may stay (`docs/roles.md`). A new
 one is marked for the reviewer, `// test-sleeps: exception: <why>` on its line or above
-it, and is not counted. Real time, real processes and timer loops are still held by
-review.
+it, and is not counted. The same mark leaves out any other counted line.
+
+A timer is a call of `interval` or `interval_at`, also by a renamed import; a method or a
+type's own function of that name is not one. A loop that checks `SystemTime::now()` is a
+polling loop, as with `Instant::now()` (hgl-ai#5350). Other reads of real time and real
+processes are still held by review.
 
 ## The native selection
 
 The builder and the lander take what to run from `checks change --json --base REV`: the
-exit and `result.areas` together (hgl-ai#2656). `areas` holds every area of the diff, a
-rename by both its paths and a deletion by its old one.
+exit and `areas`, a top-level field of the printed JSON, together (hgl-ai#2656). `areas`
+holds every area of the diff, a rename by both its paths and a deletion by its old one.
 
 | Exit | `areas` | Run |
 | --- | --- | --- |
@@ -69,16 +184,17 @@ rename by both its paths and a deletion by its old one.
 ## Batches
 
 A batch may cross areas where each member alone keeps `one-area` (`src/batch.rs`), and
-each member must keep it even where their sum does. Its commits prove it: from the tip to
-the base each one is a merge whose subject is `Batch: merge #PR at HEAD` or `Batch ID:
-merge #PR`, and holds what git's own merge of its parents holds. A member that git does
-not merge cleanly is refused and must be rebased: no batch lands with a resolved conflict.
-A change with one such merge that is not proved is refused, whatever it touches. A member
-is judged by its pull request's own diff and by what it changes once merged onto the base.
-What the base holds already is not the member's, also where its branch has several merge
-bases, as one stacked on a pull request that has landed since.
-An earlier member is its base only where its head holds that member's. The check does not
-ask the forge whether a merged head is that pull request's: the batch review does.
+each member must keep it and `unit-name` even where their sum does. Its commits prove
+it: from the tip to the base each one is a merge whose subject is `Batch: merge #PR at
+HEAD` or `Batch ID: merge #PR`, and holds what git's own merge of its parents holds. A
+member that git does not merge cleanly is refused and must be rebased: no batch lands
+with a resolved conflict. A change with one such merge that is not proved is refused,
+whatever it touches. A member is judged by its pull request's own diff and by what it
+changes once merged onto the base. What the base holds already is not the member's, also
+where its branch has several merge bases, as one stacked on a pull request that has
+landed since. An earlier member is its base only where its head holds that member's. The
+check does not ask the forge whether a merged head is that pull request's: the batch
+review does.
 
 Each rule has an `ok` example in its contract that it passes or refuses, as a whole
 fixture. `ci/v3-gate.sh` runs the four commands, and `tests/gate.rs` proves from the
@@ -92,16 +208,14 @@ of `crates/`.
 
 Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
 crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
-on real time and timer loops in tests (a later task of this unit). The platform
-and release list checks of page 5 come with the release unit; `layers` and the level rule
-of `contracts` (hgl-ai#2445) come as a later change.
+on other real time and real processes in tests (a later task of this unit).
 
 Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every
 example of the unit's contracts through the kit; `cargo test --features integration`
 adds the fixtures that start git and the gate script (`tests/git_*.rs`, `tests/gate.rs`).
 
 `tests.toml` runs each Cargo test target by its name from an extracted pack:
-`tests/hgl_ai_checks` (the library's cases), `tests/contracts`, the four `tests/git_*`
+`tests/hgl_ai_checks` (the library's cases), `tests/contracts`, the five `tests/git_*`
 fixtures and `tests/gate`, with `bin/hgl-ai-checks` beside `tests/`. The programs embed
 the contracts, `unit.toml`, the recipes (`build.rs`) and `ci/v3-gate.sh`, so a tester needs
 no checkout or compiler. `tests/contracts.rs` holds the steps to the manifest's targets.

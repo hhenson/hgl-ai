@@ -1,4 +1,5 @@
-//! The designer's read of a contract change (hgl-ai#2693), judged again here.
+//! The designer's read of a contract change (hgl-ai#2693), and of one that touches
+//! the owner's `read_paths` (hgl-ai#5145), judged again here.
 //! The coordinator's decision asks one designer for it, by a note. It holds by two
 //! statements of one bridge: that designer's done for that step at this head, which
 //! answers that note, and the clean end of the read-only turn that took the note in
@@ -6,7 +7,11 @@
 //! The final review has to be asked for after that. The rules are those of
 //! units/coordinator/src/dispatch/routing/contract_read.rs, which asks for it.
 use crate::{
-    evidence::Target, history::READ_RULE, journal::Asked, review_facts::Receipt, schema::accepts,
+    evidence::{Target, earlier},
+    history::READ_RULE,
+    journal::Asked,
+    review_facts::Receipt,
+    schema::accepts,
     tier::Seen,
 };
 use anyhow::{Context, Result, ensure};
@@ -61,9 +66,14 @@ fn bridge<'a>(m: &'a Message, kind: &str, v: u32) -> Option<&'a str> {
     (ok && hub::is_host(host)).then_some(host)
 }
 
+/// The host of a bridge that told of a turn, in either version.
+fn told(m: &Message) -> Option<&str> {
+    [2, 3].iter().find_map(|v| bridge(m, "evt.bridge.turn", *v))
+}
+
 /// A turn of this seat in this phase: the host that ran it.
 fn turn<'a>(m: &'a Message, phase: &str, seat: &Seat) -> Option<&'a str> {
-    let host = bridge(m, "evt.bridge.turn", 2)?;
+    let host = told(m)?;
     let of = serde_json::from_value::<Seat>(m.body["seat"].clone()).ok();
     (m.body["phase"] == phase && m.body["host"] == host && of.as_ref() == Some(seat))
         .then_some(host)
@@ -160,14 +170,17 @@ fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'
 }
 
 /// `originals` in the order of their places. `designer`: the only one that the
-/// rules of now name.
+/// rules of now name. `contract`: the change is one of the contracts, which only the
+/// texts tell.
 pub(crate) fn check(
     t: Target<'_>,
     originals: &[&Message],
     Present { after, began }: Present,
     designer: Option<&str>,
+    contract: bool,
     revoked: impl Fn(&str, u64) -> bool,
 ) -> Result<Read> {
+    let what = if contract { "contract" } else { "change" };
     // The newest: a later request of this visit replaces the earlier. One whose
     // note went out in an earlier visit can be put on record in this one, so its
     // trigger has to be proved of this one. `after` is too late for that: the lander
@@ -179,14 +192,16 @@ pub(crate) fn check(
     let requests = || present().filter_map(move |m| request(m, t));
     let asked = requests().rfind(|asked| asked.trigger >= began);
     let asked = asked.with_context(|| {
-        let mut why = "missing: the coordinator's request for the designer's read of the \
-                       contract at this head"
-            .to_owned();
+        let mut why = format!(
+            "missing: the coordinator's request for the designer's read of the {what} at this head"
+        );
         if let Some(old) = requests().next_back() {
             why += &format!(
                 ": the one at EVT {} answers EVT {}, and this visit is proved only from EVT {began}",
                 old.m.place.seq, old.trigger
             );
+        } else if let Some(old) = originals.iter().rev().find_map(|m| request(m, t)) {
+            why += &format!(": the one at EVT {} is {}", old.m.place.seq, earlier(after));
         }
         why
     })?;
@@ -207,21 +222,21 @@ pub(crate) fn check(
     let word = present()
         .filter_map(|m| word(m, t, &asked))
         .rfind(|word| word.objects || counts(word.m));
-    let word = word.context("missing: the designer's read of the contract at this head")?;
+    let word =
+        word.with_context(|| format!("missing: the designer's read of the {what} at this head"))?;
     let done = word.m.place.seq;
     ensure!(
         !word.objects,
-        "the designer does not pass this contract: EVT {done}"
+        "the designer does not pass this {what}: EVT {done}"
     );
     let wrote = |m: &&Message| {
         let of = serde_json::from_value::<Seat>(m.body["seat"].clone()).ok();
-        bridge(m, "evt.bridge.turn", 2).is_some()
-            && m.body["can_write"] == true
-            && of.as_ref() == Some(&word.seat)
+        told(m).is_some() && m.body["can_write"] == true && of.as_ref() == Some(&word.seat)
     };
     ensure!(
         !originals.iter().any(wrote),
-        "the designer wrote this contract change and cannot read it alone"
+        "the designer wrote this {} and cannot read it alone",
+        if contract { "contract change" } else { what }
     );
     let ended = counted.iter().find(|m| {
         m.place.seq > done
@@ -236,7 +251,7 @@ pub(crate) fn check(
         ended.place.seq
     );
     // A seat runs one turn at a time: what it says between the two is that turn's.
-    let began = counted.iter().any(|m| {
+    let read_only = counted.iter().any(|m| {
         m.place.seq < done
             && m.env.sender == word.m.env.sender
             && turn(m, "started", &word.seat).is_some()
@@ -245,7 +260,7 @@ pub(crate) fn check(
             && took(m, |note| asked.is_note(note))
     });
     ensure!(
-        began && ended.body["can_write"] == false,
+        read_only && ended.body["can_write"] == false,
         "missing: the designer's done in the read-only turn that took the read in"
     );
     Ok(Read {
@@ -256,13 +271,27 @@ pub(crate) fn check(
     })
 }
 
+/// The reviewer that a review request is for: one that binds names it in its binding.
+fn reviewer(m: &Message) -> Option<Seat> {
+    let b = &m.body;
+    let of = b.get("binding").unwrap_or(b);
+    serde_json::from_value(of["worker"].clone()).ok()
+}
+
 /// Whether the note of this review request went out after the EVT place `read`.
 /// A request's decision is on record before its note goes out. Of a request that
-/// is made again the note is first: it is as late as the one that it repeats.
+/// is made again the note is first: it is as late as the one that it repeats. The
+/// operator's names that one. The controller's (`asked`) names the escalation that
+/// it answers, which is no fact here. It repeats the request that stood, and that
+/// is the last one of its reviewer.
 fn asked_after(originals: &[&Message], t: Target<'_>, step: &str, read: u64) -> bool {
     let of = |id: &str, before: u64| {
         let mut all = originals.iter().filter(|m| m.place.seq < before);
         all.find(|m| m.env.id == id && decided(m, t, "review"))
+    };
+    let last = |seat: Seat, before: u64| {
+        let mut all = originals.iter().filter(|m| m.place.seq < before);
+        all.rfind(|m| decided(m, t, "review") && reviewer(m).as_ref() == Some(&seat))
     };
     let mut found = of(step, u64::MAX);
     while let Some(m) = found {
@@ -273,8 +302,13 @@ fn asked_after(originals: &[&Message], t: Target<'_>, step: &str, read: u64) -> 
             return true;
         }
         // Each step is to an earlier place, so this ends.
-        let repeated = m.body["supersedes"].as_str();
-        found = repeated.and_then(|id| of(id, m.place.seq));
+        found = match m.body.get("asked") {
+            Some(_) => reviewer(m).and_then(|seat| last(seat, m.place.seq)),
+            None => {
+                let repeated = m.body["supersedes"].as_str();
+                repeated.and_then(|id| of(id, m.place.seq))
+            }
+        };
     }
     false
 }
@@ -371,8 +405,8 @@ mod tests {
         event(seq, "evt.coordinator.decision", 2, env, body)
     }
 
-    /// A request for a review. `again`: the one that it repeats, and then its
-    /// note was sent first.
+    /// A request for a review. `again`: the one that it repeats by the operator's
+    /// word, and then its note was sent first.
     fn review(seq: u64, step: &str, again: Option<&str>, head: &str) -> Message {
         let about = json!({"repo":"demo","issue":12,"pr":34,"head":head});
         let env = json!({"id":step,"sender":"coordinator","about":about});
@@ -380,10 +414,9 @@ mod tests {
             "reason":"the last stage","candidates":[],"state":"applied"});
         if let Some(old) = again {
             body["trigger"] = json!(0);
-            body["rule"] = json!("asked");
+            body["rule"] = json!("override");
             body["supersedes"] = json!(old);
-            body["asked"] = json!({"request":"again-1",
-                "seat":{"kind":"control","name":"controller"}});
+            body["override"] = json!({"request":"again-1"});
             body["worker"] = reviewer();
             body["note"] = json!({"stream":"NOTE","seq":20,"id":format!("note-{step}"),
                 "time":"20261219T145900Z"});
@@ -392,6 +425,18 @@ mod tests {
                 "account":"review-a","model":"gemini-4-neon"});
         }
         event(seq, "evt.coordinator.decision", 2, env, body)
+    }
+
+    /// The same by the controller's word. It names the escalation that it answers,
+    /// and no fact tells of that one.
+    fn review_by_controller(seq: u64, step: &str, head: &str) -> Message {
+        let mut m = review(seq, step, Some("halted-12-demo-12"), head);
+        let body = m.body.as_object_mut().unwrap();
+        body.remove("override");
+        body.insert("rule".into(), json!("asked"));
+        let seat = json!({"kind":"control","name":"controller"});
+        body.insert("asked".into(), json!({"request":"again-1","seat":seat}));
+        m
     }
 
     /// The done, the end of its turn, the start of the final review and its
@@ -433,7 +478,8 @@ mod tests {
         let (head, main) = ("a".repeat(40), "b".repeat(40));
         let originals = sorted(events);
         let present = Present { after, began: 0 };
-        check(target(&head, &main), &originals, present, designer, revoked)
+        let t = target(&head, &main);
+        check(t, &originals, present, designer, true, revoked)
     }
 
     /// Whether the receipt at EVT 14 can be the final review.
@@ -477,6 +523,41 @@ mod tests {
         };
         assert_eq!(read, expected);
         assert!(is_late(&read_events));
+    }
+
+    #[test]
+    fn a_turn_of_v3_is_read_as_one_of_v2() {
+        let head = "a".repeat(40);
+        let as_v = |events: &[Message], v: u32| {
+            let mut events = events.to_vec();
+            for m in &mut events {
+                if m.env.kind == "evt.bridge.turn" {
+                    m.env.v = v;
+                }
+            }
+            events
+        };
+        let events = read(&head);
+        let v3 = as_v(&events, 3);
+        assert_eq!(judged(&v3, 5).unwrap(), judged(&events, 5).unwrap());
+        assert!(is_late(&v3));
+        assert!(judged(&as_v(&events, 4), 5).is_err());
+
+        // A refused end is no clean one, as any other failed end.
+        let why = |kind: &str| {
+            let mut events = v3.clone();
+            events[1].body["phase"] = json!("failed");
+            events[1].body["outcome"] = json!("failed");
+            events[1].body["ending"] = json!({"kind":kind,"why":"flagged"});
+            judged(&events, 5).unwrap_err().to_string()
+        };
+        assert_eq!(why("refused"), why("crashed"));
+
+        // The designer's turn that could write undoes the read.
+        let mut wrote = v3.clone();
+        wrote[5].body["can_write"] = json!(true);
+        let why = judged(&wrote, 5).unwrap_err().to_string();
+        assert!(why.contains("wrote this contract change"), "{why}");
     }
 
     #[test]
@@ -530,17 +611,43 @@ mod tests {
     #[test]
     fn a_review_asked_for_again_is_as_late_as_the_first_request() {
         let head = "a".repeat(40);
-        for (first, late) in [(Some(12), true), (Some(9), false), (None, false)] {
-            let mut events = read(&head);
-            events[2].place.seq = 14;
-            events[2].body["notes"][0]["id"] = json!("note-review-2");
-            events[3].place.seq = 15;
-            events.push(review(13, "review-2", Some("review-1"), &head));
-            match first {
-                Some(seq) => events[6].place.seq = seq,
-                None => _ = events.remove(6),
+        for again in [
+            review(13, "review-2", Some("review-1"), &head),
+            review_by_controller(13, "review-2", &head),
+        ] {
+            for (first, late) in [(Some(12), true), (Some(9), false), (None, false)] {
+                let mut events = read(&head);
+                events[2].place.seq = 14;
+                events[2].body["notes"][0]["id"] = json!("note-review-2");
+                events[3].place.seq = 15;
+                events.push(again.clone());
+                match first {
+                    Some(seq) => events[6].place.seq = seq,
+                    None => _ = events.remove(6),
+                }
+                let by = &again.body["rule"];
+                assert_eq!(is_late_at(&events, 15), late, "{by} {first:?}");
             }
-            assert_eq!(is_late_at(&events, 15), late, "{first:?}");
+        }
+    }
+
+    /// The operator repeats the request that the controller repeated. A request to
+    /// another reviewer in between is none of theirs.
+    #[test]
+    fn a_review_asked_for_again_and_again_is_as_late_as_the_first_request() {
+        let head = "a".repeat(40);
+        for (first, late) in [(12, true), (9, false)] {
+            let mut events = read(&head);
+            events[2].place.seq = 16;
+            events[2].body["notes"][0]["id"] = json!("note-review-3");
+            events[3].place.seq = 17;
+            events[6].place.seq = first;
+            let mut other = review(13, "review-other", None, &head);
+            other.body["binding"]["worker"]["role"] = json!("review-final");
+            events.push(other);
+            events.push(review_by_controller(14, "review-2", &head));
+            events.push(review(15, "review-3", Some("review-2"), &head));
+            assert_eq!(is_late_at(&events, 17), late, "{first}");
         }
     }
 
@@ -608,6 +715,8 @@ mod tests {
         // From before the branch's present visit.
         let e = judged(&whole(), 10).unwrap_err().to_string();
         assert!(e.contains(missing), "{e}");
+        let older = "the one at EVT 7 is from before the branch's present visit";
+        assert!(e.contains(older), "{e}");
         // The designer's last word counts.
         let mut objects = whole();
         objects.push(said(15, "evt.roles.blocked", 1, &head));
@@ -615,6 +724,47 @@ mod tests {
         assert!(e.contains("does not pass this contract"), "{e}");
         objects[7].place.seq = 9;
         judged(&objects, 5).unwrap();
+    }
+
+    /// Of a change that `read_paths` names, the same is asked in other words.
+    #[test]
+    fn the_texts_name_a_contract_only_where_there_is_one() {
+        let (head, main) = ("a".repeat(40), "b".repeat(40));
+        let without = |seq: u64| {
+            let mut events = read(&head);
+            events.retain(|m| m.place.seq != seq);
+            events
+        };
+        let mut objects = read(&head);
+        objects.push(said(15, "evt.roles.blocked", 1, &head));
+        let mut wrote = read(&head);
+        wrote[1].body["can_write"] = json!(true);
+        for (events, contract, change) in [
+            (
+                without(7),
+                "read of the contract at",
+                "read of the change at",
+            ),
+            (
+                without(10),
+                "read of the contract at",
+                "read of the change at",
+            ),
+            (objects, "pass this contract:", "pass this change:"),
+            (
+                wrote,
+                "wrote this contract change and",
+                "wrote this change and",
+            ),
+        ] {
+            for (of, why) in [(true, contract), (false, change)] {
+                let present = Present { after: 5, began: 0 };
+                let (t, originals) = (target(&head, &main), sorted(&events));
+                let e = check(t, &originals, present, Some("designer"), of, |_, _| false);
+                let e = e.unwrap_err().to_string();
+                assert!(e.contains(why), "{why}: {e}");
+            }
+        }
     }
 
     /// The done has to answer the note, in the turn that took the note in.
@@ -687,7 +837,7 @@ mod tests {
             events[4].body["trigger"] = json!(trigger);
             let present = Present { after: 6, began: 6 };
             let (t, originals) = (target(&head, &main), sorted(&events));
-            match check(t, &originals, present, Some("designer"), |_, _| false) {
+            match check(t, &originals, present, Some("designer"), true, |_, _| false) {
                 Ok(_) => assert!(holds, "{trigger}"),
                 Err(e) => {
                     let e = e.to_string();

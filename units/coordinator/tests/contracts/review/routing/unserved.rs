@@ -15,7 +15,7 @@ async fn coding() -> (Player, UnitToml, Ctx) {
 }
 
 /// The worker's Ready, stored on the hub and folded.
-async fn sent(p: &Player, ctx: &Ctx, id: &str) -> Message {
+pub(super) async fn sent(p: &Player, ctx: &Ctx, id: &str) -> Message {
     let mut m = ready(0, HEAD, None);
     m.env.id = id.into();
     inject(p, &mut m);
@@ -24,7 +24,7 @@ async fn sent(p: &Player, ctx: &Ctx, id: &str) -> Message {
 }
 
 /// The adaptor's refusal of it.
-fn refused(p: &Player, ready: &Message, to: &str) -> Message {
+pub(super) fn refused(p: &Player, ready: &Message, to: &str) -> Message {
     let name = match to {
         "worker" => "outside-to-the-worker",
         _ => "unbound-to-the-operator",
@@ -122,12 +122,8 @@ async fn the_controller_gets_what_no_worker_can_put_right() {
         }
         let ready = sent(&p, &ctx, "ready-1").await;
         let m = refused(&p, &ready, to);
-        // The live service has no note for the controller yet.
-        play(&ctx, &m).await;
-        play(&ctx, &m).await;
-        assert!(all(&p, "note.escalate").is_empty());
         for _ in 0..2 {
-            assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
+            play(&ctx, &m).await;
         }
         let (said, notes) = (handed(&p), all(&p, "note.escalate"));
         assert_eq!((said.len(), notes.len()), (1, 1), "{to}");
@@ -141,13 +137,20 @@ async fn the_controller_gets_what_no_worker_can_put_right() {
         assert!(reason.contains(line), "{reason}");
         assert_eq!(reason.contains("no worker is bound"), cleared, "{reason}");
         assert!(text(&notes[0]).contains(line));
+        assert_eq!(notes[0].env.id, format!("note-{}", said[0].env.id));
         let step = &notes[0].env.about.as_ref().unwrap().step;
         assert_eq!(step.as_ref(), Some(&said[0].env.id));
+        assert_eq!(notes[0].env.to.as_deref(), Some("controller"));
+        let calls = p.hub.sent_calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(_, id)| id == &notes[0].env.id)
+                .count(),
+            1
+        );
         assert!(all(&p, "note.sendback").is_empty());
-        // The live service sends no `note.escalate`, so unit.toml has none.
-        let mut found = p.check_published(&unit);
-        found.retain(|f| !f.contains("publishes note.escalate.v1, which unit.toml"));
-        assert_eq!(found, Vec::<String>::new());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 }
 
@@ -257,26 +260,260 @@ async fn a_restart_at_any_write_hands_it_back_once_or_not_at_all() {
     }
 }
 
-/// A lost answer to the controller's note, then a second try.
+/// A lost answer to the controller's note, then a second try; and a pending
+/// refusal across an upgrade when it stands, is overtaken, or the task ends.
 #[tokio::test]
 async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
-    let (p, _, ctx) = coding().await;
+    let (mut p, unit, ctx) = coding().await;
     let ready = sent(&p, &ctx, "ready-1").await;
     let m = refused(&p, &ready, "operator");
     let lost = played(true).handle(&ctx, &m).await;
     assert!(matches!(lost, Handled::Stuck(_)), "{lost:?}");
-    assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
-    assert_eq!((handed(&p).len(), all(&p, "note.escalate").len()), (1, 1));
+    play(&ctx, &m).await;
+    play(&ctx, &m).await;
+    let notes = all(&p, "note.escalate");
+    assert_eq!((handed(&p).len(), notes.len()), (1, 1));
+    let calls = p.hub.sent_calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(_, id)| id == &notes[0].env.id)
+            .count(),
+        1
+    );
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 
-    // The live service keeps the note back until a newer Ready.
-    let next = sent(&p, &ctx, "ready-2").await;
-    play(&ctx, &refused(&p, &next, "operator")).await;
-    assert_eq!(handed(&p).len(), 2);
-    let mut third = super::ready(0, NEXT, None);
-    third.env.id = "ready-3".into();
-    inject(&p, &mut third);
-    assert_eq!(played(false).handle(&ctx, &third).await, Handled::Done);
-    assert_eq!(all(&p, "note.escalate").len(), 1);
+    for case in [
+        "stands",
+        "same-turn-ended",
+        "withdrawn-reservation",
+        "fast-bridge-clock",
+        "ready",
+        "started-before",
+        "started-before-and-ended",
+        "started-after",
+        "ended-before",
+        "ended-after",
+    ] {
+        let (mut p, unit, ctx) = coding().await;
+        if case == "fast-bridge-clock" {
+            // An earlier turn whose bridge clock is ahead of the forge's still
+            // precedes the refusal in EVT order.
+            let mut early = event("bridge/evt.bridge.turn.v2.examples/ok/started", 0);
+            early.env.id = "started-early-1".into();
+            early.env.about.as_mut().unwrap().issue = Some(12);
+            early.body["id"] = json!("20991225T120000Z-host-a-early");
+            early.body["started_at"] = json!("20991225T120000Z");
+            early.body["seat"] = writer(3).body["seat"].clone();
+            early.body["task"] = json!({"repo":"demo","issue":12});
+            early.body["family"] = json!("gpt");
+            early.body["model"] = json!("model-a");
+            early.body["start_head"] = json!(HEAD);
+            inject(&p, &mut early);
+            assert_eq!(pre_upgrade().handle(&ctx, &early).await, Handled::Done);
+            revise(&p, "bridge.host-a", IMPL, |d| {
+                d["turns"] = json!([{"body": {
+                    "id": "20991225T120000Z-host-a-early",
+                    "started_at": "20991225T120000Z"
+                }}]);
+            })
+            .await;
+        }
+        let ready = sent(&p, &ctx, "ready-1").await;
+        let m = refused(&p, &ready, "operator");
+        assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(handed(&p).len(), 1, "{case}");
+        assert!(all(&p, "note.escalate").is_empty(), "{case}");
+        let saved_unserved = ctx
+            .hub
+            .doc_get("doc.coordinator.pool")
+            .await
+            .unwrap()
+            .unwrap()
+            .value["row"]["unserved"]
+            .clone();
+        assert_eq!(saved_unserved.as_array().unwrap().len(), 1, "{case}");
+        let mut closed = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
+        closed.env.about.as_mut().unwrap().repo = Some("demo".into());
+        closed.body["number"] = json!(12);
+        let mut started = event("bridge/evt.bridge.turn.v2.examples/ok/started", 0);
+        started.env.id = "started-1".into();
+        started.env.about.as_mut().unwrap().issue = Some(12);
+        started.body["id"] = json!("20261220T100000Z-host-a-started-1");
+        started.body["seat"] = writer(3).body["seat"].clone();
+        started.body["task"] = json!({"repo":"demo","issue":12});
+        started.body["family"] = json!("gpt");
+        started.body["model"] = json!("model-a");
+        started.body["start_head"] = json!(HEAD);
+        match case {
+            "stands" | "same-turn-ended" | "withdrawn-reservation" | "fast-bridge-clock" => {
+                if case == "same-turn-ended" {
+                    // The turn that sent Ready ended after the refusal; no new turn started.
+                    let mut ended = writer(0);
+                    ended.env.id = "ended-prior-1".into();
+                    ended.body["id"] = json!("20261220T090000Z-prior");
+                    inject(&p, &mut ended);
+                    assert_eq!(pre_upgrade().handle(&ctx, &ended).await, Handled::Done);
+                }
+                if case == "withdrawn-reservation" {
+                    // A provisional turn reservation in doc.bridge.seat that has
+                    // not started (and is later withdrawn on conflict) must not
+                    // drop the standing escalation.
+                    revise(&p, "bridge.host-a", IMPL, |d| {
+                        d["turn"] = json!({
+                            "id": "20991225T120000Z-host-a-provisional",
+                            "started_at": "20991225T120000Z",
+                            "notes": ["n"],
+                            "end_id": "e",
+                            "binding": 1
+                        });
+                    })
+                    .await;
+                }
+                // First visit after upgrade sends once; second restart sends none.
+                play(&ctx, &m).await;
+                if case == "withdrawn-reservation" {
+                    revise(&p, "bridge.host-a", IMPL, |d| {
+                        d.as_object_mut().unwrap().remove("turn");
+                    })
+                    .await;
+                }
+                play(&ctx, &m).await;
+                let notes = all(&p, "note.escalate");
+                assert_eq!((handed(&p).len(), notes.len()), (1, 1), "{case}");
+                assert_eq!(notes[0].env.id, format!("note-{}", handed(&p)[0].env.id));
+                let calls = p.hub.sent_calls();
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|(_, id)| id == &notes[0].env.id)
+                        .count(),
+                    1
+                );
+            }
+            "ready" => {
+                let mut third = super::ready(0, NEXT, None);
+                third.env.id = "ready-3".into();
+                inject(&p, &mut third);
+                play(&ctx, &third).await;
+                play(&ctx, &m).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+            "started-before" | "started-before-and-ended" => {
+                inject(&p, &mut started);
+                assert_eq!(pre_upgrade().handle(&ctx, &started).await, Handled::Done);
+                if case == "started-before-and-ended" {
+                    let mut ended = writer(0);
+                    ended.env.id = "ended-1".into();
+                    ended.body["id"] = started.body["id"].clone();
+                    inject(&p, &mut ended);
+                    assert_eq!(pre_upgrade().handle(&ctx, &ended).await, Handled::Done);
+                }
+                // Simulate the persisted pre-#3677 row where the old service did
+                // not drop `unserved` or record `started_at` on the folded start.
+                revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+                    d["row"]["unserved"] = saved_unserved.clone();
+                    if let Some(one_more) = d["row"]["one_more"].as_object_mut() {
+                        one_more.remove("started_at");
+                    }
+                })
+                .await;
+                play(&ctx, &m).await;
+                assert!(all(&p, "note.escalate").is_empty(), "{case}");
+                let left = ctx
+                    .hub
+                    .doc_get("doc.coordinator.pool")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .value["row"]["unserved"]
+                    .clone();
+                assert!(
+                    left.as_array().is_none_or(Vec::is_empty),
+                    "{case}: {left:?}"
+                );
+            }
+            "started-after" => {
+                inject(&p, &mut started);
+                play(&ctx, &started).await;
+                play(&ctx, &m).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+            "ended-before" => {
+                inject(&p, &mut closed);
+                assert_eq!(pre_upgrade().handle(&ctx, &closed).await, Handled::Done);
+                play(&ctx, &m).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+            _ => {
+                inject(&p, &mut closed);
+                play(&ctx, &closed).await;
+                play(&ctx, &m).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+        }
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+
+    // Pending under one controller, then rules change before delivery.
+    for change in ["removed", "two", "renamed"] {
+        let (mut p, unit, ctx) = coding().await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        let m = refused(&p, &ready, "operator");
+        assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(handed(&p).len(), 1, "{change}");
+        assert!(all(&p, "note.escalate").is_empty(), "{change}");
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let list = r["seat"].as_array_mut().unwrap();
+            let seat = |name: &str| {
+                json!({
+                    "name": name,
+                    "role": "controller",
+                    "account": "claude-a",
+                    "model": "claude-opus-5-5"
+                })
+            };
+            match change {
+                "removed" => list.retain(|s| s["role"] != "controller"),
+                "two" => list.push(seat("controller-2")),
+                _ => {
+                    list.retain(|s| s["role"] != "controller");
+                    list.push(seat("controller-2"));
+                }
+            }
+        })
+        .await;
+        play(&ctx, &m).await;
+        play(&ctx, &m).await;
+        assert_eq!(handed(&p).len(), 1, "{change}");
+        assert!(all(&p, "note.escalate").is_empty(), "{change}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+
+    for seats in [0usize, 2] {
+        let (mut p, unit, ctx) = coding().await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let list = r["seat"].as_array_mut().unwrap();
+            list.retain(|s| s["role"] != "controller");
+            for n in 0..seats {
+                list.push(json!({
+                    "name": format!("controller-{n}"),
+                    "role": "controller",
+                    "account": "claude-a",
+                    "model": "claude-opus-5-5"
+                }));
+            }
+        })
+        .await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        play(&ctx, &refused(&p, &ready, "operator")).await;
+        let said = handed(&p);
+        assert_eq!(said.len(), 1, "seats {seats}");
+        assert_eq!(said[0].body["to"], Value::Null, "seats {seats}");
+        assert_eq!(said[0].body["state"], "not-acted", "seats {seats}");
+        assert!(all(&p, "note.escalate").is_empty(), "seats {seats}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
 }
 
 #[tokio::test]

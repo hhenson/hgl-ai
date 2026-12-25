@@ -178,7 +178,7 @@
           "kind"
         ]
       },
-      "description": "Outstanding asks across turns and bindings. Before sending, journal the id, kind, turn, typed work ref and requested scope. Durably retain the original recipient and expected terminal reply privately by ask id through acceptance, retry and restart, even after dropping the submission draft. Derive the plan from the original request as in note.test.v1. Definitive refusal removes the wait. Uncertain submission, not-run and a successful build pending tests retain it. Work whose every attempt ended without a result (status not-run or stopped) also ends for a worker by a note.assign, sent before that end or after it (hgl-ai#4213): the assign starts the turn and its row goes at the note's admission, with no match. A debug or tests ask that no report answered within the bridge's limit ends by the bridge's own note.report.v2 (hgl-ai#4217). Verify the match before the note claim under the current binding (turn.matched). A move of the answer still takes its wait (override.bridge). Closure and explicit end-wait supply no proof. Recover missing legacy evidence from the saved request or the owning service's immutable asked.request verified against the original journal id, seat, task and work ref. Preserve omitted selectors. Normalize the handoff before admission as in handoff.v1. If proof is unavailable, keep the wait pending until explicitly ended by id and reissue under a fresh envelope id. Never infer scope from a reply."
+      "description": "Outstanding asks across turns and bindings. Before sending, journal the id, kind, turn, typed work ref and requested scope. Durably retain the original recipient and expected terminal reply privately by ask id through acceptance, retry and restart, even after dropping the submission draft. Derive the plan from the original request as in note.test.v1. Definitive refusal removes the wait. Uncertain submission, not-run and a successful build pending tests retain it. Work whose every attempt ended without a result (status not-run or stopped) also ends for a worker by a note.assign, sent before that end or after it (hgl-ai#4213): the assign starts the turn and its row goes at the note's admission, with no match. A debug or tests ask that no report answered within the bridge's limit ends by the bridge's own note.report.v2 (hgl-ai#4217). Verify the match before the note claim under the current binding (turn.matched). A move of the answer still takes its wait (override.bridge). Closure and explicit end-wait supply no proof. Recover missing legacy evidence from the saved request or the owning service's immutable asked.request verified against the original journal id, seat, task and work ref. Preserve omitted selectors. Normalize the handoff before admission as in handoff.v1. If proof is unavailable, keep the wait pending until explicitly ended by id and reissue under a fresh envelope id. Never infer scope from a reply. A wait that `req.bridge.run` `wait` ends goes in one write with a receipt: the request as asked and its reply, in a field of the bridge's own. A seat of any kind keeps the newest receipts, up to the number that a setting of the bridge gives (32 by default; hgl-ai#2539)."
     },
     "bindings": {
       "type": "array",
@@ -260,7 +260,7 @@
           },
           "void": {
             "type": "boolean",
-            "description": "Written over before it was proven: its bridge stopped its handover and had its adaptor forget what it imported."
+            "description": "Written over before it was proven: its bridge stopped its handover and had its adaptor forget what it imported. Also true on the one binding with only `number`, `host` and `void` that a rewrite (`renewed`) wrote for used numbers that `voided` has no room for: it was never bound."
           },
           "released": {
             "type": "boolean",
@@ -292,6 +292,11 @@
             },
             "description": "A task carried from v2: the families that v2 recorded for that head (req.bridge.bind `wrote`)."
           },
+          "life": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Added (hgl-ai#4465): the life of the task that this binding is of, from req.bridge.bind `life`, written with the binding and never changed: the place in EVT of the event that opened the task's issue again. Absent: the first life, as on every older binding. A turn under this binding is given it (cmd.roles.turn `life`), so that tree makes the task's place again. None for a topic's binding, which no bind writes."
+          },
           "layers": {
             "type": "object",
             "properties": {
@@ -309,6 +314,46 @@
               }
             },
             "description": "The versions (commits) of the three base layers that this binding's session has, as its last turn's result named them (cmd.roles.turn `layers`); the bundle of a handover names the same."
+          },
+          "ways": {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The revision of doc.rules that they are from."
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "description": "The row of `ways` in doc.rules.",
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$"
+                    },
+                    "text": {
+                      "description": "The way of working, as the session was given it.",
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200,
+                      "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "text"
+                  ]
+                },
+                "description": "Empty: the session was told that the last one was taken back."
+              }
+            },
+            "required": [
+              "revision",
+              "lines"
+            ],
+            "description": "Added (hgl-ai#5065): the owner's ways of working that this binding's session was given last, whole (cmd.roles.turn `ways`). The next turn's `ways.since` is formed from them. Absent: it was given none."
           }
         },
         "required": [
@@ -325,7 +370,7 @@
         "type": "integer",
         "minimum": 1
       },
-      "description": "Added (card): numbers that a bind made void though they were never written (req.bridge.bind `void`); none is written later."
+      "description": "Added (card): numbers that a bind made void though they were never written (req.bridge.bind `void`); none is written later. After a rewrite (`renewed`) it need not have each unused number below the highest: the next number is above all of `bindings` and `voided`."
     },
     "turns": {
       "type": "array",
@@ -416,9 +461,9 @@
           "model_ran",
           "published"
         ],
-        "description": "A turn that is over: its end, whole, as decided. The order is one: the outcome is written here first, decided and not yet published; the end is published second, under `id`; `published` is written third, and the turn is over by that mark. A bridge that starts, or that takes a bind, publishes an end that is decided and not marked; no bridge starts a worker's next turn before the end before it is marked. Never changed once published."
+        "description": "A turn that is over: its end, whole, as decided. The order is one: the outcome is written here first, decided and not yet published; the end is published second, under `id`; `published` is written third, and the turn is over by that mark. A bridge that starts, or that takes a bind, publishes an end that is decided and not marked; no bridge starts the next turn of a worker, or of a control seat in this document, before the end before it is marked. Never changed once published; a control seat's is removed later, as `turns` says."
       },
-      "description": "Added (#2445): every end of the seat's turns, in the order decided: each end's body whole (evt.bridge.turn), decided here, then published, then marked published. A control seat keeps here the ends of its turns that open no topic."
+      "description": "Added (#2445): the ends of the seat's turns, in the order decided: each end's body whole (evt.bridge.turn), decided here, then published, then marked published. A worker's and a topic's document keeps every end: the lander reads the task's history here. A control seat has here the ends of its turns that open no topic, and keeps only the newest one and any that is not marked published (hgl-ai#2539): the write that adds an end removes each end that is marked. An end that is not marked is never removed. A removed end is on the hub under its id for as long as the hub keeps events, and nothing reads it here. A document that still has more marked ends is valid, and loses them at the next end."
     },
     "handoff": {
       "type": "object",
@@ -446,6 +491,26 @@
       },
       "description": "Added (card): a control seat's open topics, each a seat-parts.v1 of kind topic; roles gives the list to a new session after the base."
     },
+    "gathered": {
+      "type": "object",
+      "properties": {
+        "tick": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The tick: the id of its evt.scheduler.tick (`env.id`)."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]{1,9})?Z$",
+          "description": "When the hub took the tick, by the hub's time: RFC 3339 in UTC, with the whole fraction of the second that the hub has. Not the envelope's `time`."
+        }
+      },
+      "required": [
+        "tick",
+        "at"
+      ],
+      "description": "Added (hgl-ai#2451): the newest tick of the schedule `distil` that the seat's bridge has seen. A control seat's only (reader check). The bridge writes it before it acknowledges the tick, and an older tick never replaces a newer one. A note.distil is due when `at` is later than the time at which the hub took the note, both with their fraction and compared as instants, not as text. So of two notes in the second of a tick at 02:00:00.900, the one of 02:00:00.100 is due and the one of 02:00:00.950 waits for the next tick. So what is due rests on no bridge's memory. Absent: no tick was seen yet."
+    },
     "ended": {
       "type": "object",
       "properties": {
@@ -465,6 +530,42 @@
         "ended_at"
       ],
       "description": "v2 EndedRecord: the landed or closed note that ended the task here. Left out: v2 `StoredEnd.stream` (crates/bus/src/leases.rs), the HGL_NOTES generation that v2's lease store keeps beside the record, fixed before its first write; the bridge's own."
+    },
+    "renewed": {
+      "type": "array",
+      "description": "Added (hgl-ai#4387): each rewrite of this document by `override.bridge` `seat-renew`, the oldest first. Absent: never rewritten. What was lost is in the rewrite's raw copy, the override record's `before`.",
+      "items": {
+        "type": "object",
+        "required": [
+          "turns_whole"
+        ],
+        "description": "One rewrite. The bridge writes all four fields.",
+        "properties": {
+          "request": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The override request's id, under which the raw copy and the record are."
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The document's revision before the rewrite."
+          },
+          "turns_whole": {
+            "type": "boolean",
+            "description": "True only if every row of `turns` was kept, and `turn` was kept or got its end from its published `started` event. False also where an earlier `renewed` could not be read, since what that one lost is not known. A reader that needs the history of turns, as the lander after a loss in EVT, reads every row of `renewed` and takes anything but `true` in one as a document that it cannot read. In a control seat's document it speaks of the rows that were there, which are not the seat's history (`turns`)."
+          },
+          "lost": {
+            "type": "array",
+            "description": "The parts that were dropped, each once.",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,63}(\\[[0-9]{1,9}\\])?$",
+              "description": "A part: a top-level field by its name, or one row by its field and its place in the raw document, from 0, as in `turns[2]`. Open list: `turn`, `bindings`, `voided`, `turns`, `asks`, `topics`, `gathered`, `handoff`, `ended`, `cleared`, `closing`, `events`, `serving`, `renewed`; a reader takes any other as \"other\"."
+            }
+          }
+        }
+      }
     },
     "cleared": {
       "type": "boolean",

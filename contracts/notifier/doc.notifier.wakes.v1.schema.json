@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.notifier.wakes: key `wakes` of the bucket doc_notifier, one document: how often each row of the rules' `wakes` (doc.rules.v2) woke the deputy or would have, by day (hgl-ai#3983, hgl-ai#4902). New: v2 has no such record. The notifier writes it when it takes an event that a row matches, so it is absent until the first, and a day or a row with no entry has no count. Days older than the notifier's setting `keep_days` (default 30) go when the next such event is taken. The notifier keeps the document to 1 MiB. Where it would have more, the rows of a day with one event and stage are counted together, the oldest day first, and then the oldest days are dropped: a day that is missing is not a day without wakes. The document also holds `open` and `seen`, which are the notifier's own: no part of this contract, and no reader uses them.",
+  "type": "object",
+  "properties": {
+    "days": {
+      "type": "object",
+      "description": "By day, `YYYYMMDD` in UTC: the day of a wake's first event, also for the events that joined it on the next.",
+      "additionalProperties": {
+        "type": "array",
+        "description": "The day's rows, in no order that says anything. One event, `when` and stage is there once.",
+        "items": {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "pattern": "^evt\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_.-]*$",
+              "description": "The event's kind, as in the row of doc.rules.v2."
+            },
+            "when": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "description": "The row's `when`, as in doc.rules.v2; absent where the row has none. Two values are the notifier's own and no field of an event. `{\"(rows)\": [\"others\"]}`: several rows of this event and stage counted together. A reader shows its figures as sums; a row of the same event and stage beside it, or missing, then has at least the figures it shows. `{\"(row)\": [\"sha256:<hex>\"]}`: one row of more than 1024 bytes as JSON, kept as its event and the digest of that JSON."
+            },
+            "stage": {
+              "enum": [
+                "count",
+                "beside",
+                "instead"
+              ],
+              "description": "The row's stage when it counted, as in doc.rules.v2. A row whose stage changed is counted as another row."
+            },
+            "wakes": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The wakes. One is the events of the row and one subject from the first of them until the rules' `gather_minutes` after it; the next one after that begins another. More than 1440 minutes (a day) count as 1440. That time can end early: where the document would pass its 1 MiB, the notifier first drops gatherings that are still open, and a later event of such a subject counts as a new wake, also within `gather_minutes` of the first."
+            },
+            "events": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The events that these wakes gathered."
+            },
+            "notes": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The `note.wake` notes sent for them. Stage `count` sends none; past the row's `per_day` the wakes go on and the notes do not."
+            }
+          },
+          "required": [
+            "event",
+            "stage",
+            "wakes",
+            "events",
+            "notes"
+          ]
+        }
+      }
+    }
+  },
+  "required": [
+    "days"
+  ]
+}

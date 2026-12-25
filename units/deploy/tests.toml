@@ -10,8 +10,20 @@ time = "10m"
 # `tests/helper` and `tests/deploy_deadline` are left out: they need rootless Podman,
 # which cannot start in the profile that the tester gives each step (hgl-ai#3921). They
 # run from a checkout, by `sh ci/v3-gate.sh --integration deploy`.
+#
+# On Linux `ready::` makes a service manager's socket below TMPDIR, so the step needs
+# `sockets`, which cap refuses on macOS (hgl-ai#4410): one step for each.
 [[step]]
 name = "integration"
 run = "cd units/deploy && tests/roll && tests/command_health"
+platforms = ["linux"]
+sockets = true
+needs = ["step:unit", "tool:nats-server"]
+time = "20m"
+
+[[step]]
+name = "integration-macos"
+run = "cd units/deploy && tests/roll && tests/command_health"
+platforms = ["macos"]
 needs = ["step:unit", "tool:nats-server"]
 time = "20m"

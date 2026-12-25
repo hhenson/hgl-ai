@@ -438,20 +438,88 @@ fn a_run_starts_agents_on_this_host_alone() {
     }
 }
 
+/// hgl-ai#5118: roles gives the project's layer, so the CLI loads no project
+/// instructions (`AGENTS.md` or `CLAUDE.md`) by itself.
+#[test]
+fn a_run_loads_no_project_instructions() {
+    let given = given_settings();
+    assert_eq!(
+        given["pluginConfigs"]["cc-plugin-agents-md@builtin"]["options"]["instructionFiles"],
+        "managed-only"
+    );
+}
+
 /// hgl-ai#3686: the start event counts, not the arguments. The stand-in never ends by
 /// itself here, so the adaptor has stopped it.
 #[test]
 fn a_run_that_starts_with_a_denied_tool_is_stopped() {
     let h = Host::new();
     h.signed_in("claude-a");
-    let out = h.run("claude-a", 1, OPUS, None, "denied, and hang");
+    // `unmarked`: found by its process group, as one whose environment cannot be read.
+    // `quick`: it ends by itself, before or after it is stopped.
+    for (n, how) in [(1, "hang"), (2, "unmarked"), (3, "quick")] {
+        let out = h.run("claude-a", n, OPUS, None, &format!("denied, {how}"));
+        assert_eq!(kinds(&out), ["result"], "{how}: {}", out.stdout);
+        assert_eq!(out.code, 1);
+        if cfg!(target_os = "linux") {
+            let ended = json!({"kind": "cannot-start", "why": DENIED});
+            assert_eq!(out.result()["ended"], ended, "{how}");
+        } else {
+            // A process that left the CLI's group is not found there.
+            failed_as_denied(&out);
+        }
+    }
+}
+
+const DENIED: &str = "the CLI started with the tool RemoteTrigger, which no run may have";
+
+fn failed_as_denied(out: &Out) {
+    let r = out.result();
+    assert_eq!(r["ended"]["kind"], "exited", "{}", out.stdout);
+    assert_eq!(r["result_ok"], false);
+    let error = r["error"].as_str().unwrap();
+    assert!(error.contains(DENIED), "{error}");
+    assert!(!error.contains("may still be running"), "{error}");
+}
+
+/// hgl-ai#3730: roles takes `cannot-start` as proof that nothing was written, so a run that
+/// may have worked, or whose hook may have, ends as a failed one.
+#[test]
+fn a_run_stopped_after_it_began_is_a_failed_one() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let out = h.run("claude-a", 1, OPUS, None, "late, and hang");
+    assert_eq!(kinds(&out), ["started", "result"], "{}", out.stdout);
+    assert_eq!(out.result()["session_id"], out.lines[0]["session_id"]);
+    failed_as_denied(&out);
+    let out = h.run("claude-a", 2, OPUS, None, "hook, denied, and hang");
     assert_eq!(kinds(&out), ["result"], "{}", out.stdout);
-    assert_eq!(out.code, 1);
+    failed_as_denied(&out);
+    // What it wrote with its start event counts, and its tokens are not lost.
+    let out = h.run("claude-a", 4, OPUS, None, "denied, burst");
+    failed_as_denied(&out);
+    assert_eq!(kinds(&out), ["usage", "result"], "{}", out.stdout);
+    assert_eq!(out.result()["output_tokens"], 7);
+    // A hook alone is no reason to stop.
+    let out = h.run("claude-a", 3, OPUS, None, "hook");
     assert_eq!(
-        out.result()["ended"],
-        json!({"kind": "cannot-start",
-               "why": "the CLI started with the tool RemoteTrigger, which no run may have"})
+        kinds(&out),
+        ["started", "usage", "result"],
+        "{}",
+        out.stdout
     );
+    assert_eq!(out.code, 0);
+}
+
+/// A line that is too long is skipped, and may be a hook's event.
+#[test]
+fn a_denied_tool_after_a_skipped_line_is_a_failed_run() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    h.set("max_line = 4096");
+    let out = h.run("claude-a", 1, OPUS, None, "huge, denied, and hang");
+    assert_eq!(kinds(&out), ["result"], "{}", out.stdout);
+    failed_as_denied(&out);
 }
 
 #[test]
@@ -716,7 +784,7 @@ fn usage_errors_exit_2_with_no_result() {
 }
 
 #[test]
-fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
+fn where_and_forget_name_a_missing_login() {
     let h = Host::new();
     let req = json!({"account": "claude-z", "binding": binding(1)});
     for verb in ["where", "forget"] {
@@ -727,19 +795,29 @@ fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
             "{verb}"
         );
     }
+}
+
+/// #4801: a control seat without a topic (a triage pass) has a binding of its own.
+#[test]
+fn where_and_forget_take_a_control_seat_without_a_topic() {
+    let h = Host::new();
     h.signed_in("claude-a");
-    let control = json!({"account": "claude-a",
-                         "binding": {"seat": {"kind": "control", "name": "controller"}, "number": 1}});
-    for verb in ["where", "forget"] {
-        let out = h.request(verb, control.clone());
-        assert_eq!(out.code, 1, "{verb}");
-        assert!(
-            out.result()["error"]
-                .as_str()
-                .unwrap()
-                .contains("control seat alone")
-        );
-    }
+    let binding = json!({"seat": {"kind": "control", "name": "triage"}, "number": 1});
+    let req = json!({"account": "claude-a", "binding": binding});
+    let out = h.request("where", req.clone());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let dir = Path::new(out.result()["dir"].as_str().unwrap());
+    assert!(dir.ends_with("sessions/control.triage.1"), "{dir:?}");
+    assert!(dir.is_dir(), "{dir:?}");
+    let forgot = h.request("forget", req);
+    assert_eq!(
+        (forgot.code, forgot.result()),
+        (0, &json!({"forgotten": true})),
+        "{}{}",
+        forgot.stdout,
+        forgot.stderr
+    );
+    assert!(!dir.exists(), "{dir:?}");
 }
 
 #[test]
@@ -770,6 +848,15 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
         (out.code, &out.result()["code"]),
         (1, &json!("not-signed-in"))
     );
+}
+
+/// Whether the directory of a sign-in is still in the login's.
+#[cfg(target_os = "linux")]
+fn sign_in_left(login: &Path) -> bool {
+    std::fs::read_dir(login).unwrap().any(|e| {
+        let name = e.unwrap().file_name();
+        name.to_str().unwrap().starts_with("sign-in.")
+    })
 }
 
 fn fifo(path: &Path) {
@@ -1037,8 +1124,9 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
     assert_eq!(ok.code, 0);
     assert_eq!(h.run("claude-a", 1, OPUS, None, "quota").code, 1);
 
-    // where, forget: 0, 1 no-login, 1 without a code (a control seat alone), 2.
-    let control = json!({"seat": {"kind": "control", "name": "controller"}, "number": 1});
+    // where, forget: 0, 1 no-login, 1 without a code (a login directory with mode 0755), 2.
+    let open = h.signed_in("claude-open");
+    std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     for verb in ["where", "forget"] {
         let b = if verb == "forget" { 9 } else { 1 };
         assert_eq!(
@@ -1048,7 +1136,10 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
         );
         let none = h.request(verb, json!({"account": "claude-z", "binding": binding(1)}));
         assert_eq!(exits(&none), (1, code("no-login")));
-        let out = h.request(verb, json!({"account": "claude-a", "binding": control}));
+        let out = h.request(
+            verb,
+            json!({"account": "claude-open", "binding": binding(1)}),
+        );
         assert_eq!(exits(&out), (1, None));
         bad(verb);
     }
@@ -1187,6 +1278,7 @@ async fn a_sign_in_given_up_or_failed_takes_its_cli_and_group_with_it() {
         assert!(!alive(pid(&dir.join("login.pid"))), "the CLI is gone");
         assert!(!alive(pid(&dir.join("helper.pid"))), "its group is gone");
         assert!(!dir.join(".credentials.json").exists());
+        assert!(!sign_in_left(&dir));
     }
 }
 

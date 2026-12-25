@@ -12,14 +12,14 @@ use hgl_ai_kit::way::{Override, WayOutcome};
 const WHY: &str = "the builder is back";
 const SEAT: &str = "doc.bridge.seat.worker.review.demo.12";
 
-fn step(id: &str, edit: impl FnOnce(&mut Value)) -> Message {
+pub(super) fn step(id: &str, edit: impl FnOnce(&mut Value)) -> Message {
     let mut m = request(id, 12, json!({"step":"review"}));
     m.body["item"] = json!({"repo":"demo","issue":12,"pr":40,"head":HEAD});
     edit(&mut m.body);
     m
 }
 
-async fn take(d: &Dispatch, ctx: &Ctx, m: &Message) -> WayOutcome {
+pub(super) async fn take(d: &Dispatch, ctx: &Ctx, m: &Message) -> WayOutcome {
     let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
     d.way(ctx, m, &ov).await
 }

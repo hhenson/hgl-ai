@@ -20,6 +20,40 @@ const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
 /// error (#3657). They can also just be late.
 pub(super) const NO_PUSH: StatusCode = StatusCode::FAILED_DEPENDENCY;
 
+/// The activity feed has no push of the branch to `missing`, though the pushes
+/// on both sides of it are there (#4545).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Hole {
+    /// The head that the last push before it left.
+    pub before: String,
+    pub missing: String,
+    /// The head that the next push made from `missing`.
+    pub after: String,
+}
+
+/// Why the current push has no proved position.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Unplaced {
+    Status(StatusCode),
+    Hole(Hole),
+}
+
+impl From<StatusCode> for Unplaced {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+/// Where nobody reads the hole, it is history that proves nothing.
+impl From<Unplaced> for StatusCode {
+    fn from(why: Unplaced) -> Self {
+        match why {
+            Unplaced::Status(status) => status,
+            Unplaced::Hole(_) => UPSTREAM,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Push {
     is_force_push: bool,
@@ -280,6 +314,8 @@ struct PushRows {
     exact: Vec<(u64, String)>,
     updates: u64,
     anchor: Option<Anchor>,
+    /// The rest is empty then.
+    hole: Option<Hole>,
 }
 
 // An ordinary scan may retire earlier deliveries only before a gap.
@@ -307,11 +343,16 @@ pub(super) async fn current_position(
     progress: &Progress,
     moved: bool,
     signed: Option<u64>,
-) -> Result<Position, StatusCode> {
-    if progress.needs_sync && signed.is_none() {
-        return Err(UPSTREAM);
+) -> Result<Position, Unplaced> {
+    let mut found = pushes(repo, pr, pull, Source::Current { moved, signed }, progress).await;
+    if let Some(hole) = found.as_mut().ok().and_then(|rows| rows.hole.take()) {
+        return Err(Unplaced::Hole(hole));
     }
-    let mut rows = pushes(repo, pr, pull, Source::Current { moved, signed }, progress).await?;
+    // Only a signed push ends this wait, but a hole is named before it.
+    if progress.needs_sync && signed.is_none() {
+        return Err(UPSTREAM.into());
+    }
+    let mut rows = found?;
     Ok(Position {
         push: rows.exact.pop().map(|(id, _)| id),
         updates: rows.updates,
@@ -442,7 +483,15 @@ async fn pushes(
             return Err(UPSTREAM);
         }
         let feed = creation::Feed::new(repo, pr, pull)?;
-        let proof = feed.prove_current(&timeline, &targets, progress).await?;
+        let proof = match feed.prove_current(&timeline, &targets, progress).await {
+            Err(Unplaced::Hole(hole)) => {
+                return Ok(PushRows {
+                    hole: Some(hole),
+                    ..PushRows::default()
+                });
+            }
+            proof => proof?,
+        };
         let Some((updates, anchor)) = proof.filter(|(count, _)| {
             *count > progress.updates || (!moved && *count == progress.updates)
         }) else {
@@ -461,6 +510,7 @@ async fn pushes(
             exact,
             updates,
             anchor: Some(anchor),
+            hole: None,
         });
     }
     let Some((last, true)) = latest else {

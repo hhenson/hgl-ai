@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFX434400000000000000004",
+    "kind": "evt.release.question",
+    "v": 1,
+    "time": "20261224T070000Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph",
+      "ask": "q-0123abcd"
+    }
+  },
+  "body": {
+    "type": "withdraw",
+    "reason": "An open issue has the label release-blocker."
+  }
+}

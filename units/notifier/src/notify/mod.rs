@@ -3,7 +3,7 @@
 //! [`Notifier::send`] tries the configured channels in order and stops at the first
 //! that accepts: an ntfy topic, a Slack incoming webhook, or email over SMTP. A
 //! [`Notification`] is the title, the priority and the link to the thread, never the
-//! context.
+//! context, and what the deputy said of it where that is there.
 //!
 //! Secrets (the ntfy token, the webhook URL, the SMTP password) are read from their
 //! files at send time, trimmed, and never logged or kept. On unix a secret file that
@@ -25,14 +25,34 @@ pub(crate) use http::{shown_server, shown_url};
 /// What a channel delivers: nothing more than this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
+    /// One line, but for a release: its first line then says what is out.
     pub title: String,
     pub priority: Priority,
     /// The console URL of the thread.
     pub link: String,
+    /// The deputy's message, which goes above the title and never in place of it.
+    pub said: Option<String>,
+}
+
+impl Notification {
+    /// The first line of the title, for a header or a subject. Never the deputy's words: a
+    /// phone can show no more than this.
+    pub fn headline(&self) -> &str {
+        self.title.lines().next().unwrap_or_default()
+    }
+
+    /// What stands above the link: the title, under the deputy's message where there is one.
+    pub fn text(&self) -> String {
+        match &self.said {
+            Some(said) => format!("{said}\n\n{}", self.title),
+            None => self.title.clone(),
+        }
+    }
 }
 
 /// What a row of the rules' `urgent` matches is [`Urgent`](Priority::Urgent); an hourly
-/// `p2` batch is [`High`](Priority::High).
+/// `p2` batch is [`High`](Priority::High), and a
+/// release that is out is [`Normal`](Priority::Normal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Priority {

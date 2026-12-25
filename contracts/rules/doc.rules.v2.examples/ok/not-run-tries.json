@@ -1,0 +1,6 @@
+{
+  "stall_limits": {
+    "not_run_wait": "1m",
+    "not_run_tries": 5
+  }
+}

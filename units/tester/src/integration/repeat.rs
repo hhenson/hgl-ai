@@ -9,13 +9,19 @@ mod builds;
 mod converge;
 mod errors;
 mod hosts;
+mod in_force;
 mod lineage;
 mod overrides;
+mod packs;
 mod planned;
 mod progress;
 mod rehearsals;
+mod reopened;
+mod replaced;
 mod replay;
 mod requests;
+mod reserve;
+mod scratch;
 mod sdk;
 mod stated;
 mod stop;
@@ -211,6 +217,17 @@ async fn uncertain_fresh_reserves_the_id_until_the_leader_decides_the_replay() {
     }
 }
 
+/// Hold the run of the gate build `built`, which is yet to be delivered, where it reads
+/// the builder's record. The handler of the event reads that first, and goes on.
+fn hold_run(p: &Player, built: &Value) -> hgl_ai_kit::hub::memory::Gate {
+    let read = format!(
+        "get:doc.builder.build.{}",
+        built["body"]["id"].as_str().unwrap()
+    );
+    p.hub.gate(&read).open();
+    p.hub.gate(&read)
+}
+
 async fn deliver_build(p: &mut Player, service: &mut Running, built: &Value) {
     deliver(p, service, "evt.builder.built.v1", built).await;
 }
@@ -233,8 +250,8 @@ async fn packed_gate_needs_no_tree_and_keeps_logs_until_task_close() {
         unit: "tester".into(),
         hub: p.connect("tester"),
     };
-    // The primary and gate checkouts can both be occupied. No tree
-    // operation is available, even during restart and task cleanup.
+    // The installer still writes `tree`. The tester starts with it and
+    // never calls it, also at a restart and at task cleanup.
     let start = || async {
         let cfg = serde_json::from_value(json!({
             "host":"test-a", "root":dir.path(),
@@ -339,7 +356,8 @@ async fn committed_fresh_survives_failed_creation_in_service_and_recovery() {
         let mut other = ov.clone();
         other["env"]["id"] = "another-fresh".into();
         let rejected = ask(&mut p, &mut service, "override.tester.v2", &other).await;
-        assert_eq!(rejected, Reply::refused("already replaced"));
+        let why = rejected.reason.unwrap();
+        assert!(why.starts_with("already replaced by "), "{why}");
         // No other request can take the committed id while create is pending.
         let mut collision = fixture(&p, "req.tester.run.v1", "custom-nightly.json");
         collision["body"]["repo"] = "demo".into();

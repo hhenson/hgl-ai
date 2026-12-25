@@ -916,6 +916,7 @@ const NOT_TEST_STEPS: &[&str] = &[
     "v3-landing-integration",
     "v3-pack",
     "v3-gate-integration",
+    "release-run-integration",
 ];
 
 fn audited(recipe: &str, platform: &str) -> Result<Vec<Step>> {

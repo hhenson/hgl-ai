@@ -1,0 +1,20 @@
+{
+  "args": [
+    "release",
+    "host-a=demo=12",
+    "--at",
+    "unreadable",
+    "--reason",
+    "the bridge's restart cut the turn and its claim stayed",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "way": "release",
+    "key": "host-a=demo=12",
+    "at": "unreadable",
+    "released_at": "20261225T001500Z",
+    "reason": "the bridge's restart cut the turn and its claim stayed",
+    "kept": "work/salvage/user-demo-12.json"
+  }
+}

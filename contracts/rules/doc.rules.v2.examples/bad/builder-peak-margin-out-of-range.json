@@ -1,0 +1,7 @@
+{
+  "builder": {
+    "step_peak_margin_mib": {
+      "build-1": 1048577
+    }
+  }
+}

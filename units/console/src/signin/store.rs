@@ -1,6 +1,7 @@
 //! What `[console.sign_in] dir` holds: the cookie key, the passkeys in v2's format, and the
 //! sign-outs. The passkeys are read again at each use, so one that is removed, by the
-//! command or by hand, is out at once.
+//! command or by hand, is out at once. An edit by hand takes no turn ([`Files::change`]): a
+//! sign-in at the same moment can write back what it removed.
 
 use std::{
     collections::BTreeMap,
@@ -120,41 +121,117 @@ pub fn read_secret(path: &Path) -> Result<String, AuthError> {
     Ok(s)
 }
 
-/// Who can change the host file can name himself in `users`, or give a provider's address
-/// of his own. So it, its directory and what a link leads to belong to root or to this
-/// login, and nobody else may write there. Root, who removes a passkey, may read any.
+/// The login that this process acts as. Not the owner of `/proc/self`: that is root for a
+/// process that cannot be dumped.
 #[cfg(unix)]
-pub(crate) fn guarded(host_file: &Path) -> Result<(), AuthError> {
-    use std::os::unix::fs::MetadataExt as _;
-    // Owned by the login that this process acts as.
-    let this = Path::new("/proc/self");
-    let own = std::fs::metadata(this).map_err(|e| setup(this, e))?.uid();
+fn own_login() -> Result<u32, AuthError> {
+    let status = Path::new("/proc/self/status");
+    let text = std::fs::read_to_string(status).map_err(|e| setup(status, e))?;
+    effective(&text).ok_or_else(|| setup(status, "it does not name this process's login"))
+}
+
+/// The second figure of `Uid:`, after the real one.
+#[cfg(unix)]
+fn effective(status: &str) -> Option<u32> {
+    let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    ids.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Why the host file does not count for who may sign in.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+pub(crate) struct Unguarded {
+    why: AuthError,
+    /// Others can change it. Else it could not be looked at.
+    pub open: bool,
+}
+
+impl From<AuthError> for Unguarded {
+    fn from(why: AuthError) -> Self {
+        Self { why, open: false }
+    }
+}
+
+impl From<Unguarded> for AuthError {
+    fn from(e: Unguarded) -> Self {
+        e.why
+    }
+}
+
+/// Who can change the host file can name himself in `users`, or give a provider's address
+/// of his own. So it, and each directory and link on the way to it, belong to root or to
+/// this login, and nobody else may write there. Root, who removes a passkey, may read any.
+///
+/// Only `top` and what lies below it are judged; `top` is a path without links. The console
+/// always gives the root ([`crate::settings::Live::at`]), a test its own directory.
+#[cfg(unix)]
+pub(crate) fn guarded(top: &Path, host_file: &Path) -> Result<(), Unguarded> {
+    use std::{ffi::OsString, os::unix::fs::MetadataExt as _, path::Component};
+    /// As many links as Linux follows.
+    const LINKS: u32 = 40;
+    // The last part first, so that a link's target takes the link's place.
+    let parts = |path: &Path| -> Vec<OsString> {
+        path.components()
+            .rev()
+            .filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir))
+            .map(|c| c.as_os_str().to_owned())
+            .collect()
+    };
+    let open = |path: &Path, why: &str| Unguarded {
+        why: setup(path, why),
+        open: true,
+    };
+    let by_mode = |path: &Path, mode: u32| {
+        let mode = mode & 0o7777;
+        let why = format!("mode {mode:o} lets group or others change who may sign in");
+        open(path, &why)
+    };
+    let judged = |path: &Path| path.starts_with(top);
+    let own = own_login()?;
     let named = std::path::absolute(host_file).map_err(|e| setup(host_file, e))?;
-    let real = named.canonicalize().map_err(|e| setup(&named, e))?;
-    for path in [named.parent(), Some(&real), real.parent()]
-        .into_iter()
-        .flatten()
-    {
-        let m = std::fs::metadata(path).map_err(|e| setup(path, e))?;
-        if m.mode() & 0o022 != 0 {
-            let why = format!(
-                "mode {:o} lets group or others change who may sign in",
-                m.mode() & 0o777
-            );
-            return Err(setup(path, why));
+    let (mut at, mut left, mut links) = (PathBuf::from("/"), parts(&named), 0);
+    while let Some(part) = left.pop() {
+        if part == ".." {
+            at.pop();
+            continue;
         }
-        if ![0, own].contains(&m.uid()) && own != 0 {
-            return Err(setup(
-                path,
+        let next = at.join(&part);
+        let dir = std::fs::metadata(&at).map_err(|e| setup(&at, e))?;
+        let m = std::fs::symlink_metadata(&next).map_err(|e| setup(&next, e))?;
+        // In a directory such as /tmp nobody can replace another's directory.
+        let kept = dir.mode() & 0o1000 != 0 && m.is_dir();
+        if judged(&at) && dir.mode() & 0o022 != 0 && !kept {
+            return Err(by_mode(&at, dir.mode()));
+        }
+        if judged(&next) && ![0, own].contains(&m.uid()) && own != 0 {
+            return Err(open(
+                &next,
                 "its owner, neither root nor the console's login, can change who may sign in",
             ));
         }
+        if m.is_symlink() {
+            links += 1;
+            if links > LINKS {
+                return Err(setup(&named, "too many links").into());
+            }
+            let target = std::fs::read_link(&next).map_err(|e| setup(&next, e))?;
+            if target.is_absolute() {
+                at = PathBuf::from("/");
+            }
+            left.extend(parts(&target));
+        } else {
+            at = next;
+        }
+    }
+    let m = std::fs::metadata(&at).map_err(|e| setup(&at, e))?;
+    if judged(&at) && m.mode() & 0o022 != 0 {
+        return Err(by_mode(&at, m.mode()));
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-pub(crate) fn guarded(_: &Path) -> Result<(), AuthError> {
+pub(crate) fn guarded(_: &Path, _: &Path) -> Result<(), Unguarded> {
     Ok(())
 }
 
@@ -331,6 +408,7 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
     use super::*;
+    use crate::signin::below_open;
 
     fn chmod(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -349,8 +427,8 @@ mod tests {
 
     #[test]
     fn a_host_file_that_others_can_change_is_refused() {
-        let d = tempfile::tempdir().unwrap();
-        let (etc, far) = (d.path().join("etc"), d.path().join("far"));
+        let (_open, top) = below_open();
+        let (etc, far) = (top.join("etc"), top.join("far"));
         for dir in [&etc, &far] {
             fs::create_dir(dir).unwrap();
             chmod(dir, 0o755);
@@ -360,14 +438,61 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
         // Others may read it.
         chmod(&file, 0o644);
-        guarded(&link).unwrap();
+        guarded(&top, &link).unwrap();
         for (path, mode) in [(&file, 0o664), (&file, 0o646), (&far, 0o775), (&etc, 0o757)] {
             let before = fs::metadata(path).unwrap().permissions();
             chmod(path, mode);
-            let e = guarded(&link).unwrap_err().to_string();
+            let e = guarded(&top, &link).unwrap_err().to_string();
             assert!(e.contains("change who may sign in"), "{e}");
             fs::set_permissions(path, before).unwrap();
         }
-        guarded(&link).unwrap();
+        guarded(&top, &link).unwrap();
+    }
+
+    #[test]
+    fn each_link_and_directory_on_the_way_to_the_host_file_counts() {
+        use std::os::unix::fs::symlink;
+        let (_open, top) = below_open();
+        let at = |name: &str| top.join(name);
+        for dir in ["etc", "mid", "mid/deep", "top", "top/far"] {
+            fs::create_dir(at(dir)).unwrap();
+            chmod(&at(dir), 0o755);
+        }
+        fs::write(at("top/far/host.toml"), "").unwrap();
+        chmod(&at("top/far/host.toml"), 0o644);
+        // One link leads to the next, by a relative way too, and one is to a directory.
+        symlink(at("mid/deep/host.toml"), at("etc/host.toml")).unwrap();
+        symlink("../way/host.toml", at("mid/deep/host.toml")).unwrap();
+        symlink("../top/far", at("mid/way")).unwrap();
+        let link = at("etc/host.toml");
+        guarded(&top, &link).unwrap();
+        for open in ["etc", "mid", "mid/deep", "top", "top/far"] {
+            chmod(&at(open), 0o775);
+            let e = guarded(&top, &link).unwrap_err().to_string();
+            let named = format!("{}: mode 775", at(open).canonicalize().unwrap().display());
+            assert!(e.starts_with(&named), "{open}: {e}");
+            chmod(&at(open), 0o755);
+        }
+        // Like /tmp: a directory in it stays another's, but a link or a file does not count.
+        chmod(&at("top"), 0o1777);
+        guarded(&top, &link).unwrap();
+        chmod(&at("etc"), 0o1777);
+        assert!(guarded(&top, &link).is_err());
+        chmod(&at("etc"), 0o755);
+
+        symlink("round", at("etc/round")).unwrap();
+        let e = guarded(&top, &at("etc/round")).unwrap_err();
+        assert!(!e.open && e.to_string().contains("too many links"), "{e}");
+    }
+
+    #[test]
+    fn the_login_is_the_one_that_the_process_acts_as() {
+        let status = "Name:\tconsole\nUid:\t1000\t1001\t1002\t1003\nGid:\t7\t7\t7\t7\n";
+        assert_eq!(effective(status), Some(1001));
+        assert_eq!(effective("Name:\tconsole\n"), None);
+        // A file that this process makes is its own.
+        let made = tempfile::NamedTempFile::new().unwrap();
+        let uid = std::os::unix::fs::MetadataExt::uid(&made.as_file().metadata().unwrap());
+        assert_eq!(own_login().unwrap(), uid);
     }
 }

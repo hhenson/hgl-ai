@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "01JFX434300000000000000005",
+    "kind": "req.release.run",
+    "v": 1,
+    "time": "20261224T090000Z",
+    "sender": "operator",
+    "until": "20261224T090500Z"
+  },
+  "body": {
+    "action": "withdraw",
+    "repo": "hgl-compiler",
+    "run": "tick-release-prepare-1766500000000000000-g3-12",
+    "reason": "The version change will not land this week."
+  }
+}

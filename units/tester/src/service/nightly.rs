@@ -137,11 +137,7 @@ impl Worker {
 
 /// Why a recipe gave no answer, for the log.
 fn why(e: &anyhow::Error) -> String {
-    let text = match e.downcast_ref::<crate::recipe::RecipeError>() {
-        Some(e) => crate::recipe::logged(e),
-        None => e.to_string(),
-    };
-    crate::redact::single_line(&text, HUB_MESSAGE)
+    crate::redact::single_line(&crate::recipe::told(e), HUB_MESSAGE)
 }
 
 /// A run for the newest whole artifact of each unit.
@@ -171,10 +167,12 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
             tracing::warn!(%name, "build with an asking seat left out of the night");
             continue;
         }
-        let k = (
-            field(&build, "repo")?.to_owned(),
-            field(&build, "unit")?.to_owned(),
-        );
+        // The contract does not require a unit, and a run is for one.
+        let Some(unit) = build["unit"].as_str() else {
+            tracing::warn!(%name, "build without a unit left out of the night");
+            continue;
+        };
+        let k = (field(&build, "repo")?.to_owned(), unit.to_owned());
         let stamp = (
             field(&build, "started_at")?.to_owned(),
             field(&build, "id")?.to_owned(),
@@ -200,8 +198,12 @@ async fn choose(h: &dyn Hub, lane: &Lane, runs: Vec<Value>) -> Result<Vec<Value>
     // Ask for the recipes together: a builder that is away costs the night
     // one wait, not one for each unit.
     let read = runs.into_iter().map(|run| async move {
-        let build = json!({"id":run["build"],"repo":run["repo"],"unit":run["unit"]});
-        let recipe = lane.recipe(h, &build).await;
+        let recipe = async {
+            // The run does not say which host has the artifact.
+            let build = lane.build(h, field(&run, "build")?).await?;
+            lane.recipe(h, &build).await
+        };
+        let recipe = recipe.await;
         (run, recipe)
     });
     let mut kept = Vec::new();
@@ -263,6 +265,14 @@ async fn a_stop_does_not_wait_for_a_night_that_has_no_answer_yet() {
         "repo":"demo","unit":"builder"});
     let plan = json!({"tick":{},"host":"test-a","runs":[run],"state":CHOOSING});
     hub.doc_create(&name, plan.clone()).await.unwrap();
+    let records = p.contracts.examples("doc.builder.build.v2").unwrap().0;
+    let record = records
+        .iter()
+        .find(|e| e.file.ends_with("artifact-files.json"));
+    let mut build = record.unwrap().value.clone();
+    build["id"] = run["build"].clone();
+    let key = format!("{}20261219-090500-ab12cd", lane::BUILDS);
+    p.connect("builder").doc_create(&key, build).await.unwrap();
     let mut asked = p.connect("builder").requests("builder").await.unwrap();
     w.start(hub.clone()).await.unwrap();
     asked.next().await.unwrap().unwrap();

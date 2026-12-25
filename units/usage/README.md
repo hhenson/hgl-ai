@@ -1,14 +1,20 @@
 # Usage
 
-Two slices of `hgl-ai#2398`: the **account availability** row read by
-`coordinator/src/rotation.rs` (`#2636`), and the **tokens of a task** so far, by worker
-and binding, that state shows in the task's row (`#2979`).
+Five slices of `hgl-ai#2398`: the **account availability** row read by
+`coordinator/src/rotation.rs` (`#2636`), the **tokens of a task** so far, by worker
+and binding, that state shows in the task's row (`#2979`), the **turns of a control
+seat** by day, cause and model (`#3991`), the **cost of a pull request**
+(`#2398`, `#2449`, `#5369`), and **quota refusals** (`evt.usage.spent.v1`) on
+allowance-spent turns.
 
 - Provides: `doc.usage.account.v1` (`doc.usage.account.<runtime>.<account>`),
   `override.usage.v1` (way `rewrite`, plus the kit's `skip` and `unskip`),
-  `evt.usage.cost.v1`.
+  `evt.usage.cost.v1`, `doc.usage.seat.v1` (`doc.usage.seat.control.<name>`),
+  `doc.usage.cost.v1` (`doc.usage.cost.<repo>.<pr>`), `evt.usage.spent.v1`.
 - Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1`, `evt.roles.run.v2`,
-  `evt.bridge.seat.v1` (and its own `evt.usage.override` via `override-record.v1`).
+  `evt.bridge.seat.v1`, `evt.bridge.turn.v2` and `.v3`, `evt.roles.receipt.v2`,
+  `evt.roles.escaped.v1`, `evt.lander.landed.v1`, `evt.forge.pr.v1` (and its own
+  `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
   `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors), and
   `override` (below). `hgl-ai usage` alone prints the usage text and exits 2; the
@@ -38,6 +44,22 @@ so this command connects with `[hub]` of the host file, the caller's own setting
 every other one with `[usage.hub]`. A refusal exits 1 with its reason. With no answer in
 five minutes the outcome is not known: ask again with the `--id` it prints.
 
+### What can stall, and the way past it
+
+| State | Way |
+| --- | --- |
+| A figure, a reset time, an exhaustion or a reached limit that is wrong. `usage show` names each one that keeps work off. | `rewrite` |
+| A record that cannot be read, with the fault in one window, or in the label, plan, forecast, reached limit or unparsed lines: each reading of the account is stuck. | `rewrite`, naming that window. Every other hold and spent window stays. |
+| A record that cannot be read in any other part, so that what holds the account is not known. | **None yet.** `rewrite` is refused and changes nothing. `skip` sets one reading aside, so that other accounts go on; the next one is stuck again. It needs a way in `override.usage` that drops one record at its revision (hgl-ai#4778). |
+| An unfinished `rewrite` of such a record at the start. | None needed: the start finishes or refuses it. |
+| A login whose clock ran ahead reported a shared account, and another login's readings do not count. | `hgl-ai usage forget ACCOUNT`, as `usage show` says |
+| A label or forgotten marker that cannot be read. | None needed: it counts as none, with a warning. `usage label` or `usage forget` sets it again. |
+| A message that usage cannot get past. | `skip`, then `unskip` once its cause is mended |
+| The private record of a task's tokens that cannot be read (`doc.usage.task.*`). | **None yet.** `skip` sets one event aside, so that other work goes on. The next event of the task is stuck again, `unskip` is refused, and the task's figures do not go on. It needs a way that names a task in `override.usage`, such as `recount TASK` (hgl-ai#4778). |
+| Earlier figures of a task that do not fit their event, at the first start. | None needed: logged and passed over. |
+| The last reading is too old for the coordinator, or a turn ended on a spent allowance since. `rewrite` does not change when the account was read, and the bridge goes by its own readings. | The bridge's next reading. For one task `hgl-ai coordinator override step TASK assign --account ACCOUNT --reason REASON`, and for one note `hgl-ai bridge override deliver NOTE --at REVISION --reason REASON`. |
+| No record of an account. | The bridge's next reading. For one task, `hgl-ai coordinator override step TASK assign --account ACCOUNT --reason REASON`. |
+
 ## Source in v2
 
 Copied and adapted from v2 at `83632c7a3486eed7f24aad4e69ea0b8cf059cafb`
@@ -66,7 +88,10 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   keyed it by the turn and its time; here the key is the id of the `EVT` event.
 - `crates/roles/src/tests/provider.rs::provider_turn_gets_private_environment_and_session`
   -> `tests/unit/tasks.rs`: the assertions on the provider and the tokens.
-- Not carried: `QuotaRefusal`, `usage_subject` and the usage stream's retry loop (the kit
+- `crates/proto/src/usage.rs` (`QuotaRefusal`) and `crates/proto/src/events.rs`
+  (`Event::for_refusal`) -> `src/spent.rs`: publishes `evt.usage.spent.v1` on
+  allowance-spent turns with deterministic id `allowance-spent-<24 hex>`.
+- Not carried: `usage_subject` and the usage stream's retry loop (the kit
   publishes); that test's environment, session and redaction assertions (the roles
   unit's). v2 has no sum for a task and no binding history: that fold is new.
 
@@ -92,6 +117,76 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   it done. It logs a warning with the number of events that are gone or cannot be read,
   and one for each binding that has runs and no statement: those runs stay in no figure.
 
+## The turns of a control seat
+
+- `doc.usage.seat.control.<name>`, the seat's key by its parts, is of a control seat, the
+  deputy or another. Topics and workers are not in it. Its `days` has a row for each day,
+  cause (`for`) and model, by the hub's time of the turn's end.
+- It is made from private documents, so order, repeats and an `unskip` change no figure.
+  `doc.usage.turns.<seat>.<YYYYMMDD>` keeps the turns that began that day by their id,
+  each with its runs; `doc.usage.turn-days.<seat>.<YYYYMM>` has the sums of each such day,
+  and `doc.usage.turn-months.<seat>` the totals of each month. A late event corrects each.
+- `seat_days` in `[usage]` of the host file is how many days it shows, by default 92, at
+  most 366. Only days with a turn count. A change shows at the seat's next event.
+- A run joins its turn by `turn` alone. One without it counts in the sums at the top, and
+  the turn counts as `unknown`.
+- The model is the end's or, where it names none, the one stamped on the turn's first run.
+  A run's name of over 128 characters is cut to that and logged. It ends in `…` and 16
+  digits of the whole name's SHA-256, so two models stay two rows.
+  The bridge names the model before the turn starts one. A turn that could not start
+  (`start-failed`, `cannot-start`, `prep-failed`, `busy`) is in the row without `model`,
+  unless a run names it. One that the provider refused (`refused`, from
+  `evt.bridge.turn.v3`) counts as any other failed turn, with its model.
+- A row's `cost` is of the known readings, as for a task, and has no price.
+- `last` leaves out the login, which is no fingerprint, and a role that the contract does
+  not list.
+- The first start counts what the hub still has; `doc.usage.turn-history` marks it done.
+
+## The cost of a pull request
+
+- `doc.usage.cost.<repo>.<pr>` (`doc.usage.cost.v1`) records `repo`, `pr`, optional
+  `task`, each finished turn (`evt.bridge.turn` v2/v3 joined with `evt.roles.run.v2` by
+  turn id), `review_rounds` (`evt.roles.receipt.v2`, single or batch), `escaped`
+  (`evt.roles.escaped.v1`, matched by `about.pr` or landed commit `about.head`), `landed`
+  (`evt.lander.landed.v1` merge commit and hub timestamp), and `folded`.
+- Private state keeps the fold idempotent across restarts, redeliveries and out-of-order
+  delivery: `doc.usage.cost-pr.<repo>.<pr>` holds PR-level state,
+  `doc.usage.cost-task.<repo>.<issue>` holds per-task turns, runs and `round-end-done`
+  completions, `doc.usage.cost-head.<repo>.<sha>` indexes branch heads, landed commits
+  and head-only escaped events, and `doc.usage.cost-control.<seat>.<YYYYMMDD>` joins
+  control-seat runs without `env.about` to PR- or task-attributed turns by turn id.
+- Explicit PR and task bindings take precedence over branch-head inferences; head-only
+  escaped defects resolve against landed PRs only (`evt.lander.landed.v1`), preferring
+  merge commits and the latest landing at or before the escape; `round-end-done` joins
+  `from_turn` to its owing turn and ignores stationary debts; turns join their runs by
+  `turn` id with overflow resolved deterministically in EVT order.
+- Any turn side with an unknown token reading stays `null` (partial readings are never
+  reported as an exact total), `account` is taken only from the run's 12-hex fingerprint
+  (never the bridge login), roles absent from `doc.usage.cost.v1` are omitted, and models
+  over 128 characters are cut with a SHA-256 suffix as in `doc.usage.seat.v1`.
+- The first start counts what the hub still has; `doc.usage.cost-history` marks it done.
+
+## Quota refusals
+
+- When `evt.bridge.turn` (v2 or v3) ends on a spent allowance (`ending.kind` is
+  `allowance-spent`, or `phase` is `ended` with `outcome` `quota`), usage publishes
+  `evt.usage.spent.v1` (`kind: "quota_refusal"`).
+- The 12-hex account fingerprint and optional `profile` are resolved from the turn's
+  login `account` (or the worker's standing binding in `doc.usage.task.*`) through the
+  single unambiguous standing non-forgotten, non-replaced `doc.usage.account.*` record on
+  that host and runtime at or before the turn's place and with `observed_at` and
+  `collected_at` strictly before the turn's start. Unresolved logins (even 12-hex
+  strings) and ambiguous mappings (such as an account switch at, during, or after the
+  turn) are logged with a warning and skipped rather than emitting an invalid or
+  misattributed event.
+- A control seat uses its name; a worker or topic seat uses `<role|name>-<issue>` when it
+  fits the 32-character seat token, or a bounded `<prefix>_<16-hex>` SHA-256 identity
+  derived from the canonical seat key to preserve distinctions.
+- If a required contract field (such as runtime, family, model, host, timestamp, or the
+  12-hex account fingerprint) cannot be determined, usage logs a warning and skips
+  publication rather than emitting an invalid event.
+- The event id is `allowance-spent-<24 hex>` (SHA-256 of `<turn_id>\0<ended_at>`),
+  checked against the hub before publishing so restarts and replays never emit duplicates.
 ## Behaviour and limits of account availability
 
 - `evt.bridge.account.v1` readings with `signed_in: false` succeed without
@@ -107,7 +202,7 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   journal), keeps `place` on the `EVT` scale (`prev.place`), and `handle` lifts
   `doc.place` and matching `operator.{windows,limit_reached}` entries when
   `evt.usage.override` arrives on `EVT`.
-- `hgl-ai_kit::Hub` has no delete operation, so `usage label` stores `None` in
+- Usage deletes no document: `usage label` stores `None` in
   `doc.usage.label.<account>` and clears `label` on matching account records,
   and `usage forget` writes a private tombstone in `doc.usage.forgotten.<account>`
   hiding the record from `usage show`/`usage forget` until a newer event lifts
@@ -119,7 +214,6 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   directly and does not consult `doc.usage.forgotten.*` until kit delete
   support or a contract mark is added.
 - Deferred to later slices of `#2398`: `doc.usage.model.*`, `doc.usage.host.*`,
-  `doc.usage.cost.*`, `evt.usage.spent`, prices, forecast calculation, and
-  `QuotaRefusal`/review-record folding.
+  prices, forecast calculation, and review-record folding.
 
 Run `sh ci/v3-gate.sh --hub usage` on Linux.

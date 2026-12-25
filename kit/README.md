@@ -15,10 +15,11 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
-| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd. |
+| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
+| `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
@@ -54,6 +55,38 @@ an error and never goes on in the new one: open another and read the document ag
 its consumer lost, a watch goes on after the last revision that it gave.
 `Hub::doc_watch_all("doc.state.task.")` does the same for every document under a prefix,
 with one reader on the hub: the current value of each, then each write and deletion.
+
+`Hub::doc_hold("doc.state.task.")` holds a copy of those documents in memory, and
+`Held::newest()` is the only way to read it. **It returns only when the copy has everything
+that the hub held under the prefix when it was called.** So a unit that takes a wake finds
+what the wake was published for, where a plain watch can still be behind it.
+
+- A deleted document is not in it. Revisions that a later one replaced before they were read
+  hold nothing up.
+- It waits or gives an error, and never what it had before. After an error call it again: also
+  where the hub is written to faster than it is read.
+- With nothing written to the bucket it costs one question about its state. Else it costs five
+  calls, and two or three more where the bucket is written to meanwhile, and reads what was
+  written under the prefix since the call before.
+- It keeps the bucket's state for that one question only where the state was the same before and
+  after the read, in one life of the bucket: the same creation time, on the same connection.
+  The hub gives a bucket that it restores a new creation time, and must stop for files that are
+  put back in its store. Never swap those under a server that runs.
+- It reads all again where it cannot show that it goes on in the same life of the bucket: one
+  made again or restored, and each time that the connection was made again. So too after a key
+  was purged by hand, and where the last document that it was given is deleted, or written more
+  often between two calls than the bucket keeps revisions.
+- Not seen: one revision taken out by hand with an older one of its key kept, where something
+  else was written to the bucket during the call before or since. No unit may do it. The next
+  write of that document mends it.
+- The answer is a map by name that later calls do not change. The same `Arc` as in the last
+  answer is a document not written since, so `Arc::ptr_eq` shows what need not be parsed again.
+  After all was read again each is a new one.
+- One that the hub holds and that is not JSON is an error at each call, until it is mended.
+- Nothing is asked of a consumer that stands: the hub answers a write before it counts it as
+  pending for its consumers, and a reader of some keys has no right to a consumer's state.
+- In a test, `MemoryHub::gate("newest:doc.state.task.")` holds the next call back, and `cut`
+  with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` on.
 
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
@@ -104,6 +137,24 @@ the owner. Only that instance checks the deadline and answers. A named request,
 `health` or `override` skips this step. The player runs a named or passed example
 under the destination identity and checks its reply.
 
+## A request that only reads
+
+A unit names its requests that change nothing: `Service::read_only(&["artifact"])` for
+`req.<unit>.artifact`. The default is none. The kit writes no document of such a request,
+neither `request-claim` nor `request-host`.
+
+- In time, each delivery goes to the unit and is answered again.
+- Late, it is refused, also where an earlier delivery was in time. That refusal does not
+  replace a reply that is there.
+- With no `request-claim`, another body under a used id is not refused for the id.
+- With no host named, `Unit::request_host` is read at each delivery. The pass to another host
+  stays single by the hub: it stores a pass once for its kind and id within the duplicate
+  window of `REQ` (24 h, at least 600 s where set), and a delivery comes again after 300 s. A
+  passed copy names its host, so it is not passed on. An original given again may be answered
+  beside its pass, and a pass repeated after the window is one more read.
+
+Every other request keeps its documents, so name only one that writes nothing.
+
 ## A command in a turn
 
 `command::hub(&ctx, settings)` gives a command that ends its hub (hgl-ai#3654). With
@@ -141,7 +192,16 @@ gives the files.
 
 The marks are read on connecting. After a change of the layout a unit connects anew.
 `fetch` by a unit that reads no note gives `None` for a note's id. Where the unit writes
-notes it is `Denied` for each id that is not an event's, as the id may be of its own note.
+notes it is `Denied` for each id that is not a stored event's, as the id may be of its own
+note. So a unit that writes notes and asks for an event that may not be out yet, or for a
+note that it sent, needs the read of the notes. If it consumes none, a row gives it:
+`target = { kind = "stream", stream = "NOTE" }`, `access = "r"`.
+
+The hub in memory holds a unit to the same reads once `Player::limit_reads` gives it a
+`unit.toml`. Of the rows that `MemoryHub::rights` took it counts those that give each read of
+what they name: a `stream` of `EVT` or `NOTE`, and `keys` with `>`. Any other read row, as
+`by-sequence`, gives some reads on NATS and none in memory. One of `stream-info` or `canary`
+gives the hub's right, but no mark: the kit's client still refuses it.
 
 ## The contracts in the program
 
@@ -189,7 +249,8 @@ alive_every = "60s"   # the default; from 1s to 600s
 Under `Type=notify` a service sends `READY=1` to `NOTIFY_SOCKET` once: when it takes its
 requests and no check of its health fails. A warning does not hold it up. Until then health
 is asked again every `ready_every`, and health has the warning `ready` with what fails and
-the wait in force. Without `NOTIFY_SOCKET`, as under `Type=exec` and on macOS, nothing
+the wait in force. It is asked also while the unit handles a message or a request, however
+long that takes, so `Unit::checks` can run beside them. Without `NOTIFY_SOCKET`, as under `Type=exec` and on macOS, nothing
 changes.
 
 ```toml
@@ -230,6 +291,35 @@ pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
   around the kit's too. A reader in another task, as a bridge's inboxes, gives back in the
   background: keep the runtime for it.
 - A process that is killed gives nothing back.
+
+## Stopped by SIGTERM
+
+`Running::join` takes SIGTERM as `stop` (hgl-ai#4869): the running message or request is
+finished, no other starts, and `join` returns `Ok`. One that is not done within `stop_for`
+is ended where it is, and the hub has it back at once, so the next process gets it without
+`ACK_WAIT`.
+
+```toml
+[kit]
+stop_for = "60s"   # the default; from 1s to 3600s
+```
+
+- The table is read as the service starts, at each health and at the signal, so a change
+  needs no restart. A bad value keeps the last good one, and health has the warning
+  `stop_for` with the value in force. The stop logs it (`HGL_AI_LOG=info`).
+- After `stop_for` a stop still waits for its readers (above). Keep the sum under
+  `TimeoutStopSec`, 90 s by default: systemd kills what is left then.
+- What the program runs beside `join` goes on until `join` returns.
+- A program that listens for SIGTERM itself, since it also stops for another reason, calls
+  `stop_in_time` at the signal: the same stop, with `stop_for` (hgl-ai#5062). `stop` has no
+  limit, and `stop_unless` has the program's own. None of the three listens. One that only
+  awaits `Running::wait` is ended by the signal at once.
+- Where a former process still holds a message, as where it was killed, or the hub gave one
+  to its last pull after its end, the check `messages` of health warns: `waits for a message
+  that the former process holds, until TIME`. That is for what the service consumes, once a
+  pull waits behind it; a held request holds up no other. `TIME` counts from the delivery. If
+  the former process extended it, the message comes later, and health then gives a later
+  `TIME`.
 
 ## Tests from a pack
 
@@ -289,10 +379,12 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
-| `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. |
-| `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. |
+| `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. None for a request that only reads. |
+| `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
-| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. |
+| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. |
+| `doc.<unit>.override-part.<request>.<side>.<n>` | One part of a rewrite's `before` or `after` (`override-part.v1`), where the event has no room for the record with it inline. A way gives the whole value; the kit writes the parts, then the record. `Record::value` reads it back. |
+| `doc.<unit>.override-plan.<id>` | Which values of that rewrite are in parts, with their digests, and the attempt that writes them. An attempt takes it by revision before it writes a part, and writes only while it holds it; once it says `written`, no attempt writes a part. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`), and `accepted_at`, when the hub took it. An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
 | `doc.<unit>.stuck.<id>` | A message that the unit could not get past, whole at its place, when the hub took it, and its delivery's state: `stuck`, `trying`, `past`, `aside`, `termed`. It names the consumer whose delivery it is; only that consumer's settlement moves it on. Each step is put-if-revision; `past` is written before the delivery is acknowledged, and `termed` after it is terminated. A `skip` is done once it is `termed`, or the hub says the delivery is settled. |
 

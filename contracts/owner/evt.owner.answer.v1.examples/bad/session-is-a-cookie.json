@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "01JFX434400000000000000016",
+    "kind": "evt.owner.answer",
+    "v": 1,
+    "time": "20261224T070000Z",
+    "sender": "owner",
+    "about": {
+      "repo": "hgraph"
+    }
+  },
+  "body": {
+    "id": "q-0123abcd",
+    "type": "answer",
+    "user": "github:owner-login",
+    "handle": "owner-a",
+    "choice": "option",
+    "option": "yes",
+    "session": "name=abc; Path=/"
+  }
+}

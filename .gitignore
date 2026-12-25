@@ -4,6 +4,8 @@ build/
 *.db-shm
 *.db-wal
 target/
+/tooling/release-run.local.conf
+/tooling/release-run.log
 !/crates/build/
 
 # Python bytecode from scratch prototypes

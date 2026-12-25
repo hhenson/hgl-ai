@@ -3,19 +3,23 @@
 use crate::{
     attempt::{self, Attempt, By, Land},
     count::{Counted, Fate},
-    landing::{Remotes, Staged},
-    overrides::{Aside, Outcome as Said},
-    queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal},
+    landing::{Allowed, Remotes, Staged},
+    overrides::{Aside, Outcome as Said, SET_ASIDE},
+    past::AskedOn,
+    queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal, in_part},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
+    risk::Proof,
     settings::Figures,
+    standing::way_past,
+    unread::{self, Mended},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Draft, Hub, HubError, Lease, LeaseError, Message, Time, fenced_write, hub, lock_acquire,
-    lock_get,
+    Doc, Draft, Hub, HubError, Lease, LeaseError, LockRecord, Message, Revision, Time,
+    fenced_write, hub, lock_acquire, lock_get, lock_take_over,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -34,7 +38,23 @@ struct Proved {
     platform: String,
     build: u64,
     verdict: u64,
+    /// The earlier main that it was on, whose gate still counts ([crate::past]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    main: Option<String>,
     records: BTreeMap<String, u64>,
+}
+
+/// What the landing of an override rests on, in place of evidence. The request is
+/// that of the record's ask, which is in no queue.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Over {
+    /// Who asked.
+    pub by: String,
+    pub reason: String,
+    /// Each line of the status that did not hold.
+    pub unmet: Vec<Value>,
+    /// Each unit that the change touches.
+    pub units: Vec<GateUnit>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -52,10 +72,13 @@ pub struct Record {
     /// before this field has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     proofs: Vec<Proved>,
-    /// The designer's read, of a change of the contracts.
+    /// The designer's read, of a change that needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<crate::contract_read::Read>,
     pub review: Judgement,
+    /// Of an override. Then `unit`, `proofs` and `review` state nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    over: Option<Over>,
     state: State,
 }
 
@@ -114,6 +137,26 @@ impl Record {
         matches!(self.state, State::Dispatched | State::Landed)
     }
 
+    /// Evidence for the rules, or an override in its place.
+    fn valid_ground(&self) -> bool {
+        match &self.over {
+            Some(_) => self.proofs.is_empty() && self.read.is_none(),
+            None => self.valid_proofs() && self.valid_success(),
+        }
+    }
+
+    /// See [Journal::stuck].
+    fn stuck(&self, why: &str, now: &str) -> Stuck {
+        let a = &self.ask;
+        let command = format!(
+            "hgl-ai land override {SET_ASIDE} {}#{} {} --at {} --ask-id {} --attempt {} --was {} \
+             --receiver {now} --reason TEXT",
+            a.repo, a.pr, a.head, a.revision, a.request, self.nonce, self.primary
+        );
+        let then = ". If it stays and the forge is no copy, set it aside: ";
+        Stuck(way_past(why, then, &command))
+    }
+
     fn validate(&self, repo: &str) -> Result<()> {
         let a = &self.ask;
         let s = &self.staged;
@@ -134,8 +177,7 @@ impl Record {
                 && [&s.merge, &s.main, &s.head, &s.tree, &self.mark]
                     .iter()
                     .all(|id| crate::git::full_head(id))
-                && self.valid_proofs()
-                && self.valid_success(),
+                && self.valid_ground(),
             "invalid landing record"
         );
         self.landed()?;
@@ -145,13 +187,17 @@ impl Record {
 
 mod gate;
 mod landed;
+mod renew;
 pub use gate::{Asked, Gate, Work, Works};
 pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
+pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
+const UNSETTLED: &str = "an earlier attempt is not settled";
 
-/// The last entry an override dropped. The kit can run the way again.
+/// An entry that an override dropped. The kit can run the way again, also after
+/// a later drop.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 struct Dropped {
     by: String,
@@ -160,6 +206,65 @@ struct Dropped {
     /// recorded that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aside: Option<Value>,
+}
+
+impl Dropped {
+    fn key(repo: &str, by: &str) -> Result<String> {
+        ensure!(hub::is_id(by), "invalid override id");
+        Ok(format!("doc.lander.dropped.{}.{by}", queue::token(repo)?))
+    }
+
+    /// One that has left the dispatch document.
+    async fn archived(hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Self>> {
+        let doc = hub.doc_get(&Self::key(repo, by)?).await?;
+        let known = doc.map(|d| serde_json::from_value(d.value));
+        known.transpose().context("invalid saved drop")
+    }
+
+    /// What was dropped, and whether its push is still to be settled.
+    fn answer(self, queue: &Queue) -> (LandAsk, Withdrawal) {
+        let action = match queue.asks().contains(&self.ask) {
+            true => Withdrawal::Reconcile,
+            false => Withdrawal::Removed,
+        };
+        (self.ask, action)
+    }
+
+    /// What was dropped, and what the kit records as its state after that.
+    fn after(self, queue: &Queue) -> (LandAsk, Value) {
+        if let Some(aside) = self.aside {
+            return (self.ask, aside);
+        }
+        let (ask, action) = self.answer(queue);
+        let after = left(&ask, action);
+        (ask, after)
+    }
+}
+
+/// What a drop leaves. An unsettled push is settled first: landed, or dropped.
+pub(crate) fn left(ask: &LandAsk, action: Withdrawal) -> Value {
+    match action {
+        Withdrawal::Removed => Value::Null,
+        Withdrawal::Reconcile => json!({"dropping":ask.request}),
+    }
+}
+
+/// How an override ended. The kit can run its way again before it has recorded that,
+/// and other overrides can have followed by then.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Ended {
+    Landed(Merged),
+    /// An operator set its attempt aside.
+    SetAside,
+}
+
+/// What an override landed.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Merged {
+    pub merge: String,
+    pub previous_main: String,
+    pub unmet: Vec<Value>,
 }
 
 /// Why the last attempt holds up the others, with the operator's way past it.
@@ -186,12 +291,20 @@ struct Fence {
     /// When the hub made the EVT of that place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made: Option<Time>,
+    /// The revision of the dispatch document that the drop was saved over. EVT can stand
+    /// still from one drop to the next. 0: saved before this field.
+    #[serde(default)]
+    over: u64,
+    /// A landing ended it. The document stays: see [Journal::end_fences].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ended: bool,
 }
 
-/// How many spent requests, and how many fences, one write moves out of the
-/// dispatch document. It ends well inside a lease, and each write that holds
-/// makes the document of an earlier lander smaller.
-const MOVED: usize = 32;
+/// The document of a spent REQ place.
+#[derive(Deserialize)]
+struct SpentPlace {
+    request: String,
+}
 
 /// The documents of a pull request's fences.
 fn fences_key(repo: &str, pr: u64) -> Result<String> {
@@ -202,6 +315,23 @@ impl Fence {
     fn key(&self, repo: &str) -> Result<String> {
         let under = fences_key(repo, self.pr)?;
         Ok(format!("{under}{}.{}", self.task, self.head))
+    }
+
+    /// Which of two fences of a head is newer. The places of two EVTs do not compare: the one
+    /// made later is newer. The end of a drop is newer than that drop, and older than the next.
+    fn at(&self) -> (Option<Time>, u64, u64, bool) {
+        (self.made, self.after, self.over, self.ended)
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        (self.pr, self.task, &self.head) == (other.pr, other.task, &other.head)
+    }
+
+    fn end(&self) -> Self {
+        Self {
+            ended: true,
+            ..self.clone()
+        }
     }
 }
 
@@ -231,25 +361,96 @@ struct Refusal {
 struct Kept {
     queue: Queue,
     attempt: Option<Record>,
-    dropped: Option<Dropped>,
+    drops: Vec<Dropped>,
+    /// By the request of each override whose answer the kit has not recorded.
+    ends: BTreeMap<String, Ended>,
     fences: Vec<Fence>,
     refusal: Option<Refusal>,
     counted: Counted,
+    /// The gates of the open asks.
+    gates: Vec<AskedOn>,
+    /// By the request of each `queue-renew` whose answer the kit has not recorded: what
+    /// it set aside.
+    renewed: BTreeMap<String, Vec<String>>,
+}
+
+impl Kept {
+    fn empty(repo: &str) -> Result<Self> {
+        Ok(Self {
+            queue: Queue::new(repo)?,
+            attempt: None,
+            drops: Vec::new(),
+            ends: BTreeMap::new(),
+            fences: Vec::new(),
+            refusal: None,
+            counted: Counted::default(),
+            gates: Vec::new(),
+            renewed: BTreeMap::new(),
+        })
+    }
+
+    /// The dispatch document with this in it.
+    fn value(&self) -> Result<Value> {
+        let mut value = serde_json::to_value(&self.queue)?;
+        value["attempt"] = json!(self.attempt);
+        if !self.drops.is_empty() {
+            value["drops"] = json!(self.drops);
+        }
+        if !self.ends.is_empty() {
+            value["ends"] = json!(self.ends);
+        }
+        if !self.fences.is_empty() {
+            value["fences"] = json!(self.fences);
+        }
+        if let Some(refusal) = &self.refusal {
+            value["refusal"] = json!(refusal);
+        }
+        if !self.counted.is_empty() {
+            value["counted"] = json!(self.counted);
+        }
+        if !self.gates.is_empty() {
+            value["gates"] = json!(self.gates);
+        }
+        if !self.renewed.is_empty() {
+            value["renewed"] = json!(self.renewed);
+        }
+        Ok(value)
+    }
+
+    /// What this override dropped. An older drop has a document of its own,
+    /// written before it left this one.
+    async fn dropped(&self, hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Dropped>> {
+        match self.drops.iter().find(|d| d.by == by) {
+            Some(done) => Ok(Some(done.clone())),
+            None => Dropped::archived(hub, repo, by).await,
+        }
+    }
+}
+
+/// What the saved state says of an ask whose save may have been lost.
+pub enum Saved {
+    /// The save can still arrive.
+    Unknown,
+    No,
+    /// The queue, and the entry that took the ask, even if it has left since.
+    Taken(Box<Queue>, String),
 }
 
 impl Kept {
     /// Only an earlier drop of the same head is replaced: this one can be
     /// a stale head, and the branch still at another dropped one (#3468).
-    fn fence(&mut self, ask: &LandAsk, tail: &hub::StreamState) {
+    /// `over`: the revision that this is saved over.
+    fn fence(&mut self, ask: &LandAsk, tail: &hub::StreamState, over: Revision) {
         let fence = Fence {
             pr: ask.pr,
             task: ask.task(),
             head: ask.head.clone(),
             after: tail.last,
             made: Some(tail.created),
+            over: over.0,
+            ended: false,
         };
-        let same = |f: &Fence| (f.pr, f.task, &f.head) == (fence.pr, fence.task, &fence.head);
-        self.fences.retain(|f| !same(f));
+        self.fences.retain(|f| !f.same(&fence));
         self.fences.push(fence);
     }
 }
@@ -264,16 +465,36 @@ enum Sent {
     Yes(Option<attempt::Refusal>),
 }
 
+/// An ask whose risk the forge is to read again before its attempt. It borrows
+/// nothing of the journal, so a drop is taken while the forge is waited for.
+pub struct Proving {
+    hub: Arc<dyn Hub>,
+    ask: LandAsk,
+    /// When the lease ends.
+    until: Time,
+}
+
+impl Proving {
+    pub async fn wait(&self, gate: &Gate<'_>) -> Result<Proof> {
+        gate.prove(self.hub.as_ref(), &self.ask, self.until).await
+    }
+}
+
 /// The active entry, a pending withdrawal and the attempt share the same
 /// lease revision. A takeover fences even a delayed write from an old holder.
 pub struct Journal {
     hub: Arc<dyn Hub>,
     lease: Lease,
+    ttl: chrono::Duration,
     repo: String,
     kept: Kept,
     published: bool,
     sent: Sent,
     count_first: u32,
+    reason_chars: usize,
+    compact_batch: usize,
+    /// Which documents beside the queue were rebuilt.
+    mended: Arc<Mended>,
 }
 
 /// State an event once under its id. What an earlier copy says is checked:
@@ -303,7 +524,62 @@ async fn state_once(hub: &dyn Hub, event: Draft) -> Result<()> {
     Ok(())
 }
 
+/// Why the dispatch document cannot be read, at this revision of it.
+#[derive(Debug)]
+pub struct Unread {
+    name: String,
+    pub at: u64,
+    why: String,
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { name, at, why } = self;
+        write!(f, "{name} at revision {at} cannot be read: {why}")
+    }
+}
+
+impl std::error::Error for Unread {}
+
+/// The document without its lease, which the kit keeps in a field of it, and the lease.
+fn split(mut doc: Doc) -> (Doc, Result<Option<LockRecord>>) {
+    let lease = doc.value.as_object_mut().and_then(|v| v.remove("_lease"));
+    let lease = lease.map(serde_json::from_value::<LockRecord>).transpose();
+    (doc, in_part("_lease", lease.map_err(Into::into)))
+}
+
+/// A field of a saved document, if it has it.
+fn part<T: DeserializeOwned>(value: &Value, name: &str) -> Result<Option<T>> {
+    let read = value.get(name).map(T::deserialize).transpose();
+    in_part(name, read.map_err(Into::into))
+}
+
+/// [lock_acquire], also where this holder still has the lease: it could not let go of it, or
+/// the answer to its write was lost. The new lease fences what is still on its way. A holder is
+/// one run of the lander, which has one journal of a repository at a time, so no other use of
+/// that lease is left (hgl-ai#5255).
+async fn take_lease(
+    hub: Arc<dyn Hub>,
+    name: &str,
+    holder: &str,
+    ttl: chrono::Duration,
+) -> Result<Lease> {
+    let held = match lock_acquire(hub.clone(), name, holder, ttl).await {
+        Err(e @ LeaseError::Held { .. }) => e,
+        done => return Ok(done?),
+    };
+    match lock_get(hub.as_ref(), name).await? {
+        Some(own) if own.holder == holder => {
+            Ok(lock_take_over(hub, name, holder, ttl, &own).await?)
+        }
+        _ => Err(held.into()),
+    }
+}
+
 impl Journal {
+    /// Take the lease. `holder` has no other journal of `repo` in use. A document that cannot
+    /// be read is left as it is, at its revision (hgl-ai#4371): the error names both, and the
+    /// part at fault.
     pub async fn acquire(
         hub: Arc<dyn Hub>,
         repo: &str,
@@ -311,22 +587,30 @@ impl Journal {
         ttl: chrono::Duration,
     ) -> Result<Self> {
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
-        let lease = lock_acquire(hub.clone(), &name, holder, ttl).await?;
+        Self::readable(hub.as_ref(), &name, repo).await?;
+        let lease = take_lease(hub.clone(), &name, holder, ttl).await?;
         let kept = match Self::restore(repo, lease.value()) {
             Ok(kept) => kept,
+            // Written since it was read.
             Err(err) => {
                 lease.release().await?;
+                Self::readable(hub.as_ref(), &name, repo).await?;
                 return Err(err);
             }
         };
+        let defaults = Figures::default();
         let mut journal = Self {
             hub,
             lease,
+            ttl,
             repo: repo.into(),
             kept,
             published: false,
             sent: Sent::Lost,
-            count_first: Figures::default().attempts_counted,
+            count_first: defaults.attempts_counted,
+            reason_chars: defaults.attempts_reason_chars,
+            compact_batch: defaults.dispatch_compact_batch,
+            mended: Default::default(),
         };
         if let Err(err) = journal.publish_queue().await {
             journal.release().await?;
@@ -335,24 +619,107 @@ impl Journal {
         Ok(journal)
     }
 
+    /// Whether the saved document can be read, without its lease.
+    async fn readable(hub: &dyn Hub, name: &str, repo: &str) -> Result<()> {
+        let Some(doc) = hub.doc_get(name).await? else {
+            return Ok(());
+        };
+        let (doc, lease) = split(doc);
+        match lease.and_then(|_| Self::restore(repo, &doc.value)) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(anyhow::Error::new(Unread {
+                name: name.into(),
+                at: doc.revision.0,
+                why: format!("{e:#}"),
+            })),
+        }
+    }
+
+    /// Whether the repository has a dispatch document. Taking the lease makes one.
+    pub(crate) async fn exists(hub: &dyn Hub, repo: &str) -> Result<bool> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        Ok(hub.doc_get(&name).await?.is_some())
+    }
+
     /// When the lease that another holder has now ends.
     pub async fn held_until(hub: &dyn Hub, repo: &str) -> Result<Option<Time>> {
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
         Ok(lock_get(hub, &name).await?.map(|r| r.until))
     }
 
+    /// The revision that the last write was sent at, also of one that failed.
+    pub fn revision(&self) -> Revision {
+        self.lease.revision()
+    }
+
+    /// Whether this very request is saved, read without the lease. `sent`: the
+    /// revision that its last write was sent at, 0 if there was none.
+    pub async fn saved(hub: &dyn Hub, repo: &str, sent: Revision, msg: &Message) -> Result<Saved> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        let queue = match hub.doc_get(&name).await? {
+            Some(doc) if doc.revision <= sent => return Ok(Saved::Unknown),
+            Some(doc) if doc.value.get("asks").is_some() => Queue::restore(repo, &doc.value)?,
+            Some(_) => Queue::new(repo)?,
+            None => {
+                ensure!(sent == Revision(0), "lost dispatch state");
+                Queue::new(repo)?
+            }
+        };
+        // Read after the queue: a request is written there before it leaves.
+        let entry = Self::entry(hub, repo, &queue, msg).await?;
+        Ok(match entry {
+            Some(entry) => Saved::Taken(Box::new(queue), entry),
+            None => Saved::No,
+        })
+    }
+
+    /// What the override `by` dropped or set aside, and what that left, read
+    /// without the lease.
+    pub async fn dropped(hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<(LandAsk, Value)>> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        let doc = hub.doc_get(&name).await?;
+        match doc.filter(|d| d.value.get("asks").is_some()) {
+            Some(doc) => {
+                let kept = Self::restore(repo, &doc.value)?;
+                let done = kept.dropped(hub, repo, by).await?;
+                Ok(done.map(|d| d.after(&kept.queue)))
+            }
+            None => Ok(None),
+        }
+    }
+
     fn restore(repo: &str, value: &Value) -> Result<Kept> {
         if value == &json!({}) {
-            return Ok(Kept {
-                queue: Queue::new(repo)?,
-                attempt: None,
-                dropped: None,
-                fences: Vec::new(),
-                refusal: None,
-                counted: Counted::default(),
-            });
+            return Kept::empty(repo);
         }
         let queue = Queue::restore(repo, value)?;
+        let attempt = in_part("attempt", Self::saved_attempt(repo, value, &queue))?;
+        let refusal = part::<Option<Refusal>>(value, "refusal")?.flatten();
+        if let Some(r) = &refusal {
+            in_part("refusal", queue.refusable(&r.ask))?;
+        }
+        let drops = match part(value, "drops")? {
+            Some(drops) => drops,
+            // Saved when only the last one was kept.
+            None => part::<Option<Dropped>>(value, "dropped")?
+                .flatten()
+                .into_iter()
+                .collect(),
+        };
+        Ok(Kept {
+            queue,
+            attempt,
+            drops,
+            ends: part(value, "ends")?.unwrap_or_default(),
+            fences: part(value, "fences")?.unwrap_or_default(),
+            refusal,
+            counted: part(value, "counted")?.unwrap_or_default(),
+            gates: part(value, "gates")?.unwrap_or_default(),
+            renewed: part(value, "renewed")?.unwrap_or_default(),
+        })
+    }
+
+    fn saved_attempt(repo: &str, value: &Value, queue: &Queue) -> Result<Option<Record>> {
         let raw = value.get("attempt").context("missing dispatch state")?;
         let attempt: Option<Record> = serde_json::from_value(raw.clone())?;
         ensure!(
@@ -362,31 +729,15 @@ impl Journal {
         if let Some(record) = &attempt {
             record.validate(repo)?;
         }
-        Self::check_front(&queue, attempt.as_ref())?;
-        let part = |name: &str| value.get(name).cloned().unwrap_or_default();
-        let refusal: Option<Refusal> = serde_json::from_value(part("refusal"))?;
-        if let Some(r) = &refusal {
-            queue.refusable(&r.ask).context("invalid saved refusal")?;
-        }
-        Ok(Kept {
-            queue,
-            attempt,
-            dropped: serde_json::from_value(part("dropped"))?,
-            fences: match value.get("fences") {
-                Some(fences) => serde_json::from_value(fences.clone())?,
-                None => Vec::new(),
-            },
-            refusal,
-            counted: match value.get("counted") {
-                Some(counted) => serde_json::from_value(counted.clone())?,
-                None => Counted::default(),
-            },
-        })
+        Self::check_front(queue, attempt.as_ref())?;
+        Ok(attempt)
     }
 
     fn check_front(queue: &Queue, attempt: Option<&Record>) -> Result<()> {
         let active = queue.active();
-        let expected = attempt.filter(|r| r.outstanding()).map(|r| &r.ask);
+        // An override has no entry.
+        let queued = attempt.filter(|r| r.outstanding() && r.over.is_none());
+        let expected = queued.map(|r| &r.ask);
         ensure!(active == expected, "attempt does not match active entry");
         Ok(())
     }
@@ -401,24 +752,103 @@ impl Journal {
     pub fn outstanding(&self) -> bool {
         self.record().is_some_and(Record::outstanding)
     }
+    /// The request of the override whose attempt waits to be settled.
+    pub fn overriding(&self) -> Option<&str> {
+        let own = |r: &&Record| r.outstanding() && r.over.is_some();
+        self.record().filter(own).map(|r| r.ask.request.as_str())
+    }
+    /// How the override `by` ended, until the kit has recorded its answer.
+    pub fn ended(&self, by: &str) -> Option<&Ended> {
+        self.kept.ends.get(by)
+    }
+    /// [Self::ended] by the saved journal, without its lease. The inner `None`: a push
+    /// of the override waits to be settled.
+    pub async fn of_override(hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Option<Ended>>> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        let Some(doc) = hub.doc_get(&name).await? else {
+            return Ok(None);
+        };
+        if let Some(ended) = doc.value["ends"].get(by) {
+            return Ok(Some(Some(serde_json::from_value(ended.clone())?)));
+        }
+        let attempt = &doc.value["attempt"];
+        let open = attempt["over"].is_object()
+            && attempt["ask"]["request"] == by
+            && (attempt["state"] == "Dispatched" || attempt["state"] == "Landed");
+        Ok(open.then_some(None))
+    }
+    /// Keep how the override `by` ended. Those that the kit has recorded go.
+    async fn end(&self, kept: &mut Kept, by: &str, ended: Ended) -> Result<()> {
+        for id in self.kept.ends.keys() {
+            let record = format!("doc.lander.override.{id}");
+            if self.hub.doc_get(&record).await?.is_some() {
+                kept.ends.remove(id);
+            }
+        }
+        kept.ends.insert(by.into(), ended);
+        Ok(())
+    }
     /// The first attempts, and what became of each.
     pub fn counted(&self) -> &Counted {
         &self.kept.counted
     }
-    /// Count this many attempts from now on.
-    pub fn count_first(&mut self, attempts: u32) {
-        self.count_first = attempts;
+    /// Count this many attempts from now on, each with this much of the forge's reason.
+    pub fn count_first(&mut self, attempts: u32, reason_chars: usize) {
+        (self.count_first, self.reason_chars) = (attempts, reason_chars);
+    }
+    /// Move at most this many spent requests, fences and drops, of each, out of the dispatch
+    /// document on each save.
+    pub fn compact_batch(&mut self, batch: usize) {
+        self.compact_batch = batch.max(1);
+    }
+    /// Where to say from now on which documents were rebuilt.
+    pub(crate) fn mended_to(&mut self, mended: Arc<Mended>) {
+        self.mended = mended;
+    }
+    /// What became of an attempt that did not land. `None`: it was never pushed.
+    fn missed(&self) -> Option<Fate> {
+        match &self.sent {
+            Sent::No => None,
+            Sent::Lost => Some(Fate::Lost),
+            Sent::Yes(refusal) => Some(Fate::refused(refusal.clone(), self.reason_chars)),
+        }
+    }
+    /// The merge of the last landing that is stated, and the forge's identity then.
+    pub fn stated(&self) -> Option<(String, String)> {
+        let done = self.record().filter(|r| r.state == State::Finished)?;
+        Some((done.staged.merge.clone(), done.primary.clone()))
     }
     /// The entry whose refusal is not stated yet.
     pub fn refusing(&self) -> Option<&LandAsk> {
         self.kept.refusal.as_ref().map(|r| &r.ask)
     }
+    /// Let the lease go. A save whose answer was lost has moved the document past what this
+    /// holder knows, with its lease still in force. That one is taken over first, by its own
+    /// token, so nobody waits for its end.
     pub async fn release(self) -> Result<bool> {
-        Ok(self.lease.release().await?)
+        let (name, record) = (self.lease.name().to_owned(), self.lease.record().clone());
+        if self.lease.release().await? {
+            return Ok(true);
+        }
+        if lock_get(self.hub.as_ref(), &name).await?.as_ref() != Some(&record) {
+            return Ok(false);
+        }
+        let own = lock_take_over(self.hub, &name, &record.holder, self.ttl, &record).await;
+        match own {
+            Ok(own) => Ok(own.release().await?),
+            // Another holder came between.
+            Err(LeaseError::Held { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
     /// When the lease ends, unless it is refreshed.
     pub fn until(&self) -> Time {
         self.lease.record().until
+    }
+    /// Which lease this is. A save can give up the lease and take another one
+    /// ([Self::save_if]), and a holder can have come between.
+    pub(crate) fn lease_token(&self) -> &str {
+        &self.lease.record().token
     }
     pub async fn refresh(&mut self) -> Result<()> {
         self.lease.refresh().await?;
@@ -467,19 +897,27 @@ impl Journal {
 
     /// The entry that took this very request, even if it has left since.
     pub async fn taken(&self, msg: &Message) -> Result<Option<String>> {
+        Self::entry(self.hub.as_ref(), &self.repo, self.queue(), msg).await
+    }
+
+    async fn entry(
+        hub: &dyn Hub,
+        repo: &str,
+        queue: &Queue,
+        msg: &Message,
+    ) -> Result<Option<String>> {
         let id = &msg.env.id;
-        let queue = self.queue();
         if queue.holds(id) {
             let entry = queue.entry_of(id).filter(|_| queue.accepted(msg));
             return Ok(entry.map(str::to_owned));
         }
-        let spent = self.spent(id).await?;
+        let spent = Self::spent(hub, repo, id).await?;
         Ok(spent.and_then(|s| s.entry_of(msg)))
     }
 
-    async fn spent(&self, id: &str) -> Result<Option<Spent>> {
-        let key = queue::spent_key(&self.repo, id)?;
-        let doc = self.hub.doc_get(&key).await?;
+    async fn spent(hub: &dyn Hub, repo: &str, id: &str) -> Result<Option<Spent>> {
+        let key = queue::spent_key(repo, id)?;
+        let doc = hub.doc_get(&key).await?;
         let spent = doc.map(|d| serde_json::from_value(d.value));
         spent.transpose().context("invalid spent Land request")
     }
@@ -492,18 +930,52 @@ impl Journal {
             return Ok(past);
         };
         if !self.queue().holds(&msg.env.id) {
-            past.spent = self.spent(&msg.env.id).await?;
+            past.spent = Self::spent(self.hub.as_ref(), &self.repo, &msg.env.id).await?;
         }
-        let key = queue::newest_key(&self.repo, pr)?;
-        let doc = self.hub.doc_get(&key).await?;
-        let newest = doc.map(|d| serde_json::from_value(d.value));
         let place = queue::place_key(&self.repo, msg.place.seq)?;
-        if let Some(doc) = self.hub.doc_get(&place).await? {
-            let id = doc.value["request"].as_str();
-            past.place = Some(id.context("invalid spent REQ place")?.into());
-        }
-        past.newest = newest.transpose().context("invalid newest Land request")?;
+        past.place = self.beside(&place).await?.map(|p: SpentPlace| p.request);
+        past.newest = self.beside(&queue::newest_key(&self.repo, pr)?).await?;
         Ok(past)
+    }
+
+    /// A document beside the queue. One that does not read goes: it would refuse each ask
+    /// that it concerns, for good.
+    async fn beside<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let Some(doc) = self.hub.doc_get(key).await? else {
+            return Ok(None);
+        };
+        if let Ok(read) = T::deserialize(&doc.value) {
+            return Ok(Some(read));
+        }
+        self.mend(&doc, None, "what it said is not known any more")
+            .await?;
+        Ok(None)
+    }
+
+    /// [unread::mend] of a document beside the queue (hgl-ai#5255).
+    async fn mend(&self, doc: &Doc, new: Option<Value>, how: &str) -> Result<()> {
+        unread::mend(self.hub.as_ref(), &self.mended, doc, new, how).await
+    }
+
+    /// [write_once] of what a save moves out of the dispatch document. One that is there and
+    /// does not read is written anew, as it would hold up every save.
+    async fn move_out<T: DeserializeOwned>(&self, key: &str, value: Value) -> Result<()> {
+        let hub = self.hub.as_ref();
+        match hub.doc_create(key, value.clone()).await {
+            Err(HubError::Conflict { .. }) => {}
+            created => return Ok(created.map(drop)?),
+        }
+        let old = hub.doc_get(key).await?;
+        let old = old.with_context(|| format!("lost document {key}"))?;
+        if old.value == value {
+            return Ok(());
+        }
+        ensure!(
+            T::deserialize(&old.value).is_err(),
+            "conflicting document {key}"
+        );
+        self.mend(&old, Some(value), "written anew from the queue")
+            .await
     }
 
     /// Give each spent request a document of its own before the queue lets it
@@ -514,9 +986,10 @@ impl Journal {
         let mut newest = BTreeMap::<u64, Newest>::new();
         for (id, a) in spent {
             let key = queue::spent_key(&self.repo, id)?;
-            write_once(hub, &key, json!(a.spent(id))).await?;
+            self.move_out::<Spent>(&key, json!(a.spent(id))).await?;
             let key = queue::place_key(&self.repo, a.seq())?;
-            write_once(hub, &key, json!({"request": id})).await?;
+            let place = json!({"request": id});
+            self.move_out::<SpentPlace>(&key, place).await?;
             let pr = a.pr().context("missing PR")?;
             if newest.get(&pr).is_none_or(|n| n.seq < a.seq()) {
                 newest.insert(pr, a.newest(id));
@@ -528,8 +1001,11 @@ impl Journal {
                 hub.doc_create(&key, json!(new)).await?;
                 continue;
             };
-            let known: Newest =
-                serde_json::from_value(old.value).context("invalid newest Land request")?;
+            let Ok(known) = Newest::deserialize(&old.value) else {
+                let how = "written anew with the newest ask that this save moves";
+                self.mend(&old, Some(json!(new)), how).await?;
+                continue;
+            };
             if known.seq < new.seq {
                 hub.doc_update(&key, json!(new), old.revision).await?;
             }
@@ -545,27 +1021,94 @@ impl Journal {
             hub.doc_create(&key, json!(fence)).await?;
             return Ok(());
         };
-        let known: Fence = serde_json::from_value(old.value).context("invalid fence")?;
-        // The places of two EVTs do not compare. The one made later is newer.
-        if (known.made, known.after) < (fence.made, fence.after) {
+        let Ok(known) = Fence::deserialize(&old.value) else {
+            let how = "written anew from the queue";
+            return self.mend(&old, Some(json!(fence)), how).await;
+        };
+        if known.at() < fence.at() {
             hub.doc_update(&key, json!(fence), old.revision).await?;
         }
         Ok(())
     }
 
-    /// A landing ends the fences of its pull request.
+    /// A landing ends the fences of its pull request. Each stays as a document that says so,
+    /// also one that was still in the dispatch document: a former holder's
+    /// [Self::archive_fence] can be on its way, without the lease, and would bring back one
+    /// that is not there (hgl-ai#5255).
+    ///
+    /// This holder can be the former one by now, and the next one can have archived a later
+    /// drop. So the lease is confirmed between the reads and the writes: a drop that is later
+    /// than that has moved the revision.
     async fn end_fences(&self, pr: u64) -> Result<()> {
+        for fence in self.kept.fences.iter().filter(|f| f.pr == pr) {
+            self.archive_fence(fence).await?;
+        }
+        let mut docs = Vec::new();
         for key in self.hub.doc_keys(&fences_key(&self.repo, pr)?).await? {
-            if let Some(doc) = self.hub.doc_get(&key).await? {
-                self.hub.doc_delete(&key, doc.revision).await?;
+            docs.extend(self.hub.doc_get(&key).await?);
+        }
+        self.confirm().await?;
+        for doc in docs {
+            match Fence::deserialize(&doc.value) {
+                Ok(fence) if fence.ended => {}
+                Ok(fence) => {
+                    let end = json!(fence.end());
+                    self.hub.doc_update(&doc.name, end, doc.revision).await?;
+                }
+                Err(_) => self.mend(&doc, None, "a landing ended the fence").await?,
             }
         }
         Ok(())
     }
 
     async fn save(&mut self, mut kept: Kept) -> Result<()> {
+        let value = self.document(&mut kept).await?;
+        let token = self.lease.revision();
+        fenced_write(&mut self.lease, token, value).await?;
+        self.kept = kept;
+        self.published = false;
+        self.publish_queue().await
+    }
+
+    /// [Self::save], where `allowed` is asked last before the journal is written. The kit's
+    /// fenced write confirms the lease by a read of the hub, and the settings can change
+    /// during that. So the lease is confirmed here, before `allowed`. Then one write at its
+    /// revision saves and gives up the lease, which is taken again after it. What the hub's
+    /// own update reads first, and the way of the write, still come after `allowed`.
+    async fn save_if(&mut self, mut kept: Kept, allowed: &Allowed<'_>) -> Result<()> {
+        let value = self.document(&mut kept).await?;
+        let name = self.lease.name().to_owned();
+        let record = self.lease.record().clone();
+        let lost = || LeaseError::LeaseLost { name: name.clone() };
+        let token = self.lease.revision();
+        // The revision alone does not show the lease: in a bucket that was made again another
+        // holder's can have the same one.
+        let mut held = self.lease.value().clone();
+        held["_lease"] = json!(record);
+        let doc = self.hub.doc_get(&name).await?;
+        if doc.is_none_or(|doc| doc.revision != token || doc.value != held)
+            || self.hub.clock().now() >= record.until
+        {
+            return Err(lost().into());
+        }
+        allowed()?;
+        self.hub.doc_update(&name, value.clone(), token).await?;
+        // After an error here it is saved, and the next request finds its answer.
+        self.lease = lock_acquire(self.hub.clone(), &name, &record.holder, self.ttl).await?;
+        if self.lease.value() != &value {
+            // Another holder came between.
+            return Err(lost().into());
+        }
+        self.kept = kept;
+        self.published = false;
+        self.publish_queue().await
+    }
+
+    /// What a save of `kept` writes. What is moved out of it before that holds already.
+    async fn document(&self, kept: &mut Kept) -> Result<Value> {
         Self::check_front(&kept.queue, kept.attempt.as_ref())?;
-        let spent = kept.queue.compact(&self.kept.queue, MOVED);
+        let batch = self.compact_batch;
+        let spent = kept.queue.compact(&self.kept.queue, batch);
         self.archive(&spent).await?;
         // Only those that a save has made hold already.
         let saved = |f: &&Fence| self.kept.fences.contains(f);
@@ -573,32 +1116,59 @@ impl Journal {
             .fences
             .iter()
             .filter(saved)
-            .take(MOVED)
+            .take(batch)
             .cloned()
             .collect();
         for fence in &old {
             self.archive_fence(fence).await?;
         }
         kept.fences.retain(|f| !old.contains(f));
-        let mut value = serde_json::to_value(&kept.queue)?;
-        value["attempt"] = json!(kept.attempt);
-        if let Some(dropped) = &kept.dropped {
-            value["dropped"] = json!(dropped);
+        let saved = |d: &&Dropped| self.kept.drops.contains(d);
+        let old: Vec<_> = kept
+            .drops
+            .iter()
+            .filter(saved)
+            .take(batch)
+            .cloned()
+            .collect();
+        for drop in &old {
+            let key = Dropped::key(&self.repo, &drop.by)?;
+            self.move_out::<Dropped>(&key, json!(drop)).await?;
         }
-        if !kept.fences.is_empty() {
-            value["fences"] = json!(kept.fences);
+        kept.drops.retain(|d| !old.contains(d));
+        for id in self.kept.renewed.keys() {
+            let record = format!("doc.lander.override.{id}");
+            if self.hub.doc_get(&record).await?.is_some() {
+                kept.renewed.remove(id);
+            }
         }
-        if let Some(refusal) = &kept.refusal {
-            value["refusal"] = json!(refusal);
+        let asks = kept.queue.asks();
+        kept.gates
+            .retain(|gate| asks.iter().any(|ask| ask.request == gate.request));
+        kept.value()
+    }
+
+    /// The main that each gate of an open ask was last asked for on.
+    pub fn gates(&self) -> &[AskedOn] {
+        &self.kept.gates
+    }
+
+    /// Save these before their requests leave. Each replaces the earlier one of its gate,
+    /// and a changed one goes last: they are in the order asked for.
+    pub async fn ask_gates(&mut self, gates: Vec<AskedOn>) -> Result<()> {
+        let mut kept = self.kept.clone();
+        for new in gates {
+            let of = |old: &AskedOn| old.is_of(&new.request, &new.unit, &new.platform);
+            // More than one can be saved, where the document was edited.
+            if !kept.gates.iter().filter(|old| of(old)).eq([&new]) {
+                kept.gates.retain(|old| !of(old));
+                kept.gates.push(new);
+            }
         }
-        if !kept.counted.is_empty() {
-            value["counted"] = json!(kept.counted);
+        if kept.gates == self.kept.gates {
+            return Ok(());
         }
-        let token = self.lease.revision();
-        fenced_write(&mut self.lease, token, value).await?;
-        self.kept = kept;
-        self.published = false;
-        self.publish_queue().await
+        self.save(kept).await
     }
 
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
@@ -616,7 +1186,10 @@ impl Journal {
         }
         if let Some(r) = &kept.refusal {
             let open = kept.queue.refusable(&r.ask);
-            open.context(NotNow("the refusal of the earlier ask is not stated yet"))?;
+            open.context(NotNow(
+                "the refusal of the earlier ask is not stated yet. If it stays so, line 1 of \
+                 that ask's status has the command that drops it",
+            ))?;
         }
         self.save(kept).await
     }
@@ -628,36 +1201,42 @@ impl Journal {
         Ok(action)
     }
 
+    /// [Self::dropped] under the lease.
+    pub async fn dropped_by(&self, by: &str) -> Result<Option<(LandAsk, Value)>> {
+        let done = self.kept.dropped(self.hub.as_ref(), &self.repo, by).await?;
+        Ok(done.map(|d| d.after(self.queue())))
+    }
+
     /// [Self::withdraw] for the override `by`, whose answer is saved with it.
     /// `None`: there is no such entry. After an error the drop may be saved.
     /// Ask again under a new lease: that fences a write still on its way.
-    /// `tail`: EVT as it was before this drop.
+    /// `tail`: EVT as it was before this drop. `allowed` is asked last before the save.
     pub async fn drop_ask(
         &mut self,
         by: &str,
         item: &Value,
         tail: &hub::StreamState,
+        allowed: &Allowed<'_>,
     ) -> Result<Option<(LandAsk, Withdrawal)>> {
-        if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
-            let action = match self.queue().asks().contains(&done.ask) {
-                true => Withdrawal::Reconcile,
-                false => Withdrawal::Removed,
-            };
-            return Ok(Some((done.ask, action)));
+        let done = self.kept.dropped(self.hub.as_ref(), &self.repo, by);
+        if let Some(done) = done.await? {
+            return Ok(Some(done.answer(self.queue())));
         }
         let ask = self.queue().asks().iter().find(|a| a.matches_item(item));
-        let Some(ask) = ask.filter(|a| self.refusing() != Some(*a)).cloned() else {
+        let Some(ask) = ask.cloned() else {
             return Ok(None);
         };
         let mut kept = self.kept.clone();
+        // Its refusal could not be stated, and is not tried again (#4306).
+        kept.refusal = kept.refusal.filter(|r| r.ask != ask);
         let action = kept.queue.withdraw(item)?;
-        kept.dropped = Some(Dropped {
+        kept.drops.push(Dropped {
             by: by.into(),
             ask: ask.clone(),
             aside: None,
         });
-        kept.fence(&ask, tail);
-        self.save(kept).await?;
+        kept.fence(&ask, tail, self.revision());
+        self.save_if(kept, allowed).await?;
         Ok(Some((ask, action)))
     }
 
@@ -665,23 +1244,23 @@ impl Journal {
     /// it (#4297). `now`: the forge's identity.
     pub fn stuck(&self, why: &anyhow::Error, now: &str) -> Stuck {
         let why = format!("{why:#}");
-        let Some(r) = self.record() else {
-            return Stuck(why);
-        };
-        // A status line is cut at its end, and the command has to fit.
-        let why: String = why.chars().take(100).collect();
-        let a = &r.ask;
-        Stuck(format!(
-            "{why}. If the forge is no copy, set it aside: hgl-ai land override drop {}#{} {} \
-             --at {} --ask-id {} --attempt {} --was {} --receiver {now} --reason TEXT",
-            a.repo, a.pr, a.head, a.revision, a.request, r.nonce, r.primary
-        ))
+        match self.record() {
+            Some(record) => record.stuck(&why, now),
+            None => Stuck(why),
+        }
+    }
+
+    /// Whether the last attempt, which is over, lets no other follow.
+    pub async fn blocks(&self, remote: &Remotes) -> Option<Stuck> {
+        let now = remote.identity().await.ok()?;
+        self.follows(remote, &now).await.err()?.downcast().ok()
     }
 
     /// Set the last attempt aside for the override `by`, so that it holds up no
     /// other. Its own ask leaves the queue. The operator vouches that the forge is
     /// no copy, and for an attempt that is not over also says what became of it.
-    /// The answer has that ask, and what was set aside.
+    /// The answer has that ask, and what was set aside. `allowed` is asked last before
+    /// the mark moves, and again before the save.
     pub async fn set_aside(
         &mut self,
         by: &str,
@@ -689,8 +1268,10 @@ impl Journal {
         tail: &hub::StreamState,
         remote: &Remotes,
         named: &Aside,
+        allowed: &Allowed<'_>,
     ) -> Result<(LandAsk, Value)> {
-        if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
+        let done = self.kept.dropped(self.hub.as_ref(), &self.repo, by);
+        if let Some(done) = done.await? {
             let set_aside = done.aside.context("that override set no attempt aside")?;
             return Ok((done.ask, set_aside));
         }
@@ -712,9 +1293,11 @@ impl Journal {
         );
         // Before main is read: no push of it can land after this.
         let mark = match named.outcome {
-            Some(_) => Some(remote.advance_mark().await?),
+            Some(_) => Some(remote.advance_mark_if(allowed).await?),
             None => None,
         };
+        // An override has no entry to take out, and its head no ask to fence.
+        let queued = record.over.is_none();
         let main = match remote.on_primary(&record.staged).await {
             Ok(true) => "main holds",
             Ok(false) => "main does not hold",
@@ -739,25 +1322,38 @@ impl Journal {
         let mut kept = self.kept.clone();
         kept.attempt = None;
         let first = self.count_first;
+        let missed = match named.outcome {
+            Some(outcome) => outcome == Said::Missed,
+            None => record.state == State::Missed,
+        };
+        if missed && !queued {
+            self.end(&mut kept, &ask.request, Ended::SetAside).await?;
+        }
         match (named.outcome, mark) {
             (Some(Said::Landed), Some(mark)) => {
                 ensure!(
                     main == "main holds",
                     "{main} that landing, so it cannot be stated"
                 );
-                kept.queue.withdraw(item)?;
+                if queued {
+                    kept.queue.withdraw(item)?;
+                    kept.fence(&ask, tail, self.revision());
+                }
                 kept.counted.add(&record.nonce, Fate::Landed, first);
                 // What is left is to state it, as after any landing.
                 (record.primary, record.mark) = (named.receiver.clone(), mark);
                 record.state = State::Landed;
                 kept.attempt = Some(record);
-                kept.fence(&ask, tail);
             }
             (Some(_), _) => {
-                kept.queue.withdraw(item)?;
-                kept.queue.settle(&ask, false)?;
-                kept.counted.add(&record.nonce, Fate::Unknown, first);
-                kept.fence(&ask, tail);
+                if queued {
+                    kept.queue.withdraw(item)?;
+                    kept.queue.settle(&ask, false)?;
+                    kept.fence(&ask, tail, self.revision());
+                }
+                if let Some(fate) = self.missed() {
+                    kept.counted.add(&record.nonce, fate, first);
+                }
             }
             // It missed, and its ask waits for another attempt.
             (None, _) => {
@@ -765,16 +1361,16 @@ impl Journal {
                 let mut left = asks.filter(|a| self.refusing() != Some(*a));
                 if let Some(left) = left.find(|a| a.request == ask.request) {
                     kept.queue.refuse(left)?;
-                    kept.fence(&ask, tail);
+                    kept.fence(&ask, tail, self.revision());
                 }
             }
         }
-        kept.dropped = Some(Dropped {
+        kept.drops.push(Dropped {
             by: by.into(),
             ask: ask.clone(),
             aside: Some(set_aside.clone()),
         });
-        self.save(kept).await?;
+        self.save_if(kept, allowed).await?;
         Ok((ask, set_aside))
     }
 
@@ -791,16 +1387,32 @@ impl Journal {
             Some(of) if of != made => 0,
             _ => f.after,
         };
-        let mut fences = self.kept.fences.iter();
-        let fence = fences.find(|f| (f.pr, f.task, &*f.head) == (pr, task, head));
-        if let Some(fence) = fence {
-            return Ok(Some(after(fence)));
-        }
         let key = format!("{}{task}.{head}", fences_key(&self.repo, pr)?);
-        let Some(doc) = self.hub.doc_get(&key).await? else {
+        let doc = self.hub.doc_get(&key).await?;
+        let moved = doc.as_ref().and_then(|d| Fence::deserialize(&d.value).ok());
+        let fences = self.kept.fences.iter();
+        let fences = fences.filter(|f| (f.pr, f.task, &*f.head) == (pr, task, head));
+        // Where the dispatch document was edited, it can have more than one, and one that is
+        // older than the fence's own document.
+        if let Some(fence) = fences.chain(&moved).max_by_key(|f| f.at()) {
+            return Ok((!fence.ended).then(|| after(fence)));
+        }
+        let Some(doc) = doc else {
             return Ok(None);
         };
-        let fence: Fence = serde_json::from_value(doc.value).context("invalid fence")?;
+        // Where the drop was is not known, so only a push from now on ends it.
+        let evt = self.hub.stream_state("evt.>").await?;
+        let fence = Fence {
+            pr,
+            task,
+            head: head.into(),
+            after: evt.last,
+            made: Some(evt.created),
+            over: self.revision().0,
+            ended: false,
+        };
+        let how = "the head counts as dropped now";
+        self.mend(&doc, Some(json!(fence)), how).await?;
         Ok(Some(after(&fence)))
     }
 
@@ -834,50 +1446,70 @@ impl Journal {
         self.save(kept).await
     }
 
+    /// The identity of the forge, where an attempt can be made on it. Before any
+    /// write: the receiver that answered for the change takes it.
+    async fn primary(&self, remote: &Remotes, gate: &Gate<'_>) -> Result<String> {
+        let primary = remote.identity().await?;
+        if let Ok(asked) = gate.asked {
+            ensure!(asked.receiver == primary, OTHER_PRIMARY);
+        }
+        self.follows(remote, &primary).await?;
+        Ok(primary)
+    }
+
+    /// The ask of this head, for the proof that [Self::dispatch] needs. A copy of the
+    /// forge gets no read of the risk either.
+    pub async fn proving(
+        &mut self,
+        remote: &Remotes,
+        gate: &Gate<'_>,
+        staged: &Staged,
+    ) -> Result<Proving> {
+        self.primary(remote, gate).await?;
+        ensure!(self.overriding().is_none(), UNSETTLED);
+        self.refresh().await?;
+        let ask = self.to_dispatch(staged)?;
+        // Not worth a read of the forge where it cannot begin.
+        self.kept.queue.clone().begin(&ask)?;
+        Ok(Proving {
+            hub: self.hub.clone(),
+            ask,
+            until: self.until(),
+        })
+    }
+
+    fn to_dispatch(&self, staged: &Staged) -> Result<LandAsk> {
+        let mut asks = self.queue().asks().iter();
+        let ask = asks.find(|a| a.pr == staged.pr && a.head == staged.head);
+        let ask = ask.context("not queued")?;
+        ensure!(self.refusing() != Some(ask), "the ask is being refused");
+        Ok(ask.clone())
+    }
+
     /// Re-read the retained policy under the lease. Save the exact review,
     /// task, gate and one-use Git mark before the only push of this attempt.
     /// On any ambiguous result the next action is recovery, never a resend.
+    /// `proof`: of [Self::proving], for this one attempt.
     /// `read`: how far EVT was read, after the last call of `current_evt`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn dispatch(
         &mut self,
         remote: &Remotes,
         staged: Staged,
         mark: String,
         gate: &Gate<'_>,
+        proof: &Proof,
         current_evt: impl AsyncFn() -> Result<u64>,
         read: impl Fn() -> u64,
     ) -> Result<()> {
         self.sent = Sent::No;
-        // Before any write. The receiver that answered for the change takes it.
-        let primary = remote.identity().await?;
-        if let Ok(asked) = gate.asked {
-            ensure!(asked.receiver == primary, OTHER_PRIMARY);
-        }
-        // An attempt that is over binds none to its identity, which `renew`
-        // replaces (#4297). A backup need not have its mark then.
-        if let Some(old) = &self.kept.attempt {
-            let bound = match old.primary == primary {
-                true => remote.bound(&old.mark).await.map(drop),
-                false if old.outstanding() => Err(anyhow::anyhow!(OTHER_PRIMARY)),
-                false => Ok(()),
-            };
-            bound.map_err(|e| self.stuck(&e, &primary))?;
-        }
+        // Again: the forge was waited for since [Self::proving].
+        let primary = self.primary(remote, gate).await?;
+        ensure!(self.overriding().is_none(), UNSETTLED);
         self.refresh().await?;
         let mut kept = self.kept.clone();
-        let ask = kept
-            .queue
-            .asks()
-            .iter()
-            .find(|a| a.pr == staged.pr && a.head == staged.head)
-            .context("not queued")?
-            .clone();
-        ensure!(self.refusing() != Some(&ask), "the ask is being refused");
+        let ask = self.to_dispatch(&staged)?;
         let active = kept.queue.begin(&ask)?;
-        // Before anything is saved: without the proof there is no attempt.
-        let until = self.lease.record().until;
-        let proof = gate.prove(self.hub.as_ref(), &ask, until).await?;
-        self.refresh().await?;
         let (decision, _) = gate
             .check(
                 self.hub.as_ref(),
@@ -885,23 +1517,13 @@ impl Journal {
                 &ask,
                 &staged,
                 &mark,
-                &proof,
+                proof,
                 &current_evt,
             )
             .await?;
         let asked = gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
         let before = decision.before(self.hub.as_ref()).await?;
-        if let Some(old) = &self.kept.attempt {
-            let landed = old.state == State::Finished && old.staged.merge == staged.merge;
-            let why = match (old.mark == mark, landed) {
-                (true, _) => Some("spent mark"),
-                (_, true) => Some("already landed"),
-                _ => None,
-            };
-            if let Some(why) = why {
-                return Err(self.stuck(&anyhow::anyhow!(why), &primary).into());
-            }
-        }
+        self.unspent(&staged, &mark, &primary)?;
         let record = Record {
             ask: active,
             staged,
@@ -912,6 +1534,7 @@ impl Journal {
             unit: decision.changed()?.clone(),
             proofs: decision.proofs(),
             read: decision.read.clone(),
+            over: None,
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
@@ -925,7 +1548,7 @@ impl Journal {
                 &record.ask,
                 &record.staged,
                 &record.mark,
-                &proof,
+                proof,
                 &current_evt,
             )
             .await?;
@@ -948,7 +1571,7 @@ impl Journal {
             head: record.staged.head.clone(),
             visit: asked.visit.clone(),
             by: By::Rules,
-            evidence: current.evidence(asked, before, read()),
+            evidence: Some(current.evidence(asked, before, read())),
         };
         let attempt = Attempt::new(&record.primary, &record.nonce, Some(land));
         let next = remote.mark(&record.mark, &attempt).await?;
@@ -958,11 +1581,127 @@ impl Journal {
         // One delivered since the tail read is known, though the documents do
         // not show it yet.
         ensure!(!(gate.news)(), "news of the change during the last checks");
+        self.push(remote, &record, &next).await
+    }
+
+    /// Whether another attempt can follow the last one on this primary. One that is
+    /// over binds none to its identity, which `renew` replaces (#4297). A backup need
+    /// not have its mark then.
+    async fn follows(&self, remote: &Remotes, primary: &str) -> Result<()> {
+        let Some(old) = &self.kept.attempt else {
+            return Ok(());
+        };
+        let bound = match old.primary == primary {
+            true => remote.bound(&old.mark).await.map(drop),
+            false if old.outstanding() => Err(anyhow::anyhow!(OTHER_PRIMARY)),
+            false => Ok(()),
+        };
+        Ok(bound.map_err(|e| self.stuck(&e, primary))?)
+    }
+
+    /// Neither the mark nor the merge is the last attempt's.
+    fn unspent(&self, staged: &Staged, mark: &str, primary: &str) -> Result<()> {
+        let Some(old) = &self.kept.attempt else {
+            return Ok(());
+        };
+        let landed = old.state == State::Finished && old.staged.merge == staged.merge;
+        let why = match (old.mark == mark, landed) {
+            (true, _) => "spent mark",
+            (_, true) => "already landed",
+            _ => return Ok(()),
+        };
+        Err(self.stuck(&anyhow::anyhow!(why), primary).into())
+    }
+
+    /// The one push of an override (#4306). It sets the evidence aside and nothing
+    /// else: the receiver, the head, the base, the visit and the mark are checked as
+    /// in [Self::dispatch], and it is settled in the same way. `ask` names the
+    /// override's request, and `answered` the receiver and the visit. `allowed` is asked
+    /// last before the push. An attempt that stops before its push is saved as missed:
+    /// with nothing on its way there is nothing to fence, so no mark moves for it. Where
+    /// that cannot be saved, it is settled as one that may have been pushed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_over(
+        &mut self,
+        remote: &Remotes,
+        ask: LandAsk,
+        staged: Staged,
+        mark: String,
+        answered: (&str, &str),
+        over: Over,
+        allowed: &Allowed<'_>,
+    ) -> Result<()> {
+        ensure!(!self.outstanding(), UNSETTLED);
+        self.sent = Sent::No;
+        let (receiver, visit) = answered;
+        let primary = remote.identity().await?;
+        ensure!(receiver == primary, OTHER_PRIMARY);
+        self.follows(remote, &primary).await?;
+        self.unspent(&staged, &mark, &primary)?;
+        let record = Record {
+            ask,
+            staged,
+            primary,
+            mark,
+            nonce: hub::new_id(),
+            unit: GateUnit {
+                unit: crate::plan::REPOSITORY.into(),
+                platforms: Vec::new(),
+            },
+            proofs: Vec::new(),
+            read: None,
+            review: Judgement {
+                revision: None,
+                outcome: Outcome::Unreadable("set aside by an override".into()),
+            },
+            over: Some(over),
+            state: State::Dispatched,
+        };
+        record.validate(&self.repo)?;
+        self.refresh().await?;
+        let mut kept = self.kept.clone();
+        kept.attempt = Some(record.clone());
+        self.save(kept).await?;
+        let next = async {
+            remote.ready(&record.staged, &record.mark).await?;
+            let land = Land {
+                pr: record.staged.pr,
+                base: record.staged.main.clone(),
+                head: record.staged.head.clone(),
+                visit: visit.into(),
+                by: By::Override,
+                evidence: None,
+            };
+            let attempt = Attempt::new(&record.primary, &record.nonce, Some(land));
+            let next = remote.mark(&record.mark, &attempt).await?;
+            self.refresh().await?;
+            allowed()?;
+            Ok::<_, anyhow::Error>(next)
+        }
+        .await;
+        match next {
+            Ok(next) => self.push(remote, &record, &next).await,
+            // Nothing can be saved now. The next holder settles it.
+            Err(e) if e.is::<LeaseError>() || e.is::<HubError>() => Err(e),
+            Err(e) => {
+                let mut kept = self.kept.clone();
+                kept.attempt = Some(Record {
+                    state: State::Missed,
+                    ..record
+                });
+                self.save(kept).await?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Push an attempt that is saved, once.
+    async fn push(&mut self, remote: &Remotes, record: &Record, next: &str) -> Result<()> {
         // After the blocking settings read and immediately before the push.
         // A former holder stops here even before a successor advances the mark.
         self.require_held()?;
         self.sent = Sent::Yes(None);
-        let pushed = remote.land(&record.staged, &record.mark, &next).await?;
+        let pushed = remote.land(&record.staged, &record.mark, next).await?;
         if pushed.taken {
             return Ok(());
         }
@@ -1013,11 +1752,9 @@ impl Journal {
                     .resume(&record.staged, &record.mark, &record.primary)
                     .await?;
                 let mut kept = self.kept.clone();
-                let outcome = match (landed, &self.sent) {
-                    (true, _) => Some(Fate::Landed),
-                    (false, Sent::No) => None,
-                    (false, Sent::Lost) => Some(Fate::Unknown),
-                    (false, Sent::Yes(refusal)) => Some(refusal.clone().into()),
+                let outcome = match landed {
+                    true => Some(Fate::Landed),
+                    false => self.missed(),
                 };
                 if let Some(outcome) = outcome {
                     let first = self.count_first;
@@ -1026,7 +1763,9 @@ impl Journal {
                 if landed {
                     record.state = State::Landed;
                 } else {
-                    kept.queue.settle(&record.ask, false)?;
+                    if record.over.is_none() {
+                        kept.queue.settle(&record.ask, false)?;
+                    }
                     record.state = State::Missed;
                 }
                 kept.attempt = Some(record);
@@ -1054,7 +1793,20 @@ impl Journal {
         state_once(self.hub.as_ref(), record.landed()?).await?;
         self.end_fences(record.ask.pr).await?;
         let mut kept = self.kept.clone();
-        kept.queue.settle(&record.ask, true)?;
+        if let Some(over) = &record.over {
+            // An ask for this head has what it asked for. One whose refusal is still to
+            // be stated ends by that.
+            let refusing = self.refusing().map(|a| a.request.as_str());
+            kept.queue.landed(record.ask.pr, &record.ask.head, refusing);
+            let landed = Ended::Landed(Merged {
+                merge: record.staged.merge.clone(),
+                previous_main: record.staged.main.clone(),
+                unmet: over.unmet.clone(),
+            });
+            self.end(&mut kept, &record.ask.request, landed).await?;
+        } else {
+            kept.queue.settle(&record.ask, true)?;
+        }
         kept.fences.retain(|f| f.pr != record.ask.pr);
         record.state = State::Finished;
         kept.attempt = Some(record);

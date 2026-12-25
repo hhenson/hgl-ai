@@ -17,24 +17,29 @@ use crate::{
 use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::ops::ControlFlow;
 
 mod ask_again;
 mod commit;
 mod contract_read;
 mod dispute;
 mod failed;
+mod landed;
 mod one_more;
 mod quota;
 mod report;
 mod rerun;
 mod sendback;
+mod unbuilt;
 mod unserved;
 pub(super) use commit::RefusedCommit;
 pub(super) use failed::Failures;
+pub(super) use landed::{Landed, Said};
 pub(super) use one_more::{GONE, OneMore};
 pub(super) use quota::Spent;
 pub(super) use report::Report;
 pub(super) use rerun::Rerun;
+pub(super) use unbuilt::{RefusedBuilds, Unbuilt};
 pub(super) use unserved::{HandBack, RefusedReady};
 
 enum Delivery {
@@ -76,17 +81,58 @@ pub(super) struct Routing {
     #[serde(default)]
     blocked: Option<(Revision, Intent)>,
     #[serde(default)]
-    unbound: Option<sendback::Unbound>,
+    // Boxed, as `land` below.
+    unbound: Option<Box<sendback::Unbound>>,
     #[serde(default)]
     // Boxed: a row lies on the stack of each step that loads it.
     pub(super) land: Option<Box<landing::Land>>,
-    // The designer's read of a contract change, with what came of it.
+    // The designer's read of the change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    read: Option<contract_read::Read>,
+    read: Option<Box<contract_read::Read>>,
     // The review request whose turn ran out of allowance or failed, until one
     // is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) quota: Option<quota::Unread>,
+    // The operator's step past an open question to the owner (#4503).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pass: Option<Box<Pass>>,
+    // The review of a change that has landed, which the release unit asks for
+    // (#4638). While it stands, `review` is a request of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) landed: Option<Box<Landed>>,
+}
+
+/// The first review or landing of a change that a question to the owner holds,
+/// by the operator's step. Saved before anything goes out, and over once the
+/// request is out.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Pass {
+    pub(super) asked: crate::events::AskedBy,
+    /// The landing, and not the review.
+    pub(super) land: bool,
+    pub(super) pr: u64,
+    pub(super) head: String,
+    /// Why no review went out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) why: Option<String>,
+}
+
+impl Pass {
+    /// A review that is still to go out, for the change of this order, whose
+    /// bind came too late or was made void.
+    fn review(asked: crate::events::AskedBy, i: &Intent) -> Box<Self> {
+        Box::new(Self {
+            asked,
+            land: false,
+            pr: i.pr,
+            head: i.head.clone(),
+            why: Some("the bind of its reviewer was not judged: ask once more".into()),
+        })
+    }
+
+    pub(super) fn covers(&self, now: &crate::review::Visit) -> bool {
+        self.pr == now.pr && self.head == now.head
+    }
 }
 
 /// Routed in this order. A send-back goes before the reviews it retires.
@@ -162,6 +208,9 @@ struct Intent {
     // The `main` that the head conflicts with, for a send-back's note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conflict: Option<String>,
+    // What that rests on, where the forge alone states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clash: Option<sendback::Clash>,
     stamp: Option<Value>,
     answered: Option<u64>,
     // The author's words that go with a later round's request. A second Ready
@@ -169,6 +218,9 @@ struct Intent {
     // no comparison counts them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     words: Option<String>,
+    // The `main` before the landing, for the review of a landed change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -192,9 +244,12 @@ pub(super) struct Order {
     // It repeats the request that it supersedes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     again: Option<ask_again::Again>,
+    // The operator's step that asked for it past an open question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<Box<crate::events::AskedBy>>,
 }
 
-fn control(rules: &Rules, role: &str) -> Option<Seat> {
+pub(super) fn control(rules: &Rules, role: &str) -> Option<Seat> {
     let mut seats = rules
         .seat
         .iter()
@@ -239,10 +294,16 @@ impl Intent {
             rule: None,
             text: None,
             conflict: None,
+            clash: None,
             stamp: None,
             answered: None,
             words: None,
+            base: None,
         }
+    }
+    /// Whether its note starts a turn. A refusal and a park start none.
+    fn starts(&self) -> bool {
+        !matches!(self.action.as_str(), "escalate" | "park")
     }
     /// As it was planned, before the author's words were read for it.
     fn planned(&self) -> Self {
@@ -309,7 +370,8 @@ impl Order {
             trigger: self.trigger,
             worker,
             binding,
-            again: false,
+            life: None,
+            over: false,
         })
     }
     fn about(&self, t: &Task) -> About {
@@ -341,6 +403,11 @@ impl Order {
         if let Some(old) = &self.supersedes {
             body["supersedes"] = json!(old)
         }
+        if let Some(by) = &self.by {
+            by.mark(&mut body);
+            let reason = body["reason"].as_str().unwrap_or_default();
+            body["reason"] = json!(format!("{reason}; {}: {}", by.who(), by.reason));
+        }
         if let Some(again) = &self.again {
             again.mark(&mut body);
         }
@@ -369,8 +436,20 @@ impl Order {
             _ => return None,
         };
         let again = self.again.as_ref().map(ask_again::Again::text);
-        let mut body = json!({"text":format!("[coord] {title} {}#{} at {}. {}{}",
-            t.repo,i.pr,i.head,i.reason,again.unwrap_or_default())});
+        let text = format!(
+            "[coord] {title} {}#{} at {}. {}{}",
+            t.repo,
+            i.pr,
+            i.head,
+            i.reason,
+            again.unwrap_or_default()
+        );
+        let text = if i.action == "escalate" {
+            bound_escalation(text, &self.id)
+        } else {
+            text
+        };
+        let mut body = json!({"text": text});
         if let Some(words) = &i.words
             && let Value::String(text) = &mut body["text"]
         {
@@ -379,6 +458,9 @@ impl Order {
         }
         if let Some(stamp) = &i.stamp {
             body["review"] = stamp.clone()
+        }
+        if let Some(base) = &i.base {
+            body["base"] = json!(base);
         }
         let note = match i.action.as_str() {
             "review" => Draft::new("note.review", body).v(2),
@@ -396,6 +478,21 @@ impl Order {
             ..self.about(t)
         })
     }
+}
+
+/// Bound the text of a routing `note.escalate.v1` to the contract limit,
+/// naming the decision that holds the full reason when cut.
+fn bound_escalation(text: String, decision_id: &str) -> String {
+    if text.len() <= unserved::ESCALATION {
+        return text;
+    }
+    let tail = format!("… (cut here; decision {decision_id} has the rest)");
+    let room = unserved::ESCALATION.saturating_sub(tail.len());
+    let mut end = text.len().min(room);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{tail}", &text[..end])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,7 +532,7 @@ fn plan_item(
             whole,
         });
     };
-    // The designer reads a contract before the last review is asked for.
+    // The designer reads such a change before the last review is asked for.
     let unread = read.filter(|r| !r.open());
     if let Some(read) = unread
         && misses_last(doc, &judgement.outcome)
@@ -535,6 +632,12 @@ fn known_main(doc: &Value) -> Option<(u64, &str)> {
     Some((known["at"].as_u64()?, known["main"].as_str()?))
 }
 
+pub(super) async fn newest_main(hub: &dyn Hub, repo: &str) -> Result<Option<(u64, String)>> {
+    let doc = hub.doc_get(&main_key(repo)?).await?;
+    let known = doc.as_ref().and_then(|d| known_main(&d.value));
+    Ok(known.map(|(at, main)| (at, main.to_owned())))
+}
+
 pub(super) async fn published(
     hub: &dyn Hub,
     draft: &Draft,
@@ -558,7 +661,7 @@ pub(super) async fn published(
     Ok(Some(m.place.seq))
 }
 
-impl Dispatch {
+impl Handling<'_> {
     pub(super) async fn save_main(&self, hub: &dyn Hub, m: &Message) -> Result<Option<String>> {
         let repo = m
             .env
@@ -672,7 +775,14 @@ impl Dispatch {
     }
 
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
-        let later = match Box::pin(self.routed(hub, task, trigger)).await {
+        let routed = async {
+            loop {
+                if let ControlFlow::Break(later) = self.routed(hub, task, trigger).await? {
+                    return Ok(later);
+                }
+            }
+        };
+        let later = match Box::pin(routed).await {
             Ok(later) => later,
             // What was asked is saved. The rest of the route follows once the
             // bind has an outcome.
@@ -682,13 +792,56 @@ impl Dispatch {
         self.bind_over(hub, task).await
     }
 
-    /// Gives when to try the land ask again, if it waits for the lander.
-    async fn routed(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<Option<Later>> {
+    /// Look whether a question to the owner holds the task now.
+    pub(super) async fn see_held(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+    ) -> Result<()> {
+        let told = j.row.questions.clone();
+        j.row.held = Box::pin(self.hold(hub, &mut j.row, trigger, false)).await?;
+        j.held_by = Some(self.reading.began());
+        if j.row.questions != told {
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
+        Ok(())
+    }
+
+    /// The same, for a step whose next write is new work: an older reading does not
+    /// say that nothing holds the task.
+    pub(super) async fn held_now(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+    ) -> Result<bool> {
+        if !j.row.held && !j.held_fresh() {
+            self.reading.end();
+            self.see_held(hub, j, rev, trigger).await?;
+        }
+        Ok(j.row.held)
+    }
+
+    /// Gives when to try the land ask again, if it waits for the lander, or that
+    /// the task has to be judged once more.
+    async fn routed(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        trigger: u64,
+    ) -> Result<ControlFlow<Option<Later>>> {
         let tuning = self.tuning.get();
-        let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
+        let (mut j, rev) =
+            Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
+        j.row.forge_conflicts = tuning.forge_conflicts == 1;
+        self.judge_kept(hub, &mut j, &mut rev).await?;
         // A repeated request takes its place before anything is judged by it.
         rev = Box::pin(self.finish_review(hub, &mut j, rev, trigger)).await?;
+        self.see_held(hub, &mut j, &mut rev, trigger).await?;
         // The NOTE write can have succeeded just before a lost reply or
         // failed pool save. Recover its request even when today's policy
         // would choose a different reviewer, or the PR has moved on.
@@ -725,9 +878,10 @@ impl Dispatch {
         }
         self.settle(hub, &mut j, &mut rev).await?;
         Box::pin(self.settle_read(hub, &mut j, &mut rev)).await?;
-        self.hand_back(hub, &mut j, &mut rev).await?;
+        self.hand_back(hub, &mut j, &mut rev, trigger).await?;
         Box::pin(self.run_again(hub, &mut j, &mut rev, trigger)).await?;
         Box::pin(self.fail_over(hub, &mut j, &mut rev, trigger)).await?;
+        Box::pin(self.tell_unbuilt(hub, &mut j, &mut rev, trigger)).await?;
         self.tell_controller(hub, &mut j, &mut rev).await?;
         if self.landing.followed(&task.repo) {
             // What went out is settled above. Nothing new does, and nothing
@@ -739,7 +893,7 @@ impl Dispatch {
             crate::wake::set(hub, task, On::Timeline, None).await?;
             crate::wake::set(hub, task, On::Task, j.row.awaits).await?;
             allowance::set(hub, task, None).await?;
-            return Ok(None);
+            return Ok(ControlFlow::Break(None));
         }
         self.resume_served(hub, &mut j, &mut rev, trigger).await?;
         // A Ready that can dispute the send-back is kept until its change is
@@ -764,9 +918,25 @@ impl Dispatch {
         crate::wake::set(hub, task, On::Timeline, wait).await?;
         crate::wake::set(hub, task, On::Task, j.row.awaits).await?;
         allowance::set(hub, task, j.row.waits_for_usage()).await?;
+        // Nothing else goes out for the task while a landed change is read.
+        if Box::pin(self.landed_step(hub, &mut j, &mut rev, trigger)).await? {
+            return Ok(ControlFlow::Break(None));
+        }
         // A parked row makes no new order until the wake.
         if wait.is_some() || j.row.review.step.is_none() {
-            return Ok(None);
+            return Ok(ControlFlow::Break(None));
+        }
+        // Nothing new goes out while a question to the owner is open, but for
+        // the review or the landing that the operator's step asks for.
+        let held = j.row.held;
+        let now = j.row.review.visit();
+        let lands = j.row.routing.lands_by_step(now.as_ref());
+        let passes = held && (lands || j.row.routing.reviews_by_step(now.as_ref()));
+        if !passes && j.row.routing.pass.take().is_some() {
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        if held && !passes {
+            return Ok(ControlFlow::Break(None));
         }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
@@ -776,12 +946,18 @@ impl Dispatch {
             .current(task, &rules, &self.landing)
             .and_then(|s| s.choice.ok())
             .filter(|_| !j.row.work.ended);
-        let ready_at = candidate.as_ref().map(|c| c.ready_at);
+        let stuck = (candidate.is_none() && !j.row.work.ended && j.row.forge_conflicts)
+            .then(|| j.row.review.stuck(task, &rules))
+            .flatten();
+        let ready = candidate.as_ref().or(stuck.as_ref());
+        let ready_at = ready.map(|c| c.ready_at);
         let visit = j.row.review.visit();
         let reads = candidate.is_none() && j.row.review.awaits_read();
         let mut signoff = None;
         let mut review = None;
         let mut sendback = self.standing(hub, &j.row).await?;
+        // The head merges after all, so the change goes on as it is.
+        sendback = sendback.filter(|back| !j.row.withdrawn(back));
         let mut snapshot = Snapshot::default();
         let mut evidence = None;
         // The review that was asked for went out before the designer's read,
@@ -806,14 +982,30 @@ impl Dispatch {
             }
         }
         let newer = newer.as_deref();
+        if sendback.is_some()
+            && ready_at.is_some()
+            && Box::pin(j.row.conflicts_anew(hub, known)).await?
+        {
+            sendback = None;
+        }
+        if sendback.is_none()
+            && let Some(c) = &stuck
+        {
+            let by = (&rules, rules_doc.revision);
+            let back = Box::pin(self.unstick(hub, &mut j, c, by, (known, newer))).await?;
+            (sendback, snapshot, spent) = back;
+        }
         if let Some(c) = &mut candidate {
             c.writers.extend(j.row.routing.wrote(visit.as_ref()));
         }
         if let Some(c) = candidate.as_ref() {
             // Failed work goes back, so nobody is asked to read it.
-            let at = sendback.is_none().then_some(trigger);
+            let at = (sendback.is_none() && !held).then_some(trigger);
             let by = (&rules, rules_doc.revision);
             let read = Box::pin(self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
+            let ControlFlow::Break(read) = read else {
+                return Ok(ControlFlow::Continue(()));
+            };
             let read = read.as_ref();
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
@@ -834,15 +1026,17 @@ impl Dispatch {
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
             snapshot.tasks.insert(task.clone(), work);
-            Self::restore(hub, task, &mut snapshot).await?;
-            let usage = Self::usage(hub).await?;
+            self.reading.restore(hub, task, &mut snapshot).await?;
+            let usage = self.reading.usage(hub).await?;
+            let signed_out = allowance::signed_out(hub).await?;
             if j.row.routing.quota.is_some() {
-                spent = rules.spent(&usage, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, hub.clock().now());
             }
             let pool = Pool {
                 rules: &rules,
                 snapshot: &snapshot,
                 usage: &usage,
+                signed_out: &signed_out,
                 now: hub.clock().now(),
             };
             let check = |main, carry| {
@@ -880,7 +1074,7 @@ impl Dispatch {
                     }
                 }
                 j.save(hub, Some(rev)).await?;
-                return Box::pin(self.routed(hub, task, trigger)).await;
+                return Ok(ControlFlow::Continue(()));
             }
             let dispute = checked.as_ref().ok();
             let dispute = dispute.and_then(|f| j.row.routing.dispute(visit.as_ref(), task, f));
@@ -888,7 +1082,7 @@ impl Dispatch {
             if let Some(d) = dispute {
                 // No other account can answer it.
                 let own = d.offer(task, &snapshot);
-                spent = rules.spent(&usage, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, hub.clock().now());
                 spent.retain(|o| own.as_ref() == Some(o));
             }
             if let Ok(facts) = &checked {
@@ -920,16 +1114,21 @@ impl Dispatch {
                     j.row.routing.waiting = None;
                     j.row.routing.blocked = None;
                     j.save(hub, Some(rev)).await?;
-                    return Box::pin(self.routed(hub, task, trigger)).await;
+                    return Ok(ControlFlow::Continue(()));
                 }
                 let entry = (known, newer);
-                sendback =
-                    sendback::correct(hub, &j.row, c, &pool, &objections, entry, &tuning).await?;
-                if let (Some(want), Some(old)) = (&sendback, &j.row.routing.unbound)
-                    && let Some(told) = old.instead(want, c, &rules, rules_doc.revision, &tuning)
-                {
-                    sendback = Some(told);
-                }
+                sendback = sendback::correct(
+                    (hub, &self.reading),
+                    &j.row,
+                    c,
+                    &pool,
+                    &objections,
+                    entry,
+                    &tuning,
+                )
+                .await?;
+                let at = rules_doc.revision;
+                sendback = j.row.or_told(sendback, c, &rules, at, &tuning);
             }
             let signed = c.assessment.bar != Some(Bar::Architect)
                 || checked.as_ref().is_ok_and(|v| v.signed);
@@ -1041,7 +1240,7 @@ impl Dispatch {
             // first cause. A dispute waits for its own.
             let mut asked = [&review, &sendback].into_iter().flatten();
             if dispute.is_none() && asked.any(|i| i.waits.is_some()) {
-                spent = rules.spent(&usage, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, hub.clock().now());
             }
         }
         if j.row.routing.waits_for_account() || !spent.is_empty() {
@@ -1064,7 +1263,8 @@ impl Dispatch {
             limits: Limits::new(&rules, &tuning),
             now: hub.clock().now(),
         });
-        if let (Some(ask), Some(now)) = (&ask, &visit)
+        if !held
+            && let (Some(ask), Some(now)) = (&ask, &visit)
             && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
             && let Some(why) = j.row.routing.attention(task, ask, visit.as_ref(), dropped)
         {
@@ -1082,6 +1282,25 @@ impl Dispatch {
             (Slot::Review, review),
         ] {
             let reviewing = slot == Slot::Review;
+            let mut by = None;
+            if held {
+                if !reviewing || !j.row.routing.reviews_by_step(visit.as_ref()) {
+                    continue;
+                }
+                if want.as_ref().is_none_or(|i| i.action != "review") {
+                    if let Some(pass) = &mut j.row.routing.pass {
+                        let why = want.map(|i| i.reason);
+                        pass.why = why.or(Some("no review is due at this head now".into()));
+                        rev = j.save(hub, Some(rev)).await?;
+                    }
+                    continue;
+                }
+                // It is over with the save of its order. An order whose bind has
+                // no outcome hands it on to the one that takes its place.
+                by = j.row.routing.pass.take().map(|p| Box::new(p.asked));
+                let open = j.row.routing.review.as_ref().filter(|o| !o.sent);
+                by = by.or_else(|| open.and_then(|o| o.by.clone()));
+            }
             let old = j.row.routing.slot(slot).clone();
             // What was asked for this head stands until the read is there. Else
             // that read would ask the same again (#3738).
@@ -1111,6 +1330,7 @@ impl Dispatch {
                 continue;
             }
             if reviewing
+                && by.is_none()
                 && old.is_none()
                 && j.row.routing.waiting.is_some()
                 && j.row
@@ -1121,6 +1341,13 @@ impl Dispatch {
             {
                 continue;
             }
+            // By an old reading it is judged again. Nothing of it is saved, and the
+            // journal is loaded before the next reading begins.
+            let starts = want.as_ref().is_some_and(Intent::starts);
+            if starts && !j.fresh() {
+                self.reading.end();
+                return Ok(ControlFlow::Continue(()));
+            }
             if reviewing && !same {
                 j.row.routing.waiting = None;
                 j.row.routing.blocked = None;
@@ -1129,8 +1356,11 @@ impl Dispatch {
                 let mut order = old.unwrap();
                 // An unpublished pick can be authorized again under the new
                 // revision. Preserve its id for any in-flight bridge bind.
-                if order.revision != rules_doc.revision && hub.fetch(&order.id).await?.is_none() {
+                if (order.revision != rules_doc.revision || by.is_some())
+                    && hub.fetch(&order.id).await?.is_none()
+                {
                     order.revision = rules_doc.revision;
+                    order.by = by.or(order.by);
                     *j.row.routing.slot(slot) = Some(order.clone());
                 }
                 order
@@ -1162,8 +1392,16 @@ impl Dispatch {
                             .is_none_or(|h| h.last_number < step.binding.number)
                     {
                         *j.row.routing.slot(slot) = None;
+                        if let (Some(by), Some(i)) = (by, &want) {
+                            j.row.routing.pass = Some(Pass::review(*by, i));
+                        }
                         j.save(hub, Some(rev)).await?;
                         bail!("binding settled during routing");
+                    }
+                    // The void was waited for. The next round finds it settled.
+                    if starts && !j.fresh() {
+                        self.reading.end();
+                        return Ok(ControlFlow::Continue(()));
                     }
                 }
                 let supersedes = match &old {
@@ -1204,6 +1442,7 @@ impl Dispatch {
                         bind,
                         sent: false,
                         again: None,
+                        by,
                     }
                 });
                 *j.row.routing.slot(slot) = next.clone();
@@ -1214,7 +1453,7 @@ impl Dispatch {
                 if order.bind
                     && let Some((w, b)) = &order.intent.reviewer
                 {
-                    j.reservations.push((w.clone(), b.clone()));
+                    j.reserve(w, b)?;
                 }
                 order
             };
@@ -1238,6 +1477,13 @@ impl Dispatch {
                 Delivery::Pending => continue,
                 Delivery::Refused(why) => {
                     *j.row.routing.slot(slot) = None;
+                    // The bridge judged no bind, so the operator's step stands.
+                    if (why == LATE || why.is_empty())
+                        && let Some(by) = &order.by
+                    {
+                        let by = by.as_ref().clone();
+                        j.row.routing.pass = Some(Pass::review(by, &order.intent));
+                    }
                     let waits = j.row.routing.waiting.is_some();
                     if reviewing && waits {
                         j.row.routing.blocked = Some((order.revision, order.intent.planned()));
@@ -1247,23 +1493,24 @@ impl Dispatch {
                         j.save(hub, Some(rev)).await?;
                         bail!("the bind was not taken in time: trying again");
                     } else if !reviewing && !waits {
-                        j.row.routing.unbound = Some(sendback::Unbound::new(&order, &why, &tuning));
+                        let unbound = sendback::Unbound::new(&order, &why, &tuning);
+                        j.row.routing.unbound = Some(Box::new(unbound));
                         j.save(hub, Some(rev)).await?;
-                        return Box::pin(self.routed(hub, task, trigger)).await;
+                        return Ok(ControlFlow::Continue(()));
                     }
                 }
             }
             rev = j.save(hub, Some(rev)).await?;
         }
-        if let Some(ask) = &ask {
+        if let Some(ask) = ask.as_ref().filter(|_| !held || lands) {
             // A request that the lander refuses at once has no later event.
             return match Box::pin(self.land(hub, &mut j, rev, trigger, ask)).await? {
-                Asked::Changed => Box::pin(self.routed(hub, task, trigger)).await,
-                Asked::Settled => Ok(None),
-                Asked::Later(later) => Ok(Some(later)),
+                Asked::Changed => Ok(ControlFlow::Continue(())),
+                Asked::Settled => Ok(ControlFlow::Break(None)),
+                Asked::Later(later) => Ok(ControlFlow::Break(Some(later))),
             };
         }
-        Ok(None)
+        Ok(ControlFlow::Break(None))
     }
 
     /// Retire an order that another takes the place of. If its bind was
@@ -1287,16 +1534,16 @@ impl Dispatch {
         let Some(step) = order.step() else {
             return Ok(Evidence::Written);
         };
-        let step = step.again(j.row.reopened());
+        let step = step.of_life(j.row.life());
         let b = step.binding;
         if hub.fetch(&order.id).await?.is_some() {
             return Ok(Evidence::Written);
         }
-        let mut evidence = reconcile(hub, &step, "", &mut None).await?;
+        let mut evidence = reconcile((hub, &self.reading), &step, "", &mut None).await?;
         if evidence == Evidence::Unknown {
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-            let answer = hub.request(step.void(), until).await?;
-            evidence = reconcile(hub, &step, "", &mut None).await?;
+            let answer = self.reading.ask(hub, step.void(), until).await?;
+            evidence = reconcile((hub, &self.reading), &step, "", &mut None).await?;
             if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
                 return Err(Unanswered::of(&step).into());
             }
@@ -1341,9 +1588,9 @@ impl Dispatch {
         }
         if published(hub, &decision, None).await?.is_none() {
             if let Some(step) = order.step() {
-                let step = step.again(j.row.reopened());
+                let step = step.of_life(j.row.life());
                 let b = step.binding;
-                match reconcile(hub, &step, "", &mut None).await? {
+                match reconcile((hub, &self.reading), &step, "", &mut None).await? {
                     Evidence::Written => (),
                     Evidence::Voided => return Ok(Delivery::Refused(String::new())),
                     Evidence::Unknown => {
@@ -1354,7 +1601,7 @@ impl Dispatch {
                             hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
                         let request = step.bind();
                         let id = request.id.clone().unwrap();
-                        let answer = hub.request(request, until).await?;
+                        let answer = self.reading.ask(hub, request, until).await?;
                         let silent = matches!(answer, Answer::NoAnswer { .. });
                         let reply = match answer {
                             Answer::Reply(answer) => {
@@ -1371,8 +1618,13 @@ impl Dispatch {
                                 .as_ref()
                                 .and_then(|r| r.reason.as_deref())
                                 .unwrap_or_default();
-                            let mut evidence =
-                                reconcile(hub, &step, why, &mut j.row.routing.waiting).await?;
+                            let mut evidence = reconcile(
+                                (hub, &self.reading),
+                                &step,
+                                why,
+                                &mut j.row.routing.waiting,
+                            )
+                            .await?;
                             // Its number is gone, whatever the refusal says.
                             let why = match evidence {
                                 Evidence::Voided => "",

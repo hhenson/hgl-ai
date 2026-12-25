@@ -1,0 +1,4 @@
+- Send exactly one answer in this turn. Without one the read counts as failed.
+- If the contract is right, send the JSON below with `hgl-ai note send --kind done --body-file -` on stdin. `evidence` says what you held against what, and `limitations` what you could not check. A plain text is refused, and so is an agreement with `findings` or `disputes`.
+- If it needs a change, or you cannot read it, send `hgl-ai note send --kind blocked --body-file -` with each discrepancy: the file and line, what the contract says and what it should say.
+- The role names the step, the pull request and the head in the message. It is no review and no sign-off.

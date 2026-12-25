@@ -11,9 +11,10 @@ pub mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 mod failed;
+pub(crate) mod figures;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
-mod peaks;
+pub(crate) mod peaks;
 mod schedule;
 mod step;
 use step::StepContext;
@@ -55,6 +56,8 @@ pub struct Options {
     pub times: u32,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
+    /// The runs whose measured peaks count for the steps of this one ([`peaks::scope`]).
+    pub measured_as: String,
     /// Only these steps.
     pub only: Option<Vec<String>>,
     /// The build's own plan of these steps, in place of the run's scope.

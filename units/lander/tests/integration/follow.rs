@@ -4,15 +4,15 @@ use super::repository::with_text;
 use super::*;
 
 const FOLLOW: &str = "doc.lander.follow.demo";
-const MANIFEST: &str = "name='demo'\nplatforms=['linux-x86_64','linux-arm64']\n";
+pub(super) const MANIFEST: &str = "name='demo'\nplatforms=['linux-x86_64','linux-arm64']\n";
 
-fn settings(fleet: &Fleet, line: &str) -> Result<()> {
+pub(super) fn settings(fleet: &Fleet, line: &str) -> Result<()> {
     let text = format!("[landing]\noverriders=['operator']\n[github.gate.demo]\n{line}\n");
     Ok(std::fs::write(fleet.dir.path().join("landing.toml"), text)?)
 }
 
 /// Another lander's merge commit of this head, which `main` takes.
-async fn merged(fleet: &Fleet, main: &str, head: &str) -> Result<String> {
+pub(super) async fn merged(fleet: &Fleet, main: &str, head: &str) -> Result<String> {
     let ws = &fleet.rig.primary;
     let who = CommitIdentity {
         name: "other".into(),
@@ -26,14 +26,14 @@ async fn merged(fleet: &Fleet, main: &str, head: &str) -> Result<String> {
     Ok(merge)
 }
 
-async fn moved(fleet: &Fleet, main: &str) -> Result<()> {
+pub(super) async fn moved(fleet: &Fleet, main: &str) -> Result<()> {
     let args = ["update-ref", MAIN, main];
     fleet.rig.primary.run_checked(&args, None, None).await?;
     Ok(())
 }
 
 /// Forge tells of a merge.
-async fn told(fleet: &Fleet, id: &str, pr: u64, head: &str, merge: &str) -> Result<()> {
+pub(super) async fn told(fleet: &Fleet, id: &str, pr: u64, head: &str, merge: &str) -> Result<()> {
     let body = json!({
         "kind": "pull-request-merged",
         "merge": {"merge_commit": merge, "resulting_main": merge}
@@ -49,7 +49,7 @@ async fn told(fleet: &Fleet, id: &str, pr: u64, head: &str, merge: &str) -> Resu
 }
 
 /// Of each recorded landing, its pull request.
-fn recorded(hub: &MemoryHub) -> Vec<u64> {
+pub(super) fn recorded(hub: &MemoryHub) -> Vec<u64> {
     let landed = stated(hub, LANDED);
     let pr = |m: &Message| m.env.about.as_ref().unwrap().pr.unwrap();
     landed.iter().map(pr).collect()
@@ -66,7 +66,7 @@ fn placed(hub: &MemoryHub) -> bool {
 }
 
 /// No mark, no staged merge and no `main` on either host by this lander.
-async fn unmoved(fleet: &Fleet, main: &str) -> Result<()> {
+pub(super) async fn unmoved(fleet: &Fleet, main: &str) -> Result<()> {
     let r = &fleet.rig;
     assert_eq!(fleet.on(MAIN).await?, main);
     assert_eq!(fleet.on(MARK).await?, r.mark);
@@ -175,6 +175,152 @@ async fn a_merge_told_of_late_names_all_its_units() -> Result<()> {
     Ok(())
 }
 
+/// Two merges of one unit, and Forge tells of the later one first. Deploy takes the last
+/// landing stated of a unit, and the coordinator the last one for the present `main`.
+#[tokio::test]
+async fn a_merge_told_of_late_brings_back_no_older_main_or_unit() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    settings(&fleet, "followed=true")?;
+    let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+    let head = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
+    // This one is in the first merge alone.
+    let other = MANIFEST.replace("demo", "other");
+    let head = with_text(ws, &head, "units/other/unit.toml", &other).await?;
+    let first = merged(&fleet, &base, &head).await?;
+    let next = with_text(ws, &first, "units/demo/c", "3\n").await?;
+    let second = merged(&fleet, &first, &next).await?;
+    told(&fleet, "pr-35", 35, &next, &second).await?;
+    told(&fleet, "pr-34", 34, &head, &first).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| recorded(hub).len() > 1).await;
+    assert_eq!(recorded(&hub), [35, 34]);
+    let landed = stated(&hub, LANDED);
+    for (event, (merge, unit)) in landed.iter().zip([(&second, "demo"), (&first, "other")]) {
+        assert_eq!(event.body["merge"]["merge_commit"], *merge);
+        assert_eq!(event.body["merge"]["resulting_main"], second);
+        let units = event.body["units"].as_array().unwrap();
+        assert_eq!(units.len(), 1, "{units:?}");
+        assert_eq!(units[0]["unit"], unit);
+    }
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#4683: a fast-forward of two commits changes the unit of the merge before it and
+/// puts it back. `main` is there already when the first one is recorded.
+#[tokio::test]
+async fn a_unit_that_a_later_fast_forward_put_back_is_named_once() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    settings(&fleet, "followed=true")?;
+    let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+    let head = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
+    let head = with_text(ws, &head, "units/demo/c", "1\n").await?;
+    let first = merged(&fleet, &base, &head).await?;
+    let changed = with_text(ws, &first, "units/demo/c", "2\n").await?;
+    let back: [(&[u8], &[u8]); 2] = [(b"units/demo/c", b"1\n"), (b"docs/b", b"3\n")];
+    let last = with_bytes(ws, &changed, &back).await?;
+    moved(&fleet, &last).await?;
+    told(&fleet, "pr-34", 34, &head, &first).await?;
+    told(&fleet, "pr-35", 35, &last, &last).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| recorded(hub).len() > 1).await;
+    assert_eq!(recorded(&hub), [34, 35]);
+    let landed = stated(&hub, LANDED);
+    for event in &landed {
+        assert_eq!(event.body["merge"]["resulting_main"], last);
+    }
+    // The builder's version of the unit is the last commit, which the second one brought.
+    assert_eq!(landed[0].body["units"], json!([]));
+    let units = landed[1].body["units"].as_array().unwrap();
+    assert_eq!(units.len(), 1, "{units:?}");
+    assert_eq!(units[0]["unit"], "demo");
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#4683: Forge tells of the fast-forward that put the unit back only after the next
+/// one, whose units are all since the first merge. `main` has moved on by then. The place
+/// after the next one is saved, or it is lost and the event is out.
+#[tokio::test]
+async fn a_version_that_a_later_merge_named_is_not_named_again() -> Result<()> {
+    for lost in [false, true] {
+        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        settings(&fleet, "followed=true")?;
+        let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+        let head = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
+        let head = with_text(ws, &head, "units/demo/c", "1\n").await?;
+        let first = merged(&fleet, &base, &head).await?;
+        let changed = with_text(ws, &first, "units/demo/c", "2\n").await?;
+        let back = with_text(ws, &changed, "units/demo/c", "1\n").await?;
+        let next = with_text(ws, &back, "docs/c", "3\n").await?;
+        moved(&fleet, &next).await?;
+        told(&fleet, "pr-34", 34, &head, &first).await?;
+        told(&fleet, "pr-36", 36, &next, &next).await?;
+        if lost {
+            // The two before it are the new document and the place after 34.
+            hub.cut(FOLLOW, 2);
+        }
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let saved = |hub: &MemoryHub| {
+            let mut writes = hub.writes().into_iter();
+            writes.any(|w| w.name == FOLLOW && w.value["mains"][1] == next)
+        };
+        retried(&fleet, &lander, &hub, &idle, saved).await;
+        running.stop().await?;
+        drop(lander);
+
+        let last = with_text(ws, &next, "docs/d", "4\n").await?;
+        moved(&fleet, &last).await?;
+        told(&fleet, "pr-35", 35, &back, &back).await?;
+        told(&fleet, "pr-37", 37, &last, &last).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        until(&lander, &hub, |hub| recorded(hub).len() > 3).await;
+        assert_eq!(recorded(&hub), [34, 36, 35, 37]);
+        let landed = stated(&hub, LANDED);
+        for (event, named) in landed.iter().zip([0, 1, 0, 0]) {
+            let units = event.body["units"].as_array().unwrap();
+            assert_eq!(units.len(), named, "{lost} {:?}", event.env.about);
+        }
+        assert_eq!(landed[1].body["units"][0]["unit"], "demo");
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The builder makes no version of a unit of a lock that changed with the kit, whatever
+/// else is in the commit, so no landing names the unit for it.
+#[tokio::test]
+async fn a_lock_that_changed_with_the_kit_in_a_fast_forward_names_no_unit() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    settings(&fleet, "followed=true")?;
+    let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+    let old: [(&[u8], &[u8]); 3] = [
+        (b"units/demo/unit.toml", MANIFEST.as_bytes()),
+        (b"units/demo/Cargo.lock", b"1\n"),
+        (b"kit/Cargo.lock", b"1\n"),
+    ];
+    let head = with_bytes(ws, &base, &old).await?;
+    let first = merged(&fleet, &base, &head).await?;
+    let mixed: [(&[u8], &[u8]); 3] = [
+        (b"units/demo/Cargo.lock", b"2\n"),
+        (b"kit/Cargo.lock", b"2\n"),
+        (b"docs/b", b"2\n"),
+    ];
+    let mixed = with_bytes(ws, &first, &mixed).await?;
+    let last = with_bytes(ws, &mixed, &old[1..]).await?;
+    moved(&fleet, &last).await?;
+    told(&fleet, "pr-34", 34, &head, &first).await?;
+    told(&fleet, "pr-35", 35, &last, &last).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| recorded(hub).len() > 1).await;
+    let landed = stated(&hub, LANDED);
+    // Neither commit of the second one is a later version.
+    assert_eq!(landed[0].body["units"][0]["unit"], "demo");
+    assert_eq!(landed[1].body["units"], json!([]));
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn what_cannot_be_read_in_a_merge_holds_up_no_other() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
@@ -190,11 +336,13 @@ async fn what_cannot_be_read_in_a_merge_holds_up_no_other() -> Result<()> {
     let head = with_bytes(ws, &base, &files).await?;
     let first = merged(&fleet, &base, &head).await?;
     told(&fleet, "pr-34", 34, &head, &first).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    // Recorded after the next merge, it would leave the unit to that one.
+    until(&lander, &hub, |hub| !recorded(hub).is_empty()).await;
     // Here the name that is not UTF-8 alone shows the unit.
     let head = with_bytes(ws, &first, &[(b"units/demo/\xfe", b"2\n")]).await?;
     let second = merged(&fleet, &first, &head).await?;
     told(&fleet, "pr-35", 35, &head, &second).await?;
-    let (lander, running) = fleet.start(fleet.site()).await?;
     until(&lander, &hub, |hub| recorded(hub).len() > 1).await;
     for event in stated(&hub, LANDED) {
         let units = event.body["units"].as_array().unwrap();
@@ -227,9 +375,20 @@ async fn an_ask_and_an_override_for_a_followed_repository_move_nothing() -> Resu
     let item = json!({"repo":"demo","pr":34,"head":head});
     let mut drop = item.clone();
     (drop["at"], drop["id"]) = (json!(1), json!("land-owner"));
-    for (way, item) in [("merge", item), ("drop", drop)] {
+    let mut aside = drop.clone();
+    for name in ["attempt", "was", "receiver"] {
+        aside[name] = json!("n-1");
+    }
+    let renewal = json!({"repo":"demo","at":1,"receiver":"n-1"});
+    for (way, item, v) in [
+        ("merge", item, 1),
+        ("drop", drop, 1),
+        ("set-aside", aside, 2),
+        ("queue-renew", renewal, 3),
+    ] {
         let body = json!({"way":way,"item":item,"reason":"stuck"});
-        let request = Draft::new("req.lander.override", body).id(format!("{way}-1"));
+        let request = Draft::new("req.lander.override", body);
+        let request = request.id(format!("{way}-1")).v(v);
         let reply = fleet.ask("operator", request).await?;
         assert_eq!(reply.state, Said::Refused, "{way}");
     }

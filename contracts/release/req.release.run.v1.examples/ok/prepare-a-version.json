@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "01JFX434300000000000000002",
+    "kind": "req.release.run",
+    "v": 1,
+    "time": "20261224T090000Z",
+    "sender": "operator",
+    "until": "20261224T090500Z"
+  },
+  "body": {
+    "action": "prepare",
+    "repo": "hgl_std",
+    "version": "2026.12.2"
+  }
+}

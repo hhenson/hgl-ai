@@ -2,18 +2,17 @@
 //! writes the program, the service and the login's home. The key is made by that login and
 //! never leaves it. Root keeps the public half, and the hub's login tells the hub by a reload.
 use super::*;
-use crate::console::{Files, HOST_FILE, Handover, NAME, SERVICE};
+use crate::console::{Files, HOST_FILE, Handover, NAME, service};
 use std::os::unix::fs::{DirBuilderExt, chown};
 
 const UNITS: &str = "/etc/systemd/system";
-const MARK: &str = "# Written by hgl-ai install console.\n";
 /// Below this port only root, or a service that it lets, can listen.
 const PRIVILEGED: &str = "/proc/sys/net/ipv4/ip_unprivileged_port_start";
 
 fn console_login() -> String {
     "hgl-v3-console".into()
 }
-fn restart_wait() -> String {
+pub(super) fn restart_wait() -> String {
     "10s".into()
 }
 
@@ -47,35 +46,66 @@ struct Plan {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Program {
-    path: PathBuf,
-    sha256: String,
-    manifest: PathBuf,
+pub(super) struct Program {
+    pub(super) path: PathBuf,
+    pub(super) sha256: String,
+    pub(super) manifest: PathBuf,
+}
+
+/// The first line of a service that `install <name>` wrote.
+fn mark(name: &str) -> String {
+    format!("# Written by hgl-ai install {name}.\n")
+}
+
+/// The two logins of a command, and the further ones with agents.
+pub(super) fn logins(account: &str, login: &str, agents: &[String]) -> Result<()> {
+    ensure!(
+        account_ok(account) && account_ok(login) && account != login,
+        "account and login must be two users of this host, neither of them root"
+    );
+    ensure!(
+        agents.iter().all(|a| account_ok(a) && a != login),
+        "agents must be users of this host, neither root nor {login}"
+    );
+    Ok(())
+}
+
+/// What a service under a login of its own is started with.
+pub(super) struct Service<'a> {
+    pub(super) name: &'a str,
+    pub(super) login: &'a str,
+    pub(super) home: &'a str,
+    pub(super) restart: Duration,
+    /// The one right of root that it has, if any.
+    pub(super) capability: &'a str,
 }
 
 pub(super) struct User {
     pub(super) uid: u32,
     pub(super) gid: u32,
     pub(super) home: PathBuf,
+    shell: String,
+    /// `x` where the password is in the shadow file.
+    password: String,
 }
+
+/// What a login that nobody signs in to has as its shell.
+const NO_SHELL: [&str; 6] = [
+    "/usr/sbin/nologin",
+    "/sbin/nologin",
+    "/usr/bin/nologin",
+    "/bin/nologin",
+    "/usr/bin/false",
+    "/bin/false",
+];
 
 impl Plan {
     fn read(path: &Path, uid: u32) -> Result<Self> {
         let plan: Self = owners_file(path, uid)?;
-        ensure!(
-            account_ok(&plan.account) && account_ok(&plan.login) && plan.account != plan.login,
-            "account and login must be two users of this host, neither of them root"
-        );
+        logins(&plan.account, &plan.login, &plan.agents)?;
         wait(&plan.health_wait)?;
         wait(&plan.step_wait)?;
         wait(&plan.restart_wait)?;
-        ensure!(
-            plan.agents
-                .iter()
-                .all(|a| account_ok(a) && *a != plan.login),
-            "agents must be users of this host, neither root nor {}",
-            plan.login
-        );
         Ok(plan)
     }
 
@@ -101,20 +131,33 @@ impl Plan {
     }
 }
 
-fn unit(login: &str, home: &str, program: &str, restart: Duration) -> String {
-    let restart = restart.as_secs_f64();
+fn unit(of: &Service, program: &str) -> String {
+    let Service {
+        name, login, home, ..
+    } = of;
+    let (mark, restart) = (mark(name), of.restart.as_secs_f64());
+    let ambient = match of.capability {
+        "" => String::new(),
+        right => format!("AmbientCapabilities={right}\n"),
+    };
+    let bounds = of.capability;
     format!(
-        "{MARK}[Unit]\nDescription=HGL v3 console\nWants=network-online.target\n\
+        "{mark}[Unit]\nDescription=HGL v3 {name}\nWants=network-online.target\n\
         After=network-online.target\n\n\
         [Service]\nType=exec\nUser={login}\nWorkingDirectory={home}\nUMask=0077\n\
         Environment=HOME={home}\nEnvironment=HGL_AI_HOST_FILE={home}/{HOST_FILE}\n\
         ExecStart={program}\nRestart=on-failure\nRestartSec={restart}\n\
-        AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n\
+        {ambient}CapabilityBoundingSet={bounds}\n\
         NoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths={home}\nPrivateTmp=yes\n\
         PrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\n\
         ProtectControlGroups=yes\nRestrictSUIDSGID=yes\n\n\
         [Install]\nWantedBy=multi-user.target\n"
     )
+}
+
+/// The name of an installed file by what it holds.
+pub(super) fn content_name(name: &str, bytes: &[u8]) -> String {
+    format!("{name}-{}", &digest(bytes)[..12])
 }
 
 impl Owner<'_> {
@@ -125,7 +168,7 @@ impl Owner<'_> {
             "this host has no user {name}. This command makes none"
         );
         let fields: Vec<_> = out.stdout.trim().split(':').collect();
-        let [_, _, uid, gid, _, home, _] = fields[..] else {
+        let [_, password, uid, gid, _, home, shell] = fields[..] else {
             bail!("unreadable entry of the user {name}");
         };
         ensure!(
@@ -142,12 +185,87 @@ impl Owner<'_> {
             uid: uid.parse()?,
             gid: gid.parse()?,
             home: home.into(),
+            shell: shell.into(),
+            password: password.into(),
         })
     }
 
-    /// Nobody else is let into the console's login, as far as this host's rules say.
-    fn no_way_in(&self, plan: &Plan, own: &User) -> Result<()> {
-        let login = &plan.login;
+    /// Nobody can sign in as this login: `useradd --system` with no shell makes it so. No
+    /// message shows what stands for its password.
+    fn no_sign_in(&self, login: &str, own: &User) -> Result<()> {
+        ensure!(
+            NO_SHELL.contains(&&*own.shell),
+            "{login} has the login shell {:?}. Take it away: usermod --shell /usr/sbin/nologin \
+             {login}",
+            own.shell
+        );
+        let out = self.sys.run(&Cmd::new("getent").args(["shadow", login]))?;
+        let hash = out.stdout.trim().split(':').nth(1);
+        let hash = hash.filter(|_| out.ok() && own.password == "x");
+        ensure!(
+            hash.is_some_and(|h| h.starts_with(['!', '*'])),
+            "{login} may have a usable password. Lock it: usermod --lock {login}"
+        );
+        Ok(())
+    }
+
+    /// The login of a service and that of the hub: two users, with homes apart.
+    pub(super) fn apart(&self, login: &str, account: &str) -> Result<(User, User)> {
+        let (own, hubs) = (self.user(login)?, self.user(account)?);
+        ensure!(
+            own.uid != 0
+                && own.uid != hubs.uid
+                && !own.home.starts_with(&hubs.home)
+                && !hubs.home.starts_with(&own.home),
+            "{login} must be a user of its own, with a home of its own outside {account}'s"
+        );
+        Ok((own, hubs))
+    }
+
+    /// Neither this login nor its home is that of another service with a login of its own: the
+    /// two would share `host.toml`, and each other's keys (hgl-ai#4646).
+    pub(super) fn one_service(&self, name: &str, login: &str, own: &User) -> Result<()> {
+        for other in crate::hub::APART.iter().filter(|other| **other != name) {
+            // The first that its login gets, so it also shows a run that was cut off.
+            let key = own.home.join(crate::console::key_file(other));
+            ensure!(
+                self.at(&key).symlink_metadata().is_err(),
+                "{} is there, so {login} is the login of the {other}. The {name} needs a login \
+                 and a home of its own",
+                key.display()
+            );
+            let service = service(other);
+            let text = match fs::read_to_string(self.at(&Path::new(UNITS).join(&service))) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                text => text.with_context(|| format!("cannot read {service}"))?,
+            };
+            let Some(theirs) = crate::console::user_of(&text) else {
+                continue;
+            };
+            // Two names can be one user. A service of a user that is gone shares nothing.
+            let there = Cmd::new("getent").args(["passwd", &theirs]);
+            let same = theirs == login
+                || self.sys.run(&there)?.ok() && {
+                    let theirs = self.user(&theirs)?;
+                    theirs.uid == own.uid || theirs.home == own.home
+                };
+            ensure!(
+                !same,
+                "{service} runs as {theirs}, which has the user or the home of {login}. The \
+                 {name} needs a login and a home of its own"
+            );
+        }
+        Ok(())
+    }
+
+    /// Nobody else is let into this login, as far as this host's rules say.
+    pub(super) fn no_way_in(
+        &self,
+        login: &str,
+        own: &User,
+        account: &str,
+        agents: &[String],
+    ) -> Result<()> {
         let groups = self.run(
             Cmd::new("id").args(["-G", login]),
             "reading the login's groups",
@@ -156,14 +274,15 @@ impl Owner<'_> {
             groups.trim() == own.gid.to_string(),
             "{login} is in further groups. It may have its own alone"
         );
+        self.no_sign_in(login, own)?;
         let rule = format!("/etc/sudoers.d/hgl-v3-{login}");
         ensure!(
             self.at(Path::new(&rule)).symlink_metadata().is_err(),
             "{rule} lets the bridge run agents as {login}"
         );
-        let mut agents = vec![plan.account.clone()];
-        agents.extend(plan.agents.iter().cloned());
-        self.no_rule_for(login, agents)
+        let mut all = vec![account.to_owned()];
+        all.extend(agents.iter().cloned());
+        self.no_rule_for(login, all)
     }
 
     /// While the console is stopped, an agent of this host could take its port and stand in
@@ -175,6 +294,12 @@ impl Owner<'_> {
         let first = fs::read_to_string(self.at(Path::new(PRIVILEGED)))
             .with_context(|| format!("cannot read {PRIVILEGED}"))?;
         let first: i64 = first.trim().parse()?;
+        ensure!(
+            first > 1,
+            "any program of this host can listen on every port, since {PRIVILEGED} is {first}. So \
+             one could stand in for the page while the console is stopped. Set it back first: \
+             sysctl net.ipv4.ip_unprivileged_port_start=1024, and where the host sets it at boot"
+        );
         ensure!(
             (1..first).contains(&port),
             "settings.port is {port}. It must be from 1 to {}: any program of this host can \
@@ -193,21 +318,192 @@ impl Owner<'_> {
                 .create(&at)
                 .with_context(|| format!("cannot make {}", own.home.display()))?;
         }
-        let m = at.symlink_metadata()?;
-        // Also what an interrupted run left before the next line.
-        if m.is_dir() && m.uid() == self.uid && fs::read_dir(&at)?.next().is_none() {
+        if self.unclaimed(own)? {
             chown(&at, Some(own.uid), Some(own.gid))?;
         }
         self.closed_home(own)
     }
 
-    fn closed_home(&self, own: &User) -> Result<()> {
+    /// An empty home of root's, as a run leaves it that is interrupted before the `chown`.
+    fn unclaimed(&self, own: &User) -> Result<bool> {
+        let at = self.at(&own.home);
+        let m = at.symlink_metadata()?;
+        Ok(m.is_dir()
+            && m.uid() == self.uid
+            && m.mode() & 0o7777 == 0o700
+            && fs::read_dir(&at)?.next().is_none())
+    }
+
+    /// What a provider gave the owner: a plain file of the login's own, in its home, that it
+    /// alone can read.
+    fn secret_file(&self, own: &User, path: &Path) -> Result<()> {
+        let inside = path.strip_prefix(&own.home).ok().filter(|rest| {
+            let plain = |part| matches!(part, std::path::Component::Normal(_));
+            rest.components().next().is_some() && rest.components().all(plain)
+        });
+        let home = own.home.display();
+        let inside = inside.with_context(|| format!("it is not in {home}"))?;
+        let whole = fs::canonicalize(self.at(&own.home)).and_then(|home| {
+            let real = fs::canonicalize(self.at(path))?;
+            Ok((real == home.join(inside), real.symlink_metadata()?))
+        });
+        let Ok((straight, m)) = whole else {
+            bail!("it is not there");
+        };
+        ensure!(straight, "it is reached by a link");
+        ensure!(
+            m.is_file() && m.nlink() == 1 && m.uid() == own.uid && m.mode() & 0o477 == 0o400,
+            "it must be a plain file of the login's own, with mode 0600"
+        );
+        Ok(())
+    }
+
+    pub(super) fn closed_home(&self, own: &User) -> Result<()> {
         let m = self.at(&own.home).symlink_metadata()?;
         ensure!(
             m.is_dir() && m.uid() == own.uid && m.mode() & 0o7777 == 0o700,
-            "{} must be the console login's own directory, with mode 0700",
+            "{} must be the login's own directory, with mode 0700",
             own.home.display()
         );
+        Ok(())
+    }
+
+    /// The service of `name` as it is here, which must be this program's own.
+    pub(super) fn own_service(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let service = service(name);
+        let place = Path::new(UNITS).join(&service);
+        let there = self.there(&place)?;
+        ensure!(
+            there
+                .as_ref()
+                .is_none_or(|t| t.starts_with(mark(name).as_bytes())),
+            "{} is not this command's file",
+            place.display()
+        );
+        ensure!(
+            self.at(&place.with_extension("service.d"))
+                .symlink_metadata()
+                .is_err(),
+            "{service} has overrides, which this command does not know"
+        );
+        Ok(there)
+    }
+
+    /// What root keeps of the key of `name`: this file alone, where only root writes, says
+    /// which key it is and whose hub it is for. The host has one service of the name, so
+    /// another hub's is not taken over.
+    pub(super) fn kept_key(
+        &self,
+        name: &str,
+        account: &str,
+        home: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        let kept = Path::new(STATE).join(crate::hub::kept_file(name));
+        let before = self.there(&kept)?;
+        if let Some(bytes) = &before {
+            let of = crate::hub::kept(std::str::from_utf8(bytes)?)
+                .with_context(|| format!("cannot read {}", kept.display()))?;
+            ensure!(
+                of.account == account && of.home == home,
+                "the {name} of this host is for the hub of {} in {}, by {}",
+                of.account,
+                of.home.display(),
+                kept.display()
+            );
+        }
+        Ok(before)
+    }
+
+    /// Take the public half of the key of `login`, and what the hub's login is told of it.
+    pub(super) fn keep_key(
+        &self,
+        name: &str,
+        said: &[String],
+        login: &str,
+        (account, home): (&str, &Path),
+        before: Option<&[u8]>,
+    ) -> Result<String> {
+        let key = said
+            .first()
+            .with_context(|| format!("the login of {name} gave no key"))?;
+        let given = Handover {
+            login: login.into(),
+            key: crate::hub::public_key(key)?,
+        };
+        let wanted = toml::to_string(&crate::hub::Kept {
+            account: account.into(),
+            home: home.into(),
+            key: given.key.clone(),
+        })?;
+        if before != Some(wanted.as_bytes()) {
+            let kept = Path::new(STATE).join(crate::hub::kept_file(name));
+            self.place(&kept, wanted.as_bytes(), 0o644, RenameFlags::empty())?;
+        }
+        Ok(serde_json::to_string(&given)?)
+    }
+
+    /// The settings of the hub that runs here for `account`, with this run's two waits.
+    pub(super) fn hub(
+        &self,
+        ask: Cmd,
+        account: &str,
+        reload_seconds: u32,
+        reload_check_ms: u32,
+    ) -> Result<Profile> {
+        let text = self.run(
+            ask.args(["install", "profile"]),
+            "reading the running v3 hub's settings",
+        )?;
+        let mut hub: Profile =
+            toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid hub profile"))?;
+        hub.reload_seconds = reload_seconds;
+        hub.reload_check_ms = reload_check_ms;
+        hub.validate()?;
+        ensure!(hub.account == account, "the v3 hub belongs to another user");
+        Ok(hub)
+    }
+
+    /// Install the program and start its service, also where it runs from before with
+    /// another program or other settings.
+    pub(super) fn serve(
+        &self,
+        of: &Service,
+        program: &[u8],
+        there: Option<&[u8]>,
+        limit: Duration,
+    ) -> Result<()> {
+        let service = service(of.name);
+        let installed = Path::new(LIBEXEC).join(content_name(of.name, program));
+        self.put(&installed, program, 0o755)?;
+        let wanted = unit(of, text(&installed)?);
+        if there != Some(wanted.as_bytes()) {
+            let place = Path::new(UNITS).join(&service);
+            self.place(&place, wanted.as_bytes(), 0o644, RenameFlags::empty())?;
+        }
+        for words in [
+            &["daemon-reload"][..],
+            &["enable", "--quiet", &service],
+            &["restart", &service],
+        ] {
+            let cmd = Cmd::new("systemctl").args(words.iter().copied());
+            self.run(
+                cmd.time_limit(Some(limit)),
+                &format!("systemctl {}", words[0]),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Remove the earlier files of `name`: all but those in `keep`.
+    pub(super) fn only(&self, name: &str, keep: &[&str]) -> Result<()> {
+        for old in fs::read_dir(self.at(Path::new(LIBEXEC)))? {
+            let old = old?;
+            let other = old.file_name();
+            let other = other.to_string_lossy();
+            if other.starts_with(&format!("{name}-")) && !keep.contains(&&*other) {
+                fs::remove_file(old.path())?;
+            }
+        }
         Ok(())
     }
 
@@ -220,85 +516,42 @@ impl Owner<'_> {
         let program = self.reviewed(&plan.program.path, &plan.program.sha256, "the console")?;
         let manifest = fs::read_to_string(&plan.program.manifest)
             .with_context(|| format!("cannot read {}", plan.program.manifest.display()))?;
-        crate::client::console_manifest(&manifest)?;
+        crate::client::own_manifest(NAME, &manifest)?;
         let port = self.port(&plan.settings)?;
-        let own = self.user(login)?;
-        let hubs = self.user(account)?;
-        ensure!(
-            own.uid != 0
-                && own.uid != hubs.uid
-                && !own.home.starts_with(&hubs.home)
-                && !hubs.home.starts_with(&own.home),
-            "{login} must be a user of its own, with a home of its own outside {account}'s"
-        );
-        self.no_way_in(&plan, &own)?;
+        let (own, hubs) = self.apart(login, account)?;
+        self.one_service(NAME, login, &own)?;
+        self.no_way_in(login, &own, account, &plan.agents)?;
         self.protected(&own.home)?;
-        if self.at(&own.home).symlink_metadata().is_ok() {
-            let empty = fs::read_dir(self.at(&own.home))?.next().is_none();
-            if !empty {
-                self.closed_home(&own)?;
+        if self.at(&own.home).symlink_metadata().is_ok() && !self.unclaimed(&own)? {
+            self.closed_home(&own)?;
+        }
+        let mut wrong = vec![];
+        for (what, path) in plan.secrets(&own.home) {
+            if let Err(e) = self.secret_file(&own, &path) {
+                wrong.push(format!("{what} ({}): {e:#}", path.display()));
             }
         }
-        let place = Path::new(UNITS).join(SERVICE);
-        let there = self.there(&place)?;
         ensure!(
-            there
-                .as_ref()
-                .is_none_or(|t| t.starts_with(MARK.as_bytes())),
-            "{} is not this command's file",
-            place.display()
+            wrong.is_empty(),
+            "{}. The owner puts these there, this command does not make them",
+            wrong.join("; ")
         );
-        ensure!(
-            self.at(&place.with_extension("service.d"))
-                .symlink_metadata()
-                .is_err(),
-            "{SERVICE} has overrides, which this command does not know"
-        );
+        let there = self.own_service(NAME)?;
 
         let mut made = Made::default();
         let (_lock, _work, this) = self.begin(&mut made)?;
-        // Where only root writes: this file alone says which key is the console's, and whose
-        // hub it is for. The host has one console, so another hub's is not taken over.
-        let kept = Path::new(STATE).join(crate::hub::kept_file(NAME));
-        let before = self.there(&kept)?;
-        if let Some(bytes) = &before {
-            let of = crate::hub::kept(std::str::from_utf8(bytes)?)
-                .with_context(|| format!("cannot read {}", kept.display()))?;
-            ensure!(
-                of.account == account && of.home == hubs.home,
-                "the console of this host is for the hub of {} in {}, by {}",
-                of.account,
-                of.home.display(),
-                kept.display()
-            );
-        }
+        let before = self.kept_key(NAME, account, &hubs.home)?;
 
         let this = text(&this)?;
         let v3 = || Ok::<_, anyhow::Error>(self.as_user(account, None, text(&hubs.home)?));
         let page = || Ok::<_, anyhow::Error>(self.as_user(login, None, text(&own.home)?));
-        let mut unread = vec![];
-        for (what, path) in plan.secrets(&own.home) {
-            let cmd = page()?.args(["/usr/bin/test", "-r"]).arg(text(&path)?);
-            if !self.sys.run(&cmd)?.ok() {
-                unread.push(format!("{what} ({})", path.display()));
-            }
-        }
-        ensure!(
-            unread.is_empty(),
-            "{login} cannot read: {}. This command does not make these",
-            unread.join(", ")
-        );
-        let hub_text = self.run(
-            v3()?.arg(this).args(["install", "profile"]),
-            "reading the running v3 hub's settings",
+        let hub = self.hub(
+            v3()?.arg(this),
+            account,
+            plan.reload_seconds,
+            plan.reload_check_ms,
         )?;
-        let mut hub: Profile =
-            toml::from_str(&hub_text).map_err(|_| anyhow::anyhow!("invalid hub profile"))?;
-        hub.reload_seconds = plan.reload_seconds;
-        hub.reload_check_ms = plan.reload_check_ms;
-        hub.validate()?;
         let hub_text = toml::to_string(&hub)?;
-        ensure!(hub.account == account, "the v3 hub belongs to another user");
         let given = Files {
             url: hub.url(),
             settings: plan.settings.clone(),
@@ -312,58 +565,28 @@ impl Owner<'_> {
         let change = || -> Result<()> {
             self.own_home(&own)?;
             let said = self.ask(page()?.arg(this), &["console-key"], String::new(), limit)?;
-            let key = said.first().context("the console's login gave no key")?;
-            let given_key = Handover {
-                login: login.into(),
-                key: crate::hub::public_key(key)?,
-            };
-            let wanted = toml::to_string(&crate::hub::Kept {
-                account: account.into(),
-                home: hubs.home.clone(),
-                key: given_key.key.clone(),
-            })?;
-            if before.as_deref() != Some(wanted.as_bytes()) {
-                self.place(&kept, wanted.as_bytes(), 0o644, RenameFlags::empty())?;
-            }
-            let input = serde_json::to_string(&given_key)?;
+            let of = (account, hubs.home.as_path());
+            let input = self.keep_key(NAME, &said, login, of, before.as_deref())?;
             self.install(v3()?.arg(this), &["console-handover"], input, limit)?;
             self.install(v3()?.arg(this), &["apply"], hub_text.clone(), limit)?;
             report!("console:");
             let input = serde_json::to_string(&given)?;
             self.install(page()?.arg(this), &["console-files"], input, limit)?;
 
-            let name = format!("{NAME}-{}", &plan.program.sha256[..12]);
-            let installed = Path::new(LIBEXEC).join(&name);
-            self.put(&installed, &program, 0o755)?;
-            let restart = wait(&plan.restart_wait)?;
-            let wanted = unit(login, text(&own.home)?, text(&installed)?, restart);
-            if there.as_deref() != Some(wanted.as_bytes()) {
-                self.place(&place, wanted.as_bytes(), 0o644, RenameFlags::empty())?;
-            }
-            for words in [
-                &["daemon-reload"][..],
-                &["enable", "--quiet", SERVICE],
-                // It may run from before, with another program or port.
-                &["restart", SERVICE],
-            ] {
-                let cmd = Cmd::new("systemctl").args(words.iter().copied());
-                self.run(
-                    cmd.time_limit(Some(limit)),
-                    &format!("systemctl {}", words[0]),
-                )?;
-            }
+            let service = Service {
+                name: NAME,
+                login,
+                home: text(&own.home)?,
+                restart: wait(&plan.restart_wait)?,
+                // The page is on a port below 1024.
+                capability: "CAP_NET_BIND_SERVICE",
+            };
+            self.serve(&service, &program, there.as_deref(), limit)?;
             let ask = ["console-health", plan.health_wait.as_str()];
             // The installer ends its own wait first, and says why.
             let within = wait(&plan.health_wait)? + limit;
             self.install(v3()?.arg(this), &ask, String::new(), within)?;
-            for old in fs::read_dir(self.at(Path::new(LIBEXEC)))? {
-                let old = old?;
-                let other = old.file_name();
-                let other = other.to_string_lossy();
-                if other.starts_with(&format!("{NAME}-")) && other != name {
-                    fs::remove_file(old.path())?;
-                }
-            }
+            self.only(NAME, &[&content_name(NAME, &program)])?;
             Ok(())
         };
         change().map_err(|e| {
@@ -400,6 +623,8 @@ mod tests {
         groups: Cell<&'static str>,
         sudo: Cell<&'static str>,
         home: Cell<&'static str>,
+        shell: Cell<&'static str>,
+        shadow: Cell<&'static str>,
         key: String,
     }
     use std::cell::Cell;
@@ -420,7 +645,10 @@ mod tests {
             } else if line == "getent passwd page" {
                 let home = self.home.get();
                 let gid = unsafe { libc::getegid() };
-                Output::success(format!("page:x:{me}:{gid}::{home}:/usr/sbin/nologin\n"))
+                let shell = self.shell.get();
+                Output::success(format!("page:x:{me}:{gid}::{home}:{shell}\n"))
+            } else if line == "getent shadow page" {
+                Output::success(format!("page:{}:20000::::::\n", self.shadow.get()))
             } else if line.starts_with("id -G ") {
                 let own = unsafe { libc::getegid() };
                 Output::success(format!("{own}{}\n", self.groups.get()))
@@ -447,10 +675,7 @@ mod tests {
             } else if words.is_some() {
                 Output::success(r#"{"ok":true,"messages":[]}"#)
             } else {
-                assert!(
-                    line.starts_with("systemctl ") || line.contains(" /usr/bin/test -r "),
-                    "{line}"
-                );
+                assert!(line.starts_with("systemctl "), "{line}");
                 Output::success("")
             };
             self.ran.borrow_mut().push((line, input));
@@ -472,6 +697,8 @@ mod tests {
                 groups: Default::default(),
                 sudo: Default::default(),
                 home: Cell::new("/var/lib/page"),
+                shell: Cell::new("/usr/sbin/nologin"),
+                shadow: Cell::new("!"),
                 key: hgl_ai_kit::hub::cred::Credential::generate(NAME)
                     .unwrap()
                     .public_key(),
@@ -487,12 +714,13 @@ mod tests {
             }
             fs::write(host.file("installer"), "installer").unwrap();
             fs::write(host.file("console"), "console 1").unwrap();
-            // The console is for Linux alone, and these tests run on every host.
-            let manifest = include_str!("../../../console/unit.toml");
-            let mut manifest: toml::Table = toml::from_str(manifest).unwrap();
-            let here = crate::client::platform();
-            manifest.insert("platforms".into(), vec![here].into());
-            fs::write(host.file("unit.toml"), manifest.to_string()).unwrap();
+            // One of this test's own: the console's is for Linux alone, and may change.
+            let manifest = format!(
+                "name = \"console\"\njob = \"Shows the fleet.\"\nplatforms = [\"{}\"]\n\
+                 provides = []\nconsumes = []\ncommands = [\"console\"]\n",
+                crate::client::platform()
+            );
+            fs::write(host.file("unit.toml"), manifest).unwrap();
             host.plan(&format!("port = 900\n{USERS}"));
             host
         }
@@ -560,11 +788,35 @@ mod tests {
     }
 
     #[test]
+    fn the_login_of_the_release_is_refused_before_any_change() {
+        let host = Host::new();
+        let unit = host.file("base/etc/systemd/system/hgl-v3-release.service");
+        fs::write(&unit, "[Service]\nUser=page\n").unwrap();
+        let said = host.run().unwrap_err();
+        assert!(said.contains("release.service runs as page"), "{said}");
+        assert!(host.untouched());
+
+        // Of a release whose first run was cut off before its service.
+        let host = Host::new();
+        let home = host.file(HOME);
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        for file in ["release.cred", "host.toml"] {
+            fs::write(home.join(file), "[release]\n").unwrap();
+        }
+        let said = host.run().unwrap_err();
+        assert!(said.contains("the login of the release"), "{said}");
+        let kept = fs::read_to_string(home.join("host.toml")).unwrap();
+        assert_eq!(kept, "[release]\n");
+        assert!(!host.file(UNIT).exists() && !host.file(KEPT).exists());
+    }
+
+    #[test]
     fn the_key_stays_with_its_login_and_the_service_starts_last() {
         let host = Host::new();
         let steps = host.run().unwrap();
         assert_eq!(
-            steps[4..],
+            steps[5..],
             [
                 "svc: profile",
                 "svc: prepare",
@@ -672,15 +924,24 @@ mod tests {
         ] {
             refused(&|h| h.plan(&format!("port = 900\n{none}")), "names no user");
         }
-        let secret =
-            &format!("port = 900\n{USERS}[settings.sign_in.github]\nsecret_file = '~/github'\n");
         refused(
-            &|h| {
-                h.plan(secret);
-                h.refuse.set(Some("test -r /var/lib/page/github"));
-            },
-            "sign_in.github.secret_file (/var/lib/page/github)",
+            &|h| h.plan("port = 900\n[settings.sign_in]\nusers = [{ email = '' }]\n"),
+            "without an email",
         );
+        let every = |h: &Host, first: &str| {
+            fs::write(h.file("base").join(&PRIVILEGED[1..]), first).unwrap()
+        };
+        for first in ["0\n", "1\n"] {
+            refused(&|h| every(h, first), "can listen on every port");
+        }
+        // Nobody signs in as it.
+        refused(&|h| h.shell.set("/bin/bash"), "login shell \"/bin/bash\"");
+        refused(&|h| h.shell.set(""), "login shell \"\"");
+        for hash in ["", "$y$j9T$secret"] {
+            let why = "may have a usable password. Lock it: usermod --lock page";
+            refused(&|h| h.shadow.set(hash), why);
+        }
+        refused(&|h| h.refuse.set(Some("shadow page")), "usable password");
         refused(&|h| h.refuse.set(Some("install prepare")), "prepare");
         refused(
             &|h| fs::write(h.file("console"), "another").unwrap(),
@@ -696,6 +957,62 @@ mod tests {
         fs::write(host.file(HOME).join("x"), "").unwrap();
         fs::set_permissions(host.file(HOME), fs::Permissions::from_mode(0o750)).unwrap();
         assert!(host.run().unwrap_err().contains("mode 0700"));
+    }
+
+    #[test]
+    fn a_home_that_is_not_the_logins_own_is_refused_with_the_checks() {
+        let host = Host::new();
+        let home = host.file(HOME);
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(host.run().unwrap_err().contains("mode 0700"));
+        let ran = host.ran.borrow();
+        assert!(!ran.iter().any(|(l, _)| l.contains(" install ")));
+        drop(ran);
+        // As an interrupted run leaves it.
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        host.run().unwrap();
+    }
+
+    /// Each is refused, with why, before anything changes.
+    #[test]
+    fn a_providers_secret_is_a_file_of_the_logins_own_in_its_home() {
+        let host = Host::new();
+        let home = host.file(HOME);
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let put = |path: &Path, mode| {
+            fs::write(path, "s3cret").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let elsewhere = host.file("base/var/lib/other");
+        put(&elsewhere, 0o600);
+        put(&home.join("open"), 0o640);
+        std::os::unix::fs::symlink(&elsewhere, home.join("link")).unwrap();
+        put(&home.join("own"), 0o600);
+        let go = |path: &str| {
+            host.plan(&format!(
+                "port = 900\n{USERS}[settings.sign_in.github]\nsecret_file = '{path}'\n"
+            ));
+            host.run()
+        };
+        for (path, why) in [
+            ("/var/lib/other", "not in /var/lib/page"),
+            ("/var/lib/page/../other", "not in /var/lib/page"),
+            ("other", "not in /var/lib/page"),
+            ("~/none", "not there"),
+            ("~/link", "by a link"),
+            ("~/open", "mode 0600"),
+        ] {
+            let said = go(path).unwrap_err();
+            assert!(
+                said.contains("sign_in.github.secret_file") && said.contains(why),
+                "{path}: {said}"
+            );
+            assert!(!said.contains("s3cret") && !host.file(KEPT).exists());
+        }
+        go("~/own").unwrap();
+        go("/var/lib/page/own").unwrap();
     }
 
     #[test]

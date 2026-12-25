@@ -1,4 +1,5 @@
 use super::*;
+use crate::build::Platform;
 
 /// The examples of `cmd.checks.change.v1` (hgl-ai#2686), each with its one target.
 #[test]
@@ -101,6 +102,21 @@ fn a_step_names_no_file_that_its_plan_does_not_hold() {
     }
 }
 
+/// The tester gives a step Unix sockets on Linux only, and only where it asks for them.
+#[test]
+fn the_kits_suites_with_a_service_manager_have_sockets_on_linux() {
+    let plan = include_str!("../../../plans/hgl-ai/kit/tests.toml");
+    let plan: toml::Value = toml::from_str(plan).unwrap();
+    let mut with = Vec::new();
+    for step in plan["step"].as_array().unwrap() {
+        if step.get("sockets").and_then(|s| s.as_bool()) == Some(true) {
+            assert_eq!(step["platforms"], toml::Value::from(vec!["linux"]));
+            with.push(step["name"].as_str().unwrap());
+        }
+    }
+    assert_eq!(with, ["unit", "sample-unit", "proc"]);
+}
+
 /// The two plans as they are here, by the rules that a build holds them to.
 #[test]
 fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
@@ -113,7 +129,7 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
         };
     }
     let suite = [
-        "tests/hgl_ai_kit",
+        "./hgl_ai_kit",
         "tests/contracts",
         "tests/harness",
         "tests/sample_unit",
@@ -133,7 +149,11 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
             assert!(file.left_out.is_empty() && file.release.is_none());
             for step in &file.steps {
                 assert!(step.on.is_none() && step.paths.is_none() && step.arch.is_none());
-                assert!(step.platforms.is_none() && step.cwd == ".", "{}", step.name);
+                let cwd = match step.name.trim_end_matches("-macos") {
+                    "unit" => "tests",
+                    _ => ".",
+                };
+                assert_eq!(step.cwd, cwd, "{}", step.name);
             }
         }
         let run = |step: &Step| match &step.run {
@@ -142,6 +162,157 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
         };
         // Each step of the build is Cargo's own, and no script of the kit's.
         assert!(recipe.steps.iter().all(|s| run(s).starts_with("cargo ")));
-        assert_eq!(tests.steps.iter().map(run).collect::<Vec<_>>(), programs);
+        assert!(recipe.steps.iter().all(|s| s.platforms.is_none()));
+        for platform in [Platform::Linux, Platform::Macos] {
+            let here = tests.steps.iter().filter(|s| s.applies(platform));
+            assert_eq!(here.map(run).collect::<Vec<_>>(), programs, "{platform:?}");
+        }
     }
+}
+
+/// The plan of each first unit as it is here: each step runs on each of its platforms, and
+/// the unit's files that a step names are in the plan.
+#[test]
+fn the_plan_of_each_first_unit_leaves_out_no_step_and_holds_what_its_steps_name() {
+    macro_rules! plan {
+        ($unit:literal, $programs:expr) => {
+            (
+                $unit,
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/recipe.toml")),
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/tests.toml")),
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/unit.toml")),
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/pack.sh")),
+                $programs,
+            )
+        };
+    }
+    let plan = files(&["pack.sh", "recipe.toml", "tests.toml", "unit.toml"]);
+    let own = files(&[
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "build.rs",
+        "pack.sh",
+        "recipe.toml",
+        "src/lib.rs",
+        "src/main.rs",
+        "tests.toml",
+        "tests/contracts.rs",
+        "tests/integration.rs",
+        "tests/unit.rs",
+        "unit.toml",
+    ]);
+    for (unit, recipe, tests, manifest, pack, expected) in [
+        plan!(
+            "scheduler",
+            &[
+                "tests/hgl_ai_scheduler",
+                "tests/contracts",
+                "tests/integration",
+            ][..]
+        ),
+        plan!(
+            "slack",
+            &["tests/hgl_ai_slack", "tests/contracts", "tests/integration"][..]
+        ),
+        plan!(
+            "watcher",
+            &[
+                "tests/hgl_ai_watcher",
+                "tests/unit",
+                "tests/contracts",
+                "tests/integration",
+            ][..]
+        ),
+    ] {
+        assert!(pack.starts_with("#!/bin/sh\n"), "{unit}");
+        let manifest: toml::Value = toml::from_str(manifest).unwrap();
+        assert_eq!(manifest["name"].as_str(), Some(unit));
+        assert!(!manifest["platforms"].as_array().unwrap().is_empty());
+        let [recipe, tests] = [recipe, tests].map(|text| Recipe::parse(text).unwrap());
+        for file in [&recipe, &tests] {
+            assert_eq!(
+                (file.repo.as_str(), file.unit.as_deref()),
+                ("hgl-ai", Some(unit))
+            );
+            assert!(file.left_out.is_empty() && file.release.is_none());
+            for step in &file.steps {
+                assert!(
+                    step.on.is_none() && step.paths.is_none(),
+                    "{unit}: {}",
+                    step.name
+                );
+                assert!(
+                    step.platforms.is_none() && step.arch.is_none(),
+                    "{unit}: {}",
+                    step.name
+                );
+            }
+            assert_eq!(unreviewed(&file.steps, &own, &plan), None, "{unit}");
+        }
+        let named = unreviewed(&recipe.steps, &own, &files(&[]));
+        assert_eq!(named, Some(("compile".into(), "pack.sh")), "{unit}");
+        let programs = tests.steps.iter().map(|step| match &step.run {
+            Run::One(run) => run.as_str(),
+            Run::PerPlatform(_) => panic!("{unit}: {} differs by platform", step.name),
+        });
+        assert_eq!(programs.collect::<Vec<_>>(), expected, "{unit}");
+    }
+}
+
+#[test]
+fn the_plan_of_seat_kimi_leaves_out_no_step_and_holds_what_its_steps_name() {
+    let recipe = include_str!("../../../plans/hgl-ai/seat-kimi/recipe.toml");
+    let tests = include_str!("../../../plans/hgl-ai/seat-kimi/tests.toml");
+    let manifest = include_str!("../../../plans/hgl-ai/seat-kimi/unit.toml");
+    assert!(!include_str!("../../../plans/hgl-ai/seat-kimi/pack.sh").is_empty());
+    let manifest: toml::Value = toml::from_str(manifest).unwrap();
+    assert_eq!(manifest["name"].as_str(), Some("seat-kimi"));
+    let platforms = toml::Value::from(vec!["linux-x86_64", "macos-arm64"]);
+    assert_eq!(manifest["platforms"], platforms);
+    assert_eq!(manifest["provides"].as_array().unwrap().len(), 9);
+    assert!(manifest["consumes"].as_array().unwrap().is_empty());
+    assert!(manifest["commands"].as_array().unwrap().is_empty());
+    let plan = files(&["pack.sh", "recipe.toml", "tests.toml", "unit.toml"]);
+    let own = files(&[
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "build.rs",
+        "pack.sh",
+        "recipe.toml",
+        "src/lib.rs",
+        "src/main.rs",
+        "tests.toml",
+        "tests/seat.rs",
+        "tests/stand-in/kimi",
+        "unit.toml",
+    ]);
+    for text in [recipe, tests] {
+        let file = Recipe::parse(text).unwrap();
+        assert_eq!(
+            (file.repo.as_str(), file.unit.as_deref()),
+            ("hgl-ai", Some("seat-kimi"))
+        );
+        assert!(file.left_out.is_empty() && file.release.is_none());
+        for step in &file.steps {
+            assert!(step.on.is_none() && step.paths.is_none(), "{}", step.name);
+            assert!(
+                step.platforms.is_none() && step.arch.is_none(),
+                "{}",
+                step.name
+            );
+        }
+        assert_eq!(unreviewed(&file.steps, &own, &plan), None);
+    }
+    let recipe = Recipe::parse(recipe).unwrap();
+    let named = unreviewed(&recipe.steps, &own, &files(&[]));
+    assert_eq!(named, Some(("compile".into(), "pack.sh")));
+    let tests = Recipe::parse(tests).unwrap();
+    let run = |step: &Step| match &step.run {
+        Run::One(run) => run.clone(),
+        Run::PerPlatform(_) => panic!("{} differs by platform", step.name),
+    };
+    let runs: Vec<_> = tests.steps.iter().map(run).collect();
+    assert_eq!(runs, ["tests/hgl_ai_seat_kimi", "tests/seat"]);
 }

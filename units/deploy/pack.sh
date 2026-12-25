@@ -12,7 +12,8 @@ build() {
     cargo "$@" --locked --features integration --message-format=json > "$work/built" ||
         { cat "$work/built"; exit 1; }
 }
-build build --release --bin hgl-ai-deploy
+# The helpers of a Mac are built on each platform, as a recipe names the same artifacts on all.
+build build --release --bin hgl-ai-deploy --bin hgl-ai-deploy-mac --bin hgl-ai-reboot-mac
 cat "$work/built" > "$work/messages"
 # Without debug data: with it the tests can be larger than the 256 MiB that the builder
 # keeps, and it leaves a larger file out (hgl-ai#3891).
@@ -28,7 +29,7 @@ jq -r 'select(.reason == "compiler-artifact" and .executable != null)
     | [ .target.kind[0], .target.name, .profile.test, .executable ] | @tsv' "$work/messages" |
 while read -r kind name test program; do
     case "$kind/$name/$test" in
-        bin/hgl-ai-deploy/false) cp "$program" "$out/hgl-ai-deploy" ;;
+        bin/hgl-ai-deploy/false | bin/hgl-ai-deploy-mac/false | bin/hgl-ai-reboot-mac/false) cp "$program" "$out/$name" ;;
         lib/hgl_ai_deploy/true) cp "$program" "$dir/tests/unit" ;;
         test/*/true) cp "$program" "$dir/tests/$name" ;;
     esac

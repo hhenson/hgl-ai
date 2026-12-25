@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.integration.run: a run of the integration tier that ended (hgl-ai#5152, the design on hgl-ai#3932), once for each run. The tier is every test that v3's tester cannot run from a pack, with the rest of `sh integration/run.sh`. New: in v2 these are the steps `v3-integration` and `v3-hub-integration` of a build, with no record of their own. No field holds a test's output (hgl-ai#3464): the log stays on the host, and a name that does not match the pattern is left out.",
+  "type": "object",
+  "required": [
+    "run",
+    "repo",
+    "commit",
+    "started_at",
+    "ended_at",
+    "asked_by",
+    "result"
+  ],
+  "properties": {
+    "run": {
+      "description": "The run's id, which the unit gives.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+    },
+    "commit": {
+      "description": "The commit of the forge's `main` that it ran on.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "started_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "ended_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "asked_by": {
+      "description": "What started it: `tick`, the scheduler's, or the hub identity that sent the request, such as `release` or `operator`. A request that joined a run changes nothing here.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "result": {
+      "description": "Only `passed` is a pass: every target passed, a flaky test included. `failed`: a target failed twice. `not_run`: it could not run or was stopped, see `reason`; it says nothing of the commit.",
+      "type": "string",
+      "enum": [
+        "passed",
+        "failed",
+        "not_run"
+      ]
+    },
+    "failed": {
+      "description": "What failed, and failed again when its target ran once more. Absent or empty with the result `failed`: no name of this form could be read.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "target": {
+            "description": "The kit, a unit or a package of `integration/`, by its name.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_:-]+$"
+          },
+          "test": {
+            "description": "The test's name. Absent where none is known, as after a compile error.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_:]+$"
+          }
+        }
+      }
+    },
+    "flaky": {
+      "description": "What failed, and passed when its target ran once more.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "target": {
+            "description": "The kit, a unit or a package of `integration/`, by its name.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_:-]+$"
+          },
+          "test": {
+            "description": "The test's name. Absent where none is known, as after a compile error.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_:]+$"
+          }
+        }
+      }
+    },
+    "reason": {
+      "description": "not_run: why, such as a missing tool, the time limit, or the operator's reason with `end`. In the unit's or the operator's words, never the run's output.",
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "description": "passed: nothing in `failed`.",
+      "properties": {
+        "result": {
+          "const": "passed"
+        },
+        "failed": {
+          "type": "array",
+          "items": {
+            "enum": [],
+            "description": "The list is empty. No value passes an empty enum."
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "result": {
+          "const": "failed"
+        }
+      }
+    },
+    {
+      "properties": {
+        "result": {
+          "const": "not_run"
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    }
+  ]
+}

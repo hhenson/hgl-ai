@@ -40,7 +40,13 @@ fn rules(user: &str, out: &Output) -> Result<Vec<Rule>> {
     let some = format!("User {user} may run the following commands on ");
     let mut lines = out.stdout.lines();
     // Before it sudo, not sudo-rs, states the defaults.
-    let Some(head) = lines.find(|l| l.starts_with(&none) || l.starts_with(&some)) else {
+    let mut other_user = false;
+    let head = lines.find(|l| {
+        let head = l.starts_with(&none) || l.starts_with(&some);
+        other_user |= !head && l.contains("runas_default");
+        head
+    });
+    let Some(head) = head else {
         return Err(unclear("It states neither rules nor that there is none"));
     };
     let rest: Vec<_> = lines.filter(|l| !l.trim().is_empty()).collect();
@@ -49,6 +55,10 @@ fn rules(user: &str, out: &Output) -> Result<Vec<Rule>> {
         return Ok(vec![]);
     }
     ensure!(out.ok() && !rest.is_empty(), unclear("It failed"));
+    ensure!(
+        !other_user,
+        unclear("Its defaults set runas_default, so a rule that names no user is for another one")
+    );
     let mut found: Vec<Rule> = vec![];
     for line in rest {
         let rule = line.strip_prefix("    (").and_then(|l| l.split_once(") "));
@@ -86,7 +96,10 @@ impl Owner<'_> {
             let out = match self.sys.run(&ask) {
                 Ok(out) => out,
                 // Not installed, so it lets nobody do anything.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    report!("this host has no sudo, which could let an agent be {login}");
+                    return Ok(());
+                }
                 Err(e) => return Err(e).context("cannot ask sudo for its rules"),
             };
             for rule in rules(&user, &out)? {
@@ -225,6 +238,11 @@ mod tests {
                 .unwrap_err()
                 .contains("as page")
         );
-        asked(vec![("svc", sudo(&text.replace("(page)", "(far)")))]).unwrap();
+        let text = text.replace("(page)", "(far)");
+        asked(vec![("svc", sudo(&text))]).unwrap();
+        // Another user than root for the rules that name none.
+        let text = text.replace("use_pty", "use_pty,\n    runas_default=page");
+        let said = asked(vec![("svc", sudo(&text))]).unwrap_err();
+        assert!(said.contains("set runas_default"), "{said}");
     }
 }

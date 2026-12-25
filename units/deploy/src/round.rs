@@ -3,7 +3,8 @@ use super::*;
 use agent::{Daemon, Status};
 use futures::StreamExt;
 use hgl_ai_kit::service::{BUILD_COMMIT, started_at, tell_ready};
-use local::{Helper, Image, Inspection, Report};
+use limits::Live;
+use local::{Helper, Image, Inspection, Report, Settled};
 use marker::{Marker, OWN};
 use proof::{Flight, Proof};
 
@@ -28,12 +29,9 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
     .ok()
 }
 
-/// For an inspection, with its retries.
-pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
 const CUT_OFF: &str = "interrupted install";
-/// The least time for an agent to see its new program and end: a few of its looks.
-const OWN_END: Duration = Duration::from_secs(4 * upgrade::EVERY.as_secs());
+/// No setting: what the hub takes in one document, less room for what an order adds.
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -46,6 +44,7 @@ pub struct Store<'a> {
     saved_at: hgl_ai_kit::Time,
     /// The last save failed, which ends the pass.
     lost: bool,
+    live: Live,
 }
 impl<'h> Store<'h> {
     pub async fn load(hub: &'h dyn Hub, label: &str) -> Result<Self> {
@@ -59,6 +58,7 @@ impl<'h> Store<'h> {
             saved: false,
             saved_at: hub.clock().now(),
             lost: false,
+            live: Live::default(),
         })
     }
     /// Work on this host's order, or else on its restarts. A broken unit
@@ -129,11 +129,12 @@ impl<'h> Store<'h> {
             flight: f,
             ended,
             plan: p,
+            authorised_until: None,
             proof: Proof {
                 hub,
                 schemas,
                 repo: &options.repo,
-                manifests: &options.manifests,
+                files: options.files(),
             },
         };
         let revision = d.store.revision;
@@ -149,7 +150,8 @@ impl<'h> Store<'h> {
     }
     // Save at once: what follows can fail, and a bad file can come next.
     async fn refresh(&mut self, options: &Options) -> Result<()> {
-        if self.host.limits.refresh(options.file.as_deref()) {
+        let changed = take_limits(&mut self.host, options, &self.live);
+        if changed {
             self.save().await?;
         }
         Ok(())
@@ -178,6 +180,18 @@ impl<'h> Store<'h> {
     }
 }
 
+/// Read the host file again, and put its figures in force in this process. True means
+/// that the report no longer shows them.
+fn take_limits(host: &mut Host, options: &Options, live: &Live) -> bool {
+    let changed = host.limits.refresh(options.file.as_deref());
+    let values = host.limits.values;
+    live.set(values);
+    for local in options.agent.iter().flat_map(|agent| agent.units.values()) {
+        local.live.set(values);
+    }
+    changed
+}
+
 fn report_body(host: &mut Host, commit: Option<&str>, started: &str, boot: &restart::Boot) {
     host.running_version = env!("CARGO_PKG_VERSION").into();
     host.running_commit = commit
@@ -185,6 +199,8 @@ fn report_body(host: &mut Host, commit: Option<&str>, started: &str, boot: &rest
         .map(str::to_ascii_lowercase);
     host.started_at = started.into();
     host.pid = std::process::id();
+    // Only v2 set it. Nothing here would ever clear it, and it stops each roll of the host.
+    host.blocked = None;
     // Together: the ID of an earlier boot must not stay.
     host.boot.clone_from(&boot.at);
     host.boot_id.clone_from(&boot.id);
@@ -272,7 +288,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
         .as_ref()
         .context("missing agent configuration")?;
     let _reservation = reserve_handover(&cfg.lock)?;
-    let schemas = Schemas::open(options.contracts.clone())?;
+    let schemas = Schemas::built()?;
     let name = host_key(&options.host);
     let (mut host, revision) = match h.doc_get(&name).await? {
         Some(d) => (serde_json::from_value::<Host>(d.value)?, d.revision),
@@ -281,6 +297,9 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     report_body(&mut host, BUILD_COMMIT, started_at(), boot);
     host.platform = cfg.platform.clone();
     let (plan, _) = Plan::load(h.as_ref()).await?;
+    // Before the first call of a helper. The save below stores them.
+    let live = Live::default();
+    take_limits(&mut host, options, &live);
     let units = cfg.units.iter();
     let units = units.map(|(unit, l)| (unit.as_str(), (l.service, l as &dyn Helper)));
     host.take_units(&units.collect(), &options.host, &plan)
@@ -290,8 +309,6 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     if host.own_is_idle() {
         marker.tidy();
     }
-    // The save below stores the limits.
-    let _ = host.limits.refresh(options.file.as_deref());
     host.prune(&plan)?;
     let mut store = Store {
         hub: h.as_ref(),
@@ -301,15 +318,18 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
         saved: false,
         saved_at: h.clock().now(),
         lost: false,
+        live: live.clone(),
     };
     store.save().await?;
     let mut feed = h.doc_watch(SET).await?;
     let mut rules = h.doc_watch(RULES).await?;
-    let mut watch = upgrade::watch_binary();
+    let mut watch = upgrade::watch_binary(live);
     // The report is saved: only now is this agent ready for the service manager.
     let clock = h.clock();
     let mut ready = std::pin::pin!(tell_ready(clock.as_ref()));
     let mut told = false;
+    // The same for the guard that runs this agent on a Mac.
+    crate::mac::guard::tell_ready();
     loop {
         tokio::select! {
             // In this order: a turn can take longer than a start may.
@@ -330,7 +350,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
             cfg.units.get(unit).map(|local| local as &dyn Helper)
         });
         if let Some(path) = turn.await? {
-            local::reboot(&path).await?;
+            local::reboot(&path, &store.host.limits).await?;
         }
     }
 }
@@ -355,6 +375,8 @@ struct Deployer<'a, 'h> {
     /// The service ended it while this host was gone: give it up.
     ended: bool,
     plan: &'a Plan,
+    /// When the look at the set that the hand-over rests on stops authorising a start.
+    authorised_until: Option<hgl_ai_kit::Time>,
     proof: Proof<'a>,
 }
 
@@ -368,6 +390,28 @@ impl Report for Deployer<'_, '_> {
         }
         self.store.saved = false;
         Ok(())
+    }
+    async fn before_start(&mut self) -> Result<()> {
+        // From before the save: all that follows must start within `authorisation_seconds`.
+        let most = Duration::from_secs(self.store.host.limits.authorisation_seconds);
+        self.authorised_until =
+            Some(self.proof.hub.clock().now() + chrono::Duration::from_std(most)?);
+        self.before_wait().await?;
+        // The end of a flight changes no report, so only the set says so.
+        // A failed read says nothing of the flight: look again at the next pass, with no
+        // failure pin on the build.
+        match self.ended_meanwhile().await {
+            Ok(true) => Err(local::Withdrawn.into()),
+            Ok(false) => Ok(()),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read the set before the hand-over");
+                Err(local::Deferred.into())
+            }
+        }
+    }
+    fn authority(&self) -> Result<local::Authority> {
+        let until = self.authorised_until.context("no look at the set")?;
+        Ok(local::Authority::new(until, self.proof.hub.clock()))
     }
     async fn while_waiting(&mut self) -> Result<()> {
         let every = Duration::from_secs(self.store.host.limits.fetch_save_seconds);
@@ -384,11 +428,40 @@ impl Deployer<'_, '_> {
         self.proof.hub.clock().now().timestamp_micros()
     }
     fn in_stage(&self) -> Duration {
-        let spent = self.now().saturating_sub(self.record.since_us).max(0);
+        self.spent(self.record.since_us)
+    }
+    fn spent(&self, since_us: i64) -> Duration {
+        let spent = self.now().saturating_sub(since_us).max(0);
         Duration::from_micros(spent as u64)
     }
     fn health_budget(&self) -> Duration {
         Duration::from_secs(self.store.host.limits.health_seconds)
+    }
+    /// For an inspection with its retries, and between two of them.
+    fn inspect_wait(&self) -> (Duration, Duration) {
+        let limits = self.store.host.limits.values;
+        (
+            Duration::from_secs(limits.inspect_seconds),
+            Duration::from_secs(limits.inspect_every_seconds),
+        )
+    }
+    /// Twice what one call of a helper can take. Nothing waits any longer for an install
+    /// that is still under way then.
+    fn install_limit(&self) -> Duration {
+        self.store.host.limits.helper_wait() * 2
+    }
+    fn ask_wait(&self) -> Duration {
+        self.store.host.limits.ask_wait()
+    }
+    /// The set now no longer has this flight under way on this host.
+    async fn ended_meanwhile(&self) -> Result<bool> {
+        let (live, _) = Plan::load(self.proof.hub).await?;
+        let live = live.order_of(&self.flight.op().host);
+        Ok(!live.is_some_and(|(f, ended)| !ended && f.id() == self.flight.id()))
+    }
+    /// The least time for an agent to see its new program and end.
+    fn own_end(&self) -> Duration {
+        Duration::from_secs(self.store.host.limits.own_end_seconds)
     }
     async fn save(&mut self) -> Result<()> {
         let unit = &self.flight.op().unit;
@@ -419,6 +492,8 @@ impl Deployer<'_, '_> {
         }
         self.record.since_us = now;
         self.record.state = state;
+        self.record.unjudged &= state == State::Broken;
+        self.record.order = (!self.record.at_rest()).then(|| self.flight.clone());
         self.save().await
     }
 
@@ -455,7 +530,8 @@ impl Deployer<'_, '_> {
         }
         ensure!(self.store.host.platform == f.platform, "wrong platform");
         self.proof
-            .target_manifest(&p, &op.unit, &op.version, &f.platform)?;
+            .target_manifest(&p, &op.unit, &op.version, &f.platform)
+            .await?;
         if f.force.is_none() {
             p.restore_attempts(self.proof.hub, self.proof.repo).await?;
             let rules = self
@@ -539,30 +615,59 @@ impl Deployer<'_, '_> {
         let f = self.flight;
         let op = f.op();
         let id = f.id();
-        f.signed
-            .verify(&op.host, keys)
-            .map_err(anyhow::Error::msg)?;
-        ensure!(self.store.name == host_key(&op.host), "wrong host");
+        // What was decided stays, also for an order that this host does not accept: the
+        // agent can have another pass before the service reads it.
         if self.record.completed.as_deref() == Some(id) {
             return Ok(());
         }
-        if self.record.state == State::Broken {
-            return self.mend().await;
+        // A restored set can name another order than the one that this unit is in the middle
+        // of. The next round of the service puts that one first, see `Plan::take_lost`.
+        if let Some(open) = &self.record.order {
+            if open.id() != id {
+                tracing::warn!(open = open.id(), named = id, "waits for its own order");
+                return Ok(());
+            }
+            ensure!(open.op() == op, "different active order");
         }
-        if self.record.cancelling.as_deref() == Some(id) {
+        if self.record.state != State::Broken && self.record.cancelling.as_deref() == Some(id) {
             return self.cancelled().await;
+        }
+        if self.record.at_rest()
+            && (self.ended || !self.record.journal.taken(id))
+            && let Some(why) = self.superseded().await?
+        {
+            tracing::warn!(named = id, "does not begin the order: {why}");
+            return Ok(());
+        }
+        if let Err(why) = f.signed.verify(&op.host, keys) {
+            // Nothing of it is on this host, and it never will be. An error alone would
+            // leave the order open, and it holds the rolls of all hosts.
+            ensure!(self.untouched(), "{why}");
+            return self.cancel(why, false).await;
+        }
+        ensure!(self.store.name == host_key(&op.host), "wrong host");
+        if self.record.state == State::Broken {
+            // An ended order is taken back, as it would have been before the unit broke.
+            // Until the helper is gone, nothing that it leaves is accepted.
+            if self.ended && self.record.unjudged {
+                if !matches!(self.local.install_in_flight(), Ok(false)) {
+                    return Ok(());
+                }
+                self.record.state = State::Installing;
+                return self.reconcile(false).await;
+            }
+            return self.mend().await;
         }
         if self.record.pending.is_some() {
             return self.notify().await;
         }
         if self.record.state != State::Idle {
+            // The report of an older agent has it only in the journal. That can have
+            // dropped its entry while the unit was broken.
+            let journal = &self.record.journal.results;
+            let taken = journal.get(id).and_then(|o| o.operation.as_ref());
             ensure!(
-                self.record
-                    .journal
-                    .results
-                    .get(id)
-                    .and_then(|o| o.operation.as_ref())
-                    == Some(op),
+                self.record.order.is_some() || taken == Some(op),
                 "different active order"
             );
             return self.reconcile(false).await;
@@ -583,8 +688,14 @@ impl Deployer<'_, '_> {
         let (main, base) = self.change();
         let known = self.record.build == base.build
             && self.record.installed.as_ref() == Some(&base.version);
-        self.before_wait().await?;
-        let interrupted = match self.local.inspect().await? {
+        // An error of the helper here would end the agent, and its next start would come
+        // to the same one.
+        let Some(found) = self.inspect().await? else {
+            return self
+                .cancel("no install status before the install", true)
+                .await;
+        };
+        let interrupted = match found {
             Inspection::Complete { installed, .. } if known && installed == base => false,
             Inspection::Incomplete { candidate, prior }
                 if known && candidate == main && prior == base =>
@@ -606,7 +717,21 @@ impl Deployer<'_, '_> {
         body["signer"] = json!(f.signed.signer);
         body["signature"] = json!(f.signed.signature);
         self.before_wait().await?;
-        ask(self.proof.hub, Draft::new("req.deploy.roll", body).id(id)).await?;
+        let draft = Draft::new("req.deploy.roll", body).id(id);
+        if let Err(e) = ask(self.proof.hub, self.ask_wait(), draft).await {
+            // The hub gives a refusal again under this ID for a day, also one that only
+            // came late. So the order ends here, and the unit gets another one.
+            if e.is::<Refusal>() && !self.ended_meanwhile().await? {
+                let why = format!("not confirmed: {e}");
+                if interrupted {
+                    // The switch is half done, so this is not the version before.
+                    self.record.installed = None;
+                    return self.halt(&format!("incomplete install, {why}")).await;
+                }
+                return self.cancel(&why, true).await;
+            }
+            return Err(e);
+        }
         let status = Status {
             installed: base.version.clone(),
             previous: self.record.prior.clone(),
@@ -667,6 +792,46 @@ impl Deployer<'_, '_> {
         self.reconcile(true).await
     }
 
+    /// Why this unit does not begin the order now. A later one was taken since: the set was
+    /// restored, and the next round of the service drops it. Or a report that could show a
+    /// later one cannot be read: the next pass looks again.
+    async fn superseded(&self) -> Result<Option<String>> {
+        let later = || Ok(Some("a later one was taken since".into()));
+        let id = self.flight.id();
+        let sequence = crate::prune::sequence(id);
+        let own = self.store.host.newest().max(self.record.newest());
+        if sequence.is_some_and(|n| n < own) {
+            return later();
+        }
+        // An ended one is only given up here, whatever the other hosts have had.
+        if self.ended {
+            return Ok(None);
+        }
+        if self.plan.old_flight.as_deref() == Some(id) {
+            return later();
+        }
+        // An order from elsewhere has the place of the set's newest one. An older service
+        // leaves none.
+        let place = sequence.unwrap_or(self.plan.orders);
+        let mut newest = own;
+        for (name, host) in self.proof.hosts().await? {
+            match host {
+                Ok(host) => newest = newest.max(host.newest()),
+                Err(e) => return Ok(Some(format!("cannot read the report of {name}: {e}"))),
+            }
+        }
+        if place != 0 && place < newest {
+            return later();
+        }
+        Ok(None)
+    }
+
+    /// The agent has done nothing for this order, and has nothing else under way.
+    fn untouched(&self) -> bool {
+        let r = &self.record;
+        r.at_rest() && r.cancelling.is_none() && !r.journal.taken(self.flight.id())
+    }
+
     /// Before an order for deploy itself ends. If the marker cannot go, the order stays
     /// open for the next round. An error here would end the agent, and with the marker
     /// there that alone puts the version before back.
@@ -686,9 +851,14 @@ impl Deployer<'_, '_> {
         self.cancelled().await
     }
 
-    // What `cancel` decided stays, however many rounds the marker takes.
+    // What `cancel` decided stays, however many rounds the marker takes, and also if the
+    // agent is killed at its removal: so the decision is saved first.
     async fn cancelled(&mut self) -> Result<()> {
-        self.record.cancelling = Some(self.flight.id().into());
+        let id = Some(self.flight.id());
+        if self.marker.is_some() && self.record.cancelling.as_deref() != id {
+            self.record.cancelling = id.map(Into::into);
+            self.save().await?;
+        }
         if !self.unmarked() {
             return self.save().await;
         }
@@ -705,7 +875,7 @@ impl Deployer<'_, '_> {
 
     // The marker stays: what is installed can be a version that does not start.
     async fn halt(&mut self, why: &str) -> Result<()> {
-        self.record.reason = Some(why.into());
+        self.record.reason = Some(why.chars().take(200).collect());
         self.record.journal.finish("broken");
         self.enter(State::Broken).await
     }
@@ -734,17 +904,7 @@ impl Deployer<'_, '_> {
         let (main, _) = self.change();
         let main_in = installed == main;
         let fell_back = self.fell_back();
-        if self.record.build != installed.build {
-            let without = match main_in {
-                true => self.flight.without.clone(),
-                false => std::mem::take(&mut self.record.prior_without),
-            };
-            self.record.prior_without = std::mem::replace(&mut self.record.without, without);
-        }
-        self.record.installed = Some(installed.version);
-        self.record.build = installed.build;
-        self.record.prior = previous.as_ref().map(|image| image.version.clone());
-        self.record.prior_build = previous.map(|image| image.build);
+        self.note_images(installed, previous);
         // Why the build failed, and not what broke the roll-back.
         if main_in {
             self.record.reason = None;
@@ -759,23 +919,48 @@ impl Deployer<'_, '_> {
         self.cancelled_unmarked().await
     }
 
+    /// What the helper found installed, one of the two builds of the order.
+    fn note_images(&mut self, installed: Image, previous: Option<Image>) {
+        if self.record.build != installed.build {
+            let without = match installed == self.change().0 {
+                true => self.flight.without.clone(),
+                false => std::mem::take(&mut self.record.prior_without),
+            };
+            self.record.prior_without = std::mem::replace(&mut self.record.without, without);
+        }
+        self.record.installed = Some(installed.version);
+        self.record.build = installed.build;
+        self.record.prior = previous.as_ref().map(|image| image.version.clone());
+        self.record.prior_build = previous.map(|image| image.build);
+    }
+
     /// This order was rolled back as its build failed. The stages are those of the last
-    /// order that the journal took.
+    /// order that the journal took, which can have dropped its outcome to make room.
     fn fell_back(&self) -> bool {
-        let taken = &self.record.journal.results;
         let stage = |s: State| {
             self.record
                 .seconds
                 .contains_key(s.stage().unwrap_or_default())
         };
         !self.record.withdrawn
-            && taken.contains_key(self.flight.id())
+            && self.record.journal.taken(self.flight.id())
             && (stage(State::RollingBack) || stage(State::Restoring))
     }
 
     /// The image that a repair left, healthy, and the one before it. Or what is wrong.
     async fn repaired(&mut self) -> Result<Result<(Image, Option<Image>), String>> {
         let (main, base) = self.change();
+        // The helper can still switch after a look that finds all well. No other install
+        // starts while the unit is broken, so once this one is over it stays so.
+        match self.local.install_in_flight() {
+            Ok(false) => {}
+            Ok(true) => return Ok(Err("the install is still under way".into())),
+            Err(e) => {
+                return Ok(Err(format!(
+                    "cannot tell whether the install is still under way: {e}"
+                )));
+            }
+        }
         let (installed, previous) = match self.inspect().await? {
             None => return Ok(Err("the helper gives no install status".into())),
             Some(Inspection::Incomplete { .. }) => {
@@ -795,7 +980,7 @@ impl Deployer<'_, '_> {
             )));
         }
         let service = self.store.host.services.contains(&self.flight.op().unit);
-        if service && self.started(self.plan, &installed).is_none() {
+        if service && !self.alone(&installed) && self.started(self.plan, &installed).is_none() {
             return Ok(Err(format!(
                 "{stamp} is installed, but did not start since the switch"
             )));
@@ -816,12 +1001,18 @@ impl Deployer<'_, '_> {
         }
     }
 
+    /// Of a version put back: its process runs alone, since before the roll or not.
+    fn alone(&self, image: &Image) -> bool {
+        self.record.alone.as_deref() == Some(self.flight.id()) && self.put_back(image)
+    }
+
     // A dying probe can retain the lock. Retry observations only, sharing
     // one deadline across them, never the mutating command on a read error.
     async fn inspect(&mut self) -> Result<Option<Inspection>> {
         self.before_wait().await?;
-        let deadline = tokio::time::Instant::now() + INSPECT_WAIT;
-        let found = wait_for_evidence(INSPECT_WAIT, Duration::from_secs(5), || async {
+        let (budget, every) = self.inspect_wait();
+        let deadline = tokio::time::Instant::now() + budget;
+        let found = wait_for_evidence(budget, every, || async {
             self.local.inspect_before(deadline).await.ok()
         });
         Ok(found.await)
@@ -830,11 +1021,19 @@ impl Deployer<'_, '_> {
     async fn reconcile(&mut self, just_invoked: bool) -> Result<()> {
         let (main, base) = self.change();
         if self.record.state == State::Installing && self.local.install_in_flight()? {
-            return Ok(());
+            if self.in_stage() < self.install_limit() {
+                return Ok(());
+            }
+            // Broken, the operator can end the order once the helper is done or gone.
+            self.record.unjudged = true;
+            return self.halt("the install does not end").await;
         }
         let reverting = matches!(self.record.state, State::RollingBack | State::Restoring);
         let Some(status) = self.inspect().await? else {
             self.record.installed = None;
+            if matches!(self.record.state, State::Checking | State::Installing) {
+                self.record.unjudged = true;
+            }
             return self.halt("install status unavailable").await;
         };
         match status {
@@ -863,6 +1062,13 @@ impl Deployer<'_, '_> {
                         std::mem::replace(&mut self.record.without, self.flight.without.clone());
                     self.record.build = main.build.clone();
                 }
+                // `ended` is from the start of the pass, and the operator can have ended the
+                // flight since: ending it changes no report, so no save notices. Look at
+                // the set again, saved just before, so that no hand-over follows an end.
+                if !self.ended && !reverting && self.record.state != State::Verifying {
+                    self.before_wait().await?;
+                    self.ended = self.ended_meanwhile().await?;
+                }
                 if self.ended && !reverting && self.record.state != State::Verifying {
                     self.record.withdrawn = true;
                     self.record.reason = Some(ENDED.into());
@@ -874,6 +1080,17 @@ impl Deployer<'_, '_> {
                             if self.store.lost {
                                 return Err(e);
                             }
+                            // Suspended since the look at the set, and nothing started: look again.
+                            if e.is::<local::Deferred>() {
+                                return self.save().await;
+                            }
+                            // Ended while it waited, and nothing started: no failure.
+                            if e.is::<local::Withdrawn>() {
+                                self.ended = true;
+                                self.record.withdrawn = true;
+                                self.record.reason = Some(ENDED.into());
+                                return self.restore(false).await;
+                            }
                             self.record.reason = Some("incoming service failed".into());
                             return self.restore(false).await;
                         }
@@ -884,13 +1101,17 @@ impl Deployer<'_, '_> {
                         // The proof of an agent is that it starts. This one ends once it
                         // sees the new file, and the new one goes on from here.
                         Some(true) if self.marker.is_some() && !self.local.runs_here() => {
-                            if self.in_stage() < self.health_budget().max(OWN_END) {
+                            if self.in_stage() < self.health_budget().max(self.own_end()) {
                                 return self.save().await;
                             }
                             self.record.reason = Some("the new agent did not start".into());
                         }
                         Some(true) => {
                             self.before_wait().await?;
+                            let status = self.record.status.as_ref();
+                            if let Some(daemon) = status.and_then(|s| s.daemon.as_ref()) {
+                                self.local.prove(daemon.pid).await?;
+                            }
                             self.local.settle(true).await?;
                             return self.finish(false).await;
                         }
@@ -921,10 +1142,18 @@ impl Deployer<'_, '_> {
                 self.mark_failed();
                 return self.restore(true).await;
             }
-            Inspection::Complete { installed, .. }
-                if matches!(self.record.state, State::Checking | State::Installing)
-                    && installed == base =>
+            Inspection::Complete {
+                installed,
+                previous,
+            } if matches!(self.record.state, State::Checking | State::Installing)
+                && installed == base =>
             {
+                // A look that failed before had left it unknown.
+                if self.record.build == base.build {
+                    self.record.installed = Some(base.version);
+                } else {
+                    self.note_images(installed, previous);
+                }
                 return self
                     .cancel(
                         if just_invoked {
@@ -938,6 +1167,8 @@ impl Deployer<'_, '_> {
             }
             _ => {
                 self.record.installed = None;
+                // Nothing to take back: an operator repairs it.
+                self.record.unjudged = false;
                 return self.halt("cannot identify installed transaction").await;
             }
         }
@@ -949,6 +1180,8 @@ impl Deployer<'_, '_> {
         if !already_restored {
             if self.record.state != State::RollingBack {
                 self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
+                // One of an earlier roll-back can be in the future, if the clock was set back.
+                self.record.works_us = None;
                 // It stays failed where the roll-back breaks, too.
                 if !self.record.withdrawn {
                     self.mark_failed();
@@ -980,14 +1213,25 @@ impl Deployer<'_, '_> {
             self.record.prior_without = self.flight.without.clone();
             self.before_wait().await?;
             // The helper can repeat this, so ask again in the next rounds.
-            if let Err(e) = self.local.settle(false).await {
-                tracing::warn!(error = %e, "cannot restore the service");
-                if self.in_stage() < self.health_budget() {
+            match self.local.settle(false).await {
+                Ok(Settled::Done) => self.record.alone = None,
+                Ok(Settled::Alone) => self.record.alone = Some(self.flight.id().into()),
+                // As long as the work of that process takes. The limit below is for a helper
+                // that fails, and begins again after this.
+                Ok(Settled::Pending) => {
+                    self.record.works_us = Some(self.now());
                     return self.save().await;
                 }
-                return self
-                    .halt("cannot restore the service on the previous version")
-                    .await;
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot restore the service");
+                    let since = self.record.since_us.max(self.record.works_us.unwrap_or(0));
+                    if self.spent(since) < self.health_budget() {
+                        return self.save().await;
+                    }
+                    return self
+                        .halt("cannot restore the service on the previous version")
+                        .await;
+                }
             }
             self.enter(State::Restoring).await?;
         }
@@ -1015,9 +1259,7 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         p.up.get(&op.host)?.get(&op.unit).filter(|u| {
             self.store.host.boot().has(u)
-                && (u["running_commit"] == image.version
-                    // A stamp names the commit that was built, or the version.
-                    || u["running_commit"] == p.head(&op.unit, &image.version)
+                && (self.runs(p, image, u)
                     // The version put back can be from before the stamp. It runs
                     // alone, and the one that failed was proved to have a stamp.
                     || (self.put_back(image) && u["running_commit"].is_null()))
@@ -1027,37 +1269,63 @@ impl Deployer<'_, '_> {
         })
     }
 
+    /// By the commit in an `up` or a health answer. None there is no proof.
+    fn runs(&self, p: &Plan, image: &Image, v: &Value) -> bool {
+        let commit = &v["running_commit"];
+        *commit == image.version
+            // A stamp names the commit that was built, or the version.
+            || *commit == p.head(&self.flight.op().unit, &image.version)
+    }
+
+    // A roll never passes after its deadline. A version already put back
+    // has no other to give way to, so an agent that was away still asks.
+    // Nor has a repaired one. The proof of an agent is that it starts, which
+    // can be later than that, as on a host that was off.
+    fn answer_budget(&self) -> Duration {
+        let own = self.marker.is_some();
+        let mut most = self.health_budget();
+        if own {
+            most = most.max(self.own_end());
+        }
+        let left = most.saturating_sub(self.in_stage());
+        if own || matches!(self.record.state, State::Restoring | State::Broken) {
+            let least = self.store.host.limits.health_restored_seconds;
+            return left.max(Duration::from_secs(least));
+        }
+        left
+    }
+
     // Two processes run until the drain, and either can take the request.
     // Ask until the one that published this `up` answers. A process that
-    // restarts meanwhile publishes another.
-    async fn ask_started(&self, image: &Image, up: &Value) -> Option<(Value, Value)> {
+    // restarts meanwhile publishes another. One that was put back and runs alone is known
+    // by the commit in its answer: its own `up` can be from before the roll, and that of
+    // the failed one has taken its place in the set.
+    async fn ask_started(&self, image: &Image, up: Option<&Value>) -> Option<(Value, Value)> {
         let op = self.flight.op();
         let h = self.proof.hub;
         let limits = self.store.host.limits.values;
-        let mut budget = self.health_budget().saturating_sub(self.in_stage());
-        // A roll never passes after its deadline. A version already put back
-        // has no other to give way to, so an agent that was away still asks.
-        // Nor has a repaired one.
-        if matches!(self.record.state, State::Restoring | State::Broken) {
-            budget = budget.max(Duration::from_secs(limits.health_restored_seconds));
-        }
+        let budget = self.answer_budget();
         if budget.is_zero() {
             return None;
         }
         let every = Duration::from_secs(limits.health_every_seconds);
         let answer = wait_for_evidence(budget, every, || async {
             let (p, _) = Plan::load(h).await.ok()?;
-            let up = self.started(&p, image).unwrap_or(up);
+            let up = self.started(&p, image).or(up);
             let request = Draft::new(format!("req.{}.health", op.unit), json!({}));
-            let v = ask(h, request.host(&op.host)).await.ok()?;
+            let answer = ask(h, limits.ask_wait(), request.host(&op.host)).await;
+            let v = answer.ok()?;
             // The helper stopped the other process before a restored one
             // is asked. So that one can be built on a kit without IDs.
-            let own = if v["id"].is_null() {
-                self.put_back(image)
-            } else {
-                v["id"] == up["id"]
+            let same = |up: &&Value| match v["id"].is_null() {
+                true => self.put_back(image),
+                false => v["id"] == up["id"],
             };
-            own.then(|| (up.clone(), v))
+            if let Some(up) = up.filter(same) {
+                return Some((up.clone(), v));
+            }
+            let own = self.alone(image) && self.runs(&p, image, &v);
+            own.then(|| (json!({"running_version": v["version"]}), v))
         })
         .await;
         if answer.is_none() {
@@ -1081,14 +1349,15 @@ impl Deployer<'_, '_> {
             previous: self.record.prior.clone(),
             daemon: None,
         };
-        if service && up.is_none() {
+        if service && up.is_none() && !self.alone(image) {
             let (now, late) = (self.now(), self.in_stage() >= self.health_budget());
             self.record.status = Some(status.clone());
+            let ready = self.store.host.limits.ready_seconds;
             if self.record.state == State::Verifying
                 && self
                     .record
                     .journal
-                    .observe(&status, now / 1_000_000)
+                    .observe(&status, now / 1_000_000, ready)
                     .is_some()
             {
                 return Some(false);
@@ -1098,13 +1367,18 @@ impl Deployer<'_, '_> {
             }
             return None;
         }
-        let result = if let Some(started) = up.as_mut().filter(|_| service) {
-            self.ask_started(image, started).await.map(|(own, v)| {
-                *started = own;
+        let result = if service {
+            let answer = self.ask_started(image, up.as_ref()).await;
+            answer.map(|(own, v)| {
+                up = Some(own);
                 v
             })
         } else {
-            self.local.command_health().await.ok()
+            let until = tokio::time::Instant::now() + self.answer_budget();
+            let answer = tokio::time::timeout_at(until, self.local.command_health()).await;
+            // One that is there only when the time is over is late too.
+            let answer = answer.ok().and_then(Result::ok);
+            answer.filter(|_| tokio::time::Instant::now() < until)
         };
         let healthy = result.is_some_and(|v| {
             self.proof.schemas.check("health.v1", &v).is_ok()
@@ -1186,7 +1460,8 @@ impl Deployer<'_, '_> {
             n => digest(("pin", self.flight.id(), n)),
         };
         let body = json!({"key":format!("pins.{unit}"),"value":pin,"by":"deploy","reason":why,"if_revision":rules.revision.0});
-        ask(h, Draft::new("req.rules.set", body).id(id)).await?;
+        let draft = Draft::new("req.rules.set", body).id(id);
+        ask(h, self.ask_wait(), draft).await?;
         Ok(())
     }
 
@@ -1235,6 +1510,7 @@ impl Deployer<'_, '_> {
             .await?;
         self.record.refused_pins = 0;
         self.record.completed = self.record.pending.take();
+        self.record.order = None;
         self.record.work = None;
         self.save().await
     }

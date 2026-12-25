@@ -6,11 +6,14 @@ test "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" = 1
 test -z "${GEMINI_API_KEY:-}${HGL_AI_HUB_CREDENTIAL:-}"
 test -z "${CARGO_HOME+x}${GIT_CONFIG_GLOBAL+x}${GH_CONFIG_DIR+x}"
 dir=$HOME/.gemini/antigravity-cli
-token=$dir/antigravity-oauth-token-unified
+session=$dir/antigravity-oauth-token-unified-session
+token=$dir/antigravity-oauth-token
 version=1.6.1
 if test -f "${0%/*}/legacy-cli"; then
-    token=$dir/antigravity-oauth-token
     version=1.5.29
+elif test -e "$session"; then
+    # As 1.6.1 and 1.6.4 do: the session file selects the unified token.
+    token=$dir/antigravity-oauth-token-unified
 fi
 # A helper that keeps our output open, in our group, until the test's FIFO closes.
 if test -p "${0%/*}/helper"; then
@@ -31,6 +34,10 @@ case "$1" in
     IFS= read -r code
     test "$code" = pasted-code-0f3a
     if ! test -f "$HOME/unchanged-login"; then
+        if test "$version" = 1.6.1 && ! test -f "$HOME/plain-login"; then
+            echo session > "$session"
+            token=$dir/antigravity-oauth-token-unified
+        fi
         echo disposable > "$token"
     fi
     if test -f "$HOME/verbose-login"; then
@@ -59,9 +66,16 @@ if test "$1" = models; then
 fi
 test "$(cat "$token")" = disposable
 case "$1" in
-  models) echo fixture-model; exit 0 ;;
+  models)
+    if test -f "$dir/log/models-auth.log"; then
+        cat "$dir/log/models-auth.log" >> "$dir/log/cli-models.log"
+    fi
+    echo fixture-model; exit 0 ;;
   -p)
     test "$*" = '-p /usage --output-format json'
+    if test -f "$dir/log/cli-20261127_214126.log"; then
+        cat "$dir/log/cli-20261127_214126.log" >> "$dir/log/cli-usage.log"
+    fi
     cat "$HOME/usage.json"
     exit 0 ;;
 esac
@@ -77,7 +91,7 @@ shift 6
 id=C1
 if test "$1" = --conversation; then
     id=$2
-    test -s "$dir/conversations/$id.pb"
+    test -s "$dir/conversations/$id.db" || test -s "$dir/conversations/$id.pb"
     shift 2
 else
     echo '[{"role":"user","content":"first"},{"role":"assistant","content":"answer","thinking":"private"},{"role":"tool","content":"hidden"}]' > "$dir/conversations/$id.pb"

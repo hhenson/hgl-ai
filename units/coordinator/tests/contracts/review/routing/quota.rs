@@ -37,7 +37,7 @@ pub(super) async fn reading(ctx: &Ctx, login: &str) -> (String, Value) {
 }
 
 /// A reading from after the turn shows room on this account.
-async fn read_again(p: &Player, ctx: &Ctx, login: &str) {
+pub(super) async fn read_again(p: &Player, ctx: &Ctx, login: &str) {
     let (key, _) = reading(ctx, login).await;
     revise(p, "usage", &key, |r| {
         r["observed_at"] = json!(LATER);
@@ -46,10 +46,16 @@ async fn read_again(p: &Player, ctx: &Ctx, login: &str) {
     .await;
 }
 
-fn on_quota(m: &mut Message, account: &str) {
+/// As the bridge states it: the turn `ended`, and only a failed one has an
+/// `ending`.
+pub(super) fn on_quota(m: &mut Message, account: &str) {
     let b = &mut m.body;
+    b["phase"] = json!("ended");
     b["outcome"] = json!("quota");
-    b["ending"] = json!({"kind":"allowance-spent"});
+    b["duration_ms"] = json!(1_800_000);
+    for field in ["ending", "progress", "retry"] {
+        b.as_object_mut().unwrap().remove(field);
+    }
     b["account"] = json!(account);
     b["started_at"] = json!("20261205T043000Z");
     b["ended_at"] = json!(ENDED);
@@ -74,16 +80,10 @@ fn review_ran_out(p: &Player, ask: &Message) -> Message {
 
 /// A change that lands on one clean receipt, under review on codex-b. With
 /// `next`, codex-c has the same model.
-async fn reviewing(next: bool) -> (Player, UnitToml, Ctx, Message) {
+pub(super) async fn reviewing(next: bool) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, _) = setup_route(14, true, false).await;
     if next {
-        add_account(&p, &ctx, "codex-b", "codex-c").await;
-        revise(&p, "rules", "doc.rules.rules", |r| {
-            for offer in r["mix"][0]["models"].as_array_mut().unwrap() {
-                offer["accounts"] = json!(["codex-b", "codex-c"]);
-            }
-        })
-        .await;
+        another_reviewer(&p, &ctx).await;
     }
     upgrade(&p, 20);
     let answering = p.answer_requests(&unit).await;
@@ -293,19 +293,24 @@ async fn a_dispute_waits_for_the_account_that_gave_the_findings() {
 }
 
 /// An implementor at work on claude-a. The mix offers these accounts.
-async fn writing(accounts: &[&str]) -> (Player, UnitToml, Ctx) {
+pub(super) async fn writing(accounts: &[&str]) -> (Player, UnitToml, Ctx) {
     let (p, unit, ctx) = coding().await;
-    revise(&p, "rules", "doc.rules.rules", |r| {
+    offered(&p, accounts).await;
+    (p, unit, ctx)
+}
+
+/// The mix offers these accounts to an implementor.
+pub(super) async fn offered(p: &Player, accounts: &[&str]) {
+    revise(p, "rules", "doc.rules.rules", |r| {
         r["dispatch_hold"]["holds"] = json!([]);
         let offer = json!({"model":"model-a","accounts":accounts});
         let row = json!({"role":"impl","class":"complex","models":[offer]});
         r["mix"].as_array_mut().unwrap().push(row);
     })
     .await;
-    (p, unit, ctx)
 }
 
-fn author_ran_out(p: &Player) -> Message {
+pub(super) fn author_ran_out(p: &Player) -> Message {
     failed(p, "quota-1", |m| on_quota(m, "claude-a"))
 }
 
@@ -563,6 +568,137 @@ async fn an_offer_asks_a_silent_bridge_once_for_the_pick_it_makes() {
     assert_eq!(binds(&p).len(), 1);
 }
 
+/// The end of another task, which reads every seat and then offers the room.
+pub(super) fn end_of_another(p: &Player) -> Message {
+    let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", 0);
+    m.env.id = "closed-55".into();
+    m.env.about.as_mut().unwrap().repo = Some("demo".into());
+    m.body = json!({"kind":"issue-closed","number":55,"closed_at":"2026-12-20T09:00:00Z"});
+    inject(p, &mut m);
+    m
+}
+
+/// The owner is asked about this task while its first pick is made, so when the
+/// questions are read already (#4854).
+pub(super) fn asked_at_pick(p: &Player, ctx: &Ctx, issue: u64) -> Ctx {
+    let owner = p.connect("owner");
+    let usage = |name: &str, _: &Value| name.starts_with("doc.usage.account.");
+    altered::during(
+        ctx,
+        usage,
+        Box::pin(async move {
+            let thread = json!({"id":"q-0123abcd","kind":"question","title":"choice",
+                "state":"open","seat":"triage","created_at":"20261224T080000Z",
+                "updated_at":"20261224T080000Z","seq":1,"issue":format!("demo#{issue}")});
+            let key = "doc.owner.thread.q-0123abcd";
+            owner.doc_create(key, thread).await.unwrap();
+        }),
+    )
+}
+
+/// The tasks that wait for an answer of the owner.
+pub(super) async fn held(ctx: &Ctx) -> Vec<Value> {
+    let doc = ctx.hub.doc_get("doc.coordinator.held").await.unwrap();
+    let held = doc.map(|d| d.value["held"].as_array().unwrap().clone());
+    let held = held.unwrap_or_default().into_iter();
+    held.map(|h| h["task"]["issue"].clone()).collect()
+}
+
+/// Each account has one place. The bridge of this bind's host gives it to the
+/// worker of another task just before the questions are first looked at, so when the
+/// seats are read already (#4854).
+pub(super) async fn taken_at(p: &Player, ctx: &Ctx, bind: &Value) -> Ctx {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        for a in r["accounts"].as_object_mut().unwrap().values_mut() {
+            a["workers"] = json!(1);
+        }
+    })
+    .await;
+    let mut binding = bind.clone();
+    binding.as_object_mut().unwrap().remove("worker");
+    binding["number"] = json!(1);
+    let bridge = p.connect(&format!("bridge.{}", bind["host"].as_str().unwrap()));
+    let questions = |name: &str, _: &Value| name == "doc.owner.thread.";
+    altered::during(
+        ctx,
+        questions,
+        Box::pin(async move {
+            let doc = json!({"seat":{"kind":"worker","role":"impl","repo":"other","issue":88},
+                "repo":"other","issue":88,"bindings":[binding]});
+            let key = "doc.bridge.seat.worker.impl.other.88";
+            bridge.doc_create(key, doc).await.unwrap();
+        }),
+    )
+}
+
+/// Offer the reviews to `codex-c` too, which has the readings of `codex-b`.
+pub(super) async fn another_reviewer(p: &Player, ctx: &Ctx) {
+    add_account(p, ctx, "codex-b", "codex-c").await;
+    revise(p, "rules", "doc.rules.rules", |r| {
+        for offer in r["mix"][0]["models"].as_array_mut().unwrap() {
+            offer["accounts"] = json!(["codex-b", "codex-c"]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_review_that_ran_out_is_picked_for_by_a_new_reading() {
+    let mut bind = Value::Null;
+    for since in ["nothing", "a place", "a question"] {
+        let (p, unit, mut ctx, first) = reviewing(false).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &review_ran_out(&p, &first)).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (1, 1));
+        another_reviewer(&p, &ctx).await;
+        let end = end_of_another(&p);
+        if since == "a place" {
+            ctx = taken_at(&p, &ctx, &bind).await;
+        } else if since == "a question" {
+            ctx = asked_at_pick(&p, &ctx, 12);
+        }
+        give(&ctx, &end).await;
+        let sent = 1 + usize::from(since == "nothing");
+        assert_eq!((binds(&p).len(), asks(&p).len()), (sent, sent));
+        bind = binds(&p).pop().unwrap().body;
+        let waits = held(&ctx).await;
+        assert_eq!(!waits.is_empty(), since == "a question");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The next account's one place goes to another task after the seats were read, or
+/// the owner is asked after the questions were.
+#[tokio::test]
+async fn an_implementor_that_ran_out_is_picked_for_by_a_new_reading() {
+    let mut bind = Value::Null;
+    for since in ["nothing", "a place", "a question"] {
+        let (p, unit, mut ctx) = writing(&["claude-a"]).await;
+        play(&ctx, &author_ran_out(&p)).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let row = r["mix"].as_array_mut().unwrap().last_mut().unwrap();
+            row["models"][0]["accounts"] = json!(["claude-a", "claude-b"]);
+        })
+        .await;
+        let answering = p.answer_requests(&unit).await;
+        let end = end_of_another(&p);
+        if since == "a place" {
+            ctx = taken_at(&p, &ctx, &bind).await;
+        } else if since == "a question" {
+            ctx = asked_at_pick(&p, &ctx, 12);
+        }
+        play(&ctx, &end).await;
+        assert_eq!(binds(&p).len(), usize::from(since == "nothing"));
+        if since == "nothing" {
+            bind = binds(&p)[0].body.clone();
+            assert_eq!(bind["account"], "claude-b");
+        }
+        let waits = held(&ctx).await;
+        assert_eq!(!waits.is_empty(), since == "a question");
+        assert!(answering.findings().is_empty());
+    }
+}
+
 /// The settings only follow the repository (#3110). The request of a turn that
 /// ran out or crashed is kept, and goes out once they serve it.
 #[tokio::test]
@@ -588,6 +724,45 @@ async fn a_followed_repository_holds_back_the_request_of_a_failed_turn() {
             // Only the spent account makes way for another.
             assert_eq!(binds(&p).len(), usize::from(quota), "{quota}");
         }
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The end of the turn cannot be judged yet, and its request is not lost.
+#[tokio::test]
+async fn a_request_that_ran_out_outlives_a_bad_seat_document() {
+    for (field, bad) in [
+        ("bindings", json!("none")),
+        ("seat", json!("none")),
+        ("turns", json!("none")),
+    ] {
+        let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut good = Value::Null;
+        revise(&p, "bridge.host-a", IMPL, |d| {
+            good = std::mem::replace(&mut d[field], bad);
+        })
+        .await;
+        let end = author_ran_out(&p);
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            assert!(binds(&p).is_empty(), "{field}");
+        }
+        assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Warn);
+
+        revise(&p, "bridge.host-a", IMPL, |d| {
+            d[field] = if good.is_null() { json!([]) } else { good };
+        })
+        .await;
+        p.clock.advance(chrono::Duration::seconds(300));
+        let due = binds_due(&p, &ctx, 1).await.remove(0);
+        for _ in 0..2 {
+            play(&ctx, &due).await;
+            let bound = binds(&p);
+            assert_eq!((bound.len(), all(&p, "note.assign").len()), (1, 1));
+            assert_eq!(bound[0].body["account"], "claude-b", "{field}");
+        }
+        assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
         assert!(answering.findings().is_empty());
     }
 }

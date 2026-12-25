@@ -1,0 +1,16 @@
+{
+  "host": "build-2",
+  "owner": 14,
+  "in_force": {
+    "pool_bytes": 124554051584,
+    "since": "20261224T093000Z",
+    "rules_revision": 812,
+    "set": {
+      "step_growth_percent": 50,
+      "step_reserve_gib": 12
+    }
+  },
+  "refused": null,
+  "unknown": [],
+  "retry": "30s"
+}

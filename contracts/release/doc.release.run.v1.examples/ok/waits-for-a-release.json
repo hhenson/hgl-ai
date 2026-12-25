@@ -1,0 +1,39 @@
+{
+  "repo": "hgl-compiler",
+  "id": "tick-release-prepare-1766500000000000000-g3-12",
+  "state": "preparing",
+  "started_at": "20261224T050000Z",
+  "version": "2026.12.11",
+  "commit": "89abcdef0123456789abcdef0123456789abcdef",
+  "since": {
+    "tag": "2026.12.10",
+    "commit": "0123456789abcdef0123456789abcdef01234567"
+  },
+  "issue": 812,
+  "needs": [
+    {
+      "repo": "hgraph",
+      "names": "release",
+      "value": "0.9.42",
+      "met": false
+    },
+    {
+      "repo": "hgl_spec",
+      "names": "commit",
+      "value": "0123456789abcdef0123456789abcdef01234567",
+      "met": true
+    }
+  ],
+  "steps": [
+    {
+      "name": "version",
+      "state": "done",
+      "at": "20261224T060000Z"
+    },
+    {
+      "name": "needs",
+      "state": "open",
+      "at": "20261224T060000Z"
+    }
+  ]
+}

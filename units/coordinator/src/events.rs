@@ -46,7 +46,16 @@ pub(crate) struct NotRun {
     pub ask: Option<String>,
     pub head: Option<String>,
     pub cause: Option<String>,
+    /// A Ready build. It names no steps, so what is invalid in it is the change.
+    pub ready: bool,
     pub reason: String,
+}
+
+impl NotRun {
+    /// Whether the builder refused a Ready for the change itself.
+    pub fn refused_change(&self) -> bool {
+        self.ready && self.cause.as_deref() == Some("invalid-request")
+    }
 }
 
 /// The designer's word on one step of this unit (#2693): done, or blocked.
@@ -58,6 +67,8 @@ pub(crate) struct Said {
     pub step: String,
     /// The note, if it names that too.
     pub note: Option<String>,
+    /// The note that it answers, which a done has to name.
+    pub ask: Option<String>,
     pub pr: u64,
     pub head: String,
     pub text: String,
@@ -95,6 +106,7 @@ impl Said {
             seat,
             step: step.clone(),
             note: about.note.clone(),
+            ask: about.ask.clone(),
             pr,
             head: head.clone(),
             text: m.body["text"].as_str().unwrap_or_default().to_owned(),
@@ -102,6 +114,18 @@ impl Said {
         };
         Ok(Some((task, said)))
     }
+}
+
+/// A role's ask for a debugger or a test writer.
+pub(crate) struct HelperAsk {
+    /// The envelope ID, by which the bridge knows the wait.
+    pub id: String,
+    pub task: Task,
+    pub asker: Seat,
+    /// For tests, and not for a debug.
+    pub tests: bool,
+    /// `build` or `run`, and its ID.
+    pub work: (&'static str, String),
 }
 
 pub(crate) enum Fact {
@@ -140,13 +164,19 @@ pub(crate) enum Fact {
     Again(Task),
     /// An account can be used again, for a task that waits.
     Allowance,
-    /// A bridge read an account. Usage keeps the reading in this document.
-    Reading(String),
+    /// A bridge read a login. Usage keeps the figures of one that is signed in.
+    Reading(crate::allowance::Reading),
     /// A step of the operator or the controller is still open.
     StepAgain(Task),
     /// A bind that no bridge answered is due again.
     BindAgain(Task),
+    /// A question to the owner that held the task is over.
+    Answered(Task),
+    /// A question to the owner holds the task, which has a worker.
+    Asked(Task),
     Done(Worker, String),
+    /// A role asks for a helper.
+    HelperAsked(Box<HelperAsk>),
     Other,
 }
 
@@ -165,11 +195,14 @@ impl Fact {
             | Self::Wake(t)
             | Self::Again(t)
             | Self::StepAgain(t)
-            | Self::BindAgain(t) => Some(t),
+            | Self::BindAgain(t)
+            | Self::Answered(t)
+            | Self::Asked(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Said(t, _) => Some(t),
             Self::Seat(w) | Self::Cleared(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::NotRun(n) => Some(&n.worker.task),
+            Self::HelperAsked(a) => Some(&a.task),
             Self::Rules
             | Self::Allowance
             | Self::Reading(_)
@@ -214,7 +247,8 @@ fn seat(v: &Value) -> bool {
     }
 }
 
-fn turn(b: &Value) -> Result<()> {
+fn turn(b: &Value, v: u32) -> Result<()> {
+    let schema = format!("evt.bridge.turn.v{v}");
     let id = b["id"].as_str().context("missing turn id")?;
     let (stamp, suffix) = id.split_once('-').context("turn id")?;
     ensure!(
@@ -230,7 +264,7 @@ fn turn(b: &Value) -> Result<()> {
     // A round end names no role. Any other name must be the contract's.
     ensure!(
         b.get("role").is_none_or(|role| crate::schema::accepts_at(
-            "evt.bridge.turn.v2",
+            &schema,
             "#/properties/role",
             role
         )),
@@ -242,7 +276,7 @@ fn turn(b: &Value) -> Result<()> {
                 && b["outcome"] == "clean"
                 && b["seat"]["kind"] == "worker"
                 && b["notes"].as_array().is_some_and(|n| !n.is_empty())
-                && crate::schema::accepts_at("evt.bridge.turn.v2", "#/properties/idle", idle),
+                && crate::schema::accepts_at(&schema, "#/properties/idle", idle),
             "invalid idle"
         );
     }
@@ -283,7 +317,11 @@ fn turn(b: &Value) -> Result<()> {
         Some("ended") => ensure!(b["duration_ms"].is_u64(), "missing duration"),
         Some("failed") => ensure!(
             b["ending"]["kind"].is_string()
-                && (b["ending"]["kind"] != "limit" || b["ending"].get("limit").is_some()),
+                && (b["ending"]["kind"] != "limit" || b["ending"].get("limit").is_some())
+                && (b["ending"]["kind"] != "refused"
+                    || b["ending"]["why"]
+                        .as_str()
+                        .is_some_and(|why| !why.is_empty())),
             "missing ending"
         ),
         _ => bail!("unknown phase"),
@@ -417,13 +455,35 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 bridge && crate::schema::accepts("evt.bridge.account.v1", b),
                 "invalid account event"
             );
-            let account = b["account"].as_str().filter(|_| b["signed_in"] == true);
-            Ok(match (b["runtime"].as_str(), account) {
-                (Some(runtime), Some(account)) => {
-                    Fact::Reading(crate::allowance::account(runtime, account))
-                }
-                _ => Fact::Other,
-            })
+            let text = |name: &str| b[name].as_str().with_context(|| format!("missing {name}"));
+            // A signed-out report can omit the host. Its bridge always names it.
+            let host = m.env.sender.strip_prefix("bridge.");
+            let login = crate::allowance::Login {
+                host: host.context("missing host")?.into(),
+                login: text("login")?.into(),
+            };
+            let account = if b["signed_in"] == true {
+                let (runtime, account) = (text("runtime")?, text("account")?);
+                Some(crate::allowance::account(runtime, account))
+            } else {
+                None
+            };
+            Ok(Fact::Reading(crate::allowance::Reading { login, account }))
+        }
+        // Only the triage passes read these two (dispatch/triage.rs).
+        ("evt.bridge.note", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.bridge.note.v1", b),
+                "invalid note event"
+            );
+            Ok(Fact::Other)
+        }
+        ("evt.scheduler.tick", 1) => {
+            ensure!(
+                m.env.sender == "scheduler" && crate::schema::accepts("evt.scheduler.tick.v1", b),
+                "invalid tick"
+            );
+            Ok(Fact::Other)
         }
         ("evt.forge.pr", 1) => Ok(Fact::Pull(crate::pull::Observation::read(m)?)),
         ("evt.roles.ready", 1) => {
@@ -564,9 +624,9 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 _ => bail!("invalid issue event"),
             }
         }
-        ("evt.bridge.turn", 2) => {
+        ("evt.bridge.turn", v @ (2 | 3)) => {
             ensure!(bridge, "invalid turn sender");
-            turn(b)?;
+            turn(b, v)?;
             // The deputy answers the owner. Its turn can name the task that
             // the thread is about, yet is no work on it. One that claims to
             // write goes on, so that the task's writers refuse it.
@@ -638,6 +698,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 ask: a.ask.clone(),
                 head: a.head.clone(),
                 cause: text("not_run_cause"),
+                ready: !test && b["purpose"] == "ready",
                 reason: text("reason").unwrap_or_default(),
             })))
         }
@@ -664,6 +725,30 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             };
             Ok(Fact::Done(task(about.issue)?.worker(role), ask.into()))
         }
+        ("evt.roles.asked", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.roles.asked.v1", b),
+                "invalid ask for a helper"
+            );
+            let task = task(about()?.issue)?;
+            let asker = m.env.from_seat().context("missing asker")?;
+            if let Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. } = &asker {
+                ensure!(
+                    *repo == task.repo && *issue == task.issue,
+                    "ask for another task"
+                );
+            }
+            let work = ["build", "run"]
+                .into_iter()
+                .find_map(|field| Some((field, b[field].as_str()?.to_owned())));
+            Ok(Fact::HelperAsked(Box::new(HelperAsk {
+                id: m.env.id.clone(),
+                task,
+                asker,
+                tests: b["ask"] == "tests",
+                work: work.context("missing work")?,
+            })))
+        }
         ("evt.coordinator.decision", 2) if m.env.sender == "coordinator" => {
             ensure!(
                 crate::schema::accepts("evt.coordinator.decision.v2", b),
@@ -681,6 +766,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 Ok(Fact::StepAgain(task(about()?.issue)?))
             } else if b["rule"] == crate::again::BIND.rule && b["state"] == "not-acted" {
                 Ok(Fact::BindAgain(task(about()?.issue)?))
+            } else if b["rule"] == crate::question::OVER && b["state"] == "not-acted" {
+                Ok(Fact::Answered(task(about()?.issue)?))
+            } else if b["rule"] == crate::question::ASKED && b["state"] == "not-acted" {
+                Ok(Fact::Asked(task(about()?.issue)?))
             } else if b["rule"] == crate::allowance::RULE && b["state"] == "not-acted" {
                 Ok(Fact::Allowance)
             } else {
@@ -736,6 +825,9 @@ pub(crate) struct Resent {
     /// After a failed turn: which try in a row this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<usize>,
+    /// That turn ended `busy` (#5040).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
     /// The send-back of a refused commit, and no repeat of a request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
@@ -799,6 +891,10 @@ pub(crate) struct AskedBy {
     /// step, so that a note which may be out never changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<Box<crate::refusal::Conflicted>>,
+    /// `--over`: the bridge of the worker's host does not answer, so the bind
+    /// is written over the turn, or the owed round end, that is shown there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub over: bool,
 }
 
 impl AskedBy {
@@ -831,6 +927,9 @@ impl AskedBy {
             None => {
                 body["rule"] = json!("override");
                 body["override"] = json!({"request":self.request});
+                if self.over {
+                    body["override"]["over"] = json!(true);
+                }
             }
         }
         if let Some(old) = &self.supersedes {
@@ -914,7 +1013,8 @@ impl Step {
             trigger: self.trigger,
             worker: &self.worker,
             binding: &self.choice.as_ref().unwrap().binding,
-            again: false,
+            life: None,
+            over: self.asked.as_ref().is_some_and(|a| a.over),
         }
     }
     pub fn decision_event(&self) -> Draft {
@@ -971,13 +1071,16 @@ pub(crate) struct Bind<'a> {
     pub trigger: u64,
     pub worker: &'a Worker,
     pub binding: &'a crate::Binding,
-    /// The task's issue was opened again: a cleared worker can be bound.
-    pub again: bool,
+    /// The EVT place of the event that opened the task's issue again. None in
+    /// the first life. With one, a cleared worker can be bound.
+    pub life: Option<u64>,
+    /// Write over what a host that does not answer left open.
+    pub over: bool,
 }
 
 impl Bind<'_> {
-    pub fn again(self, again: bool) -> Self {
-        Self { again, ..self }
+    pub fn of_life(self, life: Option<u64>) -> Self {
+        Self { life, ..self }
     }
     pub fn parts(&self) -> Value {
         let mut body = json!(self.binding);
@@ -987,8 +1090,12 @@ impl Bind<'_> {
     pub fn bind(&self) -> Draft {
         let mut body = self.parts();
         body["step"] = json!(self.id);
-        if self.again {
+        if let Some(life) = self.life {
             body["again"] = json!(true);
+            body["life"] = json!(life);
+        }
+        if self.over {
+            body["over"] = json!(true);
         }
         let request = Draft::new("req.bridge.bind", body)
             .id(new_id())
@@ -1010,7 +1117,16 @@ impl Bind<'_> {
         body.remove("account");
         body.remove("model");
         body.remove("again");
+        body.remove("life");
+        body.remove("over");
         body.insert("void".into(), json!(true));
         request
+    }
+    /// The same, asked of the bridge of another host: the worker's document is
+    /// one for all, and any bridge can make a number void that is not written.
+    pub fn void_at(&self, host: &str) -> Draft {
+        let mut request = self.void();
+        request.body["host"] = json!(host);
+        request.host(host)
     }
 }

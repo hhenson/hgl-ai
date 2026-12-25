@@ -1,0 +1,28 @@
+{
+  "issue": {
+    "repo": "demo",
+    "issue": 12,
+    "title": "The release cadence",
+    "state": "open",
+    "labels": [
+      "ready",
+      "unit:release"
+    ],
+    "created_at": "20261220T090000Z",
+    "updated_at": "20261223T160500Z",
+    "texts": [
+      {
+        "by": "ada",
+        "at": "20261220T090000Z",
+        "text": "How often do we release?\n"
+      },
+      {
+        "comment": 901,
+        "by": "bob",
+        "at": "20261223T160500Z",
+        "text": "Once a week."
+      }
+    ]
+  },
+  "as_of": "20261225T060000Z"
+}

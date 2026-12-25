@@ -1,0 +1,15 @@
+{
+  "repo": "hgraph",
+  "label": "release-blocker",
+  "issues": [
+    {
+      "issue": 812,
+      "title": "A grown map loses a key",
+      "labels": [
+        "release-blocker",
+        "P1"
+      ],
+      "updated_at": "20261224T041000Z"
+    }
+  ]
+}

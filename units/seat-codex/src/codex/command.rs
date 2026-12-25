@@ -21,16 +21,16 @@ pub struct TurnInput<'a> {
     pub capture: bool,
 }
 
-/// No MCP server but the CLI's own (hgl-ai#3661): not the account's apps, mail among
-/// them, nor a plugin's, nor those of the binding's `config.toml`. That file also holds
-/// the trust without which a project's servers do not start.
-const NO_MCP: &[&str] = &[
-    "--disable",
-    "apps",
-    "--disable",
-    "plugins",
-    "--ignore-user-config",
-];
+/// For every start of the CLI that could load them: not the account's apps, mail among
+/// them, nor a plugin's MCP servers (hgl-ai#3661, hgl-ai#3687).
+pub(super) const NO_APPS: &[&str] = &["--disable", "apps", "--disable", "plugins"];
+/// With [`NO_APPS`], a run has no MCP server but the CLI's own: none of the binding's
+/// `config.toml` either. That file also holds the trust without which a project's servers
+/// do not start. `app-server` does not take this flag.
+const NO_USER_CONFIG: &str = "--ignore-user-config";
+/// The role gives `AGENTS.md` as the project's layer, so the CLI does not load the
+/// working directory's again (hgl-ai#5112).
+const NO_PROJECT_DOC: &str = "project_doc_max_bytes=0";
 
 /// The command line; the caller adds the login's directory.
 pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]) -> CmdSpec {
@@ -43,9 +43,11 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
     // `--strict-config`: a CLI that does not know a setting below fails the turn
     // instead of ignoring it.
     s(&mut a, &["--json", "--strict-config"]);
-    s(&mut a, NO_MCP);
+    s(&mut a, NO_APPS);
+    s(&mut a, &[NO_USER_CONFIG]);
     s(&mut a, &["-m", t.model]);
     s(&mut a, &["-c", super::FILE_STORE]);
+    s(&mut a, &["-c", NO_PROJECT_DOC]);
     if let Some(e) = t.effort {
         s(&mut a, &["-c", &format!("model_reasoning_effort={e}")]);
     }
@@ -151,6 +153,8 @@ mod tests {
             "-c",
             r#"cli_auth_credentials_store="file""#,
             "-c",
+            "project_doc_max_bytes=0",
+            "-c",
             "model_reasoning_effort=high",
             "-c",
             "model_reasoning_summary=concise",
@@ -180,6 +184,8 @@ mod tests {
             "gpt-6.1-sol",
             "-c",
             r#"cli_auth_credentials_store="file""#,
+            "-c",
+            "project_doc_max_bytes=0",
             "-c",
             "model_reasoning_summary=concise",
             "--dangerously-bypass-approvals-and-sandbox",

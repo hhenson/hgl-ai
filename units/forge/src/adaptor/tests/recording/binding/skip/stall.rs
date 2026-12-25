@@ -4,18 +4,19 @@ use crate::http::{Boxed, Request as Call, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
-struct Stall {
+pub(in super::super::super) struct Stall {
     inner: Arc<dyn Transport>,
     /// The part of the URL that names the request to hold.
     path: &'static str,
+    /// Whether it is a POST, by either way of the transport.
     post: bool,
-    on: AtomicBool,
-    reached: Notify,
-    release: Notify,
+    pub on: AtomicBool,
+    pub reached: Notify,
+    pub release: Notify,
 }
 
 impl Stall {
-    fn over(ingress: &mut Arc<Ingress>, path: &'static str, post: bool) -> Arc<Self> {
+    pub fn over(ingress: &mut Arc<Ingress>, path: &'static str, post: bool) -> Arc<Self> {
         let repos = &mut Arc::get_mut(ingress).unwrap().repos;
         let repo = repos.values_mut().next().unwrap();
         let stall = Arc::new(Self {
@@ -30,8 +31,9 @@ impl Stall {
         stall
     }
 
-    async fn hold(&self, url: &str) {
-        if self.on.load(Ordering::SeqCst) && url.contains(self.path) {
+    async fn hold(&self, request: &Call<'_>) {
+        let named = (request.method == Method::Post) == self.post;
+        if named && self.on.load(Ordering::SeqCst) && request.url.contains(self.path) {
             self.reached.notify_one();
             self.release.notified().await;
         }
@@ -41,18 +43,14 @@ impl Stall {
 impl Transport for Stall {
     fn send<'a>(&'a self, request: Call<'a>) -> Boxed<'a, crate::Result<Reply>> {
         Box::pin(async move {
-            if !self.post {
-                self.hold(request.url).await;
-            }
+            self.hold(&request).await;
             self.inner.send(request).await
         })
     }
 
     fn send_create<'a>(&'a self, request: Call<'a>) -> Boxed<'a, crate::Result<Reply>> {
         Box::pin(async move {
-            if self.post {
-                self.hold(request.url).await;
-            }
+            self.hold(&request).await;
             self.inner.send_create(request).await
         })
     }
@@ -176,6 +174,33 @@ async fn a_skip_waits_for_the_outcome_of_a_create() {
     }
     assert_eq!(holds, ["stuck", "trying", "past"]);
     assert_eq!((state.lock().unwrap().posts, bound(&bus)), (1, 1));
+    assert_eq!(ask(&bus, "skip").await["state"], "refused");
+    running.stop().await.unwrap();
+    drop(workers);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_skip_waits_for_the_event_of_a_refusal() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = unavailable(&bus);
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.clone();
+    let running = deferred(&bus, &ingress, &["blocked"]).await;
+    {
+        let mut f = state.lock().unwrap();
+        f.unavailable = false;
+        f.issue["labels"] = json!([]);
+    }
+    let saving = bus.gate("create:doc.forge.refused.blocked");
+    let workers = ready::workers(&ingress);
+    saving.reached().await;
+    // A skip here would let an unskip publish the Ready before its refusal.
+    assert_eq!(hold(&hub, "blocked").await, "trying");
+    let mut held = hub.doc_watch("doc.forge.stuck.blocked").await.unwrap();
+    held.next().await;
+    saving.open();
+    assert_eq!(held.next().await.unwrap().unwrap().value["hold"], "past");
+    assert_eq!(super::super::refused::events(&bus).len(), 1);
     assert_eq!(ask(&bus, "skip").await["state"], "refused");
     running.stop().await.unwrap();
     drop(workers);

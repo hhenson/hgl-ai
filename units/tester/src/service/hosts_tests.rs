@@ -27,8 +27,11 @@ fn linux() -> Peer {
 
 impl Two {
     fn new() -> Self {
+        Self::with_identities(true)
+    }
+    fn with_identities(per_host: bool) -> Self {
         let e = Examples::new();
-        Examples::per_host(&e.roots()[0], "tester", true);
+        Examples::per_host(&e.roots()[0], "tester", per_host);
         let p = Player::new(&e.roots()).unwrap();
         Self {
             e,
@@ -128,6 +131,14 @@ async fn a_new_run_goes_to_a_host_of_its_os_and_processor_and_routing_writes_not
         assert_eq!(host.unwrap().as_deref(), to);
         assert_eq!(two.p.hub.writes().len(), writes);
     }
+    // Only the comparison of their load fails: the first that can has it.
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.exhaust_next_listing(PREFIX);
+    request["body"]["build"] = "20261219-120000-000001".into();
+    let host = tester
+        .request_host(&ctx(&(cut as Bus)), &message(&request))
+        .await;
+    assert_eq!(host.unwrap().as_deref(), Some("test-b"));
     // After a failed read the request is still nobody's.
     let mut again = two.example("req.tester.again.v1", "coordinator.json");
     again["body"]["id"] = OLD.into();
@@ -302,6 +313,509 @@ async fn a_tester_starts_only_under_the_identity_of_its_own_host() {
     let mut two = Two::new();
     let (h, _) = two.tester("test-b", linux(), &[]);
     let (_, tester) = two.tester("test-a", linux(), &[]);
-    let refused = tester.jobs.start(h).await.unwrap_err().to_string();
+    let refused = tester.jobs.start(h.clone()).await.unwrap_err().to_string();
     assert!(refused.contains("hub identity"), "{refused}");
+    // Nor does it write that host's row.
+    let refused = crate::cli::begin(&tester.jobs, &h).await.unwrap_err();
+    assert!(refused.to_string().contains("hub identity"), "{refused}");
+    let row = format!("{}test-a", crate::service::resources::IN_FORCE);
+    assert!(h.doc_get(&row).await.unwrap().is_none());
+}
+
+fn overriding(two: &Two, way: &str, id: &str) -> (Message, Override) {
+    let mut ov = two.example("override.tester.v2", &format!("{way}.json"));
+    ov["body"]["item"]["id"] = id.into();
+    let way = serde_json::from_value(ov["body"].clone()).unwrap();
+    (message(&ov), way)
+}
+
+/// `test-z` runs now, and says so each minute.
+async fn sign_of_life(h: &Bus) {
+    let sign = json!({"unit":"tester","host":"test-z","version":"1","id":"1","every_s":60,
+        "started_at":"20261218T000000Z","at":"20261218T000000Z"});
+    h.doc_create("doc.tester.alive.test-z", sign).await.unwrap();
+}
+
+/// hgl-ai#4311. `test-z` is in no settings: it is gone once its sign of life is too old.
+#[tokio::test(start_paused = true)]
+async fn a_tester_ends_a_run_of_one_that_is_gone_but_of_none_that_lives() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    two.row(OLD, "test-z", &linux(), |r| {
+        r["status"] = "running".into();
+        r["starting"] = true.into();
+        r["steps"] = json!([{"name":"unit","status":"running"}]);
+        r.as_object_mut().unwrap().remove("published");
+    })
+    .await;
+    sign_of_life(&h).await;
+    let (m, way) = overriding(&two, "end", OLD);
+    two.p.clock.advance(chrono::Duration::seconds(180));
+    let WayOutcome::Refused(why) = tester.way(&ctx(&h), &m, &way).await else {
+        panic!("the run of a tester that lives was ended")
+    };
+    assert!(why.contains("signs of life"), "{why}");
+    assert_eq!(
+        get(h.as_ref(), OLD).await.unwrap().value["status"],
+        "running"
+    );
+
+    two.p.clock.advance(chrono::Duration::seconds(1));
+    for _ in 0..2 {
+        let done = tester.way(&ctx(&h), &m, &way).await;
+        let WayOutcome::Done(change) = done else {
+            panic!("{done:?}")
+        };
+        assert_eq!(change.before.unwrap()["status"], "running");
+        let run = change.after.unwrap();
+        assert_eq!(
+            (&run["status"], &run["published"]),
+            (&json!("not-run"), &json!(true))
+        );
+        assert_eq!(run["steps"][0]["status"], "stopped");
+        assert_eq!(run["reason"], "ended: tester test-z will not come back");
+    }
+    // Its start was never told of, and comes before its end.
+    let kinds: Vec<_> = two
+        .p
+        .hub
+        .stored()
+        .iter()
+        .map(|s| s.decode().unwrap().env.kind)
+        .collect();
+    assert_eq!(kinds, ["evt.tester.run", "evt.tester.not_run"]);
+
+    let mut again = two.example("req.tester.again.v1", "coordinator.json");
+    again["body"]["id"] = OLD.into();
+    let reply = tester.request(&ctx(&h), &message(&again)).await;
+    let next = field(reply.value.as_ref().unwrap(), "id")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        get(h.as_ref(), &next).await.unwrap().value["host"],
+        "test-a"
+    );
+}
+
+/// With one identity for the unit there is no list of testers, as after a move of it.
+#[tokio::test(start_paused = true)]
+async fn a_run_from_before_the_one_tester_moved_is_ended() {
+    let mut two = Two::with_identities(false);
+    let (_, tester) = two.tester("test-a", linux(), &[]);
+    let h: Bus = Arc::new(two.p.hub.connect("tester"));
+    assert!(h.host().is_none());
+    let mut run = two.example("doc.tester.run.v1", "ready-from-built.json");
+    run["id"] = OLD.into();
+    run["host"] = "test-z".into();
+    run["status"] = "queued".into();
+    h.doc_create(&key(OLD), run).await.unwrap();
+    let (m, way) = overriding(&two, "end", OLD);
+    let done = tester.way(&ctx(&h), &m, &way).await;
+    assert!(matches!(done, WayOutcome::Done(_)), "{done:?}");
+    assert_eq!(
+        get(h.as_ref(), OLD).await.unwrap().value["status"],
+        "not-run"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verdict_of_a_tester_that_is_gone_is_replaced_where_its_artifacts_run() {
+    let mut two = Two::new();
+    two.row(OLD, "test-z", &linux(), |_| {}).await;
+    let (m, way) = overriding(&two, "fresh", OLD);
+    let (h, tester) = two.tester("test-a", mac(), &[]);
+    let refused = tester.way(&ctx(&h), &m, &way).await;
+    let WayOutcome::Refused(why) = refused else {
+        panic!("replaced by a run that cannot be")
+    };
+    assert!(why.contains("--host"), "{why}");
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    let done = tester.way(&ctx(&h), &m, &way).await;
+    let WayOutcome::Done(change) = done else {
+        panic!("{done:?}")
+    };
+    let next = field(change.after.as_ref().unwrap(), "id")
+        .unwrap()
+        .to_owned();
+    let run = get(h.as_ref(), &next).await.unwrap().value;
+    assert_eq!(
+        (&run["host"], &run["replaces"]),
+        (&json!("test-b"), &json!(OLD))
+    );
+}
+
+/// `fresh` commits the new run in the record of the old one. If its tester is gone before
+/// it queues that run, each later run of the build waits for one that has no record.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_was_promised_and_never_queued_is_ended_and_the_next_goes_on() {
+    let mut two = Two::new();
+    let next = "20261219-080000-00000a";
+    let claim = "doc.tester.admit.work";
+    two.row(OLD, "test-z", &linux(), |r| {
+        r["fingerprint"] = claim.into();
+        let mut run = r.clone();
+        for k in ["fingerprint", "published"] {
+            run.as_object_mut().unwrap().remove(k);
+        }
+        run["id"] = next.into();
+        run["status"] = "queued".into();
+        run["replaces"] = OLD.into();
+        r["replaced"] = json!({"by":next,"override":"fresh-1"});
+        r["replacement"] = run;
+    })
+    .await;
+    let mine = "20261219-090000-00000b";
+    two.row(mine, "test-a", &linux(), |r| {
+        r["status"] = "queued".into();
+        r["fingerprint"] = claim.into();
+    })
+    .await;
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    h.doc_create(claim, json!({"id":OLD})).await.unwrap();
+    let run = get(h.as_ref(), mine).await.unwrap().value;
+    let cancel = Cancel::default();
+    let waits = admission::admit(h.as_ref(), &run, claim, &cancel);
+    tokio::pin!(waits);
+    let mut rows = h.doc_watch(&key(mine)).await.unwrap();
+    let mut said = String::new();
+    while said.is_empty() {
+        tokio::select! {
+            _ = &mut waits => panic!("it waits for no one"),
+            row = rows.next() => {
+                let row = row.unwrap().unwrap().value;
+                said = row["reason"].as_str().unwrap_or_default().into();
+            }
+        }
+    }
+    let way = way_out(&get(h.as_ref(), mine).await.unwrap().value).unwrap();
+    assert!(
+        way.starts_with(&format!("hgl-ai test override end {next} ")),
+        "{way}"
+    );
+
+    let (m, way) = overriding(&two, "end", next);
+    let done = tester.way(&ctx(&h), &m, &way).await;
+    assert!(matches!(done, WayOutcome::Done(_)), "{done:?}");
+    assert!(waits.await.unwrap().is_none());
+    let leader = h.doc_get(claim).await.unwrap().unwrap().value;
+    assert_eq!(leader["id"], mine);
+}
+
+/// hgl-ai#4458: the tester of the run comes back after the first look for it, and its write
+/// wins. The next attempt finds it.
+#[tokio::test(start_paused = true)]
+async fn an_attempt_that_lost_to_a_tester_that_is_back_changes_nothing() {
+    for way in ["end", "fresh"] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[]);
+        two.row(OLD, "test-z", &linux(), |r| {
+            if way == "end" {
+                r["status"] = "running".into();
+                r.as_object_mut().unwrap().remove("published");
+            }
+        })
+        .await;
+        let cut = crate::cut::Cut::new(h.clone());
+        cut.compete(&key(OLD), 0, |r| r["sent_start"] = "back".into());
+        let theirs = two.p.hub.gate(&format!("wrote:{}", key(OLD)));
+        let (m, ov) = overriding(&two, way, OLD);
+        let ctx = ctx(&(cut.clone() as Bus));
+        let (done, ()) = tokio::join!(tester.way(&ctx, &m, &ov), async {
+            theirs.reached().await;
+            sign_of_life(&h).await;
+            theirs.open();
+        });
+        assert!(cut.competed());
+        let WayOutcome::Refused(why) = done else {
+            panic!("{way}: {done:?}")
+        };
+        assert!(why.contains("signs of life"), "{why}");
+        let run = get(h.as_ref(), OLD).await.unwrap().value;
+        assert_eq!(run["sent_start"], "back");
+        assert!(run["replaced"].is_null() && run["ended_by"].is_null());
+        assert_eq!(run["status"] == "running", way == "end");
+        // Its reservation is given back.
+        assert!(tester.jobs.intake.lock().await.is_empty());
+    }
+}
+
+/// hgl-ai#4458: the change is made, and the tester that made it stops before the kit has a
+/// record of that. The other one is back when the same request comes again.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_was_made_is_not_refused_once_the_tester_is_back() {
+    for way in ["end", "fresh"] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[]);
+        two.row(OLD, "test-z", &linux(), |r| {
+            if way == "end" {
+                r["status"] = "queued".into();
+                r.as_object_mut().unwrap().remove("published");
+            }
+        })
+        .await;
+        let (m, ov) = overriding(&two, way, OLD);
+        let WayOutcome::Done(first) = tester.way(&ctx(&h), &m, &ov).await else {
+            panic!("{way} was refused")
+        };
+        sign_of_life(&h).await;
+        let (_, anew) = two.tester("test-a", linux(), &[]);
+        let (own, back) = two.tester("test-z", linux(), &[]);
+        for (h, tester) in [(&h, &anew), (&own, &back)] {
+            let again = tester.way(&ctx(h), &m, &ov).await;
+            let WayOutcome::Done(again) = again else {
+                panic!("{way}: {again:?}")
+            };
+            assert_eq!((&again.before, &again.after), (&first.before, &first.after));
+        }
+        assert_eq!(
+            records(h.as_ref()).await.unwrap().len(),
+            if way == "end" { 1 } else { 2 }
+        );
+        // Another request finds the tester back.
+        let mut other = m.clone();
+        other.env.id = "another".into();
+        let refused = anew.way(&ctx(&h), &other, &ov).await;
+        assert!(matches!(refused, WayOutcome::Refused(_)), "{refused:?}");
+    }
+}
+
+/// hgl-ai#4458: the closure is of the former life of the task.
+#[tokio::test(start_paused = true)]
+async fn the_log_of_a_run_is_gone_only_with_the_life_of_its_task() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let former = "20261218-172233-9c04ee";
+    let of_task = |r: &mut Value| {
+        r["purpose"] = "gate".into();
+        r["about"]["issue"] = 12.into();
+    };
+    two.row(OLD, "test-a", &linux(), |r| {
+        of_task(r);
+        r["status"] = "queued".into();
+    })
+    .await;
+    // The output went, and the write that says so was lost.
+    two.row(former, "test-a", &linux(), |r| {
+        of_task(r);
+        r["closed"] = true.into();
+    })
+    .await;
+    let run = get(h.as_ref(), OLD).await.unwrap().value;
+    let t = task(&run).unwrap();
+    let mut log = two.example("req.tester.log.v1", "step.json");
+    let mut answers = async |id: &str| {
+        log["body"]["id"] = id.into();
+        let reply = tester.request(&ctx(&h), &message(&log)).await;
+        reply.value.is_some_and(|v| v["gone"] == "with-task")
+    };
+    assert!(!answers(OLD).await);
+    closing::close(h.as_ref(), &t, 5).await.unwrap();
+    assert!(answers(OLD).await && answers(former).await);
+    closing::open_again(h.as_ref(), &t, 8).await.unwrap();
+    assert!(!answers(OLD).await);
+    assert!(answers(former).await);
+}
+
+/// hgl-ai#4642: the closure was skipped, the task was given out again, and then the
+/// closure is given to the tester after all.
+#[tokio::test(start_paused = true)]
+async fn an_old_closure_leaves_the_runs_of_a_task_that_was_given_out_since() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |r| {
+        r["purpose"] = "gate".into();
+        r["about"]["issue"] = 12.into();
+        r["status"] = "queued".into();
+        r.as_object_mut().unwrap().remove("published");
+    })
+    .await;
+    let run = get(h.as_ref(), OLD).await.unwrap().value;
+    let t = task(&run).unwrap();
+    let mut decision = two.example("evt.coordinator.decision.v2", "assign.json");
+    decision["env"]["about"] = t.clone();
+    let at = |v: &Value, place| {
+        let place = hgl_ai_kit::Place::new("examples", place);
+        Message::decode(&serde_json::to_vec(v).unwrap(), place).unwrap()
+    };
+    // No closure was taken before either of these.
+    for place in [3, 8] {
+        let handled = tester.handle(&ctx(&h), &at(&decision, place)).await;
+        assert_eq!(handled, Handled::Done);
+    }
+    decision["body"]["action"] = "closed".into();
+    decision["body"].as_object_mut().unwrap().remove("note");
+    // It is known to be old without a listing of the runs.
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.exhaust_next_listing(PREFIX);
+    for h in [&h, &(cut as Bus)] {
+        let handled = tester.handle(&ctx(h), &at(&decision, 5)).await;
+        assert_eq!(handled, Handled::Done);
+    }
+    assert_eq!(get(h.as_ref(), OLD).await.unwrap().value, run);
+    assert!(!closing::is_closed(h.as_ref(), &t).await.unwrap());
+}
+
+/// hgl-ai#4642: the task is given out again while its closure waits for an old run.
+#[tokio::test(start_paused = true)]
+async fn a_closure_removes_no_output_of_a_run_that_began_after_it() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |r| {
+        r["about"]["issue"] = 12.into();
+        r["status"] = "running".into();
+        r["taking"] = true.into();
+        r.as_object_mut().unwrap().remove("published");
+    })
+    .await;
+    let run = get(h.as_ref(), OLD).await.unwrap().value;
+    let t = task(&run).unwrap();
+    let lane = &tester.jobs.lane;
+    let old = lane.take(&run).unwrap();
+    let mut later = run.clone();
+    later["id"] = "20261219-080000-00000a".into();
+
+    let cancel = Cancel::default();
+    let called = Arc::new(tokio::sync::Notify::new());
+    let wake = called.clone();
+    let _hook = cancel.hook(move || wake.notify_one());
+    let (ended, done) = tokio::sync::watch::channel(false);
+    let active = tester.jobs.active.clone();
+    active.lock().unwrap().insert(OLD.into(), (cancel, done));
+
+    let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = t.clone();
+    close["body"]["action"] = "closed".into();
+    close["body"].as_object_mut().unwrap().remove("note");
+    let (ctx, close) = (ctx(&h), message(&close));
+    let (handled, new) = tokio::join!(tester.handle(&ctx, &close), async {
+        called.notified().await;
+        closing::open_again(h.as_ref(), &t, 8).await.unwrap();
+        let new = lane.take(&later).unwrap();
+        ended.send_replace(true);
+        new
+    });
+    assert_eq!(handled, Handled::Done);
+    assert!(!old.exists() && new.exists());
+    assert!(lane.has_output(field(&later, "id").unwrap()).unwrap());
+    assert_eq!(get(h.as_ref(), OLD).await.unwrap().value["gone"], true);
+}
+
+/// The output of the run `id` on this host: each of `steps` has a log that says `id`.
+async fn output(h: &Bus, tester: &Tester, id: &str, steps: &[&str]) {
+    let run = get(h.as_ref(), id).await.unwrap().value;
+    let dir = tester.jobs.lane.take(&run).unwrap();
+    let mut summary: Summary = serde_json::from_value(run).unwrap();
+    let logged = |name: &&str| {
+        let mut row = crate::build::StepSummary::new(*name, StepStatus::Pass);
+        row.log = Some(format!("{name}.log"));
+        std::fs::write(dir.join(format!("{name}.log")), id).unwrap();
+        row
+    };
+    summary.steps = steps.iter().map(logged).collect();
+    let silent = crate::build::StepSummary::new("silent", StepStatus::Skipped);
+    summary.steps.push(silent);
+    crate::store::write_final(&dir, &summary).unwrap();
+}
+
+fn log_of(two: &Two, id: &str, step: &str) -> Value {
+    let mut log = two.example("req.tester.log.v1", "step.json");
+    log["body"] = json!({"id":id,"step":step});
+    log
+}
+
+fn data(reply: &Reply) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let data = STANDARD.decode(reply.value.as_ref()?["data"].as_str()?);
+    Some(String::from_utf8(data.unwrap()).unwrap())
+}
+
+/// hgl-ai#4334
+#[tokio::test(start_paused = true)]
+async fn a_worker_reads_the_logs_of_its_own_task_alone() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let own = "20261218-181500-000001";
+    let other = "20261218-181500-000002";
+    let artifact = "20261218-181500-000003";
+    let reused = "20261218-181500-000004";
+    for (id, purpose, issue) in [
+        (own, "ready", 12),
+        (other, "ready", 13),
+        // It is for no task, whatever issue it still carries.
+        (artifact, "artifact", 12),
+        (reused, "ready", 12),
+    ] {
+        two.row(id, "test-a", &linux(), |r| {
+            r["repo"] = "demo".into();
+            r["purpose"] = purpose.into();
+            r["about"] = json!({"repo":"demo","issue":issue});
+            if id == reused {
+                r["reused"] = json!({"from":other,"host":"test-a","how":"pass"});
+            }
+        })
+        .await;
+        if id != reused {
+            output(&h, &tester, id, &["unit"]).await;
+        }
+    }
+    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    let topic = json!({"kind":"topic","name":"talk","repo":"demo","issue":12});
+    let by = |id: &str, parts: Option<&Value>| {
+        let mut log = log_of(&two, id, "unit");
+        if let Some(parts) = parts {
+            log["env"].as_object_mut().unwrap().remove("seat");
+            log["env"]["seat_parts"] = parts.clone();
+        }
+        message(&log)
+    };
+    for (id, text, allowed) in [
+        (own, own, true),
+        (reused, other, true),
+        (other, other, false),
+        (artifact, artifact, false),
+    ] {
+        let reply = tester.request(&ctx(&h), &by(id, Some(&worker))).await;
+        assert_eq!(
+            data(&reply).as_deref(),
+            allowed.then_some(text),
+            "{reply:?}"
+        );
+        if !allowed {
+            let why = "no run of your task demo#12: a worker reads the logs of its own task \
+                alone, and a reused result under the ID of the run of its own task";
+            assert_eq!(reply, Reply::refused(why));
+        }
+        // The seat of the example is a control seat.
+        for parts in [None, Some(&topic)] {
+            let reply = tester.request(&ctx(&h), &by(id, parts)).await;
+            assert_eq!(data(&reply).as_deref(), Some(text), "{reply:?}");
+        }
+    }
+    let mut operator = two.example("req.tester.log.v1", "v2-nulls.json");
+    operator["body"]["id"] = other.into();
+    let reply = tester.request(&ctx(&h), &message(&operator)).await;
+    assert_eq!(data(&reply).as_deref(), Some(other), "{reply:?}");
+}
+
+/// A worker has no `status` to find them, so none is cut off.
+#[tokio::test(start_paused = true)]
+async fn a_log_of_no_such_step_names_each_step_that_has_one() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |_| {}).await;
+    let names: Vec<_> = (100..400)
+        .map(|n| format!("a-suite-of-the-unit-with-a-long-name-{n}"))
+        .collect();
+    let steps: Vec<_> = names.iter().map(String::as_str).collect();
+    output(&h, &tester, OLD, &steps).await;
+    let why = format!(
+        "no step of that name has a log, these have one: {}",
+        names.join(", ")
+    );
+    assert!(why.len() > 8 << 10);
+    for step in ["unit", "silent"] {
+        let log = message(&log_of(&two, OLD, step));
+        let reply = tester.request(&ctx(&h), &log).await;
+        assert_eq!(reply, Reply::refused(why.clone()));
+    }
 }

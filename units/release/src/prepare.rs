@@ -1,0 +1,1030 @@
+//! Preparing a release: what is new, the version, the cut, the needs, and the note or the
+//! issue that asks for it (hgl-ai#4351; the design on hgl-ai#4341, section 3); then the
+//! proofs, the reviews and the blockers ([`prove`], hgl-ai#4352), and the rehearsal on GitHub
+//! ([`rehearse`], hgl-ai#4353). It publishes nothing. It writes the unit's documents, asks for
+//! builds, files issues for what is missing, and makes the branch of the rehearsal.
+//!
+//! Each step first reads what is there and does only what is missing, and the document is
+//! written by its revision. So a run that was stopped anywhere goes on from its document,
+//! and nothing is done twice.
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use anyhow::{Context as _, Result};
+use chrono::Duration;
+use hgl_ai_kit::{
+    Hub, HubError, Time,
+    clock::{parse_stamp, utc_stamp, whole_second_up},
+    hub::{Revision, is_id, new_id},
+    way::Check,
+};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use crate::{
+    cut,
+    figures::{Figures, Live},
+    issue::{self, Issue},
+    list::{Entry, List, Names, Next, Prepare},
+    proof::Records,
+    redact::line,
+    reviews,
+    revoked::{Revoked, Rules},
+    run::{self, Need, Run, State, StepState},
+    sources::{Forge, Github, Wrong, wrong},
+    status::{self, Alert},
+    stops::{self, Of, Stop, When},
+    sync::Syncer,
+    waits,
+};
+
+mod base;
+mod past;
+mod prove;
+mod rehearse;
+
+pub use base::{Stands, Word};
+pub use past::{Act, Asked};
+pub use prove::waits_of;
+use prove::{Looked, STEPS};
+pub use rehearse::steps as on_github;
+use rehearse::{Late, SYNC};
+
+/// What came of a wish to start a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Started {
+    /// The run's document is there, now or since an earlier delivery of the same message.
+    Yes,
+    /// Why there is none.
+    No(String),
+}
+
+/// Whether a step is over.
+enum Went {
+    On,
+    /// It waits for something outside.
+    Waits,
+}
+
+/// A run's document that this unit may write.
+struct Held {
+    value: Value,
+    revision: Revision,
+    run: Run,
+}
+
+/// Of the two checks of a run's stops: its document, and that of what it waits for.
+const WAITS: &str = "waits";
+
+/// The checks of `health` that `status` shows as stops, before the repository's name: no run
+/// could be started, and an open run that the settings do not name.
+pub const START: &str = "start-";
+pub const IDLE: &str = "run-";
+
+pub struct Preparer {
+    hub: Arc<dyn Hub>,
+    pub list: Arc<List>,
+    figures: Arc<Live>,
+    forge: Arc<dyn Forge>,
+    github: Arc<dyn Github>,
+    rules: Rules,
+    /// The sync beside it, which brings what a run needs on GitHub.
+    syncer: Option<Arc<Syncer>>,
+    /// One thing at a time: a run is read, taken on and written by one.
+    busy: tokio::sync::Mutex<()>,
+    wake: Notify,
+    records: Records,
+    /// Why no run could be started, by repository. A run's own trouble is in its document.
+    trouble: Mutex<BTreeMap<String, String>>,
+    /// The repositories whose last tag on GitHub stands for a landing that is not known: why,
+    /// and the operator's way past it.
+    unknown: Mutex<BTreeMap<String, (String, String)>>,
+    /// The repositories with a run that waits for the settings to name them, each with what
+    /// `health` says of it and the command that ends the run.
+    idle: Mutex<BTreeMap<String, (String, String)>>,
+    /// The cut that each sync was asked for, and the number of that wish. After a restart it is
+    /// asked for anew, which does no harm.
+    syncs: Mutex<BTreeMap<String, (String, u64)>>,
+}
+
+impl Preparer {
+    pub fn new(
+        hub: Arc<dyn Hub>,
+        list: Arc<List>,
+        figures: Arc<Live>,
+        forge: Arc<dyn Forge>,
+        github: Arc<dyn Github>,
+        rules: Rules,
+    ) -> Self {
+        Self {
+            hub,
+            list,
+            figures,
+            forge,
+            github,
+            rules,
+            syncer: None,
+            busy: tokio::sync::Mutex::default(),
+            wake: Notify::new(),
+            records: Records::default(),
+            trouble: Mutex::default(),
+            unknown: Mutex::default(),
+            idle: Mutex::default(),
+            syncs: Mutex::default(),
+        }
+    }
+
+    /// Go on beside this sync.
+    pub fn beside(self, syncer: Arc<Syncer>) -> Self {
+        let syncer = Some(syncer);
+        Self { syncer, ..self }
+    }
+
+    fn now(&self) -> Time {
+        self.hub.clock().now()
+    }
+
+    pub fn figures(&self) -> Figures {
+        self.figures.now(&self.list)
+    }
+
+    pub fn checks(&self) -> Vec<Check> {
+        let mut checks = vec![self.figures.check(&self.list), self.rules.check()];
+        checks.extend(self.github.check());
+        let unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
+        checks.extend(unknown.iter().map(|(repo, (why, way))| {
+            Check::warn(
+                format!("{START}{repo}"),
+                format!(
+                    "no run can be started: {why}. COMMIT is the landing that was released. In \
+                     doubt take an earlier one: what counts as released is never reviewed"
+                ),
+                way.clone(),
+            )
+        }));
+        let trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+        let other = trouble
+            .iter()
+            .filter(|(repo, _)| !unknown.contains_key(*repo));
+        checks.extend(other.map(|(repo, why)| {
+            Check::warn(
+                format!("{START}{repo}"),
+                format!("no run could be started: {why}. The next tick tries it again"),
+                format!("hgl-ai release prepare {repo}"),
+            )
+        }));
+        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        checks.extend(idle.iter().map(|(repo, (what, ends))| {
+            Check::warn(format!("{IDLE}{repo}"), what.clone(), ends.clone())
+        }));
+        checks
+    }
+
+    /// Look at the open runs now.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// The repository's entry. An error says why it is not released here.
+    fn released(&self, repo: &str) -> Result<&Entry, String> {
+        self.list
+            .release(repo)
+            .ok_or_else(|| match self.list.synced(repo) {
+                Some(_) => format!("{repo} is only synced, by the release list"),
+                None => format!("{repo} is not in the release list"),
+            })
+    }
+
+    // --- Starting -----------------------------------------------------------------------
+
+    /// Start a run of `repo` for the message `id`. `version`: the one that the operator
+    /// named. An error is a read that failed, and nothing was written.
+    pub async fn start(&self, repo: &str, id: &str, version: Option<&str>) -> Result<Started> {
+        let started = self.start_one(repo, id, version).await;
+        if matches!(started, Ok(Started::Yes)) {
+            // Whoever started it, what kept an earlier try from it is past.
+            let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+            trouble.remove(repo);
+        }
+        started
+    }
+
+    async fn start_one(&self, repo: &str, id: &str, version: Option<&str>) -> Result<Started> {
+        let _busy = self.busy.lock().await;
+        let no = |why: String| Ok(Started::No(why));
+        let r = match self.released(repo) {
+            Ok(r) => r,
+            Err(why) => return no(why),
+        };
+        let figures = self.figures();
+        if !figures.serves(repo) {
+            return no(format!(
+                "the unit does not release {repo} yet: `serves` of [release.prepare] does not name it"
+            ));
+        }
+        let earlier = run::of(self.hub.as_ref(), repo).await?;
+        let mut abandoned = Vec::new();
+        if let Some(doc) = &earlier {
+            match &doc.run {
+                Err(e) => {
+                    let way = run::way_past(repo, &doc.value);
+                    return no(format!(
+                        "the run of {repo} cannot be read: {e:#}. `{way}` ends it"
+                    ));
+                }
+                Ok(run) if run.id == id => return Ok(Started::Yes),
+                Ok(run) if !run.state.over() => {
+                    let state = run.state.word();
+                    let way = run::way_past(repo, &doc.value);
+                    return no(format!(
+                        "{repo} has a run that is not over: {state}. `{way}` ends it"
+                    ));
+                }
+                Ok(run) => abandoned.extend(run.abandoned.iter().map(|a| a.version.clone())),
+            }
+        }
+        let forge = self.forge.as_ref();
+        let view = self.view(r, &abandoned).await?;
+        if !view.is_new(forge, r).await? {
+            let tag = view.last.map_or_else(String::new, |l| l.since.tag);
+            return no(format!("nothing is new in {repo} since {tag}"));
+        }
+        let by_file = r.how.next() == Next::File;
+        let held = match by_file {
+            true => Some(view.held(forge, r).await?),
+            false => None,
+        };
+        let scheme = cut::scheme(r)?;
+        let used = || {
+            let used = view.tagged.iter().chain(&abandoned).chain(&held);
+            used.map(String::as_str)
+        };
+        // One that is on `main` and was not released is the one to release.
+        let landed = held
+            .as_deref()
+            .filter(|v| scheme.after(view.version(), v) && !abandoned.iter().any(|a| a == v));
+        let version = match (version, landed) {
+            (Some(asked), Some(landed)) if asked != landed => {
+                return no(format!("main of {repo} already holds {landed}"));
+            }
+            (Some(asked), None) if used().any(|v| v == asked) => {
+                return no(format!("{asked} was used before"));
+            }
+            (Some(asked), _) if !scheme.after(view.version(), asked) => {
+                let last = view.version().unwrap_or("no release");
+                return no(format!("{asked} is no version of {repo} after {last}"));
+            }
+            (Some(asked), _) => asked.to_owned(),
+            (None, Some(landed)) => landed.to_owned(),
+            (None, None) => scheme.next(used(), self.now().date_naive())?,
+        };
+        let at = utc_stamp(self.now());
+        let mut doc = json!({
+            "repo": repo, "id": id, "state": "preparing", "started_at": at, "version": version,
+            "steps": [{ "name": "version", "state": "open", "at": at }],
+        });
+        if let Some(earlier) = &earlier
+            && let Some(numbers) = earlier.value.get("abandoned")
+        {
+            doc["abandoned"] = numbers.clone();
+        }
+        let mut changes = Vec::new();
+        if let Some(last) = &view.last {
+            // Up to the cut, where it is known: what landed after it is not in this release.
+            let found = match landed {
+                Some(_) => view.landed(forge, r, &abandoned, None).await?,
+                None => None,
+            };
+            let new = view.up_to(found.map_or(view.line.len() - 1, |(_, at)| at));
+            changes = cut::changes(forge, repo, new, &[], &figures).await?;
+            doc["since"] = json!(last.since);
+            doc["changes"] = json!(changes);
+        }
+        if !by_file {
+            let main = &view.seen.main;
+            doc["commit"] = json!(main);
+            doc["note"] = json!(cut::note(forge, r, main, &version, &changes, &figures).await?);
+            set_step(&mut doc, "version", json!({ "state": "done", "at": at }));
+        }
+        Run::read(doc.clone()).context("the new run")?;
+        let key = run::key(repo)?;
+        if let Some(earlier) = &earlier {
+            past::settle(self.hub.as_ref(), repo, earlier).await?;
+        }
+        // The earlier run is over. What it left that cannot be read would stop this one too.
+        waits::clear(self.hub.as_ref(), repo).await?;
+        match &earlier {
+            None => self.hub.doc_create(&key, doc).await?,
+            Some(earlier) => self.hub.doc_update(&key, doc, earlier.revision).await?,
+        };
+        tracing::info!(%repo, %id, %version, "a release is prepared");
+        let out = view.released().iter().map(|l| l.commit.as_str()).collect();
+        let before = self.now() - figures.keep_receipts;
+        // What is left over holds nothing up, and the next run takes it away.
+        if let Err(e) = reviews::prune(self.hub.as_ref(), repo, &out, before).await {
+            tracing::warn!(%repo, why = %line(&format!("{e:#}")), "old rows are left");
+        }
+        self.wake();
+        Ok(Started::Yes)
+    }
+
+    /// Start what is due at the tick `id`. The repositories that could not be read, each
+    /// with the reason.
+    pub async fn start_due(&self, id: &str) -> Vec<String> {
+        let mut failed = Vec::new();
+        for r in &self.list.releases {
+            if self.figures().serves(&r.repo) {
+                let due = self.due(r).await;
+                failed.extend(self.start_if(r, id, due).await);
+            }
+        }
+        failed
+    }
+
+    /// Start what the list has follow a release of `repo`, which came out `at` with the
+    /// event `id`.
+    pub async fn start_after(&self, repo: &str, id: &str, at: Time) -> Vec<String> {
+        let mut failed = Vec::new();
+        for r in &self.list.releases {
+            if self.figures().serves(&r.repo)
+                && matches!(&r.prepare, Some(Prepare::After(first)) if first == repo)
+            {
+                let due = self.run(&r.repo).await.map(|own| follows(own.as_ref(), at));
+                failed.extend(self.start_if(r, id, due).await);
+            }
+        }
+        failed
+    }
+
+    async fn start_if(&self, r: &Entry, id: &str, due: Result<bool>) -> Option<String> {
+        let started = match due {
+            Ok(true) => self.start(&r.repo, id, None).await,
+            Ok(false) => Ok(Started::Yes),
+            Err(e) => Err(e),
+        };
+        let why = match started {
+            Ok(Started::Yes) => None,
+            Ok(Started::No(why)) => {
+                tracing::info!(repo = %r.repo, %why, "no run");
+                None
+            }
+            Err(e) => Some(line(&format!("{e:#}"))),
+        };
+        let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+        match &why {
+            Some(why) => trouble.insert(r.repo.clone(), why.clone()),
+            None => trouble.remove(&r.repo),
+        };
+        why.map(|why| format!("{}: {why}", r.repo))
+    }
+
+    async fn run(&self, repo: &str) -> Result<Option<Run>> {
+        let doc = run::of(self.hub.as_ref(), repo).await?;
+        let read = doc.map(|doc| doc.run).transpose();
+        read.with_context(|| format!("the run of {repo} cannot be read"))
+    }
+
+    /// Whether a run of the repository is to start by the list.
+    async fn due(&self, r: &Entry) -> Result<bool> {
+        let own = self.run(&r.repo).await?;
+        if own.as_ref().is_some_and(|run| !run.state.over()) {
+            return Ok(false);
+        }
+        let first = match &r.prepare {
+            None => return Ok(false),
+            Some(Prepare::After(first)) => first,
+            Some(Prepare::EveryDays(_)) => return self.due_by_days(r, own.as_ref()).await,
+        };
+        let first = self.run(first).await?;
+        let out = first.filter(|run| run.state == State::Published);
+        let out = out.and_then(|run| ended(&run));
+        Ok(out.is_some_and(|at| follows(own.as_ref(), at)))
+    }
+
+    /// Once the days have passed since the last release, or since the owner's "not now" or
+    /// a withdrawal where that is later: so nobody is asked the same thing the next day.
+    async fn due_by_days(&self, r: &Entry, own: Option<&Run>) -> Result<bool> {
+        let days = self.figures().every_days(r).unwrap_or(u64::MAX);
+        let wait = i64::try_from(days).ok().and_then(Duration::try_days);
+        let wait = wait.context("every_days is too large")?;
+        let now = self.now();
+        let counts = |run: &&Run| run.state != State::Abandoned;
+        if own
+            .filter(counts)
+            .and_then(ended)
+            .is_some_and(|at| now < at + wait)
+        {
+            return Ok(false);
+        }
+        let abandoned: Vec<_> = own
+            .iter()
+            .flat_map(|run| run.abandoned.iter().map(|a| a.version.clone()))
+            .collect();
+        let _busy = self.busy.lock().await;
+        let view = self.view(r, &abandoned).await?;
+        Ok(view.last.is_none_or(|last| now >= last.at + wait))
+    }
+
+    // --- Going on -----------------------------------------------------------------------
+
+    /// Take every open run as far as it goes, again and again: when it is woken, when a
+    /// step is to be tried again, and every `look_every`. The service runs it beside its
+    /// messages, from its start, so a run goes on after a restart without waiting for one.
+    pub async fn drive(self: Arc<Self>) {
+        let clock = self.hub.clock();
+        loop {
+            let next = self.advance_all().await;
+            let synced = async {
+                match &self.syncer {
+                    Some(syncer) => syncer.ended().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = self.wake.notified() => {}
+                () = synced => {}
+                () = clock.until(next) => {}
+            }
+        }
+    }
+
+    /// Every open run once. When to look again.
+    pub async fn advance_all(&self) -> Time {
+        let mut next = self.now() + self.figures().look_every;
+        for r in &self.list.releases {
+            if let Some(at) = self.advance(r).await {
+                next = next.min(at);
+            }
+        }
+        next
+    }
+
+    /// Take the open run of a repository as far as it goes. When it is to be tried again;
+    /// `None`: there is nothing for this unit to do now.
+    pub async fn advance(&self, r: &Entry) -> Option<Time> {
+        let _busy = self.busy.lock().await;
+        let figures = self.figures();
+        let again = || Some(self.now() + figures.retry_every);
+        if !figures.serves(&r.repo) {
+            return match self.idles(&r.repo).await {
+                Ok(()) => None,
+                Err(e) => {
+                    tracing::warn!(repo = %r.repo, why = %line(&format!("{e:#}")), "not looked at");
+                    again()
+                }
+            };
+        }
+        self.set_idle(&r.repo, None);
+        let began = self.now();
+        let went = match self.go_on(r, &figures).await {
+            Ok(next) => match self.say(&r.repo, &figures).await {
+                Ok(again) => Ok([next, again].into_iter().flatten().min()),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        let hub_is_gone = went.as_ref().is_err_and(|e| e.is::<HubError>());
+        let went = match hub_is_gone {
+            true => went,
+            false => match self.tell(&r.repo, began, &figures).await {
+                Ok(due) => went.map(|next| [next, due].into_iter().flatten().min()),
+                Err(e) => Err(e),
+            },
+        };
+        match went {
+            Ok(next) => next,
+            // The hub's: nothing can be written about it either.
+            Err(e) => {
+                tracing::warn!(repo = %r.repo, why = %line(&format!("{e:#}")), "a run waits");
+                again()
+            }
+        }
+    }
+
+    /// The number of the wish for the sync up to this cut.
+    fn asked_sync(&self, repo: &str, cut: &str) -> Option<u64> {
+        let syncs = self.syncs.lock().unwrap_or_else(PoisonError::into_inner);
+        let asked = syncs.get(repo).filter(|(of, _)| of == cut);
+        asked.map(|(_, asked)| *asked)
+    }
+
+    /// The sync that was asked for. `None`: the next look asks for one.
+    fn set_sync(&self, repo: &str, asked: Option<(String, u64)>) {
+        let mut syncs = self.syncs.lock().unwrap_or_else(PoisonError::into_inner);
+        match asked {
+            Some(asked) => syncs.insert(repo.to_owned(), asked),
+            None => syncs.remove(repo),
+        };
+    }
+
+    fn set_idle(&self, repo: &str, what: Option<(String, String)>) {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        match what {
+            Some(what) => idle.insert(repo.to_owned(), what),
+            None => idle.remove(repo),
+        };
+    }
+
+    /// Look at the run of a repository that the settings do not name, and take it no further.
+    /// `health` says that it waits. The operator is told of one that cannot be read, as of any
+    /// other: naming the repository would not mend it.
+    async fn idles(&self, repo: &str) -> Result<()> {
+        let hub = self.hub.as_ref();
+        let Some(doc) = run::of(hub, repo).await? else {
+            self.set_idle(repo, None);
+            return Ok(());
+        };
+        let unnamed = status::unnamed(repo);
+        let ends = run::way_past(repo, &doc.value);
+        match &doc.run {
+            Err(e) => {
+                let why = line(&format!("{e:#}"));
+                let what = format!(
+                    "the run of {repo} cannot be read: {why}. {unnamed} either. The command ends \
+                     the run"
+                );
+                self.set_idle(repo, Some((what, ends)));
+                self.tell_unread(repo, &doc.value, e).await?;
+            }
+            Ok(run) => {
+                let what = format!(
+                    "the run of {repo} waits: {unnamed}. Name it there, or the command ends the run"
+                );
+                let open = !run.state.over();
+                self.set_idle(repo, open.then_some((what, ends)));
+                let of = Of {
+                    repo,
+                    run: Some(stops::Run {
+                        id: &run.id,
+                        version: run.version.as_deref(),
+                    }),
+                };
+                stops::is_read(hub, &of).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn go_on(&self, r: &Entry, figures: &Figures) -> Result<Option<Time>> {
+        let Some(doc) = run::of(self.hub.as_ref(), &r.repo).await? else {
+            return Ok(None);
+        };
+        // `status` names one that cannot be read.
+        let Ok(run) = doc.run else { return Ok(None) };
+        let mut held = Held {
+            value: doc.value,
+            revision: doc.revision,
+            run,
+        };
+        if held.run.state == State::Preparing
+            && held.run.stop.is_none()
+            && let Err(e) = self.hold(r, &held.run).await
+        {
+            if e.is::<HubError>() {
+                return Err(e);
+            }
+            let steps = ["version", "needs"].into_iter().chain(STEPS);
+            let step = steps
+                .chain(on_github(r).iter().copied())
+                .find(|step| !held.run.done(step));
+            return self
+                .failed(&mut held, step.unwrap_or("reviews"), &e, figures)
+                .await;
+        }
+        let mut again = false;
+        loop {
+            if held.run.state != State::Preparing || held.run.stop.is_some() {
+                return Ok(None);
+            }
+            let (step, went) = if !held.run.done("version") {
+                ("version", self.version(r, &mut held, figures).await)
+            } else if !held.run.done("needs") {
+                ("needs", self.needs(r, &mut held).await)
+            } else if !STEPS.iter().all(|step| held.run.done(step)) {
+                let mut step = STEPS[0];
+                match self.prove(r, &mut held, figures, &mut step).await {
+                    Ok(Looked::On) => (step, Ok(Went::On)),
+                    Ok(Looked::Waits(next)) => return Ok(next),
+                    Err(e) => (step, Err(e)),
+                }
+            } else if !again
+                && !match self.reviews_stand(&held.run).await {
+                    Ok(stand) => stand,
+                    Err(e) if e.is::<HubError>() => return Err(e),
+                    Err(e) => return self.failed(&mut held, "reviews", &e, figures).await,
+                }
+            {
+                again = true;
+                tracing::warn!(repo = %r.repo, "a review counts no longer, by the revoked bridges");
+                let open = json!({ "state": "open", "at": utc_stamp(self.now()) });
+                set_step(&mut held.value, "reviews", open);
+                self.save(&mut held).await?;
+                continue;
+            } else if let Some(step) = on_github(r).iter().find(|step| !held.run.done(step)) {
+                let looked = match *step {
+                    SYNC => self.on_github(r, &mut held, figures).await,
+                    _ => self.rehearse(r, &mut held, figures).await,
+                };
+                match looked {
+                    Ok(Looked::On) => (*step, Ok(Went::On)),
+                    Ok(Looked::Waits(next)) => return Ok(next),
+                    Err(e) => (*step, Err(e)),
+                }
+            } else {
+                // The question is the next piece's.
+                return Ok(None);
+            };
+            match went {
+                Ok(Went::On) => {}
+                Ok(Went::Waits) => {
+                    self.open(&mut held, step).await?;
+                    return Ok(None);
+                }
+                Err(e) if e.is::<HubError>() => return Err(e),
+                Err(e) => return self.failed(&mut held, step, &e, figures).await,
+            }
+        }
+    }
+
+    /// Tell the operator of each stop of the run, once. `began`: when this look at it did.
+    /// When the next one is to be told of.
+    async fn tell(&self, repo: &str, began: Time, figures: &Figures) -> Result<Option<Time>> {
+        let hub = self.hub.as_ref();
+        let Some(doc) = run::of(hub, repo).await? else {
+            return Ok(None);
+        };
+        let run = match doc.run {
+            Ok(run) => run,
+            Err(e) => return self.tell_unread(repo, &doc.value, &e).await,
+        };
+        let waits = match waits_of(hub, &run).await {
+            Err(e) if e.is::<HubError>() => return Err(e),
+            waits => waits,
+        };
+        // Of those that cannot be read, nothing that only they say begins or ends.
+        let known = waits.is_ok();
+        let mut met = Vec::new();
+        for stall in status::stalls(&run, &waits, &self.list) {
+            let Some(alert) = stall.alert else { continue };
+            // What else a run waits for is not looked at once it has stopped.
+            let now = match run.stop.is_some() {
+                true => When::Held,
+                false => When::Now,
+            };
+            let later = match now {
+                When::Now => When::After(figures.stop_wait),
+                now => now,
+            };
+            let (mut id, mut at) = (None, None);
+            let check = match alert {
+                Alert::NoReceipt(_) | Alert::Other { .. } => WAITS,
+                _ => "run",
+            };
+            let (cause, of, when) = match alert {
+                Alert::Stopped { id: own, at: since } => {
+                    (id, at) = (own, Some(since));
+                    ("stopped".to_owned(), None, When::Now)
+                }
+                Alert::NotRun(of) => ("not_run".to_owned(), Some(of), now),
+                Alert::Unread(of) => ("unread".to_owned(), Some(of.to_owned()), now),
+                Alert::NoReceipt(commit) => ("no_receipt".to_owned(), Some(commit), now),
+                Alert::Other { cause, of, kept } => {
+                    let when = if kept { When::Held } else { later };
+                    (cause, Some(of), when)
+                }
+                Alert::Need(need) => {
+                    let when = match self.brings(&run, &need, began, figures).await? {
+                        true => When::Held,
+                        false => later,
+                    };
+                    let of = format!("{} {}", need.repo, need.value);
+                    ("need".to_owned(), Some(of), when)
+                }
+            };
+            met.push(Stop {
+                cause,
+                of,
+                step: Some(stall.step),
+                reason: line(&stall.reason),
+                command: stall.command,
+                check: check.into(),
+                id,
+                at,
+                when,
+            });
+        }
+        let of = Of {
+            repo,
+            run: Some(stops::Run {
+                id: &run.id,
+                version: run.version.as_deref(),
+            }),
+        };
+        // The documents say what the last look found, so what is not there is gone.
+        let next = stops::keep(hub, &of, &met, |check| known || check != WAITS).await?;
+        stops::send(hub, &of).await?;
+        Ok(next)
+    }
+
+    /// Tell the operator that the run's document cannot be read, once.
+    async fn tell_unread(
+        &self,
+        repo: &str,
+        value: &Value,
+        why: &anyhow::Error,
+    ) -> Result<Option<Time>> {
+        let id = value["id"].as_str().filter(|id| is_id(id));
+        let of = Of {
+            repo,
+            run: Some(stops::Run {
+                id: id.unwrap_or("unknown"),
+                version: None,
+            }),
+        };
+        let stall = status::unread_run(repo, value, why);
+        let stop = Stop {
+            cause: stops::UNREAD.into(),
+            of: Some(stops::RUN.into()),
+            step: Some(stall.step),
+            reason: line(&stall.reason),
+            command: stall.command,
+            check: "run".into(),
+            id: None,
+            at: None,
+            when: When::Now,
+        };
+        // What else the run waited for is not known.
+        let next = stops::keep(self.hub.as_ref(), &of, &[stop], |check| check == "run").await?;
+        stops::send(self.hub.as_ref(), &of).await?;
+        Ok(next)
+    }
+
+    /// Whether what the run needs comes without a person: by a run of the other repository, or
+    /// by its sync. Each tells of its own stop.
+    async fn brings(&self, run: &Run, need: &Need, began: Time, figures: &Figures) -> Result<bool> {
+        match need.names {
+            Names::Release => {
+                let other = run::of(self.hub.as_ref(), &need.repo).await?;
+                let other = other.and_then(|doc| doc.run.ok());
+                // One that is out has its tag on the forge soon.
+                Ok(figures.serves(&need.repo)
+                    && other.is_some_and(|other| {
+                        let goes = !other.state.over() || other.state == State::Published;
+                        goes && other.version.is_none_or(|v| v == need.value)
+                    }))
+            }
+            Names::Commit => {
+                let since = run
+                    .step("needs")
+                    .and_then(|s| parse_stamp(s.at.as_deref()?));
+                let syncer = self.syncer.as_ref();
+                Ok(self.list.to_github(&need.repo)
+                    && syncer.is_some_and(|s| s.brings(&need.repo, since.unwrap_or(began), began)))
+            }
+        }
+    }
+
+    /// Whether the reviews that passed still count, which holds until the tag.
+    async fn reviews_stand(&self, run: &Run) -> Result<bool> {
+        if run
+            .step("reviews")
+            .is_none_or(|s| s.state != StepState::Done)
+        {
+            return Ok(true);
+        }
+        let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
+        reviews::stand(self.hub.as_ref(), &run.repo, &run.changes, &revoked).await
+    }
+
+    /// The version and its cut, where a file holds the version: found on `main`, or asked
+    /// for by one issue.
+    async fn version(&self, r: &Entry, held: &mut Held, figures: &Figures) -> Result<Went> {
+        let forge = self.forge.as_ref();
+        let abandoned: Vec<_> = held
+            .run
+            .abandoned
+            .iter()
+            .map(|a| a.version.clone())
+            .collect();
+        let mut view = self.view_of(r, &held.run).await?;
+        if held.run.since.is_none() {
+            // Its first release, also where a tag has come since the run started.
+            view.last = None;
+        }
+        let waits = waits::of(self.hub.as_ref(), &held.run).await?.waits;
+        let after = match &waits.after {
+            None => None,
+            Some(after) => {
+                let at = view.line.iter().position(|l| l.commit == *after);
+                Some(at.ok_or_else(|| wrong("the landing to cut after is not on main"))?)
+            }
+        };
+        let found = match (after, r.how.next() == Next::File) {
+            (Some(at), false) => {
+                let version = held.run.version.clone();
+                Some((version.context("the run has no version")?, at))
+            }
+            _ => view.landed(forge, r, &abandoned, after).await?,
+        };
+        if let Some((version, at)) = found {
+            let commit = view.line[at].commit.clone();
+            let mut changes = Vec::new();
+            if view.last.is_some() {
+                let new = view.up_to(at);
+                changes = cut::changes(forge, &r.repo, new, &held.run.changes, figures).await?;
+                held.value["changes"] = json!(changes);
+            }
+            let note = cut::note(forge, r, &commit, &version, &changes, figures).await?;
+            held.value["version"] = json!(version);
+            held.value["commit"] = json!(commit);
+            held.value["note"] = json!(note);
+            let mut step = json!({ "state": "done", "at": utc_stamp(self.now()) });
+            if held.run.issue.is_none() {
+                step["found"] = json!(true);
+            }
+            set_step(&mut held.value, "version", step);
+            self.save(held).await?;
+            return Ok(Went::On);
+        }
+        if held.run.issue.is_none() {
+            let after = waits.after.as_deref();
+            let issue = self.ask_author(r, &held.run, after, figures).await?;
+            held.value["issue"] = json!(issue);
+            self.save(held).await?;
+        }
+        Ok(Went::Waits)
+    }
+
+    /// File the one issue of the run, or find the one that an earlier try filed: the key
+    /// and the body are the run's, so the forge adaptor makes it once.
+    async fn ask_author(
+        &self,
+        r: &Entry,
+        run: &Run,
+        after: Option<&str>,
+        figures: &Figures,
+    ) -> Result<u64> {
+        let version = run.version.as_deref().context("the run has no version")?;
+        let started = parse_stamp(&run.started_at).context("the run has no start")?;
+        let (title, body) = cut::issue(r, run, version);
+        let mut key = format!("version:{}:{}", r.repo, run.started_at);
+        if let Some(after) = after {
+            // Each new cut that needs a version asks for its own.
+            key = format!("{key}:{}", after.get(..12).unwrap_or(after));
+        }
+        let issue = Issue {
+            key,
+            repo: &r.repo,
+            title,
+            body,
+            first: started,
+        };
+        issue::file(self.hub.as_ref(), &issue, figures.ask_wait).await
+    }
+
+    /// What the cut needs first. One that was met stays so: no tag moves, and no `main`
+    /// loses a commit.
+    async fn needs(&self, r: &Entry, held: &mut Held) -> Result<Went> {
+        let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
+        let mut needs = match &held.run.needs {
+            Some(needs) => needs.clone(),
+            None => {
+                let commit = held.run.commit.as_deref();
+                let commit = commit.ok_or_else(|| wrong("the run has no cut"))?;
+                forge
+                    .look(&r.repo)
+                    .await
+                    .context("the forge cannot be read")?;
+                cut::needs(forge, &self.list, r, commit).await?
+            }
+        };
+        for need in needs.iter_mut().filter(|n| !n.met) {
+            need.met = cut::met(forge, github, &self.list, need).await?;
+        }
+        let met = needs.iter().all(|n| n.met);
+        if held.run.needs.as_ref() != Some(&needs) || met {
+            held.value["needs"] = json!(needs);
+            if met {
+                let done = json!({ "state": "done", "at": utc_stamp(self.now()) });
+                set_step(&mut held.value, "needs", done);
+            }
+            self.save(held).await?;
+        }
+        Ok(if met { Went::On } else { Went::Waits })
+    }
+
+    /// The step waits, and its last try went well.
+    async fn open(&self, held: &mut Held, name: &str) -> Result<()> {
+        let as_it_is = held
+            .run
+            .step(name)
+            .is_some_and(|s| s.state == StepState::Open && s.tries.is_none());
+        if !as_it_is {
+            let step = json!({ "state": "open", "at": utc_stamp(self.now()) });
+            set_step(&mut held.value, name, step);
+            self.save(held).await?;
+        }
+        Ok(())
+    }
+
+    /// The step could not be done. It is tried again until its limit; then, and at once
+    /// where trying again mends nothing, the run stops with the reason.
+    async fn failed(
+        &self,
+        held: &mut Held,
+        name: &str,
+        error: &anyhow::Error,
+        figures: &Figures,
+    ) -> Result<Option<Time>> {
+        let (now, repo) = (self.now(), held.run.repo.clone());
+        let step = held.run.step(name).filter(|s| s.state == StepState::Open);
+        let tries = step.and_then(|s| s.tries).unwrap_or(0) + 1;
+        // Without a try that failed it is the limit of a workflow.
+        let until = step.filter(|s| s.tries.is_some());
+        let until = until.and_then(|s| parse_stamp(s.until.as_deref()?));
+        let until = until.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
+        let mut reason = line(&format!("{error:#}"));
+        let command = match error.is::<Wrong>() {
+            true => {
+                let entry = self.list.release(&repo).filter(|_| name == "needs");
+                if let Some(then) = entry.and_then(cut::moves) {
+                    write!(reason, ". Land the mend{then}").unwrap();
+                }
+                "withdraw"
+            }
+            false if error.is::<Late>() => "again",
+            false if now >= until => {
+                reason.push_str(" (tried until the limit)");
+                "again"
+            }
+            false => {
+                tracing::warn!(%repo, step = name, tries, why = %reason, "tried again later");
+                let open = json!({
+                    "state": "open", "at": utc_stamp(now), "tries": tries,
+                    "until": utc_stamp(until),
+                });
+                set_step(&mut held.value, name, open);
+                self.save(held).await?;
+                return Ok(Some((now + figures.retry_every).min(until)));
+            }
+        };
+        tracing::warn!(%repo, step = name, why = %reason, "the run stops");
+        let at = utc_stamp(now);
+        set_step(
+            &mut held.value,
+            name,
+            json!({ "state": "stopped", "at": at, "tries": tries }),
+        );
+        held.value["stop"] = json!({
+            "id": new_id(), "step": name, "reason": reason, "at": at,
+            "command": format!("hgl-ai release {command} {repo}"),
+        });
+        self.save(held).await?;
+        Ok(None)
+    }
+
+    /// Write the document over the revision that was read, and only as the contract has it.
+    async fn save(&self, held: &mut Held) -> Result<()> {
+        let run = Run::read(held.value.clone())?;
+        let key = run::key(&run.repo)?;
+        let value = held.value.clone();
+        held.revision = self.hub.doc_update(&key, value, held.revision).await?;
+        held.run = run;
+        Ok(())
+    }
+}
+
+/// When a run came to its end.
+fn ended(run: &Run) -> Option<Time> {
+    parse_stamp(run.ended_at.as_deref()?)
+}
+
+/// Whether a release that came out `at` is one that the last run has not followed yet: it
+/// came after that run started, or after the end of one that the owner or the operator
+/// ended.
+fn follows(own: Option<&Run>, at: Time) -> bool {
+    let Some(own) = own else { return true };
+    let counted = match own.state {
+        State::Declined | State::Withdrawn => ended(own),
+        state if state.over() => parse_stamp(&own.started_at),
+        _ => return false,
+    };
+    counted.is_none_or(|counted| at > counted)
+}
+
+/// Put the step in the place of the one of its name, or after the others.
+fn set_step(doc: &mut Value, name: &str, mut step: Value) {
+    step["name"] = json!(name);
+    if !doc["steps"].is_array() {
+        doc["steps"] = json!([]);
+    }
+    let steps = doc["steps"].as_array_mut().expect("an array");
+    match steps.iter_mut().find(|s| s["name"] == name) {
+        Some(old) => *old = step,
+        None => steps.push(step),
+    }
+}
