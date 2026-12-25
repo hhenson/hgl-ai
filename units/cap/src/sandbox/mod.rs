@@ -589,15 +589,7 @@ pub fn plan(
     args: &[OsString],
 ) -> io::Result<Option<SandboxPlan>> {
     plan_with(
-        profile,
-        writable,
-        readable,
-        sockets,
-        terminal,
-        program,
-        args,
-        None,
-        true,
+        profile, writable, readable, sockets, terminal, program, args, None, true,
     )
 }
 
