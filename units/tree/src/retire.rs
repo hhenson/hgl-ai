@@ -5,9 +5,20 @@ use crate::place::{Place, invalid, publish, real_dir};
 use serde_json::{Value, json};
 
 const JOURNAL: &str = ".removal.json";
-/// The longest list of files that a receipt has when it is told again. The bridge reads 1 MiB
-/// of an answer, and the names alone can be more than that.
+/// The longest list of files that an answer has. The bridge reads 1 MiB of an answer, and the
+/// names alone can be more than that.
 const TOLD_BYTES: usize = 64 << 10;
+
+/// The receipt as an answer has it: of a long `kept` only the directory. The removal's record
+/// on the disk has the whole list.
+fn told(mut receipt: Value) -> Value {
+    if let Some(copies) = receipt.get_mut("kept").and_then(Value::as_object_mut)
+        && json!(copies).to_string().len() > TOLD_BYTES
+    {
+        copies.retain(|name, _| name == "dir");
+    }
+    receipt
+}
 
 impl Place {
     /// Where a removal's journal is, with the place at `root`. A task's moves with the
@@ -30,7 +41,7 @@ impl Trees {
         if p.suffix.is_some() {
             return Err(invalid("remove takes a whole place"));
         }
-        self.past(&p, self.retire(&p, salvage))
+        self.past(&p, self.retire(&p, salvage).map(told))
     }
 
     fn retire(&self, p: &Place, salvage: bool) -> Result<Value> {
@@ -133,13 +144,7 @@ impl Trees {
                 format!("saved its work in {}", saved.join(" and "))
             };
             let why = format!("{key} is gone: an earlier removal took it and {what}");
-            let mut told = receipt.clone();
-            if let Some(copies) = told.get_mut("kept").and_then(Value::as_object_mut)
-                && json!(copies).to_string().len() > TOLD_BYTES
-            {
-                copies.retain(|name, _| name == "dir");
-            }
-            return TreeError::Gone(why, Box::new(told));
+            return TreeError::Gone(why, Box::new(told(receipt.clone())));
         }
         // A removal of a place that was never made marks the task too, with no receipt.
         if receipt.is_object() || p.life().map_or(true, |life| life.unknown) {
