@@ -157,8 +157,8 @@ fn is_id(id: &str) -> bool {
         && (id.chars()).all(|c| c.is_ascii_alphanumeric() || "_.=-".contains(c))
 }
 
-/// `POST /api/ways/{id}`. The rules are asked to write only at the revision that was looked at
-/// here, so a change of the line in between is never lost, and a second try does nothing twice.
+/// `POST /api/ways/{id}`. The revision that was looked at here goes along (`if_revision`), so
+/// unit owner refuses if the line changed in between, and a second try does nothing twice.
 pub async fn change(
     State(app): State<Arc<App>>,
     headers: HeaderMap,

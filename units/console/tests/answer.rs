@@ -458,7 +458,7 @@ async fn a_change_of_a_line_goes_to_unit_owner_as_a_plain_act() {
     assert_eq!(request["kind"], "req.rules.set");
     let asked = &request["body"];
     assert_eq!(asked["key"], "ways.short");
-    // Only at the revision that was looked at, so nobody else's change is lost.
+    // With the revision that was looked at, so unit owner refuses if the line changed since.
     assert_eq!(asked["if_revision"], json!(at));
     // It is said now.
     let mut value = asked["value"].clone();
@@ -528,7 +528,7 @@ async fn a_line_that_changed_meanwhile_or_is_none_is_not_sent() {
             "{said}: {why}"
         );
     }
-    // The first that unit owner gets is a good one. Until it takes such an act it refuses.
+    // The first that unit owner gets is a good one; a refusal from unit owner is shown to the page.
     let refusal = json!({ "state": "refused", "reason": "not taken here yet" });
     let good = line(way("Mine."));
     let (status, why, _) = desk.asks(owner.post(LINE_PATH, &good), Some(refusal)).await;
