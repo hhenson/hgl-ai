@@ -2985,7 +2985,8 @@ impl FlowScanner<'_, '_, '_> {
         (start, end): (usize, usize),
         state: &mut FlowState,
     ) {
-        let Some((const_val, _, var_info)) = self.classify_path_expr(state, start, end, true) else {
+        let Some((const_val, _, var_info)) = self.classify_path_expr(state, start, end, true)
+        else {
             self.scan_expr(start, end, state);
             return;
         };
@@ -3283,7 +3284,12 @@ impl FlowScanner<'_, '_, '_> {
                 self.scan_expr(open + 1, close, state);
                 let tmp = "$cmd_tmp";
                 state.push_scope();
-                self.set_singleton(tmp, true, SingleVal::new_command(pos, self.unit_vec()), state);
+                self.set_singleton(
+                    tmp,
+                    true,
+                    SingleVal::new_command(pos, self.unit_vec()),
+                    state,
+                );
                 let calls = method_chain(self.env.code, close + 1);
                 let mut ran = false;
                 let mut chain_end = close + 1;
@@ -3314,7 +3320,9 @@ impl FlowScanner<'_, '_, '_> {
                     let target_key = if is_define {
                         (outer_depth, target.to_owned())
                     } else {
-                        state.find_key(target).unwrap_or_else(|| (0, target.to_owned()))
+                        state
+                            .find_key(target)
+                            .unwrap_or_else(|| (0, target.to_owned()))
                     };
                     if let Some(tmp_key) = state.find_key(tmp) {
                         let removed = state.detach_key(&target_key);
