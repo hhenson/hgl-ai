@@ -8,7 +8,7 @@
 //! and nothing is done twice.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt::Write as _,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -94,8 +94,9 @@ pub struct Preparer {
     records: Records,
     /// Why no run could be started, by repository. A run's own trouble is in its document.
     trouble: Mutex<BTreeMap<String, String>>,
-    /// The repositories with an open run that the settings do not name.
-    idle: Mutex<BTreeSet<String>>,
+    /// The repositories with a run that waits for the settings to name them, each with what
+    /// `health` says of it and the command that ends the run.
+    idle: Mutex<BTreeMap<String, (String, String)>>,
 }
 
 impl Preparer {
@@ -149,15 +150,8 @@ impl Preparer {
             )
         }));
         let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        checks.extend(idle.iter().map(|repo| {
-            Check::warn(
-                format!("{IDLE}{repo}"),
-                format!(
-                    "the run of {repo} waits: `serves` of [release.prepare] does not name {repo}. \
-                     Name it there, or the command ends the run"
-                ),
-                format!("hgl-ai release withdraw {repo}"),
-            )
+        checks.extend(idle.iter().map(|(repo, (what, ends))| {
+            Check::warn(format!("{IDLE}{repo}"), what.clone(), ends.clone())
         }));
         checks
     }
@@ -440,20 +434,17 @@ impl Preparer {
     pub async fn advance(&self, r: &Entry) -> Option<Time> {
         let _busy = self.busy.lock().await;
         let figures = self.figures();
-        let serves = figures.serves(&r.repo);
-        let waits =
-            !serves && matches!(self.run(&r.repo).await, Ok(Some(run)) if !run.state.over());
-        {
-            let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-            match waits {
-                true => idle.insert(r.repo.clone()),
-                false => idle.remove(&r.repo),
+        let again = || Some(self.now() + figures.retry_every);
+        if !figures.serves(&r.repo) {
+            return match self.idles(&r.repo).await {
+                Ok(()) => None,
+                Err(e) => {
+                    tracing::warn!(repo = %r.repo, why = %line(&format!("{e:#}")), "not looked at");
+                    again()
+                }
             };
         }
-        if !serves {
-            return None;
-        }
-        let again = || Some(self.now() + figures.retry_every);
+        self.set_idle(&r.repo, None);
         let began = self.now();
         let went = match self.go_on(r, &figures).await {
             Ok(next) => match self.say(&r.repo, &figures).await {
@@ -478,6 +469,54 @@ impl Preparer {
                 again()
             }
         }
+    }
+
+    fn set_idle(&self, repo: &str, what: Option<(String, String)>) {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        match what {
+            Some(what) => idle.insert(repo.to_owned(), what),
+            None => idle.remove(repo),
+        };
+    }
+
+    /// Look at the run of a repository that the settings do not name, and take it no further.
+    /// `health` says that it waits. The operator is told of one that cannot be read, as of any
+    /// other: naming the repository would not mend it.
+    async fn idles(&self, repo: &str) -> Result<()> {
+        let hub = self.hub.as_ref();
+        let Some(doc) = run::of(hub, repo).await? else {
+            self.set_idle(repo, None);
+            return Ok(());
+        };
+        let unnamed = format!("`serves` of [release.prepare] does not name {repo}");
+        let ends = run::way_past(repo, &doc.value);
+        match &doc.run {
+            Err(e) => {
+                let why = line(&format!("{e:#}"));
+                let what = format!(
+                    "the run of {repo} cannot be read: {why}. {unnamed} either. The command ends \
+                     the run"
+                );
+                self.set_idle(repo, Some((what, ends)));
+                self.tell_unread(repo, &doc.value, e).await?;
+            }
+            Ok(run) => {
+                let what = format!(
+                    "the run of {repo} waits: {unnamed}. Name it there, or the command ends the run"
+                );
+                let open = !run.state.over();
+                self.set_idle(repo, open.then_some((what, ends)));
+                let of = Of {
+                    repo,
+                    run: Some(stops::Run {
+                        id: &run.id,
+                        version: run.version.as_deref(),
+                    }),
+                };
+                stops::is_read(hub, &of).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn go_on(&self, r: &Entry, figures: &Figures) -> Result<Option<Time>> {
@@ -633,8 +672,8 @@ impl Preparer {
         };
         let stall = status::unread_run(repo, value, why);
         let stop = Stop {
-            cause: "unread".into(),
-            of: Some("run".into()),
+            cause: stops::UNREAD.into(),
+            of: Some(stops::RUN.into()),
             step: Some(stall.step),
             reason: line(&stall.reason),
             command: stall.command,

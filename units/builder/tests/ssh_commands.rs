@@ -25,6 +25,9 @@ use std::{
 #[path = "support/examples.rs"]
 #[allow(dead_code)]
 mod examples;
+#[path = "support/program.rs"]
+mod program;
+use program::executable;
 
 const ID: &str = "20261222-120000-4c2a25";
 const KEY: &str = "host-a=demo=31";
@@ -347,17 +350,6 @@ fn new_nonce() -> String {
     uuid.trim().replace('-', "")
 }
 
-/// A child writes it: one that another test forks could hold a writer of this process, and
-/// a program that is open for writing does not start (ETXTBSY).
-fn executable(path: &Path, script: &str) {
-    let write = r#"printf %s "$1" > "$2" && chmod 755 "$2""#;
-    let made = Command::new("/bin/sh")
-        .args(["-c", write, "sh", script])
-        .arg(path)
-        .status();
-    assert!(made.unwrap().success());
-}
-
 fn runs(nonce: &str) -> bool {
     !nonce_carriers(nonce).is_empty()
 }
@@ -476,6 +468,31 @@ fn a_step_whose_session_is_lost_on_a_healthy_connection_stays_tracked() {
     let ssh = remote.ssh(1);
     let (nonce, run) = remote.step(&ssh, |_, pid, _| kill_waiting_helper(pid));
     assert!(run.unreachable && runs(&nonce), "{run:?}");
+    ssh.settle(None).unwrap();
+    assert!(!runs(&nonce));
+}
+
+/// hgl-ai#5004: the session is lost, and the question whether the remote answers hangs.
+#[test]
+fn a_stop_ends_the_question_whether_a_steps_connection_is_lost() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let (nonce, run) = remote.step(&ssh, |_, pid, cancel| {
+        // Open before the question can start, so its word is not missed.
+        let events = fs::File::open(remote.root.join("started")).unwrap();
+        remote.set("answer-hangs", "");
+        kill_waiting_helper(pid);
+        let mut line = String::new();
+        BufReader::new(events).read_line(&mut line).unwrap();
+        assert!(line.starts_with("answer-hangs "), "{line}");
+        cancel.cancel();
+    });
+    assert!(run.stopped && !run.unreachable, "{run:?}");
+    assert!(run.error.is_none() && run.limit.is_none(), "{run:?}");
+    assert_eq!(run.exit, Some(143));
+    assert!(runs(&nonce));
+    // It stayed tracked, and the connection was not marked down: that would refuse this.
+    remote.unset("answer-hangs");
     ssh.settle(None).unwrap();
     assert!(!runs(&nonce));
 }

@@ -714,7 +714,14 @@ async fn a_round_end_that_runs_alone_only_delays_the_one_repeat() {
         }
         let steps = decisions(&p, "assign");
         assert_eq!(steps.len(), 1, "{ran_out}");
-        assert_eq!(steps[0].body["trigger"], end.place.seq, "{ran_out}");
+        // A bind to another account names the event that made it.
+        let (rule, by) = if ran_out {
+            ("allowance-spent", &alone)
+        } else {
+            ("failed-turn-again", &end)
+        };
+        assert_eq!(steps[0].body["rule"], rule);
+        assert_eq!(steps[0].body["trigger"], by.place.seq, "{ran_out}");
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }

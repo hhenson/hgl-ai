@@ -65,9 +65,14 @@ fn bridge<'a>(m: &'a Message, kind: &str, v: u32) -> Option<&'a str> {
     (ok && hub::is_host(host)).then_some(host)
 }
 
+/// The host of a bridge that told of a turn, in either version.
+fn told(m: &Message) -> Option<&str> {
+    [2, 3].iter().find_map(|v| bridge(m, "evt.bridge.turn", *v))
+}
+
 /// A turn of this seat in this phase: the host that ran it.
 fn turn<'a>(m: &'a Message, phase: &str, seat: &Seat) -> Option<&'a str> {
-    let host = bridge(m, "evt.bridge.turn", 2)?;
+    let host = told(m)?;
     let of = serde_json::from_value::<Seat>(m.body["seat"].clone()).ok();
     (m.body["phase"] == phase && m.body["host"] == host && of.as_ref() == Some(seat))
         .then_some(host)
@@ -221,9 +226,7 @@ pub(crate) fn check(
     );
     let wrote = |m: &&Message| {
         let of = serde_json::from_value::<Seat>(m.body["seat"].clone()).ok();
-        bridge(m, "evt.bridge.turn", 2).is_some()
-            && m.body["can_write"] == true
-            && of.as_ref() == Some(&word.seat)
+        told(m).is_some() && m.body["can_write"] == true && of.as_ref() == Some(&word.seat)
     };
     ensure!(
         !originals.iter().any(wrote),
@@ -483,6 +486,41 @@ mod tests {
         };
         assert_eq!(read, expected);
         assert!(is_late(&read_events));
+    }
+
+    #[test]
+    fn a_turn_of_v3_is_read_as_one_of_v2() {
+        let head = "a".repeat(40);
+        let as_v = |events: &[Message], v: u32| {
+            let mut events = events.to_vec();
+            for m in &mut events {
+                if m.env.kind == "evt.bridge.turn" {
+                    m.env.v = v;
+                }
+            }
+            events
+        };
+        let events = read(&head);
+        let v3 = as_v(&events, 3);
+        assert_eq!(judged(&v3, 5).unwrap(), judged(&events, 5).unwrap());
+        assert!(is_late(&v3));
+        assert!(judged(&as_v(&events, 4), 5).is_err());
+
+        // A refused end is no clean one, as any other failed end.
+        let why = |kind: &str| {
+            let mut events = v3.clone();
+            events[1].body["phase"] = json!("failed");
+            events[1].body["outcome"] = json!("failed");
+            events[1].body["ending"] = json!({"kind":kind,"why":"flagged"});
+            judged(&events, 5).unwrap_err().to_string()
+        };
+        assert_eq!(why("refused"), why("crashed"));
+
+        // The designer's turn that could write undoes the read.
+        let mut wrote = v3.clone();
+        wrote[5].body["can_write"] = json!(true);
+        let why = judged(&wrote, 5).unwrap_err().to_string();
+        assert!(why.contains("wrote this contract change"), "{why}");
     }
 
     #[test]

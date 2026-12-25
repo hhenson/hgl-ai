@@ -69,6 +69,9 @@ mod restores;
 mod retries;
 #[path = "roll/rights.rs"]
 mod rights;
+#[path = "roll/stopped.rs"]
+#[cfg(feature = "integration")]
+mod stopped;
 #[path = "roll/supervised.rs"]
 #[cfg(feature = "integration")]
 mod supervised;
@@ -1142,6 +1145,24 @@ async fn jetstream_from(set: Option<Value>, story: impl AsyncFnOnce(&Fleet)) {
 /// `host` has the played builder and tester, where their rows give each host its own.
 #[cfg(feature = "integration")]
 async fn jetstream_on(host: &str, set: Option<Value>, story: impl AsyncFnOnce(&Fleet)) {
+    let (_hub, f, mut service) = served(host, set).await;
+    tokio::select! {
+        status=service.wait()=>panic!("deploy stopped {status:?}"),
+        ()=story(&f)=>{}
+    }
+    service.kill().await.unwrap();
+}
+
+/// The hub, its clients and `deploy serve` as a process, which ends with its handle.
+#[cfg(feature = "integration")]
+async fn served(
+    host: &str,
+    set: Option<Value>,
+) -> (
+    hgl_ai_kit::testing::layout::LaidOut,
+    Fleet,
+    tokio::process::Child,
+) {
     use hgl_ai_kit::testing::layout::{LaidOut, Layout};
     let layout = Layout::read(std::path::Path::new("../../contracts")).unwrap();
     let per_host = |id: &str| layout.units.iter().any(|u| u.unit == id && u.per_host);
@@ -1179,17 +1200,13 @@ async fn jetstream_on(host: &str, set: Option<Value>, story: impl AsyncFnOnce(&F
     if let Some(set) = set {
         f.hub("deploy").doc_create(SET, set).await.unwrap();
     }
-    let mut service = tokio::process::Command::new(program())
+    let service = tokio::process::Command::new(program())
         .arg("serve")
         .env("HGL_AI_HOST_FILE", path)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    tokio::select! {
-        status=service.wait()=>panic!("deploy stopped {status:?}"),
-        ()=story(&f)=>{}
-    }
-    service.kill().await.unwrap();
+    (hub, f, service)
 }
 async fn replace(h: &dyn Hub, key: &str) {
     let mut d = h.doc_get(key).await.unwrap().unwrap();
