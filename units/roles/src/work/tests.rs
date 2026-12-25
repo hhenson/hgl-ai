@@ -1006,11 +1006,19 @@ fn the_markers_of_a_conflict_are_those_of_its_whole_set() {
     };
     let quote = format!("> {base}\n< HEAD\n> {base}\n");
     let whole = format!("{quote}{}", conflict(7, ""));
-    let three = "||||||| 0a1b2c3\nbase\n||||||| a cell\n=======\n";
-    let three = conflict(7, "").replace("=======\n", three);
+    // Only the ancestor's own name in the conflict is Git's. A table has cells like it.
+    let cells = "| cafe: menu\n| 0a1b2c3: menu\n";
+    let three = format!("| 0a1b2c3\nbase\n{cells}=\n");
+    let three = conflict(1, "").replace("=\n", &three);
+    let three = format!("{cells}| 0a1b2c3:a.txt\n{three}{cells}| 0a1b2c3:a.txt\n");
     let two = format!("{}{}", conflict(8, ":a.txt"), conflict(10, ""));
-    let mut with_base = ends(7, "").to_vec();
-    with_base.push("||||||| 0a1b2c3".into());
+    let mut with_base = ends(1, "").to_vec();
+    with_base.push("| 0a1b2c3".into());
+    // Ours quotes a whole conflict before the real one goes on.
+    let nested = format!("{}||||||| 0a1b2c3:a.txt\n=======\n", conflict(7, ""));
+    let nested = conflict(7, ":a.txt").replacen("=======\n", &nested, 1);
+    let mut around = [ends(7, ""), ends(7, ":a.txt")].concat();
+    around.push("||||||| 0a1b2c3:a.txt".into());
     for (text, lines) in [
         (String::new(), vec![]),
         (quote, vec![]),
@@ -1018,10 +1026,13 @@ fn the_markers_of_a_conflict_are_those_of_its_whole_set() {
         (conflict(1, ""), ends(1, "").to_vec()),
         (conflict(7, "").replace('\n', "\r\n"), ends(7, "").to_vec()),
         (three, with_base),
+        (nested, around),
+        (conflict(7, ": a.txt"), vec![]),
         (two, [ends(8, ":a.txt"), ends(10, "")].concat()),
     ] {
         let lines = BTreeSet::from_iter(lines);
-        assert_eq!(conflict_markers(&text, &base), lines, "{text}");
+        let found = conflict_markers(&text, &base, "0a1b2c3", |path| path == "a.txt");
+        assert_eq!(found, lines, "{text}");
     }
 }
 

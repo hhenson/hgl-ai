@@ -219,7 +219,8 @@ fn a_turn_that_takes_main_starts_with_the_conflict_and_settles_it() {
 fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
     // The others have no lines in a patch, and Git merges their text all the same. The last
     // ones are moved with their marks, two of them to a name with another size of marks. In
-    // the size of the very last, a quote in another file looks like a mark.
+    // the size of the very last, a quote or a table in another file looks like a mark.
+    let both = |text: &str| format!("| cafe: menu\n{text}\n");
     let hidden = Some("both -diff\nmoved -diff\n");
     let wide = Some("both -diff conflict-marker-size=10\nmoved -diff\n");
     let narrow = Some("both -diff conflict-marker-size=1\nmoved -diff\n");
@@ -232,10 +233,10 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
     ] {
         let f = Fixture::new();
         let main = if let Some(attributes) = attributes {
-            f.shared(&[(".gitattributes", attributes), ("both", "base\n")]);
-            f.commit_files(&[("both", "task\n")]);
+            f.shared(&[(".gitattributes", attributes), ("both", &both("base"))]);
+            f.commit_files(&[("both", &both("task"))]);
             f.at(&["push", "-q", "origin", "q12-fix"]);
-            f.land(&[("both", "main\n")])
+            f.land(&[("both", &both("main"))])
         } else {
             f.conflicting()
         };
@@ -252,7 +253,8 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
 
         f.model(
             "cat own >../../../kept; test ! -e moved || mv moved both; \
-             cp both ../../../seen; echo settled >both; echo '> A note' >note.md",
+             cp both ../../../seen; echo settled >both; echo '> A note' >note.md; \
+             echo '| cafe: menu' >>note.md",
         );
         j["owed"] = json!({"turn":"evt-first","refusal":refusal});
         j["turn_id"] = LATER.into();
@@ -265,11 +267,11 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
         assert!(f.told().contains("- both: both sides changed it"));
         assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
         assert!(f.rev("HEAD^1:moved").is_none());
-        assert_eq!(f.at(&["show", "HEAD^1:both"]), "task\n");
+        assert!(f.at(&["show", "HEAD^1:both"]).ends_with("task\n"));
         assert_eq!(f.rev("HEAD^1^"), Some(before));
         assert_eq!(f.at(&["show", "HEAD:both"]), "settled\n");
         assert_eq!(f.at(&["show", "HEAD:own"]), "fix\n");
-        assert_eq!(f.at(&["show", "HEAD:note.md"]), "> A note\n");
+        assert_eq!(f.at(&["show", "HEAD:note.md"]), "> A note\n| cafe: menu\n");
     }
 }
 

@@ -361,17 +361,19 @@ impl Run {
     /// ended the run, and nothing contradicts it: no model read the prompt. `code` is cap's
     /// own exit.
     fn unread(&self, code: Option<i32>, cap: &Value) -> bool {
-        let Some(code) = code.filter(|code| cap["status"] == *code) else {
-            return false;
-        };
-        if self.launched {
+        let agrees = code.is_some_and(|code| {
+            code != 0
+                && cap["status"] == code
+                && cap["command_status"] == code
+                && cap["stopped"] == false
+                && cap["memory_limit"].is_boolean()
+                && cap["time_limit"].is_boolean()
+        });
+        if !agrees || self.launched {
             return false;
         }
         if cap["started"] == false {
-            return code != 0
-                && !self.adaptor_output
-                && cap["command_status"] == code
-                && cap["stopped"] == false;
+            return !self.adaptor_output;
         }
         let ended = self.result["ended"]["kind"].as_str();
         matches!(ended, Some("cannot-start" | "spawn-failed"))
@@ -749,12 +751,13 @@ mod tests {
     }
     #[test]
     fn a_non_start_beside_usage_or_another_exit_is_no_proof() {
-        for (started, tokens, exit, unread) in [
-            (true, 0, 1, true),
-            (true, 8, 1, false),
-            (true, 0, 2, false),
-            (false, 0, 1, false),
-            (false, 8, 1, false),
+        for (started, tokens, exit, command, unread) in [
+            (true, 0, 1, 1, true),
+            (true, 8, 1, 1, false),
+            (true, 0, 2, 1, false),
+            (true, 0, 1, 2, false),
+            (false, 0, 1, 1, false),
+            (false, 8, 1, 1, false),
         ] {
             let mut run = Run {
                 adaptor_output: true,
@@ -763,12 +766,12 @@ mod tests {
             let line = json!({"line":"result","result_ok":false,"input_tokens":tokens,
                 "ended":{"kind":"spawn-failed","why":"waiting failed"}});
             run.observe(line).unwrap();
-            let cap = json!({"started":started,"status":1,"command_status":1,
+            let cap = json!({"started":started,"status":1,"command_status":command,
                 "memory_limit":false,"time_limit":false,"stopped":false});
             assert_eq!(
                 run.unread(Some(exit), &cap),
                 unread,
-                "{started} {tokens} {exit}"
+                "{started} {tokens} {exit} {command}"
             );
         }
     }

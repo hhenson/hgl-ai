@@ -2322,8 +2322,31 @@ impl Trees {
             args(&["diff", "--name-only", "--diff-filter=U", "-z"]),
             &[],
         )?;
+        let paths: Vec<_> = crate::nul_paths(&out).collect();
+        if paths.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        // Git's name for what the two sides come from.
+        let from = self
+            .git
+            .run(src, args(&["merge-base", "--all", "HEAD", base]))?;
+        let from: Vec<_> = from.lines().collect();
+        let ancestor = match from[..] {
+            [one] => self.git.run(src, args(&["rev-parse", "--short", one]))?,
+            _ => "merged common ancestors".into(),
+        };
+        // A renamed file has its names in the sides, and one in a moved directory in `tree`.
+        let is_path = |path: &str| {
+            let mut trees = [tree, "HEAD", base].into_iter().chain(from.iter().copied());
+            trees.any(|at| {
+                let name = format!("{at}:{path}");
+                let found = args(&["rev-parse", "--verify", "--quiet", &name]);
+                let found = self.git.output(src, found);
+                found.map_or(true, |out| out.code == Some(0))
+            })
+        };
         let mut lines = BTreeSet::new();
-        for path in crate::nul_paths(&out) {
+        for path in paths {
             let file = src.join(os_path(path));
             if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
                 continue;
@@ -2332,7 +2355,8 @@ impl Trees {
             blob.push(os_path(path));
             let show: [std::ffi::OsString; 3] = ["cat-file".into(), "blob".into(), blob];
             let text = self.git.run_bytes_env(src, show, &[])?;
-            lines.extend(conflict_markers(&String::from_utf8_lossy(&text), base));
+            let text = String::from_utf8_lossy(&text);
+            lines.extend(conflict_markers(&text, base, ancestor.trim(), &is_path));
         }
         Ok(lines)
     }
@@ -3455,56 +3479,57 @@ fn is_marker(text: &str, size: usize) -> bool {
     })
 }
 
-/// The lines `<<< HEAD`, `>>> base` and `||| ancestor` of the conflicts in `text` that a merge
-/// of `base` wrote: each has all of `<<< HEAD`, `===` and `>>> base` in one size and in this
-/// order.
-fn conflict_markers(text: &str, base: &str) -> BTreeSet<String> {
+/// The lines `<<< HEAD`, `||| ancestor` and `>>> base` of the conflicts in `text` that a merge
+/// of `base` wrote. A conflict goes from its `<<< HEAD` over `===` to `>>> base`, all in one
+/// size, and what looks like a marker outside of one is the file's own text. Git adds the path
+/// where the sides have the file under different names, and `is_path` knows those names.
+fn conflict_markers(
+    text: &str,
+    base: &str,
+    ancestor: &str,
+    is_path: impl Fn(&str) -> bool,
+) -> BTreeSet<String> {
     let run = |line: &str, c: char| line.chars().take_while(|x| *x == c).count();
-    // Git adds the path where the two sides have the file under different names.
-    let named = |label: &str, name: &str| {
-        let after = label.strip_prefix(name);
-        after.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-    };
-    // Git's names for what the two sides come from, the first an abbreviated commit.
-    let ancestor = |label: &str| {
-        let id = label.split(':').next().unwrap_or_default();
-        (id.len() >= 4 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-            || ["merged common ancestors", "empty tree"]
-                .iter()
-                .any(|name| named(label, name))
-    };
-    let (mut open, mut half, mut sizes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let mut lines = Vec::new();
+    // By size: whether `===` was seen since the first `<<< HEAD`, and the lines that no
+    // `>>> base` has confirmed yet. An end can be quoted too, so none closes for good.
+    let mut open: BTreeMap<usize, (bool, Vec<&str>)> = BTreeMap::new();
+    let mut found = BTreeSet::new();
     for line in text.lines() {
-        let mid = run(line, '=');
-        if mid > 0 && mid == line.len() && open.contains(&mid) {
-            half.insert(mid);
-            continue;
-        }
-        let Some(c) = line.chars().next().filter(|c| "<>|".contains(*c)) else {
+        let Some(c) = line.chars().next().filter(|c| "<|=>".contains(*c)) else {
             continue;
         };
         let size = run(line, c);
-        let Some(label) = line[size..].strip_prefix(' ') else {
+        if c == '=' {
+            if size == line.len()
+                && let Some((half, _)) = open.get_mut(&size)
+            {
+                *half = true;
+            }
             continue;
+        }
+        let name = match c {
+            '<' => "HEAD",
+            '|' => ancestor,
+            _ => base,
         };
-        let wrote = match c {
-            '<' => named(label, "HEAD"),
-            '>' => named(label, base),
-            _ => ancestor(label),
-        };
-        if !wrote {
+        let label = line[size..].strip_prefix(' ');
+        let after = label.and_then(|label| label.strip_prefix(name));
+        let wrote = |rest: &str| rest.is_empty() || rest.strip_prefix(':').is_some_and(&is_path);
+        if !after.is_some_and(wrote) {
             continue;
         }
         if c == '<' {
-            open.insert(size);
-        } else if c == '>' && half.contains(&size) {
-            sizes.insert(size);
+            open.entry(size).or_default();
         }
-        lines.push((size, line));
+        let Some((half, lines)) = open.get_mut(&size) else {
+            continue;
+        };
+        lines.push(line);
+        if c == '>' && *half {
+            found.extend(lines.drain(..).map(str::to_owned));
+        }
     }
-    lines.retain(|(size, _)| sizes.contains(size));
-    lines.into_iter().map(|(_, line)| line.to_owned()).collect()
+    found
 }
 
 /// The pathspecs of everything but `paths`, for the end of a command; nothing where there

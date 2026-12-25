@@ -189,8 +189,8 @@ prompt says why the branch goes on without it (#4879). The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a
 file that `.gitattributes` keeps out of the diff. A marker has the size set for
-its file, or is a line that Git wrote in the merge, in any file. A conflict without markers takes the file as
-it stands, or its deletion.
+its file, or is a line that Git wrote in the merge, in any file. A conflict
+without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown is undone, and so is an untouched one unless the last run
 that was shown it ended well, which the journal records. A model is shown it

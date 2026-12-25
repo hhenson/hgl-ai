@@ -393,10 +393,14 @@ fn a_denied_start_that_something_contradicts_keeps_the_settled_merge() {
     let spent = r#"echo '{"line":"result","result_ok":false,"input_tokens":8,"ended":{"kind":"spawn-failed","why":"waiting failed"}}'"#;
     let mut other: Value = serde_json::from_str(&cap_without_start(1, false)).unwrap();
     other["command_status"] = json!(2);
+    let mut ran = other.clone();
+    ran["started"] = json!(true);
+    let unspent = spent.replace(":8", ":0");
     for (says, cap, ending) in [
         (spent, Some(cap_without_start(1, false)), "crashed"),
         (spent, None, "start-failed"),
         (":", Some(other.to_string()), "crashed"),
+        (unspent.as_str(), Some(ran.to_string()), "crashed"),
     ] {
         let f = Fixture::new();
         let main = f.conflicting();
