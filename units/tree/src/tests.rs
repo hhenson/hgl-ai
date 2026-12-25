@@ -4753,3 +4753,193 @@ fn a_failed_salvage_names_what_it_cannot_delete_or_see() {
         assert_eq!(salvage_names(&e, ".patch").len(), 2, "{at}");
     }
 }
+
+#[test]
+fn health_command_reports_healthy_host_plain_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let host = root.join("host.toml");
+    std::fs::write(
+        &host,
+        format!(
+            "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{}/{{repo}}.git'\n",
+            work.display(),
+            root.display()
+        ),
+    )
+    .unwrap();
+
+    let call = |args: &[&str]| {
+        let host_str = host.to_str().unwrap().to_owned();
+        let mut argv = vec!["--host-file".to_owned(), host_str];
+        argv.extend(args.iter().map(|s| (*s).to_owned()));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = hgl_ai_kit::command::run(
+            &crate::command::Tree,
+            &argv,
+            &mut std::io::empty(),
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+
+    let (code, out, err) = call(&["tree", "health"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 5, "{out}");
+    assert!(lines[1].starts_with("ok   settings:"), "{out}");
+    assert!(lines[2].starts_with("ok   work-root:"), "{out}");
+    assert!(lines[3].starts_with("ok   git:"), "{out}");
+    assert!(lines[4].starts_with("ok   locks:"), "{out}");
+
+    for args in [&["tree", "health", "--json"][..], &["health", "--json"][..]] {
+        let (code, out, err) = call(args);
+        assert_eq!((code, err.as_str()), (0, ""), "{args:?}: {out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["unit"], "tree");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        let checks = v["checks"].as_array().unwrap();
+        let name = |c: &serde_json::Value| c["name"].as_str().unwrap();
+        let names: Vec<_> = checks.iter().map(name).collect();
+        assert_eq!(names, ["settings", "work-root", "git", "locks"]);
+        assert!(checks.iter().all(|c| c["level"] == "ok"), "{v}");
+    }
+}
+
+#[test]
+fn health_command_detects_bad_settings_work_root_git_locks_and_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let host = root.join("host.toml");
+
+    let run = |host_file: &Path, args: &[&str], stdin: &str, path_env: Option<&str>| {
+        let host_str = host_file.to_str().unwrap().to_owned();
+        let mut argv = vec!["--host-file".to_owned(), host_str];
+        argv.extend(args.iter().map(|s| (*s).to_owned()));
+        let mut parsed = hgl_ai_kit::command::parse(&argv, &mut stdin.as_bytes());
+        if let (Ok(ctx), Some(path)) = (&mut parsed, path_env) {
+            ctx.env.insert("PATH".into(), path.into());
+        }
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = hgl_ai_kit::command::run_parsed(
+            &crate::command::Tree,
+            &argv,
+            parsed,
+            &mut std::io::empty(),
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+
+    // Missing host file fails settings.
+    let missing_host = root.join("absent.toml");
+    let (code, out, _) = run(&missing_host, &["tree", "health", "--json"], "", None);
+    assert_eq!(code, hgl_ai_kit::command::EXIT_FAIL);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["checks"][0]["name"], "settings");
+    assert_eq!(v["checks"][0]["level"], "fail");
+
+    // Missing work_root fails work-root without creating it.
+    let missing_work = root.join("no-such-work");
+    std::fs::write(
+        &host,
+        format!(
+            "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{}/{{repo}}.git'\n",
+            missing_work.display(),
+            root.display()
+        ),
+    )
+    .unwrap();
+    let (code, out, _) = run(&host, &["tree", "health", "--json"], "", None);
+    assert_eq!(code, hgl_ai_kit::command::EXIT_FAIL);
+    assert!(!missing_work.exists());
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["checks"][1]["name"], "work-root");
+    assert_eq!(v["checks"][1]["level"], "fail");
+
+    // Non-directory work_root fails work-root.
+    let file_work = root.join("work-file");
+    std::fs::write(&file_work, "not a dir").unwrap();
+    std::fs::write(
+        &host,
+        format!(
+            "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{}/{{repo}}.git'\n",
+            file_work.display(),
+            root.display()
+        ),
+    )
+    .unwrap();
+    let (code, out, _) = run(&host, &["tree", "health", "--json"], "", None);
+    assert_eq!(code, hgl_ai_kit::command::EXIT_FAIL);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["checks"][1]["level"], "fail");
+
+    // Healthy work_root with empty PATH fails git check cleanly.
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(
+        &host,
+        format!(
+            "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{}/{{repo}}.git'\n",
+            work.display(),
+            root.display()
+        ),
+    )
+    .unwrap();
+    let empty_bin = root.join("empty-bin");
+    std::fs::create_dir(&empty_bin).unwrap();
+    let (code, out, _) = run(
+        &host,
+        &["tree", "health", "--json"],
+        "",
+        Some(empty_bin.to_str().unwrap()),
+    );
+    assert_eq!(code, hgl_ai_kit::command::EXIT_FAIL);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let git_check = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "git")
+        .unwrap();
+    assert_eq!(git_check["level"], "fail", "{v}");
+
+    // Stale lock warns without removing it.
+    let stale_lock = work.join("clones/demo/refs/heads/main.lock");
+    std::fs::create_dir_all(stale_lock.parent().unwrap()).unwrap();
+    std::fs::write(&stale_lock, "").unwrap();
+    let (code, out, _) = run(&host, &["tree", "health", "--json"], "", None);
+    assert_eq!(code, 0, "{out}");
+    assert!(stale_lock.exists());
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let locks = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "locks")
+        .unwrap();
+    assert_eq!(locks["level"], "warn", "{v}");
+
+    // Extra positional argument and --request are rejected with EXIT_USAGE.
+    let (code, out, err) = run(&host, &["tree", "health", "unexpected"], "", None);
+    assert_eq!(code, hgl_ai_kit::command::EXIT_USAGE);
+    assert!(out.is_empty());
+    assert!(err.contains("usage: tree health [--json]"), "{err}");
+
+    let (code, out, err) = run(&host, &["tree", "health", "--request", "-"], "{}", None);
+    assert_eq!(code, hgl_ai_kit::command::EXIT_USAGE);
+    assert!(out.is_empty());
+    assert!(err.contains("usage: tree health [--json]"), "{err}");
+}
