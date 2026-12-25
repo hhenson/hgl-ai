@@ -261,12 +261,8 @@ pub fn run_shim(map: &Path, real_git: &Path, args: &[OsString]) -> i32 {
     cmd.args(args);
     if let Ok(entries) = read_map(map)
         && let Ok(cwd) = std::env::current_dir()
-        && let Some((git_dir, work_tree)) = select_projected_view(
-            &cwd,
-            args,
-            &entries,
-            std::env::var_os("GIT_DIR").is_some(),
-        )
+        && let Some((git_dir, work_tree)) =
+            select_projected_view(&cwd, args, &entries, std::env::var_os("GIT_DIR").is_some())
     {
         cmd.env("GIT_DIR", git_dir);
         if let Some(tree) = work_tree
