@@ -1,30 +1,35 @@
-//! The debugger's turn for one `note.debug` (hgl-ai#5371, workflow 10). Its run may edit the
+//! The debugger's turns for one `note.debug` (hgl-ai#5371, workflow 10). A run may edit the
 //! task's debug tree, which tree puts at the commit of the build that failed, and nothing
-//! else. It commits and pushes nothing: what it found goes to the seat that asked, as a
-//! `note.report`, and the role adds the `evt.roles.done` that ends the ask. The edits are a
-//! trial. The role takes them out again before it frees the tree, since tree moves or
-//! removes no copy that has some.
+//! else. The round end commits its edits to a probe branch of the ask (hgl-ai#5394), so the
+//! builder and the tester can try them: their answer starts the next turn. What the debugger
+//! found goes to the seat that asked, as a `note.report`, and the role adds the
+//! `evt.roles.done` that ends the ask. Nothing of it reaches the task's tree or its branch.
+//! What no commit has is taken out before the tree is freed, since tree moves or removes no
+//! copy that has edits.
 use crate::{
     Env, Git, Trees, base, check_head,
     close::addressed,
     distil::document,
-    job::{Job, build_id, id, matches},
+    job::{Item, Job, build_id, id, matches},
     launch::{self, Run},
     limits::Limits,
-    note_send::TurnHandler,
+    note_send::{TurnHandler, TurnSend, new_build_id},
     pin, prepared,
     prepared::Bridge,
     prompt, record,
     redact::single_line,
     run_lock::{Idle, RunLock},
     soft_limit::Control,
-    turn::{claim_lock, fail, session, state_dir},
+    test_writer::{Tested, check_steps},
+    turn::{claim_lock, fail, probe, session, state_dir},
     way,
     work::WorkRecord,
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use hgl_ai_kit::command::Done;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -33,6 +38,9 @@ use std::{
 pub const ROLE: &str = "debugger";
 pub const REPORT_ALONE: &str = "a debugger's turn sends one report and nothing else: \
      `hgl-ai note send --kind report --body-file -`. What you could not find goes in it too";
+const ONE_END: &str =
+    "this turn has its answer already: a turn ends with one build or with one report";
+const BUILD_USAGE: &str = "usage: hgl-ai roles run-build [--tests A,B [--times N] [--custom]]";
 
 /// What the turn was asked.
 #[derive(Debug, PartialEq)]
@@ -44,50 +52,93 @@ pub struct Asked {
     pub ask: String,
     /// The seat that asked, by its parts. The report goes to it.
     pub asker: Value,
+    /// The pull request that the ask names.
+    pub pr: Option<u64>,
 }
 
-/// The one ask of the turn, or none where it only settles what a dead turn left.
+/// The one ask of the turn. None: it brings what a build or a test run gave, or it only
+/// settles what a dead turn left.
 /// [`Job::parse`] has checked the seat, its tree and the binding.
 pub fn parse(j: &Job) -> Result<Option<Asked>> {
     ensure!(j.create.is_none(), "a debugger's tree is a copy");
-    let item = match j.notes.as_deref() {
-        None => {
-            ensure!(j.owed.is_some(), "no ask and no owed round end");
-            return Ok(None);
+    let Some(notes) = j.notes.as_deref() else {
+        ensure!(j.owed.is_some(), "no ask and no owed round end");
+        return Ok(None);
+    };
+    let answers = |i: &Item| {
+        let kind = i.note["env"]["kind"].as_str();
+        matches!(kind, Some("note.build" | "note.test"))
+    };
+    if !notes.is_empty() && notes.iter().all(answers) {
+        let asked = j.handoff.as_ref();
+        let asked = asked.map(|h| &h["record"]["role"]["asked"]);
+        for item in notes {
+            ensure!(
+                item.delivery > 0
+                    && item.note["env"]["id"].as_str().is_some_and(id)
+                    && item.note["body"].is_object(),
+                "bad delivery"
+            );
+            // It checks the sender and the task too.
+            crate::replies::check(&j.seat, asked, &item.note, item.matched.as_ref())?;
         }
-        Some([item]) => item,
-        Some(_) => bail!("expected one ask for a debug"),
+        return Ok(None);
+    }
+    let [item] = notes else {
+        bail!("expected one ask for a debug");
     };
-    let (env, body) = (&item.note["env"], &item.note["body"]);
-    let about = &env["about"];
-    ensure!(
-        item.delivery > 0
-            && env["id"].as_str().is_some_and(id)
-            && env["kind"] == "note.debug"
-            && env["v"] == 1
-            && env["sender"] == "coordinator"
-            && addressed(env, &j.seat)
-            && about["repo"] == j.repo()
-            && about["issue"] == j.issue()
-            && about["ask"] == body["ask"],
-        "a debugger takes the coordinator's ask for a debug of its own task alone"
-    );
-    let text = body["text"].as_str().unwrap_or_default();
-    ensure!(!text.trim().is_empty(), "an ask without a text");
-    let (field, work) = match (body.get("build"), body.get("run")) {
-        (Some(build), None) => ("build", build),
-        (None, Some(run)) => ("run", run),
-        _ => bail!("a debug is of one build or of one test run"),
-    };
-    let work = work.as_str().filter(|s| build_id(s));
-    let ask = body["ask"].as_str().filter(|s| id(s));
-    ensure!(asks(&body["asker"], j), "the asker is no seat of this task");
-    Ok(Some(Asked {
-        field,
-        work: work.with_context(|| format!("invalid {field}"))?.into(),
-        ask: ask.context("invalid ask")?.into(),
-        asker: body["asker"].clone(),
-    }))
+    ensure!(item.delivery > 0, "bad delivery");
+    Asked::of(j, &item.note).map(Some)
+}
+
+impl Asked {
+    fn of(j: &Job, note: &Value) -> Result<Self> {
+        let (env, body) = (&note["env"], &note["body"]);
+        let about = &env["about"];
+        ensure!(
+            env["id"].as_str().is_some_and(id)
+                && env["kind"] == "note.debug"
+                && env["v"] == 1
+                && env["sender"] == "coordinator"
+                && addressed(env, &j.seat)
+                && about["repo"] == j.repo()
+                && about["issue"] == j.issue()
+                && about["ask"] == body["ask"],
+            "a debugger takes the coordinator's ask for a debug of its own task alone"
+        );
+        let text = body["text"].as_str().unwrap_or_default();
+        ensure!(!text.trim().is_empty(), "an ask without a text");
+        let (field, work) = match (body.get("build"), body.get("run")) {
+            (Some(build), None) => ("build", build),
+            (None, Some(run)) => ("run", run),
+            _ => bail!("a debug is of one build or of one test run"),
+        };
+        let work = work.as_str().filter(|s| build_id(s));
+        let ask = body["ask"].as_str().filter(|s| id(s));
+        ensure!(asks(&body["asker"], j), "the asker is no seat of this task");
+        Ok(Self {
+            field,
+            work: work.with_context(|| format!("invalid {field}"))?.into(),
+            ask: ask.context("invalid ask")?.into(),
+            asker: body["asker"].clone(),
+            pr: about["pr"].as_u64(),
+        })
+    }
+
+    /// The newest ask among the notes of the worker's earlier turns. A worker that was bound
+    /// to another host has it from there alone.
+    fn earlier(j: &Job) -> Option<&Value> {
+        let mut notes = j.history.iter().flatten().rev();
+        let note = notes.find(|n| n["env"]["kind"] == "note.debug")?;
+        Self::of(j, note).is_ok().then_some(note)
+    }
+
+    /// One branch for each ask: a later ask can be of a commit that does not hold the first
+    /// one's edits, and no push is forced.
+    fn branch(&self, j: &Job) -> String {
+        let digest = format!("{:x}", Sha256::digest(&self.ask));
+        format!("probe/q{}-debug-{}", j.issue(), &digest[..12])
+    }
 }
 
 /// Whether `seat` is a control seat, or a worker or a topic of this task.
@@ -108,14 +159,13 @@ fn asks(seat: &Value, j: &Job) -> bool {
 
 /// The part of `tree copy`'s request that says where the tree is put: at the commit of the
 /// build, or at the merge that a gate's build made of the two that its record names.
-fn placed(j: &Job, build: &str, record: &Value) -> Result<Value> {
+fn placed(j: &Job, pr: Option<u64>, build: &str, record: &Value) -> Result<Value> {
     let asked = &record["asked"]["request"];
     let about = &asked["env"]["about"];
-    // Of this turn's note alone: an earlier one says nothing of the build asked about now.
-    let note = &j.items().first().context("no ask")?.note["env"]["about"];
     let ours = match (&about["issue"], record["purpose"] == "gate") {
         // In a gate's request the body's `issue` is the pull request.
-        (Value::Null, true) => note["pr"].is_u64() && about["pr"] == note["pr"],
+        // `pr` is of this ask alone: another one says nothing of this build.
+        (Value::Null, true) => pr.is_some_and(|pr| about["pr"] == pr),
         (Value::Null, false) => asked["body"]["issue"] == j.issue(),
         (issue, _) => *issue == j.issue(),
     };
@@ -163,8 +213,9 @@ fn tested(j: &Job, run: &str, record: &Value) -> Result<String> {
         .into())
 }
 
-/// Read where the tree goes from the records of the work that was asked about.
-async fn place(bridge: &Bridge, j: &Job, asked: &Asked) -> Result<Value> {
+/// Read where the tree goes, and what was built there, from the records of the work that was
+/// asked about.
+async fn place(bridge: &Bridge, j: &Job, asked: &Asked) -> Result<(Value, Tested)> {
     let mut build = asked.work.clone();
     if asked.field == "run" {
         let run = document(bridge, &format!("doc.tester.run.{}", asked.work)).await?;
@@ -173,20 +224,58 @@ async fn place(bridge: &Bridge, j: &Job, asked: &Asked) -> Result<Value> {
     }
     let record = document(bridge, &format!("doc.builder.build.{build}")).await?;
     ensure!(!record.is_null(), "there is no record of build {build}");
-    placed(j, &build, &record)
+    let at = placed(j, asked.pr, &build, &record)?;
+    Ok((at, Tested::read(j, &build, &record)?))
+}
+
+/// An ask that this host works on, over all its turns.
+#[derive(Clone, Serialize, Deserialize)]
+struct Work {
+    /// The `note.debug`.
+    note: Value,
+    /// Where `tree copy` puts the tree for it, and the build that it is of.
+    at: Value,
+    tested: Tested,
+    /// The probe branch's head that the forge has. None: nothing was pushed for the ask.
+    head: Option<String>,
+    /// The commit that a run started at whose round end is not on the forge.
+    owes: Option<String>,
+    /// The build that was last asked for.
+    run: Option<String>,
+    /// Why the last round end dropped files, where it did.
+    dropped: Option<String>,
+    /// The number of the worker's binding that last worked on it here.
+    binding: u64,
+}
+
+impl Work {
+    fn is(&self, note: &Value) -> bool {
+        self.note["body"] == note["body"]
+    }
+
+    /// The edits so far, else the commit that was built.
+    fn place(&self) -> Value {
+        match &self.head {
+            Some(head) => json!({"from_build":self.at["from_build"],"at":head}),
+            None => self.at.clone(),
+        }
+    }
 }
 
 /// What the role keeps of its use of the tree, so that a later turn can end what a killed
 /// one left.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Use {
     /// The request to `tree copy`, with the tree's user.
     ask: Value,
     /// The checkout, once tree has made it, and where its Git directory was then.
     src: Option<PathBuf>,
     git: Option<PathBuf>,
+    /// The place of the tree, with the journal of its commits.
+    dir: Option<PathBuf>,
     /// Whether the tree can still have edits or the user.
     open: bool,
+    work: Option<Work>,
 }
 
 /// Who has the debug tree, as `tree list` says.
@@ -205,6 +294,8 @@ struct Tree {
     key: String,
     file: PathBuf,
     now: Use,
+    /// The round end that [`Tree::end`] made last.
+    paid: Option<probe::Paid>,
 }
 
 impl Tree {
@@ -216,7 +307,12 @@ impl Tree {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Use::default(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { key, file, now })
+        Ok(Self {
+            key,
+            file,
+            now,
+            paid: None,
+        })
     }
 
     fn keep(&mut self, now: Use) -> Result<()> {
@@ -229,14 +325,26 @@ impl Tree {
         Ok(())
     }
 
+    fn change(&mut self, change: impl FnOnce(&mut Work)) -> Result<()> {
+        let mut now = self.now.clone();
+        if let Some(work) = &mut now.work {
+            change(work);
+        }
+        self.keep(now)
+    }
+
     /// The checkout, where there is one still. The place can be removed meanwhile.
     fn trees(&self) -> Option<Trees> {
         let src = self.now.src.as_ref().filter(|src| src.is_dir())?;
         Some(Trees::new(src.clone(), Git::default()))
     }
 
-    /// The pushed commit that the tree was last asked for, if it was.
+    /// The newest commit of the tree that the forge has.
     fn head(&self) -> Option<&str> {
+        let pushed = self.now.work.as_ref().and_then(|w| w.head.as_deref());
+        if pushed.is_some() {
+            return pushed;
+        }
         let ask = &self.now.ask;
         ask["at"].as_str().or(ask["merge"]["head"].as_str())
     }
@@ -258,9 +366,10 @@ impl Tree {
     }
 
     /// End what a killed turn left, if anything. Its claim can have been released since, and
-    /// another user can have the tree or have worked in it. So nothing is taken out unless
-    /// tree says that the dead turn has the tree, which then keeps every other user off it.
-    async fn recover(&mut self, env: &Env, control: &mut Control<'_>) -> Result<()> {
+    /// another user can have the tree or have worked in it. So nothing is committed or taken
+    /// out unless tree says that the dead turn has the tree, which then keeps every other
+    /// user off it.
+    async fn recover(&mut self, env: &Env, j: &Job, control: &mut Control<'_>) -> Result<()> {
         if !self.now.open {
             return Ok(());
         }
@@ -272,8 +381,11 @@ impl Tree {
         let stop = control.stop.clone();
         let ask = self.now.ask.clone();
         let copy = launch::request(env, "hgl-ai", &["tree", "copy"], &ask, &stop);
-        if let Err(e) = control.step(copy).await {
-            match self.holder(env, control).await? {
+        match control.step(copy).await {
+            // It has no edits, and tree can have put it off the branch of a commit that the
+            // dead turn made and did not note.
+            Ok(_) => self.back(j, control)?,
+            Err(e) => match self.holder(env, control).await? {
                 Holder::Ours => {}
                 Holder::Other | Holder::Gone => return self.close(),
                 // Another command held the place's lock: the next try can tell.
@@ -286,18 +398,92 @@ impl Tree {
                     let place = self.key.trim_end_matches("=debug");
                     bail!(way::with(&why, &way::renew(place)));
                 }
-            }
+            },
         }
-        self.end(env, control).await
+        self.end(env, j, false, control).await
     }
 
-    /// Take the edits out and give the tree back. The user of the record has it.
-    /// No process of a run may be left.
-    async fn end(&mut self, env: &Env, control: &mut Control<'_>) -> Result<()> {
+    /// Go back to the branch of the round end that is owed. Without that branch there is no
+    /// commit of it: tree vouches that the forge has all there is.
+    fn back(&mut self, j: &Job, control: &Control<'_>) -> Result<()> {
+        let Some((branch, dir, start)) = self.owing(j)? else {
+            return Ok(());
+        };
+        if let Err(e) = probe::again(j, &branch, dir, &start, control) {
+            tracing::warn!("nothing is left of an owed round end: {e:#}");
+            self.change(|w| w.owes = None)?;
+        }
+        Ok(())
+    }
+
+    /// The branch, the place and the first commit of a round end that is not on the forge.
+    fn owing(&self, j: &Job) -> Result<Option<(String, PathBuf, String)>> {
+        let Some((work, start)) = self
+            .now
+            .work
+            .as_ref()
+            .and_then(|w| Some((w, w.owes.clone()?)))
+        else {
+            return Ok(None);
+        };
+        let dir = self.now.dir.clone().context("no place of the debug tree")?;
+        Ok(Some((Asked::of(j, &work.note)?.branch(j), dir, start)))
+    }
+
+    /// Commit what the run left and push it to the probe branch.
+    async fn pay(&mut self, j: &Job, build: bool, control: &mut Control<'_>) -> Result<()> {
+        let Some((branch, dir, start)) = self.owing(j)? else {
+            return Ok(());
+        };
+        let src = self.now.src.as_ref().context("no debug tree")?;
+        ensure!(crate::git_dir(src) == self.now.git, OTHER_GIT);
+        let paid = probe::pay(j, &branch, dir, &start, build, control).await?;
+        let Some(paid) = paid else {
+            return self.change(|w| w.owes = None);
+        };
+        let end = &paid.end;
+        let refusal = (end["pushed"] != true).then(|| {
+            let why = end["refusal"].as_str().unwrap_or("no reason is known");
+            let why = format!("the edits are not on the forge: {why}");
+            way::with(&why, &way::renew(&j.key()))
+        });
+        let head = end["head"].as_str().map(str::to_owned);
+        let dropped = paid.dropped.clone();
+        let pushed = refusal.is_none();
+        self.change(|w| {
+            // The files are gone, also where the push has to be tried again: that try finds
+            // none to drop, and keeps the reason of this one.
+            w.dropped = dropped.or(w.dropped.take());
+            if pushed {
+                w.head = head;
+                w.owes = None;
+            }
+        })?;
+        if pushed {
+            paid.leave();
+        }
+        self.paid = Some(paid);
+        match refusal {
+            Some(why) => bail!(why),
+            None => Ok(()),
+        }
+    }
+
+    /// Push the edits, take out what is in no commit and give the tree back. The user of the
+    /// record has it. No process of a run may be left. A tree whose edits are not pushed
+    /// stays with its user. `build`: the branch is needed also where nothing was edited.
+    async fn end(
+        &mut self,
+        env: &Env,
+        j: &Job,
+        build: bool,
+        control: &mut Control<'_>,
+    ) -> Result<()> {
         if !self.now.open {
             return Ok(());
         }
         if let Some(trees) = self.trees() {
+            Box::pin(self.pay(j, build, control)).await?;
             trees.discard(self.now.git.as_deref())?;
         }
         self.free(env, control).await
@@ -319,10 +505,16 @@ impl Tree {
 
     /// The record's user has nothing in the tree any more.
     fn close(&mut self) -> Result<()> {
-        let now = std::mem::take(&mut self.now);
-        self.keep(Use { open: false, ..now })
+        let mut now = self.now.clone();
+        now.open = false;
+        if let Some(work) = &mut now.work {
+            work.owes = None;
+        }
+        self.keep(now)
     }
 }
+
+const OTHER_GIT: &str = "the debug tree points to another Git directory than before its run";
 
 /// The build output of the debug tree at `root`, where it is a directory beside the
 /// checkout: cap grants no link, and nothing to read inside what the run may write.
@@ -338,10 +530,7 @@ impl Trees {
     fn discard(&self, git: Option<&Path>) -> Result<()> {
         let src = &self.checkout;
         let same = crate::git_dir(src).as_deref() == git;
-        ensure!(
-            same,
-            "the debug tree points to another Git directory than before its run"
-        );
+        ensure!(same, OTHER_GIT);
         self.git.run(src, ["reset", "--quiet", "--hard", "HEAD"])?;
         self.git.run(src, ["clean", "--quiet", "-ffdx"])?;
         // Git leaves a submodule's files alone, and in there the run could have set up any
@@ -384,35 +573,49 @@ pub async fn turn(
     let runs = RunLock::new(env, &key)?;
     let idle = runs.settle().await?;
     let mut tree = Tree::read(env, key)?;
-    tree.recover(env, control).await?;
+    let work = tree.now.work.as_ref();
+    let settled = work.is_some_and(|w| w.owes.is_some());
+    tree.recover(env, j, control).await?;
 
-    let draft = record::Draft::new(j);
+    let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
-    // Nothing of a debugger is pushed, so a debt is only what its run left in the tree. That
-    // is gone now, and the forge has the commit that the tree was asked for.
-    let paid = |tree: &Tree, result: &mut Value| {
-        if let (Some(owed), Some(head)) = (&j.owed, tree.head()) {
-            result["owed_end"] = json!({"turn":owed.turn,"head":head,"commits":[],"pushed":true});
+    // Without a commit of the dead turn, the forge has what the tree was asked for.
+    let owed_end = |tree: &Tree, paid: Option<probe::Paid>| {
+        let owed = j.owed.as_ref()?;
+        let committed = paid.as_ref().is_some_and(|p| p.committed);
+        let mut end = match paid {
+            Some(paid) => paid.end,
+            None => nothing(tree.head()?),
+        };
+        if committed {
+            end["committed"] = end["head"].clone();
         }
+        end["turn"] = json!(owed.turn);
+        Some(end)
     };
-    paid(&tree, &mut result);
-    let Some(asked) = &j.debug else {
-        ensure!(
-            result["owed_end"].is_object(),
+    let recovered = tree.paid.take();
+    if let Some(end) = owed_end(&tree, recovered) {
+        result["owed_end"] = end;
+    }
+    if j.notes.is_none() {
+        let end = result.get("owed_end").cloned();
+        let end = end.with_context(|| {
             way::with(
                 "nothing is known of the debug tree whose round end is owed",
-                &way::renew(&j.key())
+                &way::renew(&j.key()),
             )
-        );
+        })?;
+        draft.round_end(&end, end.get("committed").is_some());
+        result["handoff"] = handoff(j, &tree, &end, j.asked());
         result["record"] = draft.finish(j, &result, "", &tree.file, None);
         return Ok(result);
-    };
+    }
 
     let mut run = Run::default();
     let mut start = String::new();
     let mut prepared = false;
     let ran = run_in(
-        (env, j, asked),
+        (env, j, settled),
         &mut tree,
         (&mut start, &mut prepared),
         idle,
@@ -422,21 +625,27 @@ pub async fn turn(
     )
     .await;
     // Without a record of the tree the debt is paid once tree gave a clean one.
-    if result.get("owed_end").is_none() && !start.is_empty() {
-        paid(&tree, &mut result);
+    if result.get("owed_end").is_none()
+        && !start.is_empty()
+        && let Some(end) = owed_end(&tree, None)
+    {
+        result["owed_end"] = end;
     }
     let mut base = None;
+    let mut build = None;
     match ran {
-        Ok((read, messages)) => {
+        Ok((read, messages, wanted)) => {
             base = Some(read);
+            build = wanted;
             result["messages"] = json!(messages);
             if let Some(why) = &run.error {
                 fail(j, &mut result, why, run.ending.take());
             } else if run.quota {
                 result["outcome"] = json!("quota");
                 result["why"] = json!("allowance spent");
-            } else if messages.is_empty() {
-                fail(j, &mut result, "the debugger gave no report", None);
+            } else if messages.is_empty() && build.is_none() {
+                let why = "the debugger gave no report and asked for no build";
+                fail(j, &mut result, why, None);
             }
         }
         Err(e) => {
@@ -453,33 +662,85 @@ pub async fn turn(
     // Only a turn that ended well answers: the ask of another one is still open.
     if result["outcome"] != "clean" {
         result["messages"] = json!([]);
+        build = None;
     }
     if let Some(proof) = run.proof.take() {
         result["run"] = proof;
+    }
+    // The report stands whatever becomes of the tree. The round end is owed then, so the
+    // bridge has a turn try this again: tree does not remove the place until it is done.
+    let ended = match runs.settle().await {
+        Ok(_idle) => tree.end(env, j, build.is_some(), control).await,
+        Err(_) => Err(anyhow::anyhow!("a process of this turn is still running")),
+    };
+    let paid = tree.paid.take();
+    let committed = paid.as_ref().is_some_and(|p| p.committed);
+    let mut end = match paid {
+        Some(paid) => paid.end,
+        None => nothing(tree.head().unwrap_or(&start)),
+    };
+    let mut asked = j.waits();
+    let failed = ended.err().map(|e| format!("{e:#}"));
+    if let Some(why) = &failed {
+        tracing::warn!("the debug tree is not given back: {why}");
+        if result["outcome"] == "clean" {
+            // As any turn that owes its round end. What it has to say goes out all the same.
+            let why = format!("the debug tree is not given back: {why}");
+            fail(j, &mut result, &why, None);
+        }
+        // The builder could not take the tree. The request of a failed turn comes again.
+        build = None;
+        asked = j.asked();
+        end["pushed"] = json!(false);
+        end["refusal"] = json!(single_line(why, 512));
+    }
+    if let Some(work) = tree.now.work.clone() {
+        let messages = result["messages"].as_array_mut();
+        let mut messages = messages.into_iter().flatten();
+        if let Some(report) = messages.find(|m| m["kind"] == "note.report") {
+            work.tell(j, report, failed.as_deref())?;
+        }
+        if let Some(wanted) = build {
+            if let Some(why) = &work.dropped {
+                // The commit is not what the run wanted built. Its next try is told why.
+                let why = format!("no build was asked for: files were refused and dropped: {why}");
+                fail(j, &mut result, &why, None);
+            } else {
+                let id = new_build_id();
+                let message = wanted.message(j, &work, &id, &end["head"]);
+                if let Some(messages) = result["messages"].as_array_mut() {
+                    messages.push(message);
+                }
+                if let Err(e) = tree.change(|w| w.run = Some(id)) {
+                    tracing::warn!("the next turn is not told of its build: {e:#}");
+                }
+            }
+        }
     }
     if run.launched
         && let Some(messages) = result["messages"].as_array_mut()
     {
         messages.push(record::usage(j, &run));
     }
-    // The report stands whatever becomes of the tree. The round end is owed then, so the
-    // bridge has a turn try this again: tree does not remove the place until it is done.
-    let ended = match runs.settle().await {
-        Ok(_idle) => tree.end(env, control).await,
-        Err(_) => Err(anyhow::anyhow!("a process of this turn is still running")),
-    };
-    if let Err(e) = ended {
-        tracing::warn!("the debug tree is not given back: {e:#}");
-        if result["outcome"] == "clean" {
-            // As any turn that owes its round end. What it has to say goes out all the same.
-            let why = format!("the debug tree is not given back: {e:#}");
-            fail(j, &mut result, &why, None);
+    // The bridge takes a round end only of a turn that it gave leave. The record of such a
+    // turn names its own commit alone: the one of an owed round end is in `owed_end`.
+    if prepared {
+        draft.round_end(&end, committed);
+        let mut handoff = handoff(j, &tree, &end, asked);
+        if result["outcome"] == "clean"
+            && let Some(model) = run
+                .capture
+                .as_ref()
+                .and_then(|c| c.model(&j.turn_id))
+                .or_else(|| record::model(&j.turn_id, &run.result))
+        {
+            handoff["model"] = model;
         }
-        // The bridge takes a round end only of a turn that it gave leave.
-        if prepared {
-            result["round_end"] = json!({"head":start,"branch":"probe","commits":[],
-                "pushed":false,"refusal":single_line(&format!("{e:#}"), 512)});
-        }
+        result["handoff"] = handoff;
+        result["round_end"] = end;
+    } else if let Some(end) = result.get("owed_end").cloned() {
+        draft.round_end(&end, end.get("committed").is_some());
+        result["handoff"] = handoff(j, &tree, &end, j.asked());
     }
     if let Some(base) = base {
         base.state(env, j, &mut result, &run);
@@ -489,21 +750,98 @@ pub async fn turn(
     Ok(result)
 }
 
+/// A round end with no commit, where the forge has `head`.
+fn nothing(head: &str) -> Value {
+    json!({"head":head,"commits":[],"branch":"probe","pushed":true})
+}
+
+/// The role's part of the handoff. Another host goes on from its head.
+fn handoff(j: &Job, tree: &Tree, end: &Value, asked: Vec<Value>) -> Value {
+    let mut role =
+        json!({"turn":j.turn_id,"head":end["head"],"commits":end["commits"],"asked":asked});
+    if end["pushed"] != true {
+        role["owed"] = json!(true);
+        if let Some(head) = tree.head() {
+            role["head"] = json!(head);
+        }
+    }
+    json!({ "role": role })
+}
+
+/// Settle which ask the turn is for, and where its edits stand. A worker that was bound
+/// anew, perhaps on another host, has the ask in its earlier notes and the head in its
+/// handoff. `settled`: this turn took up a round end here, which that handoff is before.
+async fn admit(
+    bridge: &Bridge,
+    j: &Job,
+    kept: Option<Work>,
+    settled: bool,
+    control: &mut Control<'_>,
+) -> Result<(Work, Asked)> {
+    let number = j.binding.number;
+    let moved = kept.as_ref().is_none_or(|w| w.binding != number);
+    let before = Asked::earlier(j);
+    let note = match &j.debug {
+        Some(_) => j.items().first().map(|i| &i.note),
+        None if moved => before,
+        None => None,
+    };
+    let body = |note: Option<&Value>| note.map(|n| n["body"].clone());
+    let mut again = j.debug.is_none() || (note.is_some() && body(note) == body(before));
+    let mut work = match (kept, note) {
+        (Some(work), None) => work,
+        // The same ask again goes on from the edits that it has.
+        (Some(work), Some(note)) if work.is(note) => {
+            again = true;
+            work
+        }
+        (_, Some(note)) => {
+            let asked = Asked::of(j, note)?;
+            let (at, tested) = control.step(place(bridge, j, &asked)).await?;
+            Work {
+                note: note.clone(),
+                at,
+                tested,
+                head: None,
+                owes: None,
+                run: None,
+                dropped: None,
+                binding: number,
+            }
+        }
+        (None, None) => bail!("no ask for a debug is open on this host"),
+    };
+    if moved && again && !settled {
+        let head = j.handoff.as_ref();
+        let head = head.and_then(|h| h["record"]["role"]["head"].as_str());
+        // A round end without edits names the commit that was built.
+        let head = head.filter(|h| *h != work.tested.head);
+        work.head = head.map(str::to_owned).or(work.head);
+    }
+    work.binding = number;
+    let asked = Asked::of(j, &work.note)?;
+    Ok((work, asked))
+}
+
 /// Take the tree, run the model in it, and give what the turn has to say: the report and the
-/// done, or nothing. `start` is the commit of the tree, and `prepared` whether the bridge gave
-/// leave to act. An error is of the time before the run, and says that none was started.
+/// done, or the build that it wants, or nothing. `start` is the commit of the tree, and
+/// `prepared` whether the bridge gave leave to act. An error is of the time before the run,
+/// and says that none was started.
 async fn run_in(
-    (env, j, asked): (&Env, &Job, &Asked),
+    (env, j, settled): (&Env, &Job, bool),
     tree: &mut Tree,
     (start, prepared): (&mut String, &mut bool),
     idle: Idle,
     out: &mut dyn Write,
     control: &mut Control<'_>,
     run: &mut Run,
-) -> Result<(base::Base, Vec<Value>)> {
+) -> Result<(base::Base, Vec<Value>, Option<Wanted>)> {
     let bridge = control.bridge.clone();
     let bridge = bridge.context("a debugger's turn needs its bridge, which has the build")?;
-    let at = control.step(place(&bridge, j, asked)).await?;
+    let kept = tree.now.work.clone();
+    let (work, asked) = admit(&bridge, j, kept, settled, control).await?;
+    let asked = &asked;
+    let at = work.place();
     ensure!(control.ended().is_none(), "ended before the run");
 
     let user = json!({"kind":"turn","seat":j.seat,"turn":j.turn_id});
@@ -518,6 +856,7 @@ async fn run_in(
     tree.keep(Use {
         ask: ask.clone(),
         open: true,
+        work: Some(work.clone()),
         ..Use::default()
     })?;
     let stop = control.stop.clone();
@@ -555,6 +894,7 @@ async fn run_in(
     tree.keep(Use {
         git: crate::git_dir(&src),
         src: Some(src.clone()),
+        dir: Some(root.clone()),
         ..now
     })?;
     ensure!(control.ended().is_none(), "ended before the run");
@@ -566,6 +906,14 @@ async fn run_in(
         at["at"].is_null() || at["at"] == start.as_str(),
         "the debug tree is not at the commit of the build"
     );
+    // A handoff can be of an earlier ask, whose edits are of another commit.
+    let holds = trees.holds(&trees.checkout, start, &work.tested.head);
+    if work.head.is_some() && matches!(holds, Ok(false)) {
+        tree.change(|w| w.head = None)?;
+        bail!(
+            "the edits so far do not stand on the commit of the build: the next turn begins there"
+        );
+    }
     let base = base::start(env, j, control).await;
     ensure!(control.ended().is_none(), "ended before the run");
     // The bridge gives a debugger no leave to write: that is for the task's branch.
@@ -590,20 +938,181 @@ async fn run_in(
         scope: None,
         kept: &kept,
         tests: None,
+        debug: Some(asked),
         out: Default::default(),
     };
     let build = output(&root, &trees.checkout);
-    let prompt = prompt::start(&base)
-        + &prompt::debug(j, asked, start, build.as_deref(), &Limits::read(env));
+    let branch = asked.branch(j);
+    let trial = Trial {
+        branch: &branch,
+        edited: work.head.is_some(),
+        run: work.run.as_deref(),
+        dropped: work.dropped.as_deref(),
+    };
+    let limits = Limits::read(env);
+    let prompt =
+        prompt::start(&base) + &prompt::debug(j, asked, start, &trial, build.as_deref(), &limits);
+    probe::begin(j, &branch, root.clone(), start, control)?;
+    // From here a crash leaves edits, and the next turn commits them.
+    tree.change(|w| {
+        w.owes = Some(start.clone());
+        w.dropped = None;
+    })?;
     let launched = launch::launch(env, &handler, &root, prompt, idle, out, control, run);
     if let Err(e) = launched.await {
         run.failed(e);
     }
-    let mut messages = handler.out.into_inner().messages;
+    let events = handler.out.into_inner();
+    let mut messages = events.messages;
     if !messages.is_empty() {
         messages.push(done(j, asked));
     }
-    Ok((base, messages))
+    Ok((base, messages, events.build))
+}
+
+/// What the prompt says of the edits so far.
+#[derive(Default)]
+pub struct Trial<'a> {
+    pub branch: &'a str,
+    /// Whether the tree has edits of earlier turns.
+    pub edited: bool,
+    /// The build that was last asked for.
+    pub run: Option<&'a str>,
+    /// Why the last round end dropped files.
+    pub dropped: Option<&'a str>,
+}
+
+impl Work {
+    /// Add to `report` what the forge has of the edits, and say what it lacks. `failed`: why
+    /// the tree was not given back.
+    fn tell(&self, j: &Job, report: &mut Value, failed: Option<&str>) -> Result<()> {
+        let body = &mut report["body"];
+        if let Some(head) = &self.head {
+            body["branch"] = json!(Asked::of(j, &self.note)?.branch(j));
+            body["head"] = json!(head);
+        }
+        let mut lacks = Vec::new();
+        if let (Some(_), Some(why)) = (&self.owes, failed) {
+            lacks.push(format!("The last edits are not pushed: {why}"));
+        }
+        if let Some(why) = &self.dropped {
+            lacks.push(format!(
+                "Files were refused, and the branch lacks them: {why}"
+            ));
+        }
+        for why in lacks {
+            let text = body["text"].as_str().unwrap_or_default().trim_end();
+            let text = format!("{text}\n\nFrom the role: {}\n", single_line(&why, 512));
+            body["text"] = json!(text);
+        }
+        Ok(())
+    }
+}
+
+/// `hgl-ai roles run-build`, as the run gives it to the role.
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wanted {
+    /// The steps of `tests.toml` to run once it has built.
+    tests: Vec<String>,
+    times: Option<u64>,
+    /// Compile the tests alone, against the build whose test run failed.
+    custom: bool,
+}
+
+pub async fn build_in_turn(env: &Env, args: &[String]) -> Result<Done> {
+    let turn = TurnSend::detect(env, "roles run-build")?;
+    let sent = turn.submit("run_build", &Wanted::parse(args)?).await?;
+    let text = "Build deferred to the round end, after the push. This is no result: it starts a \
+                later turn.";
+    Ok(Done::new(sent, text))
+}
+
+impl Wanted {
+    fn parse(args: &[String]) -> Result<Self> {
+        let mut wanted = Self::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let (name, mut given) = match arg.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            if name == "--custom" {
+                ensure!(given.is_none() && !wanted.custom, BUILD_USAGE);
+                wanted.custom = true;
+                continue;
+            }
+            if given.is_none() {
+                given = args.next().map(String::as_str);
+            }
+            let value = given.context(BUILD_USAGE)?;
+            match name {
+                "--tests" if wanted.tests.is_empty() => {
+                    wanted.tests = value.split(',').map(str::to_owned).collect();
+                }
+                "--times" if wanted.times.is_none() => {
+                    wanted.times = Some(value.parse().context(BUILD_USAGE)?);
+                }
+                _ => bail!(BUILD_USAGE),
+            }
+        }
+        Ok(wanted)
+    }
+
+    fn check(&self, asked: &Asked) -> Result<()> {
+        if self.tests.is_empty() {
+            ensure!(self.times.is_none() && !self.custom, BUILD_USAGE);
+            return Ok(());
+        }
+        check_steps(&self.tests)?;
+        let times = self.times.unwrap_or(1);
+        ensure!((1..=1000).contains(&times), "--times is from 1 to 1000");
+        ensure!(
+            !self.custom || asked.field == "run",
+            "--custom compiles tests against a build that passed, and the build of this ask \
+             failed: leave it out"
+        );
+        Ok(())
+    }
+
+    /// The request for the build `id` at `head`, which the forge has.
+    fn message(&self, j: &Job, work: &Work, id: &str, head: &Value) -> Value {
+        let purpose = if self.custom { "custom" } else { "iterate" };
+        let tested = &work.tested;
+        let mut body = json!({"id":id,"repo":j.repo(),"issue":j.issue(),"head":head,
+            "purpose":purpose,"unit":tested.unit,"tree":j.tree_key()});
+        if self.custom {
+            body["for"] = work.at["from_build"].clone();
+        }
+        if !self.tests.is_empty() {
+            body["test"] = json!({"steps":self.tests,"times":self.times.unwrap_or(1)});
+        }
+        for (key, value) in [("platform", &tested.platform), ("arch", &tested.arch)] {
+            if let Some(value) = value {
+                body[key] = json!(value);
+            }
+        }
+        json!({"kind":"req.builder.run","about":j.task(),"body":body})
+    }
+}
+
+impl TurnHandler<'_> {
+    pub fn run_build(&self, wanted: Wanted) -> Result<Value, String> {
+        self.defer_build(wanted).map_err(|e| e.to_string())
+    }
+
+    fn defer_build(&self, wanted: Wanted) -> Result<Value> {
+        let asked = self
+            .debug
+            .context("only a debugger's turn builds edits of its own")?;
+        wanted.check(asked)?;
+        let mut out = self.out.borrow_mut();
+        ensure!(out.build.is_none() && out.messages.is_empty(), ONE_END);
+        let mut told = json!(wanted);
+        told["deferred"] = json!(true);
+        out.build = Some(wanted);
+        Ok(told)
+    }
 }
 
 /// The end of the ask, for the coordinator. The report goes to the asker alone.
@@ -631,6 +1140,11 @@ pub fn report(j: &Job, asked: &Asked, text: &str) -> Value {
 mod tests {
     use super::*;
     use crate::job::{contract, example};
+
+    /// [`super::placed`] for the ask of the turn.
+    fn placed(j: &Job, build: &str, record: &Value) -> Result<Value> {
+        super::placed(j, j.debug.as_ref().unwrap().pr, build, record)
+    }
 
     const RUN: &str = "20261218-170500-9c2e41";
     const BUILD: &str = "20261218-164657-83181b";
@@ -856,11 +1370,84 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_to_a_build_is_no_ask() {
+        let mut v = example("debug-first-turn");
+        let ask = v["notes"][0]["note"].take();
+        let mut note = contract("roles/note.test.v1.examples/ok/fail.json");
+        let host = note["body"]["host"].as_str().unwrap().to_owned();
+        note["env"]["sender"] = json!(format!("tester.{host}"));
+        v["notes"][0]["note"] = note;
+        let j = Job::parse(&v).unwrap();
+        assert!(j.debug.is_none() && Asked::earlier(&j).is_none());
+        for (path, value) in [
+            ("/notes/0/delivery", json!(0)),
+            ("/notes/0/note/env/sender", json!("coordinator")),
+            ("/notes/0/note/env/about/issue", json!(13)),
+            ("/notes/0/note/env/kind", json!("note.assign")),
+        ] {
+            refused(&v, path, value);
+        }
+        // An ask comes alone.
+        let mut both = v.clone();
+        let mut item = v["notes"][0].clone();
+        item["note"] = ask.clone();
+        both["notes"].as_array_mut().unwrap().push(item);
+        assert!(Job::parse(&both).is_err());
+        // Another host has the ask from the earlier notes.
+        v["history"] = json!([ask]);
+        let j = Job::parse(&v).unwrap();
+        assert_eq!(Asked::earlier(&j), Some(&ask));
+    }
+
+    #[test]
+    fn a_build_names_its_tests_and_what_it_is_against() {
+        let wanted = |text: &str| {
+            let args: Vec<_> = text.split_whitespace().map(str::to_owned).collect();
+            Wanted::parse(&args)
+        };
+        let run = Job::parse(&example("debug-first-turn")).unwrap();
+        let build = Job::parse(&of_build()).unwrap();
+        let (run, build) = (run.debug.unwrap(), build.debug.unwrap());
+        for good in ["", "--tests a,b-c", "--tests=a --times=1000"] {
+            let wanted = wanted(good).unwrap();
+            assert!(
+                wanted.check(&run).is_ok() && wanted.check(&build).is_ok(),
+                "{good}"
+            );
+        }
+        // Without a build that passed there is nothing to compile a custom test against.
+        let custom = wanted("--custom --tests a").unwrap();
+        assert!(custom.check(&run).is_ok() && custom.check(&build).is_err());
+        for bad in [
+            "a",
+            "--tests",
+            "--tests=",
+            "--tests a,a",
+            "--tests A",
+            "--tests a --tests b",
+            "--times 2",
+            "--tests a --times 0",
+            "--tests a --times 1001",
+            "--tests a --times two",
+            "--custom",
+            "--custom=yes --tests a",
+            "--unit demo",
+        ] {
+            let checked = wanted(bad).and_then(|w| w.check(&run));
+            assert!(checked.is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn the_prompt_has_the_work_the_log_and_the_one_answer() {
         let told = |v: &Value| {
             let j = Job::parse(v).unwrap();
             let asked = j.debug.as_ref().unwrap();
-            prompt::debug(&j, asked, "abc", None, &Limits::default())
+            let trial = Trial {
+                branch: "probe/q12-debug-x",
+                ..Trial::default()
+            };
+            prompt::debug(&j, asked, "abc", &trial, None, &Limits::default())
         };
         let run = told(&example("debug-first-turn"));
         for part in [
@@ -870,7 +1457,10 @@ mod tests {
             "--kind report",
             "evt-0034-7c1e",
             "hgl-ai issues find",
+            "hgl-ai issues show REPO#N",
             "note-0019-7c1e",
+            "hgl-ai roles run-build",
+            "probe/q12-debug-x",
         ] {
             assert!(run.contains(part), "{part}: {run}");
         }

@@ -12,6 +12,11 @@ impl Command for ExampleHost {
     fn version(&self) -> &str {
         Tree.version()
     }
+    fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::way::Check> {
+        let mut ctx = ctx.clone();
+        ctx.host_file = Some(self.0.clone());
+        Tree.checks(&ctx)
+    }
     fn words(&self, id: &str) -> Vec<String> {
         Tree.words(id)
     }
@@ -192,4 +197,60 @@ fn release_tests_run_each_tier_with_its_tools() {
         assert_eq!(found, needs, "{name}");
         assert_eq!(step.get("platforms"), None, "{name}");
     }
+}
+
+#[test]
+fn health_output_matches_health_v1_schema() {
+    let (_data, contracts, _) = unpack_contracts();
+    let roots = [contracts];
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let host = root.path().join("host.toml");
+    let config = format!(
+        "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{{repo}}'\n",
+        work.display()
+    );
+    std::fs::write(&host, config).unwrap();
+
+    for argv in [
+        ["tree", "health", "--json"].map(str::to_owned).to_vec(),
+        ["health", "--json"].map(str::to_owned).to_vec(),
+    ] {
+        let mut out = Vec::new();
+        let _code = hgl_ai_kit::command::run(
+            &ExampleHost(host.clone()),
+            &argv,
+            &mut std::io::empty(),
+            &mut out,
+            &mut std::io::sink(),
+        );
+        let result: Value = serde_json::from_slice(&out).unwrap();
+        let errors = hgl_ai_kit::testing::contract::check(&roots, "health.v1", &result);
+        assert!(errors.is_empty(), "{argv:?}: {errors:?}\n{result}");
+        assert_eq!(result["unit"], "tree");
+        let checks = result["checks"].as_array().unwrap();
+        let by_name = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap();
+        assert_eq!(by_name("settings")["level"], "ok");
+        assert_eq!(by_name("work-root")["level"], "ok");
+        assert_eq!(by_name("locks")["level"], "ok");
+    }
+
+    // Bad settings still produce valid health.v1 JSON with exit 1.
+    std::fs::write(&host, "[tree]\nhost='bad host'\n").unwrap();
+    let mut out = Vec::new();
+    let argv = ["tree", "health", "--json"].map(str::to_owned);
+    let code = hgl_ai_kit::command::run(
+        &ExampleHost(host),
+        &argv,
+        &mut std::io::empty(),
+        &mut out,
+        &mut std::io::sink(),
+    );
+    assert_eq!(code, 1);
+    let result: Value = serde_json::from_slice(&out).unwrap();
+    let errors = hgl_ai_kit::testing::contract::check(&roots, "health.v1", &result);
+    assert!(errors.is_empty(), "{errors:?}\n{result}");
+    assert_eq!(result["checks"][0]["name"], "settings");
+    assert_eq!(result["checks"][0]["level"], "fail");
 }

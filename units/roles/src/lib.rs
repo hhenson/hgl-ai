@@ -4,6 +4,7 @@ use hgl_ai_kit::redact;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+mod act;
 mod ask;
 mod bare;
 mod base;
@@ -15,6 +16,7 @@ mod distil;
 mod endpoint;
 mod escalate;
 mod git;
+pub mod health;
 #[cfg(test)]
 #[path = "../tests/support/inputs.rs"]
 mod inputs;
@@ -253,6 +255,14 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
+    fn checks(&self, ctx: &hgl_ai_kit::command::Ctx) -> Vec<hgl_ai_kit::way::Check> {
+        let env = if ctx.env.is_empty() {
+            &self.env
+        } else {
+            &ctx.env
+        };
+        health::checks(env, ctx.host_file.as_deref())
+    }
     fn words(&self, id: &str) -> Vec<String> {
         match id {
             "cmd.roles.turn.v2" => vec!["roles".into(), "turn".into()],
@@ -260,6 +270,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             "cmd.roles.ask.v1" => vec!["ask".into()],
             "cmd.roles.ask-reply.v1" => vec!["ask".into(), "reply".into()],
             "cmd.roles.ask-withdraw.v1" => vec!["ask".into(), "withdraw".into()],
+            "cmd.roles.act.v1" => vec!["act".into()],
             "cmd.roles.issue.v1" => vec!["issue".into(), "new".into()],
             _ => vec![],
         }
@@ -273,6 +284,9 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         input: &mut dyn std::io::BufRead,
         out: &mut dyn std::io::Write,
     ) -> anyhow::Result<hgl_ai_kit::command::Done> {
+        if let Some(done) = health::try_run(self, ctx) {
+            return done;
+        }
         let env = if ctx.env.is_empty() {
             &self.env
         } else {
@@ -346,6 +360,8 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             rt.block_on(note_send::send_in_turn(env, &args[2..], input))
         } else if args.first().is_some_and(|word| word == "ask") {
             rt.block_on(ask::send_in_turn(env, &args[1..], input))
+        } else if args.first().is_some_and(|word| word == "act") {
+            rt.block_on(act::send_in_turn(env, &args[1..], input))
         } else if args.starts_with(&["issue".into(), "new".into()]) {
             rt.block_on(issue::send_in_turn(env, &args[2..], input))
         } else if args.first().is_some_and(|word| word == "record") {
@@ -358,10 +374,14 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             && args[..at].iter().all(|word| word == "roles")
         {
             rt.block_on(test_writer::send_in_turn(env, &args[at + 1..]))
+        } else if let Some(at) = args.iter().take(2).position(|word| word == "run-build")
+            && args[..at].iter().all(|word| word == "roles")
+        {
+            rt.block_on(debug::build_in_turn(env, &args[at + 1..]))
         } else {
             anyhow::bail!(
-                "expected roles turn, roles merge-again, roles run-tests, note send, ask, issue \
-                 new or record"
+                "expected roles turn, roles health, roles merge-again, roles run-tests, roles \
+                 run-build, note send, ask, act, issue new or record"
             )
         }
     }

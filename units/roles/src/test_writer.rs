@@ -300,7 +300,7 @@ fn parse(args: &[String]) -> Result<Wanted> {
 }
 
 /// The tester runs a list only where it names each step once.
-fn check_steps(steps: &[String]) -> Result<()> {
+pub(crate) fn check_steps(steps: &[String]) -> Result<()> {
     ensure!(!steps.is_empty(), "name at least one step");
     let mut named = BTreeSet::new();
     for step in steps {
