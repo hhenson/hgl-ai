@@ -533,6 +533,56 @@ async fn a_closed_pr_can_verify_a_late_opener_sync_from_the_create_claim_alone()
     );
 }
 
+/// The task was opened again before the sync came, and its claim is of the later life.
+#[tokio::test(start_paused = true)]
+async fn a_late_opener_sync_is_verified_also_after_the_task_was_opened_again() {
+    // The later life's create is put off, so its claim has sent nothing, or its answer
+    // is lost.
+    for put_off in [true, false] {
+        let (bus, state, ingress) = empty_claim(7).await;
+        first_change(&ingress, &state);
+        state.lock().unwrap().timeline[0]["user"]["id"] = json!(7);
+        let pull = state.lock().unwrap().pulls[1].clone();
+        delivery(&ingress, lifecycle(&state, "closed"))
+            .await
+            .unwrap();
+
+        life::reopen(&bus, "host-b").await;
+        let task = state.lock().unwrap().task;
+        life::next_pull(&state, life::LATER);
+        let head = {
+            let mut f = state.lock().unwrap();
+            f.rejected = put_off.then(|| Ok(Reply::new(429, "")));
+            f.delay_commit = true;
+            f.head
+        };
+        let mut msg = life::later(&ingress, "second", life::LATER, "host-b");
+        msg.env.about.as_mut().unwrap().head = Some(head.into());
+        assert!(matches!(apply(&ingress, &msg).await, Handled::Stuck(_)));
+        let claim = life::claim(&ingress).await;
+        assert_eq!(claim["unsent"], put_off);
+        assert_eq!(claim["past"], json!([{"pr":40,"empty_opening":BASE}]));
+        {
+            let mut f = state.lock().unwrap();
+            (f.task, f.head) = (task, head);
+        }
+
+        for service in [ingress, unlisted(&bus, &state)] {
+            let sync = signed(
+                "pull_request",
+                json!({
+                    "repository":{"full_name":REPO}, "action":"synchronized",
+                    "sender":{"id":7}, "pull_request":pull
+                }),
+            );
+            delivery(&service, sync).await.unwrap();
+            let writes = bus.writes();
+            let pushes = writes.iter().filter(|w| w.value["historical_push"] == 82);
+            assert_eq!(pushes.count(), 1, "{put_off}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_an_ordered_closed_interval_can_explain_an_unmatched_update() {
     let (bus, state, ingress) = opened().await;

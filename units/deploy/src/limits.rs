@@ -22,14 +22,16 @@ const MISSING_MOST: Duration = Duration::from_secs(86_400);
 
 /// `[deploy]` of the host file. `T` requires `host`, which is in every host
 /// file: one cut short then does not count as one that asks for the defaults.
-/// The fleet sees the refusal, so it leaves out the path and the line of the
-/// file that a parser quotes.
+/// The fleet sees the refusal, so it leaves out the path, raw text and values
+/// of the file.
 pub(crate) fn load_table<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     load_from(path, "deploy").map_err(|e| match e {
         ConfigError::Read { source, .. } => anyhow::anyhow!("cannot read: {}", source.kind()),
-        ConfigError::Parse { source, .. } | ConfigError::Table { source, .. } => {
-            anyhow::anyhow!("cannot parse: {}", source.message().replace('\n', ", "))
-        }
+        ConfigError::Parse { at, .. } => match at {
+            Some((line, col)) => anyhow::anyhow!("cannot parse at line {line}, column {col}"),
+            None => anyhow::anyhow!("cannot parse"),
+        },
+        ConfigError::Table { fault, .. } => anyhow::anyhow!("cannot parse: {fault}"),
         _ => anyhow::anyhow!("[deploy] is not a table"),
     })
 }
@@ -521,10 +523,10 @@ mod tests {
         assert!(limits.refresh(Some(&path)) && !limits.refresh(Some(&path)));
         assert_eq!((limits.asks, &limits.refused), (3, &None));
         for (text, why) in [
-            ("", "missing field `host`"),
+            ("", "missing key `host`"),
             (
                 "[deploy]\nhost = 'demo'\ncredential = 'secret",
-                "cannot parse",
+                "cannot parse at line 3, column ",
             ),
             ("[deploy]\nhost = 'demo'\nlimits = { asks = 0 }\n", "asks"),
         ] {
@@ -546,5 +548,117 @@ mod tests {
         write("[deploy]\nhost = 'demo'\n");
         assert!(limits.refresh(Some(&path)));
         assert_eq!(limits, InForce::default());
+    }
+
+    #[test]
+    fn a_refusal_never_leaks_values_or_the_file_path() {
+        const SECRET: &str = "SECRETMARK";
+        #[derive(Debug, Deserialize, PartialEq)]
+        enum Mode {
+            Fast,
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Typed {
+            #[serde(rename = "host")]
+            _host: IgnoredAny,
+            #[serde(default)]
+            count: usize,
+            #[serde(default)]
+            mode: Option<Mode>,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.toml");
+        let path_str = path.to_str().unwrap();
+        let write = |text: &str| std::fs::write(&path, text).unwrap();
+        let check = |error: &str, why: &str| {
+            assert!(error.contains(why), "{error}");
+            assert!(!error.contains(SECRET), "leaked secret: {error}");
+            assert!(!error.contains("host.toml"), "leaked filename: {error}");
+            assert!(!error.contains(path_str), "leaked path: {error}");
+            assert!(!error.contains('\n'), "multiline refusal: {error}");
+        };
+
+        write("[deploy]\nhost = 'demo'\ncount = 1\nmode = 'Fast'\n");
+        let ok: Typed = load_table(&path).unwrap();
+        assert_eq!((ok.count, ok.mode), (1, Some(Mode::Fast)));
+
+        // Malformed TOML syntax with a secret sentinel.
+        for (text, why) in [
+            (
+                "[deploy]\nhost = 'demo'\nbroken line SECRETMARK\n",
+                "cannot parse at line 3, column ",
+            ),
+            (
+                "[deploy]\nhost = 'demo'\ncredential = \"SECRETMARK\n",
+                "cannot parse at line 3, column ",
+            ),
+            (
+                "[deploy]\nhost = 'demo'\nkey = 1\nkey = \"SECRETMARK\"\n",
+                "cannot parse at line ",
+            ),
+            (
+                "[deploy]\nhost = 'demo'\nn = 12SECRETMARK\n",
+                "cannot parse at line 3, column ",
+            ),
+        ] {
+            write(text);
+            let err = load_table::<Typed>(&path).unwrap_err().to_string();
+            check(&err, why);
+            let mut limits = InForce::default();
+            assert!(limits.refresh(Some(&path)));
+            check(limits.refused.as_ref().unwrap(), why);
+        }
+
+        // Wrong-type, unknown-variant, unknown-key and non-table [deploy] values
+        // carrying a secret sentinel.
+        for (text, why) in [
+            (
+                "[deploy]\nhost = 'demo'\ncount = \"SECRETMARK\"\n",
+                "cannot parse: a value of the wrong type, in `count`",
+            ),
+            (
+                "[deploy]\nhost = 'demo'\nmode = \"SECRETMARK\"\n",
+                "cannot parse: a value that is not accepted, in `mode`",
+            ),
+            (
+                "[deploy]\nhost = 'demo'\nunknown_key = \"SECRETMARK\"\n",
+                "cannot parse: unknown key `unknown_key`",
+            ),
+            ("deploy = \"SECRETMARK\"\n", "[deploy] is not a table"),
+        ] {
+            write(text);
+            let err = load_table::<Typed>(&path).unwrap_err().to_string();
+            check(&err, why);
+        }
+
+        // Wrong-type [deploy] limits and requests tables.
+        for (text, why) in [
+            (
+                "[deploy]\nhost = 'demo'\nlimits = \"SECRETMARK\"\n",
+                "cannot parse: a value of the wrong type, in `limits`",
+            ),
+            (
+                "[deploy]\nhost = 'demo'\n[deploy.limits]\nasks = \"SECRETMARK\"\n",
+                "wrong type of value for asks",
+            ),
+        ] {
+            write(text);
+            let mut limits = InForce::default();
+            assert!(limits.refresh(Some(&path)));
+            check(limits.refused.as_ref().unwrap(), why);
+        }
+
+        write("[deploy]\nhost = 'demo'\n[deploy.requests]\nclosed = \"SECRETMARK\"\n");
+        let mut plan = Plan::default();
+        plan.take_settings(&path);
+        check(
+            plan.settings_error.as_ref().unwrap(),
+            "cannot parse: a value of the wrong type, in `requests.closed`",
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        let err = load_table::<Typed>(&path).unwrap_err().to_string();
+        check(&err, "cannot read: ");
     }
 }

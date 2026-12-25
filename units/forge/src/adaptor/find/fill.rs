@@ -19,10 +19,6 @@ use std::{
     sync::Arc,
 };
 
-/// The forge's clock can be behind by this.
-const SKEW: Duration = Duration::hours(1);
-/// A list that changes while it is read is begun again so often.
-const TRIES: usize = 3;
 const COMMENTS: &str = "comments of the copy";
 
 /// An item to read again.
@@ -39,7 +35,8 @@ enum Lack {
     Nothing,
     /// The row is newer.
     Row,
-    /// The row differs and is of the same second, so either can be the newer one.
+    /// The row differs and is of the same second, so either can be the newer one. Or the item
+    /// was removed from the copy since the list was asked for.
     Unsure,
 }
 
@@ -276,7 +273,8 @@ impl Texts {
         repo: &ForgejoForge,
         path: &str,
     ) -> Result<BTreeMap<u64, Value>> {
-        'tries: for _ in 0..TRIES {
+        let tries = self.figures.now().0.comment_tries;
+        'tries: for _ in 0..tries {
             let (mut found, mut total) = (BTreeMap::new(), None);
             let mut pages = Vec::new();
             for page in 1.. {
@@ -312,7 +310,11 @@ impl Texts {
     fn lacks(&self, repo: &str, number: u64, row: &Value) -> Result<Lack> {
         let at = time(row, "updated_at")?;
         let held = self.held();
-        let entry = held.get(repo).and_then(|h| h.items.get(&number));
+        let held = held.get(repo);
+        if held.is_some_and(|h| h.removed.contains(&number)) {
+            return Ok(Lack::Unsure);
+        }
+        let entry = held.and_then(|h| h.items.get(&number));
         let Some(e) = entry.filter(|e| at <= e.updated_at) else {
             return Ok(Lack::Row);
         };
@@ -353,6 +355,7 @@ impl Texts {
                         files.remove(number)?;
                         if let Some(held) = self.held().get_mut(name) {
                             held.items.remove(&number);
+                            held.removed.insert(number);
                         }
                         return Ok(());
                     }
@@ -436,6 +439,9 @@ impl Texts {
             let path = format!("{api}/issues?state=all");
             let what = "issues of the copy";
             let renames = self.renames(name);
+            if let Some(held) = self.held().get_mut(name) {
+                held.removed.clear();
+            }
             let (rows, count) = self.page(clock, repo, what, &path, page).await?;
             let fewer = total.replace(count).is_some_and(|t| count < t);
             for row in &rows {
@@ -492,7 +498,8 @@ impl Texts {
         files: &Files,
         since: Time,
     ) -> Result<()> {
-        let since = (since - SKEW).format("%Y-%m-%dT%H:%M:%SZ");
+        let skew = Duration::seconds(self.figures.now().0.skew_s.into());
+        let since = (since - skew).format("%Y-%m-%dT%H:%M:%SZ");
         let path = format!(
             "{}/issues/comments?since={since}",
             repo.repo_api(&repo.repo)?

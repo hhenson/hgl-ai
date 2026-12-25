@@ -1,12 +1,12 @@
-//! What one message reads of the hub (#4854): each prefix once and at most
-//! twice more for each place that it gives, however many tasks wait. No place is
-//! given by what changed since it was read.
+//! What one message reads of the hub (#4854): it looks at each held set once and at
+//! most twice more for each place that it gives, however many tasks wait and whatever
+//! is over (#4861). No place is given by what changed since it was read.
 use super::*;
-use review::routing::altered::{counted, during};
+use review::routing::altered::{counted, during, looks};
 use room::{assigned, end, label, roomy};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What a message reads once for all its tasks, by prefix.
+/// What a message looks at once for all its tasks, by prefix.
 const ONCE: [&str; 5] = [
     "doc.bridge.seat.",
     "doc.state.task.",
@@ -53,8 +53,32 @@ fn reads(calls: &[String]) -> BTreeMap<&str, usize> {
     reads
 }
 
-/// How often each prefix was listed, by a message that gave this many places.
-fn lists(calls: &[String], places: usize) -> [usize; 5] {
+/// The event is handled. Gives each call for it, and how often it looked at each held
+/// set. It gives this many places.
+async fn handled(
+    p: &Player,
+    ctx: &Ctx,
+    d: &Dispatch,
+    m: &Message,
+    places: usize,
+) -> (Vec<String>, [usize; 5]) {
+    let (calls, looks) = spent(p, ctx, d, m).await;
+    within(&calls, looks, places);
+    (calls, looks)
+}
+
+/// The same, however often it looked.
+async fn spent(p: &Player, ctx: &Ctx, d: &Dispatch, m: &Message) -> (Vec<String>, [usize; 5]) {
+    let (counting, calls) = counted(ctx);
+    let (done, looks) = looks(p, ONCE, d.handle(&counting, m)).await;
+    assert_eq!(done, Handled::Done);
+    let calls = std::mem::take(&mut *calls.lock().unwrap());
+    (calls, looks)
+}
+
+/// A message that gives this many places looks no more often, and lists nothing of
+/// what is held.
+fn within(calls: &[String], looks: [usize; 5], places: usize) {
     let reads = reads(calls);
     let most = 1 + 2 * places;
     for (of, n) in &reads {
@@ -62,14 +86,11 @@ fn lists(calls: &[String], places: usize) -> [usize; 5] {
             assert!(*n <= most, "{of}: read {n} times, not {most}");
         }
     }
-    ONCE.map(|prefix| {
-        let n = reads.get(prefix).copied().unwrap_or_default();
-        assert!(
-            (1..=most).contains(&n),
-            "{prefix}: listed {n} times, not {most}"
-        );
-        n
-    })
+    for (prefix, n) in ONCE.into_iter().zip(looks) {
+        assert_eq!(reads.get(prefix), None, "{prefix}");
+        let some = (1..=most).contains(&n);
+        assert!(some, "{prefix}: looked at {n} times, not {most}");
+    }
 }
 
 /// The tasks whose rows were read. The whole list was not.
@@ -136,32 +157,26 @@ async fn costs(waiting: u64) -> [[usize; 5]; 3] {
 
     // Each that waits is tried.
     let changed = room_for(&p, IN_HAND + 2, 200).await;
-    let (counting, calls) = counted(&ctx);
-    assert_eq!(d.handle(&counting, &changed).await, Handled::Done);
+    let (_, two) = handled(&p, &ctx, &d, &changed, 2).await;
     let next = [100 + IN_HAND, 101 + IN_HAND];
     assert_eq!(assigned(&p)[in_hand.len()..], next);
-    let two = lists(&calls.lock().unwrap(), 2);
     written(&p, known).await;
 
     // The end of the first gives its place to the next in the same message. Only
     // the rows of these, of the last one saved before, and of the one that finds
     // no place are read.
-    let (counting, calls) = counted(&ctx);
     let over = end(&m, 201, false);
-    assert_eq!(d.handle(&counting, &over).await, Handled::Done);
+    let (calls, one) = handled(&p, &ctx, &d, &over, 1).await;
     let next = 102 + IN_HAND;
     assert_eq!(assigned(&p).last(), Some(&next));
-    let one = lists(&calls.lock().unwrap(), 1);
     let changed = BTreeSet::from([FIRST, next - 1, next, next + 1]);
-    let read = rows_read(&calls.lock().unwrap());
+    let read = rows_read(&calls);
     assert!(read.is_subset(&changed), "{read:?}");
 
     let given = assigned(&p);
     let changed = room_for(&p, IN_HAND + 2, 202).await;
-    let (counting, calls) = counted(&ctx);
-    assert_eq!(d.handle(&counting, &changed).await, Handled::Done);
+    let (_, none) = handled(&p, &ctx, &d, &changed, 0).await;
     assert_eq!(assigned(&p), given);
-    let none = lists(&calls.lock().unwrap(), 0);
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
     [two, one, none]
@@ -171,6 +186,80 @@ async fn costs(waiting: u64) -> [[usize; 5]; 3] {
 async fn a_message_reads_as_much_by_the_places_it_gives_and_not_by_the_tasks_that_wait() {
     let (few, many) = tokio::join!(costs(20), costs(40));
     assert_eq!(few, many);
+}
+
+/// Pull requests that are closed, and tasks that are done, each with its ended row and
+/// two seats that its bridge has cleared.
+async fn over(p: &Player) {
+    let state = p.connect("state");
+    for n in 0..1000 {
+        let mut pr = example("state/doc.state.pr.v1.examples/ok/with-task.json");
+        pr["number"] = json!(20000 + n);
+        pr["task"]["issue"] = json!(10000 + n);
+        pr["closed"] = json!(true);
+        let key = format!("doc.state.pr.hgl-ai.{}", 20000 + n);
+        state.doc_create(&key, pr).await.unwrap();
+    }
+    let bridge = p.connect("bridge.host-a");
+    let own = p.connect("coordinator");
+    for issue in 10000..10900 {
+        let done = json!({"repo":"hgl-ai","issue":issue,"landed":{"seq":1},
+            "pr":{"number":issue + 10000},"folded":{"place":1,"id":"over"}});
+        let key = format!("doc.state.task.hgl-ai.{issue}");
+        state.doc_create(&key, done).await.unwrap();
+        let row = json!({"task":{"repo":"hgl-ai","issue":issue},
+            "work":{"class":null,"writers":["claude"],"asks":{},"ended":true},
+            "label_id":null,"pending":null,"deferred":null});
+        let row = json!({"revision":1,"row":row});
+        own.doc_create(&format!("{ROWS}hgl-ai.{issue}"), row)
+            .await
+            .unwrap();
+        for role in ["impl", "review"] {
+            let seat = json!({"kind":"worker","role":role,"repo":"hgl-ai","issue":issue});
+            let doc = json!({"seat":seat,"repo":"hgl-ai","issue":issue,"cleared":true,
+                "bindings":[{"number":1,"host":"host-a","account":"claude-a",
+                    "model":"claude-opus-5-5"}]});
+            let key = format!("doc.bridge.seat.worker.{role}.hgl-ai.{issue}");
+            bridge.doc_create(&key, doc).await.unwrap();
+        }
+    }
+}
+
+/// The hub calls and the looks at the held sets for each event after the first: rules
+/// that change while no task waits, a task that gets the last place, one that gets none,
+/// and rules that make no room.
+async fn after_the_first(closed: bool) -> [(usize, [usize; 5]); 4] {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 2).await;
+    if closed {
+        over(&p).await;
+    }
+    let answering = p.answer_requests(&unit).await;
+    let d = dispatch();
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    let known = written(&p, 0).await;
+    let cost = |(calls, looks): (Vec<String>, _)| (calls.len(), looks);
+    let second = room_for(&p, 2, 200).await;
+    let (calls, looks) = spent(&p, &ctx, &d, &second).await;
+    assert_eq!(reads(&calls).get(ROWS), None, "the rows are here already");
+    let second = cost((calls, looks));
+    let last = label(&p, &m, 201, ("hgl-ai", 101)).await;
+    let given = cost(handled(&p, &ctx, &d, &last, 1).await);
+    assert_eq!(assigned(&p), [FIRST, 101]);
+    written(&p, known).await;
+    let next = label(&p, &m, 202, ("hgl-ai", 102)).await;
+    let refused = cost(handled(&p, &ctx, &d, &next, 0).await);
+    let rules = room_for(&p, 2, 203).await;
+    let none = cost(handled(&p, &ctx, &d, &rules, 0).await);
+    assert_eq!(assigned(&p), [FIRST, 101]);
+    assert!(answering.findings().is_empty());
+    [second, given, refused, none]
+}
+
+#[tokio::test]
+async fn an_event_after_the_first_costs_the_same_whatever_is_over() {
+    let (none, many) = tokio::join!(after_the_first(false), after_the_first(true));
+    assert_eq!(none, many);
 }
 
 /// The kept rows are good for one revision of the pool alone.
@@ -404,4 +493,139 @@ async fn a_place_that_another_instance_gave_is_not_given_twice() {
     let outcome = answered(&p, &between, &d, &changed, async {}).await;
     assert_eq!(outcome, Handled::Done);
     assert_eq!(assigned(&p), [FIRST, 88]);
+}
+
+fn by_rule(p: &Player, rule: &str) -> Vec<Message> {
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    sent.filter(|m| m.body["rule"] == rule).collect()
+}
+
+/// The question watcher reads threads and seats through `Kept`, never by
+/// listing or reading every document of either prefix (#5386).
+#[tokio::test]
+async fn the_question_watcher_takes_threads_and_seats_from_kept() {
+    for shared in [true, false] {
+        let (mut p, unit, ctx, m) = setup().await;
+        roomy(&p, 1).await;
+        for n in 0..5 {
+            let id = format!("q-{n:08x}");
+            question::ask(&p, &id, Some("hgl-ai#9999")).await;
+            question::answer(&p, &id, "answered").await;
+        }
+        let bridge = p.connect("bridge.host-a");
+        for issue in 9000..9005 {
+            let seat = json!({"kind":"worker","role":"impl","repo":"hgl-ai","issue":issue});
+            let doc = json!({"seat":seat,"repo":"hgl-ai","issue":issue,"cleared":true,
+                "bindings":[{"number":1,"host":"host-a","account":"claude-a",
+                    "model":"claude-opus-5-5"}]});
+            let key = format!("doc.bridge.seat.worker.impl.hgl-ai.{issue}");
+            bridge.doc_create(&key, doc).await.unwrap();
+        }
+        let answering = p.answer_requests(&unit).await;
+        let d = dispatch();
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        written(&p, 0).await;
+
+        let (counting, calls) = counted(&ctx);
+        let kept = if shared {
+            d.kept.clone()
+        } else {
+            Default::default()
+        };
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            counting.hub.clone(),
+            Default::default(),
+            kept,
+        ));
+        question::ask(&p, "q-0123abcd", Some("hgl-ai#2385")).await;
+        p.hub
+            .until(|_| !by_rule(&p, "owner-question-asked").is_empty())
+            .await;
+        let asked = by_rule(&p, "owner-question-asked").remove(0);
+        assert_eq!(d.handle(&ctx, &asked).await, Handled::Done);
+        question::answer(&p, "q-0123abcd", "answered").await;
+        p.hub
+            .until(|_| !by_rule(&p, "owner-question-over").is_empty())
+            .await;
+        watch.abort();
+        let _ = watch.await;
+
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        let holds = |prefix: &str| {
+            let hold = format!("doc_hold {prefix}");
+            calls.iter().filter(|c| **c == hold).count()
+        };
+        let want_holds = usize::from(!shared);
+        for prefix in ["doc.owner.thread.", "doc.bridge.seat."] {
+            assert_eq!(holds(prefix), want_holds, "{shared} {prefix}: {calls:?}");
+            for call in &calls {
+                assert!(
+                    !call.starts_with(&format!("doc_keys {prefix}"))
+                        && !call.starts_with(&format!("doc_get {prefix}")),
+                    "{shared} {call}"
+                );
+            }
+        }
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// The allowance watcher reads usage documents through `Kept`, never by listing
+/// or reading `doc.usage.account.` directly (#5386).
+#[tokio::test]
+async fn the_allowance_watcher_takes_usage_from_kept() {
+    for shared in [true, false] {
+        let (mut p, unit, ctx, m) = setup().await;
+        roomy(&p, 1).await;
+        let usage = p.connect("usage");
+        for key in usage.doc_keys("doc.usage.account.").await.unwrap() {
+            revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
+        }
+        let answering = p.answer_requests(&unit).await;
+        let d = dispatch();
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        assert!(assigned(&p).is_empty());
+
+        let (counting, calls) = counted(&ctx);
+        let kept = if shared {
+            d.kept.clone()
+        } else {
+            Default::default()
+        };
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            counting.hub.clone(),
+            Default::default(),
+            kept,
+        ));
+        for key in usage.doc_keys("doc.usage.account.").await.unwrap() {
+            revise(&p, "usage", &key, |r| {
+                r.as_object_mut().unwrap().remove("limit_reached");
+            })
+            .await;
+        }
+        p.hub
+            .until(|_| !by_rule(&p, "allowance-reset").is_empty())
+            .await;
+        watch.abort();
+        let _ = watch.await;
+
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        let prefix = "doc.usage.account.";
+        let hold = format!("doc_hold {prefix}");
+        let holds = calls.iter().filter(|c| **c == hold).count();
+        assert_eq!(holds, usize::from(!shared), "{shared}: {calls:?}");
+        for call in &calls {
+            assert!(
+                !call.starts_with(&format!("doc_keys {prefix}"))
+                    && !call.starts_with(&format!("doc_get {prefix}")),
+                "{shared} {call}"
+            );
+        }
+        let wake = by_rule(&p, "allowance-reset").remove(0);
+        assert_eq!(d.handle(&ctx, &wake).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST]);
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
 }

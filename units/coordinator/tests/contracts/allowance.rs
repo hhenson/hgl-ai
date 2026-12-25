@@ -67,6 +67,7 @@ async fn reset(p: &Player, ctx: &Ctx, change: impl Future<Output = ()>) -> Messa
     let watch = tokio::spawn(hgl_ai_coordinator::watch(
         ctx.hub.clone(),
         Default::default(),
+        Default::default(),
     ));
     change.await;
     p.hub.until(|_| !resets(p).is_empty()).await;

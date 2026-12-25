@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ask;
+use crate::links;
 use crate::model::{
     Act, Answer, Choice, Decision, DecisionRef, Fate, Link, Message, OPERATOR, OWNER, Priority,
     QOption, Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title,
@@ -55,6 +56,23 @@ impl Ask {
             return Err(format!("suggested option {s:?} is not one of the options"));
         }
         Ok(())
+    }
+
+    /// Refuse a bare `#n` in the texts of a seat's question, and as its issue. That of a release is not checked: it
+    /// quotes the titles of what landed.
+    pub fn check_references(&self) -> Result<(), String> {
+        let own = [
+            &self.title,
+            &self.context,
+            &self.question,
+            &self.reason,
+            &self.example,
+        ];
+        let options = self.options.iter().flat_map(|o| [&o.line, &o.consequence]);
+        own.into_iter()
+            .chain(&self.issue)
+            .chain(options)
+            .try_for_each(|s| links::check(s))
     }
 }
 
@@ -146,6 +164,9 @@ pub enum Body {
     Act {
         act: Act,
         request: Value,
+        /// When the passkey was touched anew for this button.
+        #[serde(default)]
+        touched_at: Option<String>,
     },
     /// A decision of the owner in one line.
     Decide {
@@ -488,7 +509,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                     ..opened(ThreadKind::Conversation, seat, title, issue)
                 })
             }
-            (Body::Act { act, request }, _) => {
+            (Body::Act { act, request, .. }, _) => {
                 let said = ask::sentence(*act, request);
                 let title: String = said.chars().take(TITLE_MAX).collect();
                 Ok(opened(ThreadKind::Conversation, seat, &title, &None))

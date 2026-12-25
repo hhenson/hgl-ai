@@ -1,8 +1,9 @@
 //! The `test-sleeps` rule of `change` (hgl-ai#3250): the test code of a unit and of the
-//! kit, in every tier, gains no sleep, polling loop or time-out (hgl-ai#1941). From v2:
-//! `crates/ci/src/test_sleeps.rs`, whose counting is moved unchanged. v2 keeps a baseline
-//! file; here the base of the change is the baseline, so nothing is written down and a
-//! count that falls needs no edit.
+//! kit, in every tier, gains no sleep, polling loop, time-out or interval timer
+//! (hgl-ai#1941). The counting is v2's (`crates/ci/src/test_sleeps.rs`), with interval
+//! timers and `SystemTime` loops added (hgl-ai#5350). v2 keeps a baseline file; here the
+//! base of the change is the baseline, so nothing is written down and a count that falls
+//! needs no edit.
 //!
 //! The counts are of one target, a unit or the kit, so a test may move between its files.
 //! A hang guard around an event wait is a time-out that stays: a comment
@@ -22,22 +23,22 @@ use crate::{
 };
 
 const RULE: &str = "test-sleeps";
-const KINDS: [&str; 3] = ["sleep", "poll", "timeout"];
+const KINDS: [&str; 4] = ["sleep", "poll", "timeout", "timer"];
 
-/// `code` with calls through a renamed import of the file spelt by the original name.
+/// `code` with calls and paths through a renamed import of the file spelt by the original name.
 fn unaliased(full: &str, code: String) -> Result<String> {
     let (_, full) = strip_comments(full);
     let mut code = code;
     for import in re!(r"\buse\b[^;]*;").find_iter(&full) {
         for renamed in re!(
-            r"\b(sleep|sleep_until|timeout|timeout_at|yield_now|spin_loop|park_timeout)\s+as\s+([A-Za-z_]\w*)"
+            r"\b(sleep|sleep_until|timeout|timeout_at|yield_now|spin_loop|park_timeout|interval|interval_at|SystemTime)\s+as\s+([A-Za-z_]\w*)"
         )
         .captures_iter(import.as_str())
         {
             if &renamed[2] == "_" {
                 continue;
             }
-            let call = Regex::new(&format!(r"(^|[^.\w]){}(\s*\()", &renamed[2]))?;
+            let call = Regex::new(&format!(r"(^|[^.\w]){}(\s*(?:\(|::))", &renamed[2]))?;
             code = call
                 .replace_all(&code, |m: &Captures<'_>| {
                     format!("{}{}{}", &m[1], &renamed[1], &m[2])
@@ -81,7 +82,7 @@ fn block_body(code: &str, start: usize) -> Option<Span> {
 /// A condition that reads a clock or a state which changes on its own.
 fn probes_state(condition: &str) -> bool {
     re!(
-        r"\bInstant\s*::\s*now\b|\.\s*(?:elapsed|exists|try_exists|is_file|is_dir|try_wait|is_finished|load|try_lock)\s*\(|\bTcpStream\s*::\s*connect\b|\bfs\s*::\s*(?:read|read_to_string|read_dir|metadata)\s*\("
+        r"\b(?:Instant|SystemTime)\s*::\s*now\b|\.\s*(?:elapsed|exists|try_exists|is_file|is_dir|try_wait|is_finished|load|try_lock)\s*\(|\bTcpStream\s*::\s*connect\b|\bfs\s*::\s*(?:read|read_to_string|read_dir|metadata)\s*\("
     )
     .is_match(condition)
 }
@@ -161,7 +162,9 @@ fn event_gated(header: &str, block: &str) -> Result<bool> {
 /// Whether the loop, its keyword and header given, re-checks a state until it holds.
 fn rechecks(code: &str, keyword: &str, header: &str, body: Span) -> Result<bool> {
     let block = &code[body.0..=body.1];
-    if keyword == "while" && re!(r"\bInstant\s*::\s*now\b|\.\s*elapsed\s*\(").is_match(header) {
+    if keyword == "while"
+        && re!(r"\b(?:Instant|SystemTime)\s*::\s*now\b|\.\s*elapsed\s*\(").is_match(header)
+    {
         return Ok(true);
     }
     // Such a loop re-checks only when the event arrives.
@@ -312,7 +315,7 @@ fn excepted(raw: &str) -> BTreeSet<usize> {
 }
 
 /// The lines of each file's sites, by kind, in the order of `KINDS`.
-type Sites = BTreeMap<String, [Vec<usize>; 3]>;
+type Sites = BTreeMap<String, [Vec<usize>; KINDS.len()]>;
 
 fn sites(files: &BTreeMap<String, String>) -> Result<Sites> {
     let mut found = Sites::new();
@@ -345,7 +348,18 @@ fn sites(files: &BTreeMap<String, String>) -> Result<Sites> {
                 .collect(),
         );
         timeout.extend(lines(clock_checks(&code).into_iter().collect()));
-        let mut at = [sleep, lines(polling_loops(&code)?), timeout];
+        // A method or a type's own `interval` is a setting, not a timer.
+        let timer = lines(
+            re!(r"\binterval(?:_at)?\s*\(")
+                .find_iter(&code)
+                .map(|m| m.start())
+                .filter(|&at| {
+                    !defines(&code, at)
+                        && !re!(r"(?:\.|\b[A-Z]\w*\s*::)$").is_match(code[..at].trim_end())
+                })
+                .collect(),
+        );
+        let mut at = [sleep, lines(polling_loops(&code)?), timeout, timer];
         let excepted = excepted(raw);
         for lines in &mut at {
             lines.retain(|line| !excepted.contains(line));
@@ -724,6 +738,82 @@ async fn f() {
 "#;
         let found = sites(&tree(&[("units/demo/tests/all.rs", text)])).unwrap();
         assert_eq!(found["units/demo/tests/all.rs"][2], [6, 12, 14]);
+    }
+
+    #[test]
+    fn interval_timers_count_direct_or_renamed() {
+        let direct = r#"
+use tokio::time::{interval, interval_at};
+async fn path() { let mut t = tokio::time::interval(period); t.tick().await; }
+async fn bare() { interval(period).tick().await; interval_at(start, period).tick().await; }
+async fn looped() { let mut t = time::interval_at(start, period); loop { t.tick().await; } }
+// interval(period)
+const TEXT: &str = "interval(period)";
+"#;
+        let renamed = r#"
+use tokio::time::{interval as every, interval_at as every_from};
+async fn f() { every(period).tick().await; every_from(start, period).tick().await; }
+fn other(sys: &Fake) { sys.every(period); }
+"#;
+        let settings = r#"
+impl Config { fn interval(&self) -> Duration { self.interval } }
+fn f(config: &Config) { config.interval(); Config::interval(config); builder.interval(period); }
+"#;
+        let production = "async fn run() { loop { interval(period).tick().await; } }\n";
+        assert_eq!(
+            counted(&[
+                ("units/demo/src/lib.rs", production),
+                ("units/demo/tests/direct.rs", direct),
+                ("units/demo/tests/renamed.rs", renamed),
+                ("units/demo/tests/settings.rs", settings),
+            ]),
+            [
+                "poll units/demo/tests/direct.rs 1",
+                "timer units/demo/tests/direct.rs 4",
+                "timer units/demo/tests/renamed.rs 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn system_time_loops_are_polls() {
+        let loops = r#"
+use std::time::SystemTime as Wall;
+fn header() { while SystemTime::now() < end { check(); } }
+fn exit() { loop { if std::time::SystemTime::now() >= end { break; } } }
+fn since() { while SystemTime::now().duration_since(start).unwrap() < limit {} }
+fn renamed() { while Wall::now() < end { check(); } }
+"#;
+        // A time stamp waits for nothing.
+        let stamps = r#"
+fn stamp() { let at = SystemTime::now(); record(at); }
+fn each() { for file in files { touch(file, SystemTime::now()); } }
+"#;
+        assert_eq!(
+            counted(&[
+                ("units/demo/tests/loops.rs", loops),
+                ("units/demo/tests/stamps.rs", stamps),
+            ]),
+            ["poll units/demo/tests/loops.rs 4"]
+        );
+    }
+
+    #[test]
+    fn timers_and_system_time_loops_keep_the_exception_and_the_base() {
+        let at = "units/demo/tests/all.rs";
+        let timer = "async fn t() { interval(period).tick().await; }\n";
+        let wall = "fn w() { while SystemTime::now() < end {} }\n";
+        for (kind, one) in [("timer", timer), ("poll", wall)] {
+            let two = one.repeat(2);
+            assert_eq!(judged(&[(at, one)], &[(at, one)]), []);
+            assert_eq!(judged(&[(at, &two)], &[(at, one)]), []);
+            let found = judged(&[(at, one)], &[(at, &two)]);
+            assert_eq!(found.len(), 1, "{found:?}");
+            let rise = format!("{kind}: 2 in this file, 1 at the base");
+            assert!(found[0].2.starts_with(&rise), "{}", found[0].2);
+            let marked = format!("{one}// test-sleeps: exception: a fixture\n{one}");
+            assert_eq!(judged(&[(at, one)], &[(at, &marked)]), []);
+        }
     }
 
     /// The `test-sleeps` findings of `change` from `base` to `head`, as file, line, message.

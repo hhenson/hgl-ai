@@ -11,6 +11,7 @@ use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, player::Fixtures, sch
 use hgl_ai_notifier::{
     item::Item,
     notify::{Error, Notification},
+    report::Report,
     schema,
     sender::Deliver,
     service,
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 9] = [
+const UNITS: [&str; 15] = [
     "common",
     "coordinator",
     "roles",
@@ -32,18 +33,21 @@ const UNITS: [&str; 9] = [
     "builder",
     "release",
     "rules",
+    "scheduler",
+    "owner",
+    "tester",
+    "state",
+    "bridge",
+    "usage",
     "notifier",
 ];
-
-/// The contracts that those of `UNITS` name (`$ref`).
-const BESIDE: [&str; 1] = ["bridge"];
 
 /// The kit's player reads a directory: the contracts and the unit's manifest in one.
 fn staged() -> OwnedDir {
     let dir = OwnedDir::new("notifier-contracts").unwrap();
     for (name, text) in CONTRACTS.iter() {
         let unit = name.split('/').next().unwrap();
-        if !UNITS.contains(&unit) && !BESIDE.contains(&unit) {
+        if !UNITS.contains(&unit) {
             continue;
         }
         let path = dir.path().join("contracts").join(name);
@@ -140,6 +144,28 @@ fn the_item_examples_are_read_and_written_as_the_contract_has_them() {
     assert!(ok > 0 && bad > 0);
 }
 
+#[test]
+fn the_report_examples_are_read_and_written_as_the_contract_has_them() {
+    let id = "doc.notifier.report.v1";
+    let (mut ok, mut bad) = (0, 0);
+    for (name, text) in CONTRACTS.iter() {
+        let Some(rest) = name.strip_prefix("notifier/doc.notifier.report.v1.examples/") else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text).unwrap();
+        if rest.starts_with("ok/") {
+            assert!(schema::accepts(id, &value), "{name}");
+            let read: Report = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), value, "{name}");
+            ok += 1;
+        } else {
+            assert!(!schema::accepts(id, &value), "{name}");
+            bad += 1;
+        }
+    }
+    assert!(ok > 0 && bad > 0);
+}
+
 /// The rows that the fleet's rules have, and a bad one.
 #[test]
 fn the_urgent_rows_of_the_rules_examples() {
@@ -150,6 +176,28 @@ fn the_urgent_rows_of_the_rules_examples() {
     assert_eq!(rows.len(), 3);
     assert!(rows[0].matches("evt.roles.question", &json!({ "priority": "p1" })));
     assert!(hgl_ai_notifier::item::rows(&example("bad/urgent-row-not-an-object.json")).is_err());
+}
+
+#[test]
+fn the_state_examples_are_accepted_and_bad_ones_refused() {
+    for id in ["doc.state.task.v1", "doc.state.host.v1", "doc.state.day.v1"] {
+        let prefix = format!("state/{id}.examples/");
+        let (mut ok, mut bad) = (0, 0);
+        for (name, text) in CONTRACTS.iter() {
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(text).unwrap();
+            if rest.starts_with("ok/") {
+                assert!(schema::accepts(id, &value), "{name}");
+                ok += 1;
+            } else {
+                assert!(!schema::accepts(id, &value), "{name}");
+                bad += 1;
+            }
+        }
+        assert!(ok > 0 && bad > 0, "{id}");
+    }
 }
 
 #[test]

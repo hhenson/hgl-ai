@@ -180,16 +180,21 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
         .await?;
     assert!(state.doc_get("doc.receiver.begun").await?.is_some());
 
-    // A larger store, which `health` reads from the running hub.
+    // A larger store or another consumer limit, which `health` reads from the running hub.
     for more in [
         |p: &mut Profile| p.file_mib *= 2,
         |p: &mut Profile| p.memory_mib *= 2,
+        |p: &mut Profile| p.stream_consumers *= 2,
+        |p: &mut Profile| p.stream_consumers -= 5000,
     ] {
         more(&mut live.p);
         more(&mut live.manager.profile);
         live.run(Mode::Apply, &layout).await?;
     }
-    live.untouched(4).await?;
+    live.untouched(6).await?;
+    let mut wrong = live.manager.monitored()?;
+    wrong.stream_consumers += 1;
+    assert!(crate::linux::health(&wrong, &live.paths).is_err());
 
     // A host more, and all kinds at once.
     live.p.other_hosts = vec!["two".into()];
@@ -200,11 +205,11 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
     row.senders = vec!["rules".into()];
     layout.requests.push(row);
     live.run(Mode::Apply, &layout).await?;
-    live.untouched(5).await?;
+    live.untouched(7).await?;
     live.connect("bridge.two").await?;
     live.run(Mode::Verify, &layout).await?;
     live.run(Mode::Apply, &layout).await?;
-    live.untouched(5).await?;
+    live.untouched(7).await?;
     Ok(())
 }
 

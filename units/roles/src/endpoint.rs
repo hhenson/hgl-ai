@@ -3,11 +3,12 @@
 //! What a run reads and requests through its relay goes to the bridge at once ([`relay`]).
 use crate::{
     ask::Words,
+    debug,
     merge_again::Again,
     note_send::{Draft, TurnHandler},
     open::Wanted,
     prepared::Bridge,
-    relay,
+    relay, test_writer,
 };
 use futures::FutureExt as _;
 use hgl_ai_kit::command::MAX_REQUEST_BYTES as MAX_NOTE_BYTES;
@@ -24,7 +25,8 @@ pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = MAX_NOTE_BYTES * 7 + 64 * 1024;
 const MAX_REPLY: usize = MAX_NOTE_BYTES * 7 + 128 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
-/// For a command that waits while Git merges, or looks up a link of the deputy on the forge.
+/// For a command that waits while Git merges, or looks up a link of the deputy on the forge,
+/// or for the rules that an act of the deputy would change.
 /// Once it is gone, no merge begins for it and no message is sent.
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 /// For a command that waits for the forge. The role answers first, by `record_answer`: this is
@@ -37,13 +39,16 @@ struct Request {
     #[serde(flatten)]
     asked: Map<String, Value>,
 }
-/// `draft` is `note send`'s, `ask` is `ask`'s, `merge_again` is `roles merge-again`'s and
-/// `record` is `record`'s.
-/// The others are the bridge's.
-const OPERATIONS: [&str; 11] = [
+/// `draft` is `note send`'s, `ask` is `ask`'s, `act` is `act`'s, `merge_again` is
+/// `roles merge-again`'s, `run_tests` is `roles run-tests`'s, `run_build` is
+/// `roles run-build`'s and `record` is `record`'s. The others are the bridge's.
+const OPERATIONS: [&str; 14] = [
     "draft",
     "ask",
+    "act",
     "merge_again",
+    "run_tests",
+    "run_build",
     "record",
     "read",
     "list",
@@ -158,6 +163,10 @@ impl Endpoint {
         timeout(EXCHANGE_TIMEOUT, write.write_all(&reply)).await??;
         if let Some((name, value)) = read {
             handler.job.reads.reply(handler.job, &name, &value, &reply);
+            let (found, searched) = crate::deputy::found(handler.job, &value, &reply);
+            let mut out = handler.out.borrow_mut();
+            out.found.extend(found);
+            out.searched.extend(searched);
         }
         Ok(())
     }
@@ -182,8 +191,15 @@ impl Endpoint {
         let (name, value) = operation(request.asked).ok_or(NO_REQUEST)?;
         let sent = match name.as_str() {
             "draft" => handler.send(given::<Draft>(value)?)?,
-            "ask" => handler.ask(given::<Words>(value)?, gone).await?,
+            "ask" => {
+                let words = given::<Words>(value)?;
+                crate::deputy::look(bridge, handler.job, &handler.out, words.thread()).await?;
+                handler.ask(words, gone).await?
+            }
+            "act" => handler.act(value, bridge, gone).await?,
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
+            "run_tests" => handler.run_tests(given::<test_writer::Wanted>(value)?)?,
+            "run_build" => handler.run_build(given::<debug::Wanted>(value)?)?,
             "record" => handler.record(given::<Wanted>(value)?, gone).await?,
             "read" | "list" | "send" => {
                 let line = relay::pass(bridge, handler.job, &name, &value).await?;
@@ -240,7 +256,7 @@ pub async fn submit(
         }
     };
     let longest = match name {
-        "merge_again" | "ask" => GIT_TIMEOUT,
+        "merge_again" | "ask" | "act" => GIT_TIMEOUT,
         "record" => RECORD_TIMEOUT,
         _ => EXCHANGE_TIMEOUT,
     };

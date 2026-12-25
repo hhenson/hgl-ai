@@ -103,8 +103,8 @@ fn value_of<'a>(rules: &'a Value, key: &str) -> &'a Value {
 }
 
 /// Have `request` count only while its key still has what the card says that it was given.
-/// `Err`: the value that it has now. The revision goes along, so a change between this look
-/// and the write is refused by unit rules, and so is a second tap.
+/// `Err`: the value that it has now. The revision goes along, so unit owner refuses a change
+/// of that key between this look and the write, and a second tap.
 async fn only_as_set(
     hub: &dyn Hub,
     p: &Value,

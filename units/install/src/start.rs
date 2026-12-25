@@ -1,11 +1,11 @@
 //! Start staged services and wait for each one's own health report.
 use crate::{
-    client::{Host, Settings},
+    client::{Host, Limits, Settings},
     hub, release,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{Check, Hub, UtcClock, hub::nats::NatsHub, testing::layout::Layout, way::Level};
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 /// The lander judges by every event from the first one (#2410). It must start
 /// while the hub still holds that one.
@@ -87,10 +87,58 @@ pub fn readers(
     Ok(running)
 }
 
+fn parse_wait(text: &str) -> Result<Duration> {
+    hgl_ai_kit::settings::parse_duration(text).context("invalid wait")
+}
+
+/// Parse `install start [--wait DUR] [WAIT] NAMES...`.
+/// An explicit `--wait DUR` (or `--wait=DUR`) or a leading positional duration overrides
+/// `[limits] start_health_seconds`.
+pub fn parse_args<'a>(args: &[&'a str]) -> Result<(Option<Duration>, Vec<&'a str>)> {
+    let mut wait = None;
+    let mut names = vec![];
+    let mut i = 0;
+    if let Some(&first) = args.first()
+        && first.trim().starts_with(|c: char| c.is_ascii_digit())
+    {
+        wait = Some(parse_wait(first)?);
+        i = 1;
+    }
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--wait" {
+            ensure!(wait.is_none(), "wait given more than once");
+            let dur = args.get(i + 1).context("invalid wait")?;
+            wait = Some(parse_wait(dur)?);
+            i += 2;
+        } else if let Some(dur) = arg.strip_prefix("--wait=") {
+            ensure!(wait.is_none(), "wait given more than once");
+            wait = Some(parse_wait(dur)?);
+            i += 1;
+        } else if arg.starts_with('-') {
+            bail!("unexpected option {arg}, see help install");
+        } else {
+            names.push(arg);
+            i += 1;
+        }
+    }
+    ensure!(
+        wait.is_some() || !names.is_empty(),
+        "expected at least one service name, see help install"
+    );
+    Ok((wait, names))
+}
+
+/// The health-report wait that `install start` uses: an explicit CLI override, or
+/// `[limits] start_health_seconds` of the host file.
+pub fn wait_for(limits: &Limits, given: Option<Duration>) -> Duration {
+    given.unwrap_or_else(|| Duration::from_secs(limits.start_health_seconds.into()))
+}
+
 pub async fn run(
     host: &Host,
     names: &[&str],
-    wait: Duration,
+    wait: Option<Duration>,
     control: impl Fn(&[&str]) -> Result<String>,
 ) -> Result<()> {
     for name in names {
@@ -108,6 +156,7 @@ pub async fn run(
             "{name} is not staged"
         );
     }
+    let wait = wait_for(&settings.limits, wait);
     let layout = hub::contracts()?;
     let (js, client) = operator(host, &settings).await?;
     let services = names
@@ -189,20 +238,24 @@ fn settled(name: &str, checks: &[Check]) -> Result<()> {
     Ok(())
 }
 
-async fn each(
-    js: &async_nats::jetstream::Context,
+async fn each_with<F, Fut>(
+    first_event: F,
     client: &dyn Hub,
     layout: &Layout,
     host: &str,
     services: &[(&str, String)],
     wait: Duration,
     control: impl Fn(&[&str]) -> Result<String>,
-) -> Result<()> {
+) -> Result<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     for (name, service) in services {
         let enabled = control(&["is-enabled", service]).is_ok_and(|s| s == "enabled");
         let runs = enabled && control(&["is-active", service]).is_ok_and(|s| s == "active");
         if *name == "lander" && !enabled {
-            first_event_is_there(js).await?;
+            first_event().await?;
         }
         if !runs {
             control(&["enable", "--now", service])
@@ -218,6 +271,27 @@ async fn each(
         );
     }
     Ok(())
+}
+
+async fn each(
+    js: &async_nats::jetstream::Context,
+    client: &dyn Hub,
+    layout: &Layout,
+    host: &str,
+    services: &[(&str, String)],
+    wait: Duration,
+    control: impl Fn(&[&str]) -> Result<String>,
+) -> Result<()> {
+    each_with(
+        || first_event_is_there(js),
+        client,
+        layout,
+        host,
+        services,
+        wait,
+        control,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -348,6 +422,201 @@ mod tests {
             |_| panic!("nothing is staged"),
         );
         assert_eq!(none.unwrap(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn start_parses_default_flag_and_positional_wait_and_rejects_bad_args() {
+        let sec = Duration::from_secs;
+        assert!(parse_args(&[]).is_err());
+        let got = parse_args(&["builder", "rules"]).unwrap();
+        assert_eq!(got, (None, vec!["builder", "rules"]));
+        let got = parse_args(&["60s", "lander", "forge"]).unwrap();
+        assert_eq!(got, (Some(sec(60)), vec!["lander", "forge"]));
+        let got = parse_args(&["60s"]).unwrap();
+        assert_eq!(got, (Some(sec(60)), vec![]));
+        let got = parse_args(&["--wait", "60s"]).unwrap();
+        assert_eq!(got, (Some(sec(60)), vec![]));
+        let got = parse_args(&["120", "builder"]).unwrap();
+        assert_eq!(got, (Some(sec(120)), vec!["builder"]));
+        let got = parse_args(&["--wait", "15s", "builder", "rules"]).unwrap();
+        assert_eq!(got, (Some(sec(15)), vec!["builder", "rules"]));
+        let got = parse_args(&["--wait=2m", "builder"]).unwrap();
+        assert_eq!(got, (Some(sec(120)), vec!["builder"]));
+        let got = parse_args(&["builder", "--wait", "30s"]).unwrap();
+        assert_eq!(got, (Some(sec(30)), vec!["builder"]));
+        for bad in [
+            &["60x", "builder"][..],
+            &["--wait"][..],
+            &["--wait", "soon", "builder"][..],
+            &["--wait=bad", "builder"][..],
+            &["60s", "--wait", "15s", "builder"][..],
+            &["--wait", "60s", "--wait", "15s", "builder"][..],
+            &["--unknown", "builder"][..],
+        ] {
+            assert!(parse_args(bad).is_err(), "{bad:?}");
+        }
+        let configured = Limits {
+            start_health_seconds: 120,
+            ..Limits::default()
+        };
+        assert_eq!(wait_for(&Limits::default(), None), sec(90));
+        assert_eq!(wait_for(&configured, None), sec(120));
+        assert_eq!(wait_for(&configured, Some(sec(15))), sec(15));
+    }
+
+    #[tokio::test]
+    async fn starting_health_report_is_alive_and_configured_wait_applies() {
+        use futures::StreamExt as _;
+        use hgl_ai_kit::{Clock as _, hub::memory::MemoryHub, way};
+
+        let (hub, clock) = MemoryHub::scripted();
+        hub.unit("builder", "builder", true);
+        hub.unit("rules", "rules", false);
+        hub.unit("operator", "operator", false);
+        hub.only("req.builder.health", &["operator"]);
+        hub.only("req.rules.health", &["operator"]);
+
+        let layout = hub::contracts().unwrap();
+        let operator = hub.connect("operator");
+        let builder = hub.connect("builder.one");
+        let rules = hub.connect("rules");
+        let mut builder_reqs = builder.requests("builder").await.unwrap();
+        let mut rules_reqs = rules.requests("rules").await.unwrap();
+
+        let limits = Limits {
+            start_health_seconds: 120,
+            ..Limits::default()
+        };
+        let (given, names) = parse_args(&["builder", "rules"]).unwrap();
+        let wait = wait_for(&limits, given);
+        let services: Vec<_> = names
+            .iter()
+            .map(|name| (*name, crate::pair::single(name)))
+            .collect();
+        let started = RefCell::new(vec![]);
+        let control = |args: &[&str]| -> Result<String> {
+            if let ["enable", "--now", service] = args {
+                started.borrow_mut().push((*service).to_owned());
+            }
+            Ok(String::new())
+        };
+
+        crate::MESSAGES.set(Some(vec![]));
+        let start = each_with(
+            || async { Ok(()) },
+            &operator,
+            &layout,
+            "one",
+            &services,
+            wait,
+            control,
+        );
+        let respond = async {
+            let d = builder_reqs.next().await.unwrap().unwrap();
+            let req = d.message.as_ref().unwrap();
+            assert_eq!(req.env.kind, "req.builder.health");
+            assert_eq!(req.env.host.as_deref(), Some("one"));
+            let now = clock.now();
+            let until = now + Duration::from_secs(120);
+            assert_eq!(req.env.until, Some(until));
+            // Past the 90 s default, still within the configured 120 s limit.
+            clock.advance(now + Duration::from_secs(100) - now);
+            let check = Check::warn(
+                "startup",
+                "starting: reads the working copies",
+                "wait for startup to finish",
+            );
+            let report = way::health("builder", "0.1.0", &[check]);
+            let reply = way::Reply::value(report).body(&req.env.id);
+            builder.answer(req, reply).await.unwrap();
+            d.ack().await.unwrap();
+
+            let d = rules_reqs.next().await.unwrap().unwrap();
+            let req = d.message.as_ref().unwrap();
+            assert_eq!(req.env.kind, "req.rules.health");
+            let ok = Check::ok("ready", "serving");
+            let report = way::health("rules", "0.1.0", &[ok]);
+            let reply = way::Reply::value(report).body(&req.env.id);
+            rules.answer(req, reply).await.unwrap();
+            d.ack().await.unwrap();
+        };
+        let (ended, ()) = tokio::join!(start, respond);
+        let messages = crate::MESSAGES.take().unwrap();
+        ended.unwrap();
+        let expected = ["hgl-v3-builder.service", "hgl-v3-rules.service"];
+        assert_eq!(started.into_inner(), expected);
+        let warn = "  not ready yet: warn builder startup: starting: reads the working copies; \
+                    fix: wait for startup to finish";
+        let done = [warn, "builder is started", "rules is started"];
+        assert_eq!(messages, done);
+    }
+
+    #[tokio::test]
+    async fn start_times_out_at_configured_limit_and_honors_cli_override() {
+        use futures::StreamExt as _;
+        use hgl_ai_kit::{Clock as _, hub::memory::MemoryHub};
+
+        let layout = hub::contracts().unwrap();
+        let limits = Limits {
+            start_health_seconds: 120,
+            ..Limits::default()
+        };
+        for (cli, expected_secs) in [
+            (&["builder", "rules"][..], 120u64),
+            (&["--wait", "15s", "builder", "rules"][..], 15),
+            (&["25s", "builder", "rules"][..], 25),
+        ] {
+            let (hub, clock) = MemoryHub::scripted();
+            hub.unit("builder", "builder", true);
+            hub.unit("rules", "rules", false);
+            hub.unit("operator", "operator", false);
+            hub.only("req.builder.health", &["operator"]);
+            hub.only("req.rules.health", &["operator"]);
+
+            let operator = hub.connect("operator");
+            let builder = hub.connect("builder.one");
+            let mut builder_reqs = builder.requests("builder").await.unwrap();
+
+            let (given, names) = parse_args(cli).unwrap();
+            let wait = wait_for(&limits, given);
+            assert_eq!(wait, Duration::from_secs(expected_secs));
+            let services: Vec<_> = names
+                .iter()
+                .map(|name| (*name, crate::pair::single(name)))
+                .collect();
+            let started = RefCell::new(vec![]);
+            let control = |args: &[&str]| -> Result<String> {
+                if let ["enable", "--now", service] = args {
+                    started.borrow_mut().push((*service).to_owned());
+                }
+                Ok(String::new())
+            };
+
+            let start = each_with(
+                || async { Ok(()) },
+                &operator,
+                &layout,
+                "one",
+                &services,
+                wait,
+                control,
+            );
+            let expire = async {
+                let d = builder_reqs.next().await.unwrap().unwrap();
+                let req = d.message.as_ref().unwrap();
+                let now = clock.now();
+                let until = now + Duration::from_secs(expected_secs);
+                assert_eq!(req.env.until, Some(until));
+                clock.advance(until + Duration::from_secs(1) - now);
+            };
+            let (ended, ()) = tokio::join!(start, expire);
+            let why = ended.unwrap_err().to_string();
+            let want = format!("gave no health report within {expected_secs}s");
+            assert!(why.contains(&want), "{cli:?}: {why}");
+            assert!(why.contains("logs/builder.log"), "{cli:?}: {why}");
+            // Subsequent services are not started after a timeout.
+            assert_eq!(started.into_inner(), ["hgl-v3-builder.service"]);
+        }
     }
 }
 

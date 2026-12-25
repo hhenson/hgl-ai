@@ -1365,6 +1365,38 @@ async fn rebuilt_evidence_honors_page_bytes_head_pages_index_rows_and_missing_ra
     assert_eq!(h2.missing(), [(2, 6), (8, 8)]);
 }
 
+/// hgl-ai#5254.
+#[tokio::test]
+async fn a_page_with_conflicting_rows_is_not_reused_when_mended() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    for _ in 0..3 {
+        let m = event(&hub, "evt.forge.pr", 1).await;
+        h.take(&m, &page(BIG)).await.unwrap();
+    }
+    let page = format!("{PAGES}{}", h.head.pages[0]);
+    put_away_all(&hub, &mut h).await;
+    hub.remove(&Place::new(hub::EVENTS, 1));
+    hub.remove(&Place::new(hub::EVENTS, 2));
+    // Add a second, conflicting decodable row at the aged-out EVT 1.
+    spoil(&hub, &page, |doc| {
+        let rows = doc["facts"].as_array_mut().unwrap();
+        let mut alt = rows[0].clone();
+        alt["message"]["body"]["pr"] = json!(99);
+        rows.push(alt);
+    })
+    .await;
+    spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
+    let mut h = load(&hub).await;
+    assert!(h.mended().is_some());
+    assert_eq!(h.missing(), [(1, 1)]);
+    assert_eq!(seen(&mut h, 1).await, (vec![2, 3], vec![(4, h.through())]));
+    // Once the rewritten page is in the index too, reading it still succeeds.
+    put_away_all(&hub, &mut h).await;
+    let mut h = load(&hub).await;
+    assert_eq!(seen(&mut h, 1).await, (vec![2, 3], vec![(4, h.through())]));
+}
+
 /// hgl-ai#5259. The hub has none of the places that the lander acknowledged.
 #[tokio::test]
 async fn a_lost_head_is_no_first_start_where_the_acknowledged_places_aged_out() {
@@ -1595,4 +1627,45 @@ async fn a_seat_time_that_an_earlier_lander_let_pass_counts_no_more() {
         hub.remake_stream("EVT");
         assert!(load(&hub).await.lost().unwrap().seats.is_none());
     }
+}
+
+/// hgl-ai#5390.
+#[tokio::test]
+async fn whole_through_stops_before_a_missing_range_and_is_none_after_a_remake() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let made = h.made();
+    assert_eq!(h.whole_through(), Some((made, 0)));
+    let mut all = Vec::new();
+    for _ in 0..5 {
+        all.push(event(&hub, "evt.forge.pr", 1).await);
+    }
+    for m in &all[..3] {
+        h.take(m, &page(BIG)).await.unwrap();
+    }
+    assert_eq!(h.whole_through(), Some((made, 3)));
+    // Skipping place 4 leaves a gap at (4, 4), so only 1..=3 are whole.
+    h.take(&all[4], &page(BIG)).await.unwrap();
+    assert_eq!((h.through(), h.missing()), (5, &[(4, 4)][..]));
+    assert_eq!(h.whole_through(), Some((made, 3)));
+    // Filling place 4 makes 1..=5 whole again.
+    h.take(&all[3], &page(BIG)).await.unwrap();
+    assert_eq!(h.whole_through(), Some((made, 5)));
+    // Once EVT is remade, an earlier EVT is lost, so no prefix is whole.
+    hub.remake_stream("EVT");
+    let mut next = load(&hub).await;
+    let m = event(&hub, "evt.forge.pr", 1).await;
+    next.take(&m, &page(BIG)).await.unwrap();
+    assert_eq!((next.through(), next.missing()), (1, &[][..]));
+    assert_eq!(next.whole_through(), None);
+
+    // A gap starting at place 1 leaves 0 places whole.
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let made = h.made();
+    let _first = event(&hub, "evt.forge.pr", 1).await;
+    let second = event(&hub, "evt.forge.pr", 1).await;
+    h.take(&second, &page(BIG)).await.unwrap();
+    assert_eq!(h.missing(), [(1, 1)]);
+    assert_eq!(h.whole_through(), Some((made, 0)));
 }

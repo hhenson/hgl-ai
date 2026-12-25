@@ -6,9 +6,6 @@ use super::{Entry, Figures, Issue};
 use hgl_ai_kit::redact::redact;
 use serde_json::Value;
 
-/// The most characters of a title or of an option.
-const SHORT: usize = 400;
-
 /// After the name of an issue that gets no comment.
 const FOLLOWED: &str = "in a repository that v3 only follows, so it is not recorded there";
 
@@ -30,10 +27,11 @@ pub(super) fn comment(
     let mut page = Page {
         parts: Vec::new(),
         whole: match &figures.console_url {
-            Some(url) => format!("[thread {id}](<{url}/t/{id}>)"),
+            Some(url) => format!("[thread {id}](<{url}/#thread/{id}>)"),
             None => format!("thread {id}"),
         },
         quoted: figures.quoted,
+        short: figures.short,
     };
     if let Some(later) = later {
         page.say(format!(
@@ -69,7 +67,7 @@ fn decision(
 ) {
     let body = &entry.body;
     let what = body["what"].as_str().unwrap_or_default();
-    let id = name(&body["id"]);
+    let id = ident(&body["id"]);
     let (at, whole) = (date(&entry.time), page.whole.clone());
     page.say(match what {
         "corrected" => format!("**Correction of the owner's decision `{id}`**, {at}, in {whole}."),
@@ -101,20 +99,22 @@ fn decision(
         }
     }
     if body["replaces"].is_object() {
-        page.say(format!(
+        let replaced = format!(
             "It replaces the decision `{}` of thread {}.",
-            name(&body["replaces"]["id"]),
-            name(&body["replaces"]["thread"])
-        ));
+            ident(&body["replaces"]["id"]),
+            ident(&body["replaces"]["thread"])
+        );
+        page.say(replaced);
     }
     page.title(thread);
     let message = &body["message"];
     if message.is_object() {
-        page.say(format!(
+        let heading = format!(
             "The owner's own message{}, {}:",
-            by(&message["handle"]),
+            page.by(&message["handle"]),
             date(&message["at"])
-        ));
+        );
+        page.say(heading);
         page.quote(&message["text"]);
     } else {
         page.say("The event has no message of the owner.");
@@ -124,14 +124,15 @@ fn decision(
     } else {
         "The decision in one line"
     };
-    page.say(if body["by"] == "owner" {
+    let intro = if body["by"] == "owner" {
         format!("{line}, in the owner's words:")
     } else {
         format!(
             "{line}, written by {} and **not yet confirmed by the owner**:",
-            name(&body["by"])
+            page.name(&body["by"])
         )
-    });
+    };
+    page.say(intro);
     page.quote(&body["line"]);
 }
 
@@ -142,40 +143,38 @@ fn answer(page: &mut Page, entry: &Entry, thread: Option<&Value>) {
     } else {
         ""
     };
-    page.say(format!(
+    let heading = format!(
         "**Answer of the owner{}**, {}, in {}.{relayed}",
-        by(&body["handle"]),
+        page.by(&body["handle"]),
         date(&entry.time),
         page.whole
-    ));
+    );
+    page.say(heading);
     if let Some(made) = &entry.made {
-        page.say(format!(
-            "It is the decision `{}`.",
-            name(&Value::from(made.as_str()))
-        ));
+        let made = ident(&Value::from(made.as_str()));
+        page.say(format!("It is the decision `{made}`."));
     }
     page.title(thread);
     let field = |name: &str| thread.map_or(&Value::Null, |thread| &thread[name]);
     if filled(field("question")) {
-        page.say(format!(
-            "The question, as {} asked it:",
-            name(field("seat"))
-        ));
+        let asked = format!("The question, as {} asked it:", page.name(field("seat")));
+        page.say(asked);
         page.quote(field("question"));
     }
     let option = &body["option"];
-    page.say(match (body["choice"].as_str(), filled(option)) {
+    let choice = match (body["choice"].as_str(), filled(option)) {
         (Some("accept"), true) => {
             format!(
                 "The owner accepted the suggestion, option `{}`.",
-                name(option)
+                ident(option)
             )
         }
         (Some("accept"), false) => "The owner accepted the suggestion.".into(),
-        (Some("option"), _) => format!("The owner took option `{}`.", name(option)),
+        (Some("option"), _) => format!("The owner took option `{}`.", ident(option)),
         (Some("reject"), _) => "The owner rejected it.".into(),
         _ => "The owner took none of the options, and answered in words.".into(),
-    });
+    };
+    page.say(choice);
     let options = field("options").as_array().into_iter().flatten();
     let taken = options
         .filter(|row| filled(option) && row["label"] == *option)
@@ -197,6 +196,7 @@ struct Page {
     /// Where the whole is.
     whole: String,
     quoted: usize,
+    short: usize,
 }
 
 impl Page {
@@ -213,7 +213,7 @@ impl Page {
     }
 
     fn short(&mut self, words: &Value) {
-        self.block(words, SHORT.min(self.quoted));
+        self.block(words, self.short.min(self.quoted));
     }
 
     fn quote(&mut self, words: &Value) {
@@ -229,6 +229,40 @@ impl Page {
             self.say(format!("It is cut here. The whole is in {}.", self.whole));
         }
     }
+
+    fn by(&self, handle: &Value) -> String {
+        if filled(handle) {
+            format!(" ({})", self.name(handle))
+        } else {
+            String::new()
+        }
+    }
+
+    /// A name inside a sentence: sanitized and capped at `self.short` characters.
+    fn name(&self, words: &Value) -> String {
+        sanitize(words, Some(self.short))
+    }
+}
+
+/// Sanitize an inline identifier without truncating it.
+fn ident(words: &Value) -> String {
+    sanitize(words, None)
+}
+
+/// A name inside a sentence: no character that the forge could read as a mention, a
+/// reference or markup. A worker's `impl-demo#12` stays.
+fn sanitize(words: &Value, most: Option<usize>) -> String {
+    let words = redact(words.as_str().unwrap_or_default());
+    let mut name = String::new();
+    for c in words.chars().take(most.unwrap_or(usize::MAX)) {
+        let inside = c == '#' && name.ends_with(|c: char| c.is_ascii_alphanumeric());
+        let plain = c.is_ascii_alphanumeric() || "-_.:".contains(c) || inside;
+        name.push(if plain { c } else { '-' });
+    }
+    if name.is_empty() {
+        name.push_str("somebody");
+    }
+    name
 }
 
 /// A quoted code block that nothing in `text` ends.
@@ -254,30 +288,6 @@ fn hidden(c: char) -> bool {
 
 fn filled(words: &Value) -> bool {
     words.as_str().is_some_and(|words| !words.trim().is_empty())
-}
-
-fn by(handle: &Value) -> String {
-    if filled(handle) {
-        format!(" ({})", name(handle))
-    } else {
-        String::new()
-    }
-}
-
-/// A name inside a sentence: no character that the forge could read as a mention, a
-/// reference or markup. A worker's `impl-demo#12` stays.
-fn name(words: &Value) -> String {
-    let words = redact(words.as_str().unwrap_or_default());
-    let mut name = String::new();
-    for c in words.chars().take(SHORT) {
-        let inside = c == '#' && name.ends_with(|c: char| c.is_ascii_alphanumeric());
-        let plain = c.is_ascii_alphanumeric() || "-_.:".contains(c) || inside;
-        name.push(if plain { c } else { '-' });
-    }
-    if name.is_empty() {
-        name.push_str("somebody");
-    }
-    name
 }
 
 /// `20261223T155800Z` for a reader.

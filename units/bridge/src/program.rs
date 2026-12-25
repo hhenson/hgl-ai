@@ -3,10 +3,83 @@
 //! operator's commands, which need no bridge on their host.
 use super::*;
 use kit::{Check, UtcClock, command, hub::nats::NatsHub};
-use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    ffi::OsStr,
+    io::{Read, Write},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
+const USAGE: &str = "bridge [serve] | bridge health | \
+                     bridge status [--host HOST] [--seat SEAT] [--waiting] [--json] | \
+                     bridge override [WAY ITEM ...] | bridge end turn|wait ...";
+
 pub struct Program;
+
+impl Program {
+    pub fn main() -> std::process::ExitCode {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if status_has_request(&args) {
+            let mut stdin = std::io::stdin().lock();
+            let code = run_args(
+                &args,
+                command::parse_process,
+                &mut stdin,
+                &mut command::stdout(),
+                &mut std::io::stderr(),
+            );
+            return std::process::ExitCode::from(u8::try_from(code).unwrap_or(1));
+        }
+        command::main(&Self)
+    }
+}
+
+/// Whether raw CLI arguments invoke `status` with `--request` (in either form).
+/// Checked before `command::parse` reads and decodes the request payload, so
+/// malformed or unreadable payloads still fail with `Usage` (exit 2).
+fn status_has_request(args: &[String]) -> bool {
+    let mut words = Vec::new();
+    let mut has_request = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--json" if inline.is_none() => {}
+            "--host-file" => {
+                if inline.is_none() {
+                    it.next();
+                }
+            }
+            "--request" => {
+                has_request = true;
+                if inline.is_none() {
+                    it.next();
+                }
+            }
+            _ => words.push(arg.as_str()),
+        }
+    }
+    let words = words.strip_prefix(&["bridge"]).unwrap_or(&words);
+    has_request && matches!(words, ["status", ..])
+}
+
+fn run_args(
+    args: &[String],
+    parse: impl FnOnce(&[String], &mut dyn Read) -> Result<command::Ctx>,
+    stdin: &mut dyn Read,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let parsed = if status_has_request(args) {
+        Err(command::Usage(format!("status takes no --request\n{USAGE}")).into())
+    } else {
+        parse(args, stdin)
+    };
+    command::run_parsed(&Program, args, parsed, stdin, out, err)
+}
 
 impl command::Command for Program {
     fn unit(&self) -> &str {
@@ -61,17 +134,17 @@ impl command::Command for Program {
             ["override"] => return Ok(super::command::list()),
             ["override", rest @ ..] if ctx.request.is_none() => return way_out(ctx, rest),
             ["end", rest @ ..] if ctx.request.is_none() => return end(ctx, rest),
-            ["status"] if ctx.request.is_none() => {
+            ["status", ..] if ctx.request.is_some() => {
+                return Err(command::Usage(format!("status takes no --request\n{USAGE}")).into());
+            }
+            ["status", rest @ ..] => {
+                let filter = status::Filter::parse(rest)?;
                 let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
                 return on_hub(ctx, async |hub: &Arc<dyn Hub>| {
-                    status::look(hub, contracts).await
+                    status::look(hub, contracts, &filter).await
                 });
             }
-            _ => {
-                let usage = "bridge [serve] | bridge health | bridge status [--json] | \
-                             bridge override [WAY ITEM ...] | bridge end turn|wait ...";
-                return Err(command::Usage(usage.into()).into());
-            }
+            _ => return Err(command::Usage(USAGE.into()).into()),
         }
         let opts = Options::load_from(&ctx.host_file()?)?;
         let (url, credential) = credential(&opts)?;
@@ -295,5 +368,75 @@ mod tests {
         assert!(!runs(Path::new("seat-y"), path));
         assert!(!runs(Path::new("seat-x"), OsStr::new("/nonexistent")));
         assert!(runs(&dir.path().join("seat-x"), OsStr::new("")));
+    }
+
+    fn call(args: &[&str], stdin: &str) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let mut input = stdin.as_bytes();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_args(&args, command::parse, &mut input, &mut out, &mut err);
+        let out = String::from_utf8(out).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        (code, out, err)
+    }
+
+    #[test]
+    fn status_rejects_bad_flags_and_request_with_usage() {
+        for args in [
+            &["bridge", "status", "--unknown"][..],
+            &["status", "--host"][..],
+            &["bridge", "status", "--host="][..],
+            &["bridge", "status", "--seat"][..],
+            &["bridge", "status", "--seat=bad.key"][..],
+            &["bridge", "status", "--waiting=true"][..],
+            &["bridge", "status", "--host", "one", "--host", "two"][..],
+            &["bridge", "status", "extra"][..],
+        ] {
+            let (code, out, _) = call(args, "");
+            assert_eq!((code, out.as_str()), (command::EXIT_USAGE, ""), "{args:?}");
+        }
+        for (args, stdin) in [
+            (&["bridge", "status", "--request", "-"][..], "{}"),
+            (&["bridge", "status", "--request", "-"], "not json"),
+            (&["status", "--request=-", "--json"], "{"),
+            (&["bridge", "--request", "missing.json", "status"], ""),
+            (&["--host-file", "h.toml", "status", "--request"], ""),
+        ] {
+            let (code, out, err) = call(args, stdin);
+            assert_eq!((code, out.as_str()), (command::EXIT_USAGE, ""), "{args:?}");
+            for part in [
+                "status takes no --request",
+                "--host HOST",
+                "--seat SEAT",
+                "--waiting",
+            ] {
+                assert!(err.contains(part), "{err}");
+            }
+        }
+        let serve = ["--host-file", "status", "--request", "-", "serve"];
+        let serve: Vec<String> = serve.into_iter().map(String::from).collect();
+        assert!(!status_has_request(&serve));
+
+        for args in [
+            &["bridge", "status"][..],
+            &["bridge", "status", "--waiting"][..],
+        ] {
+            let ctx = command::Ctx {
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+                request: Some(json!({})),
+                ..Default::default()
+            };
+            let error = Program.run(&ctx).unwrap_err();
+            assert!(error.is::<command::Usage>(), "{args:?}: {error:#}");
+            let text = error.to_string();
+            for part in [
+                "status takes no --request",
+                "--host HOST",
+                "--seat SEAT",
+                "--waiting",
+            ] {
+                assert!(text.contains(part), "{text}");
+            }
+        }
     }
 }

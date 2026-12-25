@@ -21,11 +21,11 @@ fn seat(name: &str) -> Seat {
     Seat::Control { name: name.into() }
 }
 
-fn override_of(way: &str, item: Value) -> Value {
+pub(super) fn override_of(way: &str, item: Value) -> Value {
     json!({"way":way,"item":item,"reason":"it stands still"})
 }
 
-fn at(id: &str, at: impl Into<Value>) -> Value {
+pub(super) fn at(id: &str, at: impl Into<Value>) -> Value {
     json!({"id":id,"at":at.into()})
 }
 
@@ -62,7 +62,7 @@ async fn answer(h: &H, mut asked: JoinHandle<Value>) -> Value {
 }
 
 /// Ask for a way that is done. Its record.
-async fn done(h: &H, id: &str, body: Value) -> Value {
+pub(super) async fn done(h: &H, id: &str, body: Value) -> Value {
     let reply = answer(h, ask(h, id, body)).await;
     assert_eq!(reply["state"], "done", "{reply}");
     record(h, id).await

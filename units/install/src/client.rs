@@ -6,6 +6,7 @@ mod load;
 pub(crate) mod mac;
 mod pins;
 mod program;
+pub(crate) mod single_user;
 use crate::{
     files,
     managed::Managed,
@@ -100,6 +101,9 @@ pub struct Limits {
     /// How long doctor waits for a service's health report.
     #[serde(skip_serializing_if = "is_health")]
     pub health_seconds: u32,
+    /// How long `install start` waits for a started service's health report.
+    #[serde(skip_serializing_if = "is_start_health")]
+    pub start_health_seconds: u32,
     /// The oldest reading of a login's usage that doctor accepts.
     #[serde(skip_serializing_if = "is_usage_age")]
     pub usage_age_seconds: u32,
@@ -119,6 +123,7 @@ const LIMITS: Limits = Limits {
     adaptor_seconds: 300,
     command_seconds: crate::sys::TIME_LIMIT.as_secs() as u32,
     health_seconds: 20,
+    start_health_seconds: 90,
     usage_age_seconds: 300,
     program_mib: 512,
     store_warn_percent: 60,
@@ -130,6 +135,9 @@ fn is_command(seconds: &u32) -> bool {
 }
 fn is_health(seconds: &u32) -> bool {
     *seconds == LIMITS.health_seconds
+}
+fn is_start_health(seconds: &u32) -> bool {
+    *seconds == LIMITS.start_health_seconds
 }
 fn is_usage_age(seconds: &u32) -> bool {
     *seconds == LIMITS.usage_age_seconds
@@ -150,6 +158,7 @@ struct Figures {
     adaptor_seconds: Option<u32>,
     command_seconds: Option<u32>,
     health_seconds: Option<u32>,
+    start_health_seconds: Option<u32>,
     usage_age_seconds: Option<u32>,
     program_mib: Option<u32>,
     store_warn_percent: Option<u32>,
@@ -162,6 +171,7 @@ impl Figures {
             self.adaptor_seconds,
             self.command_seconds,
             self.health_seconds,
+            self.start_health_seconds,
             self.usage_age_seconds,
             self.program_mib,
             self.store_warn_percent,
@@ -173,17 +183,21 @@ impl Figures {
     fn over(self, now: Limits, role: Role) -> Result<Limits> {
         let hubs = [
             self.health_seconds,
+            self.start_health_seconds,
             self.store_warn_percent,
             self.store_fail_percent,
         ];
         ensure!(
             role == Role::Hub || (hubs.iter().all(Option::is_none) && self.pair.is_none()),
-            "limits.health_seconds, limits.store_warn_percent, limits.store_fail_percent and limits.pair act on the hub's host alone"
+            "limits.health_seconds, limits.start_health_seconds, limits.store_warn_percent, limits.store_fail_percent and limits.pair act on the hub's host alone"
         );
         let limits = Limits {
             adaptor_seconds: self.adaptor_seconds.unwrap_or(now.adaptor_seconds),
             command_seconds: self.command_seconds.unwrap_or(now.command_seconds),
             health_seconds: self.health_seconds.unwrap_or(now.health_seconds),
+            start_health_seconds: self
+                .start_health_seconds
+                .unwrap_or(now.start_health_seconds),
             usage_age_seconds: self.usage_age_seconds.unwrap_or(now.usage_age_seconds),
             program_mib: self.program_mib.unwrap_or(now.program_mib),
             store_warn_percent: self.store_warn_percent.unwrap_or(now.store_warn_percent),
@@ -203,6 +217,8 @@ fn adaptor_seconds_least() -> u32 {
 }
 /// Less would leave the probes of cap no time to start.
 const COMMAND_SECONDS_LEAST: u32 = 10;
+/// Bounds for `install start`'s health-report wait.
+const START_HEALTH_SECONDS: std::ops::RangeInclusive<u32> = 1..=3600;
 impl Default for Limits {
     fn default() -> Self {
         LIMITS
@@ -221,6 +237,12 @@ impl Limits {
         ensure!(
             self.command_seconds >= COMMAND_SECONDS_LEAST,
             "limits.command_seconds must be at least {COMMAND_SECONDS_LEAST}"
+        );
+        ensure!(
+            START_HEALTH_SECONDS.contains(&self.start_health_seconds),
+            "limits.start_health_seconds must be {} to {}",
+            START_HEALTH_SECONDS.start(),
+            START_HEALTH_SECONDS.end()
         );
         for (name, figure) in [
             ("health_seconds", self.health_seconds),
@@ -818,7 +840,7 @@ impl Host {
         );
         let mut cmd = Cmd::new(path.to_str().context("bad program path")?)
             .cwd(&self.home)
-            .env("PATH", self.service_path())
+            .env("PATH", self.seat_path())
             .env("HOME", self.home.display().to_string())
             .env("HGL_AI_HOST_FILE", self.file.display().to_string())
             .bounded_output(1 << 20);
@@ -828,9 +850,19 @@ impl Host {
         Ok(cmd)
     }
 
-    /// Where the services of this home find their tools.
+    /// Where a staged command finds its tools: a vendor CLI is found here just when the
+    /// bridge's launcher finds it.
+    fn seat_path(&self) -> String {
+        match self.role {
+            Role::Single => mac::single_path(&self.home),
+            _ => self.service_path(),
+        }
+    }
+
+    /// Where the services of this home find their tools. On a person's own Mac these are
+    /// the workers: the bridge and its roles have [`mac::single_path`].
     pub fn service_path(&self) -> String {
-        if self.role == Role::Build {
+        if self.role.builds() {
             mac::service_path(&self.home)
         } else {
             service_path(&self.home)
@@ -1153,7 +1185,14 @@ impl Host {
             );
         }
         let mut contracts = None;
-        if self.role == Role::Build {
+        // A person's own Mac can do without the workers, and then without a toolchain.
+        let workers = {
+            let staged = settings.program.keys().chain(s.program.keys());
+            let mut units = staged.filter_map(|role| role.split('.').next());
+            units.any(|unit| crate::requests::WORKERS.contains(&unit))
+        };
+        let builds = self.role == Role::Build || self.role == Role::Single && workers;
+        if builds {
             mac::toolchain(self)?;
             if let Some(given) = &s.contracts {
                 contracts = Some(mac::Contracts::check(self, given)?);
@@ -1284,7 +1323,7 @@ impl Host {
                     self.issued_for(role)?;
                     self.keeps_places(&input.settings)?;
                 }
-                if self.role == Role::Build {
+                if self.role.builds() && name != "bridge" {
                     let tree = contracts.as_ref().context("missing contract tree")?;
                     settings.contracts.insert(name.into(), tree.sha.clone());
                     let work = self.base.join(launch::work_root(name));
@@ -1360,7 +1399,8 @@ impl Host {
             bundle.program(self.base.join("bin").join(role), input)?;
             settings.program.insert(role.clone(), input.sha256.clone());
         }
-        if self.role == Role::Seat && settings.program.contains_key("bridge") {
+        if matches!(self.role, Role::Seat | Role::Single) && settings.program.contains_key("bridge")
+        {
             let bridge = self
                 .tables
                 .entry("bridge".to_string())
@@ -1405,7 +1445,7 @@ impl Host {
         let [programs, tables] = ready.replaced(self);
         for app in &programs {
             ensure!(
-                self.role == Role::Hub || !mac::handed_over(self, app)?,
+                matches!(self.role, Role::Hub | Role::Single) || !mac::handed_over(self, app)?,
                 "{app} runs from its protected directory, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
                 self.base.join("services/bin").join(app).display()
             );
@@ -1414,19 +1454,31 @@ impl Host {
                 "{app} runs as a pair, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
                 self.base.join("services/bin").join(app).display()
             );
-            let how = if self.role == Role::Hub {
-                format!("systemctl --user stop hgl-v3-{app}.service")
-            } else {
-                format!("empty queue-{app} and stop the launchd job org.hgl-ai.v3.{app}")
+            let how = match self.role {
+                Role::Hub => format!("systemctl --user stop hgl-v3-{app}.service"),
+                Role::Single => format!("install stop {app} --single-user"),
+                Role::Seat | Role::Build => {
+                    format!("empty queue-{app} and stop the launchd job org.hgl-ai.v3.{app}")
+                }
             };
             ensure!(
                 stopped(self, app),
                 "{app} is not seen stopped. Before its program is replaced: {how}"
             );
         }
+        // cap alone holds what these services run, and only apply looks whether it does.
+        if self.role == Role::Single && ready.replaces_command(self, "cap") {
+            for app in single_user::SERVICES {
+                ensure!(
+                    stopped(self, app),
+                    "{app} is not seen stopped. Before cap is replaced: install stop --single-user"
+                );
+            }
+        }
         // launchd starts a job that was asked for once its program is there.
         let jobs: &[&str] = match self.role {
-            Role::Hub => &[],
+            // A person's own Mac has no queue: apply alone starts a service there.
+            Role::Hub | Role::Single => &[],
             Role::Seat => &["bridge", crate::hub::DEPLOY],
             Role::Build => &crate::requests::WORKERS,
         };
@@ -1459,7 +1511,7 @@ impl Host {
             report!("load.volumes: {shown}. The bridge takes them at its next sample");
         }
         // The operator can add a tool later, so a missing one refuses nothing.
-        if self.role == Role::Build {
+        if builds {
             let tools = build_home::tools(&self.system(), self, &settings.build_home);
             if let Some(fix) = tools.fix {
                 report!("WARNING: {}: {}. To do: {fix}", tools.name, tools.detail);
@@ -1482,6 +1534,7 @@ mod tests {
                 .and_then(|f| f.over(now, role))
         };
         let first = Limits::default();
+        assert_eq!(first.start_health_seconds, 90);
         assert_eq!(
             (first.store_warn_percent, first.store_fail_percent),
             (60, 85)
@@ -1490,7 +1543,7 @@ mod tests {
         let own = stage("store_warn_percent=70", own, Role::Hub).unwrap();
         let own = stage("store_fail_percent=90", own, Role::Hub).unwrap();
         let own = stage(
-            "command_seconds=90\nhealth_seconds=30\nusage_age_seconds=600\nprogram_mib=64",
+            "command_seconds=90\nhealth_seconds=30\nstart_health_seconds=120\nusage_age_seconds=600\nprogram_mib=64",
             own,
             Role::Hub,
         )
@@ -1499,6 +1552,7 @@ mod tests {
             adaptor_seconds: 600,
             command_seconds: 90,
             health_seconds: 30,
+            start_health_seconds: 120,
             usage_age_seconds: 600,
             program_mib: 64,
             store_warn_percent: 70,
@@ -1506,6 +1560,11 @@ mod tests {
             ..first
         };
         assert_eq!(own, wanted);
+        for valid in [1, 3600] {
+            let text = format!("start_health_seconds={valid}");
+            let set = stage(&text, own, Role::Hub).unwrap();
+            assert_eq!(set.start_health_seconds, valid);
+        }
         assert_eq!(
             (own.cap_time(), first.cap_time()),
             ("67s".into(), "45s".into())
@@ -1521,13 +1580,21 @@ mod tests {
             "store_percent=60",
             "command_seconds=9",
             "health_seconds=0",
+            "start_health_seconds=0",
+            "start_health_seconds=3601",
+            "start_health_seconds=-1",
+            "start_health_seconds='90s'",
             "usage_age_seconds=0",
             "usage_age_seconds='5m'",
             "program_mib=0",
         ] {
             assert!(stage(bad, own, Role::Hub).is_err(), "{bad}");
         }
-        for hubs in ["store_warn_percent=50", "health_seconds=30"] {
+        for hubs in [
+            "store_warn_percent=50",
+            "health_seconds=30",
+            "start_health_seconds=120",
+        ] {
             assert!(stage(hubs, own, Role::Seat).is_err(), "{hubs}");
         }
         // What is kept, by this installer and by one from before the store's figures.

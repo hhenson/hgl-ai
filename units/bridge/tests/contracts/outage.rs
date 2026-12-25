@@ -88,7 +88,7 @@ impl Away {
     fn went(&self) -> bool {
         *self.failed.borrow() > 0
     }
-    fn back(&self) {
+    pub(super) fn back(&self) {
         *self.is_down.lock().unwrap() = false;
     }
     pub(super) async fn fails(&self, calls: usize) {

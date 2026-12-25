@@ -631,6 +631,7 @@ async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
     let watch = tokio::spawn(hgl_ai_coordinator::watch(
         ctx.hub.clone(),
         Default::default(),
+        Default::default(),
     ));
     p.hub.until(|_| again().len() >= n).await;
     watch.abort();

@@ -21,12 +21,13 @@ use hgl_ai_release::{
     List,
     figures::Live,
     installed::Installed,
+    intake::Intake,
     prepare::{Preparer, Started},
     revoked::Rules,
-    run, schema,
+    run, schema, service,
     sources::{
-        Answered, At, Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged, Unanswered,
-        WorkflowRun, wrong_by,
+        Answered, At, Extra, Foreign, Forge, Github, Landing, Opened, Pin, Seen, Tagged,
+        Unanswered, WorkflowRun, wrong_by,
     },
     sync::Syncer,
 };
@@ -72,6 +73,8 @@ struct Repo {
     bare: bool,
     gate: Option<Arc<Gate>>,
     rehearsals: Rehearsals,
+    /// What the public has open on GitHub.
+    opened: Vec<Opened>,
 }
 
 /// Holds each push of a sync until it is let on.
@@ -334,6 +337,12 @@ impl World {
         self.lock().repos.get_mut(repo).unwrap().bare = true;
     }
 
+    /// What the public has open on GitHub from now on.
+    pub fn opened(&self, repo: &str, opened: Vec<Opened>) {
+        let mut state = self.lock();
+        state.repos.entry(repo.into()).or_default().opened = opened;
+    }
+
     /// Hold each push of a sync of this repository from now on.
     pub fn gate(&self, repo: &str) -> Arc<Gate> {
         let gate = Arc::new(Gate {
@@ -592,15 +601,32 @@ impl Github for World {
         self.lock().moved.notify_waiters();
         Ok(())
     }
+    async fn opened(&self, repo: &str, from: Time) -> anyhow::Result<Vec<Opened>> {
+        self.can(repo, "opened")?;
+        let mut opened = self.of(repo, |r| r.opened.clone())?;
+        opened.retain(|item| item.at >= from);
+        Ok(opened)
+    }
 }
 
 /// The forge adaptor: it makes one issue for a key, as `req.forge.write.v2` says.
 #[derive(Clone, Default)]
-pub struct Issues(Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<Value>>>);
+pub struct Issues(Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<Value>>>, Arc<Notify>);
 
 impl Issues {
     pub fn all(&self) -> Vec<Value> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// Wait until there are so many.
+    pub async fn until(&self, count: usize) {
+        loop {
+            let next = self.2.notified();
+            if self.0.lock().unwrap().len() >= count {
+                return;
+            }
+            next.await;
+        }
     }
 
     /// The comments, each as it was asked.
@@ -695,6 +721,7 @@ impl Unit for Adaptor {
         let known = issues.iter().position(|i| i["key"] == msg.body["key"]);
         let at = known.unwrap_or_else(|| {
             issues.push(msg.body.clone());
+            self.0.2.notify_waiters();
             issues.len() - 1
         });
         if msg.env.v != 2 || issues[at] != msg.body {
@@ -884,6 +911,25 @@ impl Bench {
         )
     }
 
+    /// The intake as it is after a start.
+    pub fn intake(&self) -> Intake {
+        Intake::new(
+            Arc::new(self.unit()),
+            self.list.clone(),
+            Arc::new(Live::new(Some(self.file()))),
+            Arc::new(self.world.clone()),
+        )
+    }
+
+    /// The whole service.
+    pub async fn start(&self) -> Running {
+        let hub = Arc::new(self.unit());
+        let (preparer, syncer) = (self.preparer(), self.syncer());
+        service::start(hub, preparer, syncer, self.intake(), self.installed())
+            .await
+            .unwrap()
+    }
+
     pub fn installed(&self) -> Installed {
         Installed::new(Some(self.file()))
     }
@@ -891,6 +937,12 @@ impl Bench {
     /// `[release.sync]` alone, with these repositories and `more`.
     pub fn sync_settings(&self, serves: &[&str], more: &str) {
         let text = format!("[release.sync]\nserves = {serves:?}\n{more}\n");
+        fs::write(self.file(), text).unwrap();
+    }
+
+    /// `[release.intake]` alone, with these repositories and `more`.
+    pub fn intake_settings(&self, serves: &[&str], more: &str) {
+        let text = format!("[release.intake]\nserves = {serves:?}\n{more}\n");
         fs::write(self.file(), text).unwrap();
     }
 

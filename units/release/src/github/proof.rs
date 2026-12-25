@@ -7,6 +7,7 @@
 
 use anyhow::{Context as _, Result, bail, ensure};
 use hgl_ai_kit::{
+    Time,
     clock::utc_stamp,
     command::{Done, WithValue},
 };
@@ -359,6 +360,15 @@ impl Proof<'_> {
         Ok(((), format!("issue {number} was opened and closed")))
     }
 
+    async fn intake(&self) -> Result<((), String)> {
+        let intake = self.step(Step::Intake).await?;
+        let open = intake.opened(Time::UNIX_EPOCH).await?.len();
+        Ok((
+            (),
+            format!("the list of what is open was read; of the public: {open}"),
+        ))
+    }
+
     /// Take away what the proof may have made beside `main`, by the names that it uses: also
     /// what a part made that then failed. What is not there is gone, and one that cannot be
     /// taken away does not keep the others.
@@ -424,7 +434,7 @@ impl Proof<'_> {
             let why = "`read` failed";
             self.open(&["narrow", "sync"], why);
             self.open(&after_sync, why);
-            return self.open(&["issue"], why);
+            return self.open(&["issue", "intake"], why);
         };
         let end = self.narrow(&main).await;
         self.note("narrow", end);
@@ -466,6 +476,8 @@ impl Proof<'_> {
         }
         let end = self.issue().await;
         self.note("issue", end);
+        let end = self.intake().await;
+        self.note("intake", end);
         let end = self.clean().await;
         self.note("clean", end);
     }

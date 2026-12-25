@@ -613,7 +613,7 @@ fn the_proof_runs_over_http_and_git() {
         "{shown}{:?}",
         String::from_utf8(done.stderr)
     );
-    assert_eq!(shown.lines().count(), 16, "{shown}");
+    assert_eq!(shown.lines().count(), 17, "{shown}");
     assert!(
         shown.lines().all(|line| line.starts_with("proved")),
         "{shown}"

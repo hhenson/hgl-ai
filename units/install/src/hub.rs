@@ -332,6 +332,7 @@ jetstream {{
   store_dir: "{root}/store"
   max_memory_store: {memory}
   max_file_store: {file}
+  limits {{ default_max_consumers: {consumers} }}
 }}
 {accounts}"#,
             listen = profile.listen,
@@ -339,7 +340,8 @@ jetstream {{
             monitor = profile.monitor_addr(),
             root = root.display(),
             memory = profile.memory_bytes(),
-            file = profile.file_bytes()
+            file = profile.file_bytes(),
+            consumers = profile.stream_consumers
         )
     }
 

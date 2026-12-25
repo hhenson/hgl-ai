@@ -212,6 +212,17 @@ async fn an_escalation_reaches_the_owner_through_the_real_program() {
         ["doc.notifier.item.route-1", "doc.notifier.item.route-2"]
     );
 
+    // A report goes with the notifier's own key, and covers the events since the start.
+    let post = ["report", "post", "--from", "seat-a", "--body", "## Landed"];
+    let posted = command(&post).output().unwrap();
+    assert_eq!(String::from_utf8(posted.stdout).unwrap(), "seq 1\n");
+    let listed = command(&["report", "list", "--json"]).output().unwrap();
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(
+        (&listed["sender"], &listed["reports"][0]["body"]),
+        (&json!("seat-a"), &json!("## Landed"))
+    );
+
     // The operator's commands: the wakes, the ways, and one that the unit refuses.
     let wakes = command(&["wakes"]).output().unwrap();
     let text = String::from_utf8(wakes.stdout).unwrap();

@@ -30,7 +30,7 @@ pub const WRITE: &str = "req.forge.write";
 /// the logs of its own task alone (hgl-ai#4334).
 const WORKER: [&str; 4] = ["req.builder.log", "req.tester.log", FIND, WRITE];
 /// What every control seat may send. The architect's turn for a layer's lines may send
-/// [`WRITE`] too, as [`crate::lines::proposal`] has it.
+/// [`WRITE`] too, as [`crate::lines::send`] has it.
 const ANY: [&str; 3] = ["req.builder.log", "req.tester.log", FIND];
 /// What the controller may send as well.
 const CONTROLLER: [&str; 4] = [
@@ -115,8 +115,9 @@ fn closing_refusal(role: &str, operation: &str, value: &Value) -> Option<String>
 /// The commands that [`closing_refusal`] leaves, for the prompt.
 pub fn lookups() -> String {
     format!(
-        "Commands that reach the hub from this turn\n{}{}",
+        "Commands that reach the hub from this turn\n{}{}{}",
         include_str!("../skills/control.md"),
+        include_str!("../skills/issue-show.md"),
         include_str!("../skills/relay.md")
     )
 }
@@ -124,8 +125,9 @@ pub fn lookups() -> String {
 /// The commands of a run that has the relay, for its prompt, and triage's rule on bundles.
 pub fn commands(role: &str, limits: &Limits) -> String {
     let mut text = format!(
-        "Commands that reach the hub from this turn\n{}",
-        include_str!("../skills/control.md")
+        "Commands that reach the hub from this turn\n{}{}",
+        include_str!("../skills/control.md"),
+        include_str!("../skills/issue-show.md")
     );
     if role == "controller" {
         text += include_str!("../skills/controller.md");
@@ -159,21 +161,17 @@ pub async fn pass(
     operation: &str,
     value: &Value,
 ) -> Result<Option<Vec<u8>>, String> {
-    let proposal;
-    let value = if job.has_lines() && operation == "send" && value["kind"] == WRITE {
-        proposal = crate::lines::proposal(job, value)?;
-        &proposal
-    } else {
-        if let Some(why) = refusal(job.control(), &job.role, job.repo(), operation, value) {
-            return Err(why);
-        }
-        if job.closes()
-            && let Some(why) = closing_refusal(&job.role, operation, value)
-        {
-            return Err(why);
-        }
-        value
-    };
+    if job.has_lines() && operation == "send" && value["kind"] == WRITE {
+        return crate::lines::send(bridge, job, value).await;
+    }
+    if let Some(why) = refusal(job.control(), &job.role, job.repo(), operation, value) {
+        return Err(why);
+    }
+    if job.closes()
+        && let Some(why) = closing_refusal(&job.role, operation, value)
+    {
+        return Err(why);
+    }
     let bridge = bridge.ok_or("this turn has no bridge to pass it to")?;
     own(bridge, operation, value).await
 }
@@ -406,6 +404,9 @@ mod tests {
 
     #[test]
     fn the_prompt_names_the_commands_of_the_row() {
+        for text in [lookups(), commands("triage", &Limits::default())] {
+            assert_eq!(text.matches("hgl-ai issues show").count(), 1, "{text}");
+        }
         for (role, more) in [("controller", true), ("architect", false)] {
             let text = commands(role, &Limits::default());
             assert!(!text.contains("bundle"), "{role}: {text}");
@@ -414,6 +415,7 @@ mod tests {
                 "hgl-ai build log",
                 "hgl-ai test log",
                 "hgl-ai issues find",
+                "hgl-ai issues show REPO#N",
             ] {
                 assert!(text.contains(command), "{role}: {text}");
             }

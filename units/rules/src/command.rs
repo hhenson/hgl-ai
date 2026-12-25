@@ -1,13 +1,14 @@
 //! Commands read the public document and its archive. All edits go through
 //! req.rules.set with the caller's hub identity.
-use crate::{hold, store, ways};
+use crate::{hold, store, view, ways};
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, builder::NonEmptyStringValueParser};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, State,
     command::{Done, NotReady, Usage},
 };
 use serde_json::{Value, json};
+use std::num::NonZeroUsize;
 
 #[derive(Parser)]
 enum Group {
@@ -25,7 +26,14 @@ enum Cmd {
         #[arg(long)]
         revision: Option<u64>,
     },
-    Log,
+    Diff {
+        /// Starting revision.
+        from: u64,
+        /// Target revision. Defaults to the current live revision.
+        to: Option<u64>,
+    },
+    /// List the changes, oldest first, one line each.
+    Log(LogFilter),
     Set {
         key: String,
         value: String,
@@ -38,10 +46,80 @@ enum Cmd {
         meta: Meta,
     },
 }
+
+#[derive(clap::Args)]
+struct LogFilter {
+    /// At most the newest N matching changes.
+    #[arg(long, value_name = "N")]
+    limit: Option<NonZeroUsize>,
+    /// Only changes of this key or of one below it: `ways` also matches
+    /// `ways.short`, but not `wakes`, and `ways.short` does not match `ways`.
+    #[arg(long, value_name = "KEY", value_parser = NonEmptyStringValueParser::new())]
+    key: Option<String>,
+    /// Only changes by this actor.
+    #[arg(long, value_name = "ACTOR", value_parser = NonEmptyStringValueParser::new())]
+    by: Option<String>,
+    /// Only this revision and later ones.
+    #[arg(long, value_name = "REV")]
+    from: Option<u64>,
+    /// Only this revision and earlier ones.
+    #[arg(long, value_name = "REV")]
+    to: Option<u64>,
+}
+impl LogFilter {
+    fn check(&self) -> Result<()> {
+        if let (Some(from), Some(to)) = (self.from, self.to)
+            && from > to
+        {
+            return Err(Usage(format!("--from {from} is after --to {to}")).into());
+        }
+        Ok(())
+    }
+
+    fn matches(&self, event: &Value) -> bool {
+        let revision = event["revision"].as_u64();
+        let by = event["by"].as_str();
+        self.from.is_none_or(|n| revision.is_some_and(|r| r >= n))
+            && self.to.is_none_or(|n| revision.is_some_and(|r| r <= n))
+            && self.by.as_deref().is_none_or(|actor| by == Some(actor))
+            && self.key.as_deref().is_none_or(|key| {
+                event["keys"].as_array().is_some_and(|keys| {
+                    keys.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|k| k.strip_prefix(key))
+                        .any(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+            })
+    }
+
+    fn apply(&self, mut events: Vec<Value>) -> Vec<Value> {
+        events.retain(|event| self.matches(event));
+        if let Some(limit) = self.limit {
+            events.drain(..events.len().saturating_sub(limit.get()));
+        }
+        events
+    }
+
+    fn is_filtered(&self) -> bool {
+        self.key.is_some() || self.by.is_some() || self.from.is_some() || self.to.is_some()
+    }
+}
+
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Section {
     Ways,
+    Schedules,
+    #[value(alias = "screen_rules")]
+    Screen,
+    Mix,
+    Repos,
+    #[value(alias = "stall_limits")]
+    Limits,
+    Deputy,
+    #[value(alias = "dispatch_hold")]
+    Holds,
 }
+
 #[derive(clap::Args)]
 struct Meta {
     #[arg(long)]
@@ -97,6 +175,82 @@ fn output(value: Value) -> Result<Done> {
     ))
 }
 
+async fn load_revision(h: &dyn Hub, revision: Option<u64>) -> Result<(u64, Value)> {
+    let (revision, document) = if let Some(n) = revision {
+        let doc = store::at(h, n)
+            .await
+            .with_context(|| format!("revision {n}"))?;
+        (n, doc)
+    } else {
+        let doc = store::current(h).await?;
+        (doc.revision.0, doc.value)
+    };
+    if document.get("review").is_some() {
+        crate::validate::typed(&document)?;
+    }
+    Ok((revision, document))
+}
+
+fn show_section(section: Section, revision: u64, document: &Value) -> Result<Done> {
+    let (key, kept, text) = match section {
+        Section::Ways => {
+            let kept = document.get("ways").cloned().unwrap_or_else(|| json!({}));
+            let text = ways::lines(&kept);
+            ("ways", kept, text)
+        }
+        Section::Schedules => {
+            let kept = document
+                .get("schedules")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let text = view::schedules_lines(&kept);
+            ("schedules", kept, text)
+        }
+        Section::Screen => {
+            let kept = document
+                .get("screen_rules")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let text = view::screen_lines(&kept);
+            ("screen_rules", kept, text)
+        }
+        Section::Mix => {
+            let kept = document.get("mix").cloned().unwrap_or_else(|| json!([]));
+            let text = view::mix_lines(&kept);
+            ("mix", kept, text)
+        }
+        Section::Repos => {
+            let kept = document.get("repos").cloned().unwrap_or_else(|| json!([]));
+            let text = view::repos_lines(&kept);
+            ("repos", kept, text)
+        }
+        Section::Limits => {
+            let kept = document
+                .get("stall_limits")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let text = view::limits_lines(&kept);
+            ("stall_limits", kept, text)
+        }
+        Section::Deputy => {
+            let kept = document.get("deputy").cloned().unwrap_or(Value::Null);
+            let text = view::deputy_lines(&kept);
+            ("deputy", kept, text)
+        }
+        Section::Holds => {
+            let kept = document
+                .get("dispatch_hold")
+                .cloned()
+                .unwrap_or_else(|| json!({"next":0,"holds":[]}));
+            let text = view::holds_lines(document)?;
+            ("dispatch_hold", kept, text)
+        }
+    };
+    let mut value = json!({"revision":revision});
+    value[key] = kept;
+    Ok(Done::new(value, text))
+}
+
 pub async fn run(h: &dyn Hub, args: &[String], request: Option<&Value>) -> Result<Done> {
     if let Some(body) = request {
         if args != ["rules", "set"] {
@@ -110,23 +264,25 @@ pub async fn run(h: &dyn Hub, args: &[String], request: Option<&Value>) -> Resul
     let body = match group {
         Group::Hold(cmd) => return hold::run(h, cmd).await,
         Group::Rules(Cmd::Show { section, revision }) => {
-            let (revision, document) = if let Some(n) = revision {
-                (n, store::at(h, n).await?)
-            } else {
-                let doc = store::current(h).await?;
-                (doc.revision.0, doc.value)
-            };
-            if document.get("review").is_some() {
-                crate::validate::typed(&document)?;
-            }
-            if let Some(Section::Ways) = section {
-                let kept = document.get("ways").cloned().unwrap_or_else(|| json!({}));
-                let text = ways::lines(&kept);
-                return Ok(Done::new(json!({"revision":revision,"ways":kept}), text));
+            let (revision, document) = load_revision(h, revision).await?;
+            if let Some(section) = section {
+                return show_section(section, revision, &document);
             }
             return output(json!({"revision":revision,"document":document}));
         }
-        Group::Rules(Cmd::Log) => return output(json!(store::log(h).await?)),
+        Group::Rules(Cmd::Diff { from, to }) => {
+            let (from_rev, from_doc) = load_revision(h, Some(from)).await?;
+            let (to_rev, to_doc) = load_revision(h, to).await?;
+            let diff = view::Diff::between(from_rev, &from_doc, to_rev, &to_doc);
+            let text = diff.render();
+            return Ok(Done::new(json!(diff), text));
+        }
+        Group::Rules(Cmd::Log(filter)) => {
+            filter.check()?;
+            let events = filter.apply(store::log(h).await?);
+            let text = view::log_lines(&events, filter.is_filtered());
+            return Ok(Done::new(json!(events), text));
+        }
         Group::Rules(Cmd::Set { key, value, meta }) => {
             let value: Value = serde_json::from_str(&value).context("value must be JSON")?;
             meta.request(json!({"key":key,"value":value}))

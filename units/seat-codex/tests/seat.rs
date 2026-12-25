@@ -113,9 +113,14 @@ impl Host {
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(input).unwrap();
+        let sent = stdin.write_all(input);
         drop(stdin);
         let out = child.wait_with_output().unwrap();
+        // A refused call may exit without reading its input. Its exit is still checked.
+        if let Err(e) = sent {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(matches!(out.status.code(), Some(1 | 2)), "{out:?}");
+        }
         let stdout = String::from_utf8(out.stdout).unwrap();
         let lines = stdout
             .lines()
@@ -813,7 +818,7 @@ async fn at_its_limit<T: std::fmt::Debug>(
         }
         s = started => assert_eq!(s.unwrap(), "started\n"),
     }
-    tokio::time::advance(cfg.usage_timeout).await;
+    tokio::time::advance(cfg.usage_timeout()).await;
     tokio::time::resume();
     call.await
 }
@@ -874,11 +879,53 @@ fn describe_and_health_read_the_cli() {
     // hgl-ai#4125: the time in force is shown, and a bad one stops nothing.
     let shown = "the transcript of an ended task is kept for 14d";
     assert!(health.stdout.contains(shown), "{}", health.stdout);
+    let timeouts = "usage_timeout 120s, login_timeout 900s, cleanup_timeout 5s, drain_timeout 2s";
+    assert!(health.stdout.contains(timeouts), "{}", health.stdout);
     h.set("keep_transcripts = \"soon\"");
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     let shown = format!("{shown}: keep_transcripts is not a duration");
     assert!(health.stdout.contains(&shown), "{}", health.stdout);
+}
+
+#[test]
+fn bad_or_zero_cleanup_and_drain_timeouts_keep_last_good_and_never_stop_turns() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let base = std::fs::read_to_string(&h.host_file).unwrap();
+    let set = |extra: &str| {
+        std::fs::write(&h.host_file, format!("{base}{extra}\n")).unwrap();
+    };
+
+    let valid = r#"usage_timeout = "45s"
+login_timeout = "10m"
+cleanup_timeout = "9s"
+drain_timeout = "4s""#;
+    set(valid);
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    let timeouts = "usage_timeout 45s, login_timeout 600s, cleanup_timeout 9s, drain_timeout 4s";
+    assert!(health.stdout.contains(timeouts), "{}", health.stdout);
+
+    let bad = r#"usage_timeout = "soon"
+login_timeout = "0s"
+cleanup_timeout = "0s"
+drain_timeout = "soon""#;
+    set(bad);
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    for part in [
+        "usage_timeout: not a duration",
+        "login_timeout: must be greater than 0s",
+        "cleanup_timeout: must be greater than 0s",
+        "drain_timeout: not a duration",
+        timeouts,
+    ] {
+        assert!(health.stdout.contains(part), "{}: {part}", health.stdout);
+    }
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
+    assert_eq!(h.run("codex-a", 1, MODEL, None, "do the task").code, 0);
 }
 
 #[test]
@@ -1167,6 +1214,46 @@ async fn a_cancelled_login_reaps_the_cli() {
     assert!(!dir.join("auth.json").exists());
 }
 
+/// A sign-in that does not finish within `login_timeout` times out and kills its group.
+#[tokio::test]
+async fn a_timed_out_login_respects_configured_login_timeout() {
+    use hgl_ai_seat_codex::codex::{Config, login};
+    use std::time::Duration;
+    let h = Host::new();
+    h.set("login_timeout = \"45s\"");
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let cfg = Config::load(&h.host_file, &ctx).unwrap();
+    assert_eq!(cfg.login_timeout(), Duration::from_secs(45));
+    let dir = cfg.logins.create("codex-b").unwrap();
+    fifo(&dir.join("block"));
+    let _open = held_fifo(&h.root.join("helper"));
+    let (shown_tx, shown_rx) = tokio::sync::oneshot::channel();
+    let mut shown_tx = Some(shown_tx);
+    let attempt = login::login(&cfg, "codex-b", "device", login::deadline(&cfg), |line| {
+        if line["line"] != "code" {
+            return;
+        }
+        if let Some(tx) = shown_tx.take() {
+            let _ = tx.send(());
+        }
+    });
+    tokio::pin!(attempt);
+    tokio::select! {
+        r = &mut attempt => panic!("ended before showing code: {r:?}"),
+        s = shown_rx => s.unwrap(),
+    }
+    tokio::time::pause();
+    tokio::time::advance(cfg.login_timeout()).await;
+    tokio::time::resume();
+    let failed = attempt.await.unwrap_err();
+    assert_eq!(failed.code, Some("timed-out"));
+    assert_eq!(failed.error, "the sign-in was not done in time");
+    assert_groups_gone(&h, 1);
+    assert!(!dir.join("auth.json").exists());
+}
+
 /// Review r26 4: `usage` has no exit 2, also for what the kit's parse refuses, and takes
 /// `--account=NAME` as the other commands take their flags.
 #[test]
@@ -1266,4 +1353,87 @@ fn a_run_ended_from_outside_after_started_leaves_its_session_named() {
     );
     assert_eq!(export(name).result()["code"], "forgotten");
     assert_eq!(export(&id).result()["code"], "forgotten");
+}
+
+/// #5407 (#2735): an oversized imported tag is refused for both full and replay before
+/// mutating the binding, preserving the prior session and tag.
+#[test]
+fn oversized_import_tags_are_refused_without_overwriting_the_binding() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let first = h.run("codex-a", 1, MODEL, None, "do the task");
+    let id = first.result()["session_id"].as_str().unwrap().to_string();
+    let dir = h.where_("codex-a", 1);
+    let rollout = file(&dir, &id);
+    let day = rollout.parent().unwrap();
+    let original_rollout = std::fs::read(&rollout).unwrap();
+    let original_tag = std::fs::read(dir.join("hgl-session.json")).unwrap();
+
+    let bundle = h.root.join("bundle.jsonl");
+    let exported = h.request(
+        "export",
+        json!({"account": "codex-a", "binding": binding(1),
+               "session": id, "out": bundle.to_string_lossy()}),
+    );
+    assert_eq!(exported.code, 0, "{}{}", exported.stdout, exported.stderr);
+
+    let max = hgl_ai_seat_codex::codex::session::MAX_TAG as usize;
+    let versions = ["v".repeat(max), "\"".repeat(max / 2)];
+    for (level, model) in [("full", MODEL), ("replay", OTHER)] {
+        for version in &versions {
+            let tags = json!({
+                "runtime": "codex",
+                "runtime_version": version,
+                "model": MODEL,
+                "account": "codex-a",
+            });
+            let out = h.request(
+                "import",
+                json!({
+                    "account": "codex-a",
+                    "binding": binding(1),
+                    "level": level,
+                    "in": bundle.to_string_lossy(),
+                    "tags": tags,
+                    "model": model,
+                }),
+            );
+            assert_eq!(out.code, 1, "{level}: {}", out.stdout);
+            assert_eq!(out.result()["code"], "not-accepted", "{level}");
+            assert_eq!(std::fs::read(&rollout).unwrap(), original_rollout);
+            let tag = std::fs::read(dir.join("hgl-session.json")).unwrap();
+            assert_eq!(tag, original_tag);
+            assert_eq!(std::fs::read_dir(day).unwrap().count(), 1);
+        }
+    }
+
+    // The prior binding still resumes and exports cleanly.
+    let again = h.run("codex-a", 1, MODEL, Some("gpt-5-[impl-demo#12]"), "go on");
+    assert_eq!(again.result()["session_id"], id);
+    let after = h.root.join("after.jsonl");
+    let exported = h.request(
+        "export",
+        json!({"account": "codex-a", "binding": binding(1),
+               "session": "gpt-5-[impl-demo#12]", "out": after.to_string_lossy()}),
+    );
+    assert_eq!(exported.code, 0, "{}{}", exported.stdout, exported.stderr);
+}
+
+/// #5407 (#3094): a refused call that exits before draining a large stdin still checks
+/// its exit status and output without panicking on BrokenPipe.
+#[test]
+fn refused_calls_accept_broken_pipe_while_checking_exit_and_output() {
+    let h = Host::new();
+    let payload = vec![b'x'; 256 * 1024];
+
+    let run = h.call(&["run", "--bogus"], &payload);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert_eq!(run.lines.len(), 1);
+    assert_eq!(run.result()["ended"]["kind"], "cannot-start");
+    assert!(run.stderr.contains("usage"), "{}", run.stderr);
+
+    let forget = h.call(&["forget", "--bogus"], &payload);
+    assert_eq!(forget.code, 2, "{}{}", forget.stdout, forget.stderr);
+    assert!(forget.stdout.is_empty(), "{}", forget.stdout);
+    assert!(forget.stderr.contains("usage"), "{}", forget.stderr);
 }

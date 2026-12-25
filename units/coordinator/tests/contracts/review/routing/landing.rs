@@ -115,11 +115,8 @@ pub(super) fn landed(seq: u64) -> Message {
     m.env.about.as_mut().unwrap().issue = Some(12);
     m
 }
-/// Only the played controller's note has no contract, until #2947.
 pub(super) fn keeps_contracts(p: &mut Player, unit: &UnitToml) {
-    let mut found = p.check_published(unit);
-    found.retain(|f| !f.contains("note.escalate"));
-    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(p.check_published(unit), Vec::<String>::new());
 }
 /// A reviewed candidate at HEAD whose land ask the lander accepted and lists.
 async fn queued(edit: impl FnOnce(&mut Value)) -> (Player, UnitToml, Ctx, Answering) {

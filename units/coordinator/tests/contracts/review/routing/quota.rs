@@ -605,9 +605,9 @@ pub(super) async fn held(ctx: &Ctx) -> Vec<Value> {
 }
 
 /// Each account has one place. The bridge of this bind's host gives it to the
-/// worker of another task while this seat's document is read, so when the seats
-/// are listed already (#4854).
-pub(super) async fn taken_at(p: &Player, ctx: &Ctx, bind: &Value, seat: altered::Call) -> Ctx {
+/// worker of another task just before the questions are first looked at, so when the
+/// seats are read already (#4854).
+pub(super) async fn taken_at(p: &Player, ctx: &Ctx, bind: &Value) -> Ctx {
     revise(p, "rules", "doc.rules.rules", |r| {
         for a in r["accounts"].as_object_mut().unwrap().values_mut() {
             a["workers"] = json!(1);
@@ -618,9 +618,10 @@ pub(super) async fn taken_at(p: &Player, ctx: &Ctx, bind: &Value, seat: altered:
     binding.as_object_mut().unwrap().remove("worker");
     binding["number"] = json!(1);
     let bridge = p.connect(&format!("bridge.{}", bind["host"].as_str().unwrap()));
+    let questions = |name: &str, _: &Value| name == "doc.owner.thread.";
     altered::during(
         ctx,
-        seat,
+        questions,
         Box::pin(async move {
             let doc = json!({"seat":{"kind":"worker","role":"impl","repo":"other","issue":88},
                 "repo":"other","issue":88,"bindings":[binding]});
@@ -652,8 +653,7 @@ async fn a_review_that_ran_out_is_picked_for_by_a_new_reading() {
         another_reviewer(&p, &ctx).await;
         let end = end_of_another(&p);
         if since == "a place" {
-            let own = |name: &str, _: &Value| name == "doc.bridge.seat.worker.review.demo.12";
-            ctx = taken_at(&p, &ctx, &bind, own).await;
+            ctx = taken_at(&p, &ctx, &bind).await;
         } else if since == "a question" {
             ctx = asked_at_pick(&p, &ctx, 12);
         }
@@ -683,8 +683,7 @@ async fn an_implementor_that_ran_out_is_picked_for_by_a_new_reading() {
         let answering = p.answer_requests(&unit).await;
         let end = end_of_another(&p);
         if since == "a place" {
-            let own = |name: &str, _: &Value| name == "doc.bridge.seat.worker.impl.demo.12";
-            ctx = taken_at(&p, &ctx, &bind, own).await;
+            ctx = taken_at(&p, &ctx, &bind).await;
         } else if since == "a question" {
             ctx = asked_at_pick(&p, &ctx, 12);
         }

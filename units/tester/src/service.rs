@@ -306,6 +306,7 @@ impl Unit for Tester {
             lane.figures_check(),
             lane.rustup_check(),
         ];
+        checks.extend(lane.scratch_check());
         if self.jobs.serving.lock().unwrap().is_none() {
             checks.push(Check::ok("standby", "no work until the other tester ends"));
         }
@@ -618,6 +619,9 @@ impl Worker {
             "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
             survey.kept.join(" ")
         );
+        // What a kill left: the commands of those runs have ended.
+        let lane = self.lane.clone();
+        tokio::task::spawn_blocking(move || lane.clear_scratch(None)).await?;
         // This tester has the root alone and no run has begun, so a lock file that nobody
         // holds is what a stop left, also of a run whose directory is gone.
         if let Err(e) = self.lane.live.others() {
@@ -807,15 +811,17 @@ impl Worker {
     }
     /// An error and its first cause for this host's log.
     fn logged(&self, e: &anyhow::Error) -> (String, String) {
-        let roots = self.lane.roots();
-        let known: Vec<_> = roots.into_iter().map(|root| (root, "[root]")).collect();
-        let line = |e: &(dyn std::error::Error + 'static)| {
-            crate::redact::local(&crate::recipe::logged(e), &known, HUB_MESSAGE)
-        };
-        (line(e.as_ref()), line(e.root_cause()))
+        self.lane.with_roots(|roots| {
+            let known: Vec<_> = roots.iter().map(|root| (*root, "[root]")).collect();
+            let line = |e: &(dyn std::error::Error + 'static)| {
+                crate::redact::local(&crate::recipe::logged(e), &known, HUB_MESSAGE)
+            };
+            (line(e.as_ref()), line(e.root_cause()))
+        })
     }
     fn shared(&self, text: &str, max: usize) -> String {
-        crate::redact::shared(text, &self.lane.roots(), max)
+        self.lane
+            .with_roots(|roots| crate::redact::shared(text, roots, max))
     }
     fn check_submission(r: &Value) -> Result<&str> {
         let id = field(r, "id")?;
@@ -1042,6 +1048,8 @@ impl Worker {
         }
         .await;
         self.finish_job(h, id, result).await;
+        let (lane, id) = (self.lane.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&id))).await?;
         Ok(())
     }
 
@@ -1135,7 +1143,9 @@ impl Worker {
         };
         let result = if let Some(why) = void {
             if let Ok(summary) = result {
-                let bounded = crate::summary::shared(summary, &self.lane.roots());
+                let bounded = self
+                    .lane
+                    .with_roots(|roots| crate::summary::shared(summary, roots));
                 r["tests"] = json!(bounded.tests);
                 r["steps"] = json!(bounded.steps);
                 r["errors"] = json!(bounded.errors);
@@ -1147,7 +1157,9 @@ impl Worker {
         };
         match result {
             Ok(s) => {
-                let bounded = crate::summary::shared(s, &self.lane.roots());
+                let bounded = self
+                    .lane
+                    .with_roots(|roots| crate::summary::shared(s, roots));
                 let mut summary = serde_json::to_value(&bounded)?;
                 summary["tests"] = json!(bounded.tests);
                 for k in [

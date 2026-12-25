@@ -23,6 +23,30 @@ fn sqlite(root: &Path, db: &str, query: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    ok(&out);
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+fn owner_only(path: &Path) {
+    let dir = path.is_dir();
+    let mode = if dir { 0o700 } else { 0o600 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    if dir {
+        for entry in path.read_dir().unwrap() {
+            owner_only(&entry.unwrap().path());
+        }
+    }
+}
+
 #[tokio::test]
 async fn forge_backup_restores_database_and_hub_and_rejects_incomplete_capture()
 -> anyhow::Result<()> {
@@ -42,6 +66,18 @@ async fn forge_backup_restores_database_and_hub_and_rejects_incomplete_capture()
     );
     sqlite(&root, "fixture.db", ".backup source/forge.db");
     fs::set_permissions(src.join("forge.db"), fs::Permissions::from_mode(0o600))?;
+    for name in ["active", "archived"] {
+        let repo = src.join(format!("repos/example/{name}.git"));
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&repo)?;
+        git(&repo, &["init", "--quiet", "--bare", "--template="]);
+        let tree = git(&repo, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+        let commit = git(&repo, &["commit-tree", &tree, "-m", name]);
+        git(&repo, &["update-ref", "refs/heads/main", &commit]);
+    }
+    owner_only(&src.join("repos"));
     let ini = "[database]\nDB_TYPE = sqlite3\nPATH = forge.db\n";
     write(&src.join("app.ini"), ini);
 
@@ -176,6 +212,7 @@ async fn forge_backup_restores_database_and_hub_and_rejects_incomplete_capture()
         "forge.db",
         "app.ini",
         "store/jetstream/HUB/streams/KV_doc_builder/meta.inf",
+        "repos/example/active.git/HEAD",
     ] {
         let path = off.join(file);
         let original = fs::read(&path)?;
@@ -187,6 +224,19 @@ async fn forge_backup_restores_database_and_hub_and_rejects_incomplete_capture()
         assert!(dest.read_dir()?.next().is_none());
         fs::write(path, original)?;
     }
+    let within = root.to_str().unwrap();
+    let practise = [
+        "doctor",
+        "backup",
+        mounted,
+        &pin,
+        "--verify-restore",
+        within,
+    ];
+    let practised = run(&root, &[&practise[..], &["--json"]].concat(), "");
+    ok(&practised);
+    let checks: Value = serde_json::from_slice(&practised.stdout)?;
+    assert_eq!(checks[1]["level"], "ok");
     // Restore using the mounted copy alone. Reapplying the layout could
     // conceal a missing stream, so do not provision the replacement hub.
     fs::remove_dir_all(&src)?;
@@ -205,6 +255,10 @@ async fn forge_backup_restores_database_and_hub_and_rejects_incomplete_capture()
         ),
         "ok\nactive|0\narchived|1\n"
     );
+    for name in ["active", "archived"] {
+        let repo = dest.join(format!("repos/example/{name}.git"));
+        assert_eq!(git(&repo, &["log", "--format=%s", "main"]), name);
+    }
     let mut restored = start(&dest);
     let js = async_nats::jetstream::new(connect(restored.url().to_owned()).await?);
     for (bucket, body) in records {

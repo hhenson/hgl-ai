@@ -537,10 +537,360 @@ fn a_stop_that_cuts_off_a_retry_leaves_the_first_failure() {
         assert!(text.contains(&format!("{failed} failed")), "{text}");
         assert!(text.contains("  first  [unit.log 0-12]"), "{text}");
         assert!(!text.contains("cut off"), "{text}");
-        // The ranges of the errors are of this log.
+        // The ranges of the errors are of this log, and the stop reason follows them.
+        let slice = crate::log::read(&build.opts.log_dir, &s, Some("unit"), Some("0-12")).unwrap();
+        assert_eq!(slice, b"error: first");
         let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
-        assert_eq!(log, b"error: first");
+        let expected = match exit {
+            Some(code) => {
+                format!("error: first\nhgl-ai tester: step stopped: cancelled (exit {code})\n")
+            }
+            None => "error: first\nhgl-ai tester: step stopped: cancelled\n".into(),
+        };
+        assert_eq!(log, expected.as_bytes());
     }
+}
+
+#[test]
+fn retry_limit_before_launch_appends_reason_and_preserves_first_ranges() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let recipe = "repo = 'fixture'\n[[step]]\nname = 'unit'\nrun = 'true'\ntime = '5m'\n";
+    let build = Build::from_recipe(Recipe::parse(recipe).unwrap());
+    let first = AtomicBool::new(true);
+    let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+        if first.swap(false, Ordering::SeqCst) {
+            std::fs::write(log, "error: first").unwrap();
+            return StepRun {
+                exit: Some(1),
+                ..Default::default()
+            };
+        }
+        StepRun {
+            limit: Some("time"),
+            ..Default::default()
+        }
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.steps[0].limit.as_deref(), Some("time"));
+    let slice = crate::log::read(&build.opts.log_dir, &s, Some("unit"), Some("0-12")).unwrap();
+    assert_eq!(slice, b"error: first");
+    let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+    assert_eq!(
+        log,
+        b"error: first\nhgl-ai tester: step stopped: reached its 5m time limit\n"
+    );
+    assert_eq!(s.steps[0].log_bytes, log.len() as u64);
+}
+
+struct VerifyScript<F, V> {
+    run: Script<F>,
+    verify: V,
+}
+
+impl<F, V> Executor for VerifyScript<F, V>
+where
+    F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync,
+    V: Fn() -> bool + Send + Sync,
+{
+    fn platform(&self) -> Platform {
+        self.run.platform()
+    }
+    fn kind(&self) -> &'static str {
+        self.run.kind()
+    }
+    fn sdk_names(&self) -> Vec<String> {
+        self.run.sdk_names()
+    }
+    fn sdk(&self, name: &str) -> Option<String> {
+        self.run.sdk(name)
+    }
+    fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
+        self.run.has_tool(tool)
+    }
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        self.run.run_step(ws, step, log, cancel)
+    }
+    fn collect(
+        &self,
+        ws: &Workspace,
+        cwd: &str,
+        patterns: &[String],
+        env: &[(String, String)],
+        target: crate::exec::ArtifactTarget<'_>,
+        cancel: &Cancel,
+    ) -> crate::exec::Collected {
+        self.run.collect(ws, cwd, patterns, env, target, cancel)
+    }
+    fn verify_retry(&self) -> bool {
+        (self.verify)()
+    }
+}
+
+#[test]
+fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Tracked inputs verified unchanged, but retry verification exhausted the time budget.
+    let mut build = Build::new(&[("unit", &[])]);
+    build.recipe.steps[0].time = Some("0s".into());
+    let calls = AtomicUsize::new(0);
+    let verified_calls = AtomicUsize::new(0);
+    let exec = VerifyScript {
+        run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(log, "error: first").unwrap();
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }),
+        verify: || {
+            verified_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    };
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(verified_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s.steps[0].status, StepStatus::Fail);
+    assert_eq!(s.steps[0].exit, Some(1));
+    assert_eq!(s.steps[0].limit.as_deref(), Some("time"));
+    assert_eq!(s.steps[0].reason, None);
+    assert!(s.steps[0].first_attempt.is_none());
+    assert!(!s.steps[0].flaky);
+    let slice = crate::log::read(&build.opts.log_dir, &s, Some("unit"), Some("0-12")).unwrap();
+    assert_eq!(slice, b"error: first");
+    let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+    assert_eq!(
+        log,
+        b"error: first\nhgl-ai tester: step stopped: reached its 0s time limit\n"
+    );
+    assert_eq!(s.steps[0].log_bytes, log.len() as u64);
+
+    // Fallback test-failure parsing still stays inside the first attempt's child bytes.
+    let mut build = Build::new(&[("suite", &[])]);
+    build.recipe.steps[0].time = Some("0s".into());
+    let pytest = b"=== FAILURES ===\n___ test_x ___\nassert 1 == 2\n";
+    let exec = VerifyScript {
+        run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            std::fs::write(log, pytest).unwrap();
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }),
+        verify: || true,
+    };
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.steps[0].limit.as_deref(), Some("time"));
+    assert_eq!(s.steps[0].reason, None);
+    assert_eq!(s.tests.failures.len(), 1);
+    let f = &s.tests.failures[0];
+    assert_eq!(f.name, "test_x");
+    assert!(f.end <= pytest.len() as u64, "{f:?}");
+    assert!(!f.message.contains("hgl-ai tester"), "{}", f.message);
+    let log = std::fs::read_to_string(build.opts.log_dir.join("suite.log")).unwrap();
+    assert!(log.ends_with("hgl-ai tester: step stopped: reached its 0s time limit\n"));
+
+    // Changed/unverified inputs still report verification failure even with zero budget left.
+    let mut build = Build::new(&[("unit", &[])]);
+    build.recipe.steps[0].time = Some("0s".into());
+    let calls = AtomicUsize::new(0);
+    let exec = VerifyScript {
+        run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(log, "error: first").unwrap();
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }),
+        verify: || false,
+    };
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s.steps[0].status, StepStatus::Fail);
+    assert_eq!(s.steps[0].limit, None);
+    assert_eq!(
+        s.steps[0].reason.as_deref(),
+        Some("retry refused: tracked inputs changed or could not be verified")
+    );
+    let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+    assert_eq!(log, b"error: first");
+    assert_eq!(s.steps[0].log_bytes, log.len() as u64);
+
+    // Cancellation arriving during verify_retry still takes precedence over time expiry.
+    let mut build = Build::new(&[("unit", &[])]);
+    build.recipe.steps[0].time = Some("0s".into());
+    let external = Cancel::default();
+    let cancel_in_verify = external.clone();
+    let calls = AtomicUsize::new(0);
+    let exec = VerifyScript {
+        run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(log, "error: first").unwrap();
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }),
+        verify: move || {
+            cancel_in_verify.cancel();
+            true
+        },
+    };
+    let s = build.run::<1>(&exec, &external, |_| {}).summary;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s.steps[0].status, StepStatus::Stopped);
+    assert_eq!(s.steps[0].limit, None);
+    assert_eq!(s.steps[0].reason.as_deref(), Some("the retry was stopped"));
+    let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+    assert_eq!(
+        log,
+        b"error: first\nhgl-ai tester: step stopped: cancelled\n"
+    );
+    assert_eq!(s.steps[0].log_bytes, log.len() as u64);
+}
+
+#[test]
+fn stop_diagnostic_stays_outside_parsed_child_output() {
+    use crate::cap::CapSpec;
+
+    // Cargo panic section cut off by timeout: diagnostic is in the log, not in the panic message.
+    let recipe =
+        "repo = 'fixture'\n[[step]]\nname = 'suite'\nrun = 'true'\nparser = 'cargo'\ntime = '5m'\n";
+    let build = Build::from_recipe(Recipe::parse(recipe).unwrap());
+    let child =
+        b"test a ... FAILED\n---- a stdout ----\nthread 'a' panicked at src/lib.rs:3:5:\nboom\n";
+    let exec = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, child).unwrap();
+        let run = StepRun {
+            exit: Some(143),
+            limit: Some("time"),
+            parsed_bytes: Some(child.len() as u64),
+            ..Default::default()
+        };
+        let cap = CapSpec::new(spec.mem_bytes).with_time(spec.time);
+        crate::exec::launch::append_stop_reason(log, &run, &cap).unwrap();
+        run
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.tests.failures.len(), 1);
+    let f = &s.tests.failures[0];
+    assert_eq!(f.name, "a");
+    assert!(!f.message.contains("hgl-ai tester"), "{}", f.message);
+    assert!(f.end <= child.len() as u64, "{f:?}");
+    let log = std::fs::read_to_string(build.opts.log_dir.join("suite.log")).unwrap();
+    assert!(log.ends_with("hgl-ai tester: step stopped: reached its 5m time limit (exit 143)\n"));
+
+    // CTest failure at EOF keeps its end offset inside the child output.
+    let recipe =
+        "repo = 'fixture'\n[[step]]\nname = 'suite'\nrun = 'true'\nparser = 'ctest'\ntime = '5m'\n";
+    let build = Build::from_recipe(Recipe::parse(recipe).unwrap());
+    let ctest = b"1/2 Test #1: alpha ....................   Passed    0.01 sec\n\
+                  2/2 Test #2: beta .....................***Failed    0.02 sec\n";
+    let exec = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, ctest).unwrap();
+        let run = StepRun {
+            exit: Some(143),
+            limit: Some("time"),
+            parsed_bytes: Some(ctest.len() as u64),
+            ..Default::default()
+        };
+        let cap = CapSpec::new(spec.mem_bytes).with_time(spec.time);
+        crate::exec::launch::append_stop_reason(log, &run, &cap).unwrap();
+        run
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.tests.failures.len(), 1);
+    let f = &s.tests.failures[0];
+    assert_eq!(f.name, "beta");
+    assert!(f.end <= ctest.len() as u64, "{f:?}");
+    assert!(!f.message.contains("hgl-ai tester"), "{}", f.message);
+
+    // Open pytest failure section via failed::tell excludes the supervisor diagnostic.
+    let build = Build::new(&[("suite", &[])]);
+    let pytest = b"=== FAILURES ===\n___ test_x ___\nassert 1 == 2\n";
+    let exec = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, pytest).unwrap();
+        let run = StepRun {
+            exit: Some(143),
+            limit: Some("time"),
+            parsed_bytes: Some(pytest.len() as u64),
+            ..Default::default()
+        };
+        let cap = CapSpec::new(spec.mem_bytes).with_time(spec.time);
+        crate::exec::launch::append_stop_reason(log, &run, &cap).unwrap();
+        run
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.tests.failures.len(), 1);
+    let f = &s.tests.failures[0];
+    assert_eq!(f.name, "test_x");
+    assert!(f.end <= pytest.len() as u64, "{f:?}");
+    assert!(!f.message.contains("hgl-ai tester"), "{}", f.message);
+
+    // Lines parser with custom error pattern 'time limit' produces no error on empty child output.
+    let recipe = "repo = 'fixture'\n[[step]]\nname = 'suite'\nrun = 'true'\nparser = 'lines'\n\
+                  time = '5m'\npatterns = { error = ['time limit'] }\n";
+    let build = Build::from_recipe(Recipe::parse(recipe).unwrap());
+    let exec = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, b"").unwrap();
+        let run = StepRun {
+            exit: Some(143),
+            limit: Some("time"),
+            parsed_bytes: Some(0),
+            ..Default::default()
+        };
+        let cap = CapSpec::new(spec.mem_bytes).with_time(spec.time);
+        crate::exec::launch::append_stop_reason(log, &run, &cap).unwrap();
+        run
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.errors_total, 0, "{:?}", s.errors);
+    let log = std::fs::read_to_string(build.opts.log_dir.join("suite.log")).unwrap();
+    assert_eq!(
+        log,
+        "hgl-ai tester: step stopped: reached its 5m time limit (exit 143)\n"
+    );
+}
+
+#[test]
+fn repeated_timeout_open_section_does_not_span_diagnostic_into_next_repetition() {
+    use crate::cap::CapSpec;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut build = Build::new(&[("suite", &[])]);
+    build.opts.times = 2;
+    let first = AtomicBool::new(true);
+    let rep1 = b"=== FAILURES ===\n___ test_x ___\nassert 1 == 2\n";
+    let exec = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        if first.swap(false, Ordering::SeqCst) {
+            std::fs::write(log, rep1).unwrap();
+            let run = StepRun {
+                exit: Some(143),
+                limit: Some("time"),
+                parsed_bytes: Some(rep1.len() as u64),
+                ..Default::default()
+            };
+            let cap = CapSpec::new(spec.mem_bytes).with_time(spec.time);
+            crate::exec::launch::append_stop_reason(log, &run, &cap).unwrap();
+            run
+        } else {
+            std::fs::write(log, b"starting again\n").unwrap();
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.tests.failures.len(), 1, "{:?}", s.tests.failures);
+    let f = &s.tests.failures[0];
+    assert_eq!(f.name, "test_x");
+    assert!(f.end <= rep1.len() as u64, "{f:?}");
+    assert!(!f.message.contains("hgl-ai tester"), "{}", f.message);
+    assert!(!f.message.contains("starting again"), "{}", f.message);
 }
 
 #[test]
@@ -593,7 +943,7 @@ fn build_stop_before_forwarding_prevents_retry_launch() {
         assert!(!crate::summary::render(&s).contains("retried"));
         assert_eq!(
             std::fs::read(build.opts.log_dir.join("unit.log")).unwrap(),
-            b"original failure"
+            b"original failure\nhgl-ai tester: step stopped: cancelled\n"
         );
     });
 }

@@ -553,6 +553,30 @@ impl Writers {
         !std::mem::replace(&mut self.conflict, true)
     }
 
+    /// Whether this worker has a folded `started` turn after `trigger`.
+    pub(crate) async fn started_after(
+        &self,
+        hub: &dyn Hub,
+        seat: &Value,
+        trigger: u64,
+    ) -> anyhow::Result<bool> {
+        for id in self.originals.events.keys() {
+            if let Some(m) = hub.fetch(id).await?
+                && m.place.seq > trigger
+                && m.body["phase"] == "started"
+                && m.body["seat"] == *seat
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a turn with this ID has an `ended` or `failed` link recorded.
+    pub(crate) fn has_ended(&self, turn_id: &str) -> bool {
+        self.ends.values().any(|link| link.id == turn_id)
+    }
+
     pub fn record(&mut self, m: &Message) -> anyhow::Result<bool> {
         let b = &m.body;
         // A legacy key lacks its original event. A new delivery cannot show

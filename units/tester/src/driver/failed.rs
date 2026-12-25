@@ -16,7 +16,7 @@ pub(super) fn tell(opts: &Options, log: &Path, done: &mut Completion) {
     // Without a name in the row, the file is not this result's output.
     let text = row.log.as_ref().map(|_| read_log(log)).unwrap_or_default();
     if !parsed.has_failed()
-        && let Some(found) = parse::failed_tests(&text, opts.times)
+        && let Some(found) = failed_in_child(&text, &done.child_ranges, opts.times)
     {
         parsed.tests = found.tests;
         parsed.unnamed = found.unnamed;
@@ -102,4 +102,21 @@ fn last_lines(text: &[u8], part: Range<usize>, lines: u32) -> (Range<usize>, usi
     let start = start.max(part.len().saturating_sub(crate::log::MAX as usize));
     let before = part[..start].iter().filter(|b| **b == b'\n').count();
     (from + start..from + part.len(), before)
+}
+
+/// Parse failed tests from only the child-output ranges of `text`, keeping each
+/// slice bounded so open failure sections never span supervisor diagnostics.
+fn failed_in_child(text: &[u8], ranges: &[Range<u64>], times: u32) -> Option<parse::Parsed> {
+    let slices: Vec<(u64, &[u8])> = ranges
+        .iter()
+        .filter_map(|r| {
+            let start = text.len().min(r.start as usize);
+            let end = text.len().min(r.end as usize).max(start);
+            (start < end).then_some((start as u64, &text[start..end]))
+        })
+        .collect();
+    if slices.is_empty() {
+        return None;
+    }
+    parse::failed_tests_in_slices(&slices, times)
 }

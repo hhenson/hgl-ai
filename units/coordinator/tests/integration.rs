@@ -807,6 +807,12 @@ async fn the_built_program_tells_the_controller_once_of_a_gate_that_never_runs()
     let reason = told[0]["reason"].as_str().unwrap();
     assert!(reason.contains("the gate was not run"), "{reason}");
     assert!(reason.contains("no builder"), "{reason}");
+    let controller = Seat::Control {
+        name: "controller".into(),
+    };
+    let notes = played.notes(&controller, &["note.escalate"]).await;
+    let text = notes[0].body["text"].as_str().unwrap();
+    assert!(text.contains("the gate was not run"), "{text}");
 
     let task = format!("doc.state.task.hgl-ai.{FIRST}");
     let mut doc = played.state.doc_get(&task).await.unwrap().unwrap();

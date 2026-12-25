@@ -142,15 +142,21 @@ async fn more_than_rights_is_refused_and_writes_nothing() -> Result<()> {
     live.give(request(&[1], &[(1, true)])?).await?;
     live.untouched(2).await?;
 
-    // Another setting beside the rights.
+    // Another setting beside the rights, including one a reload could take.
     let files = live.files()?;
-    let mut larger = live.p.clone();
-    larger.memory_mib -= 1;
-    let request = request(&[2], &[(2, false)])?;
-    let why = give_rights(&larger, &live.manager, request).await;
-    let why = why.unwrap_err().to_string();
-    assert!(why.contains("run install apply first"), "{why}");
-    assert!(live.files()? == files);
+    for change in [
+        |p: &mut Profile| p.memory_mib -= 1,
+        |p: &mut Profile| p.memory_mib += 1,
+        |p: &mut Profile| p.stream_consumers += 1,
+    ] {
+        let mut other = live.p.clone();
+        change(&mut other);
+        let req = request(&[2], &[(2, false)])?;
+        let why = give_rights(&other, &live.manager, req).await;
+        let why = why.unwrap_err().to_string();
+        assert!(why.contains("run install apply first"), "{why}");
+        assert!(live.files()? == files);
+    }
 
     // A key that root keeps, and a hub that does not start with its host.
     let by_root = live.p.home.join("by-root");
@@ -173,6 +179,83 @@ async fn more_than_rights_is_refused_and_writes_nothing() -> Result<()> {
     live.manager.enabled.set(true);
     live.give(nothing()?).await?;
     live.untouched(2).await
+}
+
+/// hgl-ai#5418: a hub from before hgl-ai#5403 that already has a rights record must not
+/// silently gain `jetstream.limits` from `install rights`.
+#[tokio::test]
+async fn pre_5403_hub_with_rights_record_refuses_install_rights() -> Result<()> {
+    let live = Live::start(hub::contracts()?).await?;
+    live.give(request(&[1], &[(1, true)])?).await?;
+    live.untouched(1).await?;
+
+    let conf = live.conf()?;
+    let line = "  limits { default_max_consumers: 10000 }\n";
+    let (_, orig_body) = conf.split_once('\n').unwrap();
+    let body = orig_body.replacen(line, "", 1);
+    assert_ne!(body, orig_body);
+    let pre_name = hub::text_generation(&format!("server_name: x\n{body}"))?;
+    let pre_conf = format!("server_name: {pre_name}\n{body}");
+    write(&live.paths.root.join("nats.conf"), &pre_conf)?;
+    write(&live.paths.root.join("generation"), &pre_name)?;
+    live.manager.launch(&pre_conf);
+
+    let files = live.files()?;
+    let (_, synthesized) = profile(&live.p.home)?;
+    assert_eq!(synthesized.stream_consumers, 10_000);
+    let req = request(&[2], &[(2, false)])?;
+    let why = give_rights(&synthesized, &live.manager, req)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("more than rights would change"), "{why}");
+    assert!(live.files()? == files);
+    Ok(())
+}
+
+/// hgl-ai#5418: an interrupted `install apply` that wrote a new limit before `SIGHUP`
+/// must not be activated by `install rights`.
+#[tokio::test]
+async fn pending_limit_reload_from_interrupted_apply_is_refused_by_install_rights() -> Result<()> {
+    let live = Live::start(hub::contracts()?).await?;
+    live.give(request(&[1], &[(1, true)])?).await?;
+    live.untouched(1).await?;
+
+    let mut raised = live.p.clone();
+    raised.stream_consumers = 20_000;
+    live.manager.interrupt.set(true);
+    let err = run(&raised, &live.manager, Mode::Apply).await.unwrap_err();
+    assert_eq!(err.to_string(), "interrupted");
+    live.untouched(1).await?;
+
+    let files = live.files()?;
+    let (_, disk) = profile(&live.p.home)?;
+    assert_eq!(disk.stream_consumers, 20_000);
+    let req = request(&[2], &[(2, false)])?;
+    let why = give_rights(&disk, &live.manager, req)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("run install apply first"), "{why}");
+    assert!(live.files()? == files);
+    live.untouched(1).await?;
+
+    let mut bigger = live.p.clone();
+    bigger.memory_mib *= 2;
+    live.manager.interrupt.set(true);
+    let err = run(&bigger, &live.manager, Mode::Apply).await.unwrap_err();
+    assert_eq!(err.to_string(), "interrupted");
+    let files = live.files()?;
+    let (_, disk) = profile(&live.p.home)?;
+    assert_eq!(disk.memory_mib, bigger.memory_mib);
+    let req = request(&[2], &[(2, false)])?;
+    let why = give_rights(&disk, &live.manager, req)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("run install apply first"), "{why}");
+    assert!(live.files()? == files);
+    live.untouched(1).await
 }
 
 /// Cut off before each file, and so also between the file and the reload.

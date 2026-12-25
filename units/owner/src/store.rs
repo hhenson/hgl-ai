@@ -35,6 +35,7 @@ use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, closed_note_text, fold, note_text, refuse},
     gate,
     import::{answer_decision, mark_id},
+    links::Links,
     mend,
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
@@ -1136,9 +1137,11 @@ pub(crate) async fn replaceable(hub: &dyn Hub, older: &DecisionRef) -> Result<()
     }
 }
 
-/// Fix what the event of `request` says, before the record's revision `of` is written over.
+/// Fix what the event of `request` says, and the last event's place before it, before the
+/// record's revision `of` is written over.
 async fn plan(hub: &dyn Hub, request: &str, event: &Value, of: Revision) -> Result<()> {
     let name = pending_name(request);
+    let mut after = None;
     // Without the document the input is finished, and the record's write finds that.
     while let Some(doc) = hub.doc_get(&name).await? {
         let mut value = doc.value;
@@ -1147,6 +1150,13 @@ async fn plan(hub: &dyn Hub, request: &str, event: &Value, of: Revision) -> Resu
         }
         value["event"] = event.clone();
         value["of"] = json!(of.0);
+        if value["after"].as_u64().is_none() {
+            let tail = match after {
+                Some(seq) => seq,
+                None => *after.insert(hub.events_tail().await?.seq),
+            };
+            value["after"] = json!(tail);
+        }
         if written(hub.doc_update(&name, value, doc.revision).await)? {
             break;
         }
@@ -1181,13 +1191,21 @@ pub(crate) async fn replace(
 }
 
 /// The steps of a decision after its record: the mark on the one that it replaces, and the
-/// event as it was planned.
-async fn announce(hub: &dyn Hub, ev: &Event, id: String, limits: &Limits) -> Result<()> {
+/// event as it was planned. `repeated`: the record already had the request, so an earlier run
+/// may have published the event, longer ago than the hub knows an id again.
+async fn announce(
+    hub: &dyn Hub,
+    ev: &Event,
+    id: String,
+    repeated: bool,
+    limits: &Limits,
+) -> Result<()> {
     let doc = hub.doc_get(&pending_name(&ev.id)).await?;
     // Recorded and with no plan: it was finished before, and is asked again.
-    let Some(event) = doc.and_then(|d| d.value.get("event").cloned()) else {
+    let Some(doc) = doc.filter(|d| d.value.get("event").is_some()) else {
         return Ok(());
     };
+    let event = doc.value["event"].clone();
     if let Body::Decide {
         replaces: Some(older),
         ..
@@ -1199,8 +1217,13 @@ async fn announce(hub: &dyn Hub, ev: &Event, id: String, limits: &Limits) -> Res
         };
         replace(hub, older, &newer, limits).await?;
     }
+    let event_id = derived("event", &ev.id);
+    let after = doc.value["after"].as_u64().unwrap_or_default();
+    if repeated && let Some(seq) = published(hub, DECIDED, &event_id, after).await? {
+        return placed(hub, &ev.thread, seq).await;
+    }
     let about = event["issue"].as_str().and_then(parse_issue);
-    let mut draft = Draft::new(DECIDED, event).id(derived("event", &ev.id));
+    let mut draft = Draft::new(DECIDED, event).id(event_id);
     if let Some((repo, issue)) = about {
         draft = draft.about(About {
             repo: Some(repo),
@@ -1351,6 +1374,9 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
     };
     if let Body::Ask(ask) = &ev.body {
         fold(None, &ev, "")?;
+        if release.is_none() {
+            ask.check_references().map_err(refuse)?;
+        }
         let how = Opened {
             by: ev.id.clone(),
             seat,
@@ -1506,7 +1532,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
     if matches!(body, Body::Accept { .. } | Body::Act { .. }) {
         gate::proved(msg)?;
     }
-    if let Body::Accept { touched_at, .. } = &body
+    if let Body::Accept { touched_at, .. } | Body::Act { touched_at, .. } = &body
         && touched_at.is_some()
         && signed.via != Some(Via::Page)
     {
@@ -1633,23 +1659,33 @@ fn tap(i: &Input) -> Option<(&str, gate::Tap)> {
     Some((proposal, tap))
 }
 
+/// The bytes that a note with this text takes on the hub, at most.
+fn note_size(text: &str) -> usize {
+    encode(&text).to_string().len() + ENVELOPE_ROOM
+}
+
 /// The note's text, with less of the agent's text where the hub would not take it. The
-/// size of the smallest one, where that is too large too.
+/// size of the smallest one, where that is too large too. Its links to `forge` are left out
+/// where they do not fit, so they never make it too long.
 fn fitting(
     t: &Thread,
     body: &Body,
     signed: &Signed,
     at: &str,
     quote: usize,
+    forge: Option<&str>,
 ) -> std::result::Result<Option<String>, usize> {
+    let links = Links::of(forge, t);
     let mut quote = quote;
     loop {
         let Some(text) = note_text(t, body, signed, at, quote) else {
             return Ok(None);
         };
-        let size = encode(&text).to_string().len() + ENVELOPE_ROOM;
+        let size = note_size(&text);
         if size <= MAX_MESSAGE_BYTES {
-            return Ok(Some(text));
+            let linked = links.text(&text);
+            let fits = note_size(&linked) <= MAX_MESSAGE_BYTES;
+            return Ok(Some(if fits { linked } else { text }));
         }
         if quote <= 1024 {
             return Err(size);
@@ -1731,7 +1767,7 @@ async fn check(hub: &dyn Hub, i: &Input, limits: &Limits, console: Option<&str>)
     if let Some(old) = &old {
         decided(hub, &i.ev, old, &next).await?;
     }
-    if let Err(size) = fitting(&next, &i.ev.body, &i.signed, &i.ev.at, limits.quote) {
+    if let Err(size) = fitting(&next, &i.ev.body, &i.signed, &i.ev.at, limits.quote, None) {
         return Err(refuse(format!(
             "too long to deliver: its note would be {size} bytes, over the hub's limit of \
              {MAX_MESSAGE_BYTES}; shorten it by {} bytes or more",
@@ -1763,7 +1799,12 @@ fn kept_size(mut t: Thread, id: &str, limits: &Limits) -> usize {
 
 /// The plain button that the input is.
 fn button(i: &Input) -> Option<gate::Button> {
-    let Body::Act { act, request } = &i.ev.body else {
+    let Body::Act {
+        act,
+        request,
+        touched_at,
+    } = &i.ev.body
+    else {
         return None;
     };
     Some(gate::Button {
@@ -1771,6 +1812,8 @@ fn button(i: &Input) -> Option<gate::Button> {
         user: i.signed.user.clone().filter(|user| !user.is_empty()),
         act: *act,
         asks: request.clone(),
+        relayed: i.signed.relayed,
+        touched_at: touched_at.clone(),
     })
 }
 
@@ -1944,7 +1987,7 @@ async fn steps(
     if let (Body::Decide { .. } | Body::Correct { .. } | Body::Strike { .. }, Some(id)) =
         (&i.ev.body, &taken.decision)
     {
-        announce(hub, &i.ev, id.clone(), limits).await?;
+        announce(hub, &i.ev, id.clone(), taken.repeated, limits).await?;
         return Ok(taken);
     }
     let how = opened(hub, &taken.thread).await?;
@@ -1991,7 +2034,12 @@ async fn steps(
 
 /// The place of the event `id` of `kind` among those after the place `after`. `None`: the hub
 /// holds none, so it was not published, or is past the age of the events.
-async fn published(hub: &dyn Hub, kind: &str, id: &str, after: u64) -> Result<Option<u64>> {
+pub(crate) async fn published(
+    hub: &dyn Hub,
+    kind: &str,
+    id: &str,
+    after: u64,
+) -> Result<Option<u64>> {
     let through = hub.events_tail().await?;
     let filters = [kind.to_owned()];
     let mut at = Place::new(EVENTS, after);
@@ -2076,8 +2124,13 @@ fn event_body(i: &Input, t: &Thread) -> Option<(&'static str, Value)> {
 }
 
 /// Send the note that carries the unit's own event `msg` to the thread's seat. Unit release
-/// reads the event itself.
-pub async fn deliver(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()> {
+/// reads the event itself. `forge` is the forge's address, for the links in it.
+pub async fn deliver(
+    hub: &dyn Hub,
+    msg: &Message,
+    limits: &Limits,
+    forge: Option<&str>,
+) -> Result<()> {
     let invalid = |why: String| Error::Hub(HubError::Invalid(why));
     let id = msg.body["id"].as_str().unwrap_or_default();
     let (Some((t, _)), Some(how)) = (thread_doc(hub, id).await?, opened(hub, id).await?) else {
@@ -2119,7 +2172,7 @@ pub async fn deliver(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()
         });
     }
     let answer = matches!(body, Body::Answer { .. });
-    let text = match fitting(&t, &body, &signed, &at, limits.quote) {
+    let text = match fitting(&t, &body, &signed, &at, limits.quote, forge) {
         Ok(Some(text)) => text,
         Ok(None) => return Err(invalid(format!("{} makes no note", msg.env.kind))),
         Err(size) => return Err(invalid(format!("its note would be {size} bytes"))),

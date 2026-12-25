@@ -1,17 +1,22 @@
 # Notifier
 
-First slice of hgl-ai#2400: what is urgent, and each release that is out, goes to the owner
+Part of hgl-ai#2400: what is urgent, and each release that is out, goes to the owner
 **at once**, by push or email, and is tried again until a channel takes it. Only a row of `wakes`
-at the stage `instead` lets one wait, for some minutes ("An event that waits"). The digest, the
-report and stalls follow ("Left", below).
+at the stage `instead` lets one wait, for some minutes ("An event that waits"). It also keeps the owner's
+report ("The report") and times the gates ("Gate speed"). The digest and stalls follow
+("Left", below).
 
-- Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `note.wake.v1`, the kit's `health`, and
+- Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `doc.notifier.report.v1`,
+  `doc.notifier.wakes.v1`, `note.wake.v1`, the kit's `health`, and
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
   `evt.release.published.v1`, `evt.release.stopped.v1`, every `evt.<unit>.override`
-  (`override-record.v1`) and `doc.rules.v2`.
-- Commands: `hgl-ai notifier serve`, `health`, `wakes`, `override skip|unskip MESSAGE --reason ...`.
+  (`override-record.v1`) and `doc.rules.v2`. For the report `evt.owner.answer.v1`,
+  `doc.state.task.v1`, `doc.state.host.v1` and `doc.state.day.v1`, and for the
+  gate speed `evt.scheduler.tick.v1`, `doc.builder.build.v2` and `doc.tester.run.v2`.
+- Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
+  `hgl-ai report post`, `report list`, `report show`.
 
 ## What is sent
 
@@ -121,10 +126,12 @@ line of its message as the title.
      oldest day first. The limit of a day then counts the notes of all of them.
   3. The oldest days are dropped.
   4. Last, gatherings end whose note is out and whose events wait for its answer.
-- `hgl-ai notifier wakes` shows each day by row, for `keep_days`. The health check `wakes`
-  shows today and seven days. A row at another stage is counted as another row. Where rows
-  were counted together, health warns and shows their sum on a line of its own, a row's own
-  counts as "at least", and its notes as the limit counts them.
+- `hgl-ai notifier wakes [--open] [--day YYYYMMDD | --days N] [--event PREFIX] [--stage count|beside|instead]`
+  shows each day by row, for `keep_days`, filtered by day, count of recent days, event prefix or
+  stage, and with `--open` includes currently open wake groups from `doc.notifier.wakes`. The
+  health check `wakes` shows today and seven days. A row at another stage is counted as another
+  row. Where rows were counted together, health warns and shows their sum on a line of its own,
+  a row's own counts as "at least", and its notes as the limit counts them.
 
 ### An event that waits
 
@@ -154,17 +161,83 @@ when the hub took it. One that joins a wake waits until the end of that wake's f
   note says `beside`.
 - The health check `delivery` says how many are held, which is no warning.
 
+## The report
+
+`hgl-ai report post --from SEAT (--body TEXT | --body-file FILE)` writes `doc.notifier.report`
+(v2's `status post`). `SEAT` is `HGL_AI_SEAT` where `--from` is not given, and `-` is standard
+input. A body has at most 64 KiB. The document is the notifier's own, so the command goes with
+`[notifier.hub]`: it runs where that key can be read, and not in a role's turn. The service need
+not run, but it has to have started once on the hub.
+
+A report covers the time since the one before it, or since the service's first start:
+
+- `overrides` are counted by unit and way. `count` has the refused ones too.
+- `aside` has each message that a `skip` set aside and no `unskip` gave again. Its `kind` is
+  `unknown` for a note and for an event that the notifier does not consume: no record that it
+  may read names it.
+- `decisions` are the owner's answers, the newest 50, masked and cut to 360 characters.
+- `questions` are those still open, the newest 50, also from before that time. One goes when the
+  owner answers it, its own seat withdraws it or the operator closes its thread.
+- `reports` keeps the newest 20, up to 512 KiB. `more_reports` counts the earlier ones that are
+  gone.
+- `train` and `conflicts` are not written. A `review_checkpoint` that is there stays.
+
+The events are read by their places on the hub, so a restart loses and repeats nothing. `read`,
+the `seat` of a question and the `sender` of each of `reports` are the notifier's own parts of the
+document. Of the reports posted before each had its `sender`, only the newest has one, from the
+document's own.
+
+`hgl-ai report list [--days N] [--max N] [--from SEAT]` shows the reports of 7 days, at most 20, the newest
+first, and what the newest covers. In its text view it appends the task table from
+`doc.state.task.*` (one row per task, deriving nothing of its own), paused hosts and active
+dispatch holds from `doc.state.host.*` and `doc.rules.rules`, and yesterday's landings from
+`doc.state.day.<YYYY-MM-DD>`. Missing or unreadable state or rules documents degrade only their
+own section, and secrets and home paths are masked. `--periodic YYYYMMDDTHHMMSSZ` looks for the
+report whose first line is `Periodic status for` that time. It says `absent` only where the
+document still holds each report since then, and fails otherwise.
+
+`--from SEAT` lists only that seat's reports, chosen before `--max` cuts them. It does not go with
+`--periodic` or `--gate-speed`. The rest of the document stays that of the newest report, whoever
+posted it. A report without a `sender` is no seat's.
+
+`hgl-ai report show [N] [--from SEAT]` prints one report whole, with its time, sender and `seq`, and
+with `--json` as one object. `N` counts from the newest, which is 1 and the default, over all the
+reports held or over those of `SEAT`. Where there is no such report it fails and says how many are
+held. In both commands `HGL_AI_SEAT` does not stand in for `--from`.
+
+## Gate speed
+
+With `gate_speed` set, each tick of the schedule `gate-speed` asks for the UTC hour that is over:
+how long the gates of these repositories took on Linux and macOS, with the median, the p90 and the
+hour before it. `hgl-ai report list --gate-speed` shows the last 24 hours' reports.
+
+- **A gate** is a build with the purpose `gate` that passed or failed, and the first release run of
+  it that passed or failed. Its time is the `wall_ms` of both, without the waits between, and it
+  counts in the hour in which the last one ended. v2 had both in one run. Reused work and a build
+  with a step left out do not count.
+- **An hour waits** while a gate that was asked by its end has no result, up to 6 hours after the
+  gate was asked. Then the hours that ended in that time are reported as partial, and no later
+  hour counts that gate as open. It is tried each minute, and no urgent event waits for it. Hours that were
+  missed are reported in their order at the next tick.
+- **The page.** The first hour in which the first repository has a median under 15 minutes on both
+  platforms, and whose records are complete, sends the owner one urgent item,
+  `doc.notifier.item.gate-speed-lift`, delivered as any other. No row of `urgent` covers it, and it
+  is sent once for a hub.
+- `doc.notifier.gate-speed`, this unit's own, holds the reports, the hours asked and reported, and
+  the page. The health check `gate-speed` shows how far it is.
+
 ## Settings
 
 `[notifier]` of the host file. It is read again before each message, each attempt and each
 health check, so no change needs a restart. A bad value keeps the last good one of its key.
-The health check `settings` shows the values in force and what is wrong. `hgl-ai notifier
-health` after a change tries waiting items on new channels at once.
+The health check `settings` shows the values in force and what is wrong. `req.notifier.health`
+on the running service after a change tries waiting items on new channels at once.
 
 ```toml
 [notifier]
 console_url = "https://console.example"                       # optional
 issue_url = "https://forge.example/owner/{repo}/issues/{n}"   # optional
+gate_speed = ["release-repo", "other-repo"]                    # optional, see "Gate speed"
 
 [notifier.hub]
 url = "nats://hub.example"
@@ -206,6 +279,22 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `first_start_minutes` | 60 | 0 to 20160 | See "Delivery" |
 | `release_headlines` | 5 | 1 to 20 | Headlines in the message of a release |
 
+## Health of a host
+
+`hgl-ai notifier health [--json]` (and `hgl-ai-notifier health [--json]`) checks what the
+notifier needs of its host offline. It asks no hub, writes nothing, and masks ntfy topics and
+secrets. The running service answers `req.notifier.health` with its own state. `--json` emits
+`health.v1`. It exits with 1 if a check fails, 0 if checks only pass or warn, and 2 on extra
+arguments or `--request`.
+
+| Check | Warns | Fails |
+| --- | --- | --- |
+| `settings` | A value of `[notifier]`, a channel, or `[notifier.tuning]` is invalid | The host file cannot be read or parsed, or `[notifier]` is not a table |
+| `channels` | No `[[notifier.notify]]` channel is in force (omitted when one is set) | |
+| `credential` | | `[notifier.hub]` is missing or invalid, its `url` is empty, or its `credential` is not a readable regular file |
+
+Without a readable host file, `channels` and `credential` are omitted.
+
 ## Source in v2
 
 Copied at `fae84b3177ab514c1e0b390b6f6fa8a98cfec344`.
@@ -216,6 +305,29 @@ Copied at `fae84b3177ab514c1e0b390b6f6fa8a98cfec344`.
 | `Notify`, `SmtpTls` and the channel checks of `crates/config/src/console.rs` | `src/channel.rs` | `to` is required: there are no console users here |
 | `on_new_question`, `on_status_from`, `tell_status`, `send_disk`, `p1_retry`, `disk_retry`, `p1_backoff`, `p1_loop`, `restore`, `restore_disk`, `undelivered` of `crates/console/src/service.rs` | `src/item.rs`, `src/sender.rs`, `src/service.rs` | The lists under `P1_KEY` and `DISK_KEY` are one document for each item, each with its own wait. The rules' rows replace the alert markers |
 
+Copied at `825164c7a`, the commit that hgl-ai#5320 was checked at.
+
+| From | To | Changed |
+| --- | --- | --- |
+| `crates/gh/src/coord/gate_speed.rs` | `src/gate_speed.rs` | One document in place of the keys `coord.gate-speed.*`. The page is an item. The comment on the forge is not carried |
+| `crates/gh/src/coord/build_speed.rs` | `src/build_speed.rs` | The builder's and the tester's records in place of v2's runs. Each has one writer, so v2's proof by delivery, movement and archive is gone |
+| `status_post`, `statuses`, `periodic_status` of `crates/owner/src/lib.rs`, the shape of `digest.rs`, `is_periodic_for` of `crates/proto/src/runbook.rs` | `src/report.rs` | One document in place of a stream |
+
+**The hourly comment on hgl-ai#1794 is not carried:** the notifier may not ask for
+`req.forge.write` (`contracts/forge/hub.toml`), and the report is its document. So these tests of
+`gate_speed.rs`, all of that comment or of v2's stream, have nothing to test here:
+`a_lost_reply_waits_for_the_original_writer_even_after_rotation`,
+`a_hold_during_the_dispatch_save_leaves_the_report_retryable`,
+`github_report_retries_only_after_a_confirmed_http_refusal`,
+`forgejo_comment_windows_resume_and_settle_a_marker_before_the_tail`,
+`offset_comment_scan_revisits_a_marker_shifted_by_deletion`,
+`deletion_between_offset_reads_keeps_the_resend_pending`,
+`github_resend_requires_verified_coverage_and_can_resend_after_twenty_comments`,
+`a_verified_101_comment_range_resends_once_across_recovery_calls`,
+`incomplete_github_pagination_keeps_the_report_pending`,
+`resend_read_limit_leaves_report_pending_and_the_hourly_lease_available` and
+`a_stream_duplicate_ack_cannot_substitute_for_the_protected_gate_page`.
+
 From units: the line layout of `redact.rs` and the shape of `settings.rs` from the coordinator,
 `schema.rs`, `build.rs` and `way.rs` from usage.
 
@@ -225,8 +337,13 @@ From units: the line layout of `redact.rs` and the shape of `settings.rs` from t
 - The digest at `evt.scheduler.tick`, with the hourly `p2` batch, `evt.lander.landed`, the
   overrides and what is set aside. It can read the events by place, so nothing that is
   passed over now is lost to it while the hub holds it.
-- `doc.notifier.report`, `hgl-ai report post` and `list`, and the gate-speed report with its
-  page.
+- What v2 appended to a report that still remains: the review table (paused hosts and active
+  holds, yesterday's landings from `doc.state.day`, and the task table from `doc.state.task`
+  are appended in `report list`).
+- A report from a role's turn: v2's controller posted it there. It needs a request to the notifier,
+  which no contract has (hgl-ai#5344).
+- No unit sends `evt.scheduler.tick` yet, so no gate-speed report is made until the scheduler is
+  there.
 - A question that was answered, not withdrawn, before a channel took it is still sent.
 
 Run `sh ci/v3-gate.sh --hub notifier` on Linux, and with `--integration` for the real program

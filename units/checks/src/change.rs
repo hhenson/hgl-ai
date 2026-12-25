@@ -23,7 +23,7 @@ use crate::{
     finding::{Finding, Report},
     options::Options,
     source::Input,
-    test_sleeps,
+    test_sleeps, test_time,
 };
 
 /// The targets that are no unit: a caller names one where it names a unit, so no
@@ -32,7 +32,9 @@ const RESERVED: [&str; 3] = ["contracts", "kit", "repository"];
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, true)?;
-    check(&Input::read(ctx, &options, true)?)?.finish()
+    check(&Input::read(ctx, &options, true)?)?
+        .only(&options.rules)
+        .finish()
 }
 
 /// A plain repository path: relative, with no empty, `.` or `..` part.
@@ -176,6 +178,7 @@ pub fn check(input: &Input) -> Result<Report> {
             base.as_ref(),
             &diff,
         )?);
+        report.extend(test_time::check(input.head.as_ref(), base.as_ref(), &diff)?);
     }
     // A batch may cross areas where each member alone keeps the rule (hgl-ai#3075), and
     // each must keep it, also where the members' sum does. A request gives trees and no

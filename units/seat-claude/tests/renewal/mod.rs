@@ -356,27 +356,6 @@ fn a_new_sign_in_goes_to_every_binding() {
     std::fs::write(&file, request.to_string()).unwrap();
     let args = ["login", "--request", file.to_str().unwrap(), "--json"];
     let out = h.call(&args, b"good-code\n");
-    // A login directory of its own needs Linux: elsewhere the sign-in is refused and
-    // nothing is bound or written (hgl-ai#4557; tests/seat.rs tells the two apart too).
-    if !cfg!(target_os = "linux") {
-        assert_eq!(
-            (out.code, &out.result()["code"]),
-            (1, &json!("not-available")),
-            "{}{}",
-            out.stdout,
-            out.stderr
-        );
-        assert_eq!(copy(&login), cleared());
-        assert_eq!(account(&login), before);
-        assert!(login.join("renewal.offer").exists());
-        // Both bindings are as set up above.
-        assert_eq!(copy(&one), sign_in("x", "y", i64::MAX));
-        assert!(!one.join(".credentials.json.hgl").exists());
-        assert_eq!(copy(&two), sign_in("access-0", "refresh-0", FAR));
-        let part = std::fs::read_to_string(two.join(".credentials.json.hgl")).unwrap();
-        assert_eq!(part, sign_in("x", "z", i64::MAX).to_string());
-        return;
-    }
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     for dir in [&login, &one, &two] {
         assert_eq!(copy(dir)["claudeAiOauth"]["accessToken"], "stand-in-access");
@@ -766,4 +745,82 @@ fn a_login_without_its_file_stays_signed_out() {
     let out = h.run("claude-a", 1, OPUS, None, "go on");
     let why = out.result()["ended"]["why"].as_str().unwrap();
     assert!(why.contains("not signed in"), "{why}");
+}
+
+/// As on macOS, where the CLI's own renewal wants the keychain (hgl-ai#5426): settle `login`
+/// by the refresh token, on every platform of the tests.
+async fn settle_by_exchange(h: &Host, login: &Path) {
+    use hgl_ai_seat_claude::claude::{Config, renewal};
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let mut cfg = Config::load(&h.host_file, &ctx).unwrap();
+    cfg.keychain = true;
+    drop(renewal::settle(&cfg, login, renewal::now()).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_renewal_by_the_refresh_token_reaches_the_login_and_its_bindings() {
+    let h = Host::new();
+    let login = login(&h, FAR, "refresh-0");
+    let (one, two) = (h.where_("claude-a", 1), h.where_("claude-a", 2));
+    write(&login, &sign_in("access-0", "refresh-0", ENDED));
+    settle_by_exchange(&h, &login).await;
+    for dir in [&login, &one, &two] {
+        assert_eq!(copy(dir), renewed(1), "{}", dir.display());
+    }
+    assert!(!login.join("renewal").exists());
+    // What a worker's CLI renewed is renewed by the vendor first, here too.
+    vendor_takes(&h, "refresh-w");
+    write(&one, &sign_in("access-w", "refresh-w", FAR + 9));
+    settle_by_exchange(&h, &login).await;
+    assert_eq!(vendor(&h), ["renewed"; 2]);
+    assert!(!login.join("renewal.offer").exists());
+}
+
+/// A refused token is not tried again, and one without an answer is.
+#[tokio::test]
+async fn a_renewal_by_the_refresh_token_tells_a_refusal_from_no_answer() {
+    let h = Host::new();
+    let login = login(&h, ENDED, "refresh-0");
+    let old = copy(&login);
+    let down = h.root.join("vendor/down");
+    std::fs::write(&down, "").unwrap();
+    settle_by_exchange(&h, &login).await;
+    assert_eq!(copy(&login), old);
+    assert_eq!(vendor(&h), Vec::<String>::new());
+    std::fs::remove_file(&down).unwrap();
+    settle_by_exchange(&h, &login).await;
+    assert_eq!(copy(&login), renewed(1));
+
+    let gone = sign_in("access-x", "refresh-x", ENDED);
+    write(&login, &gone);
+    for _ in 0..2 {
+        settle_by_exchange(&h, &login).await;
+        assert_eq!(copy(&login), gone);
+    }
+    assert_eq!(vendor(&h), ["renewed", "refused"]);
+}
+
+/// A worker can write anything as its sign-in: a token that no environment can hold is
+/// refused and holds up no `forget`, and scopes that are none are not asked for.
+#[tokio::test]
+async fn an_odd_offer_is_refused_or_put_right_before_the_exchange() {
+    let h = Host::new();
+    let login = login(&h, FAR, "refresh-w");
+    let real = copy(&login);
+    let one = h.where_("claude-a", 1);
+    for odd in ["x\0y".to_owned(), "x y".to_owned(), "x".repeat(200_000)] {
+        write(&one, &sign_in("access-x", &odd, FAR + 5));
+        settle_by_exchange(&h, &login).await;
+        assert_eq!(copy(&one), real);
+    }
+    assert_eq!(vendor(&h), Vec::<String>::new());
+    let mut offer = sign_in("access-w", "refresh-w", FAR + 1);
+    offer["claudeAiOauth"]["scopes"] = json!(["   ", "a\0b", ""]);
+    write(&one, &offer);
+    settle_by_exchange(&h, &login).await;
+    assert_eq!(copy(&login), renewed(1));
+    assert_eq!(copy(&one), renewed(1));
+    assert_eq!(vendor(&h), ["renewed"]);
 }

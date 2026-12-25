@@ -49,7 +49,7 @@ impl Fleet {
     async fn since(&self, start: Start, most: usize) -> Done {
         self.clock.advance(Duration::minutes(1));
         let hub = self.bus.connect("operator");
-        since(&hub, &start, most).await.unwrap()
+        since(&hub, &start, most, None).await.unwrap()
     }
 
     /// The list after `last`.
@@ -272,9 +272,9 @@ async fn a_turns_relay_reads_more_threads_than_it_takes_at_once() {
     let hub = RelayHub::of(&env, Arc::new(fleet.clock.clone()));
     let hub = hub.unwrap().unwrap();
     let list = command::parse(&["list"]).unwrap();
-    let list = command::read(&hub, &list).await.unwrap();
+    let list = command::read(&hub, &list, None).await.unwrap();
     assert_eq!(list.value["threads"].as_array().unwrap().len(), 3 * RELAYED);
-    let done = since(&hub, &Start::Back, 100).await.unwrap();
+    let done = since(&hub, &Start::Back, 100, None).await.unwrap();
     assert_eq!(lines(&done).len(), 3 * RELAYED);
     task.abort();
 }

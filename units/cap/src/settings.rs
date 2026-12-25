@@ -1,15 +1,11 @@
 //! `[cap]` of the host file. `cap` has no service to tell it of a change, so a run
 //! reads the file again whenever the setting decides something (hgl-ai#3182).
-#[cfg(any(target_os = "macos", test))]
-use hgl_ai_kit::settings::parse_duration;
-use hgl_ai_kit::settings::{ConfigError, parse_at};
+use hgl_ai_kit::settings::{ConfigError, parse_at, parse_duration};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::io::{self, Read};
-#[cfg(target_os = "linux")]
 use std::num::NonZeroU32;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 
 // Each reader takes its own keys alone, so a bad value of the other's changes nothing.
@@ -28,6 +24,190 @@ struct CensusSettings {
 struct SocketSettings {
     /// How many socket calls of a Linux run with `--sockets` cap holds at once.
     socket_calls: Option<NonZeroU32>,
+}
+
+/// Default limit on concurrently held `--sockets` calls on Linux.
+const DEFAULT_SOCKET_CALLS: u32 = 128;
+/// Default `census_limit` on macOS.
+const DEFAULT_CENSUS_LIMIT: Duration = Duration::from_secs(60);
+/// Default `census_retries` on macOS.
+const DEFAULT_CENSUS_RETRIES: u32 = 8;
+
+/// All `[cap]` host settings in force across Linux and macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapSettings {
+    pub total_gib: u32,
+    pub count_percent: u32,
+    pub reserve_gib: u32,
+    pub start_percent: u32,
+    pub block_for: Duration,
+    pub recheck: Duration,
+    pub report_every: Duration,
+    pub slice_wait: Duration,
+    pub socket_calls: u32,
+    /// `None` when configured as `"0"` (never stop).
+    pub census_limit: Option<Duration>,
+    pub census_retries: u32,
+}
+
+impl Default for CapSettings {
+    fn default() -> Self {
+        Self {
+            total_gib: 400,
+            count_percent: 40,
+            reserve_gib: 20,
+            start_percent: 25,
+            block_for: Duration::from_secs(300),
+            recheck: Duration::from_secs(2),
+            report_every: Duration::from_secs(60),
+            slice_wait: Duration::from_secs(1),
+            socket_calls: DEFAULT_SOCKET_CALLS,
+            census_limit: Some(DEFAULT_CENSUS_LIMIT),
+            census_retries: DEFAULT_CENSUS_RETRIES,
+        }
+    }
+}
+
+impl CapSettings {
+    pub(crate) fn summary(&self) -> String {
+        let census_limit = self
+            .census_limit
+            .map_or_else(|| "0".to_owned(), crate::format_duration);
+        format!(
+            "total_gib={} count_percent={} reserve_gib={} start_percent={} \
+             block_for={} recheck={} report_every={} slice_wait={} \
+             socket_calls={} census_limit={} census_retries={}",
+            self.total_gib,
+            self.count_percent,
+            self.reserve_gib,
+            self.start_percent,
+            crate::format_duration(self.block_for),
+            crate::format_duration(self.recheck),
+            crate::format_duration(self.report_every),
+            crate::format_duration(self.slice_wait),
+            self.socket_calls,
+            census_limit,
+            self.census_retries,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawCapSettings {
+    total_gib: u32,
+    count_percent: u32,
+    reserve_gib: u32,
+    start_percent: u32,
+    block_for: String,
+    recheck: String,
+    report_every: String,
+    slice_wait: String,
+    socket_calls: Option<NonZeroU32>,
+    census_limit: Option<String>,
+    census_retries: Option<u32>,
+}
+
+impl Default for RawCapSettings {
+    fn default() -> Self {
+        Self {
+            total_gib: 400,
+            count_percent: 40,
+            reserve_gib: 20,
+            start_percent: 25,
+            block_for: "300s".into(),
+            recheck: "2s".into(),
+            report_every: "1m".into(),
+            slice_wait: "1s".into(),
+            socket_calls: None,
+            census_limit: None,
+            census_retries: None,
+        }
+    }
+}
+
+impl RawCapSettings {
+    fn resolve(self) -> Result<CapSettings, String> {
+        if self.total_gib == 0 {
+            return Err("cap.total_gib must be at least 1".into());
+        }
+        if !(1..=100).contains(&self.count_percent) {
+            return Err("cap.count_percent must be from 1 to 100".into());
+        }
+        if self.start_percent > 100 {
+            return Err("cap.start_percent must be at most 100".into());
+        }
+        let duration = |key: &str, text: &str, zero: bool| {
+            let kind = if zero {
+                "duration"
+            } else {
+                "positive duration"
+            };
+            parse_duration(text)
+                .filter(|d| zero || !d.is_zero())
+                .ok_or_else(|| format!("cap.{key}: expected a {kind}"))
+        };
+        let census_limit = match self.census_limit {
+            None => Some(DEFAULT_CENSUS_LIMIT),
+            Some(ref s) => {
+                let d = duration("census_limit", s, true)?;
+                (!d.is_zero()).then_some(d)
+            }
+        };
+        let socket_calls = self
+            .socket_calls
+            .map_or(DEFAULT_SOCKET_CALLS, NonZeroU32::get);
+        Ok(CapSettings {
+            total_gib: self.total_gib,
+            count_percent: self.count_percent,
+            reserve_gib: self.reserve_gib,
+            start_percent: self.start_percent,
+            block_for: duration("block_for", &self.block_for, true)?,
+            recheck: duration("recheck", &self.recheck, false)?,
+            report_every: duration("report_every", &self.report_every, false)?,
+            slice_wait: duration("slice_wait", &self.slice_wait, true)?,
+            socket_calls,
+            census_limit,
+            census_retries: self.census_retries.unwrap_or(DEFAULT_CENSUS_RETRIES),
+        })
+    }
+}
+
+/// Result of inspecting `[cap]` in a host configuration file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SettingsLoad {
+    /// File existed and `[cap]` validated cleanly.
+    Loaded(CapSettings),
+    /// File did not exist, so defaults apply.
+    Absent(CapSettings),
+    /// File could not be read or `[cap]` failed validation.
+    Invalid(String),
+}
+
+/// Read and validate all `[cap]` keys from `file` without blocking on non-regular files.
+pub(crate) fn inspect(file: &Path) -> SettingsLoad {
+    let text = match read_regular(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return SettingsLoad::Absent(CapSettings::default());
+        }
+        Err(source) => {
+            return SettingsLoad::Invalid(
+                ConfigError::Read {
+                    path: file.into(),
+                    source,
+                }
+                .to_string(),
+            );
+        }
+    };
+    match parse_at::<RawCapSettings>(&text, file, "cap")
+        .map_err(|e| e.to_string())
+        .and_then(RawCapSettings::resolve)
+    {
+        Ok(settings) => SettingsLoad::Loaded(settings),
+        Err(why) => SettingsLoad::Invalid(why),
+    }
 }
 
 /// The keys of `T` in `[cap]` as the file has them now. No file is an empty one.

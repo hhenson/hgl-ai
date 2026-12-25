@@ -1,6 +1,6 @@
 # Lander
 
-The landing service of #2410. `hgl-ai-lander` runs it, `pending [REPO]` lists
+The landing service of #2410. `hgl-ai-lander` runs it, `pending` lists
 the open asks and `override` sends an operator's request. A forge without the
 receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
 [below](#ways-out). See the limits too before live use.
@@ -472,7 +472,7 @@ such copy.
 | Document | Rebuilt |
 | --- | --- |
 | `doc.lander.evidence`, the head | from the pages and EVT, as below. So too if it is gone, if a page that it names is unreadable or gone, if a part of its index is lost or changed, if it counts facts in an index and names no root, or if its missing ranges are not in order |
-| `doc.lander.visits.<repo>` | rows that read stay. The others are noted anew: older evidence for those pull requests no longer counts, and the visit is not taken for their first |
+| `doc.lander.visits.<repo>` | rows that read stay. The others are noted anew: older evidence for those pull requests no longer counts, and the visit is not taken for their first. That stays in force for later pull requests too until every EVT place up to the rebuild is read with no gap and no earlier EVT lost |
 | `doc.lander.byhand.<repo>` | from the start of EVT. What is stated is found under its ID. The running lander forgets no `main` that it knew, also where EVT no longer has the merge, until it starts again. One goes if each merge event that told of it is set aside. That needs the events' IDs. A record from before #5259 has none, nor has one for a `main` with more than 2 KiB of them, or where they contradict each other: such a `main` stays known, and a head that holds it can wait, until the lander starts again on a rebuilt record |
 | `doc.lander.skipped.<repo>` | rows that read stay. For another one the health check `landing` names `skip-merge` again, once the lander stands at that event |
 | `doc.lander.spent` and `dropped` | from the dispatch document, when a save moves the same row there. Once the row has left, there is nothing to rebuild it from: it stays, and only a repeat under the same ID is refused |
@@ -575,6 +575,12 @@ No ask, label or result adds to it or takes from it.
 - **A file over 1 MiB** is not read: a `unit.toml`, `tests.toml` or `release.toml`. Line 1
   `fails` with its path and size, no build is asked for and the ask waits. In a merge by hand such
   a `unit.toml` leaves its unit unrecorded, with a warning in the log.
+- **Git output that grows with a change** is bounded too: 4 MiB for the hygiene diff,
+  1 MiB for commit messages, path lists and commit lists, 4 MiB for the `units/` tree
+  inventory, and 8 MiB for a batch of files read together. Past any of these limits, line 1
+  `fails` with the reason, no build is asked for and the ask waits. `override merge` gets
+  past them, up to the 64 MiB safety cap on any single Git command's stdout (such as the
+  path list read when recording touched units).
 - **The tests** of `kit` and `contracts` are the reviewed plan on main,
   `units/builder/plans/<repo>/<target>/tests.toml`. A unit's are its own in the merge.
 - **One request** goes out for each target on each platform, and each has its own build and
@@ -943,6 +949,10 @@ A status line has at most 512 characters, whatever these allow.
 
 `pending`, `override` and `serve` also take the leading `land` that the front
 passes on. `land` alone is refused and never starts the service.
+`pending [REPO] [--repo REPO] [--overdue] [--limit N]` lists open asks oldest
+first: `REPO` or `--repo REPO` (not both) limits to one repository, `--overdue`
+keeps only overdue asks, and `--limit N` (a positive integer) keeps at most the
+oldest `N` matching asks.
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
 from `pending`. `override set-aside`

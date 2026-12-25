@@ -26,6 +26,8 @@ mod inputs;
 use inputs::CONTRACTS;
 #[path = "support/import.rs"]
 mod import;
+#[path = "support/links.rs"]
+mod links;
 #[path = "support/release.rs"]
 mod release;
 #[path = "support/rules.rs"]
@@ -332,7 +334,7 @@ impl Fleet {
 
     async fn show(&self, args: &[&str]) -> anyhow::Result<hgl_ai_kit::command::Done> {
         let cmd = command::parse(args).unwrap();
-        command::read(&self.bus.connect("operator"), &cmd).await
+        command::read(&self.bus.connect("operator"), &cmd, None).await
     }
 }
 
@@ -1122,10 +1124,10 @@ async fn every_word_is_kept() {
     let hub = RelayHub::of(&relay.env(), Arc::new(fleet.clock.clone()));
     let hub = hub.unwrap().unwrap();
     let list = command::parse(&["list"]).unwrap();
-    let list = command::read(&hub, &list).await.unwrap();
+    let list = command::read(&hub, &list, None).await.unwrap();
     assert!(list.text.starts_with(Q), "{}", list.text);
     let show = command::parse(&["show", Q]).unwrap();
-    let shown = command::read(&hub, &show).await.unwrap();
+    let shown = command::read(&hub, &show, None).await.unwrap();
     assert_eq!(shown.value, t);
     assert!(
         shown.text.contains("11 older messages are left out"),
@@ -1730,6 +1732,78 @@ async fn a_stopped_unit_finishes_a_decision() {
                     "{step}"
                 );
             }
+        }
+    }
+}
+
+/// The process ends right before or right after `evt.owner.decided` is published, and starts
+/// again once the hub no longer knows the event's id: one that is on the hub is not published
+/// again.
+#[tokio::test]
+async fn a_decision_event_goes_out_once_also_after_a_day() {
+    let kind = "evt.owner.decided";
+    for kind_of in ["decide", "correct", "strike"] {
+        for cut in ["before publish", "before place", "before clear"] {
+            let fleet = Fleet::new().await;
+            let up = fleet.start().await;
+            let c = fleet.said("r-0", start("The wording")).await;
+            let body = match kind_of {
+                "decide" => decide(&c, "Release weekly."),
+                "correct" => {
+                    let d = fleet.decides("r-a", decide(&c, "Release weekly.")).await;
+                    correct(&c, &d, json!({ "line": "Release every two weeks." }))
+                }
+                _ => {
+                    let d = fleet.decides("r-a", decide(&c, "Release weekly.")).await;
+                    strike(&c, &d)
+                }
+            };
+            // Every event is read. The service is stopped, so nothing goes on with the input
+            // before the next start.
+            fleet.check("h-1", "inputs").await;
+            up.stop().await.unwrap();
+            let tries = || {
+                let all = fleet.bus.sent_calls();
+                all.iter().filter(|(subject, _)| subject == kind).count()
+            };
+            let before = tries();
+            let record = format!("doc.owner.thread.{c}");
+            let sent = cut != "before publish";
+            // The record, then the event's place on it, then the pending document's end.
+            match cut {
+                "before publish" => fleet.bus.cut(kind, 0),
+                "before place" => fleet.bus.cut(&record, 1),
+                _ => fleet.bus.cut("doc.owner.pending.r-1", 2),
+            }
+            let request = json!({ "env": { "id": "r-1", "kind": "req.owner.answer", "v": 1,
+                "time": "20261218T182000Z", "sender": "console" }, "body": body });
+            let place = Place::new("REQ", 1);
+            let request = Message::decode(request.to_string().as_bytes(), place).unwrap();
+            let limits = Live::default().refresh().limits();
+            let taken = store::take(fleet.owner().as_ref(), &request, &limits, None).await;
+            let stopped = matches!(taken, Ok(store::Outcome::Unfinished(_)));
+            assert!(stopped, "{kind_of} {cut}: {taken:?}");
+            assert_eq!(tries(), before + usize::from(sent), "{kind_of} {cut}");
+            assert_eq!(fleet.pending().await.len(), 1, "{kind_of} {cut}");
+
+            // Others go on meanwhile.
+            fleet
+                .seat_says(worker(), "q-4567cdef", "ask-2", ask())
+                .await;
+            fleet.clock.advance(Duration::hours(25));
+            let up = fleet.start().await;
+            assert!(fleet.pending().await.is_empty(), "{kind_of} {cut}");
+            // The hub in memory knows an id for ever, so the tries are counted.
+            assert_eq!(tries(), before + 1, "{kind_of} {cut}");
+            let own = fleet.bus.stored().into_iter().rfind(|m| m.subject == kind);
+            let place = own.unwrap().place.seq;
+            assert_eq!(fleet.thread(&c).await["seq"], place, "{kind_of} {cut}");
+
+            // Asked again after its end, it does not go out again either.
+            fleet.owner_says("console", "r-1", body).await;
+            assert_eq!(tries(), before + 1, "{kind_of} {cut}");
+            assert!(fleet.pending().await.is_empty(), "{kind_of} {cut}");
+            up.stop().await.unwrap();
         }
     }
 }

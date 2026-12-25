@@ -7,6 +7,7 @@ use crate::{
     git::{GitWorkspace, full_head},
     landing::Staged,
     plan,
+    standing::Unmet,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -181,14 +182,20 @@ impl<'a> Past<'a> {
         }
         let spared = |paths: &BTreeSet<String>| !voided_by(self.unit, paths);
         // The recipe is read from main, all else from the merge.
-        if !spared(&files(ws, main, &staged.main, false).await?) {
-            return Ok(None);
+        match files(ws, main, &staged.main, false).await {
+            Ok(paths) if spared(&paths) => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.is::<Unmet>() => return Ok(None),
+            Err(e) => return Err(e),
         }
         let Some(tree) = ws.merge_tree(main, &staged.head).await? else {
             return Ok(None);
         };
-        if !spared(&files(ws, &tree, &staged.tree, false).await?) {
-            return Ok(None);
+        match files(ws, &tree, &staged.tree, false).await {
+            Ok(paths) if spared(&paths) => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.is::<Unmet>() => return Ok(None),
+            Err(e) => return Err(e),
         }
         Ok(Some(Base {
             main: main.to_owned(),

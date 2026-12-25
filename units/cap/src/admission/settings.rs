@@ -1,7 +1,7 @@
 //! `[cap]` of the host file for [`admission`](crate::admission): when a cap starts its
 //! command (hgl-ai#3177). The same table has keys of others, which are left alone.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hgl_ai_kit::settings::parse_duration;
 use serde::Deserialize;
@@ -79,6 +79,15 @@ impl Admission {
             slice_wait: duration("slice_wait", &self.slice_wait, true)?,
         })
     }
+}
+
+/// Load admission `[cap]` settings from `file` using the same rules as [`host_settings`],
+/// without printing to stderr.
+pub(crate) fn inspect_settings(file: Option<&Path>) -> Result<Settings, String> {
+    let Some(file) = file else {
+        return Ok(Admission::default().in_force().expect("good defaults"));
+    };
+    load(Some(file)).and_then(|set: Admission| set.in_force())
 }
 
 /// What holds where the host file says nothing, and a reader of the file for

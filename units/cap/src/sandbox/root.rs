@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct Root {
     pub path: PathBuf,
-    // Linux grants this descriptor. Elsewhere it keeps the identity in use.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    // Linux grants this descriptor; git resolution also opens relative to it.
     pub dir: File,
     // The directory first, then each one above it.
     ids: Vec<(u64, u64)>,
@@ -49,10 +48,65 @@ impl Root {
         Ok(chain(dir)?.contains(&self.ids[0]))
     }
 
+    /// Open `target` relative to this directory (or from `/` if absolute) without
+    /// following any symlink at any component, and pin its identity and canonical path.
+    pub fn open_no_symlinks(&self, target: &Path) -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
+        #[cfg(target_os = "linux")]
+        let fd = rustix::fs::openat2(
+            &self.dir,
+            target,
+            flags | OFlags::PATH,
+            Mode::empty(),
+            rustix::fs::ResolveFlags::NO_SYMLINKS,
+        )?;
+        #[cfg(target_os = "macos")]
+        let fd = rustix::fs::openat(
+            &self.dir,
+            target,
+            flags | OFlags::NOFOLLOW_ANY,
+            Mode::empty(),
+        )?;
+        let dir: File = fd.into();
+        #[cfg(target_os = "macos")]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(
+                rustix::fs::getpath(&dir)?.into_bytes(),
+            ))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let path = normalize(&self.path.join(target));
+        let ids = chain(&dir)?;
+        Ok(Self { path, dir, ids })
+    }
+
+    /// Whether this and `other` name the same directory inode.
+    pub fn same(&self, other: &Self) -> bool {
+        self.ids[0] == other.ids[0]
+    }
+
     /// Whether this is `other` or stands somewhere below it.
     pub fn within(&self, other: &Self) -> bool {
         self.ids.contains(&other.ids[0])
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 // The directory first, then each one above it.

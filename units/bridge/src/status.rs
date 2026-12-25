@@ -10,7 +10,7 @@ use accounts::picked;
 use bindings::list;
 use kit::{
     clock::parse_stamp,
-    command::Done,
+    command::{Done, Usage},
     hub::{EVENTS, Seat},
 };
 use std::collections::BTreeSet;
@@ -25,6 +25,81 @@ const MISSED: i64 = 3;
 
 /// The states of a row that the bridge alone can tell.
 const STATED: [&str; 4] = ["held", "limited", "stopped", "off"];
+
+const USAGE: &str = "usage: hgl-ai bridge status [--host HOST] [--seat SEAT] [--waiting] [--json]
+  --host HOST   include only HOST, its seats, and notes served by it
+  --seat SEAT   include only SEAT and its waiting notes (control, worker, or topic seat key)
+  --waiting     include only waiting notes and hosts that are away or have waiting or non-idle work";
+
+fn usage(why: impl std::fmt::Display) -> anyhow::Error {
+    Usage(format!("{why}\n{USAGE}")).into()
+}
+
+/// Filters for `hgl-ai bridge status`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Filter {
+    pub host: Option<String>,
+    pub seat: Option<Seat>,
+    pub waiting: bool,
+}
+
+fn take_value<'a, 'b>(
+    flag: &str,
+    inline: Option<&'b str>,
+    tail: &'a [&'b str],
+) -> Result<(&'b str, &'a [&'b str])> {
+    let (value, next) = match (inline, tail) {
+        (Some(value), _) => (value, tail),
+        (None, [value, next @ ..]) if !value.starts_with('-') => (*value, next),
+        _ => return Err(usage(format!("{flag} needs a value"))),
+    };
+    if value.is_empty() {
+        return Err(usage(format!("{flag} needs a value")));
+    }
+    Ok((value, next))
+}
+
+impl Filter {
+    pub fn parse(args: &[&str]) -> Result<Self> {
+        let mut filter = Self::default();
+        let mut rest = args;
+        while let [arg, tail @ ..] = rest {
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((*arg, None), |(flag, value)| (flag, Some(value)));
+            match flag {
+                "--host" => {
+                    let (value, next) = take_value(flag, inline, tail)?;
+                    if value.starts_with('-') {
+                        return Err(usage(format!("--host {value:?} is not a host")));
+                    }
+                    if filter.host.replace(value.to_owned()).is_some() {
+                        return Err(usage("--host is given twice"));
+                    }
+                    rest = next;
+                }
+                "--seat" => {
+                    let (value, next) = take_value(flag, inline, tail)?;
+                    let seat = seat::parts(value)
+                        .map_err(|why| usage(format!("--seat {value:?}: {why}")))?;
+                    if filter.seat.replace(seat).is_some() {
+                        return Err(usage("--seat is given twice"));
+                    }
+                    rest = next;
+                }
+                "--waiting" if inline.is_none() => {
+                    if filter.waiting {
+                        return Err(usage("--waiting is given twice"));
+                    }
+                    filter.waiting = true;
+                    rest = tail;
+                }
+                _ => return Err(usage(format!("status takes no {arg:?}"))),
+            }
+        }
+        Ok(filter)
+    }
+}
 
 async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Doc>> {
     let names = hub.doc_keys(prefix).await?;
@@ -370,6 +445,15 @@ impl View {
             .map_or(&Value::Null, |(value, _)| value)
     }
 
+    /// The host that holds or serves `seat`. A topic is served by its control seat's host.
+    fn host_of(&self, seat: &Seat) -> Option<&str> {
+        let served = match seat {
+            Seat::Topic { name, .. } => name.clone(),
+            _ => seat::key(seat).ok()?,
+        };
+        bindings::holder(self.value(&served))
+    }
+
     /// Since when the bridge of `host` gives no sign. None: it gives one.
     fn away(&self, host: &str) -> Option<String> {
         let Some(sign) = self.alive.get(host).or_else(|| self.load.get(host)) else {
@@ -559,6 +643,10 @@ impl View {
             let text = format!("its document cannot be read, and only a drop gets past it: {drop}");
             return Ok(Why::new("held", text));
         }
+        if let Some(waits) = self.gathers(open, &served) {
+            let text = format!("{waits}. {} takes it alone now", way(ways::DELIVER));
+            return Ok(Why::new("busy", text));
+        }
         let by = open.by(&self.rules)?;
         let docs = BTreeSet::from([by.as_str(), served.as_str()]);
         for name in &docs {
@@ -634,6 +722,27 @@ impl View {
                 "nothing on the hub keeps it: its turn is about to start, or the check `notes` \
                  of `hgl-ai doctor` on {host} says why not"
             ),
+        ))
+    }
+
+    /// That a worker's lines wait for the tick after which one turn takes them ([`gather`]).
+    /// The contract has no word of its own for that. It is no stall, so the row is `busy`.
+    fn gathers(&self, open: &Open, served: &str) -> Option<String> {
+        let msg = open.msg.as_ref().filter(|_| !open.delivers)?;
+        let role = bound::control_role(&self.rules, served);
+        let role = role.as_str().unwrap_or_default();
+        if !gather::Due::of(role, &self.rules, self.value(served)).waits(msg) {
+            return None;
+        }
+        let name = gather::SCHEDULE;
+        let next = match cadence::next(&self.rules, name, self.now) {
+            Some(at) => format!(", due at {}", utc_stamp(at)),
+            None => String::new(),
+        };
+        let id = &msg.env.id;
+        Some(format!(
+            "{id} waits at {served} for the next tick of the schedule {name}{next}, and goes \
+             into one turn with the others then"
         ))
     }
 
@@ -784,6 +893,8 @@ struct Open {
     unread: bool,
     /// The close of its task has begun with it, so no override drops it ([`topics`]).
     begun: bool,
+    /// A `deliver` waits for its turn.
+    delivers: bool,
     msg: Option<Message>,
 }
 
@@ -806,6 +917,7 @@ impl Open {
             revision: doc.as_ref().map(|doc| doc.revision.0),
             unread,
             begun: read.is_some_and(|doc| topics::close_begun(&doc.value)),
+            delivers: read.is_some_and(|doc| ways::delivers(&doc.value)),
             msg: bus.hub.fetch(&note.id).await?,
             note,
         }))
@@ -868,8 +980,98 @@ fn note_row(view: &View, open: Open) -> Result<Value> {
     Ok(row)
 }
 
+fn matches_seat(view: &View, filter: &Filter, seat: &Seat) -> bool {
+    let by_host = filter
+        .host
+        .as_deref()
+        .is_none_or(|host| view.host_of(seat) == Some(host));
+    let by_seat = filter.seat.as_ref().is_none_or(|wanted| seat == wanted);
+    by_host && by_seat
+}
+
+fn filter_results(
+    view: &View,
+    filter: &Filter,
+    hosts: Vec<Value>,
+    notes: Vec<Value>,
+) -> (Vec<Value>, Vec<Value>) {
+    let keep =
+        |note: &Value| seat_of(&note["seat"]).is_some_and(|seat| matches_seat(view, filter, &seat));
+    let notes: Vec<Value> = notes.into_iter().filter(keep).collect();
+    let note_hosts: BTreeSet<String> = notes
+        .iter()
+        .filter_map(|note| {
+            let seat = seat_of(&note["seat"])?;
+            view.host_of(&seat).map(str::to_owned)
+        })
+        .collect();
+    let active_hosts: BTreeSet<String> = view
+        .seats
+        .iter()
+        .filter_map(|(name, (value, _))| {
+            if is_over(value) || (!value["turn"].is_object() && asks(value).next().is_none()) {
+                return None;
+            }
+            let seat = seat::parts(name).ok()?;
+            if !matches_seat(view, filter, &seat) {
+                return None;
+            }
+            view.host_of(&seat).map(str::to_owned)
+        })
+        .collect();
+    let topic_host = filter
+        .seat
+        .as_ref()
+        .filter(|seat| matches!(seat, Seat::Topic { .. }))
+        .and_then(|seat| {
+            let key = seat::key(seat).ok()?;
+            let (doc, _) = view.seats.get(&key)?;
+            if is_over(doc) {
+                return None;
+            }
+            view.host_of(seat)
+        });
+    let hosts: Vec<Value> = hosts
+        .into_iter()
+        .filter_map(|mut host| {
+            let name = host["host"].as_str().unwrap_or_default().to_owned();
+            if filter.host.as_deref().is_some_and(|want| name != want) {
+                return None;
+            }
+            if let Some(wanted) = &filter.seat {
+                if let Some(seats) = host["seats"].as_array_mut() {
+                    seats.retain(|row| seat_of(&row["seat"]).as_ref() == Some(wanted));
+                }
+                let has_seat = !list(&host, "seats").is_empty();
+                let has_note = note_hosts.contains(&name);
+                let serves_topic = topic_host == Some(name.as_str());
+                if !has_seat && !has_note && !serves_topic {
+                    return None;
+                }
+            }
+            if filter.waiting {
+                let away = view.away(&name).is_some();
+                let has_note = note_hosts.contains(&name);
+                let has_active = active_hosts.contains(&name);
+                let non_idle = list(&host, "seats")
+                    .iter()
+                    .any(|row| row["state"].as_str() != Some("idle"));
+                if !away && !has_note && !has_active && !non_idle {
+                    return None;
+                }
+            }
+            Some(host)
+        })
+        .collect();
+    (hosts, notes)
+}
+
 /// Read the hub, and say what stands there.
-pub(super) async fn look(hub: &Arc<dyn Hub>, contracts: Contracts) -> Result<Done> {
+pub(super) async fn look(
+    hub: &Arc<dyn Hub>,
+    contracts: Contracts,
+    filter: &Filter,
+) -> Result<Done> {
     let bus = Bus {
         hub: hub.clone(),
         contracts: Arc::new(Mutex::new(contracts)),
@@ -888,7 +1090,8 @@ pub(super) async fn look(hub: &Arc<dyn Hub>, contracts: Contracts) -> Result<Don
     view.answer(&bus, &open).await?;
     let rows = open.into_iter().map(|open| note_row(&view, open));
     let notes = rows.collect::<Result<Vec<_>>>()?;
-    let text = text(&view, &hosts, &notes, &feed);
+    let (hosts, notes) = filter_results(&view, filter, hosts, notes);
+    let text = text(&view, &hosts, &notes, &feed, filter);
     Ok(Done::new(json!({"hosts":hosts,"notes":notes}), text))
 }
 
@@ -898,7 +1101,13 @@ fn name_of(seat: &Value) -> String {
 }
 
 /// The same for a person, with the command that ends each wait.
-fn text(view: &View, hosts: &[Value], notes: &[Value], feed: &feed::Feed) -> String {
+fn text(
+    view: &View,
+    hosts: &[Value],
+    notes: &[Value],
+    feed: &feed::Feed,
+    filter: &Filter,
+) -> String {
     let mut lines = Vec::new();
     for host in hosts {
         let name = host["host"].as_str().unwrap_or_default();
@@ -923,6 +1132,9 @@ fn text(view: &View, hosts: &[Value], notes: &[Value], feed: &feed::Feed) -> Str
         }
     }
     for (name, (value, _)) in view.seats.iter().filter(|(_, (value, _))| !is_over(value)) {
+        if !seat::parts(name).is_ok_and(|seat| matches_seat(view, filter, &seat)) {
+            continue;
+        }
         for ask in asks(value) {
             let task = dispatch::ask_task(value, ask);
             lines.push(view.waits_for(name, ask, &task));
@@ -1029,10 +1241,17 @@ mod tests {
         }
 
         async fn look(&mut self) -> Done {
+            self.look_args(&[]).await
+        }
+
+        async fn look_args(&mut self, args: &[&str]) -> Done {
+            let filter = Filter::parse(args).unwrap();
             let hub = self.p.connect("operator");
             let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
-            let done = look(&hub, contracts).await.unwrap();
-            let record = json!({"args":["--json"],"exit":0,"result":done.value});
+            let done = look(&hub, contracts, &filter).await.unwrap();
+            let mut argv: Vec<&str> = args.to_vec();
+            argv.push("--json");
+            let record = json!({"args":argv,"exit":0,"result":done.value});
             let wrong = self.contracts.check_value("cmd.bridge.status.v1", &record);
             assert!(wrong.is_empty(), "{wrong:?}: {record}");
             done
@@ -1607,5 +1826,303 @@ mod tests {
                 assert!(text.contains("`hgl-ai hold clear 12`"), "{login}: {text}");
             }
         }
+    }
+
+    /// A worker's lines wait for the tick, whatever the seat does. Once that has come, or a
+    /// `deliver` was asked for, something else keeps them.
+    #[tokio::test(start_paused = true)]
+    async fn a_workers_lines_name_the_tick_that_they_wait_for() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let desk = rig.desk(json!([])).await;
+        let hub = rig.p.connect("rules");
+        let live = hub.doc_get(RULES).await.unwrap().unwrap();
+        let mut rules = live.value;
+        rules["schedules"]["distil"]["spec"]["schedule"] =
+            json!({"every":{"period":86400,"offset":7200}});
+        let now = rig.p.clock.now();
+        let due = utc_stamp(cadence::next(&rules, "distil", now).unwrap());
+        hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        for id in ["lines", "asked"] {
+            let note = Draft::new("note.distil", json!({})).id(id);
+            rig.bridge.send_note("desk", note).await.unwrap();
+            rig.taken(id, &desk).await;
+        }
+        let asked = json!({"note":"asked","seat":desk,
+            "overrides":[{"request":"r1","way":"deliver"}]});
+        rig.doc("doc.bridge.note.asked", asked).await;
+
+        let done = rig.look().await;
+        assert_eq!(note(&done, "lines")["waits"], "busy");
+        let text = text_of(&done, "lines").to_owned();
+        for part in [
+            format!("the next tick of the schedule distil, due at {due}"),
+            "`hgl-ai bridge override deliver lines --at none --reason REASON`".into(),
+        ] {
+            assert!(text.contains(&part), "{text}");
+        }
+        assert!(!text_of(&done, "asked").contains("next tick"));
+
+        let name = "doc.bridge.seat.control.desk";
+        let live = rig.bridge.doc_get(name).await.unwrap().unwrap();
+        let mut value = live.value;
+        value["gathered"] = json!({"tick":"t","at":"2099-01-01T00:00:00Z"});
+        let at = live.revision;
+        rig.bridge.doc_update(name, value, at).await.unwrap();
+        let done = rig.look().await;
+        assert!(!text_of(&done, "lines").contains("next tick"));
+    }
+
+    #[test]
+    fn filter_parse_accepts_flags_and_rejects_bad_usage() {
+        assert_eq!(Filter::parse(&[]).unwrap(), Filter::default());
+        assert_eq!(
+            Filter::parse(&["--host", "one"]).unwrap(),
+            Filter::parse(&["--host=one"]).unwrap()
+        );
+        assert_eq!(
+            Filter::parse(&["--seat", "desk"]).unwrap(),
+            Filter::parse(&["--seat=control.desk"]).unwrap()
+        );
+        let args = ["--waiting", "--host=one", "--seat=worker.impl.demo.12"];
+        let combined = Filter::parse(&args).unwrap();
+        assert_eq!(
+            combined,
+            Filter {
+                host: Some("one".into()),
+                seat: Some(Seat::Worker {
+                    role: "impl".into(),
+                    repo: "demo".into(),
+                    issue: 12,
+                }),
+                waiting: true,
+            }
+        );
+        assert_eq!(
+            Filter::parse(&["--seat=topic.desk.demo.15"]).unwrap().seat,
+            Some(Seat::Topic {
+                name: "desk".into(),
+                repo: "demo".into(),
+                issue: 15,
+            })
+        );
+
+        for bad in [
+            &["--host"][..],
+            &["--host="][..],
+            &["--host", ""][..],
+            &["--host", "--waiting"][..],
+            &["--host=-one"][..],
+            &["--host", "one", "--host=two"][..],
+            &["--seat"][..],
+            &["--seat="][..],
+            &["--seat", ""][..],
+            &["--seat", "--waiting"][..],
+            &["--seat", "not.a.seat"][..],
+            &["--seat", "worker.impl.demo"][..],
+            &["--seat", "desk", "--seat=control.desk"][..],
+            &["--waiting=true"][..],
+            &["--waiting", "--waiting"][..],
+            &["--unknown"][..],
+            &["--json=1"][..],
+            &["extra"][..],
+        ] {
+            let error = Filter::parse(bad).unwrap_err();
+            assert!(error.is::<Usage>(), "{bad:?}: {error:#}");
+        }
+    }
+
+    fn host_names(done: &Done) -> Vec<String> {
+        list(&done.value, "hosts")
+            .iter()
+            .map(|h| h["host"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn seat_names(done: &Done, host: &str) -> Vec<String> {
+        let host = list(&done.value, "hosts")
+            .iter()
+            .find(|h| h["host"] == host)
+            .expect(host);
+        list(host, "seats")
+            .iter()
+            .map(|s| name_of(&s["seat"]))
+            .collect()
+    }
+
+    fn note_ids(done: &Done) -> Vec<String> {
+        list(&done.value, "notes")
+            .iter()
+            .map(|n| n["note"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_filters_by_host_seat_and_waiting() {
+        let mut rig = Rig::new().await;
+        rig.alive("three").await;
+        rig.p.clock.advance(chrono::Duration::hours(1));
+        for host in ["one", "two", "four", "five"] {
+            rig.alive(host).await;
+        }
+        let turn = json!({"id":TURN,"started_at":"20261219T120000Z","notes":[],"end_id":"e"});
+        let asks = json!([{"id":"a-2","kind":"test","task":task(15)}]);
+        rig.desk(asks).await;
+        let asks = json!([{"id":"a-1","kind":"build"}]);
+        rig.bound("impl", 12, "one", json!({ "asks": asks })).await;
+        rig.bound("impl", 13, "one", json!({})).await;
+        let topic = json!({"kind":"topic","name":"desk","repo":"demo","issue":15});
+        let doc = json!({"seat":topic,"repo":"demo","issue":15,
+            "asks":[{"id":"a-4","kind":"test"}],
+            "bindings":[{"number":1,"host":"two","account":"login","model":"model-a"}]});
+        rig.doc("doc.bridge.seat.topic.desk.demo.15", doc).await;
+        rig.bound("impl", 20, "two", json!({})).await;
+        rig.bound("impl", 30, "three", json!({})).await;
+        rig.bound("impl", 40, "four", json!({})).await;
+        rig.bound("review", 50, "five", json!({"turn":turn})).await;
+
+        rig.taken("w1", &worker("impl", 12)).await;
+        rig.taken("t1", &topic).await;
+        rig.taken("n4", &worker("impl", 40)).await;
+        rig.taken("unbound", &worker("impl", 99)).await;
+
+        let all = rig.look().await;
+        assert_eq!(host_names(&all), ["five", "four", "one", "three", "two"]);
+        assert_eq!(note_ids(&all), ["n4", "t1", "unbound", "w1"]);
+
+        for args in [&["--host", "one"][..], &["--host=one"][..]] {
+            let done = rig.look_args(args).await;
+            assert_eq!(host_names(&done), ["one"]);
+            assert_eq!(
+                seat_names(&done, "one"),
+                ["desk", "worker.impl.demo.12", "worker.impl.demo.13"]
+            );
+            assert_eq!(note_ids(&done), ["t1", "w1"]);
+            for part in ["one: its bridge runs", "a-1", "a-2", "a-4"] {
+                assert!(done.text.contains(part), "{args:?}: {}", done.text);
+            }
+            for absent in ["two:", "three:", "four:", "five:", "n4", "unbound"] {
+                assert!(!done.text.contains(absent), "{args:?}: {}", done.text);
+            }
+        }
+
+        let missing = rig.look_args(&["--host", "missing"]).await;
+        assert!(host_names(&missing).is_empty());
+        assert!(note_ids(&missing).is_empty());
+
+        for args in [
+            &["--seat", "worker.impl.demo.12"][..],
+            &["--seat=worker.impl.demo.12"][..],
+        ] {
+            let done = rig.look_args(args).await;
+            assert_eq!(host_names(&done), ["one"]);
+            assert_eq!(seat_names(&done, "one"), ["worker.impl.demo.12"]);
+            assert_eq!(note_ids(&done), ["w1"]);
+            assert!(done.text.contains("a-1"), "{}", done.text);
+            assert!(!done.text.contains("a-2"), "{}", done.text);
+            assert!(!done.text.contains("a-4"), "{}", done.text);
+        }
+
+        for args in [&["--seat", "desk"][..], &["--seat=control.desk"][..]] {
+            let done = rig.look_args(args).await;
+            assert_eq!(host_names(&done), ["one"]);
+            assert_eq!(seat_names(&done, "one"), ["desk"]);
+            assert!(note_ids(&done).is_empty());
+            assert!(done.text.contains("a-2"), "{}", done.text);
+            assert!(!done.text.contains("a-1"), "{}", done.text);
+            assert!(!done.text.contains("a-4"), "{}", done.text);
+        }
+
+        let by_topic = rig.look_args(&["--seat=topic.desk.demo.15"]).await;
+        assert_eq!(host_names(&by_topic), ["one"]);
+        assert!(seat_names(&by_topic, "one").is_empty());
+        assert_eq!(note_ids(&by_topic), ["t1"]);
+        assert!(by_topic.text.contains("a-4"), "{}", by_topic.text);
+        assert!(by_topic.text.contains("note t1"), "{}", by_topic.text);
+        assert!(!by_topic.text.contains("a-1"), "{}", by_topic.text);
+        assert!(!by_topic.text.contains("\ndesk waits"), "{}", by_topic.text);
+
+        let unbound = rig.look_args(&["--seat", "worker.impl.demo.99"]).await;
+        assert!(host_names(&unbound).is_empty());
+        assert_eq!(note_ids(&unbound), ["unbound"]);
+
+        let waiting = rig.look_args(&["--waiting"]).await;
+        assert_eq!(host_names(&waiting), ["five", "four", "one", "three"]);
+        assert_eq!(note_ids(&waiting), ["n4", "t1", "unbound", "w1"]);
+
+        let idle_host = rig.look_args(&["--host", "two", "--waiting"]).await;
+        assert!(host_names(&idle_host).is_empty());
+        assert!(note_ids(&idle_host).is_empty());
+
+        let away_host = rig.look_args(&["--host=three", "--waiting"]).await;
+        assert_eq!(host_names(&away_host), ["three"]);
+        assert!(note_ids(&away_host).is_empty());
+
+        let idle_seat = rig
+            .look_args(&["--host=one", "--seat=worker.impl.demo.13", "--waiting"])
+            .await;
+        assert!(host_names(&idle_seat).is_empty());
+        assert!(note_ids(&idle_seat).is_empty());
+
+        let active_seat = rig
+            .look_args(&["--host=one", "--seat=worker.impl.demo.12", "--waiting"])
+            .await;
+        assert_eq!(host_names(&active_seat), ["one"]);
+        assert_eq!(seat_names(&active_seat, "one"), ["worker.impl.demo.12"]);
+        assert_eq!(note_ids(&active_seat), ["w1"]);
+
+        let idle_with_note = rig
+            .look_args(&["--host=four", "--seat=worker.impl.demo.40", "--waiting"])
+            .await;
+        assert_eq!(host_names(&idle_with_note), ["four"]);
+        assert_eq!(seat_names(&idle_with_note, "four"), ["worker.impl.demo.40"]);
+        assert_eq!(note_ids(&idle_with_note), ["n4"]);
+
+        let mismatched = rig
+            .look_args(&["--host", "two", "--seat", "worker.impl.demo.12"])
+            .await;
+        assert!(host_names(&mismatched).is_empty());
+        assert!(note_ids(&mismatched).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_filter_keeps_host_of_topic_with_outstanding_ask() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        rig.desk(json!([])).await;
+        rig.topic(23, json!([{"id":"a-10","kind":"test"}])).await;
+        rig.topic(24, json!([])).await;
+
+        let waiting_topic = rig
+            .look_args(&["--seat=topic.desk.demo.23", "--waiting"])
+            .await;
+        assert_eq!(host_names(&waiting_topic), ["one"]);
+        assert!(seat_names(&waiting_topic, "one").is_empty());
+        assert!(note_ids(&waiting_topic).is_empty());
+        assert!(waiting_topic.text.contains("one: its bridge runs"));
+        assert!(
+            waiting_topic.text.contains("a-10"),
+            "{}",
+            waiting_topic.text
+        );
+
+        let idle_topic = rig
+            .look_args(&["--seat=topic.desk.demo.24", "--waiting"])
+            .await;
+        assert!(host_names(&idle_topic).is_empty());
+        assert!(note_ids(&idle_topic).is_empty());
+
+        let all_topic = rig.look_args(&["--seat=topic.desk.demo.24"]).await;
+        assert_eq!(host_names(&all_topic), ["one"]);
+        assert!(seat_names(&all_topic, "one").is_empty());
+
+        let fleet_waiting = rig.look_args(&["--waiting"]).await;
+        assert_eq!(host_names(&fleet_waiting), ["one"]);
+        assert_eq!(seat_names(&fleet_waiting, "one"), ["desk"]);
+        assert!(
+            fleet_waiting.text.contains("a-10"),
+            "{}",
+            fleet_waiting.text
+        );
     }
 }

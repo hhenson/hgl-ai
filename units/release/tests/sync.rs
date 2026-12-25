@@ -3,7 +3,7 @@
 //! `github.rs`, and with real Git in `integration.rs`. Time is the scripted clock's.
 use chrono::Duration;
 use hgl_ai_kit::{Draft, Handled, Hub, clock::utc_stamp, way::Level};
-use hgl_ai_release::{command, service, status, sync::Syncer};
+use hgl_ai_release::{command, status, sync::Syncer};
 use serde_json::json;
 
 #[path = "support/inputs.rs"]
@@ -285,10 +285,7 @@ async fn the_settings_are_read_again_and_a_bad_one_changes_nothing() {
 #[tokio::test]
 async fn the_service_syncs_at_its_start_on_the_tick_and_when_it_is_asked() {
     let bench = bench(&["hgraph", "hgl_spec"], "");
-    let hub = std::sync::Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
-        .await
-        .unwrap();
+    let mut running = bench.start().await;
     let operator = bench.bus.connect("operator");
     let wait = Duration::minutes(5);
     bench.world.until_synced(&["hgraph", "hgl_spec"]).await;

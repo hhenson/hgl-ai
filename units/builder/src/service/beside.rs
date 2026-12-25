@@ -1,0 +1,292 @@
+//! The builders that still finish their builds beside this one (hgl-ai#4955). Each holds a
+//! file for every build that it runs, and one for itself ([`crate::live`]). What it holds is
+//! left alone. Once a file is free, this builder does what a start does for that build, so
+//! a builder that is killed leaves nothing that waits for a restart.
+use super::*;
+use crate::live::{self, Held};
+use futures::{future::BoxFuture, stream::FuturesUnordered};
+use std::sync::atomic::Ordering::SeqCst;
+
+/// What this builder knows of the others.
+#[derive(Default)]
+pub(super) struct Known {
+    /// The builds that they run, each until this builder may look at it.
+    builds: Mutex<BTreeSet<String>>,
+    /// One at a time ends what a process left.
+    pub(super) leaving: Arc<tokio::sync::Mutex<()>>,
+    /// Nobody here follows them any more.
+    left: std::sync::atomic::AtomicBool,
+    /// How often this builder has begun to wait for the end of a process.
+    #[cfg(test)]
+    pub(super) waits: tokio::sync::watch::Sender<usize>,
+}
+
+/// What the others held as this builder started. They take no new build, as this one has
+/// `builder.lock`.
+pub(super) struct Beside {
+    // The first field: it is dropped before the places of the builds.
+    end: Option<End>,
+    processes: Vec<String>,
+    gone: Vec<String>,
+    builds: Vec<(Held, queue::Hold)>,
+}
+
+impl Beside {
+    /// The processes that were gone at the look. Their commands may not have ended.
+    pub(super) fn gone(&self) -> Vec<u32> {
+        self.gone
+            .iter()
+            .filter_map(|name| live::pid(name))
+            .collect()
+    }
+}
+
+/// Dropped when this builder stops following the others, for whatever reason. Their places
+/// are free here then, so nothing may start any more, and no `end` may wait for them.
+struct End {
+    places: queue::Places,
+    known: Arc<Known>,
+    finished: Arc<tokio::sync::watch::Sender<()>>,
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.places.close();
+        self.known.left.store(true, SeqCst);
+        self.finished.send_replace(());
+    }
+}
+
+/// Held while what a process left is ended. The threads that do it share it, so it lasts
+/// until they have finished, also when nobody waits for them any longer.
+pub(super) struct Recovery {
+    stopped: queue::Stopped,
+    _one: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Worker {
+    /// Whether another process of this host runs the build `id`. Then nothing here may
+    /// start, end or free it.
+    pub(super) fn held_beside(&self, id: &str) -> bool {
+        self.beside.builds.lock().unwrap().contains(id)
+    }
+
+    /// Whether a build in [`Worker::held_beside`] is still looked at once it is free.
+    pub(super) fn follows_beside(&self) -> bool {
+        !self.beside.left.load(SeqCst)
+    }
+
+    /// The commands of the processes that were gone at the look `beside` are ended.
+    pub(super) fn forget_gone(&self, beside: &Beside) {
+        for process in &beside.gone {
+            self.live.forget(process);
+        }
+    }
+
+    /// Wait until no thread ends what another builder left. Only once nobody follows them.
+    pub(crate) async fn recovery_ended(&self) {
+        drop(self.beside.leaving.lock().await);
+    }
+
+    /// Look who else is here, and count their builds against the places and the checkouts.
+    pub(super) async fn look_beside(&self, h: &dyn Hub) -> Result<Beside> {
+        let others = self.live.begin().and_then(|()| self.live.others());
+        let others = others.context("cannot see the other builders")?;
+        // A builder that is alone goes on as before when its owner task has ended.
+        let any = !(others.processes.is_empty() && others.builds.is_empty());
+        let end = any.then(|| End {
+            places: self.slots.clone(),
+            known: self.beside.clone(),
+            finished: self.finished.clone(),
+        });
+        let mut beside = Beside {
+            end,
+            processes: others.processes,
+            gone: others.gone,
+            builds: Vec::new(),
+        };
+        for held in others.builds {
+            tracing::info!(id = %held.build, "another process of this host finishes this build");
+            self.beside
+                .builds
+                .lock()
+                .unwrap()
+                .insert(held.build.clone());
+            let row = h.doc_get(&key(&held.build)).await?;
+            let place = self.slots.beside(row.map(|d| queue::tree(&d.value)));
+            beside.builds.push((held, place));
+        }
+        Ok(beside)
+    }
+
+    /// Take up what the others leave. Returns only with an error.
+    pub(super) async fn follow_beside(&self, h: &Bus, beside: Beside) -> Result<()> {
+        let mut all = FuturesUnordered::<BoxFuture<'_, Result<()>>>::new();
+        let Beside {
+            end,
+            processes,
+            builds,
+            ..
+        } = beside;
+        for process in processes {
+            all.push(Box::pin(self.follow_process(h, process)));
+        }
+        for (held, place) in builds {
+            all.push(Box::pin(self.follow_build(h, held, place)));
+        }
+        // After `all`, so that it is dropped first.
+        let _end = end;
+        while let Some(followed) = all.next().await {
+            followed?;
+        }
+        std::future::pending().await
+    }
+
+    /// Some of its commands and checkouts belong to no build that it still held.
+    async fn follow_process(&self, h: &Bus, process: String) -> Result<()> {
+        self.end_left(h.as_ref(), &process).await?;
+        while let Err(error) = self.free_left(h.as_ref()).await {
+            tracing::warn!(%error, "cannot free the checkouts of another builder yet");
+            self.kept_pause(h.as_ref()).await;
+        }
+        Ok(())
+    }
+
+    async fn follow_build(&self, h: &Bus, held: Held, place: queue::Hold) -> Result<()> {
+        let id = held.build.clone();
+        let freed = self.freed(h.as_ref(), held).await;
+        if freed.is_err() {
+            // Before `place` is dropped: that build may still run.
+            self.slots.close();
+        }
+        freed?;
+        self.beside.builds.lock().unwrap().remove(&id);
+        let settled = self.settle_released(h, &id).await;
+        drop(place);
+        // An `end` can wait for it.
+        self.finished.send_replace(());
+        settled
+    }
+
+    /// Wait until no process and no command of one has the build `held`.
+    async fn freed(&self, h: &dyn Hub, held: Held) -> Result<()> {
+        let id = held.build.clone();
+        let left = held.released().await;
+        if let Some(left) = left.context("cannot wait for the build of another builder")? {
+            tracing::warn!(%id, "the builder of this build is gone");
+            // Until then the file stays: if this builder ends meanwhile, the next one must
+            // not take the build for one that nobody has.
+            self.end_left(h, &left.process).await?;
+            let removed = left.remove();
+            removed.context("cannot remove the file of a build whose builder is gone")?;
+        }
+        Ok(())
+    }
+
+    /// Do what a start does for the build `id`, however long the hub is away.
+    async fn settle_released(&self, h: &Bus, id: &str) -> Result<()> {
+        loop {
+            let settled = match self.try_settle_released(h, id).await {
+                Err(error) => self.pass_over(h.as_ref(), id, error).await,
+                settled => settled,
+            };
+            match settled {
+                Err(error) if is_away(&error) => {
+                    tracing::warn!(%id, %error, "tried again until the hub takes it");
+                    self.result_pause(h.as_ref()).await;
+                }
+                settled => return settled,
+            }
+        }
+    }
+
+    async fn try_settle_released(&self, h: &Bus, id: &str) -> Result<()> {
+        let Some(d) = h.doc_get(&key(id)).await? else {
+            return Ok(());
+        };
+        if d.value["host"] != self.lane.cfg.host {
+            return Ok(());
+        }
+        let (queued, place) = (d.value["status"] == "queued", owner::place(&d.value));
+        let mut later = Later::default();
+        self.reconcile_run(h, d, &mut later).await?;
+        self.submit_later(h, later).await?;
+        if !queued {
+            self.free_kept(h.as_ref(), Some(&place)).await;
+            // Its builder may have been killed before it did.
+            self.artifact_ended(h.as_ref(), id).await?;
+        }
+        Ok(())
+    }
+
+    /// Once `process` is gone, end the commands that it left. After that the places and
+    /// checkouts of its builds are free.
+    async fn end_left(&self, h: &dyn Hub, process: &str) -> Result<()> {
+        #[cfg(test)]
+        self.beside.waits.send_modify(|waits| *waits += 1);
+        let ended = self.live.ended(process).await;
+        ended.context("cannot wait for the end of another builder")?;
+        let Some(pid) = live::pid(process) else {
+            return Ok(());
+        };
+        let recovery = Arc::new(self.recovery().await);
+        let shared = self
+            .until_done(h, &recovery, move |lane| lane.exec.end_left(pid))
+            .await?;
+        if shared {
+            // Such a command may write where the builds here do.
+            tracing::warn!(
+                "a command of another builder may still write in the roots of this one: no \
+                 build starts until those that run have ended and the roots are replaced"
+            );
+            recovery.stopped.idle().await;
+            let stop = self.shutdown.clone();
+            self.until_done(h, &recovery, move |lane| lane.exec.take_over(&stop))
+                .await?;
+        }
+        self.live.forget(process);
+        Ok(())
+    }
+
+    /// No build starts from now on: until the commands of that process are ended, nothing
+    /// says where they still write. The builds that run go on.
+    pub(super) async fn recovery(&self) -> Recovery {
+        Recovery {
+            stopped: self.slots.pause(),
+            _one: self.beside.leaving.clone().lock_owned().await,
+        }
+    }
+
+    /// `work` on the lane, again until it succeeds.
+    pub(super) async fn until_done<T: Send + 'static>(
+        &self,
+        h: &dyn Hub,
+        recovery: &Arc<Recovery>,
+        work: impl Fn(&Lane) -> Result<T, crate::exec::HostError> + Clone + Send + 'static,
+    ) -> Result<T> {
+        loop {
+            let (lane, work, held) = (self.lane.clone(), work.clone(), recovery.clone());
+            let done = crate::lock::apart(move || {
+                let _held = held;
+                work(&lane)
+            });
+            let done = done.await;
+            if done.is_err() {
+                // Before the caller lets `recovery` go: what was left may still run.
+                self.slots.close();
+            }
+            match done? {
+                Ok(done) => return Ok(done),
+                Err(error) => {
+                    tracing::warn!(?error, "cannot end what another builder left yet");
+                    if self.shutdown.is_cancelled() {
+                        // The takeover heeds the stop, so it may never succeed. A build that
+                        // waits for a place again must not hold up the stop.
+                        self.slots.close();
+                    }
+                    self.kept_pause(h).await;
+                }
+            }
+        }
+    }
+}

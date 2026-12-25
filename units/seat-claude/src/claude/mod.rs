@@ -6,8 +6,10 @@
 
 pub mod auth;
 pub mod capture;
-mod child;
+pub mod child;
 pub mod command;
+pub mod kept;
+pub mod keychain;
 pub mod login;
 pub mod parser;
 pub mod renewal;
@@ -24,7 +26,6 @@ use serde::Deserialize;
 
 use hgl_ai_kit::adaptor::login::Logins;
 use hgl_ai_kit::adaptor::proc::{Limits, LoginEnv};
-use hgl_ai_kit::adaptor::unattended;
 
 /// The runtime, as the contracts name it.
 pub const RUNTIME: &str = "claude";
@@ -45,6 +46,9 @@ const LOGIN_ENV: LoginEnv<'static> = LoginEnv {
     exclude: &[
         VARIABLE,
         "CLAUDE_CODE_OAUTH_TOKEN",
+        // With it `claude auth login` asks no person.
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_OAUTH_SCOPES",
         "CODEX_HOME",
         "OPENAI_API_KEY",
         "CODEX_API_KEY",
@@ -76,9 +80,10 @@ const UNATTENDED: &[(&str, &str)] = &[
     ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
 ];
 
-/// Whether this platform keeps a login in a directory of its own: v2's login profiles
-/// require Linux (`login::checked_dir_with`). Elsewhere `describe` says not available.
-pub const LOGIN_DIR: bool = cfg!(target_os = "linux");
+/// Whether this platform keeps a login in a directory of its own. v2's login profiles
+/// require Linux (`login::checked_dir_with`); on macOS [`keychain`] makes it so
+/// (hgl-ai#5426). Elsewhere `describe` says not available.
+pub const LOGIN_DIR: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 /// The commands that sign `quoted_dir` in from a remote terminal, and that show the
 /// result (v2 `login::sign_in`, the claude arm).
@@ -102,8 +107,17 @@ pub struct Settings {
     pub host: Option<String>,
     /// The longest line of the CLI's output kept, in bytes.
     pub max_line: Option<usize>,
-    /// How long one usage probe may take (`2m`).
-    pub usage_timeout: Option<String>,
+    /// How long one usage probe may take (`2m`). Any value reads: a bad or zero
+    /// one leaves the last good one in force.
+    pub usage_timeout: Option<serde_json::Value>,
+    /// How long one sign-in may take (`15m`). Any value reads, as for
+    /// `usage_timeout`.
+    pub login_timeout: Option<serde_json::Value>,
+    /// How long the CLI's killed process group may take to go (`5s`).
+    pub cleanup_timeout: Option<serde_json::Value>,
+    /// How long output may stay open after the CLI's exit (`2s`). Any value of
+    /// these two reads: a bad or zero one leaves the last good one in force.
+    pub drain_timeout: Option<serde_json::Value>,
     /// How long before its end a login's sign-in is renewed (`30m`). Any value is read: a
     /// bad one must not stop the workers ([`Renewal`]).
     pub renew_before: Option<serde_json::Value>,
@@ -202,15 +216,15 @@ impl Renewal {
                 }
             }
         };
-        let beside = probe + renewal::CLI_RENEWS;
+        let beside = probe.saturating_add(renewal::CLI_RENEWS);
         let every = read(
             "usage_every",
             &s.usage_every,
             USAGE_EVERY,
-            &|d| !d.is_zero() && d + beside <= RENEW_BEFORE_MOST,
+            &|d| !d.is_zero() && d.saturating_add(beside) <= RENEW_BEFORE_MOST,
             "that fits in 4h".into(),
         );
-        let least = every + beside;
+        let least = every.saturating_add(beside);
         let default = RENEW_BEFORE.max(least);
         let range = format!("from {}s to 4h", least.as_secs());
         let before = read(
@@ -234,11 +248,14 @@ pub struct Config {
     pub env: Vec<(OsString, OsString)>,
     pub login_dir: bool,
     pub device: bool,
+    /// Whether the CLI's own renewal wants a keychain ([`renewal`]).
+    pub keychain: bool,
     pub logins: Logins,
     pub program: PathBuf,
     pub host: String,
     pub limits: Limits,
-    pub usage_timeout: Duration,
+    /// The wait settings that keep their last good value.
+    pub kept: kept::Kept,
     pub renew_before: Duration,
     pub renew_before_least: Duration,
     /// Why a value in force is not the one written.
@@ -246,7 +263,32 @@ pub struct Config {
     pub keep_transcripts: Kept,
 }
 
+const USAGE: &str = "usage_timeout";
+const USAGE_TIMEOUT: Duration = Duration::from_secs(120);
+const LOGIN: &str = "login_timeout";
+const CLEANUP: &str = "cleanup_timeout";
+const DRAIN: &str = "drain_timeout";
+
 impl Config {
+    /// How long one usage or version probe may take.
+    pub fn usage_timeout(&self) -> Duration {
+        self.kept.get(USAGE, USAGE_TIMEOUT)
+    }
+
+    /// How long one sign-in may take.
+    pub fn login_timeout(&self) -> Duration {
+        self.kept.get(LOGIN, login::TIMEOUT)
+    }
+
+    /// The waits in force after a CLI's exit.
+    pub fn cleanup(&self) -> child::Cleanup {
+        let default = child::Cleanup::default();
+        child::Cleanup {
+            gone: self.kept.get(CLEANUP, default.gone),
+            drain: self.kept.get(DRAIN, default.drain),
+        }
+    }
+
     pub fn resolve(s: &Settings, ctx: &Ctx) -> anyhow::Result<Self> {
         let home = ctx
             .env
@@ -270,12 +312,8 @@ impl Config {
             Some(p) => expand(p)?,
             None => expand("~")?.join(".config/hgl-ai/seat-claude/logins"),
         };
-        let usage_timeout = match &s.usage_timeout {
-            Some(t) => hgl_ai_kit::settings::parse_duration(t)
-                .ok_or_else(|| anyhow::anyhow!("[{UNIT}] usage_timeout: not a duration: {t}"))?,
-            None => Duration::from_secs(120),
-        };
-        let renewal = Renewal::of(s, usage_timeout);
+        let kept = Self::resolve_kept(s);
+        let renewal = Renewal::of(s, kept.get(USAGE, USAGE_TIMEOUT));
         let keep_transcripts = Kept::of(&s.keep_transcripts, &logins);
         let mut limits = Limits::default();
         if let Some(n) = s.max_line {
@@ -285,6 +323,7 @@ impl Config {
             env: LOGIN_ENV.inherited(ctx),
             login_dir: LOGIN_DIR,
             device: false,
+            keychain: keychain::PREFERRED,
             logins: Logins {
                 root: logins,
                 native: home.as_ref().map(|h| h.join(".claude")),
@@ -302,7 +341,7 @@ impl Config {
                 None => host_name(),
             },
             limits,
-            usage_timeout,
+            kept,
             renew_before: renewal.before,
             renew_before_least: renewal.least,
             renew_before_bad: renewal.bad,
@@ -310,14 +349,76 @@ impl Config {
         })
     }
 
+    fn resolve_kept(s: &Settings) -> kept::Kept {
+        let default = child::Cleanup::default();
+        let mut kept = kept::Kept::default();
+        kept.set_positive(USAGE, s.usage_timeout.as_ref(), USAGE_TIMEOUT);
+        kept.set_positive(LOGIN, s.login_timeout.as_ref(), login::TIMEOUT);
+        kept.set(CLEANUP, s.cleanup_timeout.as_ref(), default.gone);
+        kept.set(DRAIN, s.drain_timeout.as_ref(), default.drain);
+        kept
+    }
+
+    fn apply_renewal(&mut self, s: &Settings) {
+        let renewal = Renewal::of(s, self.usage_timeout());
+        self.renew_before = renewal.before;
+        self.renew_before_least = renewal.least;
+        self.renew_before_bad = renewal.bad;
+    }
+
     /// `[seat-claude]` of `path`; a host file that is not there is an empty table.
     pub fn load(path: &std::path::Path, ctx: &Ctx) -> anyhow::Result<Self> {
-        let settings = match std::fs::read_to_string(path) {
-            Ok(text) => hgl_ai_kit::settings::parse_at(&text, path, UNIT)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Self::load_with(ctx, || Self::read(path))
+    }
+
+    /// `load` for `health`: it makes, locks and writes nothing.
+    pub fn look(path: &std::path::Path, ctx: &Ctx) -> anyhow::Result<Self> {
+        let defaults = Self::resolve_kept(&Settings::default());
+        let settings = Self::read(path)?;
+        let mut seen = Self::resolve(&settings, ctx)?;
+        seen.kept.recall(&seen.logins, defaults.good());
+        seen.apply_renewal(&settings);
+        Ok(seen)
+    }
+
+    fn read(path: &std::path::Path) -> anyhow::Result<Settings> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(hgl_ai_kit::settings::parse_at(&text, path, UNIT)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
-        };
-        Self::resolve(&settings, ctx)
+        }
+    }
+
+    /// `load`, from settings that can change between two calls of `read`.
+    fn load_with(
+        ctx: &Ctx,
+        mut read: impl FnMut() -> anyhow::Result<Settings>,
+    ) -> anyhow::Result<Self> {
+        let defaults = Self::resolve_kept(&Settings::default());
+        loop {
+            let settings = read()?;
+            let mut seen = Self::resolve(&settings, ctx)?;
+            if !seen.kept.recall(&seen.logins, defaults.good()) {
+                seen.apply_renewal(&settings);
+                return Ok(seen);
+            }
+            let Some((root, lock)) = kept::lock(&seen.logins) else {
+                seen.apply_renewal(&settings);
+                return Ok(seen);
+            };
+            // What was read before the lock may be older than what another
+            // command has kept meanwhile. Only a read under it is in order.
+            let settings = read()?;
+            let mut now = Self::resolve(&settings, ctx)?;
+            if kept::safe_root(&now.logins).as_deref() != Some(root.as_path()) {
+                continue;
+            }
+            if now.kept.recall(&now.logins, defaults.good()) {
+                now.kept.keep(&root, &lock);
+            }
+            now.apply_renewal(&settings);
+            return Ok(now);
+        }
     }
 }
 
@@ -344,10 +445,10 @@ const MAX_VERSION_OUTPUT: usize = 4096;
 /// The CLI's version (`claude --version`: `2.1.0 (Claude Code)`).
 pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
     use child::Failure;
-    let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
+    let mut cmd = keychain::command(&cfg.program, &cfg.env, None)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
     cmd.arg("--version").stderr(std::process::Stdio::null());
-    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout)
+    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout(), cfg.cleanup())
         .await
         .map_err(|e| match e {
             Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NoVersion {
@@ -394,6 +495,7 @@ fn host_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::adaptor::unattended;
 
     /// v2's `claude_and_codex_name_their_login_variable_and_sign_in`, the claude arm.
     #[test]
@@ -408,7 +510,11 @@ mod tests {
             status,
             "env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_CONFIG_DIR='/state/claude-b' claude auth status"
         );
-        for key in OVERRIDING_CREDENTIALS {
+        let exchange = [
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            "CLAUDE_CODE_OAUTH_SCOPES",
+        ];
+        for key in OVERRIDING_CREDENTIALS.iter().chain(&exchange) {
             assert!(!LOGIN_ENV.allows(key.as_ref()), "{key}");
         }
     }
@@ -475,22 +581,31 @@ mod tests {
     fn settings_resolve_and_refuse_what_they_do_not_know() {
         let d = tempfile::tempdir().unwrap();
         let host = d.path().join("host.toml");
+        let logins = d.path().join("logins");
         let mut ctx = Ctx::default();
         ctx.env.insert("HOME".into(), d.path().into());
+        let defaults = Config::load(&host, &ctx).unwrap();
         assert_eq!(
-            Config::load(&host, &ctx).unwrap().program,
+            defaults.program,
             PathBuf::from("claude"),
             "no host file: the defaults"
         );
-        std::fs::write(
-            &host,
-            "[seat-claude]\nlogins = \"/l\"\nprogram = \"/bin/claude\"\nhost = \"h\"\nusage_timeout = \"30s\"\n",
-        )
-        .unwrap();
+        assert_eq!(defaults.usage_timeout(), Duration::from_secs(120));
+        assert_eq!(defaults.login_timeout(), Duration::from_secs(900));
+        assert_eq!(defaults.cleanup().gone, Duration::from_secs(5));
+        assert_eq!(defaults.cleanup().drain, Duration::from_secs(2));
+        let text = format!(
+            "[seat-claude]\nlogins = \"{}\"\nprogram = \"/bin/claude\"\nhost = \"h\"\nusage_timeout = \"30s\"\nlogin_timeout = \"5m\"\ncleanup_timeout = \"9s\"\ndrain_timeout = \"4s\"\n",
+            logins.display()
+        );
+        std::fs::write(&host, text).unwrap();
         let c = Config::load(&host, &ctx).unwrap();
-        assert_eq!(c.logins.root, PathBuf::from("/l"));
+        assert_eq!(c.logins.root, logins);
         assert_eq!(c.host, "h");
-        assert_eq!(c.usage_timeout, Duration::from_secs(30));
+        assert_eq!(c.usage_timeout(), Duration::from_secs(30));
+        assert_eq!(c.login_timeout(), Duration::from_secs(300));
+        assert_eq!(c.cleanup().gone, Duration::from_secs(9));
+        assert_eq!(c.cleanup().drain, Duration::from_secs(4));
         // A bad value stops no worker: the default is in force, and health says so.
         assert_eq!((c.renew_before, c.renew_before_bad), (RENEW_BEFORE, None));
         // With a probe of 2m, a reading each 15m and the CLI's 5m, 22m is the least.
@@ -521,5 +636,371 @@ mod tests {
         assert!(Config::load(&host, &ctx).is_err());
         std::fs::write(&host, "[seat-claude]\nhost = \"\"\n").unwrap();
         assert!(Config::load(&host, &ctx).is_err(), "an empty host");
+    }
+
+    /// A bad or zero edit of a wait stops no command: the last good one stays in force.
+    #[test]
+    fn a_bad_or_zero_cleanup_setting_keeps_the_last_good_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), home.clone().into());
+        let root = home.join("logins");
+        let write_kept = |content: &str| {
+            let path = root.join(kept::FILE);
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        // The waits in force, and how many of the file's values are bad.
+        let load = |settings: &str| {
+            let text = format!(
+                "[seat-claude]\nlogins = \"{}\"\n{settings}\n",
+                root.display()
+            );
+            std::fs::write(&host, text).unwrap();
+            let c = Config::load(&host, &ctx).unwrap();
+            let cleanup = c.cleanup();
+            (
+                cleanup.gone.as_secs(),
+                cleanup.drain.as_secs(),
+                c.kept.bad().count(),
+            )
+        };
+        assert_eq!(load("cleanup_timeout = \"soon\""), (5, 2, 1), "none before");
+        assert_eq!(load("cleanup_timeout = \"0s\""), (5, 2, 1), "zero");
+        assert_eq!(load("drain_timeout = 0"), (5, 2, 1), "numeric zero");
+        assert_eq!(load(""), (5, 2, 0));
+        assert!(!root.exists(), "the defaults need no file");
+        assert_eq!(load("cleanup_timeout = \"9s\""), (9, 2, 0));
+        for bad in [
+            "\"soon\"",
+            "\"0s\"",
+            "\"0m\"",
+            "0",
+            "true",
+            "-1",
+            "\"\"",
+            "\"99999999999999999999s\"",
+            "[1]",
+        ] {
+            let setting = format!("cleanup_timeout = {bad}");
+            assert_eq!(load(&setting), (9, 2, 1), "{bad}");
+        }
+        // No wait ends after this one, though it is a duration.
+        let endless = format!("cleanup_timeout = \"{}s\"", u64::MAX);
+        assert_eq!(load(&endless), (9, 2, 1));
+        // A good value beside a bad one is kept too.
+        let both = |drain: &str| format!("cleanup_timeout = \"soon\"\ndrain_timeout = {drain}");
+        assert_eq!(load(&both("3")), (9, 3, 1));
+        assert_eq!(load(&both("\"late\"")), (9, 3, 2));
+        assert_eq!(load(&both("\"0s\"")), (9, 3, 2));
+        // Without the settings the defaults are the good values again.
+        assert_eq!(load(""), (5, 2, 0));
+        assert_eq!(load(&both("\"late\"")), (5, 2, 2));
+        // A damaged file of last values stops nothing and is replaced.
+        write_kept("x");
+        assert_eq!(load(&both("\"late\"")), (5, 2, 2));
+        assert_eq!(load("drain_timeout = \"4s\""), (5, 4, 0));
+        assert_eq!(load("drain_timeout = \"0s\""), (5, 4, 1));
+        // A manually tampered zero value in the kept file is never adopted.
+        write_kept(
+            r#"{"cleanup_timeout":{"secs":0,"nanos":0},"drain_timeout":{"secs":0,"nanos":0}}"#,
+        );
+        assert_eq!(load(&both("\"late\"")), (5, 2, 2));
+    }
+
+    /// A bad or zero usage_timeout or login_timeout stops no command: the last good
+    /// one stays in force and `kept.bad()` records the fault.
+    #[test]
+    fn a_bad_or_zero_usage_or_login_timeout_keeps_the_last_good_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), home.clone().into());
+        let root = home.join("logins");
+        let write_kept = |content: &str| {
+            let path = root.join(kept::FILE);
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let load = |settings: &str| {
+            let dir = root.display();
+            let text = format!("[seat-claude]\nlogins = \"{dir}\"\n{settings}\n");
+            std::fs::write(&host, text).unwrap();
+            let c = Config::load(&host, &ctx).unwrap();
+            (
+                c.usage_timeout().as_secs(),
+                c.login_timeout().as_secs(),
+                c.kept.bad().count(),
+            )
+        };
+        assert_eq!(load("usage_timeout = \"soon\""), (120, 900, 1));
+        assert_eq!(load("login_timeout = \"0s\""), (120, 900, 1));
+        assert_eq!(load(""), (120, 900, 0));
+        assert!(!root.exists(), "the defaults need no file");
+
+        assert_eq!(
+            load("usage_timeout = \"45s\"\nlogin_timeout = \"10m\""),
+            (45, 600, 0)
+        );
+        let endless = format!("\"{}s\"", u64::MAX);
+        for bad in [
+            "\"soon\"",
+            "true",
+            "-1",
+            "\"\"",
+            "\"0s\"",
+            "\"0m\"",
+            "\"0h\"",
+            "\"0d\"",
+            "\"0\"",
+            "0",
+            "\"99999999999999999999s\"",
+            "[1]",
+            endless.as_str(),
+        ] {
+            let usage = format!("usage_timeout = {bad}\nlogin_timeout = \"10m\"");
+            assert_eq!(load(&usage), (45, 600, 1), "usage_timeout = {bad}");
+            let login = format!("usage_timeout = \"45s\"\nlogin_timeout = {bad}");
+            assert_eq!(load(&login), (45, 600, 1), "login_timeout = {bad}");
+        }
+        // A good value beside a bad one is kept too.
+        assert_eq!(
+            load("usage_timeout = \"0s\"\nlogin_timeout = 300"),
+            (45, 300, 1)
+        );
+        assert_eq!(
+            load("usage_timeout = \"bad\"\nlogin_timeout = \"0m\""),
+            (45, 300, 2)
+        );
+        // Removing the settings restores the defaults as the good values.
+        assert_eq!(load(""), (120, 900, 0));
+        assert_eq!(
+            load("usage_timeout = \"0s\"\nlogin_timeout = \"0s\""),
+            (120, 900, 2)
+        );
+        // A manually tampered zero value in the kept file is never adopted.
+        write_kept(
+            r#"{"usage_timeout":{"secs":0,"nanos":0},"login_timeout":{"secs":0,"nanos":0}}"#,
+        );
+        assert_eq!(
+            load("usage_timeout = \"soon\"\nlogin_timeout = \"soon\""),
+            (120, 900, 2)
+        );
+        // Renewal bounds follow the recalled last-good `usage_timeout` in load and look.
+        assert_eq!(load("usage_timeout = \"20m\""), (1200, 900, 0));
+        let dir = root.display();
+        let bad = format!("[seat-claude]\nlogins = \"{dir}\"\nusage_timeout = \"soon\"\n");
+        std::fs::write(&host, bad).unwrap();
+        for c in [
+            Config::look(&host, &ctx).unwrap(),
+            Config::load(&host, &ctx).unwrap(),
+        ] {
+            assert_eq!(c.usage_timeout(), Duration::from_secs(20 * 60));
+            assert_eq!(c.renew_before_least, Duration::from_secs(40 * 60));
+            assert_eq!(c.renew_before, Duration::from_secs(40 * 60));
+            assert_eq!(c.renew_before_bad, None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn login_deadline_follows_configured_login_timeout() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
+        let root = home.join("logins");
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), home.into());
+        let write = |value: &str| {
+            let dir = root.display();
+            let text = format!("[seat-claude]\nlogins = \"{dir}\"\nlogin_timeout = {value}\n");
+            std::fs::write(&host, text).unwrap();
+            Config::load(&host, &ctx).unwrap()
+        };
+        for cfg in [write("\"45s\""), write("\"0s\"")] {
+            assert_eq!(cfg.login_timeout(), Duration::from_secs(45));
+            let deadline = login::deadline(&cfg);
+            tokio::pin!(deadline);
+            tokio::select! {
+                biased;
+                () = &mut deadline => panic!("fired before login_timeout"),
+                () = tokio::time::advance(Duration::from_secs(44)) => {}
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::select! {
+                biased;
+                () = &mut deadline => {}
+                () = std::future::ready(()) => panic!("did not fire at login_timeout"),
+            }
+        }
+    }
+
+    /// A command that read the host file before another kept a newer value
+    /// does not put the older one back.
+    #[test]
+    fn a_slow_command_keeps_no_older_setting_over_a_newer_one() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), home.clone().into());
+        let logins = |name: &str| home.join(name);
+        let at = |root: &str, wait: &str| Settings {
+            logins: Some(logins(root).to_str().unwrap().into()),
+            cleanup_timeout: Some(wait.into()),
+            ..Settings::default()
+        };
+        let load = |s: &Settings| Config::load_with(&ctx, || Ok(s.clone())).unwrap();
+        let gone = |c: &Config| c.cleanup().gone.as_secs();
+        let mut reads = 0;
+        let slow = Config::load_with(&ctx, || {
+            reads += 1;
+            if reads == 1 {
+                // Between this read and its lock the file changes, and another
+                // command runs whole.
+                assert_eq!(gone(&load(&at("a", "10s"))), 10);
+                return Ok(at("a", "9s"));
+            }
+            Ok(at("a", "10s"))
+        })
+        .unwrap();
+        assert_eq!((gone(&slow), reads), (10, 2));
+        assert_eq!(gone(&load(&at("a", "soon"))), 10);
+
+        // The read that counts is under the lock, of the root it names.
+        let locked = |root: &str| {
+            let file = kept::open_lock(&logins(root).join(".hgl-settings.lock"));
+            matches!(
+                file.unwrap().try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        };
+        let mut reads = 0;
+        let moved = Config::load_with(&ctx, || {
+            reads += 1;
+            match reads {
+                1 => return Ok(at("a", "11s")),
+                2 => assert!(locked("a")),
+                3 => assert!(!locked("a")),
+                _ => assert!(locked("b")),
+            }
+            Ok(at("b", "12s"))
+        })
+        .unwrap();
+        assert_eq!((gone(&moved), reads), (12, 4));
+        assert_eq!(gone(&load(&at("a", "soon"))), 10);
+        assert_eq!(gone(&load(&at("b", "soon"))), 12);
+    }
+
+    /// `look` creates nothing and kept persistence refuses unsafe logins roots.
+    #[test]
+    fn look_writes_nothing_and_unsafe_roots_are_not_touched() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), home.clone().into());
+        let root = home.join("logins");
+        std::fs::write(
+            &host,
+            format!(
+                "[seat-claude]\nlogins = \"{}\"\ncleanup_timeout = \"9s\"\ndrain_timeout = \"4s\"\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        let looked = Config::look(&host, &ctx).unwrap();
+        assert_eq!(looked.cleanup().gone, Duration::from_secs(9));
+        assert_eq!(looked.cleanup().drain, Duration::from_secs(4));
+        assert!(!root.exists());
+
+        // Symlinked or native-overlapping roots are never written through.
+        let elsewhere = home.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+        let loaded = Config::load(&host, &ctx).unwrap();
+        assert_eq!(loaded.cleanup().gone, Duration::from_secs(9));
+        assert_eq!(elsewhere.read_dir().unwrap().count(), 0);
+        std::fs::remove_file(&root).unwrap();
+
+        let native = home.join(".claude/logins");
+        let text = format!(
+            "[seat-claude]\nlogins = \"{}\"\ncleanup_timeout = \"9s\"\n",
+            native.display()
+        );
+        std::fs::write(&host, text).unwrap();
+        let loaded = Config::load(&host, &ctx).unwrap();
+        assert_eq!(loaded.cleanup().gone, Duration::from_secs(9));
+        assert!(!home.join(".claude").exists());
+
+        // Group/other-writable root is neither read nor written.
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let shared = home.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let planted = shared.join(kept::FILE);
+        std::fs::write(
+            &planted,
+            r#"{"cleanup_timeout":{"secs":99,"nanos":0},"drain_timeout":{"secs":88,"nanos":0}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let bad_cfg = format!(
+            "[seat-claude]\nlogins = \"{}\"\ncleanup_timeout = \"soon\"\ndrain_timeout = \"0s\"\n",
+            shared.display()
+        );
+        std::fs::write(&host, bad_cfg).unwrap();
+        let looked = Config::look(&host, &ctx).unwrap();
+        let loaded = Config::load(&host, &ctx).unwrap();
+        for c in [looked, loaded] {
+            assert_eq!(c.cleanup().gone, Duration::from_secs(5));
+            assert_eq!(c.cleanup().drain, Duration::from_secs(2));
+        }
+        let good_cfg = format!(
+            "[seat-claude]\nlogins = \"{}\"\ncleanup_timeout = \"9s\"\n",
+            shared.display()
+        );
+        std::fs::write(&host, good_cfg).unwrap();
+        let loaded = Config::load(&host, &ctx).unwrap();
+        assert_eq!(loaded.cleanup().gone, Duration::from_secs(9));
+        assert!(!shared.join(".hgl-settings.lock").exists());
+
+        // Foreign-owned root is rejected when running non-root.
+        let top = std::path::Path::new("/");
+        // SAFETY: geteuid has no preconditions.
+        if top.symlink_metadata().unwrap().uid() != unsafe { libc::geteuid() } {
+            let foreign = Logins {
+                root: top.to_path_buf(),
+                native: None,
+            };
+            assert!(kept::safe_root(&foreign).is_none());
+        }
+
+        // A FIFO at the lock path is rejected immediately without blocking.
+        let fifo_root = home.join("fifo-root");
+        hgl_ai_kit::adaptor::login::private_dir(&fifo_root).unwrap();
+        let fifo = fifo_root.join(".hgl-settings.lock");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: the name is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(kept::open_lock(&fifo).is_err());
+        let _keep_open = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        assert!(kept::open_lock(&fifo).is_err());
+        let fifo_cfg = format!(
+            "[seat-claude]\nlogins = \"{}\"\ncleanup_timeout = \"9s\"\n",
+            fifo_root.display()
+        );
+        std::fs::write(&host, fifo_cfg).unwrap();
+        let loaded = Config::load(&host, &ctx).unwrap();
+        assert_eq!(loaded.cleanup().gone, Duration::from_secs(9));
     }
 }

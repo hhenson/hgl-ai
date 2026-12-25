@@ -375,22 +375,269 @@ async fn a_tap_says_which_value_it_saw() {
     assert_eq!(gate.value("tasks_in_hand").await, 8);
 }
 
-/// A plain button does not say which value its page showed, so it changes no rule.
-#[tokio::test]
-async fn a_button_changes_no_rule() {
-    let gate = Gate::ruled("tap").await;
-    let way = json!({ "text": "Say it in one line.", "roles": ["all"] });
-    for (id, act) in [
-        ("b-1", set("", "tasks_in_hand", json!(8))),
-        ("b-2", set("", "ways.short", way)),
-    ] {
-        let page = json!({ "session": "ses-1", "id": gate.thread });
-        let refused = gate.presses("console", id, act, page).await;
-        assert!(refusal(&refused).contains("plain button"), "{refused:?}");
+/// The button's act, for the value that the rules had at `revision`.
+fn seen_at(mut act: Value, revision: u64) -> Value {
+    act["request"]["body"]["if_revision"] = json!(revision);
+    act
+}
+
+fn button_id(request: &str) -> String {
+    hgl_ai_owner::model::derived("button", request)
+}
+
+impl Gate {
+    async fn revision(&self) -> u64 {
+        let doc = self.fleet.owner().doc_get(RULES).await.unwrap();
+        doc.unwrap().revision.0
     }
-    let t = gate.fleet.thread(&gate.thread).await;
-    assert!(t["proposals"].as_array().is_none_or(Vec::is_empty), "{t}");
+
+    async fn threads(&self) -> usize {
+        let hub = self.fleet.owner();
+        hub.doc_keys("doc.owner.thread.").await.unwrap().len()
+    }
+}
+
+/// "How you work" adds, corrects and takes out a line, each in a conversation of its own. Another
+/// key that changed since the page was read spoils nothing.
+#[tokio::test]
+async fn a_button_changes_a_way() {
+    let mut gate = Gate::ruled("tap").await;
+    gate.rules();
+    let line = |text: &str| json!({ "text": text, "roles": ["all"] });
+    let (one, two) = (line("Say it in one line."), line("Say it in two lines."));
+    for (n, (value, sentence)) in [
+        (one, "Work this way: Say it in one line."),
+        (two, "Work this way: Say it in two lines."),
+        (Value::Null, "Take out the way of working short"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("b-{n}");
+        let read = gate.revision().await;
+        gate.changes("fleet.open_prs.demo", json!(10 + n)).await;
+        let now = gate.revision().await;
+        let act = seen_at(set("", "ways.short", value.clone()), read);
+        let page = json!({ "session": "ses-1", "user": "github:owner-login" });
+        let done = gate.presses("console", &id, act, page).await;
+        assert_eq!(done.state, State::Done, "{done:?}");
+        gate.thread = done.value.unwrap()["id"].as_str().unwrap().to_owned();
+        let p = gate.becomes(&button_id(&id), "done").await;
+        assert_eq!(
+            (&p["by"], &p["user"], &p["sentence"]),
+            (
+                &json!("tap"),
+                &json!("github:owner-login"),
+                &json!(sentence)
+            )
+        );
+        assert_eq!(gate.value("ways").await["short"], value);
+        let asks = gate.sets();
+        assert_eq!(asks.len(), n + 1);
+        assert_eq!(
+            asks[n].2,
+            json!({ "key": "ways.short", "value": value, "reason": "The owner wants it.",
+                "by": "owner", "thread": gate.thread, "tapped": true, "if_revision": now })
+        );
+        assert_eq!(gate.changed().await.len(), 1);
+    }
+}
+
+/// Replacing or clearing the whole `ways` section names the act accordingly in its card and title.
+#[tokio::test]
+async fn a_button_replaces_or_clears_all_ways() {
+    let mut gate = Gate::ruled("tap").await;
+    gate.rules();
+    let all = json!({ "short": { "text": "Be brief", "roles": ["all"] } });
+    let replaced = format!("Set ways to {all}");
+    let page = json!({ "session": "ses-1", "user": "github:owner-login" });
+    for (id, value, sentence) in [
+        ("b-1", all, replaced),
+        ("b-2", Value::Null, "Take ways out of the rules".into()),
+    ] {
+        let act = seen_at(set("", "ways", value.clone()), gate.revision().await);
+        let done = gate.presses("console", id, act, page.clone()).await;
+        assert_eq!(done.state, State::Done, "{id}: {done:?}");
+        gate.thread = done.value.unwrap()["id"].as_str().unwrap().to_owned();
+        let p = gate.becomes(&button_id(id), "done").await;
+        assert_eq!(p["sentence"], sentence.as_str());
+        assert_eq!(
+            gate.fleet.thread(&gate.thread).await["title"],
+            sentence.as_str()
+        );
+        assert_eq!(gate.value("ways").await, value);
+    }
+}
+
+/// "Take it back" on the card of a rule, in its own thread. The same button does nothing twice.
+#[tokio::test]
+async fn a_button_takes_a_rule_back() {
+    let mut gate = Gate::ruled("tap").await;
+    gate.rules();
+    gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await;
+    gate.taps_on("t-1", "p-1", json!(6)).await;
+    let earlier = gate.becomes("p-1", "done").await["shows"]["now"].clone();
+    let read = gate.revision().await;
+    let back = seen_at(set("", "tasks_in_hand", earlier), read);
+    let here = json!({ "session": "ses-1", "id": gate.thread });
+    let done = gate
+        .presses("console", "b-1", back.clone(), here.clone())
+        .await;
+    assert_eq!(done.state, State::Done, "{done:?}");
+    let p = gate.becomes(&button_id("b-1"), "done").await;
+    assert_eq!(
+        p["shows"],
+        json!({ "key": "tasks_in_hand", "now": 8, "then": 6 })
+    );
+    assert_eq!(gate.value("tasks_in_hand").await, 6);
+    assert_eq!(gate.changed().await.len(), 2);
+
+    let same = gate.again("b-1").await;
+    assert!(matches!(same, Ok(store::Outcome::Taken(t)) if t.repeated));
+    // Another tap from the page as it was before the first.
+    let refused = gate.presses("console", "b-2", back, here).await;
+    assert!(refusal(&refused).contains("was changed since"));
+    assert_eq!(gate.sets().len(), 2);
+}
+
+/// An entry that says who made it says the owner.
+#[tokio::test]
+async fn an_entry_of_a_button_is_the_owners() {
+    let mut gate = Gate::ruled("tap").await;
+    gate.rules();
+    let mut freeze = json!({ "reason": "Move.", "by": "deputy", "at": "20261224T100000Z" });
+    let act = seen_at(
+        set("", "freezes.demo", freeze.clone()),
+        gate.revision().await,
+    );
+    let here = json!({ "session": "ses-1", "id": gate.thread });
+    let done = gate.presses("console", "b-1", act, here).await;
+    assert_eq!(done.state, State::Done, "{done:?}");
+    gate.becomes(&button_id("b-1"), "done").await;
+    freeze["by"] = json!("owner");
+    assert_eq!(gate.value("freezes").await["demo"], freeze);
+    assert_eq!(gate.changed().await.len(), 1);
+}
+
+/// The key has another value than the page showed, or nobody knows what it showed: nothing is
+/// written.
+#[tokio::test]
+async fn a_button_of_an_old_page_changes_nothing() {
+    let gate = Gate::ruled("tap").await;
+    let read = gate.revision().await;
+    gate.changes("tasks_in_hand", json!(7)).await;
+    let before = gate.threads().await;
+    for (id, revision, why) in [
+        ("b-1", read, "was changed since"),
+        ("b-2", read + 1000, "no revision"),
+    ] {
+        let act = seen_at(set("", "tasks_in_hand", json!(8)), revision);
+        let page = json!({ "session": "ses-1" });
+        let refused = gate.presses("console", id, act, page).await;
+        assert!(refusal(&refused).contains(why), "{refused:?}");
+    }
+    assert_eq!(gate.threads().await, before);
     assert!(gate.sets().is_empty());
+}
+
+/// A present `if_revision` that is not a revision is refused, while omitting it still applies.
+#[tokio::test]
+async fn a_button_with_a_bad_if_revision_is_refused() {
+    let mut gate = Gate::ruled("tap").await;
+    gate.rules();
+    gate.changes("tasks_in_hand", json!(7)).await;
+    let before = gate.threads().await;
+    let page = json!({ "session": "ses-1" });
+    for (id, key, value, bad) in [
+        ("b-1", "tasks_in_hand", json!(8), json!("5")),
+        ("b-2", "tasks_in_hand", json!(8), Value::Null),
+        ("b-3", "tasks_in_hand", json!(8), json!(-1)),
+        ("b-4", "tasks_in_hand", json!(8), json!(1.5)),
+        ("b-5", "tasks_in_hand", json!(8), json!(true)),
+        ("b-6", "ways.short", Value::Null, json!("5")),
+    ] {
+        let mut act = set("", key, value);
+        act["request"]["body"]["if_revision"] = bad;
+        let refused = gate.presses("console", id, act, page.clone()).await;
+        assert!(
+            refusal(&refused).contains("if_revision"),
+            "{id}: {refused:?}"
+        );
+    }
+    assert_eq!(gate.threads().await, before);
+    assert!(gate.sets().is_empty());
+    assert_eq!(gate.value("tasks_in_hand").await, 7);
+
+    // Without `if_revision` (as in `ok/act-rule.json`), the button is for the value of now.
+    let act = set("", "tasks_in_hand", json!(8));
+    let done = gate.presses("console", "b-7", act, page).await;
+    assert_eq!(done.state, State::Done, "{done:?}");
+    gate.thread = done.value.unwrap()["id"].as_str().unwrap().to_owned();
+    gate.becomes(&button_id("b-7"), "done").await;
+    assert_eq!(gate.value("tasks_in_hand").await, 8);
+}
+
+/// The key changes between the checks of a button and its request: its card waits with the value
+/// of now, and the same button after a stop lets nothing through.
+#[tokio::test]
+async fn a_button_whose_key_changes_becomes_a_card() {
+    let gate = Gate::ruled("tap").await;
+    gate.rules();
+    let id = button_id("b-1");
+    let point = format!("create:doc.owner.proposed.{}.{id}", gate.thread);
+    let held = gate.fleet.bus.gate(&point);
+    let act = seen_at(set("", "tasks_in_hand", json!(8)), gate.revision().await);
+    let here = json!({ "session": "ses-1", "id": gate.thread });
+    let pressed = gate.presses("console", "b-1", act, here);
+    let changes = async {
+        held.reached().await;
+        gate.changes("tasks_in_hand", json!(7)).await;
+        held.open();
+    };
+    let (refused, ()) = tokio::join!(pressed, changes);
+    assert!(refusal(&refused).contains("changed meanwhile"));
+    gate.waits(&id, json!(7)).await;
+    let Err(store::Error::Refused(why)) = gate.again("b-1").await else {
+        panic!("taken")
+    };
+    assert!(why.0.contains("changed meanwhile"), "{}", why.0);
+    gate.waits(&id, json!(7)).await;
+    assert!(gate.sets().is_empty());
+
+    gate.taps_on("t-1", &id, json!(7)).await;
+    gate.becomes(&id, "done").await;
+    assert_eq!(gate.value("tasks_in_hand").await, 8);
+}
+
+/// A button for the table of powers needs a new touch, which only the page has.
+#[tokio::test]
+async fn a_button_for_powers_needs_a_new_touch() {
+    let gate = Gate::ruled("tap").await;
+    gate.rules();
+    let row = json!({ "asked": "at_once", "alone": "tap" });
+    let act = seen_at(set("", "powers.task", row.clone()), gate.revision().await);
+    let now = gate.fleet.clock.now();
+    let at = |seconds: i64| utc_stamp(now - Duration::seconds(seconds));
+    let page = json!({ "session": "ses-1", "id": gate.thread });
+    let mut old = page.clone();
+    old["touched_at"] = json!(at(61));
+    let claims = json!({ "relayed": true, "touched_at": at(1) });
+    for (id, who, with, why) in [
+        ("b-1", "console", page.clone(), "new touch"),
+        ("b-2", "console", old, "new touch"),
+        ("b-3", "operator", claims, "only the page"),
+    ] {
+        let refused = gate.presses(who, id, act.clone(), with).await;
+        assert!(refusal(&refused).contains(why), "{refused:?}");
+    }
+    assert!(gate.sets().is_empty());
+
+    let mut new = page;
+    new["touched_at"] = json!(at(59));
+    let done = gate.presses("console", "b-4", act, new).await;
+    assert_eq!(done.state, State::Done, "{done:?}");
+    gate.becomes(&button_id("b-4"), "done").await;
+    assert_eq!(gate.value("powers").await["task"], row);
 }
 
 /// The table let it through, and wants a tap by the time that unit rules answers `stale`: it

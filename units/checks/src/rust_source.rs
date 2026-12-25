@@ -155,6 +155,16 @@ pub fn strip_comments(text: &str) -> (String, String) {
     (masked_string(no_comments), masked_string(code))
 }
 
+/// Each line comment (`//...`) as its byte offset and full text, excluding block comments
+/// and string literals.
+pub fn line_comments(text: &str) -> Vec<(usize, &str)> {
+    comments_and_literals(text)
+        .into_iter()
+        .filter(|&(start, _, comment)| comment && text.as_bytes()[start..].starts_with(b"//"))
+        .map(|(start, end, _)| (start, &text[start..end]))
+        .collect()
+}
+
 /// Each string literal as its offset and the text it denotes.
 pub fn string_literals(text: &str) -> Vec<(usize, String)> {
     comments_and_literals(text)
@@ -335,7 +345,7 @@ pub fn cfg_spans(code: &str, keep: impl Fn(&str) -> bool) -> Vec<Span> {
 /// Finds attributes and their items in `code` and reads each predicate from `text`,
 /// which has the same offsets.
 pub fn cfg_spans_in(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> Vec<Span> {
-    re!(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(")
+    re!(r"#\s*\[\s*cfg\s*\(")
         .find_iter(code)
         .filter_map(|attr| {
             let opening = attr.end() - 1;
@@ -345,9 +355,7 @@ pub fn cfg_spans_in(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> Vec<
             }
             let bracket = attr.start() + attr.as_str().find('[')?;
             let end = matching_delimiter(code, bracket, b'[', b']')? + 1;
-            // From the `#`: blanked text before it may close a comment in the source.
-            let hash = attr.start() + attr.as_str().find('#')?;
-            Some((hash, rust_construct_end(code, end)?))
+            Some((attr.start(), rust_construct_end(code, end)?))
         })
         .collect()
 }
@@ -429,5 +437,22 @@ fn run() {
             source.find("consume(result)"),
             masked.find("consume(result)")
         );
+    }
+
+    #[test]
+    fn finds_same_line_cfg_attributes_and_only_line_comments() {
+        let source = r#"
+#[cfg(test)] #[cfg(feature = "integration")] mod live { fn f() {} }
+/* // not a line comment */
+let _ = "// also not a line comment";
+// real line comment
+"#;
+        let (text, code) = strip_comments(source);
+        let spans = cfg_spans_in(&code, &text, |p| p.contains("integration"));
+        assert_eq!(spans.len(), 1);
+        assert!(source[spans[0].0..spans[0].1].starts_with("#[cfg(feature = \"integration\")]"));
+        let found = line_comments(source);
+        let comments: Vec<&str> = found.iter().map(|&(_, s)| s).collect();
+        assert_eq!(comments, ["// real line comment"]);
     }
 }

@@ -24,6 +24,9 @@ use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{cell::RefCell, fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
+pub(crate) mod probe;
+mod test_writer;
+
 // Tree admits the same user again for crash recovery. Fence concurrent
 // deliveries before make, including the interval after the checkout lock
 // drops but before free returns. Use the bridge account's state directory,
@@ -89,6 +92,8 @@ enum Unmade {
     Busy,
     /// The checkout or its journal is not as a round end needs it, and no turn has Git.
     Blocked,
+    /// A file is over the size limit. The same tree is refused again.
+    Oversized,
 }
 
 impl Checkout {
@@ -112,7 +117,12 @@ impl Checkout {
                 way::with("wrong pull request branch", &way::renew(&j.key()))
             );
         }
-        let root = launch::task_dir(made)?.canonicalize()?;
+        Self::open(launch::task_dir(made)?, file, meta, j.review.is_none())
+    }
+
+    /// The checkout of the place at `dir`, with its lock. `writes`: a round end follows.
+    fn open(dir: PathBuf, file: TaskFile, meta: Value, writes: bool) -> Result<Self> {
+        let root = dir.canonicalize()?;
         let (src, dir) = if root.join(".git").exists() {
             // Some tree implementations return the checkout itself. Keep
             // the journal and turn lock outside both the checkout and Git.
@@ -147,7 +157,7 @@ impl Checkout {
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join("roles-turn.lock"))?;
         lock.try_lock().map_err(|_| anyhow::anyhow!("in-use"))?;
-        if j.review.is_none() {
+        if writes {
             trees.reclaim_step_locks(&dir)?;
         }
         Ok(Self {
@@ -307,6 +317,7 @@ impl Checkout {
             Ok(Err(Refused::Hygiene(hits))) => Some(Unmade::Refused(hits)),
             Ok(Err(Refused::Busy(_))) | Err(TreeError::Busy(_)) => Some(Unmade::Busy),
             Ok(Err(Refused::Blocked(_))) => Some(Unmade::Blocked),
+            Ok(Err(Refused::Size(_))) => Some(Unmade::Oversized),
             _ => None,
         });
         let end = self.ended(start, committed.as_deref(), refusal, until == Until::Push);
@@ -553,7 +564,7 @@ fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
         Some(Unmade::Blocked) => {
             return fail(j, result, &way::with(why, &way::renew(&j.key())), None);
         }
-        None => return fail(j, result, why, None),
+        Some(Unmade::Oversized) | None => return fail(j, result, why, None),
     };
     result["outcome"] = outcome.into();
     result["why"] = json!(single_line(why, 512));
@@ -604,6 +615,12 @@ async fn execute(
     }
     if j.has_lines() {
         return crate::lines::turn(env, j, out, control).await;
+    }
+    if j.debugs() {
+        return crate::debug::turn(env, j, out, control).await;
+    }
+    if j.test_writer() {
+        return test_writer::turn(env, j, out, control).await;
     }
     if j.apart() {
         return crate::escalate::turn(env, j, out, control).await;
@@ -1012,6 +1029,8 @@ async fn run_held(
         dir: &ck.dir,
         scope: None,
         kept: &kept,
+        tests: None,
+        debug: None,
         out: Default::default(),
     };
     let mut run = Run::default();
@@ -1328,6 +1347,8 @@ async fn review_turn(
         dir: &ck.dir,
         scope: Some(&scope),
         kept: &prior,
+        tests: None,
+        debug: None,
         out: Default::default(),
     };
     let limits = Limits::read(env);
@@ -1335,7 +1356,7 @@ async fn review_turn(
     let task = match review.kind {
         Kind::Review => {
             let given = prior.given.get(&j.session_name());
-            prompt::review(j, review, &scope, given, &limits)
+            prompt::review(j, review, &scope, given, &limits, relay)
         }
         Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
         Kind::Read => prompt::read(j, review, &scope, &limits, relay),
