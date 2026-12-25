@@ -125,7 +125,7 @@ pub(super) fn check(bus: &Bus, name: &str, at: Option<Revision>, value: &Value) 
             completion::readable(bus, value)
         }
     };
-    let why = if bus.check("doc.bridge.seat.v2", value).is_err() {
+    let why = if bus.check("doc.bridge.seat.v3", value).is_err() {
         "it is not by its contract"
     } else if !parts(name).is_ok_and(|seat| value["seat"] == json!(seat)) {
         "it is of another seat"
