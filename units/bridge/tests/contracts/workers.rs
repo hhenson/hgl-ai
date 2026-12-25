@@ -2539,17 +2539,20 @@ async fn a_first_review_starts_a_new_session_with_the_thread() {
     let mut w = W::new().await;
     let running = w.start().await;
     w.bind("review", 1).await;
-    w.roles.answers(json!({"outcome":"clean","messages":[],
-        "run":{"session":"model-a-[review-demo#12]","result_ok":true}}));
+    w.roles
+        .answers(layered(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[review-demo#12]","result_ok":true}})));
     let round = |round: u64| json!({"text":"look","review":{"round":round}});
-    for (id, n) in [("one", 1), ("again", 1)] {
+    for (id, n) in [("one", 1), ("again", 1), ("two", 2)] {
         let place = w.note("review", id, "note.review", round(n)).await;
         w.h.ack(&place).await;
     }
     let runs = w.roles.runs();
     assert_eq!(runs[1]["binding"]["session"], "model-a-[review-demo#12]");
-    // No result named the versions of its layers.
+    // The binding has the versions of the session before. The retry's session is
+    // new and starts from `main`; round two goes on with the session it has.
     assert!(runs[1].get("layers").is_none());
+    assert_eq!(runs[2]["layers"], versions());
     // A retry of round one is given the thread and the notes before it, as
     // for a new session, which is what roles then prepares.
     assert!(runs[1]["thread"].is_object());

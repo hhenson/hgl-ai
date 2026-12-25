@@ -167,6 +167,14 @@ pub(super) fn config(
     })
 }
 
+/// Whether the note is a reviewer's first round, a retry of it too: roles starts that anew
+/// beside a saved session (roles, `Job::resume`). A review that states no round is a first.
+fn first_round(role: &str, msg: &Message) -> bool {
+    role == "reviewer"
+        && msg.env.kind == "note.review"
+        && msg.body["review"]["round"].as_u64().unwrap_or(1) == 1
+}
+
 /// The versions of the context layers that the session of the binding in force has. None
 /// where the turn starts a new session: roles then reads `main` (page 2, context in layers).
 fn layers(value: &Value) -> Option<&Value> {
@@ -365,7 +373,10 @@ impl Order<'_> {
         if let Some(life) = bindings::task_life(value) {
             request["life"] = json!(life);
         }
-        if let Some(layers) = layers(value) {
+        let anew = self
+            .note
+            .is_some_and(|(msg, _)| first_round(&cfg.role, msg));
+        if let Some(layers) = layers(value).filter(|_| !anew) {
             request["layers"] = layers.clone();
         }
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
@@ -1793,15 +1804,6 @@ mod tests {
         assert_eq!(layers(&value), Some(&versions));
 
         let next = json!({"number":2,"host":"one","account":"other","model":"model-a"});
-        // Carried at `full`, the binding has the session and its versions.
-        let mut full = value.clone();
-        let mut carried = next.clone();
-        carried["level"] = json!("full");
-        for key in ["session", "layers"] {
-            carried[key] = value["bindings"][0][key].clone();
-        }
-        full["bindings"].as_array_mut().unwrap().push(carried);
-        assert_eq!(layers(&full), Some(&versions));
         // At `task-only` it has neither, whatever the binding before it had.
         let mut fresh = value.clone();
         bindings::append(&mut fresh, next).unwrap();

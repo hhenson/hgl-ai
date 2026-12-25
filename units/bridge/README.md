@@ -515,7 +515,8 @@ thread and the notes before beside a saved session too: roles decides whether
 its round starts anew. An author (`impl`) is given the thread beside a saved
 session, for the comments made since, and not the notes (#3795). A turn with a
 saved session is given the versions of the context layers that its binding
-keeps (`layers`); one with a new session has none, and roles reads `main`. A turn's
+keeps (`layers`); one with a new session has none, and roles reads `main`. So has a reviewer's
+first round, a retry too, which roles starts anew beside a saved session. A turn's
 family is the rules' `models.<model>.family`, and a model without a row takes
 no work. Only a topic binding that names no model takes its row's `family`. A
 binding that no turn could run under, such as a pin with a login, is neither

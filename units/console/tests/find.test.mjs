@@ -298,6 +298,19 @@ test("a thread opens at its place, and older and newer messages are put on their
   assert.equal(find.edge({ messages: [{ at: "x" }] }, "older"), null);
 });
 
+test("a card stands between the messages by its time, and comes with those around it", () => {
+  const message = (id, minute) => ({ id, at: stamp(at(2026, 11, 23, 10, minute)) });
+  const cards = [["a", 0], ["b", 15], ["c", 20], ["d", 40]].map(([id, minute]) => ({ id, at: at(2026, 11, 23, 10, minute) }));
+  const messages = [message("1", 10), message("2", 20), message("3", 30)];
+  const order = (shown) => find.placed({ older: 0, newer: 0, ...shown }, cards).map((r) => r.card?.id ?? r.message.id).join("");
+  assert.equal(order({ messages }), "a1b2c3d");
+  assert.equal(order({ messages, older: 4 }), "1b2c3d");
+  assert.equal(order({ messages, newer: 4 }), "a1b2c3");
+  assert.equal(order({ messages: [] }), "abcd");
+  // Without an id nothing more can be read, so no card waits for that.
+  assert.equal(order({ messages: messages.map((m) => ({ ...m, id: undefined })), older: 4 }), "abcd");
+});
+
 test("only a record with an address is a link", () => {
   const status = { issue_url: "https://forge.example/{repo}/issues/{n}" };
   assert.equal(find.record("demo#12", status), "https://forge.example/demo/issues/12");
