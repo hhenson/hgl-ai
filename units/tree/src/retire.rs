@@ -11,7 +11,7 @@ const TOLD_BYTES: usize = 64 << 10;
 
 /// The receipt as an answer has it: of a long `kept` only the directory. The removal's record
 /// on the disk has the whole list.
-fn told(mut receipt: Value) -> Value {
+pub(crate) fn told(mut receipt: Value) -> Value {
     if let Some(copies) = receipt.get_mut("kept").and_then(Value::as_object_mut)
         && json!(copies).to_string().len() > TOLD_BYTES
     {
@@ -33,24 +33,236 @@ impl Place {
     }
 }
 
+/// The arguments of v3's `tree remove`: `PLACE [--salvage] [--life N] [--id ID]`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RemoveAsk<'a> {
+    pub key: &'a str,
+    pub salvage: bool,
+    pub life: Option<&'a str>,
+    pub id: Option<&'a str>,
+}
+
+impl<'a> RemoveAsk<'a> {
+    /// Parse the words after `tree remove`. `None` is a usage error (or v2's form).
+    pub fn read(args: &[&'a str]) -> Option<Self> {
+        let [key, flags @ ..] = args else {
+            return None;
+        };
+        if key.starts_with("--") {
+            return None;
+        }
+        let (mut salvage, mut life, mut id) = (false, None, None);
+        let mut it = flags.iter().copied();
+        while let Some(arg) = it.next() {
+            match arg {
+                "--salvage" => {
+                    if salvage {
+                        return None;
+                    }
+                    salvage = true;
+                }
+                "--life" => {
+                    let value = it.next()?;
+                    if life.replace(value).is_some() {
+                        return None;
+                    }
+                }
+                "--id" => {
+                    let value = it.next()?;
+                    if id.replace(value).is_some() {
+                        return None;
+                    }
+                }
+                _ => {
+                    if let Some(value) = arg.strip_prefix("--life=") {
+                        if life.replace(value).is_some() {
+                            return None;
+                        }
+                    } else {
+                        let value = arg.strip_prefix("--id=")?;
+                        if id.replace(value).is_some() {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        Some(Self {
+            key,
+            salvage,
+            life,
+            id,
+        })
+    }
+}
+
+/// Validated options of a v3 `tree remove`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Remove<'a> {
+    pub salvage: bool,
+    pub life: Option<u64>,
+    pub id: Option<&'a str>,
+}
+
+enum Recorded {
+    Done(Value),
+    Renewing(Value),
+    Retired,
+}
+
+pub(crate) fn removal_id(s: &str) -> bool {
+    (1..=160).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_life(s: &str) -> Result<u64> {
+    let canonical = s == "0"
+        || (s.starts_with(|c: char| matches!(c, '1'..='9'))
+            && s.bytes().all(|b| b.is_ascii_digit()));
+    if !canonical {
+        return Err(invalid("invalid life"));
+    }
+    s.parse().map_err(|_| invalid("invalid life"))
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    read_record(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+}
+
+fn read_optional_json(path: &Path) -> Result<Option<Value>> {
+    match read_record(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|_| invalid("invalid removal record")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(TreeError::io(path, e)),
+    }
+}
+
+fn record_matches_id(record: &Value, key: &str, id: &str) -> Option<Value> {
+    let receipt = &record["result"];
+    if receipt["key"] != key {
+        return None;
+    }
+    let direct = receipt["id"].as_str() == Some(id);
+    let extra = record["ids"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)));
+    (direct || extra).then(|| receipt.clone())
+}
+
+fn opened_matches_id(record: &Value, key: &str, id: &str) -> Option<Value> {
+    record["opened"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|o| record_matches_id(&o["after"], key, id))
+}
+
 impl Trees {
     /// `remove`: a whole place. With `salvage`, for the operator, each state of the place has
     /// an end: what tree cannot save as patches it keeps whole (`keep.rs`).
+    #[cfg(all(test, feature = "integration"))]
     pub(crate) fn remove_place(&self, key: &str, salvage: bool) -> Result<Value> {
+        self.remove_with(
+            key,
+            Remove {
+                salvage,
+                life: None,
+                id: None,
+            },
+        )
+    }
+
+    pub(crate) fn remove_asked(&self, ask: &RemoveAsk<'_>) -> Result<Value> {
+        let life = ask.life.map(parse_life).transpose()?;
+        if let Some(id) = ask.id
+            && !removal_id(id)
+        {
+            return Err(invalid("invalid removal id"));
+        }
+        self.remove_with(
+            ask.key,
+            Remove {
+                salvage: ask.salvage,
+                life,
+                id: ask.id,
+            },
+        )
+    }
+
+    fn remove_with(&self, key: &str, ask: Remove<'_>) -> Result<Value> {
         let p = Place::parse(self, key)?;
         if p.suffix.is_some() {
             return Err(invalid("remove takes a whole place"));
         }
-        self.past(&p, self.retire(&p, salvage).map(told))
+        if ask.life.is_some() && p.task.is_none() {
+            return Err(invalid("--life is for a task's place"));
+        }
+        self.past(&p, self.retire(&p, ask).map(told))
     }
 
-    fn retire(&self, p: &Place, salvage: bool) -> Result<Value> {
+    fn retire(&self, p: &Place, ask: Remove<'_>) -> Result<Value> {
         let key = &p.key;
         let _held = self.inspect_lock(&p.root)?;
+        if let Some(id) = ask.id {
+            match self.recorded_removal(p, id)? {
+                Some(Recorded::Done(receipt)) => {
+                    return self.repeated_receipt(p, receipt, id, ask.salvage);
+                }
+                Some(Recorded::Renewing(receipt)) => {
+                    if ask.salvage {
+                        p.end_renewal()?;
+                    }
+                    return self.repeated_receipt(p, receipt, id, ask.salvage);
+                }
+                Some(Recorded::Retired) => {
+                    let _guard = self.lock_clone(&p.repo)?;
+                    let receipt = if ask.salvage {
+                        self.finish_or_keep(p, true, ask)?
+                    } else {
+                        self.finish_plain(p)?
+                    };
+                    return self.repeated_receipt(p, receipt, id, ask.salvage);
+                }
+                None => {}
+            }
+        }
         if real_dir(&p.retired())? {
             let _guard = self.lock_clone(&p.repo)?;
-            if salvage {
-                return self.finish_or_keep(p, true);
+            if let Some(req_life) = ask.life {
+                match self.retired_life(p) {
+                    Some(rl) if rl > req_life => {
+                        return Err(TreeError::Refused("gone", format!("{key} is gone")));
+                    }
+                    Some(rl) if rl < req_life => {
+                        if ask.salvage {
+                            self.finish_or_keep(
+                                p,
+                                true,
+                                Remove {
+                                    salvage: true,
+                                    life: None,
+                                    id: None,
+                                },
+                            )?;
+                        } else {
+                            self.finish_plain(p)?;
+                        }
+                        self.advance_mark(p, req_life)?;
+                        return Err(self.gone(p, ask.salvage, ask.life));
+                    }
+                    None => {
+                        return Err(TreeError::Refused("gone", format!("{key} is gone")));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if ask.salvage {
+                return self.finish_or_keep(p, true, ask);
             }
             let receipt = self.finish_plain(p)?;
             // A plain request may finish an earlier salvage's cleanup, but
@@ -58,7 +270,7 @@ impl Trees {
             if !receipt["salvage"].is_null() {
                 return Err(TreeError::Refused("gone", format!("{key} is gone")));
             }
-            return Ok(receipt);
+            return self.attach_id(p, receipt, ask.id);
         }
         let removed = p.removed()?;
         if removed {
@@ -68,16 +280,17 @@ impl Trees {
         if !real_dir(&p.root)? {
             let moved = !p.moving().is_empty();
             if p.task.is_some()
-                && (moved && !removed || salvage && (moved || removed && p.life().is_err()))
+                && (moved && !removed || ask.salvage && (moved || removed && p.life().is_err()))
             {
                 // A mark that cannot be read, or a renewal of it that stopped halfway, also
                 // after the new mark was there. It is over once the operator hears where the
                 // old one is.
                 let receipt = match p.renewed() {
                     Some(receipt) => receipt,
-                    None => self.renew_mark(p)?,
+                    None => self.renew_mark(p, ask.id)?,
                 };
-                if salvage {
+                if ask.salvage {
+                    let receipt = self.attach_id(p, receipt, ask.id)?;
                     p.end_renewal()?;
                     return Ok(receipt);
                 }
@@ -85,12 +298,33 @@ impl Trees {
                 mkdir(p.root.parent().unwrap())?;
                 // With the number of a life left behind, the mark was lost.
                 let lost = p.numbered().symlink_metadata().is_ok();
-                publish(&p.mark(), &json!({"key":key,"life":0,"unknown":lost}))?;
+                let life = if lost { 0 } else { ask.life.unwrap_or(0) };
+                publish(&p.mark(), &json!({"key":key,"life":life,"unknown":lost}))?;
                 if !lost {
-                    p.keep_number(0)?;
+                    p.keep_number(life)?;
                 }
+            } else if p.task.is_some()
+                && removed
+                && let Some(req_life) = ask.life
+            {
+                self.advance_mark(p, req_life)?;
             }
-            return Err(self.gone(p, salvage));
+            return Err(self.gone(p, ask.salvage, ask.life));
+        }
+        if let Some(req_life) = ask.life {
+            let place_life = p.life()?;
+            if place_life.unknown {
+                return Err(invalid("the place's life is unknown"));
+            }
+            if place_life.life > req_life {
+                return Err(TreeError::Refused(
+                    "later-life",
+                    format!(
+                        "{key} is of life {}, later than {req_life}",
+                        place_life.life
+                    ),
+                ));
+            }
         }
         for tree in p.every(self)? {
             tree.check_user(None)?;
@@ -98,31 +332,287 @@ impl Trees {
         let _guard = self.lock_clone(&p.repo)?;
         let clone = self.layout.clone_dir(&p.repo)?;
         let mut written = Vec::new();
-        let surveyed = self.survey(p, &clone, salvage, &mut written);
+        let surveyed = self.survey(p, &clone, ask, &mut written);
         // Until the place is renamed no record lists what is written: the error does.
         let unlisted = |e| self.name_written(p, e, &written);
-        if salvage {
+        if ask.salvage {
             // Whatever the survey needed: without the forge the caller asks again.
             self.forge_answers(p).map_err(unlisted)?;
         }
         let journal = match surveyed {
             Ok(journal) => journal,
-            Err(why) if salvage => {
-                return self.keep_place(p, &clone, &why, &written).map_err(unlisted);
+            Err(why) if ask.salvage => {
+                return self
+                    .keep_place(p, &clone, &why, &written, ask)
+                    .map_err(unlisted);
             }
             Err(why) => return Err(why),
         };
         self.commit_removal(p, &journal).map_err(unlisted)?;
-        if salvage {
-            return self.finish_or_keep(p, false);
+        if ask.salvage {
+            return self.finish_or_keep(p, false, ask);
         }
         self.finish_plain(p)
+    }
+
+    /// Look up an earlier removal of `p` carried out under `id`, across any retired
+    /// journal, mark, `life.json` or main receipt.
+    fn recorded_removal(&self, p: &Place, id: &str) -> Result<Option<Recorded>> {
+        let retired = real_dir(&p.retired())?;
+        if p.task.is_none() {
+            if retired && let Some(journal) = read_json(&p.mark()) {
+                if record_matches_id(&journal, &p.key, id).is_some() {
+                    return Ok(Some(Recorded::Retired));
+                }
+                if let Some(earlier) = journal["earlier"].as_array()
+                    && let Some(receipt) = earlier
+                        .iter()
+                        .rev()
+                        .find(|r| r["key"] == p.key && r["id"].as_str() == Some(id))
+                {
+                    return Ok(Some(Recorded::Done(receipt.clone())));
+                }
+            }
+            if let Some(record) = self.read_main_receipt(p)? {
+                if let Some(receipt) = record_matches_id(&record, &p.key, id) {
+                    return Ok(Some(Recorded::Done(receipt)));
+                }
+                if let Some(earlier) = record["earlier"].as_array()
+                    && let Some(receipt) = earlier
+                        .iter()
+                        .rev()
+                        .find(|r| r["key"] == p.key && r["id"].as_str() == Some(id))
+                {
+                    return Ok(Some(Recorded::Done(receipt.clone())));
+                }
+            }
+            return Ok(None);
+        }
+        if retired {
+            for path in [p.journal_path(&p.retired()), p.mark()] {
+                let Some(journal) = read_json(&path) else {
+                    continue;
+                };
+                if journal["superseded"] == true {
+                    if let Some(receipt) = record_matches_id(&journal, &p.key, id)
+                        .or_else(|| opened_matches_id(&journal, &p.key, id))
+                    {
+                        return Ok(Some(Recorded::Done(receipt)));
+                    }
+                    continue;
+                }
+                if record_matches_id(&journal, &p.key, id).is_some() {
+                    return Ok(Some(Recorded::Retired));
+                }
+                if let Some(receipt) = opened_matches_id(&journal, &p.key, id) {
+                    return Ok(Some(Recorded::Done(receipt)));
+                }
+            }
+            if let Some(life) = read_json(&p.retired().join("life.json"))
+                && let Some(receipt) = opened_matches_id(&life, &p.key, id)
+            {
+                return Ok(Some(Recorded::Done(receipt)));
+            }
+            return Ok(None);
+        }
+        if let Some(mark) = read_json(&p.mark())
+            && mark["superseded"] != true
+        {
+            if let Some(receipt) = record_matches_id(&mark, &p.key, id) {
+                if !p.moving().is_empty() && p.renewed().is_some() {
+                    return Ok(Some(Recorded::Renewing(receipt)));
+                }
+                return Ok(Some(Recorded::Done(receipt)));
+            }
+            if let Some(receipt) = opened_matches_id(&mark, &p.key, id) {
+                return Ok(Some(Recorded::Done(receipt)));
+            }
+        }
+        if real_dir(&p.root)?
+            && let Some(life) = read_json(&p.root.join("life.json"))
+            && let Some(receipt) = opened_matches_id(&life, &p.key, id)
+        {
+            return Ok(Some(Recorded::Done(receipt)));
+        }
+        Ok(None)
+    }
+
+    fn repeated_receipt(
+        &self,
+        p: &Place,
+        mut receipt: Value,
+        id: &str,
+        salvage: bool,
+    ) -> Result<Value> {
+        if !salvage {
+            if !receipt["salvage"].is_null() {
+                return Err(TreeError::Refused("gone", format!("{} is gone", p.key)));
+            }
+            if let Some(map) = receipt.as_object_mut() {
+                map.remove("mark");
+            }
+        }
+        receipt["id"] = id.into();
+        receipt["repeated"] = true.into();
+        Ok(receipt)
+    }
+
+    /// The life that a retired place is of, or `None` when unknown.
+    fn retired_life(&self, p: &Place) -> Option<u64> {
+        if let Ok((_, journal)) = self.journal(p) {
+            return (journal["unknown"] == false)
+                .then(|| journal["life"].as_u64())
+                .flatten();
+        }
+        let life = p.life_left();
+        (!life.unknown).then_some(life.life)
+    }
+
+    /// Advance an existing task mark to end `req_life`, unless it already ends a later life
+    /// or does not say which life ended.
+    fn advance_mark(&self, p: &Place, req_life: u64) -> Result<()> {
+        let Ok(ended) = p.life() else {
+            return Ok(());
+        };
+        if ended.unknown || req_life <= ended.life {
+            return Ok(());
+        }
+        let Some(mut mark) = read_json(&p.mark()) else {
+            return Ok(());
+        };
+        mark["life"] = req_life.into();
+        if mark.get("unknown").is_none() {
+            mark["unknown"] = false.into();
+        }
+        publish(&p.mark(), &mark)?;
+        p.keep_number(req_life)
+    }
+
+    /// Record `id` on a finished removal's receipt and mark when a cut-short removal without
+    /// it was completed under `id`. Any previous id on that mark is kept in `ids`.
+    pub(crate) fn attach_id(
+        &self,
+        p: &Place,
+        mut receipt: Value,
+        id: Option<&str>,
+    ) -> Result<Value> {
+        let Some(id) = id else {
+            return Ok(receipt);
+        };
+        if receipt["id"].as_str() == Some(id) {
+            return Ok(receipt);
+        }
+        let path = p.receipt_path();
+        if let Some(mut record) = read_optional_json(&path)?
+            && record["result"]["key"] == p.key
+        {
+            if let Some(prev) = record["result"]["id"].as_str().map(str::to_owned)
+                && prev != id
+                && let Some(map) = record.as_object_mut()
+            {
+                let ids = map.entry("ids").or_insert_with(|| json!([]));
+                if let Some(list) = ids.as_array_mut()
+                    && !list.iter().any(|v| v.as_str() == Some(prev.as_str()))
+                {
+                    list.push(prev.into());
+                }
+            }
+            record["result"]["id"] = id.into();
+            publish(&path, &record)?;
+        }
+        receipt["id"] = id.into();
+        Ok(receipt)
+    }
+
+    /// Read and validate `.main/.gone-<repo>`. `Ok(None)` only when the file is absent;
+    /// any unreadable, malformed or incomplete record is an error so it is never treated as
+    /// empty history or overwritten.
+    fn read_main_receipt(&self, p: &Place) -> Result<Option<Value>> {
+        let Some(record) = read_optional_json(&p.receipt_path())? else {
+            return Ok(None);
+        };
+        let valid_receipt = |r: &Value, need_id: bool| {
+            let salvage_ok = match r.get("salvage") {
+                Some(Value::Null) => true,
+                Some(Value::String(s)) => !s.is_empty(),
+                _ => false,
+            };
+            let id_ok = match r.get("id") {
+                None => !need_id,
+                Some(Value::String(id)) => removal_id(id),
+                Some(_) => false,
+            };
+            let opt_str = |k: &str| matches!(r.get(k), None | Some(Value::Null | Value::String(_)));
+            let trees_ok = match r.get("trees") {
+                None => true,
+                Some(Value::Array(list)) => list.iter().all(Value::is_string),
+                Some(_) => false,
+            };
+            r.is_object()
+                && r["key"] == p.key
+                && r["dir"].as_str().is_some_and(|s| !s.is_empty())
+                && r["freed_bytes"].is_u64()
+                && r["deregistered"].is_boolean()
+                && salvage_ok
+                && id_ok
+                && opt_str("branch")
+                && opt_str("local_branch")
+                && matches!(r.get("marked"), None | Some(Value::Bool(_)))
+                && trees_ok
+        };
+        if !record.is_object() || !valid_receipt(&record["result"], false) {
+            return Err(invalid("invalid main removal record"));
+        }
+        let valid_ids = match record.get("ids") {
+            None => true,
+            Some(Value::Array(list)) => list.iter().all(|v| v.as_str().is_some_and(removal_id)),
+            Some(_) => false,
+        };
+        let valid_earlier = match record.get("earlier") {
+            None => true,
+            Some(Value::Array(list)) => list.iter().all(|r| valid_receipt(r, true)),
+            Some(_) => false,
+        };
+        if !valid_ids || !valid_earlier {
+            return Err(invalid("invalid main removal history"));
+        }
+        Ok(Some(record))
+    }
+
+    /// Previous `--id` receipts of a main tree, kept in `.main/.gone-<repo>` across recreations.
+    /// Fails closed if the record exists on disk and is unreadable or invalid.
+    pub(crate) fn earlier_main(&self, p: &Place) -> Result<Vec<Value>> {
+        let Some(record) = self.read_main_receipt(p)? else {
+            return Ok(Vec::new());
+        };
+        let mut earlier = record["earlier"].as_array().cloned().unwrap_or_default();
+        let last = told(record["result"].clone());
+        let mut ids: Vec<String> = record["ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if let Some(id) = last["id"].as_str() {
+            ids.push(id.to_owned());
+        }
+        for id in ids {
+            if !earlier
+                .iter()
+                .any(|r| r["id"].as_str() == Some(id.as_str()))
+            {
+                let mut copy = last.clone();
+                copy["id"] = id.into();
+                earlier.push(copy);
+            }
+        }
+        Ok(earlier)
     }
 
     /// Why there is nothing to remove. A plain request comes at a task's end, where it is
     /// enough that no place is there. The operator's can be one whose first answer was lost:
     /// it hears what that removal did, or that none is known.
-    fn gone(&self, p: &Place, salvage: bool) -> TreeError {
+    fn gone(&self, p: &Place, salvage: bool, life: Option<u64>) -> TreeError {
         let key = &p.key;
         let gone = || TreeError::Refused("gone", format!("{key} is gone"));
         if !salvage {
@@ -151,7 +641,7 @@ impl Trees {
             return TreeError::Gone(why, Box::new(told(receipt.clone())));
         }
         // A removal of a place that was never made marks the task too, with no receipt.
-        if receipt.is_object() || p.life().map_or(true, |life| life.unknown) {
+        if life.is_some() || receipt.is_object() || p.life().map_or(true, |life| life.unknown) {
             return gone();
         }
         TreeError::Refused(
@@ -218,14 +708,20 @@ impl Trees {
         &self,
         p: &Place,
         clone: &Path,
-        salvage: bool,
+        ask: Remove<'_>,
         files: &mut Vec<PathBuf>,
     ) -> Result<Value> {
+        let salvage = ask.salvage;
         let key = &p.key;
         let life = if p.task.is_some() {
             p.life()?
         } else {
             Default::default()
+        };
+        let ended_life = if p.task.is_some() {
+            ask.life.map_or(life.life, |req| req.max(life.life))
+        } else {
+            life.life
         };
         let trees = p.trees(self)?;
         // A gate tree is scratch: what it holds is never saved.
@@ -367,6 +863,12 @@ impl Trees {
         let mut receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
             "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
             "deregistered":false,"marked":p.task.is_some()});
+        if p.task.is_some() && !life.unknown {
+            receipt["life"] = ended_life.into();
+        }
+        if let Some(id) = ask.id {
+            receipt["id"] = id.into();
+        }
         // Last: a place that is kept whole needs no copy of its files.
         if p.task.is_some() {
             let loose = match loose {
@@ -377,11 +879,16 @@ impl Trees {
                 receipt["kept"] = self.keep_evidence(p, loose)?;
             }
         }
-        Ok(
-            json!({"result":receipt,"old":old,"life":life.life,"unknown":life.unknown,
+        let mut journal = json!({"result":receipt,"old":old,"life":ended_life,"unknown":life.unknown,
             "opened":life.opened,"disposal":"delete",
-            "saved":saved.iter().collect::<Vec<_>>(),"files":files}),
-        )
+            "saved":saved.iter().collect::<Vec<_>>(),"files":files});
+        if p.task.is_none() {
+            let earlier = self.earlier_main(p)?;
+            if !earlier.is_empty() {
+                journal["earlier"] = json!(earlier);
+            }
+        }
+        Ok(journal)
     }
 
     /// Keep v2's patch path for a single tree. For multiple trees return
@@ -492,6 +999,13 @@ impl Trees {
             publish(&marker, &journal)?;
         }
         let mut receipt = journal["result"].clone();
+        if p.task.is_some()
+            && journal["unknown"] == false
+            && receipt.get("life").is_none()
+            && let Some(life) = journal["life"].as_u64()
+        {
+            receipt["life"] = life.into();
+        }
         if p.task.is_some() {
             // Without the mark this still tells that the place was removed.
             p.keep_number(journal["life"].as_u64().unwrap_or_default())?;
@@ -538,5 +1052,76 @@ impl Trees {
             std::fs::remove_file(&marker).map_err(|e| TreeError::io(&marker, e))?;
         }
         Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_words_of_a_removal() {
+        let read = |words: &str| {
+            let words: Vec<_> = words.split(' ').collect();
+            RemoveAsk::read(&words).map(|ask| {
+                (
+                    ask.key.to_owned(),
+                    ask.salvage,
+                    ask.life.map(str::to_owned),
+                    ask.id.map(str::to_owned),
+                )
+            })
+        };
+        assert_eq!(read("K"), Some(("K".into(), false, None, None)));
+        assert_eq!(read("K --salvage"), Some(("K".into(), true, None, None)));
+        assert_eq!(
+            read("K --life 70 --id req-1 --salvage"),
+            Some(("K".into(), true, Some("70".into()), Some("req-1".into())))
+        );
+        assert_eq!(
+            read("K --id=req-1 --life=0"),
+            Some(("K".into(), false, Some("0".into()), Some("req-1".into())))
+        );
+        for bad in [
+            "--salvage K",
+            "K --salvage --salvage",
+            "K --life",
+            "K --id",
+            "K --life 0 --life 1",
+            "K --id a --id b",
+            "K --life 0 --life=1",
+            "K --unknown",
+            "worker demo 12",
+            "worker demo 12 --review",
+            "worker demo 12 --life 0",
+        ] {
+            assert_eq!(read(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn removal_life_and_id_validation() {
+        assert_eq!(parse_life("0").unwrap(), 0);
+        assert_eq!(parse_life("70").unwrap(), 70);
+        assert_eq!(parse_life(&u64::MAX.to_string()).unwrap(), u64::MAX);
+        for bad in [
+            "",
+            "-1",
+            "+1",
+            "00",
+            "01",
+            "abc",
+            " 0",
+            "18446744073709551616",
+        ] {
+            assert!(parse_life(bad).is_err(), "{bad}");
+        }
+        let max_id = "a".repeat(160);
+        let long = "a".repeat(161);
+        assert!(removal_id("req-1_A"));
+        assert!(removal_id(&max_id));
+        for bad in ["", "a b", "a.b", "a/b", long.as_str()] {
+            assert!(!removal_id(bad), "{bad}");
+        }
     }
 }

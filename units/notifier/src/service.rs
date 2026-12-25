@@ -131,16 +131,29 @@ async fn begun(hub: &dyn Hub, tuning: &Tuning) -> hub::Result<Time> {
 }
 
 /// Take back what is not delivered, before any event is read (v2's `restore` and
-/// `restore_disk`), and delete the records of items that are long over.
+/// `restore_disk`), drop orphaned or already-resolved stall reminders, and delete the
+/// records of items that are long over.
 async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<()> {
     let now = hub.clock().now();
     let old = now - Duration::days(tuning.keep_days.into());
     let holds = wake::holds(hub).await?;
+    let active_stalls = match stall::load(hub).await {
+        Ok((ledger, _)) => Some(ledger.active),
+        Err(HubError::Invalid(why)) => {
+            tracing::error!("{why}");
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let rules = hub
+        .doc_get(RULES)
+        .await?
+        .map_or(Value::Null, |doc| doc.value);
     for name in hub.doc_keys(PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
         };
-        let item: Item = match serde_json::from_value(doc.value) {
+        let mut item: Item = match serde_json::from_value(doc.value) {
             Ok(item) => item,
             Err(e) => {
                 tracing::error!(item = name, "not an item, left as it is: {e}");
@@ -148,7 +161,29 @@ async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<(
             }
         };
         match item.state {
-            ItemState::Unsent => queue.add(&item, now, holds.get(&item.id)),
+            ItemState::Unsent => {
+                let drop_reminder = match (&item.stall, &active_stalls) {
+                    (Some(s), Some(active)) => match active.get(&s.key) {
+                        None => true,
+                        Some(entry) => {
+                            stall::check_state(hub, entry, &rules).await?
+                                == stall::StateCheck::Resolved
+                        }
+                    },
+                    _ => false,
+                };
+                if drop_reminder {
+                    item.state = ItemState::Dropped;
+                    item.next_at = None;
+                    let value = to_value(&item).expect("an item is JSON");
+                    match hub.doc_update(&name, value, doc.revision).await {
+                        Ok(_) | Err(HubError::Conflict { .. }) => {}
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    queue.add(&item, now, holds.get(&item.id));
+                }
+            }
             ItemState::Sent | ItemState::Dropped if item.created_at.is_some_and(|t| t < old) => {
                 match hub.doc_delete(&name, doc.revision).await {
                     Ok(()) | Err(HubError::Conflict { .. }) => {}
@@ -233,11 +268,14 @@ impl Notify {
         Ok(())
     }
 
-    /// Drop unsent reminder items of a stall that has resolved, so channel recovery never
-    /// delivers a stale "still open" notification (after `withdrawn`).
-    async fn drop_reminders(&self, hub: &dyn Hub, ids: &[String]) -> hub::Result<()> {
-        for id in ids {
-            let name = format!("{PREFIX}{id}");
+    /// Drop every unsent reminder item belonging to any stall key in `resolved`, scanning
+    /// the live unsent queue by each item's `stall.key` (just as `withdrawn` scans by `asked`).
+    /// This drops reminders even if a crash occurred before `finish_tick` committed.
+    async fn drop_reminders(&self, hub: &dyn Hub, resolved: &BTreeSet<String>) -> hub::Result<()> {
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        for name in self.queue.names() {
             loop {
                 let Some(doc) = hub.doc_get(&name).await? else {
                     self.queue.remove(&name);
@@ -248,6 +286,13 @@ impl Notify {
                 };
                 if item.state != ItemState::Unsent {
                     self.queue.remove(&name);
+                    break;
+                }
+                if !item
+                    .stall
+                    .as_ref()
+                    .is_some_and(|s| resolved.contains(&s.key))
+                {
                     break;
                 }
                 item.state = ItemState::Dropped;
@@ -295,42 +340,45 @@ impl Notify {
         };
         let at = msg.accepted_at().unwrap_or(now);
         let settings = self.live.refresh();
-        let mut due: Vec<(String, stall::ActiveStall)> = Vec::new();
+        let mut due: Vec<(String, stall::ActiveStall, Option<String>)> = Vec::new();
         let mut resolved: BTreeSet<String> = BTreeSet::new();
-        let mut to_drop: Vec<String> = Vec::new();
         for (k, entry) in &ledger.active {
             let still_urgent = rows.iter().any(|r| r.matches_fields(STALL, &entry.fields));
             if !still_urgent {
                 resolved.insert(k.clone());
-                to_drop.extend(entry.reminders.iter().cloned());
                 continue;
             }
             match stall::check_state(hub, entry, &rules).await {
                 Ok(stall::StateCheck::Resolved) => {
                     resolved.insert(k.clone());
-                    to_drop.extend(entry.reminders.iter().cloned());
                 }
-                Ok(stall::StateCheck::Active) => {
+                Ok(stall::StateCheck::Active { detail }) => {
                     let name = format!("{PREFIX}{}", entry.last_item);
                     if !self.queue.is_held(&name, now) && at >= entry.next_push {
-                        due.push((k.clone(), entry.clone()));
+                        due.push((k.clone(), entry.clone(), detail));
                     }
                 }
                 Ok(stall::StateCheck::Unknown) => {
                     if !entry.seen_in_cycle {
                         resolved.insert(k.clone());
-                        to_drop.extend(entry.reminders.iter().cloned());
                     }
                 }
                 Err(e) => return Handled::Stuck(e.to_string()),
             }
         }
-        if let Err(e) = self.drop_reminders(hub, &to_drop).await {
+        if let Err(e) = self.drop_reminders(hub, &resolved).await {
             return Handled::Stuck(e.to_string());
         }
         let mut pushed: BTreeMap<String, String> = BTreeMap::new();
-        for (key, entry) in &due {
-            let item = Item::stall_reminder(&msg.env.id, key, entry, &settings, now);
+        for (key, entry, detail) in &due {
+            let item = Item::stall_reminder(
+                &msg.env.id,
+                key,
+                entry,
+                detail.as_deref(),
+                &settings,
+                now,
+            );
             let item_id = item.id.clone();
             if let Err(e) = self.tell_item(hub, item, None, now).await {
                 return Handled::Stuck(e.to_string());
@@ -571,6 +619,7 @@ impl Unit for Notify {
                 at,
                 hold: applied_hold.as_ref(),
                 rules: &rules,
+                rows: &rows,
                 tuning: &tuning,
             };
             match stall::record(hub, input).await {

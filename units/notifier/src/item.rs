@@ -71,6 +71,18 @@ pub struct Said {
     pub text: String,
 }
 
+/// For a stall reminder: which active stall it belongs to and which event it came from.
+/// Kept on the item itself so resolution always finds and drops every unsent reminder
+/// without relying on a bounded ledger list or commit ordering, and without violating
+/// `source.id == item.id` on synthetic per-tick items.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StallRef {
+    pub key: String,
+    pub event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_seq: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
@@ -82,6 +94,9 @@ pub struct Item {
     /// Of a question: kept here, since its event can expire before a channel takes the item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Asked>,
+    /// Of a stall reminder: its stall key and originating stall event provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<StallRef>,
     pub state: ItemState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
@@ -133,6 +148,11 @@ impl Item {
             let link = settings.link(msg.env.about.as_ref());
             (title, Priority::Urgent, link)
         };
+        let stall = (msg.env.kind == stall::KIND && repeat).then(|| StallRef {
+            key: stall::key(&msg.body),
+            event_id: msg.env.id.clone(),
+            event_seq: Some(msg.place.seq),
+        });
         Self {
             id: msg.env.id.clone(),
             title,
@@ -144,6 +164,7 @@ impl Item {
                 seq: Some(msg.place.seq),
             }),
             asked: Asked::of(msg).filter(|_| msg.env.kind == QUESTION),
+            stall,
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),
@@ -156,18 +177,20 @@ impl Item {
     }
 
     /// A re-notification item for an active stall that is still open on `tick_id`.
-    /// Preserves the synthetic per-tick item id while recording the stall event's
-    /// truthful `source` provenance.
+    /// Preserves the synthetic per-tick item id, leaves `source` absent so `source.id == id`
+    /// is never violated, and records the stall key and stall event provenance in `stall`.
     pub fn stall_reminder(
         tick_id: &str,
         stall_key: &str,
         entry: &ActiveStall,
+        refreshed_detail: Option<&str>,
         settings: &Settings,
         now: Time,
     ) -> Self {
         let id = stall::reminder_id(tick_id, stall_key);
+        let detail = refreshed_detail.unwrap_or(&entry.detail);
         let title = shown(
-            &format!("stall still open: {}", entry.detail),
+            &format!("stall still open: {detail}"),
             settings.tuning.title_chars as usize,
         );
         let link = settings.link(entry.about.as_ref());
@@ -176,12 +199,13 @@ impl Item {
             title,
             priority: Priority::Urgent,
             link,
-            source: Some(Source {
-                kind: stall::KIND.into(),
-                id: entry.event_id.clone(),
-                seq: entry.event_seq,
-            }),
+            source: None,
             asked: None,
+            stall: Some(StallRef {
+                key: stall_key.to_owned(),
+                event_id: entry.event_id.clone(),
+                event_seq: entry.event_seq,
+            }),
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),
@@ -293,6 +317,11 @@ impl Row {
                 .when
                 .iter()
                 .all(|(field, values)| fields.get(field).is_some_and(|v| values.contains(v)))
+    }
+
+    /// The body field names this row filters on under `when`.
+    pub fn when_fields(&self) -> impl Iterator<Item = &str> {
+        self.when.keys().map(String::as_str)
     }
 }
 

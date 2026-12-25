@@ -65,8 +65,14 @@ impl Queue {
     /// first attempt is still to come at the end of `hold`.
     pub fn add(&self, item: &Item, now: Time, hold: Option<&Hold>) {
         let hold = hold.filter(|h| item.untried(h.until));
+        let seq = item
+            .source
+            .as_ref()
+            .and_then(|s| s.seq)
+            .or_else(|| item.stall.as_ref().and_then(|s| s.event_seq))
+            .unwrap_or(0);
         self.entries().entry(item.name()).or_insert_with(|| Entry {
-            seq: item.source.as_ref().and_then(|s| s.seq).unwrap_or(0),
+            seq,
             next_at: item.next_at.unwrap_or(now),
             tried: 0,
             title: item.notification().headline().to_owned(),

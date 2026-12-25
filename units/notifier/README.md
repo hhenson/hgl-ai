@@ -57,14 +57,17 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   where one backs it (`doc.state.pr`, `doc.state.seat`, `doc.state.host`, `doc.state.task`). If
   current state confirms it is still active, it still matches `urgent`, and its repeat wait has
   elapsed, it is pushed again under a deterministic synthetic item id (`stall-<digest>`) with
-  the stall event's truthful `source` provenance. For stalls without a backing state document,
-  re-notification waits for a fresh `evt.watcher.stall` observation past the repeat wait rather
-  than pushing from a pre-tick report.
+  its stall key and originating event provenance stored in `stall` (leaving `source` absent so
+  `source.id == id` always holds). For stalls without a backing state document, re-notification
+  waits for a fresh `evt.watcher.stall` observation past the repeat wait rather than pushing
+  from a pre-tick report.
 - **Resolution.** When `doc.state.*` shows a tracked stall has cleared (or, without a backing
-  state document, a full `watch` cycle passes with no report), any unsent reminder items for it
-  are marked `dropped` before it is removed from `doc.notifier.stalls`, so channel recovery
-  never delivers a stale reminder.
-- The health check `stalls` reports how many active stalls are tracked.
+  state document, a full `watch` cycle passes with no report), every unsent reminder item
+  carrying that stall's key in `stall` is marked `dropped` before it is removed from
+  `doc.notifier.stalls`, and startup `restore` drops any orphaned unsent reminder whose stall
+  has already cleared, so channel recovery never delivers a stale reminder.
+- The health check `stalls` reports how many active stalls are tracked, and warns if any were
+  evicted when `doc.notifier.stalls` hit the hub size cap.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
 --reason TEXT` replaces the whole list, so send every row.

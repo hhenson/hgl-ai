@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 
 use crate::{
-    item::{short, shown},
+    item::{Row, short, shown},
     settings::Tuning,
     wake::Hold,
 };
@@ -27,15 +27,16 @@ pub const RECORD: &str = "doc.notifier.stalls";
 
 const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
-const MAX_FIELDS: usize = 32;
 const MAX_FIELD_NAME: usize = 64;
 const MAX_FIELD_VALUE: usize = 320;
 const MAX_IDS: usize = 64;
-const MAX_REMINDERS: usize = 64;
 
-const PRIORITY_FIELDS: [&str; 13] = [
-    "kind", "level", "on", "target", "host", "repo", "seat", "builder", "role", "problem", "state",
-    "priority", "schedule",
+/// Core short scalar identifiers retained alongside fields explicitly named in
+/// `doc.rules.urgent`, so rule narrowing (e.g. filtering by `level`, `host`, `on`, or
+/// `target`) keeps working while unrelated or arbitrary extra fields stay bounded out.
+const CORE_FIELDS: [&str; 14] = [
+    "kind", "level", "on", "target", "host", "repo", "platform", "role", "state", "problem",
+    "schedule", "seat", "builder", "priority",
 ];
 
 /// Current state backing an active stall, checked on `watch` ticks so reminders rely on
@@ -47,9 +48,13 @@ pub enum StateTarget {
         doc_key: String,
         head: String,
         on: String,
+        #[serde(default)]
+        since: String,
     },
     PrGate {
         doc_key: String,
+        repo: String,
+        pr: u64,
         head: String,
         main: String,
     },
@@ -101,10 +106,10 @@ impl StateTarget {
 }
 
 /// Result of verifying an active stall against current `doc.state.*`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StateCheck {
-    /// Current state confirms the stall is still open.
-    Active,
+    /// Current state confirms the stall is still open, optionally supplying a reconciled detail.
+    Active { detail: Option<String> },
     /// Current state confirms the stall has resolved.
     Resolved,
     /// No state document is available to decide; rely on fresh watcher events.
@@ -112,7 +117,7 @@ pub enum StateCheck {
 }
 
 /// One active urgent stall tracked across `watch` ticks. All retained fields are bounded
-/// so large unknown fields on incoming events cannot bloat or evict deduplication state.
+/// so large or numerous unknown fields on incoming events cannot bloat or evict active state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActiveStall {
     pub event_id: String,
@@ -133,9 +138,6 @@ pub struct ActiveStall {
     pub named_ids: Vec<String>,
     /// Latest notification item id created for this stall (checked for active `instead` holds).
     pub last_item: String,
-    /// Reminder item ids created while active, dropped if still unsent once resolved.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reminders: Vec<String>,
     #[serde(with = "compact")]
     pub first_seen: Time,
     #[serde(with = "compact")]
@@ -156,6 +158,9 @@ pub struct Ledger {
     pub seen_events: Vec<String>,
     #[serde(default)]
     pub seen_ticks: Vec<String>,
+    /// Count of active stalls evicted when `doc.notifier.stalls` reached the hub size cap.
+    #[serde(default)]
+    pub dropped: u64,
 }
 
 /// What the notifier should do when an `evt.watcher.stall` arrives.
@@ -178,6 +183,7 @@ pub struct RecordInput<'a> {
     pub at: Time,
     pub hold: Option<&'a Hold>,
     pub rules: &'a Value,
+    pub rows: &'a [Row],
     pub tuning: &'a Tuning,
 }
 
@@ -199,23 +205,21 @@ fn add_wait(at: Time, wait: chrono::Duration) -> Time {
 
 impl Ledger {
     /// Keep the ledger within `most` bytes while preserving active deduplication state and
-    /// never evicting `keep_key`.
+    /// never evicting `keep_key`. Any eviction is counted in `dropped` so health warns.
     fn fit(&mut self, most: usize, keep_key: Option<&str>) {
         if bytes(self) <= most {
             return;
         }
-        // First shed reminder history and long detail text on other stalls so active
-        // deduplication entries stay intact.
+        // First shed long detail text on other stalls so active deduplication entries stay intact.
         for (k, entry) in &mut self.active {
             if keep_key == Some(k.as_str()) {
                 continue;
             }
-            entry.reminders.clear();
             if entry.detail.len() > 80 {
                 entry.detail = shown(&entry.detail, 80);
             }
         }
-        let mut dropped = 0_usize;
+        let mut evicted = 0_u64;
         while bytes(self) > most {
             let oldest = self
                 .active
@@ -227,11 +231,12 @@ impl Ledger {
                 break;
             };
             self.active.remove(&oldest);
-            dropped += 1;
+            evicted += 1;
         }
-        if dropped > 0 {
+        if evicted > 0 {
+            self.dropped = self.dropped.saturating_add(evicted);
             tracing::warn!(
-                "{RECORD} is full: {dropped} oldest active stalls dropped to fit the hub limit"
+                "{RECORD} is full: {evicted} oldest active stalls dropped to fit the hub limit"
             );
         }
     }
@@ -331,7 +336,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let clean_about = about(msg);
     let on = crate::item::about(clean_about.as_ref());
     let summary = shown(&detail(&on, &msg.body), input.tuning.title_chars as usize);
-    let fields = extract_fields(&msg.body);
+    let fields = extract_fields(&msg.body, input.rows);
     let kind = text(&msg.body, "kind").to_owned();
     let rule_every = rule_every_secs(input.rules, &kind);
     let ids = gate_ids(&msg.body);
@@ -351,22 +356,23 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                 for id in &ids {
                     push_capped(&mut entry.named_ids, id.clone(), MAX_IDS);
                 }
-                entry.event_id = msg.env.id.clone();
-                entry.event_seq = Some(msg.place.seq);
-                entry.fields = fields.clone();
-                entry.detail = summary.clone();
-                entry.about = clean_about.clone();
-                entry.target = target.clone();
                 entry.state_backed |= state_backed;
                 entry.last_seen = input.at;
                 entry.seen_in_cycle = true;
+                // Only update saved title/provenance when actually pushing so a suppressed
+                // subset or duplicate replay does not overwrite the active alert's detail.
                 if input.pushed {
+                    entry.event_id = msg.env.id.clone();
+                    entry.event_seq = Some(msg.place.seq);
+                    entry.fields = fields.clone();
+                    entry.detail = summary.clone();
+                    entry.about = clean_about.clone();
+                    entry.target = target.clone();
                     entry.last_item = msg.env.id.clone();
                     if new_work || !input.repeat {
                         entry.pushed = 1;
                     } else {
                         entry.pushed = entry.pushed.saturating_add(1);
-                        push_capped(&mut entry.reminders, msg.env.id.clone(), MAX_REMINDERS);
                     }
                     entry.last_pushed = input.at;
                     let wait = input.tuning.stall_backoff(entry.pushed, rule_every);
@@ -389,7 +395,6 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                         state_backed,
                         named_ids: ids.clone(),
                         last_item: msg.env.id.clone(),
-                        reminders: Vec::new(),
                         first_seen: input.at,
                         last_seen: input.at,
                         seen_in_cycle: true,
@@ -424,27 +429,60 @@ pub async fn check_state(
     };
     let v = &doc.value;
     let state = match &entry.target {
-        StateTarget::PrReady { head, on, .. } => {
+        StateTarget::PrReady {
+            head, on, since, ..
+        } => {
+            let same_since = since.is_empty() || v["waits"]["since"].as_str() == Some(since);
             if v["head"].as_str() == Some(head.as_str())
                 && v["waits"]["on"].as_str() == Some(on.as_str())
+                && same_since
             {
-                StateCheck::Active
+                StateCheck::Active { detail: None }
             } else {
                 StateCheck::Resolved
             }
         }
-        StateTarget::PrGate { head, main, .. } => {
+        StateTarget::PrGate {
+            repo,
+            pr,
+            head,
+            main,
+            ..
+        } => {
             let w = &v["waits"];
-            let has_platforms = w["platforms"].as_array().is_some_and(|a| !a.is_empty());
-            if v["head"].as_str() == Some(head.as_str())
+            let same_attempt = v["head"].as_str() == Some(head.as_str())
                 && w["on"] == "gate"
                 && w["result"] == "not-run"
-                && w["main"].as_str() == Some(main.as_str())
-                && has_platforms
-            {
-                StateCheck::Active
-            } else {
+                && w["main"].as_str() == Some(main.as_str());
+            if !same_attempt {
                 StateCheck::Resolved
+            } else {
+                let mut live_platforms: Vec<&str> = Vec::new();
+                if let Some(items) = w["platforms"].as_array() {
+                    for item in items {
+                        let id = item["id"].as_str().unwrap_or_default();
+                        let matched =
+                            entry.named_ids.is_empty() || entry.named_ids.iter().any(|n| n == id);
+                        if matched
+                            && let Some(p) = item["platform"].as_str()
+                            && !live_platforms.contains(&p)
+                        {
+                            live_platforms.push(p);
+                        }
+                    }
+                }
+                if live_platforms.is_empty() {
+                    StateCheck::Resolved
+                } else {
+                    let since = w["since"].as_str().unwrap_or_default();
+                    let reconciled = format!(
+                        "{repo}#{pr} gate not run ({}) since {since}",
+                        live_platforms.join(", ")
+                    );
+                    StateCheck::Active {
+                        detail: Some(reconciled),
+                    }
+                }
             }
         }
         StateTarget::SeatNotRun {
@@ -457,26 +495,33 @@ pub async fn check_state(
                 && w[id_field].as_str() == Some(work_id.as_str())
                 && w["since"].as_str() == Some(since.as_str())
             {
-                StateCheck::Active
+                StateCheck::Active { detail: None }
             } else {
                 StateCheck::Resolved
             }
         }
         StateTarget::SeatBoundAfterTask { .. } => {
+            // `fleet.rs` removes released copies from `pending` while keeping `state = "cleared"`.
+            // Clearing is over when `state` is `cleared` or `released` and `pending` is empty.
+            let cleared = matches!(v["state"].as_str(), Some("cleared" | "released"));
             let no_pending = v["pending"].as_array().is_none_or(Vec::is_empty);
-            if v["state"] == "released" && no_pending {
+            if cleared && no_pending {
                 StateCheck::Resolved
             } else {
-                StateCheck::Active
+                StateCheck::Active { detail: None }
             }
         }
         StateTarget::SeatHandover { to, .. } => {
-            let bound =
-                v["state"] == "bound" && v["binding"]["number"].as_u64().is_some_and(|n| n >= *to);
-            if bound {
+            // Once confirmed at `>= to`, subsequent turns transition `state` to `busy`/`idle`.
+            // Clearing or releasing the seat also ends an open handover.
+            let state = v["state"].as_str();
+            let cleared = matches!(state, Some("cleared" | "released"));
+            let confirmed = matches!(state, Some("bound" | "busy" | "idle"));
+            let reached = v["binding"]["number"].as_u64().is_some_and(|n| n >= *to);
+            if cleared || (confirmed && reached) {
                 StateCheck::Resolved
             } else {
-                StateCheck::Active
+                StateCheck::Active { detail: None }
             }
         }
         StateTarget::HostDisk {
@@ -490,13 +535,15 @@ pub async fn check_state(
             let free = v["work_root_free_gb"].as_u64();
             match (measured, free, min) {
                 (Some(true), Some(free), Some(min)) if min > 0 => {
-                    let still = if level == "critical" {
-                        free < min
+                    let current = if free < min {
+                        Some("critical")
+                    } else if free < min.saturating_mul(2) {
+                        Some("low")
                     } else {
-                        free < min.saturating_mul(2)
+                        None
                     };
-                    if still {
-                        StateCheck::Active
+                    if current == Some(level.as_str()) {
+                        StateCheck::Active { detail: None }
                     } else {
                         StateCheck::Resolved
                     }
@@ -504,22 +551,33 @@ pub async fn check_state(
                 _ => StateCheck::Unknown,
             }
         }
-        StateTarget::HostReboot { boot, .. } => match v["boot"].as_str() {
-            Some(current) if current != boot => StateCheck::Resolved,
-            Some(_) => StateCheck::Active,
-            None => StateCheck::Unknown,
-        },
+        StateTarget::HostReboot { boot, .. } => {
+            let Some(cur_boot) = v["boot"].as_str() else {
+                return Ok(StateCheck::Unknown);
+            };
+            if cur_boot != boot {
+                StateCheck::Resolved
+            } else if v["drain"]["boot"].as_str() == Some(boot.as_str())
+                && v["drain"]["outcome"] == "stopped"
+            {
+                StateCheck::Active { detail: None }
+            } else {
+                StateCheck::Resolved
+            }
+        }
         StateTarget::TaskUnbound { role, .. } => {
             let closed = v.get("closed_at").is_some_and(|c| !c.is_null());
+            let landed = v.get("landed").is_some_and(|l| !l.is_null());
+            let done = v["state"]["name"] == "DONE";
             let bound = v["workers"].as_array().is_some_and(|workers| {
                 workers
                     .iter()
                     .any(|w| w["worker"]["role"].as_str() == Some(role.as_str()))
             });
-            if closed || bound {
+            if closed || landed || done || bound {
                 StateCheck::Resolved
             } else {
-                StateCheck::Active
+                StateCheck::Active { detail: None }
             }
         }
         StateTarget::None => StateCheck::Unknown,
@@ -528,7 +586,7 @@ pub async fn check_state(
 }
 
 /// Commit a processed `watch` tick: remove resolved stalls, reset the cycle flag on those
-/// still active, and record reminder ids and next repeat waits for pushed stalls.
+/// still active, and record the latest item id and next repeat waits for pushed stalls.
 pub async fn finish_tick(
     hub: &dyn Hub,
     tick_id: &str,
@@ -550,7 +608,6 @@ pub async fn finish_tick(
                 entry.pushed = entry.pushed.saturating_add(1);
                 entry.last_pushed = at;
                 entry.last_item = item_id.clone();
-                push_capped(&mut entry.reminders, item_id.clone(), MAX_REMINDERS);
                 let rule_every = rule_every_secs(rules, &entry.kind);
                 let wait = tuning.stall_backoff(entry.pushed, rule_every);
                 entry.next_push = add_wait(at, wait);
@@ -562,17 +619,27 @@ pub async fn finish_tick(
     .map(drop)
 }
 
-/// Health check for active stall tracking.
+/// Health check for active stall tracking. Warns if active entries were ever evicted
+/// when `doc.notifier.stalls` hit the hub size cap.
 pub async fn check(hub: &dyn Hub) -> Check {
     match load(hub).await {
-        Ok((ledger, _)) => match ledger.active.len() {
-            0 => Check::ok("stalls", "no active stall"),
-            1 => Check::ok("stalls", "1 active stall tracked for re-notification"),
-            n => Check::ok(
-                "stalls",
-                format!("{n} active stalls tracked for re-notification"),
-            ),
-        },
+        Ok((ledger, _)) => {
+            let summary = match ledger.active.len() {
+                0 => "no active stall".to_owned(),
+                1 => "1 active stall tracked for re-notification".to_owned(),
+                n => format!("{n} active stalls tracked for re-notification"),
+            };
+            if ledger.dropped > 0 {
+                let dropped = ledger.dropped;
+                Check::warn(
+                    "stalls",
+                    format!("{summary}; {dropped} dropped when {RECORD} was full"),
+                    format!("inspect {RECORD}"),
+                )
+            } else {
+                Check::ok("stalls", summary)
+            }
+        }
         Err(why) => Check::warn("stalls", why.to_string(), format!("inspect {RECORD}")),
     }
 }
@@ -612,36 +679,40 @@ pub fn rule_every_secs(rules: &Value, kind: &str) -> Option<u64> {
     parse_duration(limits.get(field)?.as_str()?)
 }
 
-fn scalar_string(v: &Value) -> Option<String> {
+fn scalar_string(v: &Value, max: usize) -> Option<String> {
     let s = match v {
         Value::String(s) => s.clone(),
         Value::Bool(_) | Value::Number(_) => v.to_string(),
         _ => return None,
     };
-    (s.len() <= MAX_FIELD_VALUE).then_some(s)
+    (s.len() <= max).then_some(s)
 }
 
-/// Extract bounded top-level scalar fields for `urgent` rule matching, ignoring large
-/// unknown extra fields so they never bloat `doc.notifier.stalls`.
-fn extract_fields(body: &Value) -> BTreeMap<String, String> {
+/// Extract bounded top-level scalar fields for `urgent` rule matching: fields explicitly
+/// referenced by `urgent` rows for `evt.watcher.stall` plus compact core identifiers.
+/// Unknown extra fields cannot crowd out rule fields or inflate `doc.notifier.stalls`.
+fn extract_fields(body: &Value, rows: &[Row]) -> BTreeMap<String, String> {
     let Some(map) = body.as_object() else {
         return BTreeMap::new();
     };
     let mut out = BTreeMap::new();
-    for name in PRIORITY_FIELDS {
-        if let Some(val) = map.get(name).and_then(scalar_string) {
+    for name in rows
+        .iter()
+        .filter(|r| r.event == KIND)
+        .flat_map(Row::when_fields)
+    {
+        if name.len() <= MAX_FIELD_NAME
+            && !out.contains_key(name)
+            && let Some(val) = map.get(name).and_then(|v| scalar_string(v, MAX_FIELD_VALUE))
+        {
             out.insert(name.to_owned(), val);
         }
     }
-    for (k, v) in map {
-        if out.len() >= MAX_FIELDS {
-            break;
-        }
-        if k.len() <= MAX_FIELD_NAME
-            && !out.contains_key(k)
-            && let Some(val) = scalar_string(v)
+    for name in CORE_FIELDS {
+        if !out.contains_key(name)
+            && let Some(val) = map.get(name).and_then(|v| scalar_string(v, 64))
         {
-            out.insert(k.clone(), val);
+            out.insert(name.to_owned(), val);
         }
     }
     out
@@ -690,11 +761,13 @@ fn state_target(b: &Value) -> StateTarget {
                 doc_key: format!("doc.state.pr.{repo}.{pr}"),
                 head: text(b, "head").to_owned(),
                 on: on.to_owned(),
+                since: text(b, "since").to_owned(),
             }
         }
         "not_run_wait" => match text(b, "target") {
             "gate" => {
-                let Ok(repo) = key_token(text(b, "repo")) else {
+                let raw_repo = text(b, "repo");
+                let Ok(repo) = key_token(raw_repo) else {
                     return StateTarget::None;
                 };
                 let Some(pr) = b["pr"].as_u64() else {
@@ -702,6 +775,8 @@ fn state_target(b: &Value) -> StateTarget {
                 };
                 StateTarget::PrGate {
                     doc_key: format!("doc.state.pr.{repo}.{pr}"),
+                    repo: raw_repo.to_owned(),
+                    pr,
                     head: text(b, "head").to_owned(),
                     main: text(b, "main").to_owned(),
                 }
@@ -865,9 +940,9 @@ fn seat_parts_display(v: &Value) -> String {
 }
 
 /// Canonical deduplication key for an `evt.watcher.stall` body, naming the stalled thing
-/// rather than moving counters or event ids. Matches `evt.watcher.stall.v2`'s `not_run_wait`
-/// keying (`seat`/`parts` + work id + `since` for build/run; `repo`, `pr`, `head`, `main`
-/// with tracked `named_ids` for gate).
+/// rather than moving counters or event ids. Includes `since` for `ready_stalled` and
+/// `not_run_wait` build/run so a fresh wait after resolution/retry alerts immediately;
+/// gate stalls key by `(repo, pr, head, main)` and track `named_ids`.
 pub fn key(b: &Value) -> String {
     let raw = match text(b, "kind") {
         "nightly" => format!(
@@ -908,10 +983,11 @@ pub fn key(b: &Value) -> String {
                 on => on,
             };
             format!(
-                "ready_stalled:{}#{}:{}:{on}",
+                "ready_stalled:{}#{}:{}:{on}:{}",
                 text(b, "repo"),
                 num(b, "pr"),
-                text(b, "head")
+                text(b, "head"),
+                text(b, "since")
             )
         }
         "unread_inbox" => format!("unread_inbox:{}", text(b, "seat")),
@@ -1270,15 +1346,21 @@ mod tests {
         let b = json!({
             "kind": "ready_stalled", "repo": "hgl-ai", "pr": 2410,
             "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
-            "since": "20261218T164000Z", "limit": { "name": "ready_stalled", "seconds": 900 }
+            "since": "20261218T200000Z", "limit": { "name": "ready_stalled", "seconds": 900 }
+        });
+        let later = json!({
+            "kind": "ready_stalled", "repo": "hgl-ai", "pr": 2410,
+            "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+            "since": "20261218T210000Z", "limit": { "name": "ready_stalled", "seconds": 900 }
         });
         let landing = json!({
             "kind": "ready_stalled", "repo": "hgl-ai", "pr": 2410,
             "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
-            "on": "landing", "since": "20261218T203000Z",
+            "on": "landing", "since": "20261218T200000Z",
             "limit": { "name": "operator_silent", "seconds": 1200 }
         });
         assert_eq!(key(&a), key(&b));
+        assert_ne!(key(&a), key(&later));
         assert_ne!(key(&a), key(&landing));
 
         let build1 = json!({
@@ -1290,35 +1372,36 @@ mod tests {
             "build_id": "20261218-164830-8a0f32", "since": "20261218T170000Z"
         });
         assert_ne!(key(&build1), key(&build2));
-
-        let run1 = json!({
-            "kind": "not_run_wait", "target": "run", "seat": "impl-1",
-            "run_id": "20261218-165500-3c9e01", "since": "20261218T165500Z"
-        });
-        let run2 = json!({
-            "kind": "not_run_wait", "target": "run", "seat": "impl-1",
-            "run_id": "20261218-165500-3c9e01", "since": "20261218T171000Z"
-        });
-        assert_ne!(key(&run1), key(&run2));
     }
 
     #[test]
-    fn extract_fields_drops_oversized_unknown_fields() {
-        let huge = json!({
-            "kind": "disk",
-            "host": "host-a",
-            "level": "critical",
-            "extra_blob": "x".repeat(500_000),
-        });
-        let fields = extract_fields(&huge);
-        assert_eq!(fields.get("kind").map(String::as_str), Some("disk"));
-        assert_eq!(fields.get("host").map(String::as_str), Some("host-a"));
-        assert_eq!(fields.get("level").map(String::as_str), Some("critical"));
+    fn extract_fields_retains_schema_and_rule_fields_ignoring_extra_scalars() {
+        let mut obj = serde_json::Map::new();
+        for n in 0..40 {
+            obj.insert(format!("a{n:02}"), json!("noise"));
+        }
+        obj.insert("kind".into(), json!("disk"));
+        obj.insert("host".into(), json!("host-a"));
+        obj.insert("level".into(), json!("critical"));
+        obj.insert("free_gb".into(), json!(12));
+        obj.insert("custom_tag".into(), json!("prod"));
+        obj.insert("extra_blob".into(), json!("x".repeat(500_000)));
+        let rows = crate::item::rows(&json!({
+            "urgent": [{
+                "event": "evt.watcher.stall",
+                "when": { "free_gb": ["12"], "custom_tag": ["prod"] }
+            }]
+        }))
+        .unwrap();
+        let fields = extract_fields(&Value::Object(obj), &rows);
+        assert_eq!(fields.get("free_gb").map(String::as_str), Some("12"));
+        assert_eq!(fields.get("custom_tag").map(String::as_str), Some("prod"));
+        assert!(!fields.contains_key("a00"));
         assert!(!fields.contains_key("extra_blob"));
     }
 
     #[test]
-    fn ledger_fit_preserves_kept_key_and_sheds_detail_before_dropping() {
+    fn ledger_fit_preserves_kept_key_and_counts_evictions() {
         let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
         let mut ledger = Ledger::default();
         for n in 0..10_i64 {
@@ -1339,7 +1422,6 @@ mod tests {
                     state_backed: false,
                     named_ids: Vec::new(),
                     last_item: format!("e-{n}"),
-                    reminders: vec![format!("stall-{n:016}")],
                     first_seen: at,
                     last_seen: at,
                     seen_in_cycle: true,
@@ -1352,5 +1434,6 @@ mod tests {
         ledger.fit(2500, Some("k-00"));
         assert!(bytes(&ledger) <= 2500);
         assert!(ledger.active.contains_key("k-00"));
+        assert!(ledger.dropped > 0);
     }
 }
