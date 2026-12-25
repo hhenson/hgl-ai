@@ -10,6 +10,8 @@ mod accounts;
 mod accounts_cli;
 #[path = "unit/cause.rs"]
 mod cause;
+#[path = "unit/health_cli.rs"]
+mod health_cli;
 #[path = "unit/review_failover.rs"]
 mod review_failover;
 
