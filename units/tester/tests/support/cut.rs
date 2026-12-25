@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
-    Seat, SendReceipt, Time, hub::Result,
+    Seat, SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,9 @@ pub(crate) struct Cut {
     stalled: Mutex<Option<String>>,
     pub publish_stalled: Notify,
     competing: Mutex<Option<(String, usize, Change)>>,
+    given_watch: Mutex<Option<Revisions>>,
+    expired: Mutex<Option<(String, Revision)>>,
+    writer: Mutex<Option<(Arc<dyn Hub>, String)>>,
 }
 
 type Change = Box<dyn Fn(&mut Value) + Send + Sync>;
@@ -58,7 +61,25 @@ impl Cut {
             stalled: Mutex::default(),
             publish_stalled: Notify::new(),
             competing: Mutex::default(),
+            given_watch: Mutex::default(),
+            expired: Mutex::default(),
+            writer: Mutex::default(),
         })
+    }
+
+    /// The next watch is this one, whatever it is of.
+    pub fn give_watch(&self, watch: Revisions) {
+        *self.given_watch.lock().unwrap() = Some(watch);
+    }
+
+    /// The hub no longer has this revision, as after more writes than its history keeps.
+    pub fn expire(&self, name: &str, revision: Revision) {
+        *self.expired.lock().unwrap() = Some((name.into(), revision));
+    }
+
+    /// `by` writes the document `name` before each read of a revision.
+    pub fn write_at_reads(&self, by: Arc<dyn Hub>, name: &str) {
+        *self.writer.lock().unwrap() = Some((by, name.into()));
     }
 
     pub fn fail_next_read(&self, name: &str) {
@@ -88,7 +109,6 @@ impl Cut {
         tx
     }
 
-    #[cfg(feature = "integration")]
     pub fn exhaust_next_listing(&self, prefix: &str) {
         *self.full_list.lock().unwrap() = Some(prefix.into());
     }
@@ -242,7 +262,21 @@ impl Hub for Cut {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        let writer = self.writer.lock().unwrap().clone();
+        if let Some((by, other)) = writer {
+            match by.doc_get(&other).await? {
+                Some(d) => by.doc_update(&other, Value::Null, d.revision).await?,
+                None => by.doc_create(&other, Value::Null).await?,
+            };
+        }
+        let expired = self.expired.lock().unwrap().clone();
+        if expired.is_some_and(|(key, gone)| key == name && gone == revision) {
+            return Ok(None);
+        }
         self.hub.doc_get_at(name, revision).await
+    }
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        self.hub.stream_state(of).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
         if let Some((_, tx)) = self.delayed.lock().unwrap().take_if(|(k, _)| k == name) {
@@ -270,6 +304,9 @@ impl Hub for Cut {
         Ok(revision)
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        if let Some(given) = self.given_watch.lock().unwrap().take() {
+            return Ok(given);
+        }
         let gap = self.watch_gap.lock().unwrap().take_if(|k| k == name);
         let mut rows = self.hub.doc_watch(name).await?;
         if gap.is_some() {

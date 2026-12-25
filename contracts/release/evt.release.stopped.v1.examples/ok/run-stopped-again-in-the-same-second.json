@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "01JFX456400000000000000002",
+    "kind": "evt.release.stopped",
+    "v": 1,
+    "time": "20261224T103001Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph"
+    }
+  },
+  "body": {
+    "what": "run",
+    "cause": "stopped",
+    "reason": "GitHub's release page of 0.9.42 of hgraph is a draft: publish it or take it away",
+    "command": "hgl-ai release again hgraph",
+    "at": "20261224T103000Z",
+    "run": "tick-release-prepare-1766500000000000000-g3-12",
+    "step": "github-release",
+    "version": "0.9.42"
+  }
+}

@@ -84,8 +84,8 @@ fn main() {
         .iter()
         .flat_map(|k| unit[*k].as_array().unwrap())
         .map(|v| v.as_str().unwrap());
-    // Served in part, so not yet in `provides` (README.md, "Requests").
-    for id in named.chain(["req.release.run.v1"]) {
+    // Not yet in `provides` (README.md, "Requests").
+    for id in named.chain(["req.release.run.v1", "override.release.v3"]) {
         // Under the contracts of the unit that it names, `doc.<unit>.…`. A part names none.
         let file = format!("{id}.schema.json");
         let mut units = fs::read_dir(root).unwrap().map(|e| e.unwrap().path());

@@ -22,7 +22,8 @@ fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-use crate::place::{Place, User, build_id, invalid, parse, real_dir, user_at};
+use crate::place::{Place, User, build_id, invalid, parse, real_dir, turn_id};
+use crate::submodule::Fill;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -36,6 +37,11 @@ struct Merge {
     head: String,
     base: String,
 }
+/// The recovery form: the turn of the same seat whose round end is owed.
+#[derive(Deserialize)]
+struct Recover {
+    turn: String,
+}
 #[derive(Deserialize)]
 struct Ask {
     user: Value,
@@ -47,9 +53,21 @@ struct Ask {
     purpose: Option<String>,
     from_build: Option<String>,
     life: Option<u64>,
+    recover: Option<Recover>,
 }
 
 impl Ask {
+    /// The one other user whose claim `user` replaces.
+    fn owed(&self, user: &User) -> Option<User> {
+        match (&self.recover, user) {
+            (Some(Recover { turn }), User::Turn { seat, .. }) => Some(User::Turn {
+                seat: seat.clone(),
+                turn: turn.clone(),
+            }),
+            _ => None,
+        }
+    }
+
     fn validate(&self, request: &Value, user: &User, copy: bool) -> Result<Option<Delivery>> {
         // Optional fields stay in the transcript even on paths that do not
         // use them to select a checkout. Validate before taking a claim.
@@ -61,9 +79,17 @@ impl Ask {
         if let Some(repo) = request.get("repo") {
             check_task_repo(repo.as_str().ok_or_else(|| invalid("invalid repo"))?)?;
         }
-        if ["at", "merge", "task", "create", "from_build", "life"]
-            .iter()
-            .any(|k| request.get(k).is_some_and(Value::is_null))
+        if [
+            "at",
+            "merge",
+            "task",
+            "create",
+            "from_build",
+            "life",
+            "recover",
+        ]
+        .iter()
+        .any(|k| request.get(k).is_some_and(Value::is_null))
         {
             return Err(invalid("null tree request field"));
         }
@@ -83,6 +109,14 @@ impl Ask {
         }
         if self.life.is_some() && (self.life == Some(0) || self.task.is_none()) {
             return Err(invalid("invalid life"));
+        }
+        if let Some(Recover { turn }) = &self.recover
+            && (copy
+                || self.create.is_none()
+                || !matches!(user, User::Turn { .. })
+                || !turn_id(turn))
+        {
+            return Err(invalid("invalid recover"));
         }
         if let Some(id) = &self.from_build
             && !build_id(id)
@@ -177,7 +211,7 @@ impl Ask {
 
 impl Trees {
     pub(crate) fn take(&self, request: &Value, copy: bool) -> Result<Value> {
-        let mut ask: Ask = parse(request)?;
+        let ask: Ask = parse(request)?;
         let user = User::read(&ask.user)?;
         let delivery = ask.validate(request, &user, copy)?;
         let mut key = if let Some(task) = &ask.task {
@@ -191,18 +225,38 @@ impl Trees {
             key.push_str(ask.purpose.as_ref().unwrap())
         }
         let p = Place::parse(self, &key)?;
+        let taken = self.take_place(&p, ask, request, (&user, delivery), copy);
+        self.past(&p, taken)
+    }
+
+    fn take_place(
+        &self,
+        p: &Place,
+        mut ask: Ask,
+        request: &Value,
+        (user, delivery): (&User, Option<Delivery>),
+        copy: bool,
+    ) -> Result<Value> {
+        let key = &p.key;
         let _held = self.inspect_lock(&p.root)?;
         if p.task.is_none() && real_dir(&p.retired())? {
             let _guard = self.lock_clone(&p.repo)?;
-            self.finish_place(&p)?;
+            self.finish_place(p)?;
         }
+        // Whose claim may stand there: the user's own, or that of the turn it recovers. That
+        // one stays until the new claim replaces it, so a recovery that fails can be retried.
+        let owed = ask.owed(user);
+        let holder = match &owed {
+            Some(owed) if p.owner()?.as_ref() == Some(owed) => owed,
+            _ => user,
+        };
         if p.task.is_some() {
-            self.admit(&p, ask.life, &user)?;
+            self.admit(p, ask.life, holder)?;
         } else {
             // Clears a stale journal of the main tree.
             p.removed()?;
         }
-        p.check_user(Some(&user))?;
+        p.check_user(Some(holder))?;
         let dir = &p.dir;
         let exists = real_dir(dir)?;
         if exists {
@@ -212,7 +266,10 @@ impl Trees {
         }
         let reused = exists && p.recorded()?;
         if exists && !reused {
-            self.recover_partial(&p)?;
+            self.recover_partial(p)?;
+        }
+        if reused {
+            self.ready_submodules(p)?;
         }
         let mut result = json!({"key":key,"dir":dir,"reused":reused});
         if let Some(task) = &p.task {
@@ -225,7 +282,7 @@ impl Trees {
                 && let Some(what) = ask.create.as_ref()
                 && (!reused || p.file(task)?.review)
             {
-                let branch = self.branch_for(&p, task, what, &request["create"])?;
+                let branch = self.branch_for(p, task, what, &request["create"])?;
                 let _guard = self.lock_clone(&task.repo)?;
                 let clone = self.ensure_clone(&task.repo)?;
                 let head = self.branch_start(&clone, what, &branch, &request["create"])?;
@@ -239,26 +296,77 @@ impl Trees {
                 // task.json. A build or run must qualify before any of that.
                 let non_turn = !matches!(user, User::Turn { .. });
                 if non_turn && reused {
-                    self.check_worker_input(&p, &p.file(task)?)?;
+                    self.check_worker_input(p, &p.file(task)?)?;
                 }
-                let made = self.worker(&p, task, &ask, request, delivery)?;
-                result["reused"] = made.reused.into();
-                if non_turn {
-                    self.check_worker_input(&p, &made.file)?;
+                let recovers = ask.recover.is_some() && reused && !p.file(task)?.review;
+                match self.worker(p, task, &ask, request, delivery) {
+                    Err(TreeError::RefreshBlocked { why, files, .. }) if recovers => {
+                        // Its submodules stay as they are too.
+                        let _guard = self.lock_clone(&p.repo)?;
+                        self.guard_place(p)?;
+                        result["refresh"] = json!({"blocked":why,"files":files});
+                        p.file(task)?
+                    }
+                    made => {
+                        let made = made?;
+                        // Only a turn can repair what it finds.
+                        self.fill_place(p, if non_turn { Fill::Copy } else { Fill::Worker })?;
+                        result["reused"] = made.reused.into();
+                        if non_turn {
+                            self.check_worker_input(p, &made.file)?;
+                        }
+                        if let Some(head) = made.pushed_pr_head {
+                            result["pushed_pr_head"] = head.into()
+                        }
+                        made.file
+                    }
                 }
-                if let Some(head) = made.pushed_pr_head {
-                    result["pushed_pr_head"] = head.into()
-                }
-                made.file
             } else {
-                self.checkout(&p, task, &ask, reused)?
+                let file = self.checkout(p, task, &ask, reused)?;
+                let gate = p.suffix == Some("gate");
+                self.fill_place(p, if gate { Fill::Gate } else { Fill::Copy })?;
+                file
             };
             result["file"] = json!(file);
         } else {
-            self.main_tree(&p, ask.at.as_deref(), reused)?;
+            self.main_tree(p, ask.at.as_deref(), reused)?;
+            self.fill_place(p, Fill::Copy)?;
         }
-        clean::write_fresh(dir, "user.json", &user)?;
+        clean::write_fresh(dir, "user.json", user)?;
         Ok(result)
+    }
+
+    /// After every checkout, before the user has the tree: a failure is tried again by the
+    /// next `make` or `copy`, which finds the tree recorded.
+    fn fill_place(&self, place: &Place, how: Fill) -> Result<()> {
+        let _guard = self.lock_clone(&place.repo)?;
+        self.guard_place(place)?;
+        self.fill_submodules(&place.dir.join("src"), how)
+    }
+
+    /// What each user's checkout needs, also one that is left as it is. Requires the clone
+    /// lock.
+    fn guard_place(&self, place: &Place) -> Result<()> {
+        self.verify_checkout(&place.dir, &place.repo)?;
+        let src = place.dir.join("src");
+        self.guard_stash(&self.layout.clone_dir(&place.repo)?, &src)
+    }
+
+    /// Before anything moves the checkout: its paths are still those of the stopped fill.
+    fn ready_submodules(&self, place: &Place) -> Result<()> {
+        let _guard = self.lock_clone(&place.repo)?;
+        if self.verify_checkout(&place.dir, &place.repo).is_err() {
+            // The checks that follow judge it.
+            return Ok(());
+        }
+        let src = place.dir.join("src");
+        self.drop_unfinished(&src)?;
+        if place.suffix != Some("gate")
+            && let Err(e) = self.note_submodules(&src)
+        {
+            tracing::warn!(key = %place.key, "reading the submodules: {e}");
+        }
+        Ok(())
     }
 
     fn check_worker_input(&self, place: &Place, file: &TaskFile) -> Result<()> {
@@ -285,19 +393,49 @@ impl Trees {
             let head = self.clean_head(&place.dir, &place.repo)?;
             let src = place.dir.join("src");
             let (_, tips) = self.pushed_heads(&src, &place.repo, "")?;
-            if !self.partial_pushed(&src, &head, &tips)? {
+            if !self.partial_pushed(&src, &place.repo, &head, &tips)? {
                 return Err(TreeError::BranchBlocked(
                     "unpushed HEAD in partial tree".into(),
                 ));
             }
+            self.keep_submodule_work(&src)?;
         }
         self.remove_dir(&place.dir)
     }
 
     /// A stop after a detached merge may leave no task.json to vouch for
-    /// its start. Require both advertised parents and reproduce the tree.
-    pub(crate) fn partial_pushed(&self, src: &Path, head: &str, tips: &[String]) -> Result<bool> {
-        Ok(self.is_pushed(src, head, tips)? || self.exact_merge(src, head, None, tips)?)
+    /// its start. Require both parents on the forge and reproduce the tree. A stop before
+    /// the merge leaves the base itself, which perhaps no branch holds.
+    pub(crate) fn partial_pushed(
+        &self,
+        src: &Path,
+        repo: &str,
+        head: &str,
+        tips: &[String],
+    ) -> Result<bool> {
+        Ok(self.is_pushed(src, head, tips)?
+            || self.exact_merge(src, repo, head, None, tips)?
+            || self.serves(src, repo, head)?)
+    }
+
+    /// Whether the forge of `repo` hands over `commit` by its id, on a branch or not.
+    fn serves(&self, src: &Path, repo: &str, commit: &str) -> Result<bool> {
+        let dir = src.parent().ok_or_else(|| invalid("missing checkout"))?;
+        self.served(dir, &self.remote.clone_url_for(repo), &[commit.to_owned()])
+    }
+
+    /// Bring a merge base that no branch holds into the clone, if the forge serves it. The
+    /// clone's own copy proves nothing.
+    fn take_served_base(&self, clone: &Path, dir: &Path, repo: &str, base: &str) -> Result<()> {
+        mkdir(&dir.join("tmp"))?;
+        if !self.serves(&dir.join("src"), repo, base)? {
+            return Err(TreeError::BranchBlocked(
+                "requested base is not on the forge".into(),
+            ));
+        }
+        let url = self.remote.clone_url_for(repo);
+        self.fetch_commits(clone, &url, &[base.to_owned()])
+            .map_err(|_| TreeError::BranchBlocked("could not fetch the requested base".into()))
     }
 
     /// With a task record, a merge must also join the commits it names, in
@@ -314,17 +452,23 @@ impl Trees {
         }
         match (&file.main, &file.head) {
             (Some(base), Some(topic)) if file.review && head == file.start && base != topic => {
-                self.exact_merge(src, head, Some((base, topic)), tips)
+                if head == base {
+                    // The base already had the topic, so there was nothing to merge.
+                    return self.serves(src, &file.repo, base);
+                }
+                self.exact_merge(src, &file.repo, head, Some((base, topic)), tips)
             }
             _ => Ok(false),
         }
     }
 
-    /// Whether `head` is the unchanged merge that `add_review` makes of two
-    /// pushed parents: those `named`, or else the ones `head` itself has.
+    /// Whether `head` is the unchanged merge that `add_review` makes of a pushed
+    /// topic and a base that is pushed or that the forge serves by its id: those
+    /// `named`, or else the parents that `head` itself has.
     fn exact_merge(
         &self,
         src: &Path,
+        repo: &str,
         head: &str,
         named: Option<(&str, &str)>,
         tips: &[String],
@@ -350,7 +494,6 @@ impl Trees {
             || check_head(base).is_err()
             || check_head(topic).is_err()
             || *subject != format!("Review merge of {} onto {}", &topic[..12], &base[..12])
-            || !self.is_pushed(src, base, tips)?
             || !self.is_pushed(src, topic, tips)?
         {
             return Ok(false);
@@ -365,7 +508,9 @@ impl Trees {
                 topic,
             ],
         )?;
-        Ok(merged.ok && merged.stdout.trim() == *tree)
+        Ok(merged.ok
+            && merged.stdout.trim() == *tree
+            && (self.is_pushed(src, base, tips)? || self.serves(src, repo, base)?))
     }
 
     fn branch_for(
@@ -429,9 +574,19 @@ impl Trees {
                 && matches!(what, Create::Implement { .. })
                 && f.branch.as_deref() != Some(&branch)
             {
-                return Err(TreeError::BranchBlocked(
-                    "requested branch differs from the working tree".into(),
-                ));
+                if ask.recover.is_some() {
+                    return Err(TreeError::refresh_blocked(format!(
+                        "requested branch {} is not the tree's own",
+                        refresh_label(&branch)
+                    )));
+                }
+                return Err(TreeError::BranchBlocked(format!(
+                    "requested branch differs from the working tree: where the checkout is \
+                         on it, `hgl-ai bridge override tree set-branch {} {} --reason TEXT` \
+                         records it",
+                    p.key,
+                    refresh_label(&branch)
+                )));
             }
         }
         let made = self.create_for_checked(
@@ -443,9 +598,25 @@ impl Trees {
         )?;
         if made.reused
             && matches!(what, Create::Implement { .. })
-            && let Refresh::Blocked { why, .. } = self.refresh_branch(&made.dir, &made.file)?
+            && let Refresh::Blocked {
+                why,
+                files,
+                omitted_files,
+            } = self.refresh_branch(&made.dir, &made.file)?
         {
-            return Err(TreeError::BranchBlocked(why));
+            // A turn that recovers gets the tree, and its reason names no override.
+            if ask.recover.is_none() && why.starts_with("HEAD is on branch") {
+                return Err(TreeError::BranchBlocked(format!(
+                    "{why}: `hgl-ai bridge override tree set-branch {} BRANCH --reason TEXT` \
+                     makes a pushed branch the tree's own",
+                    p.key
+                )));
+            }
+            return Err(TreeError::RefreshBlocked {
+                why,
+                files,
+                omitted_files,
+            });
         }
         Ok(made)
     }
@@ -481,11 +652,8 @@ impl Trees {
     pub(crate) fn clean_head(&self, dir: &Path, repo: &str) -> Result<String> {
         self.verify_checkout(dir, repo)?;
         let src = dir.join("src");
-        let head = self
-            .head_and_state(&src)
-            .map_err(TreeError::BranchBlocked)?;
-        self.checkout_is_clean(&src, &head)
-            .map_err(TreeError::BranchBlocked)?;
+        let head = self.head_and_state(&src)?;
+        self.checkout_is_clean(&src, &head)?;
         Ok(head)
     }
     pub(crate) fn safe_to_move(
@@ -557,16 +725,24 @@ impl Trees {
             let at = ask.at.as_ref().ok_or_else(|| invalid("missing head"))?;
             (at, at)
         };
+        let dir = &p.dir;
         let replay = ask.merge.is_some() && matches!(p.suffix, Some("test" | "debug"));
         let (main, tips) =
             self.pushed_heads(&clone, &task.repo, if replay { "main" } else { "" })?;
         self.prove_pushed(&clone, head, &tips, "requested head is not pushed")?;
         if replay {
             self.prove_pushed(&clone, base, &[main], "gate replay base is not on main")?;
-        } else if base != head {
-            self.prove_pushed(&clone, base, &tips, "requested base is not pushed")?;
+        } else if base != head
+            // Every tip is in the clone now, and so is what a branch holds.
+            && !(self.has_commit(&clone, base)? && self.is_pushed(&clone, base, &tips)?)
+        {
+            let taken = self.take_served_base(&clone, dir, &task.repo, base);
+            if !reused {
+                // Only the scratch of the question: a refusal leaves no tree.
+                let _ = self.remove_dir(dir);
+            }
+            taken?;
         }
-        let dir = &p.dir;
         let old = if reused {
             let f = p.file(task)?;
             if p.suffix.is_none() && f.branch.is_some() {
@@ -585,6 +761,7 @@ impl Trees {
                 self.git
                     .run(&dir.join("src"), ["reset", "--hard", "HEAD"])?;
                 self.git.run(&dir.join("src"), ["clean", "-ffdx"])?;
+                self.vacating(&dir.join("src"), &[base, head], Fill::Gate, || Ok(()))?;
             } else {
                 self.safe_to_move(dir, &f, &tips)?;
             }
@@ -594,7 +771,7 @@ impl Trees {
         };
         let seed = if p.suffix.is_some() && !reused {
             let primary = p.primary(self)?;
-            if let Some(owner) = user_at(&primary.dir)?
+            if let Some(owner) = primary.owner()?
                 && owner.build()
             {
                 return Err(owner.busy(&primary.key));
@@ -668,10 +845,8 @@ impl Trees {
         let src = p.dir.join("src");
         if reused {
             self.clean_head(&p.dir, &p.repo)?;
-            self.git.run(
-                &src,
-                ["checkout", "--no-overwrite-ignore", "--detach", start],
-            )?;
+            let args = ["checkout", "--no-overwrite-ignore", "--detach", start];
+            self.vacating(&src, &[start], Fill::Copy, || self.git.run(&src, args))?;
         } else {
             for sub in ["build", "tmp"] {
                 mkdir(&p.dir.join(sub))?

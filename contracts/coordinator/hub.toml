@@ -12,9 +12,22 @@ target = { kind = "subjects", subject = "note.>" }
 access = "w"
 # Also `report` (note.report.v3), its refusal of an ask for a helper (hgl-ai#4336).
 
+# Exception: it consumes no note, but looks up by its id a note that it sent, to see that it
+# is out and at which place, and an event of its own that may not be out yet. The hub tells
+# an identity that writes notes and reads none neither (kit/README.md, "Read rights";
+# hgl-ai#5184). The row gives it every note: the hub has no right for some of them.
+[[access]]
+target = { kind = "stream", stream = "NOTE" }
+access = "r"
+
 # Page 3, "Who may ask what". The operator has `override step TASK assign`.
 [[request]]
 name = "req.coordinator.again"
 senders = ["bridge"]
 roles = ["controller"]
 note = "one more turn for a worker, once for each escalation (hgl-ai#3654)"
+
+[[request]]
+name = "req.coordinator.review"
+senders = ["release"]
+note = "the review of a head that landed without one, for the issue that the release unit filed (hgl-ai#4637); the reply's value is review-answer.v1"

@@ -386,6 +386,10 @@ pub struct Message {
     /// A seat's: the model that said it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The owner's: the row of the deputy's menu that they asked for with it. Read and kept,
+    /// and not set yet: the contract gets the field first (hgl-ai#5034).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_model: Option<String>,
     /// Pasted text was left out of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_out: bool,
@@ -575,7 +579,8 @@ pub struct Thread {
     /// The repositories that the thread is about, sorted ([`Thread::find_projects`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub projects: BTreeSet<String>,
-    /// The owner's choice of a model for the thread, a row of the deputy's menu.
+    /// The owner's choice of a model for the thread, a row of the deputy's menu: the start's,
+    /// or that of the newest message whose choice stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The day whose words of the terminal this conversation holds.
@@ -635,6 +640,8 @@ const LINE_MAX: usize = 1024;
 /// What a record leaves out, to be kept whole beside it.
 #[derive(Debug, Default, PartialEq)]
 pub struct Left {
+    /// The number of the record's first message before any was dropped.
+    pub older: u64,
     /// Messages whose text or links the record shortens, whole.
     pub cut: Vec<Message>,
     /// Messages that the record no longer holds, as it held them, by their number.
@@ -671,6 +678,50 @@ pub fn shorten_with(s: &mut String, max: usize, marker: &str) -> bool {
     true
 }
 
+/// Whether `short` is `whole`, or what a record has of it.
+fn is_of(short: &str, whole: &str) -> bool {
+    let start = short.strip_suffix(SHORTENED);
+    let cut = |start: &str| whole.len() > short.len() && whole.starts_with(start);
+    short == whole || start.is_some_and(cut)
+}
+
+/// The text of the message of a decision that came in with an import starts so, then `<id>: `.
+pub(crate) const DECISION_LINE: &str = "Decision ";
+
+/// The id of that message.
+pub(crate) fn decision_message(id: &str) -> String {
+    derived("decision-message", id)
+}
+
+impl Decision {
+    /// Whether the message of this `id` is the one by which the decision came.
+    pub(crate) fn came_by(&self, id: &str) -> bool {
+        decision_id(id) == self.id || id == decision_message(&self.id)
+    }
+
+    /// Whether `m`, by whose id it came, has the words of such a message: of the decision, or of the
+    /// answer that it is. A correction changes only the line.
+    pub(crate) fn is_said_in(&self, m: &Message) -> bool {
+        let line = m.body.strip_prefix(DECISION_LINE);
+        let line = line.and_then(|rest| rest.strip_prefix(self.id.as_str()));
+        let answer = self.message == m.id && m.body.starts_with("Answer: ");
+        answer || line.is_some_and(|rest| rest.starts_with(": "))
+    }
+}
+
+/// The least bytes that a record can be set to keep of a text or of a message's links.
+const TEXT_MIN: usize = 1024;
+
+/// Whether `short` is `whole`, or what a record has of it: then the next link had no room.
+fn are_of(short: &[Link], whole: &[Link]) -> bool {
+    let more = whole.strip_prefix(short).and_then(|more| more.first());
+    let no_room = |next: &Link| {
+        let with: Vec<_> = short.iter().chain([next]).collect();
+        serde_json::to_vec(&with).map_or(true, |v| v.len() > TEXT_MIN)
+    };
+    short == whole || more.is_some_and(no_room)
+}
+
 /// The first of `links` that are at most `max` bytes, encoded; whether some went.
 fn fewer(links: &mut Vec<Link>, max: usize) -> bool {
     // The brackets, less the comma that the last one lacks.
@@ -695,12 +746,56 @@ pub fn clipped(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
     c.into()
 }
 
+impl Message {
+    /// Whether this is `whole` as a record has it: by the same one, and with no other words.
+    pub(crate) fn is_of(&self, whole: &Message) -> bool {
+        let by = |m: &Message| {
+            let (id, sender) = (m.id.clone(), m.sender.clone());
+            (id, sender, m.user.clone(), m.at.clone(), m.relayed)
+        };
+        let links = match self.may_link() {
+            true => are_of(&self.links, &whole.links),
+            false => self.links == whole.links,
+        };
+        by(self) == by(whole) && is_of(&self.body, &whole.body) && links
+    }
+
+    /// Whether it can have links: a seat's, or that of a decision which came in with an import. The
+    /// owner's and the operator's words have none.
+    pub(crate) fn may_link(&self) -> bool {
+        let decision = || {
+            let (id, _) = self.body.strip_prefix(DECISION_LINE)?.split_once(": ")?;
+            Some(self.id.as_deref()? == decision_message(id))
+        };
+        // What is said here has its user, or the terminal that it came by. An import gives neither.
+        let imported = self.user.is_none() && self.via.is_none();
+        ![OWNER, OPERATOR].contains(&self.sender.as_str())
+            || imported && decision().unwrap_or_default()
+    }
+}
+
+impl Answer {
+    /// Whether this is `whole` as a record has it: the same choice, and with no other words.
+    pub(crate) fn is_of(&self, whole: &Answer) -> bool {
+        let said = |a: &Answer| {
+            let by = (a.user.clone(), a.at.clone(), a.relayed);
+            (a.choice, a.option.clone(), by)
+        };
+        said(self) == said(whole)
+            && is_of(&self.text, &whole.text)
+            && is_of(&self.note, &whole.note)
+    }
+}
+
 impl Thread {
     /// Keep the record within `limits`: long texts shortened; the newest messages, the
     /// decisions and the changes written last, fewer if they are still too large, and
     /// always the last one of each. Returns what is left out.
     pub fn bound(&mut self, limits: &Limits) -> Left {
-        let mut left = Left::default();
+        let mut left = Left {
+            older: self.older,
+            ..Left::default()
+        };
         let mut cut = false;
         cut |= shorten(&mut self.context, limits.text);
         cut |= shorten(&mut self.question, limits.text);
@@ -782,6 +877,19 @@ impl Thread {
         }
     }
 
+    /// Close every open proposal, for the operator: also those on their way, with `why`. Whether
+    /// there was one.
+    pub fn end_proposals(&mut self, at: &str, why: &str) -> bool {
+        let open = self.proposals.iter().any(|p| !p.state.ended());
+        self.close_proposals(at);
+        for p in self.proposals.iter_mut().filter(|p| !p.state.ended()) {
+            p.state = ProposalState::Closed;
+            p.ended_at = Some(at.to_owned());
+            p.reason = Some(why.to_owned());
+        }
+        open
+    }
+
     pub fn proposal(&self, id: &str) -> Option<&Proposal> {
         self.proposals.iter().find(|p| p.id == id)
     }
@@ -804,9 +912,11 @@ impl Thread {
             || self.messages.iter().any(|m| m.sender == OWNER)
     }
 
-    /// Whether it is an open thread of v2, which takes the words for it ([`crate::import`]).
+    /// Whether its messages say that it is v2's ([`crate::import`]). A record can have
+    /// dropped the one that does: [`crate::store::is_v2s`] knows it then too.
     pub fn is_v2s(&self) -> bool {
-        self.has(&crate::import::mark_id(&self.id))
+        matches!(self.state, ThreadState::Open | ThreadState::Closed)
+            && self.has(&crate::import::mark_id(&self.id))
     }
 
     pub fn is_open(&self) -> bool {
@@ -969,14 +1079,11 @@ impl Thread {
     }
 }
 
-/// `repo#number` → `(repo, number)`.
+/// `repo#number` → `(repo, number)`, where the hub takes the repository in an envelope.
 pub fn parse_issue(s: &str) -> Option<(String, u64)> {
     let (r, n) = s.rsplit_once('#')?;
-    let ok = !r.is_empty()
-        && r.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     let n: u64 = n.parse().ok()?;
-    (ok && n > 0).then(|| (r.to_string(), n))
+    (is_repo(r) && n > 0).then(|| (r.to_string(), n))
 }
 
 /// A repository's name as the contracts have it.
@@ -991,7 +1098,7 @@ fn is_repo(s: &str) -> bool {
 /// another identifier.
 pub fn issue_ref(s: &str) -> Option<String> {
     let (repo, n) = parse_issue(s)?;
-    (is_repo(&repo) && n < 10u64.pow(19)).then(|| format!("{repo}#{n}"))
+    (n < 10u64.pow(19)).then(|| format!("{repo}#{n}"))
 }
 
 /// Characters of a decision's line at most, as `doc.owner.thread.v1` has it.
@@ -1083,6 +1190,8 @@ mod tests {
         assert_eq!(parse_issue("demo#980"), Some(("demo".into(), 980)));
         assert_eq!(parse_issue("spec/rule-7"), None);
         assert_eq!(parse_issue("a#0"), None);
+        assert_eq!(parse_issue(".demo#1"), None);
+        assert_eq!(parse_issue(&format!("{}#1", "r".repeat(101))), None);
         assert!("p2".parse::<Priority>().unwrap() < Priority::P3);
         assert_eq!(issue_ref("demo#980").as_deref(), Some("demo#980"));
         for bad in ["spec/rule-7", ".demo#1", "demo#18446744073709551615"] {

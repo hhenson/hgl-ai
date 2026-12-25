@@ -32,6 +32,10 @@ v3 URL and credential for identity `forge`. In `[forge]` set the webhook
 `review_bot`. Use a separate v3 hook, private signing key and private API
 token. By default no Ready can write to the forge.
 
+Only `serve`, or no words at all, starts the adaptor, and it takes no `--json`.
+`--host-file FILE` and `--json` can stand before `forge`, `issues` or `help`. Any other flag
+there, also the front's `--config`, is a usage error.
+
 ## Ways out
 
 ```
@@ -496,7 +500,7 @@ While something could not be done, the health check `landed` names the pull requ
 the reason and the landing's ID, and it is tried again. Other events do not wait.
 `hgl-ai forge override skip` for that ID ends it, once a try has failed and the hub has
 settled the delivery: what is open stays open, and the issue is read again. `unskip`
-closes it then and there.
+closes it then and there, with the task's issue also where only the binding names it.
 
 ```toml
 [forge.landed]
@@ -523,7 +527,7 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
   not there, the comment has no id, and a later correction does not find the comment.
 - Every text of somebody is in a code block that nothing in it can end. So a `@name`
   notifies nobody, and `closes #n` closes and refers to nothing. Known secrets and home
-  paths are masked first (`src/redact.rs`, as in the other units), then a long text is cut at
+  paths are masked first (the kit's `redact`), then a long text is cut at
   `quoted` characters, with a link to the whole.
 - The event is saved in `doc.forge.recorded.*` first, and one worker does the rest. A
   repeat finds the comment by its marker and the author. The issues are fixed right
@@ -583,12 +587,20 @@ issue is written.
 `doc.forge.write.*`. It stays bound: that document is never removed. The same again is the
 same write, under any request id. Anything else under the key is refused.
 
-**Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. They are
+**Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. For a
+key that looks like a secret, or that begins with `sha256:`, it is
+`<!-- hgl-ai-key-sha256:DIGEST -->`, so no two keys have one line (#4633). The old
+line `<!-- hgl-ai-key:sha256:... -->` still counts. Where it can be of two keys, a
+masked one and `sha256:` with that one's digest, the write is refused and not made again:
+look at what the answer names, and take a new key if it is another write. Only a comment
+that the forge named in its answer to the other key is passed over. Both are
 found again by that last line and the account, a new issue among those updated since its
 `first_attempt`. A change of a label or a dependency is found by the state of the issue
-and, if somebody changed it back since, by the account's own row in the timeline, which is
-read whole (`page=0`). So a repeat does not undo what came later. A dependency's answer
-always has the state of now.
+and, if somebody changed it back since, by the account's own row in the timeline. So a
+repeat does not undo what came later. Only the rows from ten minutes before the write on are
+read, in one answer (`page=0&since=`), so an old and long timeline holds no write back.
+Where that answer is too large, as long after a lost write, the time is read in parts
+(`before=`). A dependency's answer always has the state of now.
 
 If the forge gave no answer, or one that can follow a write (a 5xx), the adaptor looks
 again every `retry_s`. Only after `settle_s` without a trace does it make the write
@@ -608,7 +620,7 @@ While one waits for the forge, those behind it wait too, and no others: each new
 stands alone, and so do the renamings in one repository. The health check `write` names
 one that waits.
 
-**Text.** Titles, bodies and reasons are masked by the shared rule (`src/redact.rs`) before they
+**Text.** Titles, bodies and reasons are masked by the shared rule (the kit's `redact`) before they
 are sent. A key that looks like a secret stands in the marker as its digest.
 
 A comment that the account may not make (HTTP 401, 403, 404 or 423) is `done` with
@@ -648,7 +660,7 @@ same write. The command waits `limit_s` of its own host.
 The text of each review's receipt (`evt.roles.receipt`) stands in one comment on its pull
 request (#3767): the verdict, the head and main, the reviewer with its model, the evidence,
 the limitations, the rules of the findings and the disputes. Credentials and home paths are
-masked (`src/redact.rs`, as in the other units). What the reviewer wrote is in a code block,
+masked (the kit's `redact`). What the reviewer wrote is in a code block,
 so it mentions nobody and refers to no issue, and the risk evidence below does not look for
 closing issues there. After 60000 characters it is cut, and the comment says so.
 
@@ -1050,7 +1062,7 @@ own and answers from that. The words are compared as unit **owner** compares the
 phrase; case, accents and line breaks do not count. The newest change stands first.
 
 ```
-hgl-ai issues find WORDS... [--repo R] [--open] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
+hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
 hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
 hgl-ai issues show REPO#N [--after NEXT] [--json]
 ```
@@ -1068,7 +1080,11 @@ Version 2 of the request (hgl-ai#4550) has two more forms, and gives the labels:
 
 The command sets each line of others' text in and prints nothing of it that steers a terminal.
 It connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.
-The bridge must let the role send `req.forge.find` for that.
+The bridge must let the role send `req.forge.find` for that, and gives the version. Where that
+is 1, which does not filter by labels, `find` with `--label` or `--without` is an error as soon
+as the answer has a row. An answer with none stands: with the filter there is none either.
+Outside a turn an unknown key of `[forge]` in the host file, or a wrong `[forge.find]` or
+`[forge.write]`, is an error too.
 
 - **The copy** is one file for each item, private to the adaptor's user. The folded text is
   also held in memory; a hit's sentence is read from the file. Delete the directory, and it is
@@ -1077,10 +1093,12 @@ The bridge must let the role send `req.forge.find` for that.
   that was cut short goes on where it was. It runs at each start and every `every_s`.
 - **Between full reads** each signed webhook that names an item has it read again, before the
   full read goes on, also one that gives no event.
-  What no webhook told, also an edited or deleted comment, is found by the next full read.
+  So has each item that the adaptor wrote on, once the forge shows the write, and the one that
+  `hgl-ai forge override read` names: neither waits for a webhook.
+  What nothing told, also an edited or deleted comment, is found by the next full read.
 - **It gives way:** one request at a time, `pace_ms` apart, and only while no other request of
   the adaptor is under way.
-- **`as_of`** is now, or the time of the first webhook whose item is still to be read. After a
+- **`as_of`** is now, or the time when the first item that is still to be read was heard of. After a
   start it is the last full read, until the first one of this start has ended. It cannot know of
   a webhook that the forge never sent.
 - **A copy from before version 2** has no labels, so the first start with it fills the copy
@@ -1092,7 +1110,7 @@ The bridge must let the role send `req.forge.find` for that.
   search leaves it out and names it in `withheld`, or is refused where it asks for it or where
   nothing else is left. The forge is asked for this at a start, before any full read, and every
   `visibility_s`. A failed answer counts as not known, and a good one holds for three of these
-  at most. A webhook that says "private" counts at once.
+  at most; after that the health check warns. A webhook that says "private" counts at once.
 - **Bounds:** a hit has at most 1000 characters.
 - **Not searched:** the text of reviews and their inline comments.
 
@@ -1150,7 +1168,10 @@ on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.
 An open item that is read, at the start or later, also states the plain comments
 that it has already, oldest first and before its labels (#4079): each creation
-that is not published yet, and the last edit if that is not. An explicit `read`
+that is not published yet, and the last edit if that is not. An edit in the second of
+the creation shows in no time of the forge, so the text is compared with the last one
+published, by the digest in the creation's receipt (#4633). For a receipt from before
+that, which has no digest, EVT must still hold the creation. An explicit `read`
 repeats none. A reopening webhook does the same when the
 corresponding comment subscription is enabled. If it cannot read them, the
 item is read again. A comment that was deleted while the adaptor was down gets no

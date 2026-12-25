@@ -26,7 +26,7 @@ use crate::{
     github::figures::Public,
     list::List,
     redact::line,
-    sources::{Extra, Landing, Pin, Seen, wrong},
+    sources::{Extra, Landing, Pin, Seen, wrong_by},
 };
 
 const MAIN: &str = "refs/forge/main";
@@ -37,6 +37,18 @@ const PUBLIC: &str = "refs/github/main";
 const CHANGE: &str = "refs/release/change";
 /// Who makes a commit of the proof.
 const PROVER: &str = "hgl-ai release <release@example.invalid>";
+
+/// The server did not take a push, in its words for the ref.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git push failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// Where a repository is fetched from, with the value of its `Authorization` header.
 pub struct Remote {
@@ -334,7 +346,13 @@ impl Copy {
             let (commit, path) = text
                 .and_then(|text| text.split_once('\t'))
                 .filter(|(commit, _)| is_head(commit))
-                .ok_or_else(|| wrong("the cut has a submodule that cannot be read"))?;
+                .ok_or_else(|| {
+                    wrong_by(
+                        "submodule",
+                        None,
+                        "the cut has a submodule that cannot be read",
+                    )
+                })?;
             pins.push(Pin {
                 path: path.to_owned(),
                 commit: commit.to_owned(),
@@ -349,9 +367,13 @@ impl Copy {
         let get = [&get[..], &[r"^submodule\..*\.(path|url)$"]].concat();
         let out = self.raw(&get, None, None).await?;
         let text = std::str::from_utf8(&out.stdout).ok();
-        let text = text
-            .filter(|_| out.status.success())
-            .ok_or_else(|| wrong("the cut has submodules and no .gitmodules that can be read"))?;
+        let text = text.filter(|_| out.status.success()).ok_or_else(|| {
+            wrong_by(
+                "submodule",
+                None,
+                "the cut has submodules and no .gitmodules that can be read",
+            )
+        })?;
         let mut modules = std::collections::BTreeMap::<&str, [Option<&str>; 2]>::new();
         for (key, value) in text.split('\0').filter_map(|kv| kv.split_once('\n')) {
             let Some((name, field)) = key.rsplit_once('.') else {
@@ -501,8 +523,7 @@ impl Copy {
             let line = line.strip_prefix("!\t")?;
             line.split_once('\t').map(|(_, why)| why)
         });
-        let why = line(why.unwrap_or("no reason was given"));
-        Err(anyhow!("git push failed: {why}"))
+        Err(Refused(line(why.unwrap_or("no reason was given"))).into())
     }
 
     async fn checked(

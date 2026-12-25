@@ -83,7 +83,10 @@ async fn a_label_before_its_document_stops_no_other_task_and_starts_when_it_come
     assert_eq!(assigned(&p), [77]);
 
     // The watcher of a coordinator that has started again since.
-    let watcher = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watcher = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     written(&p, doc).await;
     p.hub.until(|_| !wakes(&p).is_empty()).await;
     watcher.abort();

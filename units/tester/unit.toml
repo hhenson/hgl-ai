@@ -8,8 +8,9 @@ provides = [
   "file.tester.tests.v1", "run-log.v1", "note.test.v1",
 ]
 consumes = [
+  "doc.rules.v2",
   "evt.builder.built.v1", "evt.builder.built.v2", "doc.builder.build.v2", "req.builder.artifact.v1",
   "evt.scheduler.tick.v1", "evt.coordinator.decision.v2",
-  "cmd.cap.run.v1", "cmd.tree.free.v1", "cmd.tree.list.v1",
+  "cmd.cap.run.v2",
 ]
 commands = ["test"]

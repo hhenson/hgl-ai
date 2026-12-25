@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{clock::Time, hub};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use crate::{
     attempt::{Answer, Attempt, Land, question},
@@ -35,6 +36,19 @@ pub struct Staged {
 /// The staged merge of pull request `number` on the second host (FORGE-15).
 pub(crate) fn landing_ref(number: u64) -> String {
     format!("refs/landing/{number}")
+}
+
+const AHEAD: &str = "refs/landing/ahead/";
+
+/// It moves with each deletion below [AHEAD], and first of all under each new lease. So an
+/// earlier holder deletes nothing any more. The receiver takes no other ref with the mark.
+const FENCE: &str = "refs/landing/ahead-fence";
+
+/// The staged merge of the asks under a gate, on the forge (hgl-ai#4864). It is no branch,
+/// as the forge writes on each issue that a commit pushed to a branch names. Its name has
+/// the commit, so it never moves.
+pub(crate) fn ahead_ref(base: &str) -> String {
+    format!("{AHEAD}{base}")
 }
 
 /// The merge commit's author and committer.
@@ -134,6 +148,22 @@ impl Remotes {
             .collect())
     }
 
+    /// The newest of these `main`s that `head` holds and `main` lacks: the
+    /// head merged a newer `main` than this one. Call it after [Self::fetch_ends].
+    pub(crate) async fn newer_main(
+        &self,
+        main: &str,
+        head: &str,
+        known: &BTreeSet<&str>,
+    ) -> Result<Option<String>> {
+        ensure!(full_head(main) && full_head(head), "not a full commit");
+        let range = format!("{main}..{head}");
+        let args = ["rev-list", "--topo-order", &range];
+        let own = self.ws.run_checked(&args, None, None).await?;
+        let newest = own.lines().find(|commit| known.contains(commit));
+        Ok(newest.map(str::to_owned))
+    }
+
     /// The first Git action on startup or takeover: no older push can land
     /// after it. Losing the CAS means the caller must stop and reacquire
     /// before attempting any recovery.
@@ -189,6 +219,12 @@ impl Remotes {
     }
 
     pub async fn stage(&self, pr: u64, main: &str, head: &str, now: Time) -> Result<Staged> {
+        self.fetch_ends(pr, main, head).await?;
+        self.stage_fetched(pr, main, head, now).await
+    }
+
+    /// Fetch `main` and the pull request's head, which have to be these.
+    pub(crate) async fn fetch_ends(&self, pr: u64, main: &str, head: &str) -> Result<()> {
         ensure!(
             pr > 0 && full_head(main) && full_head(head),
             "invalid target"
@@ -208,6 +244,17 @@ impl Remotes {
             at_main.as_deref() == Some(main) && at_head.as_deref() == Some(head),
             "head or main moved"
         );
+        Ok(())
+    }
+
+    /// Merge the ends that [Self::fetch_ends] fetched, on the second host.
+    pub(crate) async fn stage_fetched(
+        &self,
+        pr: u64,
+        main: &str,
+        head: &str,
+        now: Time,
+    ) -> Result<Staged> {
         if self.ws.is_ancestor(head, main).await? {
             return Err(gone("BLOCKED", "already on main"));
         }
@@ -253,6 +300,119 @@ impl Remotes {
             tree,
             merge,
         })
+    }
+
+    /// `main`, and then the merge of each of these heads in this order. The commits are in
+    /// the workspace alone. The same parents give the same commit, so a restart makes it
+    /// again. `Err`: the pull request that conflicts with those before it.
+    pub(crate) async fn stacked(
+        &self,
+        main: &str,
+        under: &[(u64, &str)],
+    ) -> Result<std::result::Result<Vec<String>, u64>> {
+        let mut bases = vec![main.to_owned()];
+        for (pr, below) in under {
+            let base = bases.last().expect("main");
+            let Some(tree) = self.ws.merge_tree(base, below).await? else {
+                return Ok(Err(*pr));
+            };
+            let message = format!("Staged merge of pull request {pr}\n");
+            let merge = self
+                .ws
+                .commit_tree(
+                    &tree,
+                    &[base, below],
+                    &message,
+                    &lander_identity(),
+                    Time::UNIX_EPOCH,
+                )
+                .await?;
+            bases.push(merge);
+        }
+        Ok(Ok(bases))
+    }
+
+    /// The last of [Self::stacked], and the tree of `head` on that. `Err`: the pull request
+    /// that something conflicts with.
+    pub(crate) async fn stack(
+        &self,
+        main: &str,
+        under: &[(u64, &str)],
+        head: &str,
+    ) -> Result<std::result::Result<(String, String), u64>> {
+        let bases = match self.stacked(main, under).await? {
+            Ok(bases) => bases,
+            Err(pr) => return Ok(Err(pr)),
+        };
+        let base = bases.last().expect("main");
+        if let Some(tree) = self.ws.merge_tree(base, head).await? {
+            return Ok(Ok((base.clone(), tree)));
+        }
+        for ((pr, _), base) in under.iter().zip(&bases[1..]) {
+            if self.ws.merge_tree(base, head).await?.is_none() {
+                return Ok(Err(*pr));
+            }
+        }
+        anyhow::bail!("the head conflicts with main")
+    }
+
+    /// Each staged merge that the forge keeps for a gate.
+    pub(crate) async fn kept_ahead(&self) -> Result<BTreeSet<String>> {
+        let refs = self
+            .ws
+            .remote_refs(&self.forge, &format!("{AHEAD}*"))
+            .await?;
+        let own = refs.into_iter().filter(|(name, at)| *name == ahead_ref(at));
+        Ok(own.map(|(_, commit)| commit).collect())
+    }
+
+    /// Have the forge keep this staged merge, which it does not have yet.
+    pub(crate) async fn keep_ahead(&self, base: &str) -> Result<()> {
+        self.ws
+            .push_ref(&self.forge, base, &ahead_ref(base), Some(""))
+            .await
+    }
+
+    async fn next_fence(&self) -> Result<String> {
+        self.empty_commit(&format!("lander fence {}", hub::new_id()), &[])
+            .await
+    }
+
+    /// Move the fence from wherever it is. It holds for a lease that is confirmed after this.
+    pub(crate) async fn fence_ahead(&self) -> Result<String> {
+        let last = self.ws.remote_ref(&self.forge, FENCE).await?;
+        let next = self.next_fence().await?;
+        let last = last.unwrap_or_default();
+        self.ws
+            .push_ref(&self.forge, &next, FENCE, Some(&last))
+            .await?;
+        Ok(next)
+    }
+
+    /// Delete this staged merge, only while the fence is still this one. Gives the next fence.
+    /// After an error it is not known where the fence is.
+    pub(crate) async fn drop_ahead(&self, base: &str, fence: &str) -> Result<String> {
+        let (next, name) = (self.next_fence().await?, ahead_ref(base));
+        let moves = [(next.as_str(), FENCE, fence), ("", name.as_str(), base)];
+        let pushed = self.ws.push_together(&self.forge, &moves, &[]).await?;
+        ensure!(
+            pushed.taken,
+            "{name} is not deleted: {}",
+            pushed.output.trim()
+        );
+        Ok(next)
+    }
+
+    /// Bring a kept staged merge into the workspace, which is empty after a restart. One
+    /// that is gone from the forge cannot be compared, so its gate does not count. The same
+    /// goes for a saved row that names no commit: it holds up nothing.
+    pub(crate) async fn fetch_ahead(&self, base: &str) -> Result<()> {
+        if full_head(base) && !self.ws.commit_exists(base).await? {
+            self.ws
+                .fetch_ref_history(&self.forge, &ahead_ref(base), "refs/hgl/ahead")
+                .await?;
+        }
+        Ok(())
     }
 
     /// Delete the staged ref of a change that landed, unless it holds another

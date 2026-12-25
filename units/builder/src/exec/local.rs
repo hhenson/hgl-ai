@@ -40,6 +40,10 @@ pub struct Local {
     /// Starts every child that can change the executor (BUILD-19).
     launcher: Launcher,
     waits: crate::waits::Live,
+    /// The builder's host, as an operator names it.
+    host: Option<String>,
+    /// Apple's compiler, once it is found.
+    apple: std::sync::Mutex<Option<crate::cache::apple::Tools>>,
     /// A recorded lane's generation of replaceable roots: `jobs.<n>` and `clone.<n>`.
     /// `None`: `jobs/` and `clones/`, as a foreground build and `build shell` use them.
     generation: Option<AtomicU64>,
@@ -87,12 +91,33 @@ impl Local {
             toolchain_host: None,
             probe_observer: None,
             waits: Default::default(),
+            host: None,
+            apple: Default::default(),
         }
+    }
+
+    /// Apple's compiler for a step here, on a Mac. A later look only sees that it is still
+    /// there, so another choice of `xcode-select` counts from the next start.
+    fn apple(&self) -> Result<Option<crate::cache::apple::Tools>, String> {
+        if !cfg!(target_os = "macos") {
+            return Ok(None);
+        }
+        let mut known = self.apple.lock().unwrap_or_else(|e| e.into_inner());
+        if known.as_ref().is_none_or(|tools| !tools.is_there()) {
+            *known = Some(crate::cache::apple::find()?);
+        }
+        Ok(known.clone())
     }
 
     /// The waits that a recorded lane follows.
     pub(crate) fn with_waits(mut self, waits: crate::waits::Live) -> Self {
         self.waits = waits;
+        self
+    }
+
+    /// The host that the errors of a recorded lane name.
+    pub fn on_host(mut self, host: &str) -> Self {
+        self.host = Some(host.to_owned());
         self
     }
 
@@ -134,10 +159,19 @@ impl Local {
     pub fn recorded_with(mut self, method: Method) -> std::io::Result<Self> {
         let n = read_generation(&self.root)?;
         let waits = self.waits.clone();
-        self.launcher = Launcher::recorded(self.root.join("records"), method).with_waits(waits);
+        self.launcher = Launcher::recorded(self.root.join("records"), method)
+            .with_waits(waits)
+            .on_host(self.host.clone());
         self.generation = Some(AtomicU64::new(n));
         self.hold_generation(n)?;
         Ok(self)
+    }
+
+    /// `build shell`'s lane, beside the builder service of this root: it records nothing,
+    /// and heeds the service's records.
+    pub fn beside_service(mut self) -> Self {
+        self.launcher = Launcher::observing(self.root.join("records")).on_host(self.host.clone());
+        self
     }
 
     /// `[builder] rust_default`: the toolchain provisioned as the default of each
@@ -587,6 +621,11 @@ impl Local {
         if judge.is_dir() {
             readable.push(judge.canonicalize()?);
         }
+        readable.extend(
+            self.apple()
+                .map_err(std::io::Error::other)?
+                .map(|tools| tools.root),
+        );
         let mut roots = vec![PathBuf::from(&ws.build)];
         if let Some(path) = &step.scratch {
             let scratch = Path::new(path);
@@ -647,7 +686,11 @@ impl Local {
             .start("step", &paths(&roots), &paths(&readable))?;
         launch.registration = step.slice.clone();
         let cmd = cmd(&mut launch)?;
-        Ok(launch.run(&cmd, spec, log, cancel))
+        Ok(if self.platform == Platform::Macos {
+            launch.run_whole(&cmd, spec, log, cancel)
+        } else {
+            launch.run(&cmd, spec, log, cancel)
+        })
     }
 
     fn profiled_step(
@@ -677,11 +720,12 @@ impl Local {
         if !cwd.starts_with(&src) || !src.starts_with(work.canonicalize()?) {
             return Err(std::io::Error::other("step cwd outside checkout"));
         }
+        let apple = self.apple().map_err(std::io::Error::other)?;
         // Recipe variables reach only env inside the sandbox, never the launcher
         // or dynamic loader. Drop the daemon's credentials before starting sh.
         let command = |launch: &mut super::launch::Launch| {
             let mut cmd = Command::new("/usr/bin/env");
-            step_environment(&mut cmd, step, &paths, launch.nonce())?;
+            step_environment(&mut cmd, step, &paths, launch.nonce(), apple.as_ref())?;
             cmd.current_dir(cwd);
             Ok(cmd)
         };
@@ -809,7 +853,7 @@ impl Local {
         };
         let path = std::env::var_os("PATH").unwrap_or_default();
         let ensure = super::toolchain::Ensure {
-            src: &src,
+            src: super::toolchain::pin_dir(&src, &checkout),
             cargo: tools.cargo.as_deref(),
             home: &home,
             rustup_home: rustup_home.as_deref(),
@@ -1023,15 +1067,16 @@ impl FetchChild<'_> {
         let rust = self
             .cargo
             .filter(|cargo| crate::cache::fetch_env::rustup_proxy(cargo, path).is_none())
-            .and_then(|cargo| super::toolchain::distribution(cargo, self.home));
+            .map(|cargo| super::toolchain::distribution(cargo, self.home))
+            .unwrap_or_default();
         let more = [
             self.layout.npm_globalconfig.parent().map(Path::to_owned),
             self.rustup_home.map(Path::to_owned),
             Some(self.home.join(".cargo/bin")),
-            rust,
         ];
+        let more = more.into_iter().flatten().chain(rust);
         std::iter::once(self.checkout.to_owned())
-            .chain(more.into_iter().flatten().filter(|p| p.is_dir()))
+            .chain(more.filter(|p| p.is_dir()))
             .collect()
     }
 }
@@ -1093,6 +1138,7 @@ fn step_environment(
     step: &StepSpec,
     paths: &[(std::ffi::OsString, std::ffi::OsString)],
     nonce: Option<&str>,
+    apple: Option<&crate::cache::apple::Tools>,
 ) -> std::io::Result<()> {
     cmd.arg("-i");
     // The recorded command's nonce reaches the step's processes (BUILD-19).
@@ -1100,11 +1146,21 @@ fn step_environment(
         cmd.arg(format!("{}={nonce}", crate::container::NONCE_ENV));
     }
     for name in ["PATH", "LANG", "LC_ALL", "DEVELOPER_DIR"] {
-        if let Some(val) = std::env::var_os(name) {
+        if let Some(mut val) = std::env::var_os(name) {
+            if name == "PATH"
+                && let Some(tools) = apple
+            {
+                val = tools.path(&val).map_err(std::io::Error::other)?;
+            }
             let mut pair = std::ffi::OsString::from(format!("{name}="));
             pair.push(val);
             cmd.arg(pair);
         }
+    }
+    if let Some(tools) = apple {
+        let mut pair = std::ffi::OsString::from("SDKROOT=");
+        pair.push(&tools.sdk);
+        cmd.arg(pair);
     }
     // The account's file is in its home, which a step cannot read, and Git stops at
     // one it cannot read. It can also hold credentials. A recipe can name its own.
@@ -1138,6 +1194,7 @@ fn inherited_step(
     tmp: &Path,
     nonce: Option<&str>,
     rustup_home: Option<&Path>,
+    apple: Option<&crate::cache::apple::Tools>,
 ) -> std::io::Result<Command> {
     let mut paths = ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
         .into_iter()
@@ -1150,7 +1207,7 @@ fn inherited_step(
     }
     paths.push(("TMPDIR".into(), tmp.as_os_str().to_owned()));
     let mut cmd = Command::new("/usr/bin/env");
-    step_environment(&mut cmd, step, &paths, nonce)?;
+    step_environment(&mut cmd, step, &paths, nonce, apple)?;
     cmd.current_dir(cwd);
     Ok(cmd)
 }
@@ -1568,8 +1625,9 @@ impl Executor for Local {
         opts: &crate::driver::Options,
         compiler: Option<&str>,
         cancel: &Cancel,
+        waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
-        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel)
+        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting)
     }
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
@@ -1588,6 +1646,16 @@ impl Executor for Local {
         let fail =
             |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
         self.capture_git(&cmd).map(Out::from).map_err(fail)
+    }
+
+    fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
+        let dir = Path::new(cwd);
+        let limit = self.waits.get().fetch_main;
+        self.launcher
+            .start("fetch", &[dir], &[])
+            .and_then(|l| l.capture_within(&self.git_command(dir, args), limit, cancel))
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
@@ -1706,6 +1774,7 @@ cargo fetch --offline --locked --target "$host""#;
             mem_bytes: 1 << 30,
             time: Duration::from_secs(120),
             address_limit: false,
+            pooled: false,
             macos_debug: false,
         };
         let cap = CapSpec::new(step.mem_bytes)
@@ -1729,6 +1798,9 @@ cargo fetch --offline --locked --target "$host""#;
         cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
         if self.platform == Platform::Macos {
+            // Before the first step, which without it ends in the linker's own words.
+            self.apple()
+                .map_err(|why| format!("{why}. Repair: {}", crate::cache::apple::REPAIR))?;
             match self.mac_mode(ws) {
                 Ok(MacStepMode::MultiUser) => {
                     return self.profiled_fetch(ws, dir, cargo, sources, log_dir, cancel);
@@ -1787,7 +1859,8 @@ cargo fetch --offline --locked --target "$host""#;
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
-            .with_address_limit(step.address_limit);
+            .with_address_limit(step.address_limit)
+            .with_pooled(step.pooled);
         // A lane that owns its rustup home names it to every step (BUILD-19).
         let rustup = self.toolchain_dir();
         let direct = |launch: &mut super::launch::Launch| {
@@ -1798,6 +1871,7 @@ cargo fetch --offline --locked --target "$host""#;
                     Path::new(step.scratch.as_deref().unwrap_or(&ws.tmp)),
                     launch.nonce(),
                     rustup.as_deref(),
+                    None,
                 );
             }
             let mut cmd = direct_step(ws, step);
@@ -1826,6 +1900,7 @@ cargo fetch --offline --locked --target "$host""#;
                 match mode {
                     MacStepMode::MultiUser => self.profiled_step(ws, step, log, cancel, spec),
                     MacStepMode::Inherited => {
+                        let apple = self.apple().map_err(std::io::Error::other)?;
                         let inherited = |launch: &mut super::launch::Launch| {
                             inherited_step(
                                 step,
@@ -1833,6 +1908,7 @@ cargo fetch --offline --locked --target "$host""#;
                                 Path::new(step.scratch.as_deref().unwrap_or(&ws.tmp)),
                                 launch.nonce(),
                                 rustup.as_deref(),
+                                apple.as_ref(),
                             )
                         };
                         self.run_step_cmd(ws, step, inherited, spec, log, cancel)
@@ -1922,13 +1998,16 @@ cargo fetch --offline --locked --target "$host""#;
                         continue;
                     }
                 };
+                // A command can set the mtime back, but not the ctime.
                 let version = format!(
-                    "{}:{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}:{}:{}",
                     meta.dev(),
                     meta.ino(),
                     meta.len(),
                     meta.mtime(),
-                    meta.mtime_nsec()
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec()
                 );
                 if !target.seen.insert((dir.join(&n), version)) {
                     continue;
@@ -1954,8 +2033,7 @@ cargo fetch --offline --locked --target "$host""#;
                     match copied {
                         Ok(Some(bytes)) => {
                             target.again.copied();
-                            target.spent.files += 1;
-                            target.spent.bytes += bytes;
+                            target.spent.add(bytes);
                             out.files.push(to);
                         }
                         Ok(None) => out.leave(&n, "grew over the limit while it was copied"),
@@ -1984,6 +2062,22 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn unsettled(&self) -> bool {
         self.launcher.unsettled()
+    }
+
+    fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.launcher.kept_changes()
+    }
+
+    fn keeps(&self, nonce: &str) -> Result<bool, HostError> {
+        self.launcher
+            .keeps(nonce)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn set_aside(&self, nonce: &str) -> Result<(), HostError> {
+        self.launcher
+            .set_aside(nonce)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
@@ -2684,19 +2778,29 @@ mod tests {
         let archives = root.join("sources.1/archives");
         // The first start has no archive directory yet.
         assert!(!local.take_over(&Cancel::default()).unwrap().replaced);
-        std::fs::create_dir_all(archives.join(".partial-dir")).unwrap();
         let sum = "0".repeat(64);
         let partial = format!(".partial-{sum}-1-0");
+        // The publisher's name, but no regular file.
+        std::fs::create_dir_all(archives.join(format!(".partial-{sum}-1-1"))).unwrap();
         let outside = fixture.path().join("outside");
         for file in [
             &archives.join(&partial),
             &archives.join(&sum),
             &archives.join("notes"),
+            // Names that the publisher cannot make.
+            &archives.join(".partial-notes"),
+            &archives.join(format!(".partial-{sum}-1")),
+            &archives.join(format!(".partial-{sum}-1-x")),
+            &archives.join(format!(".partial-{sum}-01-0")),
+            &archives.join(format!(".partial-{sum}-1-00")),
+            &archives.join(format!(".partial-{sum}-{}-0", 1_u64 << 32)),
+            &archives.join(format!(".partial-{sum}-1-0-0")),
+            &archives.join(".partial-0-1-0"),
             &outside,
         ] {
             std::fs::write(file, b"archive").unwrap();
         }
-        std::os::unix::fs::symlink(&outside, archives.join(".partial-link")).unwrap();
+        std::os::unix::fs::symlink(&outside, archives.join(format!(".partial-{sum}-1-2"))).unwrap();
         let names = || {
             let entries = std::fs::read_dir(&archives).unwrap();
             entries
@@ -2955,12 +3059,13 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
             cargo: None,
         };
         // The recorded command's nonce reaches the step through `env -i` (BUILD-19).
         let nonce = "0123456789abcdef0123456789abcdef";
-        let mut cmd = inherited_step(&step, &cwd, &tmp, Some(nonce), None).unwrap();
+        let mut cmd = inherited_step(&step, &cwd, &tmp, Some(nonce), None, None).unwrap();
         cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
             .env("CODEX_HOME", "fixture");
         assert!(cmd.status().unwrap().success());
@@ -3013,6 +3118,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
             limit_slice: false,
             track_profile: false,
@@ -3090,6 +3196,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
         };
         for mode in [
@@ -3101,11 +3208,13 @@ touch "$TMPDIR/proof""#
                 MacStepMode::MultiUser => {
                     let mut cmd = Command::new("/usr/bin/env");
                     let launcher_paths = [("CARGO_HOME".into(), "builder-cargo-home".into())];
-                    step_environment(&mut cmd, &step, &launcher_paths, None).unwrap();
+                    step_environment(&mut cmd, &step, &launcher_paths, None, None).unwrap();
                     cmd.current_dir(&root);
                     cmd
                 }
-                MacStepMode::Inherited => inherited_step(&step, &root, &root, None, None).unwrap(),
+                MacStepMode::Inherited => {
+                    inherited_step(&step, &root, &root, None, None, None).unwrap()
+                }
                 MacStepMode::ConsoleUser => direct_step(&ws, &step),
             };
             for (name, expected) in [
@@ -3132,6 +3241,48 @@ touch "$TMPDIR/proof""#
         }
     }
 
+    /// hgl-ai#4609: a step finds Apple's real compiler before `/usr/bin/cc`, and a recipe
+    /// can still name another SDK.
+    #[test]
+    fn a_step_has_the_real_compiler_and_its_sdk() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(root.join("SDKs/MacOSX.sdk")).unwrap();
+        for name in ["cc", "clang"] {
+            let program = root.join("usr/bin").join(name);
+            std::fs::write(&program, "").unwrap();
+            let run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(program, run).unwrap();
+        }
+        let tools = crate::cache::apple::at(&root).unwrap();
+        let step = StepSpec {
+            cxx_seed: None,
+            limit_slice: false,
+            track_profile: false,
+            slice: Default::default(),
+            scratch: None,
+            cargo: None,
+            name: "compile".into(),
+            cwd: ".".into(),
+            env: vec![("SDKROOT".into(), "recipe".into())],
+            script: "true".into(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+            pooled: false,
+            macos_debug: false,
+        };
+        let mut cmd = Command::new("/usr/bin/env");
+        step_environment(&mut cmd, &step, &[], None, Some(&tools)).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let sdks: Vec<_> = args.iter().filter(|a| a.starts_with("SDKROOT=")).collect();
+        let own = format!("SDKROOT={}", tools.sdk.display());
+        assert_eq!(sdks, [&own.as_str(), &"SDKROOT=recipe"]);
+        let path = tools.path(&std::env::var_os("PATH").unwrap()).unwrap();
+        assert!(args.contains(&format!("PATH={}", path.display()).as_str()));
+    }
+
     /// hgl-ai#4609: a unit's packages can be anywhere in its checkout.
     #[test]
     fn a_fetch_reads_the_whole_checkout_and_nothing_beside_it() {
@@ -3150,6 +3301,41 @@ touch "$TMPDIR/proof""#
         };
         let reads = child.readable("".as_ref());
         assert_eq!(reads, [checkout.clone(), root.join("fetch/control")]);
+    }
+
+    /// Rust's own installer can have the account's `.local` or `.cargo` as its prefix.
+    #[test]
+    fn a_fetch_reads_no_other_file_in_the_prefix_of_a_plain_rust() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (home, checkout) = (root.join("home"), root.join("tree/src"));
+        std::fs::create_dir_all(&checkout).unwrap();
+        let layout = crate::cache::fetch_layout_at(&root.join("fetch")).unwrap();
+        for (prefix, private) in [(".local", "share/keys"), (".cargo", "credentials.toml")] {
+            let prefix = home.join(prefix);
+            for dir in ["bin", "lib/rustlib", "share"] {
+                std::fs::create_dir_all(prefix.join(dir)).unwrap();
+            }
+            let cargo = prefix.join("bin/cargo");
+            for file in [&cargo, &prefix.join(private)] {
+                std::fs::write(file, "").unwrap();
+            }
+            let child = FetchChild {
+                home: &home,
+                checkout: &checkout,
+                layout: &layout,
+                run: &layout.runs.join("one"),
+                rustup_home: None,
+                cargo: Some(&cargo),
+            };
+            let reads = child.readable("".as_ref());
+            let read = |path: &Path| reads.iter().any(|dir| path.starts_with(dir));
+            assert!(
+                read(&cargo) && read(&prefix.join("lib/rustlib")),
+                "{reads:?}"
+            );
+            assert!(!read(&prefix.join(private)), "{reads:?}");
+        }
     }
 
     #[test]

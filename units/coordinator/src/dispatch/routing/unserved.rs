@@ -154,12 +154,14 @@ pub(in crate::dispatch) struct RefusedReady {
 enum Handed {
     /// Nothing is left to do. True if the implementor has the note.
     Over(bool),
+    /// It would go out, but by an old reading of what holds the task.
+    Unsure,
     /// The live service has no note for the controller yet, the settings only
     /// follow the repository, or a question to the owner is open.
     Waits,
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Judge a refusal and keep what follows from it. Gives why the event
     /// itself is refused.
     pub(in crate::dispatch) async fn unserved(
@@ -231,13 +233,17 @@ impl Dispatch {
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
+        trigger: u64,
     ) -> Result<()> {
         let mut at = 0;
         while let Some(back) = j.row.unserved.get(at).cloned() {
             let newest = j.row.review.newest_ready();
             let current = !j.row.work.ended && newest.is_none_or(|(at, _)| at <= back.ready);
             let held = self.landing.followed(&j.row.task.repo) || j.row.held;
-            match self.hand(hub, &j.row.task, &back, current, held).await? {
+            match self.hand(hub, j, &back, current, held).await? {
+                Handed::Unsure => {
+                    self.held_now(hub, j, rev, trigger).await?;
+                }
                 Handed::Waits => {
                     at += 1;
                     continue;
@@ -261,11 +267,12 @@ impl Dispatch {
     async fn hand(
         &self,
         hub: &dyn Hub,
-        task: &Task,
+        j: &Journal,
         back: &HandBack,
         current: bool,
         held: bool,
     ) -> Result<Handed> {
+        let task = &j.row.task;
         if let Some(to) = back.worker() {
             let note = Draft::new("note.sendback", json!({"text":back.text}));
             let note = back.addressed(task, note);
@@ -273,6 +280,7 @@ impl Dispatch {
                 Some(seq) => seq,
                 None if !current => return Ok(Handed::Over(false)),
                 None if held => return Ok(Handed::Waits),
+                None if !j.held_fresh() => return Ok(Handed::Unsure),
                 None => self.notes.send(hub, to, note).await?,
             };
             let note = hub

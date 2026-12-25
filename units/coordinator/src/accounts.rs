@@ -2,7 +2,7 @@
 //! work now, and if not why and until when (#3904). A watcher writes it beside
 //! the decisions, never in the path of one. It looks when something changes
 //! that a decision reads, and when time alone changes what one would say.
-use crate::{Dispatch, Live, Pool, again, allowance, dispatch, redact};
+use crate::{Live, Pool, Tuning, again, allowance, dispatch, redact};
 use anyhow::{Error, Result, anyhow};
 use futures::{
     FutureExt, StreamExt,
@@ -74,7 +74,7 @@ async fn follow(hub: &dyn Hub, tuning: &Live, log: &mut Log) -> Result<Infallibl
             change?;
         }
         let ready = clock.now() + every(tuning);
-        let next = match Box::pin(look(hub)).await {
+        let next = match Box::pin(look(hub, tuning.get())).await {
             Ok(next) => {
                 log.0 = None;
                 next
@@ -100,12 +100,13 @@ async fn follow(hub: &dyn Hub, tuning: &Live, log: &mut Log) -> Result<Infallibl
 
 /// Write the document if it says something else now. Gives the time at which
 /// it can change with no event.
-async fn look(hub: &dyn Hub) -> Result<Option<Time>> {
+async fn look(hub: &dyn Hub, tuning: Tuning) -> Result<Option<Time>> {
     let rules = dispatch::rules(hub).await?;
-    let mut snapshot = dispatch::places(hub).await?;
+    let mut snapshot = dispatch::places(hub, tuning).await?;
     // For any task, so also the hosts that one of the listed tasks waits for.
     snapshot.silent = again::silent_hosts(hub, None).await?;
-    let usage = Dispatch::usage(hub).await?;
+    let reading = dispatch::Reading::new(&Default::default(), tuning);
+    let usage = reading.usage(hub).await?;
     let signed_out = allowance::signed_out(hub).await?;
     let pool = Pool {
         rules: &rules,

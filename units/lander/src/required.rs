@@ -3,11 +3,11 @@
 //! rows and the installed `checks`, again at each check of an attempt. No ask,
 //! label or result adds a target or takes one away.
 use crate::{
-    git::GitWorkspace,
+    git::{GitWorkspace, small_enough},
     journal::{GateUnit, platforms},
     landing::Staged,
     plan::{self, KIT, RELEASE, REPOSITORY},
-    standing::{blocked, fails, on},
+    standing::{Unmet, blocked, fails, on},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -142,22 +142,27 @@ fn defaults(file: &Value, repo: &str) -> BTreeSet<String> {
 }
 
 /// The file at this path of a commit, as it is. `None`: there is no such file.
-/// An error is git's alone, never one of what is in the tree.
+/// An [Unmet] says that it is too large to be read. Any other error is git's alone, never
+/// one of what is in the tree.
 async fn blob(ws: &GitWorkspace, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
-    let args = ["ls-tree", "-z", "--full-tree", commit, "--", path];
+    let args = ["ls-tree", "-l", "-z", "--full-tree", commit, "--", path];
     let entry = ws.run_checked(&args, None, None).await?;
-    let mut fields = entry.split(['\t', ' ']);
-    let (kind, object) = (fields.nth(1), fields.next());
+    // The size is set in with blanks.
+    let mut fields = entry.split(['\t', ' ']).filter(|field| !field.is_empty());
+    let (kind, object, size) = (fields.nth(1), fields.next(), fields.next());
     let Some(object) = object.filter(|_| kind == Some("blob")) else {
         return Ok(None);
     };
+    let size = size.and_then(|size| size.parse().ok());
+    small_enough(path, size.context("git ls-tree gave no size")?)?;
     let args = ["cat-file", "blob", object];
     let out = ws.run_raw(&args, None, None).await?;
     ensure!(out.status.success(), "git cat-file failed");
     Ok(Some(out.stdout))
 }
 
-/// The `unit.toml` of each of these units, as it is. An error is git's alone,
+/// The `unit.toml` of each of these units, as it is. One that is too large to be read counts
+/// as none. An error is git's alone,
 /// never one of what another lander let in.
 async fn manifests(
     ws: &GitWorkspace,
@@ -166,7 +171,14 @@ async fn manifests(
 ) -> Result<Vec<Option<Vec<u8>>>> {
     let mut found = Vec::new();
     for unit in units {
-        found.push(blob(ws, commit, &format!("units/{unit}/unit.toml")).await?);
+        let text = match blob(ws, commit, &format!("units/{unit}/unit.toml")).await {
+            Err(e) if e.is::<Unmet>() => {
+                tracing::warn!(why = %e, "a unit of a merge is not recorded");
+                None
+            }
+            text => text?,
+        };
+        found.push(text);
     }
     Ok(found)
 }
@@ -209,7 +221,7 @@ fn packs_nothing(list: Option<&[u8]>) -> Result<()> {
     Ok(())
 }
 
-/// The units that a merge by another lander touched and left in the tree, each
+/// Of the units that a merge by another lander touched, those left in the tree, each
 /// with the platforms of its gate: those of the owner's row. A followed
 /// repository needs no rows. Then they are those of the manifest, and of them only
 /// the ones that the repository's own `verdicts` name, where it has any.
@@ -218,9 +230,9 @@ pub(crate) async fn touched(
     file: &Value,
     repo: &str,
     merge: &str,
-    paths: &BTreeSet<String>,
+    units: BTreeSet<String>,
 ) -> Result<Vec<GateUnit>> {
-    let units: Vec<String> = plan::units(paths).into_iter().collect();
+    let units: Vec<String> = units.into_iter().collect();
     let texts = manifests(ws, merge, &units).await?;
     let (rows, defaults) = (plan::rows(file, repo), defaults(file, repo));
     let mut found = Vec::new();
@@ -450,7 +462,6 @@ impl Source<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::standing::Unmet;
 
     fn ends_ask(e: &anyhow::Error) -> bool {
         e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end)

@@ -2,6 +2,8 @@
 use super::*;
 use crate::integration::sdk::{TAG, Upstream, keys};
 
+const FOURTH: &str = "20261218-163500-4c2a23";
+
 /// The recipe of main, with `pins` for its compiler.
 fn raise(origin: &Path, pins: &str) -> String {
     let recipe = format!(
@@ -80,4 +82,17 @@ async fn a_proof_installs_a_missing_sdk_by_the_activated_recipe_alone() {
     assert_eq!(row["status"], "pass", "{row}");
     assert_eq!(step(&row), "first\n");
     assert!(sdk.join("hgraph-sdk-2.3.4").is_dir());
+
+    // The change itself raises the compiler (hgl-ai#4140): its tag, and no installer of its.
+    git(&origin, &["switch", "-qC", "topic"]);
+    let head = raise(&origin, &upstream.release("3.4.5", "third"));
+    git(&origin, &["switch", "-q", "main"]);
+    git(&origin, &["merge", "-q", "--no-ff", "-m", "gate", "topic"]);
+    let raised = git(&origin, &["rev-parse", "HEAD"]);
+    site.give(&origin, STD, &key, &raised);
+    let gate = super::gate(STD, FOURTH, &head, &merged);
+    let row = site.build(json!({"request":gate.to_json()})).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    assert_eq!(step(&row), "first\n");
+    assert!(sdk.join("hgraph-sdk-3.4.5").is_dir());
 }

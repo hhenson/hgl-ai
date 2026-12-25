@@ -18,7 +18,7 @@ use hgl_ai_release::{
     List,
     figures::Live,
     github::{Client, Put, Step, http::Reply, proof::prove},
-    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Wrong},
+    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Unanswered, Wrong},
     sync::Syncer,
 };
 use serde_json::{Value, json};
@@ -222,7 +222,9 @@ async fn what_a_preparation_reads() {
     w.public("max_tag_depth = 1");
     let e = error(w.client.tagged(REPO, "0.9.1").await);
     assert!(
-        is_wrong(&e) && e.to_string().contains("at no commit"),
+        is_wrong(&e)
+            && e.to_string()
+                .contains("`max_tag_depth` of [release.public]"),
         "{e}"
     );
     w.public("max_tag_depth = 2");
@@ -336,7 +338,12 @@ async fn a_release_page_is_made_once_and_only_on_its_tag() {
         let page = &page;
         async move { page.page("1.0", &at, "1.0", "Note").await }
     };
-    assert!(is_wrong(&error(make(cut.clone()).await)));
+    // The tag was made just now, and GitHub does not show it yet.
+    let e = error(make(cut.clone()).await);
+    assert!(
+        !is_wrong(&e) && e.to_string().contains("does not show the tag 1.0"),
+        "{e}"
+    );
     w.set("refs/tags/1.0", &other);
     assert!(is_wrong(&error(make(cut.clone()).await)));
     assert!(w.hub.state().pages.is_empty());
@@ -351,6 +358,41 @@ async fn a_release_page_is_made_once_and_only_on_its_tag() {
     let unseen = ("releases/tags/1.0".to_owned(), 1);
     w.hub.state().unseen.extend([unseen]);
     assert_eq!(make(cut).await.unwrap(), Put::Made);
+}
+
+/// A repository with many releases: the list is read as far as the tag, and only one page of
+/// it counts against `max_bytes`.
+#[tokio::test]
+async fn a_long_list_of_releases_is_read_as_far_as_it_has_to_be() {
+    let w = World::new();
+    let cut = w.main();
+    w.public("page_size = 2\nmax_bytes = 8000");
+    let page = w.client.step(REPO, Step::Page).await.unwrap();
+    let there = |tag: &str, draft: bool| {
+        json!({
+            "id": 1, "tag_name": tag, "name": tag, "target_commitish": cut, "draft": draft,
+            "body": "x".repeat(3000),
+        })
+    };
+    for n in 1..=9 {
+        let tag = format!("0.{n}");
+        w.hub.state().pages.insert(tag.clone(), there(&tag, false));
+    }
+    w.set("refs/tags/0.2x", &cut);
+    w.set("refs/tags/1.0", &cut);
+    let lists = || w.calls().iter().filter(|c| *c == "GET releases").count();
+    // A draft of the tag is on the second page.
+    w.hub
+        .state()
+        .pages
+        .insert("0.2x".into(), there("0.2x", true));
+    let e = error(page.page("0.2x", &cut, "0.2x", "Note").await);
+    assert!(is_wrong(&e) && e.to_string().contains("draft"), "{e}");
+    assert_eq!(lists(), 2);
+    // There is none yet: the whole list says so, though it is longer than one answer may be.
+    let made = page.page("1.0", &cut, "1.0", "Note").await;
+    assert_eq!(made.unwrap(), Put::Made);
+    assert_eq!(lists(), 5);
 }
 
 /// The release pages that were written since the last time.
@@ -495,6 +537,91 @@ async fn a_run_of_another_workflow_at_the_commit_is_not_taken_for_it() {
     w.hub.state().ends_of.insert(FILE, None);
     let e = error(watch.finished(FILE, &main, "push", "1.0").await).to_string();
     assert!(e.contains("not over"), "{e}");
+}
+
+/// The rehearsal goes by the workflow's name in the list, on the branch and the commit alone.
+#[tokio::test]
+async fn a_rehearsal_is_the_newest_run_of_its_workflow_on_its_branch() {
+    let w = World::new();
+    let main = w.main();
+    let (name, branch) = ("Release bundles", "release/1.0");
+    let workflows = vec![("CI", "ci.yml", "active"), (name, FILE, "active")];
+    w.hub.state().workflows = workflows.clone();
+    let look = async || w.client.rehearsal(REPO, name, branch, &main).await;
+
+    for _ in 0..2 {
+        w.client.branch(REPO, branch, &main).await.unwrap();
+    }
+    assert_eq!(w.hub.at("heads/release/1.0"), Some(main.clone()));
+    assert_eq!(pushes(&w.calls()), 1);
+    // Another workflow there, and this one on another branch, are not it.
+    w.hub
+        .state()
+        .started
+        .push(("ci.yml".into(), branch.into(), main.clone()));
+    w.hub
+        .state()
+        .started
+        .push((FILE.into(), "main".into(), main.clone()));
+    assert_eq!(look().await.unwrap(), None);
+
+    w.hub.state().ends = None;
+    w.client.rehearse(REPO, name, branch).await.unwrap();
+    let first = look().await.unwrap().unwrap();
+    assert_eq!(first.over, None);
+    assert_eq!(first.url, format!("{WEB}/runs/{}", first.id));
+    // It is started again also where one was there, and the newest counts.
+    w.hub.state().ends = Some("failure");
+    w.client.rehearse(REPO, name, branch).await.unwrap();
+    let second = look().await.unwrap().unwrap();
+    assert!(second.id > first.id);
+    let why = second.over.unwrap().unwrap_err();
+    assert!(
+        why.contains("failure") && why.contains(&second.url),
+        "{why}"
+    );
+    w.hub.state().ends = Some("success");
+    assert_eq!(look().await.unwrap().unwrap().over, Some(Ok(())));
+    let started = w.hub.state().started.clone();
+    assert_eq!(started.len(), 4);
+    assert_eq!(
+        started[3],
+        (FILE.to_owned(), branch.to_owned(), main.clone())
+    );
+
+    // The branch goes forward with a new cut, and never back.
+    let next = w.hub.state().store.commit(&[&main]);
+    w.client.branch(REPO, branch, &next).await.unwrap();
+    assert_eq!(w.hub.at("heads/release/1.0"), Some(next));
+    assert!(w.client.branch(REPO, branch, &main).await.is_err());
+
+    // Only a start whose answer is lost may have been made; one that the limit of requests
+    // keeps off was not.
+    let unanswered = |e: anyhow::Error| e.is::<Unanswered>();
+    w.hub.state().lose = Some(0);
+    let e = error(w.client.rehearse(REPO, name, branch).await);
+    assert!(unanswered(e));
+    assert_eq!(w.hub.state().started.len(), 5);
+    for path in ["actions/workflows", "dispatches"] {
+        w.hub.state().limits = Some(path);
+        let e = error(w.client.rehearse(REPO, name, branch).await);
+        assert!(e.to_string().contains("limit of requests"), "{path}: {e}");
+        assert!(!unanswered(e), "{path}");
+    }
+    w.hub.state().limits = None;
+    assert_eq!(w.hub.state().started.len(), 5);
+
+    // A name that GitHub does not know yet, or that is not one workflow's.
+    w.hub.state().workflows = vec![("CI", "ci.yml", "active"), (name, FILE, "deleted")];
+    let e = error(look().await);
+    assert!(
+        e.to_string().contains("knows no workflow") && !is_wrong(&e),
+        "{e}"
+    );
+    w.hub.state().workflows = [workflows, vec![(name, "old.yml", "active")]].concat();
+    let e = error(w.client.rehearse(REPO, name, branch).await).to_string();
+    assert!(e.contains(&format!("several workflows `{name}`")), "{e}");
+    assert_eq!(w.hub.state().started.len(), 5);
 }
 
 #[tokio::test]
@@ -772,6 +899,24 @@ async fn what_a_part_made_before_it_failed_is_taken_away_too() {
     only_main(&w);
 }
 
+/// Without a token to take the refs away, each is named, and so is what else is left.
+#[tokio::test]
+async fn what_cannot_be_taken_away_is_named_also_without_a_token() {
+    let w = World::scratch();
+    w.hub
+        .state()
+        .installed
+        .as_mut()
+        .unwrap()
+        .remove("workflows");
+    let done = prove(&w.client, SCRATCH).await;
+    let line = text(&done).lines().find(|l| l.contains("may be left"));
+    let line = line.unwrap_or_else(|| panic!("{}", text(&done)));
+    for part in ["heads/proof-tap-", "tags/proof-", "token for tag"] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+}
+
 #[tokio::test]
 async fn a_right_that_is_missing_fails_its_parts_and_no_others() {
     for (right, failed) in [
@@ -967,11 +1112,17 @@ async fn a_sync_that_was_cut_off_or_overtaken_is_right_after_the_next() {
         is_wrong(&e) && e.to_string().contains("its tree is not that"),
         "{e}"
     );
-    let next = main;
     // A rule of GitHub's stops the push, and nothing moves.
-    let (held, later) = (w.main(), landed(&w, &next));
+    let w = World::new();
+    let (held, later) = (w.main(), landed(&w, &w.main()));
     w.hub.state().bypass = false;
-    assert!(w.client.bring_up(REPO, &later, BY).await.is_err());
+    let e = error(w.client.bring_up(REPO, &later, BY).await);
+    // It came past the look for a foreign commit.
+    assert_eq!(
+        e.downcast_ref(),
+        Some(&hgl_ai_release::sources::At::Push),
+        "{e:#}"
+    );
     assert_eq!(w.main(), held);
 }
 
@@ -1045,6 +1196,12 @@ async fn synced(w: World, main: &str) -> (World, bool, String) {
     (w, check.level != Level::Ok, check.detail)
 }
 
+/// What the operator is told by, where the sync of `main` is wrong.
+async fn cause(w: &World, main: &str) -> (&'static str, Option<String>) {
+    let e = error(w.client.is_synced(REPO, main).await);
+    e.downcast_ref::<Wrong>().unwrap().cause.clone().unwrap()
+}
+
 #[tokio::test]
 async fn a_sync_with_another_tree_stays_a_stop_until_the_trees_are_equal() {
     let w = World::new();
@@ -1052,6 +1209,8 @@ async fn a_sync_with_another_tree_stays_a_stop_until_the_trees_are_equal() {
     w.hub.state().another_tree = true;
     let (w, stopped, said) = synced(w, &main).await;
     assert!(stopped && said.contains("its tree is not that"), "{said}");
+    let there = w.main();
+    assert_eq!(cause(&w, &main).await, ("other_tree", Some(there)));
     w.hub.state().another_tree = false;
     // The next tick, by another start of the service: GitHub holds the commit by now.
     assert!(w.client.on_main(REPO, &main).await.unwrap());
@@ -1068,6 +1227,22 @@ async fn a_sync_with_another_tree_stays_a_stop_until_the_trees_are_equal() {
     assert_eq!(pushes(&w.calls()), 1);
 }
 
+/// Another service brought a later landing there. The one that looked before that is not
+/// told of a fault: it looks at the forge again.
+#[tokio::test]
+async fn a_main_that_a_later_sync_brought_up_is_no_stop() {
+    let w = World::new();
+    let first = landed(&w, &w.main());
+    let second = landed(&w, &first);
+    w.client.bring_up(REPO, &second, BY).await.unwrap();
+    let e = error(w.client.is_synced(REPO, &first).await);
+    assert!(
+        !is_wrong(&e) && format!("{e:#}").contains("looked at again"),
+        "{e:#}"
+    );
+    assert!(w.client.is_synced(REPO, &second).await.unwrap());
+}
+
 #[tokio::test]
 async fn a_repository_without_a_main_on_github_stops_at_once() {
     use github::Store as _;
@@ -1078,4 +1253,5 @@ async fn a_repository_without_a_main_on_github_stops_at_once() {
     assert!(stopped && said.contains("hgraph has no main"), "{said}");
     assert!(!said.contains("until the limit"), "{said}");
     assert_eq!(w.calls(), ["GET git/ref/heads/main"]);
+    assert_eq!(cause(&w, &main).await, ("no_main", None));
 }

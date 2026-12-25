@@ -384,9 +384,9 @@ async fn a_control_seats_own_task_counts_with_its_reviewer_and_gets_no_implement
 }
 
 /// Lose the write of a note of this kind, or only its acknowledgement.
-struct Lost {
-    kind: &'static str,
-    written: bool,
+pub(super) struct Lost {
+    pub kind: &'static str,
+    pub written: bool,
 }
 #[async_trait::async_trait]
 impl Notes for Lost {

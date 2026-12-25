@@ -1,0 +1,92 @@
+{
+  "args": ["--request", "turn.json", "--json"],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261220T111500Z-host-a-designer-demo-7-1-2",
+    "notes_stream": 1734500000000000000,
+    "seat": {"kind": "control", "name": "designer"},
+    "role": "designer",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {"kind": "inbox"},
+    "notes": [
+      {
+        "seq": 120096,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "test-20261220-111200-cd0012",
+            "kind": "note.test",
+            "v": 1,
+            "time": "20261220T111230Z",
+            "sender": "tester",
+            "about": {
+              "repo": "demo",
+              "issue": 7,
+              "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+              "ask": "ask-topic-test"
+            },
+            "to_parts": {"kind": "topic", "name": "designer", "repo": "demo", "issue": 7}
+          },
+          "body": {
+            "v": 1,
+            "repo": "demo",
+            "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+            "platform": "linux",
+            "arch": "x86_64",
+            "executor": "local",
+            "log_dir": "",
+            "status": "pass",
+            "steps": [{"name": "unit", "status": "pass"}],
+            "id": "20261220-111200-cd0012",
+            "host": "test-a",
+            "started_at": "20261220T111200Z",
+            "build": "20261220-020100-ab0000",
+            "kind": "custom",
+            "purpose": "ready",
+            "tests": {"passed": 1, "failed": 0, "skipped": 0}
+          }
+        },
+        "matched": {
+          "id": "ask-topic-test",
+          "kind": "test",
+          "ref": "20261220-111200-cd0012",
+          "turn": "20261220T110000Z-host-a-designer-demo-7-1-1"
+        }
+      }
+    ],
+    "topic": {
+      "seat": {"kind": "topic", "name": "designer", "repo": "demo", "issue": 7},
+      "session": "claude-opus-5-5-[designer-demo#7]"
+    },
+    "topics": [{"kind": "topic", "name": "designer", "repo": "demo", "issue": 7}],
+    "handoff": {
+      "revision": 1,
+      "record": {
+        "role": {
+          "turn": "20261220T110000Z-host-a-designer-demo-7-1-1",
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "asked": ["ask-topic-test"]
+        }
+      }
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [],
+    "handoff": {
+      "role": {
+        "turn": "20261220T111500Z-host-a-designer-demo-7-1-2",
+        "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+        "asked": []
+      }
+    }
+  }
+}

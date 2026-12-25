@@ -17,6 +17,7 @@ use futures::future::join_all;
 use hgl_ai_kit::{
     HubError, Time,
     hub::{Answer as Heard, Draft, nats::MAX_MESSAGE_BYTES},
+    redact::{redact, single_line},
     way::{Reply, State as Became},
 };
 use serde_json::{Value, json};
@@ -24,7 +25,6 @@ use serde_json::{Value, json};
 use crate::{
     answer::ENVELOPE_BYTES,
     feed::{LOGIN, leave_out, mask},
-    redact::{redact, single_line},
     schema,
     web::App,
 };

@@ -3,6 +3,7 @@
 use crate::redact::redact;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Doc, Hub, HubError};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -30,6 +31,25 @@ pub(crate) async fn keep(hub: &dyn Hub, doc: &Doc) -> Result<String> {
         created => _ = created?,
     }
     Ok(name)
+}
+
+/// Put `new` in the place of an own document that does not read, or nothing. The old value is
+/// kept before that, and the health check names both.
+pub(crate) async fn mend(
+    hub: &dyn Hub,
+    mended: &Mended,
+    doc: &Doc,
+    new: Option<Value>,
+    how: &str,
+) -> Result<()> {
+    let kept = keep(hub, doc).await?;
+    match new {
+        Some(new) => _ = hub.doc_update(&doc.name, new, doc.revision).await?,
+        None => hub.doc_delete(&doc.name, doc.revision).await?,
+    }
+    let how = format!("it could not be read: {how}. The old value is in {kept}");
+    mended.add(&doc.name, &how);
+    Ok(())
 }
 
 /// What this run rebuilt, for the health check: the last of each document.

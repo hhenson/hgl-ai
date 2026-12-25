@@ -1,5 +1,5 @@
 //! The `release` service: the kit's `health`, `up` and `override` with `skip` and
-//! `unskip`; `req.release.run` with `prepare` and `sync`; and the events that start a run or
+//! `unskip`, and with the unit's own `base`; `req.release.run`; and the events that start a run or
 //! move one on, or start the sync. An event of a landing or a review is kept, and one of a
 //! build, a test run or an issue makes the runs be looked at. The runs themselves are
 //! [`Preparer`]'s and the sync is [`Syncer`]'s, and both go on beside the messages.
@@ -9,19 +9,22 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use hgl_ai_kit::{
-    Ctx, Handled, Hub, HubError, Message, Reply, Running, Service, Time, Unit, clock::parse_stamp,
-    hub, way::Check,
+    Ctx, Handled, Hub, HubError, Message, Reply, Running, Service, Time, Unit,
+    clock::parse_stamp,
+    hub,
+    way::{Changed, Check, Override, WayOutcome},
 };
 
 use crate::{
     ask::is_unit,
     installed::Installed,
     list::{self, List},
-    prepare::{Preparer, Started},
+    prepare::{Act, Asked, Preparer, Started, Word},
     proof,
     redact::line,
     schema,
     sync::Syncer,
+    way,
 };
 
 /// The tick that prepares what is due.
@@ -134,8 +137,9 @@ impl Unit for Release {
                 kept(self.preparer.landed(msg).await, &env.id)
             }
             "evt.roles.receipt" => kept(self.preparer.receipt(msg).await, &env.id),
+            "evt.coordinator.decision" => kept(self.preparer.decided(msg).await, &env.id),
             "evt.forge.issue" => match repo {
-                Some(repo) => kept(self.preparer.issue(repo, &msg.body).await, &env.id),
+                Some(repo) => kept(self.preparer.issue(repo, msg).await, &env.id),
                 None => refused("it names no repository"),
             },
             // The records say what came of it.
@@ -172,6 +176,30 @@ impl Unit for Release {
         }
         let word = |key: &str| msg.body[key].as_str();
         let repo = word("repo").unwrap_or_default();
+        let act = match (word("action"), word("version")) {
+            (Some("again"), _) => Some(Act::Again),
+            (Some("withdraw"), _) => Some(Act::Withdraw),
+            (Some("abandon"), Some(version)) => Some(Act::Abandon(version)),
+            _ => None,
+        };
+        if let Some(act) = act {
+            let asked = Asked {
+                id: &msg.env.id,
+                repo,
+                run: word("run"),
+                version: word("version"),
+                reason: word("reason"),
+                act,
+            };
+            return match self.preparer.act(&asked).await {
+                Ok(Started::Yes) => Reply::accepted(),
+                Ok(Started::No(why)) => Reply::refused(line(&why)),
+                Err(e) => Reply::refused(format!(
+                    "{}. Ask again, unless `hgl-ai release status` shows that it is done.",
+                    line(&format!("{e:#}"))
+                )),
+            };
+        }
         match word("action") {
             Some("prepare") => {
                 let started = self.preparer.start(repo, &msg.env.id, word("version"));
@@ -187,10 +215,34 @@ impl Unit for Release {
                 }
             }
             Some("sync") => match self.syncer.ask(repo) {
-                Ok(()) => Reply::accepted(),
+                Ok(_) => Reply::accepted(),
                 Err(why) => Reply::refused(line(&why)),
             },
-            _ => Reply::refused("this version has `prepare` and `sync` (the rest: hgl-ai#4357)"),
+            _ => Reply::refused("the action is not known here"),
+        }
+    }
+
+    async fn way_or_later(&self, _ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
+        let refused = |why: &str| Some(WayOutcome::Refused(line(why)));
+        if ov.way != way::BASE || req.env.v != way::VERSION || !way::accepts(&req.body) {
+            return refused("the override does not match its contract");
+        }
+        let word = |key: &str| req.body["item"][key].as_str().unwrap_or_default();
+        let said = Word {
+            id: &req.env.id,
+            seq: req.place.seq,
+            repo: word("repo"),
+            commit: word("head"),
+            tag: word("tag"),
+        };
+        match self.preparer.base(&said).await {
+            Ok(Ok(())) => Some(WayOutcome::Done(Changed::default())),
+            Ok(Err(why)) => refused(&why),
+            // A refusal would be the last word on it, and it may have been taken.
+            Err(e) => {
+                tracing::warn!(id = %req.env.id, why = %line(&format!("{e:#}")), "tried again");
+                None
+            }
         }
     }
 }
@@ -202,7 +254,8 @@ pub async fn start(
     syncer: Syncer,
     installed: Installed,
 ) -> hub::Result<Running> {
-    let (preparer, syncer) = (Arc::new(preparer), Arc::new(syncer));
+    let syncer = Arc::new(syncer);
+    let preparer = Arc::new(preparer.beside(syncer.clone()));
     let drives = [
         tokio::spawn(preparer.clone().drive()),
         tokio::spawn(syncer.clone().drive()),
@@ -219,12 +272,15 @@ pub async fn start(
             "evt.lander.landed",
             "evt.release.published",
             "evt.roles.receipt",
+            "evt.coordinator.decision",
             "evt.forge.issue",
             "evt.builder.built",
             "evt.builder.not_run",
             "evt.tester.verdict",
             "evt.tester.not_run",
         ])
+        .ways(&[way::BASE])
+        .override_versions(&way::READS)
         .start(unit)
         .await
 }

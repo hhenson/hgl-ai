@@ -17,9 +17,9 @@ struct Rows {
 }
 
 impl Rows {
-    fn of(s: &Summary) -> Self {
+    fn of(s: &Summary, roots: &[&std::path::Path]) -> Self {
         Self {
-            steps: json!(crate::summary::bounded(s).steps),
+            steps: json!(crate::summary::shared(s, roots).steps),
             total: s.total_steps,
         }
     }
@@ -118,13 +118,16 @@ impl Worker {
         let telling = tokio::spawn(tell(h, r.clone(), queued, stop, self.lane.clone()));
         let recipe = job.meta.recipe_rev;
         let (rows, stated) = tokio::sync::watch::channel(None);
+        let own = self.lane.clone();
         let running = tokio::task::spawn_blocking(move || {
+            let roots = own.roots();
             let mut running = BTreeSet::<String>::new();
             let mut first = true;
+            let mut stated = 0;
             let times = u64::from(job.opts.times);
             let mut progress = |s: &Summary| {
                 let _ = crate::store::write_status(&job.opts.log_dir, s);
-                rows.send_replace(Some(Rows::of(s)));
+                rows.send_replace(Some(Rows::of(s, &roots)));
                 let done = s
                     .steps
                     .iter()
@@ -144,6 +147,11 @@ impl Worker {
                 }
                 changes.extend(running.difference(&now).map(|_| now.first().cloned()));
                 changes.extend(now.difference(&running).map(|v| Some(v.clone())));
+                // Suites that end without a start change the count alone.
+                if changes.is_empty() && left != stated {
+                    changes.push(now.first().cloned());
+                }
+                stated = left;
                 for suite in changes {
                     first = false;
                     // Only an end or a closure stops the program.

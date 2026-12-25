@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
+use hgl_ai_kit::Message;
 use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::hub::{is_host, is_seat};
 use serde::Deserialize;
@@ -17,6 +18,7 @@ use crate::record::{
     UsageExhaustion, UsageRecord, check_account, check_profile, check_stamp, check_user,
     pending_exhaustion,
 };
+use crate::{schema, task};
 
 /// Signed-in payload fields of `evt.bridge.account.v1`.
 #[derive(Debug, Clone, Deserialize)]
@@ -43,6 +45,26 @@ pub struct AccountReading {
 }
 
 impl AccountReading {
+    /// The reading in an `evt.bridge.account` event. `None`: the login is signed out.
+    /// `Err`: the event is refused.
+    pub fn of(msg: &Message) -> Result<Option<Self>, String> {
+        if msg.env.v != 1 {
+            return Err(format!("unsupported evt.bridge.account v{}", msg.env.v));
+        }
+        if !schema::accepts("evt.bridge.account.v1", &msg.body) {
+            return Err("invalid evt.bridge.account.v1".into());
+        }
+        // The rules unit checks the same.
+        task::bridge_host(msg)?;
+        if msg.body["signed_in"] == false {
+            return Ok(None);
+        }
+        let reading: Self = serde_json::from_value(msg.body.clone())
+            .map_err(|e| format!("invalid evt.bridge.account.v1: {e}"))?;
+        reading.validate().map_err(|e| e.to_string())?;
+        Ok(Some(reading))
+    }
+
     /// Validate reading fields against `doc.usage.account.v1` rules, which are stricter
     /// than `evt.bridge.account.v1` for `host`, `profile` and compact UTC stamps.
     pub fn validate(&self) -> Result<()> {
@@ -261,8 +283,9 @@ fn merge_buckets(
                 .iter()
                 .find(|pb| pb.scope == b.scope && pb.window == b.window)
         {
-            out.push(held.clone());
-            kept_held.insert((held.scope.clone(), held.window.clone()));
+            if kept_held.insert((held.scope.clone(), held.window.clone())) {
+                out.push(held.clone());
+            }
             continue;
         }
         out.push(b.clone());
@@ -320,15 +343,12 @@ pub fn apply_rewrite(
 
     for b in rewrite_buckets {
         let reset = b.resets_at.as_ref().expect("checked above");
-        if let Some(existing) = next
-            .buckets
-            .iter_mut()
-            .find(|eb| eb.scope == b.scope && eb.window == b.window)
-        {
-            *existing = b.clone();
-        } else {
-            next.buckets.push(b.clone());
-        }
+        // A reading can name one window more than once: the operator's figure replaces each.
+        let same = |eb: &UsageBucket| eb.scope == b.scope && eb.window == b.window;
+        let first = next.buckets.iter().position(same);
+        next.buckets.retain(|eb| !same(eb));
+        let at = first.unwrap_or(next.buckets.len());
+        next.buckets.insert(at, b.clone());
         next.exhaustion
             .retain(|e| !(e.scope == b.scope && e.window == b.window));
         hold.windows

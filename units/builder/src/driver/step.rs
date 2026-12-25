@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use super::{Options, read_log};
+use super::{Options, known::Compared, read_log};
 use crate::build::{FailedAttempt, StepStatus, StepSummary};
 use crate::exec::local::ccache;
 use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace, expand_vars};
@@ -42,6 +42,25 @@ pub(super) struct Completion {
 }
 
 impl Completion {
+    /// Take what the comparison with main says of this failure. `false`: it stays one.
+    fn settled(&mut self, compared: Compared) -> bool {
+        match compared {
+            Compared::Excused(why) => {
+                self.summary.status = StepStatus::Pass;
+                self.summary.reason = Some(why);
+                self.parsed = Parsed::default();
+                true
+            }
+            Compared::Lost => {
+                self.unreachable = true;
+                self.summary.status = StepStatus::Stopped;
+                self.summary.reason = Some("the remote dropped".into());
+                true
+            }
+            Compared::Fails | Compared::Unknown => false,
+        }
+    }
+
     fn verification_failed(&mut self, check: StepRun) {
         self.unreachable = check.unreachable;
         self.summary.limit = check.limit.map(String::from);
@@ -59,6 +78,14 @@ impl Completion {
         let reason = &mut self.summary.reason;
         let failed = reason.take().map(|r| format!("{r}; ")).unwrap_or_default();
         *reason = Some(format!("{failed}{why}"));
+    }
+
+    /// The lane went away before the retry was launched: the first attempt's failure stands,
+    /// and nothing more is to start on the lane.
+    fn retry_lost(&mut self, error: Option<&str>) {
+        self.unreachable = true;
+        let why = error.unwrap_or("the remote dropped");
+        self.no_retry(&format!("the retry could not start: {why}"));
     }
 
     /// The first attempt's failure stands when a stop cuts off its retry. Only a stop of
@@ -267,6 +294,7 @@ impl StepContext<'_> {
             mem_bytes: step.memcap_bytes(),
             time: step.time_limit(),
             address_limit: step.address_limit.unwrap_or(true),
+            pooled: self.opts.admission.is_some(),
             macos_debug: step.macos_debug.unwrap_or(false),
         })
     }
@@ -337,22 +365,24 @@ impl StepContext<'_> {
         {
             return first;
         }
-        if let Some(why) = self.of_main(step, &spec, first.summary.exit, cancel) {
-            first.summary.status = StepStatus::Pass;
-            first.summary.reason = Some(why);
-            first.parsed = Parsed::default();
+        // The comparison with main, the verification and the second execution share a fresh
+        // attempt budget.
+        let started = Instant::now();
+        let compared = self.of_main(step, &spec, first.summary.exit, cancel);
+        let known = matches!(compared, Compared::Fails);
+        if first.settled(compared) {
             return first;
         }
-        // Verification and the second execution share a fresh attempt budget.
         retrying();
         if cancel.is_cancelled() {
             first.no_retry("the retry was stopped");
             return first;
         }
-        let started = Instant::now();
         if let Err(check) = self.verify_retry(&spec, cancel, started) {
             if check.stopped && !check.unreachable {
                 first.retry_stopped(build_stopped());
+            } else if check.unreachable && check.launched.is_none() {
+                first.retry_lost(check.error.as_deref());
             } else {
                 first.verification_failed(*check);
             }
@@ -384,13 +414,16 @@ impl StepContext<'_> {
             self.exec
                 .run_step(self.ws, &retry_spec, &self.log(step), cancel)
         };
+        let lost = run.unreachable && run.launched.is_none();
         let refused = run
             .error
             .as_ref()
             .filter(|_| run.launched.is_none() && !run.unreachable);
         // A stopped retry has no result either, even where cap reports its exit.
         let stopped = run.stopped && !run.unreachable;
-        if stopped || run.exit.is_none() && (run.limit.is_some() || refused.is_some()) {
+        if lost || stopped || run.exit.is_none() && (run.limit.is_some() || refused.is_some()) {
+            // Also where the log cannot be restored.
+            first.unreachable = lost;
             // The first attempt is the step's result, so STEP.log is its log again.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 first.summary.reason = Some(format!("could not restore the first log: {e}"));
@@ -401,7 +434,9 @@ impl StepContext<'_> {
             }
             let result = &mut first.summary;
             result.limit = run.limit.map(String::from);
-            if stopped {
+            if lost {
+                first.retry_lost(run.error.as_deref());
+            } else if stopped {
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
                 first.retry_stopped(build_stopped());
             } else if let Some(error) = refused {
@@ -421,7 +456,7 @@ impl StepContext<'_> {
                         ..failed
                     },
                     parsed: first.parsed,
-                    unreachable: false,
+                    unreachable: run.unreachable,
                     left_out: false,
                 };
             }
@@ -444,13 +479,26 @@ impl StepContext<'_> {
             artifacts: failed.artifacts,
         }));
         let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run);
+        done.summary.flaky = done.summary.status == StepStatus::Pass;
+        // The first run or its comparison may have judged nothing. This one's findings can
+        // be of main all the same.
+        if !known && done.summary.status == StepStatus::Fail && done.summary.limit.is_none() {
+            let mut rest = spec.clone();
+            rest.time = spec.time.saturating_sub(started.elapsed());
+            let compared = self.of_main(step, &rest, done.summary.exit, cancel);
+            done.settled(compared);
+        }
         let result = &mut done.summary;
-        result.flaky = result.status == StepStatus::Pass;
         result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
         result.cpu_ms = result
             .cpu_ms
             .zip(failed.cpu_ms)
             .map(|(a, b)| a.saturating_add(b));
+        // An attempt that was not sampled held no more than its peak.
+        if result.held_bytes.is_some() || failed.held_bytes.is_some() {
+            let first = failed.held_bytes.or(failed.peak_bytes);
+            result.held_bytes = result.held_bytes.or(result.peak_bytes).max(first);
+        }
         result.peak_bytes = result.peak_bytes.max(failed.peak_bytes);
         result.peak_at_us = result.peak_at_us.max(failed.peak_at_us);
         // The step's place on the build timeline is its first launch.
@@ -495,6 +543,9 @@ impl StepContext<'_> {
         st.wall_ms = r.wall.as_millis() as u64;
         st.cpu_ms = r.cpu.map(|d| d.as_millis() as u64);
         st.peak_bytes = r.peak;
+        // At its limit the kernel had taken all the cache back, and the last growth can
+        // have come between two samples.
+        st.held_bytes = r.held.filter(|_| r.limit != Some("memory"));
         if self.opts.admission.is_some() {
             st.peak_at_us = r.peak.and(r.ended).map(|at| at.timestamp_micros());
         }

@@ -6,7 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Writers {
     starts: BTreeMap<String, Link>,
     #[serde(default)]
@@ -29,7 +29,7 @@ pub(crate) struct Writers {
     unreadable: bool,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Legacy {
     starts: BTreeSet<String>,
     done: BTreeSet<String>,
@@ -84,7 +84,7 @@ async fn park(hub: &dyn Hub, task: &Task, trigger: u64) -> anyhow::Result<u64> {
 
 // The projected links omit notes, actions and envelope fields. Remember
 // their identity without retaining those payloads in the pool or archive.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Originals {
     events: BTreeMap<String, String>,
     starts: BTreeMap<String, String>,
@@ -94,7 +94,7 @@ struct Originals {
     completion_stamps: BTreeMap<String, Stamps>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stamps {
     role: Option<String>,
     account: Option<String>,
@@ -113,7 +113,7 @@ pub(crate) fn authenticated(m: &Message) -> bool {
     m.place.stream == hub::EVENTS
         && m.place.seq > 0
         && m.env.kind == "evt.bridge.turn"
-        && m.env.v == 2
+        && matches!(m.env.v, 2 | 3)
         && m.env
             .sender
             .strip_prefix("bridge.")
@@ -123,13 +123,15 @@ pub(crate) fn authenticated(m: &Message) -> bool {
 
 pub(crate) fn fixed(m: &Message) -> Value {
     let mut stamp = m.env.fixed();
-    // A takeover bridge may publish the very same decided end.
+    // A takeover bridge may publish the very same decided end, and a newer one
+    // may state it as v3. The saved digests are of v2.
     if matches!(
         m.body["phase"].as_str(),
         Some("ended" | "failed" | "round-end-done")
     ) && authenticated(m)
     {
         stamp["sender"] = Value::Null;
+        stamp["v"] = 2.into();
     }
     stamp
 }
@@ -174,7 +176,7 @@ impl Originals {
     }
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Link {
     id: String,
     host: String,

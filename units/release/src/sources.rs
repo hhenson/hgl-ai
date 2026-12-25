@@ -8,18 +8,92 @@ use hgl_ai_kit::{Time, way::Check};
 /// Something that trying again does not mend, such as a file at the cut that names
 /// nothing. Any other error of a read is tried again.
 #[derive(Debug)]
-pub struct Wrong(pub String);
+pub struct Wrong {
+    why: String,
+    /// The cause by which `evt.release.stopped` tells it from others, and what that names.
+    pub cause: Option<(&'static str, Option<String>)>,
+}
 
 impl std::fmt::Display for Wrong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.why)
     }
 }
 
 impl std::error::Error for Wrong {}
 
 pub fn wrong(why: impl Into<String>) -> anyhow::Error {
-    Wrong(why.into()).into()
+    let why = why.into();
+    Wrong { why, cause: None }.into()
+}
+
+/// One that a sync can stop at.
+pub fn wrong_by(cause: &'static str, of: Option<&str>, why: impl Into<String>) -> anyhow::Error {
+    let cause = Some((cause, of.map(str::to_owned)));
+    let why = why.into();
+    Wrong { why, cause }.into()
+}
+
+/// An answer that is no success, with its HTTP status.
+#[derive(Debug)]
+pub struct Answered {
+    pub status: u16,
+    pub why: String,
+}
+
+impl std::fmt::Display for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Answered {}
+
+/// A write was sent and its answer was not read, so it may have been done: the context of its
+/// error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unanswered;
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitHub's answer was not read")
+    }
+}
+
+/// Where in an act on GitHub's `main` it failed, for what of that act went well before: the
+/// context of its error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// Whether it holds the forge's.
+    Range,
+    Tree,
+    Fetch,
+    /// It holds no commit of its own.
+    Push,
+    /// It took the push.
+    After,
+}
+
+impl At {
+    /// What is wrong says so itself.
+    pub fn of<T>(self, went: Result<T>) -> Result<T> {
+        went.map_err(|e| match e.is::<Wrong>() {
+            true => e,
+            false => e.context(self),
+        })
+    }
+}
+
+impl std::fmt::Display for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Range => "GitHub's main cannot be compared with the forge's",
+            Self::Tree => "the tree of GitHub's main cannot be compared",
+            Self::Fetch => "GitHub's main cannot be fetched",
+            Self::Push => "GitHub's main cannot be pushed",
+            Self::After => "GitHub's main cannot be read after the push",
+        })
+    }
 }
 
 /// The forge's repository as it is now.
@@ -104,11 +178,23 @@ pub trait Forge: Send + Sync {
 pub struct Tagged {
     pub commit: String,
     pub tree: String,
+    pub parents: Vec<String>,
     /// When the commit was made.
     pub at: Time,
 }
 
-/// GitHub as a preparation reads it and a sync writes it. [`crate::github::Client`] is the real one.
+/// One run of a workflow at GitHub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRun {
+    /// A later one has a higher number.
+    pub id: u64,
+    pub url: String,
+    /// `None`: it is not over. An error says how it ended, if not with success.
+    pub over: Option<Result<(), String>>,
+}
+
+/// GitHub as a preparation reads it, and a sync and a rehearsal write it.
+/// [`crate::github::Client`] is the real one.
 #[async_trait]
 pub trait Github: Send + Sync {
     /// The names of all tags.
@@ -132,6 +218,23 @@ pub trait Github: Send + Sync {
 
     /// Bring GitHub's `main` into the copy, and say where it is.
     async fn take_main(&self, repo: &str) -> Result<String>;
+
+    /// Put the branch at `commit`, which the copy has: made, or moved forward.
+    async fn branch(&self, repo: &str, branch: &str, commit: &str) -> Result<()>;
+
+    /// The newest run of the workflow with this name that was started by hand on the branch, at
+    /// `commit`.
+    async fn rehearsal(
+        &self,
+        repo: &str,
+        workflow: &str,
+        branch: &str,
+        commit: &str,
+    ) -> Result<Option<WorkflowRun>>;
+
+    /// Start the workflow with this name on the branch, also where it ran there before.
+    /// [`Unanswered`]: it may have been started. With any other error it was not.
+    async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> Result<()>;
 
     /// For `health`: whether it can be asked, without asking it.
     fn check(&self) -> Option<Check> {
@@ -186,6 +289,15 @@ impl Github for Absent {
         bail!(self.0)
     }
     async fn take_main(&self, _: &str) -> Result<String> {
+        bail!(self.0)
+    }
+    async fn branch(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        bail!(self.0)
+    }
+    async fn rehearsal(&self, _: &str, _: &str, _: &str, _: &str) -> Result<Option<WorkflowRun>> {
+        bail!(self.0)
+    }
+    async fn rehearse(&self, _: &str, _: &str, _: &str) -> Result<()> {
         bail!(self.0)
     }
 }

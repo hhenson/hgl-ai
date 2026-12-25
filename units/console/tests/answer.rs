@@ -1,4 +1,4 @@
-//! The owner's answer, tap, and change of a way of working: who may send one, what is sent of
+//! The owner's message, answer, tap, and change of a way of working: who may send one, what is sent of
 //! it, and what the page is told; and a reader's search. The console's router is called in this
 //! process, on the hub's scripted clock: no socket.
 
@@ -290,14 +290,44 @@ async fn only_a_signed_in_owner_on_our_own_page_answers() {
     let good = json!({ "choice": "option", "option": "e", "note": "but slowly", "text": " " });
     let (status, why, ask) = desk.asks(owner.post(PATH, &good), done()).await;
     assert_eq!((status, why.as_str()), (200, ""));
-    assert_eq!((ask.env.kind.as_str(), ask.env.v), ("req.owner.answer", 1));
+    assert_eq!((ask.env.kind.as_str(), ask.env.v), ("req.owner.answer", 2));
+    let session = desk.session();
     // Never the email, since the record is read without a sign-in.
     assert_eq!(
         ask.body,
         json!({ "type": "answer", "id": "q-0123abcd", "choice": "option", "option": "e",
-            "note": "but slowly", "user": FIRST, "handle": "This Dude" })
+            "note": "but slowly", "user": FIRST, "handle": "This Dude", "session": session })
     );
-    assert!(schema::accepts("req.owner.answer.v1", &ask.body));
+    assert!(schema::accepts("req.owner.answer.v2", &ask.body));
+}
+
+/// Each option of unit release's question goes as unit owner's rule for a yes wants it: from the
+/// sender `console`, by v2, with a session. That unit's own test of the rule is
+/// `a_yes_counts_from_the_page_alone`.
+#[tokio::test]
+async fn a_yes_to_a_release_has_what_unit_owner_asks_of_it() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.answer", &["console"]);
+    let owner = desk.readers[0].clone();
+    let name = "release/evt.release.question.v1.examples/ok/ask.json";
+    let question: Value = serde_json::from_str(&inputs::CONTRACTS[name]).unwrap();
+    let options = question["body"]["options"].as_array().unwrap();
+    assert!(options.iter().any(|o| o["label"] == "yes"));
+    let path = format!(
+        "/api/threads/{}/answer",
+        question["env"]["about"]["ask"].as_str().unwrap()
+    );
+    for option in options {
+        let said = json!({ "choice": "option", "option": option["label"] });
+        let (status, why, ask) = desk.asks(owner.post(&path, &said), done()).await;
+        assert_eq!((status, why.as_str()), (200, ""));
+        assert_eq!((ask.env.sender.as_str(), ask.env.v), ("console", 2));
+        assert_eq!(ask.body["option"], option["label"]);
+        assert_eq!(ask.body["session"], json!(desk.session()));
+    }
+    // The page cannot name a session itself.
+    let claimed = json!({ "choice": "option", "option": "yes", "session": "ses-1" });
+    assert_eq!(desk.told(owner.post(&path, &claimed)).await.0, 422);
 }
 
 #[tokio::test]
@@ -904,4 +934,156 @@ async fn a_search_asks_for_so_many_messages_and_leaves_the_rest_empty() {
         .map(|t| t["hits"][0]["hit"] == "two")
         .collect();
     assert_eq!(shown, [[true; 20].as_slice(), &[false; 10]].concat());
+}
+
+const CHAT: &str = "/api/chat";
+const THREAD: &str = "c-0123abcd";
+
+fn message(n: u8, more: Value) -> Value {
+    let mut said = json!({ "id": format!("say-{n:032x}"), "text": "What waits?\nAnd for what?" });
+    for (field, value) in more.as_object().unwrap() {
+        said[field] = value.clone();
+    }
+    said
+}
+
+fn recorded() -> Option<Value> {
+    Some(json!({ "state": "done", "value": { "id": THREAD } }))
+}
+
+#[tokio::test]
+async fn a_message_goes_out_under_its_own_id_from_a_signed_in_owner_alone() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.answer", &["console"]);
+    let owner = desk.readers[0].clone();
+    let first = message(1, json!({}));
+    assert_eq!(desk.told(Reader::default().post(CHAT, &first)).await.0, 401);
+    let cookie_alone = Reader {
+        key: None,
+        ..owner.clone()
+    };
+    assert_eq!(desk.told(cookie_alone.post(CHAT, &first)).await.0, 401);
+    let (status, why) = desk.told(desk.readers[1].post(CHAT, &first)).await;
+    assert_eq!((status, why.contains("no handle")), (403, true), "{why}");
+
+    // The first request that unit owner gets is the one that was let through.
+    let (status, told, ask) = desk.asks_whole(owner.post(CHAT, &first), recorded()).await;
+    assert_eq!((status, told), (200, json!({ "thread": THREAD })));
+    assert_eq!(
+        (ask.env.id.as_str(), ask.env.v),
+        (first["id"].as_str().unwrap(), 2)
+    );
+    let text = &first["text"];
+    assert_eq!(
+        ask.body,
+        json!({ "type": "start", "title": "What waits?", "body": text, "user": FIRST,
+            "handle": "This Dude" })
+    );
+
+    let next = message(2, json!({ "thread": THREAD, "model": "quick" }));
+    let (status, told, ask) = desk.asks_whole(owner.post(CHAT, &next), recorded()).await;
+    assert_eq!((status, told), (200, json!({ "thread": THREAD })));
+    assert_eq!(
+        ask.body,
+        json!({ "type": "owner_message", "id": THREAD, "body": text, "model": "quick",
+            "user": FIRST, "handle": "This Dude" })
+    );
+}
+
+#[tokio::test]
+async fn what_is_no_message_is_not_sent() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.answer", &["console"]);
+    let owner = desk.readers[0].clone();
+    for (more, status) in [
+        (json!({ "id": "say-1" }), 400),
+        (json!({ "id": "evt-0123" }), 400),
+        (json!({ "text": " \n" }), 400),
+        (json!({ "thread": "c-1" }), 400),
+        // Only the operator's command line says that it relays.
+        (json!({ "relayed": true }), 422),
+        (json!({ "handle": "Two" }), 422),
+        (json!({ "text": "x".repeat(1 << 20) }), 413),
+        (json!({ "text": "x".repeat(3 << 20) }), 413),
+    ] {
+        let (got, why) = desk.told(owner.post(CHAT, &message(1, more))).await;
+        assert_eq!((got, why.contains("not sent")), (status, true), "{why}");
+    }
+    let (status, _, _) = desk
+        .asks(owner.post(CHAT, &message(1, json!({}))), recorded())
+        .await;
+    assert_eq!(status, 200);
+}
+
+/// The reply is lost and unit owner is slow. The page asks again under the same id, which joins
+/// the request that is there, also after another sign-in of the same user.
+#[tokio::test]
+async fn a_message_that_is_sent_again_is_one_request() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.answer", &["console"]);
+    let said = message(1, json!({}));
+    let post = |reader: &Reader| reader.post(CHAT, &said);
+    let owner = desk.readers[0].clone();
+    // The page hears after `answer_seconds`; unit owner may take it for much longer.
+    let mut told = Box::pin(desk.told_whole(post(&owner)));
+    let given = tokio::select! {
+        told = &mut told => panic!("nothing was asked: {told:?}"),
+        given = desk.asked.next() => given.unwrap().unwrap(),
+    };
+    desk.clock.advance(chrono::Duration::seconds(16));
+    let (status, body) = told.await;
+    assert_eq!(status, 504);
+    assert!(error(&body).contains("not known whether your message"));
+    let ask = given.message.as_ref().unwrap().clone();
+    let until = ask.env.until.unwrap();
+    assert!(until > desk.hub.connect("console").clock().now() + chrono::Duration::minutes(50));
+
+    let again = desk.told_whole(post(&owner));
+    let reply = async {
+        let mut reply = recorded().unwrap();
+        reply["id"] = json!(ask.env.id);
+        desk.owner.answer(&ask, reply).await.unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(again, reply);
+    assert_eq!((status, body), (200, json!({ "thread": THREAD })));
+    given.ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_page_is_told_whether_a_message_can_still_be_recorded() {
+    let mut desk = Desk::new().await;
+    let owner = desk.readers[0].clone();
+    // Until its key has the right (units/install), nothing goes out. The page keeps it.
+    let (status, why) = desk.told(owner.post(CHAT, &message(1, json!({})))).await;
+    assert_eq!(
+        (status, why.contains("may not send messages yet")),
+        (502, true),
+        "{why}"
+    );
+    desk.hub.only("req.owner.answer", &["console"]);
+    let undecided = "the hub did not confirm it, ask again under the same id: lost";
+    for (n, reply, status, says) in [
+        (
+            2,
+            json!({ "state": "refused", "reason": "an empty message" }),
+            409,
+            "It was refused: an empty",
+        ),
+        (
+            3,
+            json!({ "state": "refused", "reason": undecided }),
+            503,
+            "did not confirm",
+        ),
+        (
+            4,
+            json!({ "state": "accepted" }),
+            202,
+            "has not recorded it yet",
+        ),
+    ] {
+        let post = owner.post(CHAT, &message(n, json!({})));
+        let (got, why, _) = desk.asks(post, Some(reply)).await;
+        assert_eq!((got, why.contains(says)), (status, true), "{why}");
+    }
 }

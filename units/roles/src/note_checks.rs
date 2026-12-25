@@ -1,15 +1,41 @@
 //! The role makes Ready on the tester's pass, never on the agent's say-so.
-use crate::{TaskFile, Trees, job::Job};
+use crate::{TaskFile, Trees, job::Job, work::read_work};
 use serde_json::Value;
+use std::path::Path;
 
 fn refusal(message: impl std::fmt::Display) -> String {
     crate::redact::single_line(&message.to_string(), 1024)
 }
 
 impl Trees {
-    pub async fn check_ready(&self, task: &TaskFile, head: &str) -> Result<(), String> {
-        require_pushed(task.branch.as_deref(), head, |args| async move {
-            self.git.remote(&self.checkout, args).await.map_err(refusal)
+    pub async fn check_ready(&self, dir: &Path, task: &TaskFile, head: &str) -> Result<(), String> {
+        // A submodule that waits for its merged pin is no change of the task's.
+        let behind = read_work(dir).map_err(refusal)?.behind;
+        let but = self
+            .but_unedited(&self.checkout, &behind)
+            .map_err(refusal)?;
+        self.check_pushed(task, head, &but).await
+    }
+
+    /// [`Self::check_ready`] for a pin updater. Its commit moves a pin and leaves the
+    /// submodule's directory where it was, so what one holds is no change here.
+    pub async fn check_pins(&self, task: &TaskFile, head: &str) -> Result<(), String> {
+        let but = ["--ignore-submodules=all".to_owned()];
+        self.check_pushed(task, head, &but).await
+    }
+
+    /// `but` is what `git status` passes over.
+    async fn check_pushed(
+        &self,
+        task: &TaskFile,
+        head: &str,
+        but: &[String],
+    ) -> Result<(), String> {
+        require_pushed(task.branch.as_deref(), head, |mut args| {
+            if args[0] == "status" {
+                args.extend(but.iter().cloned());
+            }
+            async move { self.git.remote(&self.checkout, args).await.map_err(refusal) }
         })
         .await?;
         if self.head().map_err(refusal)? != head {
@@ -22,6 +48,7 @@ impl Trees {
     /// request `pr` has too, where one is known.
     pub async fn check_override(
         &self,
+        dir: &Path,
         task: &TaskFile,
         head: &str,
         pr: Option<u64>,
@@ -32,7 +59,7 @@ impl Trees {
                 "Ready refused: the task tree is at {here}, and the override names {head}"
             )));
         }
-        self.check_ready(task, head).await?;
+        self.check_ready(dir, task, head).await?;
         let Some(pr) = pr else {
             return Ok(());
         };

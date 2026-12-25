@@ -35,8 +35,9 @@ const KINDS = { html: "text/html; charset=utf-8", css: "text/css; charset=utf-8"
 const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 /** The page's files from `web`, and `api/live` as `say` writes it. `past`: what `api/ways` gives.
- *  `find` answers a search: it gives a status and a body, or a promise of them. */
-async function serve(web, session, past, find) {
+ *  `find` answers a search, and `say` a message: each gives a status and a body, or a promise of
+ *  them. */
+async function serve(web, session, past, find, say) {
   const streams = new Set();
   const [posted, answers, taps] = [[], [], []];
   const server = createServer((request, response) => {
@@ -50,7 +51,7 @@ async function serve(web, session, past, find) {
     }
     if (path === "/api/session") {
       response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify(session));
+      response.end(JSON.stringify(session.user ? { id: `console:${session.user}`, ...session } : session));
       return;
     }
     if (path === "/auth/signout") {
@@ -58,11 +59,12 @@ async function serve(web, session, past, find) {
       response.end("{}");
       return;
     }
-    if (path === "/api/find") {
+    if (path === "/api/find" || path === "/api/chat") {
       let body = "";
+      request.setEncoding("utf8");
       request.on("data", (more) => { body += more; });
       request.on("end", async () => {
-        const [status, said] = await find(JSON.parse(body));
+        const [status, said] = await (path === "/api/find" ? find : say)(JSON.parse(body));
         response.writeHead(status, { "Content-Type": "application/json" });
         response.end(JSON.stringify(said));
       });
@@ -125,6 +127,11 @@ export function start(program) {
   // A file and no pipe: a process that outlives the browser would keep a pipe open.
   const words = join(profile, "stderr");
   const stderr = openSync(words, "w");
+  // Chrome binds a socket below its TMPDIR, whose path has room for 107 bytes, and a builder's
+  // is longer. So it gets its profile by this process's descriptor, a short path that its own
+  // processes can follow too. What it leaves there goes with the profile.
+  const held = process.platform === "linux" ? openSync(profile, constants.O_RDONLY | constants.O_DIRECTORY) : null;
+  const env = held === null ? process.env : { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${held}` };
   const child = spawn(program, [
     "--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`, "--no-first-run",
     // It opens the test's own page alone, and a builder's container has no right to a sandbox.
@@ -132,7 +139,7 @@ export function start(program) {
     // It looks for a proxy for half a minute where the host names none.
     "--no-proxy-server", "--disable-background-networking", "--disable-component-update", "--disable-sync",
     "--disable-dev-shm-usage", "--disable-extensions", "--hide-scrollbars", "about:blank",
-  ], { stdio: ["ignore", "ignore", stderr, "pipe", "pipe"] });
+  ], { stdio: ["ignore", "ignore", stderr, "pipe", "pipe"], env });
   closeSync(stderr);
   const [to, from] = [child.stdio[3], child.stdio[4]];
   const [asked, heard] = [new Map(), new Set()];
@@ -189,6 +196,7 @@ export function start(program) {
       // A process that outlives it may hold the other ends.
       to.destroy();
       from.destroy();
+      if (held !== null) closeSync(held);
       // One that was killed may leave processes that still write there for a moment.
       rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
       if (stuck) throw stuck;
@@ -198,9 +206,9 @@ export function start(program) {
 
 /** The page, open in a window of `chrome` of its own and connected. `media`: the reader's settings;
  *  `session`: what `api/session` says of who is signed in; `past`: the versions of each line;
- *  `find`: what answers a search. */
-export async function open(chrome, web, { session = { sign_in: false }, past = {}, find = () => [503, { error: "no hub" }], ...settings } = {}) {
-  const site = await serve(web, session, past, find);
+ *  `find`: what answers a search; `say`: what answers a message; `first`: what runs in the page before its own scripts. */
+export async function open(chrome, web, { session = { sign_in: false }, past = {}, find = () => [503, { error: "no hub" }], say = () => [503, { error: "no hub" }], ...settings } = {}) {
+  const site = await serve(web, session, past, find, say);
   try {
     return await show(chrome, site, settings);
   } catch (e) {
@@ -210,7 +218,7 @@ export async function open(chrome, web, { session = { sign_in: false }, past = {
   }
 }
 
-async function show(chrome, site, { width = 1280, height = 900, media = [] }) {
+async function show(chrome, site, { width = 1280, height = 900, media = [], first = null }) {
   const { browserContextId } = await chrome.call("Target.createBrowserContext");
   const { targetId } = await chrome.call("Target.createTarget", { url: "about:blank", browserContextId, newWindow: true });
   const { sessionId } = await chrome.call("Target.attachToTarget", { targetId, flatten: true });
@@ -227,6 +235,7 @@ async function show(chrome, site, { width = 1280, height = 900, media = [] }) {
   await call("Page.enable");
   await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
   await call("Emulation.setEmulatedMedia", { features: media });
+  if (first) await call("Page.addScriptToEvaluateOnNewDocument", { source: `(${first})()` });
   const there = site.reader();
   await call("Page.navigate", { url: site.url });
   await chrome.wait("the page asks for api/live", there);

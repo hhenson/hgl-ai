@@ -439,6 +439,8 @@ fn str_of<'a>(req: &'a Value, k: &str) -> &'a str {
 }
 
 fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
+    // The bridge calls this at its own interval, so nothing outstays its time for long.
+    expire(cfg, account);
     login_of(cfg, account, Some("no-login"))?;
     let got = runtime(crate::agy::usage::collect(cfg, account))?;
     match got {
@@ -448,6 +450,32 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
             format!("the login {account} is not signed in"),
         )),
         Err(s) => Err(refuse(s.code, s.why)),
+    }
+}
+
+/// Delete the transcripts of ended tasks whose time is up; nothing waits for it. As for
+/// forget, the account's store is enough: the native login may be gone.
+fn expire(cfg: &Config, account: &str) {
+    if cfg.account.as_deref() != Some(account) {
+        return;
+    }
+    let gone = match (&cfg.kept.unsure, cfg.logins.checked(account)) {
+        (_, Err(LoginError::Missing(_))) => return,
+        (Some(why), _) => Err(io::Error::other(why.clone())),
+        (None, Err(e)) => Err(io::Error::other(e.to_string())),
+        (None, Ok(login)) => session::expire(&login, cfg.keep_transcripts(), chrono::Utc::now()),
+    };
+    if let Err(e) = gone {
+        tracing::warn!("deleting the old transcripts: {e}");
+    }
+}
+
+/// A time in its largest whole unit, as the host file has it.
+fn in_words(time: std::time::Duration) -> String {
+    match time.as_secs() {
+        t if t % 86_400 == 0 => format!("{}d", t / 86_400),
+        t if t % 3600 == 0 => format!("{}h", t / 3600),
+        t => format!("{t}s"),
     }
 }
 
@@ -565,6 +593,7 @@ fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
 fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let account = str_of(req, "account");
+    expire(cfg, account);
     let login = login_of(cfg, account, Some("no-login"))?;
     let unusable = |e| refuse(None, format!("the binding's directory: {e}"));
     // A busy binding is refused before the CLI is asked for its version.
@@ -594,9 +623,13 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
-    let forgotten = match store_of(cfg, str_of(req, "account"), "no-login")? {
+    let account = str_of(req, "account");
+    let forgotten = match store_of(cfg, account, "no-login")? {
         Some(login) => {
-            session::forget(&login, &b).map_err(|e| refuse(None, format!("forgetting: {e}")))?
+            let forgotten = session::forget(&login, &b, chrono::Utc::now())
+                .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
+            expire(cfg, account);
+            forgotten
         }
         None => false,
     };
@@ -616,8 +649,12 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
     };
     let cleanup = cfg.cleanup();
     let in_force = format!(
-        "usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}",
-        cfg.usage_timeout, cleanup.gone, cleanup.drain
+        "usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}, \
+         keep_transcripts {}",
+        cfg.usage_timeout,
+        cleanup.gone,
+        cleanup.drain,
+        in_words(cfg.keep_transcripts())
     );
     let bad: Vec<_> = cfg
         .kept
@@ -633,6 +670,17 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             format!("correct [{UNIT}] of the host file"),
         )
     }];
+    if let Some(why) = &cfg.kept.unsure {
+        let file = cfg.logins.root.join(crate::agy::kept::FILE);
+        out.push(Check::warn(
+            "transcripts",
+            format!("no transcript of an ended task is deleted: {why}"),
+            format!(
+                "correct [{UNIT}] of the host file, and make {} a file that can be replaced",
+                file.display()
+            ),
+        ));
+    }
     let spec = proc::CmdSpec {
         program: cfg.program.clone(),
         args: Vec::new(),
@@ -785,23 +833,21 @@ mod tests {
         assert_eq!(code(&accepts(&bad).unwrap_err()), "bad-tags");
     }
 
-    /// Item 9 of the #2416 ruling: where and forget refuse a seat that is a control seat
-    /// alone, and name the login that is missing.
+    /// #4801: where and forget refuse a control seat that has a repo and an issue (that is
+    /// a topic sent with the wrong kind), and name the login that is missing.
     #[test]
-    fn where_and_forget_refuse_a_control_seat_alone() {
+    fn where_and_forget_refuse_a_control_seat_with_a_topic() {
         let d = tempfile::tempdir().unwrap();
         let cfg = cfg(d.path());
         hgl_ai_kit::adaptor::login::private_dir(&cfg.home.join(crate::agy::auth::NATIVE)).unwrap();
         let control = json!({"account": "agy-a",
-                             "binding": binding(json!({"kind": "control", "name": "controller"}))});
+                             "binding": binding(json!({"kind": "control", "name": "triage",
+                                                       "repo": "demo", "issue": 12}))});
         for f in [where_, forget] {
             let e = f(&cfg, &control).unwrap_err();
             let v = &e.downcast_ref::<WithValue>().unwrap().value;
             assert!(
-                v["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("a control seat alone"),
+                v["error"].as_str().unwrap().contains("a control seat"),
                 "{v}"
             );
         }

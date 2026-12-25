@@ -1,0 +1,25 @@
+{
+  "seat": {"kind": "worker", "role": "review-final", "repo": "x", "issue": 7},
+  "repo": "x",
+  "issue": 7,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "worker-a",
+      "model": "vendor/model-1",
+      "session": "vendor/model-1-[review-final-x#7]"
+    }
+  ],
+  "asks": [
+    {
+      "id": "ask-custom-final-review-x",
+      "kind": "build",
+      "ref": "20261220-050100-ab0003",
+      "turn": "20261220T045000Z-host-a-review-final-x-7-1-1",
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "purpose": "custom"
+    }
+  ],
+  "handoff": {"revision": 1, "turn": "20261220T045000Z-host-a-review-final-x-7-1-1"}
+}

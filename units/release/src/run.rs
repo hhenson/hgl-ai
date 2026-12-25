@@ -2,9 +2,13 @@
 //! pieces that publish write the rest (hgl-ai#4353 and after).
 
 use anyhow::{Context as _, Result, ensure};
-use hgl_ai_kit::{Hub, hub::Revision, key_token, read_key_token};
+use hgl_ai_kit::{
+    Hub,
+    hub::{Revision, is_id},
+    key_token, read_key_token,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{list::Names, schema};
 
@@ -111,6 +115,8 @@ pub enum StepState {
 pub struct Step {
     pub name: String,
     pub state: StepState,
+    /// When it came to this state.
+    pub at: Option<String>,
     pub tries: Option<u64>,
     pub until: Option<String>,
     pub url: Option<String>,
@@ -133,6 +139,8 @@ pub struct Stop {
     pub reason: String,
     pub command: Option<String>,
     pub at: String,
+    /// Its own, which the event of it has. `None`: it is from before.
+    pub id: Option<String>,
 }
 
 /// The parts of a run that this version of the unit reads.
@@ -182,6 +190,49 @@ impl Run {
     pub fn done(&self, name: &str) -> bool {
         self.step(name)
             .is_some_and(|s| matches!(s.state, StepState::Done | StepState::SetAside))
+    }
+}
+
+/// Whether the tag of the run can be there, by its document as it is, also where that cannot be
+/// read. Such a run is abandoned and not withdrawn.
+pub fn may_have_tag(value: &Value) -> bool {
+    let mut steps = value["steps"].as_array().into_iter().flatten();
+    value["state"] == "publishing" || steps.any(|step| step["name"] == "tag")
+}
+
+/// The command that ends a run whose document cannot be read, or that cannot be withdrawn.
+pub fn way_past(repo: &str, value: &Value) -> String {
+    if !may_have_tag(value) {
+        return format!("hgl-ai release withdraw {repo}");
+    }
+    let version = version_of(value).unwrap_or("VERSION");
+    format!("hgl-ai release abandon {repo} {version}")
+}
+
+/// The version of a run, by its document as it is, where a request can name it.
+pub fn version_of(value: &Value) -> Option<&str> {
+    value["version"].as_str().filter(|version| {
+        let asked = json!({ "action": "abandon", "repo": "any", "version": version });
+        schema::accepts("req.release.run.v1", &asked)
+    })
+}
+
+/// What a request names a run by that has no id to be named by, before the revision.
+const UNREAD: &str = "unread-";
+
+/// The id of a run, by its document as it is, where a request can name it. One that looks like
+/// a revision is not taken: such a name is always the revision's, so it is no other run's.
+pub fn id_of(value: &Value) -> Option<&str> {
+    let id = value["id"].as_str();
+    id.filter(|id| is_id(id) && !id.starts_with(UNREAD))
+}
+
+/// What a request names the run by, so that it acts on no other: its id. Where that cannot be
+/// read it is the revision of its document, which rises with each write.
+pub fn handle(doc: &Doc) -> String {
+    match id_of(&doc.value) {
+        Some(id) => id.to_owned(),
+        None => format!("{UNREAD}{}", doc.revision),
     }
 }
 

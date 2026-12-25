@@ -11,7 +11,9 @@ use serde_json::json;
 
 use crate::clock::utc_stamp;
 use crate::hub::memory::MemoryHub;
-use crate::hub::{Answer, Deliveries, Delivery, Draft, Hub, HubError, Revision, SendReceipt};
+use crate::hub::{
+    Answer, Deliveries, Delivery, Doc, Draft, Held, Hub, HubError, Revision, SendReceipt,
+};
 use crate::{
     Clock, Ctx, EventStep, Message, Place, Reply, Running, ScriptedClock, Seat, SeatKind, Service,
     Unit,
@@ -128,6 +130,9 @@ pub async fn run(f: &dyn Fixture) {
     watches_a_document(f).await;
     watches_a_set_of_documents(f).await;
     Box::pin(ends_a_watch_with_its_bucket(f)).await;
+    Box::pin(holds_a_set_of_documents(f)).await;
+    Box::pin(holds_what_was_written_before_it_was_asked(f)).await;
+    Box::pin(holds_a_bucket_made_again(f)).await;
     deletes_only_the_current_revision(f).await;
     refuses_what_the_names_do_not_grant(f).await;
     refuses_what_no_reader_reads(f).await;
@@ -851,40 +856,49 @@ pub async fn answers_a_request(f: &dyn Fixture) {
     assert_eq!(reply.env.sender, "answerer");
 }
 
-/// A refusal that is to give way to an answer already there (hgl-ai#3236): `answer_first`
-/// stores the reply only where the subject holds none, and `answer` replaces.
+/// The kit's own refusal as late (hgl-ai#3236): `answer` stores it only where the subject
+/// holds no reply. One given again, `repeated`, and one for another reason replace.
 pub async fn answers_first_only_where_none(f: &dyn Fixture) {
     let asker = f.connect("asker").await;
     let unit = f.connect("answerer").await;
     let until = f.clock().now() + chrono::Duration::seconds(30);
     let mut taken = unit.requests("answerer").await.unwrap();
-    let draft = || Draft::new("req.answerer.add", json!({ "a": 7 })).id("first-only");
-    let done = |id: &str| json!({ "id": id, "state": "done", "value": 8 });
-    let refused = |id: &str| json!({ "id": id, "state": "refused", "reason": "late" });
-    let ask = asker.request(draft(), until);
-    let serve = async {
-        let got = next(&mut taken).await;
-        let m = got.message.as_ref().unwrap().clone();
-        // The subject holds none: stored.
-        assert!(unit.answer_first(&m, done(&m.env.id)).await.unwrap());
-        (m, got)
-    };
-    let (answer, (m, got)) = tokio::join!(ask, serve);
-    assert_eq!(reply(answer).body, done("first-only"));
-    // It holds one: a refusal that comes after it is not stored.
-    assert!(!unit.answer_first(&m, refused("first-only")).await.unwrap());
-    assert_eq!(
-        reply(asker.request(draft(), until).await).body,
-        done("first-only")
-    );
-    // The plain answer replaces, as it always did.
-    unit.answer(&m, refused("first-only")).await.unwrap();
-    assert_eq!(
-        reply(asker.request(draft(), until).await).body,
-        refused("first-only")
-    );
-    // Kept until now: a retry joins a request that is not yet acknowledged.
-    got.ack().await.unwrap();
+    let late = || Reply::refused(crate::way::LATE);
+    for (id, first) in [("late-first", late()), ("done-first", Reply::done())] {
+        let draft = || Draft::new("req.answerer.add", json!({ "a": 7 })).id(id);
+        let ask = asker.request(draft(), until);
+        let serve = async {
+            let got = next(&mut taken).await;
+            let m = got.message.as_ref().unwrap().clone();
+            // The subject holds none: stored, also a late refusal.
+            unit.answer(&m, first.body(id)).await.unwrap();
+            (m, got)
+        };
+        let (answer, (m, got)) = tokio::join!(ask, serve);
+        assert_eq!(reply(answer).body, first.body(id));
+        for (next, kept) in [
+            (Reply::done(), false),
+            // It holds one: a refusal as late that comes after it is not stored.
+            (late(), true),
+            (late().repeated(), false),
+            (late(), true),
+            (Reply::refused("late"), false),
+            (late(), true),
+        ] {
+            let before = reply(asker.request(draft(), until).await).body;
+            unit.answer(&m, next.body(id)).await.unwrap();
+            let after = reply(asker.request(draft(), until).await).body;
+            let want = if kept { before } else { next.body(id) };
+            assert_eq!(after, want, "{next:?}");
+        }
+        // `answer_first` is the same, for a wrapper that passes it on.
+        let before = reply(asker.request(draft(), until).await).body;
+        assert!(unit.answer_first(&m, late().body(id)).await.unwrap());
+        let after = reply(asker.request(draft(), until).await).body;
+        assert_eq!(after, before);
+        // Kept until now: a retry joins a request that is not yet acknowledged.
+        got.ack().await.unwrap();
+    }
 }
 
 struct Intake(tokio::sync::mpsc::UnboundedSender<Message>);
@@ -1115,9 +1129,15 @@ impl Unit for Worker {
 }
 
 async fn start_worker(f: &dyn Fixture, identity: &str) -> Running {
+    start_reader(f, identity, &[]).await
+}
+
+/// [`start_worker`], where the requests `read_only` only read.
+async fn start_reader(f: &dyn Fixture, identity: &str, read_only: &[&str]) -> Running {
     Service::new("per-host", "v1", f.connect(identity).await)
         .boot(f.clock().now(), Some("Machine-Name"))
         .started(f.clock().now())
+        .read_only(read_only)
         .start(Worker)
         .await
         .unwrap()
@@ -1288,6 +1308,44 @@ async fn the_destination_does_not_answer_the_redelivered_original() {
     b.stop().await.unwrap();
 }
 
+/// A shared request that only reads has no `request-host` document. A passes it to B and
+/// stops before acknowledging the original; given again, the original is passed again, and
+/// the hub keeps the one pass. B alone answers, once.
+#[cfg(test)]
+#[tokio::test]
+async fn a_read_passed_twice_is_one_pass_and_leaves_no_document() {
+    let f = Memory::default();
+    let read = &["work.item"];
+    let asker = f.connect("asker").await;
+    let a = start_reader(&f, "per-host.host-a", read).await;
+    f.hub.cut("ack:REQ/1", 0);
+    let work = Draft::new("req.per-host.work.item", json!({"owner":"host-b"})).id("read");
+    let ask = asker.request(work, f.clock.now() + chrono::Duration::seconds(30));
+    tokio::pin!(ask);
+    tokio::select! {
+        stopped = a.join() => assert!(matches!(stopped, Err(HubError::Unreachable { .. }))),
+        r = &mut ask => panic!("answer before the destination started: {r:?}"),
+    }
+    let mut a = start_reader(&f, "per-host.host-a", read).await;
+    let original = Place::new("REQ", 1);
+    let status = a.wait(|s| s.settled.contains(&original)).await;
+    assert_eq!(status.passed, [(original, Place::new("REQ", 2))]);
+    let mut b = start_reader(&f, "per-host.host-b", read).await;
+    let done = reply(ask.await);
+    assert_eq!(done.env.sender, "per-host.host-b");
+    assert_eq!(done.body["value"], json!({"owner":"host-b"}));
+    let status = b.wait(|s| !s.settled.is_empty()).await;
+    assert_eq!(status.settled, [Place::new("REQ", 2)]);
+    assert_eq!(f.hub.replies().len(), 1);
+    let stored = f.hub.stored();
+    let requests = stored.iter().filter(|s| s.place.stream == "REQ");
+    assert_eq!(requests.count(), 2);
+    let kept = |w: &crate::hub::memory::Write| w.name.contains(".request-");
+    assert!(!f.hub.writes().iter().any(kept));
+    a.stop().await.unwrap();
+    b.stop().await.unwrap();
+}
+
 /// A claimed the shared request locally but stopped before replying. B passes
 /// it back to A and stops before acknowledging the original. Deliver the pass
 /// in time and the original after expiry, as two JetStream queues can do.
@@ -1369,6 +1427,125 @@ pub async fn fetches_a_message_by_id(f: &dyn Fixture) {
     assert_eq!(got.place, p.place);
     assert_eq!(got.body["n"], 7);
     assert_eq!(hub.fetch("none").await.unwrap(), None);
+}
+
+/// Files, each a name and its text.
+pub type Files = Vec<(String, String)>;
+
+/// The `hub.toml` and the `unit.toml` of each unit of [`fetches_by_the_reads_of_its_unit`],
+/// each a name and its text. `teller` writes events and notes. `sender` writes notes and
+/// reads none; `asker` writes them, and a row gives it their read, and one that of `teller`'s
+/// documents; `reader` reads one event and writes no note.
+pub fn units_that_fetch() -> (Files, Files) {
+    let row = |target: &str, access: &str| {
+        format!("[[access]]\naccess = \"{access}\"\ntarget = {{ {target} }}\n")
+    };
+    let writes = row("kind = \"subjects\", subject = \"note.>\"", "w");
+    let reads = row("kind = \"stream\", stream = \"NOTE\"", "r")
+        + &row(
+            "kind = \"keys\", bucket = \"doc_teller\", keys = \">\"",
+            "r",
+        );
+    let units = [
+        ("teller", writes.clone(), ""),
+        ("sender", writes.clone(), "\"evt.teller.said.v1\""),
+        ("asker", writes + &reads, "\"evt.teller.said.v1\""),
+        ("reader", String::new(), "\"evt.teller.said.v1\""),
+    ];
+    let hub = |(unit, rows, _): &(&str, String, &str)| {
+        let text = format!("unit = \"{unit}\"\nidentity = \"{unit}\"\n{rows}");
+        (format!("{unit}/hub.toml"), text)
+    };
+    let own = |(unit, _, consumes): &(&str, String, &str)| {
+        let text = format!("name = \"{unit}\"\nconsumes = [{consumes}]\n");
+        (format!("units/{unit}/unit.toml"), text)
+    };
+    (
+        units.iter().map(hub).collect(),
+        units.iter().map(own).collect(),
+    )
+}
+
+/// What a fetch says to each unit of [`units_that_fetch`], on a hub that holds them to both
+/// their files (hgl-ai#5184). `connect` gives the hub as one of them, and `remove` takes the
+/// message at a place out of it, as its age does.
+pub async fn fetches_by_the_reads_of_its_unit(
+    connect: impl AsyncFn(&str) -> Arc<dyn Hub>,
+    remove: impl AsyncFn(&Place),
+) {
+    let teller = connect("teller").await;
+    for (kind, id) in [("evt.teller.said", "said"), ("evt.teller.other", "other")] {
+        teller.publish(event(kind, 1).id(id)).await.unwrap();
+    }
+    let note = |id: &str| Draft::new("note.assign", json!({})).id(id);
+    let asker = connect("asker").await;
+    let sender = connect("sender").await;
+    let reader = connect("reader").await;
+    // The event that each consumes; first, so that each has read the events once.
+    for hub in [&asker, &sender, &reader] {
+        assert!(hub.fetch("said").await.unwrap().is_some());
+    }
+    // It may read the notes: an event not yet out is none, then is there; so is its note.
+    assert_eq!(asker.fetch("later").await.unwrap(), None);
+    asker
+        .publish(event("evt.asker.x", 1).id("later"))
+        .await
+        .unwrap();
+    assert!(asker.fetch("later").await.unwrap().is_some());
+    assert_eq!(asker.fetch("mine").await.unwrap(), None);
+    let mine = asker.send_note("desk_a", note("mine")).await.unwrap();
+    let got = asker.fetch("mine").await.unwrap().unwrap();
+    assert_eq!(got.place, mine.place);
+    // It writes notes and reads none: it is not told that its own note is not there, and an
+    // id of nothing may be of one.
+    sender.send_note("desk_a", note("sent")).await.unwrap();
+    for id in ["sent", "mine", "none"] {
+        let refused = sender.fetch(id).await;
+        assert!(
+            matches!(&refused, Err(HubError::Denied { subject, .. }) if subject == "note.>"),
+            "{id}: {refused:?}"
+        );
+    }
+    // It has sent no note, and is not told of one.
+    for id in ["sent", "none"] {
+        assert_eq!(reader.fetch(id).await.unwrap(), None, "{id}");
+    }
+    // An event that it does not consume is refused, and not passed off as none.
+    let refused = reader.fetch("other").await;
+    assert!(matches!(refused, Err(HubError::Denied { .. })));
+    // An event that the hub no longer holds is as one that it never had, also to who had it.
+    let gone = event("evt.teller.said", 2).id("gone");
+    let gone = teller.publish(gone).await.unwrap().place;
+    for hub in [&asker, &sender, &reader] {
+        assert!(hub.fetch("gone").await.unwrap().is_some());
+    }
+    remove(&gone).await;
+    assert_eq!(asker.fetch("gone").await.unwrap(), None);
+    assert_eq!(reader.fetch("gone").await.unwrap(), None);
+    let refused = sender.fetch("gone").await;
+    assert!(
+        matches!(&refused, Err(HubError::Denied { subject, .. }) if subject == "note.>"),
+        "{refused:?}"
+    );
+    // Nor does it hide a note with its id.
+    let same = asker.send_note("desk_a", note("gone")).await.unwrap();
+    let got = asker.fetch("gone").await.unwrap().unwrap();
+    assert_eq!(got.place, same.place);
+    // A row of every key gives each read of the documents.
+    let name = "doc.teller.a.x";
+    let first = teller.doc_create(name, json!(1)).await.unwrap();
+    let second = teller.doc_update(name, json!(2), first).await.unwrap();
+    let doc = asker.doc_get(name).await.unwrap().unwrap();
+    assert_eq!((doc.value, doc.revision), (json!(2), second));
+    assert!(asker.doc_get_at(name, second).await.unwrap().is_some());
+    assert_eq!(asker.doc_keys("doc.teller.").await.unwrap(), [name]);
+    let mut watch = asker.doc_watch(name).await.unwrap();
+    assert_eq!(watch.next().await.unwrap().unwrap().revision, second);
+    let held = asker.doc_hold("doc.teller.a.").await.unwrap();
+    assert!(held.newest().await.unwrap().contains_key(name));
+    asker.stream_state("doc.teller.>").await.unwrap();
+    let refused = sender.doc_get(name).await;
+    assert!(matches!(refused, Err(HubError::Denied { .. })));
 }
 
 pub async fn reads_a_message_at_its_place(f: &dyn Fixture) {
@@ -1721,6 +1898,145 @@ pub async fn ends_a_watch_with_its_bucket(f: &dyn Fixture) {
     }
     for revision in [first, next] {
         assert_eq!(fresh.next().await.unwrap().unwrap().revision, revision);
+    }
+}
+
+/// The names, values and revisions of a held set now.
+async fn newest(held: &Held) -> Vec<(String, serde_json::Value, Revision)> {
+    let docs = held.newest().await.unwrap();
+    assert!(docs.iter().all(|(name, doc)| *name == doc.name));
+    let row = |d: &Arc<Doc>| (d.name.clone(), d.value.clone(), d.revision);
+    docs.values().map(row).collect()
+}
+
+/// A held set is the documents under its prefix, as `doc_get` gives each: also after more
+/// writes than the hub keeps revisions, deletions, and more documents than one read has.
+pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
+    let hub = f.connect("shelf").await;
+    let reader = f.connect("rights").await;
+    let (a, b, c) = ("doc.shelf.held.a", "doc.shelf.held.b.2", "doc.shelf.held.c");
+    let held = reader.doc_hold("doc.shelf.held.").await.unwrap();
+    assert_eq!(newest(&held).await, []);
+    hub.doc_create("doc.shelf.heldover", json!(0))
+        .await
+        .unwrap();
+    assert_eq!(newest(&held).await, []);
+
+    let mut ra = hub.doc_create(a, json!(0)).await.unwrap();
+    let rb = hub.doc_create(b, json!(1)).await.unwrap();
+    let rc = hub.doc_create(c, json!(null)).await.unwrap();
+    let was = held.newest().await.unwrap();
+    assert_eq!(*was[a], hub.doc_get(a).await.unwrap().unwrap());
+    assert_eq!(was[c].revision, rc, "a stored null is a document");
+
+    // What was not written is the same value, and the answer before stays as it was.
+    ra = hub.doc_update(a, json!(1), ra).await.unwrap();
+    let is = held.newest().await.unwrap();
+    assert_eq!((&is[a].value, is[a].revision), (&json!(1), ra));
+    assert!(Arc::ptr_eq(&was[b], &is[b]) && Arc::ptr_eq(&was[c], &is[c]));
+    assert_eq!((was.len(), &was[a].value), (3, &json!(0)));
+
+    // Revisions that were not read before a later one, or a deletion, took their place.
+    for n in 2..=10 {
+        ra = hub.doc_update(a, json!(n), ra).await.unwrap();
+    }
+    hub.doc_delete(c, rc).await.unwrap();
+    let is = held.newest().await.unwrap();
+    assert_eq!(is.keys().collect::<Vec<_>>(), [a, b]);
+    assert_eq!((&is[a].value, is[a].revision), (&json!(10), ra));
+
+    hub.doc_delete(b, rb).await.unwrap();
+    let rb = hub.doc_create(b, json!(2)).await.unwrap();
+    let rc = hub.doc_create(c, json!(3)).await.unwrap();
+    hub.doc_delete(c, rc).await.unwrap();
+    let want = [(a.into(), json!(10), ra), (b.into(), json!(2), rb)];
+    assert_eq!(newest(&held).await, want);
+    // Two that ask at once, and one that begins now.
+    let (one, two) = tokio::join!(newest(&held), newest(&held));
+    assert_eq!((&one[..], &two[..]), (&want[..], &want[..]));
+    let fresh = reader.doc_hold("doc.shelf.held.").await.unwrap();
+    assert_eq!(newest(&fresh).await, want);
+
+    hub.doc_delete(a, ra).await.unwrap();
+    hub.doc_delete(b, rb).await.unwrap();
+    assert_eq!(newest(&held).await, []);
+
+    // More than one read of them, by a set that has read some and by one that has not.
+    let mut many = Vec::new();
+    for n in 0..300 {
+        let name = format!("doc.shelf.held.n{n:03}");
+        let r = hub.doc_create(&name, json!(n)).await.unwrap();
+        many.push((name, json!(n), r));
+    }
+    assert_eq!(newest(&held).await, many);
+    let fresh = reader.doc_hold("doc.shelf.held.").await.unwrap();
+    assert_eq!(newest(&fresh).await, many);
+
+    for not in ["doc.shelf.held", "doc.shelf", "doc.", "", "evt.shelf."] {
+        let refused = hub.doc_hold(not).await.map(drop);
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+    }
+}
+
+/// `newest()` has each write that had its answer when it was called, on another connection
+/// too, while one goes on writing; a deletion likewise.
+pub async fn holds_what_was_written_before_it_was_asked(f: &dyn Fixture) {
+    let hub = f.connect("shelf").await;
+    let held = f.connect("rights").await;
+    let held = held.doc_hold("doc.shelf.seen.").await.unwrap();
+    let (name, other) = ("doc.shelf.seen.a", "doc.shelf.seen.b");
+    let mut at = hub.doc_create(name, json!(0)).await.unwrap();
+    for n in 1..=100 {
+        at = hub.doc_update(name, json!(n), at).await.unwrap();
+        assert_eq!(held.newest().await.unwrap()[name].value, json!(n));
+        let r = hub.doc_create(other, json!(n)).await.unwrap();
+        assert_eq!(held.newest().await.unwrap()[other].revision, r);
+        hub.doc_delete(other, r).await.unwrap();
+        assert!(!held.newest().await.unwrap().contains_key(other));
+    }
+    // Each write that had its answer is asked for while the next ones are made.
+    let (tell, mut told) = tokio::sync::mpsc::channel(1);
+    let write = async move {
+        for n in 101..=300u64 {
+            at = hub.doc_update(name, json!(n), at).await.unwrap();
+            tell.send(n).await.unwrap();
+        }
+    };
+    let read = async {
+        while let Some(n) = told.recv().await {
+            let docs = held.newest().await.unwrap();
+            assert!(docs[name].value.as_u64().unwrap() >= n);
+        }
+    };
+    tokio::join!(write, read);
+}
+
+/// A bucket made again has none of the documents of the old one, whether it ends before
+/// what the set has read, at the same revision or after it.
+pub async fn holds_a_bucket_made_again(f: &dyn Fixture) {
+    let hub = f.connect("shelf").await;
+    let (old, new) = ("doc.shelf.made.old", "doc.shelf.made.new");
+    for past in [None, Some(-1), Some(0), Some(1)] {
+        f.remake("KV_doc_shelf").await;
+        let held = hub.doc_hold("doc.shelf.made.").await.unwrap();
+        hub.doc_create("doc.shelf.made.older", json!(0))
+            .await
+            .unwrap();
+        hub.doc_create("doc.shelf.other", json!(0)).await.unwrap();
+        let last = hub.doc_create(old, json!("old")).await.unwrap();
+        assert_eq!(newest(&held).await.len(), 2);
+        f.remake("KV_doc_shelf").await;
+        let Some(past) = past else {
+            assert_eq!(newest(&held).await, []);
+            continue;
+        };
+        let mut at = hub.doc_create(new, json!(0)).await.unwrap();
+        while at.0 < last.0.saturating_add_signed(past) {
+            at = hub.doc_update(new, json!(at.0), at).await.unwrap();
+        }
+        let docs = newest(&held).await;
+        assert_eq!(docs.len(), 1, "{past}: {docs:?}");
+        assert_eq!((docs[0].0.as_str(), docs[0].2), (new, at), "{past}");
     }
 }
 

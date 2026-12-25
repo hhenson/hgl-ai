@@ -12,16 +12,18 @@ use hgl_ai_kit::{
 };
 use hgl_ai_release::{
     List,
-    command::{Cmd, parse, plan, prepare, status, sync},
+    command::{Cmd, act, parse, plan, prepare, status, sync},
     figures::Live,
     forge::{self, Fleet},
     git::{Copies, Shelf},
     github::{Client, http::Http, proof::prove},
     installed::Installed,
     prepare::Preparer,
+    revoked::Rules,
     service,
     sources::{Absent, Forge},
     sync::Syncer,
+    way,
 };
 
 /// `[release]` of the service's host file, as far as it is fixed from its start.
@@ -61,6 +63,9 @@ impl command::Command for Release {
         if let Cmd::Plan(repo) = &cmd {
             return plan(&List::own()?, repo);
         }
+        if cmd == Cmd::Ways {
+            return Ok(way::list());
+        }
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -82,7 +87,11 @@ impl command::Command for Release {
                     } => prepare(hub.as_ref(), repo, version.as_deref(), *wait).await,
                     Cmd::Sync { repo, wait } => sync(hub.as_ref(), repo, *wait).await,
                     Cmd::Status { wait } => status(hub.as_ref(), &List::own()?, *wait).await,
-                    Cmd::Serve | Cmd::Plan(_) | Cmd::GithubProof(_) => unreachable!("done above"),
+                    Cmd::Act(asked) => act(hub.as_ref(), asked).await,
+                    Cmd::Override(order) => way::send(hub.as_ref(), order).await,
+                    Cmd::Serve | Cmd::Plan(_) | Cmd::Ways | Cmd::GithubProof(_) => {
+                        unreachable!("done above")
+                    }
                 }
             })
     }
@@ -138,7 +147,14 @@ async fn serve(host_file: PathBuf) -> Result<command::Done> {
         forge.clone(),
         github.clone(),
     );
-    let preparer = Preparer::new(hub.clone(), list, figures, forge, github);
+    let preparer = Preparer::new(
+        hub.clone(),
+        list,
+        figures,
+        forge,
+        github,
+        Rules::new(Some(host_file.clone())),
+    );
     let installed = Installed::new(Some(host_file));
     let running = service::start(hub, preparer, syncer, installed).await?;
     running.join().await?;

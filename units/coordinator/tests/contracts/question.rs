@@ -186,7 +186,10 @@ async fn an_edit_that_takes_the_question_out_of_the_text_starts_the_task() {
     handled(&ctx, &m).await;
     assert!(assigned(&p).is_empty());
 
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     text(&p, "Nothing to decide.").await;
     p.hub.until(|_| !wakes(&p).is_empty()).await;
     watch.abort();
@@ -205,7 +208,10 @@ async fn a_question_about_an_idle_task_offers_its_place() {
         binding.as_object_mut().unwrap().remove("worker");
         seat_doc(&p, 2385, json!([binding]), json!({})).await;
         let answering = p.answer_requests(&unit).await;
-        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            ctx.hub.clone(),
+            Default::default(),
+        ));
         if named {
             ask(&p, Q, Some("hgl-ai#2385")).await;
         } else {
@@ -246,7 +252,10 @@ async fn an_edit_names_a_question_of_a_worker_that_was_bound_after_it() {
     seat_doc(&p, 500, json!([binding]), json!({})).await;
     ask(&p, Q, None).await;
     ask(&p, OTHER, Some("hgl-ai#500")).await;
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     p.hub.until(|_| !held(&p, 500).is_empty()).await;
     seat_doc(&p, 2385, json!([binding]), json!({})).await;
     text(&p, "Waits for q-0123abcd.").await;
@@ -304,6 +313,46 @@ async fn named_again(seen: bool) {
     assert!(answering.findings().is_empty());
 }
 
+/// The watcher is away while one question takes the place of another, and another
+/// event of the task has the coordinator list the new one first.
+#[tokio::test]
+async fn a_question_that_replaces_another_unseen_offers_the_place_again() {
+    let (p, unit, ctx, _) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut binding = bind_requests(&p)[0].body.clone();
+    binding.as_object_mut().unwrap().remove("worker");
+    seat_doc(&p, 2385, json!([binding]), json!({})).await;
+    let look = async || hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+    ask(&p, Q, Some("hgl-ai#2385")).await;
+    look().await;
+    handled(&ctx, &held(&p, 2385)[0]).await;
+    assert_eq!(assigned(&p), [2385, 77]);
+
+    answer(&p, Q, "answered").await;
+    ask(&p, OTHER, Some("hgl-ai#2385")).await;
+    // N is full, so this event offers no room itself.
+    let mut other = held(&p, 2385).remove(0);
+    other.env.id = "looks-again".into();
+    other.body["rule"] = json!("owner-question-over");
+    inject(&p, &mut other);
+    handled(&ctx, &other).await;
+    assert_eq!(assigned(&p), [2385, 77]);
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(2);
+    })
+    .await;
+    look().await;
+    let said = held(&p, 2385);
+    assert_eq!(said.len(), 2);
+    handled(&ctx, &said[1]).await;
+    assert_eq!(assigned(&p), [2385, 77, 66]);
+    // It is the same hold from here on.
+    look().await;
+    assert_eq!(held(&p, 2385).len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
 #[tokio::test]
 async fn the_operator_s_step_starts_a_held_task() {
     let (p, unit, ctx, m) = setup().await;
@@ -331,7 +380,7 @@ async fn why_names_each_question_that_holds_the_task() {
         repo: "hgl-ai".into(),
         issue: 2385,
     };
-    let (done, beside) = why::why(ctx.hub.as_ref(), &task).await.unwrap();
+    let (done, beside) = why::why(ctx.hub.as_ref(), &task, 64).await.unwrap();
     assert!(beside.is_empty(), "{beside:?}");
     let said = done.value["decisions"][0]["reason"].as_str().unwrap();
     assert!(

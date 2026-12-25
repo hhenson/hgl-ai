@@ -56,9 +56,13 @@ async fn tell<'a>(
         if list(value, "events").iter().any(draft) {
             continue;
         }
-        // The report, or this word, is here and waits for the asker's turn.
-        let mut notes = pending.clone().filter_map(|d| d.message.as_ref().ok());
-        if notes.any(|msg| replies::candidate(&bus.senders, value, ask, msg)) {
+        // The report, or this word, is here and waits for the asker's turn. One that is
+        // not proven ends no wait, and is held until this word does.
+        let mut here = false;
+        for msg in pending.clone().filter_map(|d| d.message.as_ref().ok()) {
+            here = here || replies::prove(bus, value, ask, msg).await?.is_some();
+        }
+        if here {
             continue;
         }
         if asked_at(bus, ask, id).await?.is_some_and(|at| !overdue(at)) {
@@ -128,11 +132,12 @@ fn open(value: &Value) -> bool {
 impl Bridge {
     /// At each beat, by the figure in force now: every seat that this bridge
     /// serves, and its topics. A seat whose notes given before a restart are
-    /// still to come may have its report among them, and waits.
+    /// still to come may have its report among them, and waits. So does one that is
+    /// held, and a topic whose document cannot be read.
     pub(super) async fn tell_unreported(&mut self) {
         let (bus, limit) = (&self.bus, self.state.tuning.helper_report_s);
         let now = bus.hub.clock().now();
-        let told = &mut self.state.told;
+        let (told, unread) = (&mut self.state.told, &self.state.unread);
         for (name, worker) in &mut self.bound {
             if let Some(pending) = worker.asks_here(&self.opts.host, now)
                 && open(&worker.seen)
@@ -142,11 +147,34 @@ impl Bridge {
             }
         }
         for (name, seat) in &mut self.seats {
-            if seat.retiring || seat.owed.out(now) {
+            if seat.retiring || seat.held.is_some() || !seat.owed.current(now) {
                 continue;
             }
-            for doc in std::iter::once(&seat.doc).chain(seat.topics.values()) {
-                let value = doc.lock().await.value.clone();
+            let mut docs = vec![seat.doc.clone()];
+            for (topic, doc) in &seat.topics {
+                // The reader that follows the topic can know before this seat does. Its
+                // record keeps the last value where the new one is no JSON.
+                let bound = self.bound.get(topic);
+                if !seat.unread.contains_key(topic)
+                    && !unread.contains_key(topic)
+                    && bound.is_none_or(|b| b.unread.is_none())
+                {
+                    docs.push(doc.clone());
+                }
+            }
+            for doc in docs {
+                let value = {
+                    let doc = doc.lock().await;
+                    // A topic's record is shared: another reader can have loaded a
+                    // revision that nobody can go by, and this seat not know it yet.
+                    let name = seat::name_of(&doc.name);
+                    if doc.revision.is_some()
+                        && seat::check(bus, name, doc.revision, &doc.value).is_err()
+                    {
+                        continue;
+                    }
+                    doc.value.clone()
+                };
                 if open(&value)
                     && let Err(error) = tell(bus, &value, seat.pending.iter(), limit, told).await
                 {
@@ -279,6 +307,31 @@ mod tests {
         look(&bus, &value, &[Delivery::detached(report)], &mut told).await;
         assert!(notes(&p).is_empty() && told.is_empty());
         look(&bus, &value, &[], &mut told).await;
+        assert_eq!(notes(&p).len(), 1);
+    }
+
+    /// A row that names no work is proven by its event alone. Where the hub let that go,
+    /// the report that is here ends nothing, so the wait ends by the word.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_that_is_not_proven_keeps_no_word_back() {
+        let (p, bus) = player();
+        p.clock.advance(chrono::Duration::seconds(9999));
+        let mut old = row("ask-a");
+        for key in ["ref", "ref_kind"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        let value = json!({"seat":worker(),"asks":[old]});
+        let env = json!({"id":"n-1","kind":"note.report","v":1,"time":"20261218T000000Z",
+            "sender":"bridge.two","role":"debugger","about":about(Some("ask-a")),
+            "to_parts":worker()});
+        let body = json!({"of":"debug","ask":"ask-a","run":RUN,"text":"Cause: a race."});
+        let bytes = serde_json::to_vec(&json!({"env":env,"body":body})).unwrap();
+        let report = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
+        let of = ("doc.bridge.seat.worker.impl.demo.12", &value);
+        let found = replies::admit(&bus, of, None, &report).await.unwrap();
+        assert!(found.is_none());
+        let pending = [Delivery::detached(report)];
+        look(&bus, &value, &pending, &mut BTreeSet::new()).await;
         assert_eq!(notes(&p).len(), 1);
     }
 

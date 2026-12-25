@@ -486,6 +486,7 @@ async fn gate_inputs<'a>(
             build_recipe: 41,
             test_recipe: 7,
             packed: std::collections::BTreeMap::new(),
+            base: None,
         },
     )]
     .into();

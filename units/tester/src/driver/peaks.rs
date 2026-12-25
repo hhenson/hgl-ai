@@ -1,7 +1,8 @@
 //! What each step was measured to use in its last runs (hgl-ai#4398). The hub's records
 //! of the runs hold it, so neither a restart nor the end of a task loses a peak.
+use super::figures::MOST_PEAK_RUNS;
 use crate::build::{StepStatus, StepSummary};
-use crate::config::{MOST_PEAK_RUNS, Peer};
+use crate::config::Peer;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -88,8 +89,9 @@ impl Peaks {
 #[cfg(test)]
 mod tests {
     use super::super::admission::{Client, Host, Permit};
+    use super::super::figures::Rules;
     use super::*;
-    use crate::{Step, config::Reserve};
+    use crate::Step;
     use std::sync::{Arc, Mutex};
 
     const GIB: u64 = 1 << 30;
@@ -102,14 +104,14 @@ mod tests {
     /// A pool with settings that the test changes, on a clock that it moves.
     struct Pool {
         host: Arc<Host>,
-        set: Arc<Mutex<Reserve>>,
+        set: Arc<Mutex<Rules>>,
     }
 
     impl Pool {
         fn new(gib: u64) -> (Self, impl Fn(u64)) {
             let mut host = Host::new(gib * GIB, 32, true);
             let clock = host.script_clock();
-            let set = Arc::new(Mutex::new(Reserve::default()));
+            let set = Arc::new(Mutex::new(Rules::of(gib * GIB)));
             let read = set.clone();
             host.follow(move || *read.lock().unwrap());
             (Self { host, set }, clock)
@@ -138,7 +140,7 @@ mod tests {
         // The first run: the recipe's figure, or the setting's where it has none.
         assert_eq!(pool.reserved("gate", &plain), 32 * GIB);
         assert_eq!(pool.reserved("gate", &capped), 4 * GIB);
-        pool.set.lock().unwrap().step_unmeasured_gib = 8;
+        pool.set.lock().unwrap().unmeasured = 8 * GIB;
         assert_eq!(pool.reserved("gate", &plain), 8 * GIB);
         assert_eq!(pool.reserved("gate", &capped), 4 * GIB);
 
@@ -193,7 +195,7 @@ mod tests {
         ran("r02", Some(16), 4 * GIB);
         assert_eq!(grant(&few), (16, 2048 + 256 + 14 * 1024));
         // Once a run had as many jobs, its peak counts, whatever the estimate says.
-        pool.set.lock().unwrap().step_peak_runs = 1;
+        pool.set.lock().unwrap().peak_runs = 1;
         ran("r03", Some(16), GIB);
         assert_eq!(grant(&few), (16, 1024 + 256));
         // An old record does not say how many: each job adds the estimate.
@@ -229,7 +231,7 @@ mod tests {
     fn a_high_peak_drops_out_after_the_set_number_of_runs() {
         let (pool, _) = Pool::new(48);
         let unit = step("unit", "");
-        pool.set.lock().unwrap().step_peak_runs = 3;
+        pool.set.lock().unwrap().peak_runs = 3;
         pool.ended("r01", "unit", StepStatus::Pass, 20 * GIB);
         for run in ["r02", "r03"] {
             pool.ended(run, "unit", StepStatus::Pass, 10 * GIB);
@@ -241,11 +243,11 @@ mod tests {
         pool.ended("r04", "unit", StepStatus::Pass, 10 * GIB);
         assert_eq!(pool.reserved("gate", &unit), 11 * GIB);
         // A changed setting counts from the next request, back to the older runs too.
-        pool.set.lock().unwrap().step_peak_runs = 4;
+        pool.set.lock().unwrap().peak_runs = 4;
         assert_eq!(pool.reserved("gate", &unit), 22 * GIB);
-        pool.set.lock().unwrap().step_peak_margin_percent = 50;
+        pool.set.lock().unwrap().margin = 50;
         assert_eq!(pool.reserved("gate", &unit), 30 * GIB);
-        pool.set.lock().unwrap().step_peak_runs = 0;
+        pool.set.lock().unwrap().peak_runs = 0;
         assert_eq!(pool.reserved("gate", &unit), 32 * GIB);
     }
 

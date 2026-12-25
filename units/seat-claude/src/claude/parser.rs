@@ -21,7 +21,10 @@ pub struct Parser {
     resets_hint: Option<String>,
     /// The CLI's version, from its `system` line.
     pub version: Option<String>,
-    /// A tool of the start event that no run may have (hgl-ai#3686).
+    /// Whether the start event (`init`) came. Others, as of a `SessionStart` hook, can
+    /// come before it, with the session's id too.
+    pub init: bool,
+    /// A tool that a `system` event lists and no run may have (hgl-ai#3686).
     pub denied_tool: Option<&'static str>,
 }
 
@@ -77,6 +80,7 @@ impl Parser {
         }
         match str_at(v, "type") {
             Some("system") => {
+                self.init |= str_at(v, "subtype") == Some("init");
                 if let Some(version) =
                     str_at(v, "claude_code_version").filter(|s| !s.trim().is_empty())
                 {
@@ -220,6 +224,16 @@ mod tests {
             p.line(line);
             assert_eq!(p.denied_tool, denied.then_some("ListAgents"), "{line}");
         }
+    }
+
+    /// hgl-ai#3730: a hook's event has the session's id too, and starts nothing.
+    #[test]
+    fn only_the_init_event_is_the_start() {
+        let mut p = Parser::new();
+        p.line(r#"{"type":"system","subtype":"hook_started","session_id":"s"}"#);
+        assert_eq!((p.session_id(), p.init), (Some("s"), false));
+        p.line(r#"{"type":"system","subtype":"init","session_id":"s"}"#);
+        assert!(p.init);
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! The local seat lock shared with interactive receivers.
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 pub struct FileLock {
     file: File,
 }
@@ -16,37 +19,144 @@ impl FileLock {
     /// Take the lock without waiting; `Ok(None)` when another holder has it. The holder's
     /// pid is written into the file for diagnostics.
     pub fn try_exclusive(path: &Path) -> std::io::Result<Option<FileLock>> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        if !try_flock(&file)? {
+        let file = open(path)?;
+        if !flock(&file, libc::LOCK_EX | libc::LOCK_NB)? {
             return Ok(None);
         }
-        file.set_len(0)?;
-        file.rewind()?;
-        let _ = writeln!(file, "{}", std::process::id());
-        Ok(Some(FileLock { file }))
+        Self::taken(file).map(Some)
+    }
+
+    /// Wait for the lock. The wait has a thread of its own, which does not hold up the
+    /// end of the program, as a blocking task of the runtime would. If nobody waits any
+    /// longer, the thread lets the lock go.
+    pub async fn wait(path: PathBuf) -> std::io::Result<FileLock> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let take = move || {
+            let file = open(&path)?;
+            while !flock(&file, libc::LOCK_EX)? {}
+            Self::taken(file)
+        };
+        std::thread::Builder::new()
+            .name("lock".into())
+            .spawn(move || drop(tx.send(take())))?;
+        rx.await.map_err(std::io::Error::other)?
+    }
+
+    fn taken(file: File) -> std::io::Result<FileLock> {
+        let mut lock = FileLock { file };
+        lock.file.set_len(0)?;
+        lock.file.rewind()?;
+        let _ = writeln!(lock.file, "{}", std::process::id());
+        Ok(lock)
+    }
+
+    /// Whether nobody holds the lock at `path`. It makes no file, and leaves the one
+    /// that is there as it is.
+    pub fn is_free(path: &Path) -> std::io::Result<bool> {
+        let file = match OpenOptions::new().read(true).write(true).open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            file => file?,
+        };
+        // The probe's own lock goes as `held` does.
+        let held = flock(&file, libc::LOCK_EX | libc::LOCK_NB)?.then(|| FileLock { file });
+        Ok(held.is_some())
     }
 }
-#[cfg(unix)]
-fn try_flock(f: &File) -> std::io::Result<bool> {
+
+/// The locks of a bridge's process in its data directory. They go after its runtime,
+/// which ends what was cut short: the next bridge must not recover that before.
+#[derive(Default)]
+pub struct Locks {
+    /// `bridge.lock`, of the bridge that serves.
+    pub serving: Option<FileLock>,
+    /// `bridge.finishing`, of the one that ends its last turns beside it.
+    pub finishing: Option<FileLock>,
+}
+
+/// A seat's lock file as this process has it, for all that act for the seat here.
+pub struct SeatLock {
+    _file: FileLock,
+    served: AtomicBool,
+}
+
+/// The hold of the one that serves a control seat, retires it or forgets its sessions.
+pub struct Serving(Arc<SeatLock>);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.served.store(false, Ordering::Release);
+    }
+}
+
+/// The seat locks of this process, `DATA/seats/NAME.lock`. Two bridges of one host have
+/// one data directory, and only the one that has a seat's lock acts for the seat
+/// (hgl-ai#4953). A topic goes by the lock of its control seat.
+#[derive(Default)]
+pub struct SeatLocks(Mutex<BTreeMap<String, Weak<SeatLock>>>);
+
+impl SeatLocks {
+    /// The lock `name`, shared with whoever has it in this process. None: another
+    /// process has it.
+    pub fn share(&self, data: &Path, name: &str) -> std::io::Result<Option<Arc<SeatLock>>> {
+        let mut held = self.0.lock().unwrap();
+        if let Some(lock) = held.get(name).and_then(Weak::upgrade) {
+            return Ok(Some(lock));
+        }
+        held.retain(|_, lock| lock.strong_count() > 0);
+        let Some(file) = FileLock::try_exclusive(&file(data, name))? else {
+            return Ok(None);
+        };
+        let lock = Arc::new(SeatLock {
+            _file: file,
+            served: AtomicBool::new(false),
+        });
+        held.insert(name.into(), Arc::downgrade(&lock));
+        Ok(Some(lock))
+    }
+
+    /// The lock of a control seat, for one holder. None: another has it, here or not.
+    pub fn serve(&self, data: &Path, name: &str) -> std::io::Result<Option<Serving>> {
+        let lock = self.share(data, name)?;
+        Ok(lock
+            .filter(|lock| !lock.served.swap(true, Ordering::AcqRel))
+            .map(Serving))
+    }
+
+    /// Whether another process has the lock `name`.
+    pub fn elsewhere(&self, data: &Path, name: &str) -> std::io::Result<bool> {
+        let held = self.0.lock().unwrap();
+        if held.get(name).is_some_and(|lock| lock.strong_count() > 0) {
+            return Ok(false);
+        }
+        Ok(!FileLock::is_free(&file(data, name))?)
+    }
+}
+
+fn file(data: &Path, name: &str) -> PathBuf {
+    data.join("seats").join(format!("{name}.lock"))
+}
+fn open(path: &Path) -> std::io::Result<File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+/// `false`: another holder has it, or a signal cut the wait short.
+fn flock(f: &File, how: libc::c_int) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     // SAFETY: flock(2) on a descriptor this function borrows; no memory is shared.
-    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if r == 0 {
+    if unsafe { libc::flock(f.as_raw_fd(), how) } == 0 {
         return Ok(true);
     }
     let e = std::io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(false)
-    } else {
-        Err(e)
+    match e.raw_os_error() {
+        Some(libc::EWOULDBLOCK | libc::EINTR) => Ok(false),
+        _ => Err(e),
     }
 }
 #[cfg(test)]
@@ -71,6 +181,53 @@ mod tests {
         assert_eq!(holder(&p), Some(std::process::id()));
         drop(a);
         assert!(FileLock::try_exclusive(&p).unwrap().is_some());
+    }
+    /// A wait that is given up does not keep the lock that it then gets.
+    #[tokio::test]
+    async fn waited_for_until_the_holder_lets_go() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("bridge.lock");
+        let a = FileLock::try_exclusive(&p).unwrap().expect("free");
+        let mut given_up = Box::pin(FileLock::wait(p.clone()));
+        assert!(futures::poll!(&mut given_up).is_pending());
+        drop(given_up);
+        let mut b = Box::pin(FileLock::wait(p.clone()));
+        assert!(futures::poll!(&mut b).is_pending());
+        drop(a);
+        let _b = b.await.unwrap();
+        assert!(FileLock::try_exclusive(&p).unwrap().is_none());
+    }
+    #[test]
+    fn a_probe_makes_no_file_and_takes_no_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("bridge.finishing");
+        assert!(FileLock::is_free(&p).unwrap());
+        assert!(!p.exists());
+        let held = FileLock::try_exclusive(&p).unwrap().expect("free");
+        assert!(!FileLock::is_free(&p).unwrap());
+        assert_eq!(holder(&p), Some(std::process::id()));
+        drop(held);
+        assert!(FileLock::is_free(&p).unwrap());
+        assert!(FileLock::try_exclusive(&p).unwrap().is_some());
+    }
+    #[test]
+    fn a_process_shares_a_seats_lock_and_has_one_that_serves() {
+        let d = tempfile::tempdir().unwrap();
+        // Each registry stands for a process.
+        let (one, two) = (SeatLocks::default(), SeatLocks::default());
+        let serving = one.serve(d.path(), "desk").unwrap().expect("free");
+        assert!(one.serve(d.path(), "desk").unwrap().is_none());
+        let shared = one.share(d.path(), "desk").unwrap().expect("shared");
+        assert!(!one.elsewhere(d.path(), "desk").unwrap());
+        assert!(two.share(d.path(), "desk").unwrap().is_none());
+        assert!(two.elsewhere(d.path(), "desk").unwrap());
+        // What shares it keeps it from the other process, and not from this one.
+        drop(serving);
+        assert!(two.serve(d.path(), "desk").unwrap().is_none());
+        drop(one.serve(d.path(), "desk").unwrap().expect("not served"));
+        drop(shared);
+        assert!(two.serve(d.path(), "desk").unwrap().is_some());
+        assert!(!one.elsewhere(d.path(), "desk").unwrap());
     }
     #[test]
     fn seat_lock_released_despite_a_forked_copy() {

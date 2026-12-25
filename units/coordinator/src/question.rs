@@ -12,7 +12,11 @@
 //! (#4570). A question that another seat asks is no event of the task either, so
 //! the watcher publishes one decision for each hold of a task with a worker. The
 //! coordinator then offers the room.
-use crate::{Task, Worker, wake};
+use crate::{
+    Live, Task, Tuning, Worker,
+    dispatch::{Kept, Reading, Text},
+    wake,
+};
 use anyhow::Result;
 use futures::{FutureExt, StreamExt};
 use hgl_ai_kit::{About, Doc, Draft, Hub, HubError, Message, Place, Revision};
@@ -32,8 +36,6 @@ const RULE: &str = "owner-question";
 pub(crate) const OVER: &str = "owner-question-over";
 /// The rule of the decision that a question holds a task with a worker.
 pub(crate) const ASKED: &str = "owner-question-asked";
-/// Threads asked for at once.
-const AHEAD: usize = 64;
 
 /// An open question of a task.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -94,18 +96,23 @@ fn text_key(task: &Task) -> String {
 }
 
 /// The text of the task's issue, as state holds it.
-async fn text(hub: &dyn Hub, task: &Task) -> Result<String> {
+pub(crate) async fn text(hub: &dyn Hub, task: &Task) -> Result<Text> {
     let doc = hub.doc_get(&text_key(task)).await?;
-    let body = doc.and_then(|d| d.value["issue_text"]["body"].as_str().map(str::to_owned));
-    Ok(body.unwrap_or_default())
+    let doc = doc.map(|d| d.value).unwrap_or_default();
+    let body = doc["issue_text"]["body"].as_str().unwrap_or_default();
+    Ok(Text {
+        body: body.to_owned(),
+        edit: edit(&doc),
+    })
 }
 
-/// Every open question to the owner, as its thread.
-pub(crate) async fn all(hub: &dyn Hub) -> Result<Vec<Value>> {
+/// Every open question to the owner, as its thread, from this many reads at
+/// once.
+pub(crate) async fn all(hub: &dyn Hub, reads: usize) -> Result<Vec<Value>> {
     let keys = hub.doc_keys(THREADS).await?;
     let mut docs = futures::stream::iter(keys)
         .map(|key| async move { hub.doc_get(&key).await })
-        .buffered(AHEAD);
+        .buffered(reads);
     let mut open = Vec::new();
     while let Some(doc) = docs.next().await {
         open.extend(doc?.map(|d| d.value).filter(is_open));
@@ -117,6 +124,7 @@ pub(crate) async fn all(hub: &dyn Hub) -> Result<Vec<Value>> {
 /// these are.
 pub(crate) async fn of(
     hub: &dyn Hub,
+    reading: &Reading,
     open: &[Value],
     task: &Task,
     pulls: &[u64],
@@ -136,8 +144,8 @@ pub(crate) async fn of(
         }
     }
     if !others.is_empty() {
-        let text = text(hub, task).await?;
-        let named = others.into_iter().filter(|id| mentions(&text, id));
+        let text = reading.text(hub, task).await?;
+        let named = others.into_iter().filter(|id| mentions(&text.body, id));
         found.extend(named.map(|id| Question { id, text: true }));
     }
     found.sort();
@@ -208,7 +216,8 @@ struct Held {
     trigger: u64,
     /// The event at which the coordinator found this hold, whatever questions
     /// have joined it. It names the hold. An edit of the text that names a
-    /// question begins a new one, since the edits before it can have ended it.
+    /// question begins a new one, since the edits before it can have ended it. So
+    /// do questions of which none was listed before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since: Option<u64>,
     /// The edit of the issue's text, if it names one of the questions.
@@ -230,16 +239,20 @@ impl List {
 /// Record which open questions hold this task, or that none does.
 pub(crate) async fn set(
     hub: &dyn Hub,
+    reading: &Reading,
     task: &Task,
     trigger: u64,
     questions: &[Question],
 ) -> Result<()> {
-    let edit = edit_of(hub, task, questions).await?;
+    let edit = edit_of(hub, reading, task, questions).await?;
     loop {
         let (before, revision) = List::read(hub).await?;
         let mut list = before.clone();
         let known = list.held.iter().find(|h| h.task == *task);
-        let known = known.filter(|h| h.edit == edit);
+        let known = known.filter(|h| {
+            let stays = |k: &Question| questions.iter().any(|q| q.id == k.id);
+            h.edit == edit && h.questions.iter().any(stays)
+        });
         let since = known.and_then(|h| h.since).or(Some(trigger));
         list.held.retain(|h| h.task != *task);
         if !questions.is_empty() {
@@ -276,7 +289,7 @@ async fn moved(hub: &dyn Hub, held: &Held) -> Result<bool> {
         if !thread.is_some_and(|d| is_open(&d.value)) {
             return Ok(true);
         }
-        if q.text && !mentions(&text(hub, &held.task).await?, &q.id) {
+        if q.text && !mentions(&text(hub, &held.task).await?.body, &q.id) {
             return Ok(true);
         }
     }
@@ -336,12 +349,16 @@ fn edit(thread: &Value) -> String {
 }
 
 /// The same for the text of this task, if it names one of these questions.
-async fn edit_of(hub: &dyn Hub, task: &Task, questions: &[Question]) -> Result<Option<String>> {
+async fn edit_of(
+    hub: &dyn Hub,
+    reading: &Reading,
+    task: &Task,
+    questions: &[Question],
+) -> Result<Option<String>> {
     if !questions.iter().any(|q| q.text) {
         return Ok(None);
     }
-    let thread = hub.doc_get(&text_key(task)).await?;
-    Ok(Some(edit(&thread.map(|d| d.value).unwrap_or_default())))
+    Ok(Some(reading.text(hub, task).await?.edit.clone()))
 }
 
 /// The documents that say why this question holds the task, for an event's ID.
@@ -360,21 +377,27 @@ async fn stands(hub: &dyn Hub, q: &Question, edit: Option<&str>) -> Result<Strin
 /// room then. A text that was edited since the list was written can have let the
 /// task go meanwhile, so what it names now is a new hold. `told` spares a look at what this watcher has said of the holds
 /// that stand, and a restart finds it on the hub.
-async fn tell_asked(hub: &dyn Hub, list: &List, told: &mut BTreeSet<String>) -> Result<()> {
-    let open = all(hub).await?;
+async fn tell_asked(
+    hub: &dyn Hub,
+    list: &List,
+    told: &mut BTreeSet<String>,
+    tuning: Tuning,
+) -> Result<()> {
+    let open = all(hub, tuning.document_reads).await?;
     let mut now = BTreeSet::new();
     let tasks = if open.is_empty() {
         BTreeSet::new()
     } else {
         with_worker(hub).await?
     };
-    let holding = Box::pin(crate::dispatch::holding(hub, &open, tasks));
+    let holding = Box::pin(crate::dispatch::holding(hub, &open, tasks, tuning));
     for (task, questions) in holding.await? {
         let scope = crate::review::scope(&task);
         // An entry of before #4570 does not say when its hold began.
         let held = list.held.iter().find(|h| h.task == task);
         let held = held.and_then(|h| Some((h, h.since?)));
-        let edit = edit_of(hub, &task, &questions).await?;
+        let reading = Reading::new(&Kept::default(), tuning);
+        let edit = edit_of(hub, &reading, &task, &questions).await?;
         let mut due = Vec::new();
         for q in &questions {
             let listed = held.is_some_and(|(h, _)| {
@@ -416,7 +439,7 @@ async fn tell_asked(hub: &dyn Hub, list: &List, told: &mut BTreeSet<String>) -> 
 pub(crate) async fn wakes(hub: &dyn Hub) -> Result<()> {
     let (list, _) = List::read(hub).await?;
     look(hub, &list).await?;
-    tell_asked(hub, &list, &mut BTreeSet::new()).await
+    tell_asked(hub, &list, &mut BTreeSet::new(), Tuning::default()).await
 }
 
 /// The questions that a text names.
@@ -452,7 +475,7 @@ impl Texts {
 /// a text that names a question, or did, needs a look. A watch gives the
 /// current text first, and a restart resumes from the list. A pull request that
 /// becomes the task's is an event of the coordinator, which lists the hold.
-pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
+pub(crate) async fn watch(hub: Arc<dyn Hub>, tuning: Live) -> Result<()> {
     let mut lists = hub.doc_watch(HELD).await?;
     let mut threads = hub.doc_watch_all(THREADS).await?;
     let mut texts = hub.doc_watch_all(TEXTS).await?;
@@ -470,7 +493,8 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
             thread?;
         }
         look(hub.as_ref(), &list).await?;
-        tell_asked(hub.as_ref(), &list, &mut told).await?;
+        tuning.refresh();
+        tell_asked(hub.as_ref(), &list, &mut told, tuning.get()).await?;
         let mut news = false;
         while !news {
             news = tokio::select! {

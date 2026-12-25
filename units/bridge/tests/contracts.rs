@@ -18,14 +18,21 @@ use std::path::{Path, PathBuf};
 
 kit::command_player_test!();
 
+#[path = "contracts/bounds.rs"]
+mod bounds;
 #[path = "contracts/outage.rs"]
 mod outage;
 #[path = "contracts/replies.rs"]
 mod replies;
 mod scope;
+#[path = "contracts/standby.rs"]
+mod standby;
+#[path = "contracts/triage.rs"]
+mod triage;
 #[path = "contracts/workers.rs"]
 mod workers;
 
+const BOOT_ID: &str = "played-boot";
 const RULES: &str = "doc.rules.rules";
 const SEAT: &str = "doc.bridge.seat.control.desk";
 const TOPIC: &str = "doc.bridge.seat.topic.desk.demo.12";
@@ -257,16 +264,45 @@ fn example_rules() -> Value {
     rules
 }
 
+/// The contracts, at `to`, with the ok overrides of a tree about one of the played host:
+/// a bridge refuses a tree of another host.
+fn with_trees_here(to: PathBuf) -> PathBuf {
+    scope::copy(&std::fs::canonicalize(contracts()).unwrap(), &to);
+    let of = "bridge/override.bridge.v1.examples";
+    std::fs::remove_file(to.join(of)).unwrap();
+    copy_fixtures(&contracts().join(of), &to.join(of));
+    for way in ["tree-remove", "tree-set-branch"] {
+        let file = to.join(of).join(format!("ok/{way}.json"));
+        let mut asked: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        asked["body"]["item"] = json!({"id":format!("{PLAYED_HOST}=demo=12"),"host":PLAYED_HOST});
+        std::fs::write(&file, asked.to_string()).unwrap();
+    }
+    to
+}
+
+/// State's row of the pull request that the ok `ready` names, open at its head.
+fn ready_pull() -> Value {
+    let asked = example("override.bridge.v1.examples/ok/ready.json");
+    let item = &asked["item"];
+    json!({"repo":item["repo"],"number":item["pr"],"head":item["head"],
+        "task":{"repo":item["repo"],"issue":item["issue"]},"folded":{"place":1,"id":"pr-44"}})
+}
+
 #[tokio::test(start_paused = true)]
 async fn service() {
     let dir = tempfile::tempdir().unwrap();
-    let opts = options(dir.path(), "roles".into());
+    let mut opts = options(dir.path(), "roles".into());
+    let tree: hgl_ai_bridge::PlayedTree =
+        std::sync::Arc::new(|words| (0, json!({"tree":words[1]})));
+    opts.played_tree = Some(tree);
     let sender = std::sync::OnceLock::new();
     let report = contract::service_with(
-        &[contracts()],
+        &[with_trees_here(dir.path().join("contracts"))],
         Path::new("unit.toml"),
         |p| {
-            p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", example_rules());
+            p.fixtures = Fixtures::new()
+                .doc("doc.rules.v2", "rules", example_rules())
+                .doc("doc.state.pr.v1", "demo.44", ready_pull());
             sender.set(p.connect(&p.identity("builder"))).ok().unwrap();
         },
         |hub| async {
@@ -275,27 +311,11 @@ async fn service() {
                 hub.doc_create(name, value).await?;
             }
             let boot = hub.clock().now();
-            Bridge::start(hub, opts, boot).await
+            Bridge::start(hub, opts, boot, Some(BOOT_ID.into())).await
         },
     )
     .await;
-    // The examples of a tree are of another host, and roles has no Ready by an
-    // override yet (hgl-ai#4378).
-    let refused = [
-        ("ready", "roles runs no such turn yet (hgl-ai#4378)"),
-        ("tree-remove", "the tree is on host-a"),
-        ("tree-set-branch", "the tree is on host-a"),
-    ];
-    assert_eq!(
-        report.findings.len(),
-        refused.len(),
-        "{:#?}",
-        report.findings
-    );
-    for (found, (way, why)) in report.findings.iter().zip(refused) {
-        let of = format!("override.bridge.v1.examples/ok/{way}.json");
-        assert!(found.contains(&of) && found.contains(why), "{found}");
-    }
+    report.assert_clean();
     assert!(report.played.iter().any(|f| f.ends_with("end-wait.json")));
 }
 
@@ -354,10 +374,14 @@ impl H {
         }
     }
     async fn start(&self) -> Running {
+        self.start_in(self.p.clock.now(), None).await
+    }
+    async fn start_in(&self, boot: kit::Time, boot_id: Option<&str>) -> Running {
         Bridge::start(
             self.p.connect(&self.p.identity("bridge")),
             self.opts.clone(),
-            self.p.clock.now(),
+            boot,
+            boot_id.map(str::to_owned),
         )
         .await
         .unwrap()
@@ -644,6 +668,41 @@ async fn a_held_seat_keeps_its_notes_until_the_clear() {
     h.check();
 }
 
+/// The hub drops a note at the age limit of its stream, also one that a held seat has
+/// taken (#3539). Each still has its turn, with its text, however many wait.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_held_seat_gives_each_note_its_turn_though_the_hub_dropped_it() {
+    // One more than the notes that once stayed whole.
+    const NOTES: usize = 65;
+    let mut h = H::new(json!([hold()])).await;
+    let running = h.start().await;
+    let ids: Vec<String> = (0..NOTES).map(|n| format!("held-{n:02}")).collect();
+    let mut places = Vec::new();
+    for id in &ids {
+        places.push(h.send(id).await);
+    }
+    h.state("held", Some(NOTES as u64)).await;
+    for place in &places {
+        h.p.hub.remove(place);
+    }
+    h.change(rules(json!([]))).await;
+    for place in &places {
+        h.ack(place).await;
+    }
+    let runs = h.roles.runs();
+    assert_eq!(runs.len(), NOTES);
+    for (run, id) in runs.iter().zip(&ids) {
+        let run = run.to_string();
+        assert!(run.contains(id) && run.contains("private"), "{id}: {run}");
+    }
+    let ended = h.events("evt.bridge.note");
+    let ended = ended.iter().filter(|m| m.body["state"] == "ended");
+    assert_eq!(ended.count(), NOTES);
+    running.stop().await.unwrap();
+    h.check();
+}
+
 fn restart() -> Value {
     let mut h = hold();
     h.as_object_mut().unwrap().remove("seats");
@@ -660,7 +719,13 @@ async fn a_served_bridge_ends_with_an_error_when_its_seat_loop_stops() {
     let serve = |stopped: tokio::sync::oneshot::Receiver<()>| {
         let hub = h.p.connect(&h.p.identity("bridge"));
         let stop = async { stopped.await.unwrap() };
-        tokio::spawn(Bridge::serve(hub, h.opts.clone(), h.p.clock.now(), stop))
+        tokio::spawn(Bridge::serve(
+            hub,
+            h.opts.clone(),
+            h.p.clock.now(),
+            None,
+            stop,
+        ))
     };
     let served = serve(stopped);
     h.state("idle", None).await;
@@ -705,6 +770,193 @@ async fn an_unfinished_drain_protects_the_boot_that_stops() {
         "stopped"
     );
     running.stop().await.unwrap();
+    h.check();
+}
+
+/// The clock is set, the hold is cleared and a note waits. The bridge that comes back in
+/// the same boot is still stopped.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_answer_holds_in_its_boot_after_the_clock_was_set() {
+    let mut h = H::new(json!([restart()])).await;
+    let boot = h.p.clock.now();
+    let running = h.start_in(boot, Some(BOOT_ID)).await;
+    h.state("stopped", None).await;
+    running.stop().await.unwrap();
+    let drains = h.events("evt.bridge.drain");
+    assert_eq!(drains.len(), 1);
+    assert_eq!(drains[0].body["boot_id"], BOOT_ID);
+    let up = h.events("evt.bridge.up").pop().unwrap();
+    assert_eq!(up.body["boot_id"], BOOT_ID);
+    h.change(rules(json!([]))).await;
+    let place = h.send("later").await;
+    let seen = h.events("evt.bridge.seat").len();
+    let set = boot + chrono::Duration::hours(1);
+    let mut running = h.start_in(set, Some(BOOT_ID)).await;
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.seat").len() > seen)
+        .await;
+    h.check_loop(&mut running).await;
+    let seats = h.events("evt.bridge.seat");
+    assert!(seats[seen..].iter().all(|m| m.body["state"] == "stopped"));
+    assert!(h.p.hub.events(&place).is_empty());
+    assert!(h.events("evt.bridge.turn").is_empty());
+    assert_eq!(h.events("evt.bridge.drain").len(), 1);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The id tells the boot. Where the stored answer or the host has none, the time does.
+#[tokio::test(start_paused = true)]
+async fn a_stored_answer_is_matched_by_id_and_without_one_by_time() {
+    for (stored, own, same_time, state) in [
+        (Some(BOOT_ID), Some(BOOT_ID), false, "stopped"),
+        (Some("boot-before"), Some(BOOT_ID), true, "idle"),
+        (None, Some(BOOT_ID), true, "stopped"),
+        (None, Some(BOOT_ID), false, "idle"),
+        (Some(BOOT_ID), None, true, "stopped"),
+        (Some(BOOT_ID), None, false, "idle"),
+    ] {
+        let mut h = H::new(json!([])).await;
+        let boot = match same_time {
+            true => kit::clock::utc_stamp(h.p.clock.now()),
+            false => "20250101T000000Z".into(),
+        };
+        let mut body = json!({"hold":7,"host":PLAYED_HOST,"boot":boot,"outcome":"stopped"});
+        if let Some(id) = stored {
+            body["boot_id"] = json!(id);
+        }
+        let row = json!({"7":{"id":"drain-seven","body":body,"published":true}});
+        let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        bridge.doc_create(&key, row).await.unwrap();
+        let running = h.start_in(h.p.clock.now(), own).await;
+        h.state(state, None).await;
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// A row that the boot before left undecided is answered for this boot, and does not keep
+/// that boot's id.
+#[tokio::test(start_paused = true)]
+async fn an_answer_does_not_keep_the_id_of_the_boot_before() {
+    for own in [Some(BOOT_ID), None] {
+        let mut h = H::new(json!([restart()])).await;
+        let body = json!({"hold":7,"host":PLAYED_HOST,"boot":"20250101T000000Z",
+            "boot_id":"boot-before"});
+        let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        let row = json!({"7":{"id":"drain-seven","body":body}});
+        bridge.doc_create(&key, row).await.unwrap();
+        let running = h.start_in(h.p.clock.now(), own).await;
+        h.state("stopped", None).await;
+        running.stop().await.unwrap();
+        let drains = h.events("evt.bridge.drain");
+        assert_eq!(drains.len(), 1);
+        let now = kit::clock::utc_stamp(h.p.clock.now());
+        assert_eq!(drains[0].body["boot"], now);
+        assert_eq!(drains[0].body["boot_id"], json!(own));
+        h.check();
+    }
+}
+
+/// The host's answer to a restart hold, as its bridge published it.
+async fn answered(h: &H, id: &str, hold: u64, boot: &str) -> Place {
+    let body = json!({"host":PLAYED_HOST,"hold":hold,"rules":1,"boot":boot,"outcome":"stopped"});
+    let event = Draft::new("evt.bridge.drain", body).id(id).v(2);
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.publish(event).await.unwrap().place
+}
+
+/// Nothing was published, so nobody was told: the hold is answered as on a first start.
+#[tokio::test(start_paused = true)]
+async fn a_drain_record_that_cannot_be_read_is_kept_and_written_again() {
+    let mut h = H::new(json!([restart()])).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+    let bad = json!({"7":"stopped"});
+    let at = bridge.doc_create(&key, bad.clone()).await.unwrap();
+    let mut running = h.start().await;
+    let kept = format!("doc.bridge.drains-kept.{PLAYED_HOST}.{at}");
+    assert_eq!(h.doc(&kept).await, bad);
+    h.check_loop(&mut running).await;
+    assert_eq!(h.doc(&key).await["7"]["published"], true);
+    let drains = h.events("evt.bridge.drain");
+    assert_eq!(drains.len(), 1);
+    assert_eq!(drains[0].body["hold"], 7);
+    let hub = h.p.connect("operator");
+    let until = h.p.clock.now() + chrono::Duration::minutes(5);
+    let ask = Draft::new("req.bridge.health", json!({}));
+    let kit::Answer::Reply(health) = hub.request(ask, until).await.unwrap() else {
+        panic!("no answer")
+    };
+    let checks = health.body["value"]["checks"].as_array().unwrap();
+    let check = checks.iter().find(|c| c["name"] == "drains").unwrap();
+    assert_eq!(check["level"], "warn");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains("doc.bridge.drains-kept."), "{detail}");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// A stopped answer of this boot is on the hub alone. It is found there, is not stated
+/// again, and no turn starts. One of the boot before stops nothing.
+#[tokio::test(start_paused = true)]
+async fn a_rebuilt_drain_record_has_the_answers_that_were_published() {
+    // Each has a row that JSON reads: an answer with no boot, and one still to give
+    // that names no host.
+    let bad = [
+        json!({"7":{"id":"drain-seven","published":true,
+            "body":{"hold":7,"host":PLAYED_HOST,"outcome":"stopped"}}}),
+        json!({"9":{"id":"drain-nine","body":{"hold":9,"boot":"20250101T000000Z"}}}),
+    ];
+    for ((of_this_boot, state), bad) in [(true, "stopped"), (false, "idle")].into_iter().zip(bad) {
+        let mut h = H::new(json!([])).await;
+        let boot = match of_this_boot {
+            true => kit::clock::utc_stamp(h.p.clock.now()),
+            false => "20250101T000000Z".into(),
+        };
+        answered(&h, "drain-seven", 7, &boot).await;
+        let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        bridge.doc_create(&key, bad).await.unwrap();
+        let running = h.start().await;
+        h.state(state, None).await;
+        let record = h.doc(&key).await;
+        assert_eq!(record["7"]["id"], "drain-seven");
+        assert_eq!(record["7"]["published"], true);
+        assert!(record.get("9").is_none());
+        assert_eq!(h.events("evt.bridge.drain").len(), 1);
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// What the hub lost since the boot can be a stopped answer. The bridge starts no turn in
+/// this boot, also after a restart of its own, which reads the new record.
+#[tokio::test(start_paused = true)]
+async fn a_gap_in_the_events_since_the_boot_counts_as_a_stopped_answer() {
+    let mut h = H::new(json!([])).await;
+    let boot = kit::clock::utc_stamp(h.p.clock.now());
+    let lost = answered(&h, "drain-seven", 7, &boot).await;
+    answered(&h, "drain-eight", 8, "20250101T000000Z").await;
+    h.p.hub.remove(&lost);
+    let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.doc_create(&key, json!("broken")).await.unwrap();
+    // The clock is set between the two starts.
+    for set in [0, 1] {
+        let seen = h.events("evt.bridge.seat").len();
+        let boot = h.p.clock.now() + chrono::Duration::hours(set);
+        let running = h.start_in(boot, Some(BOOT_ID)).await;
+        h.p.hub
+            .until(|hub| messages(hub, "evt.bridge.seat").len() > seen)
+            .await;
+        let last = h.events("evt.bridge.seat").pop().unwrap();
+        assert_eq!(last.body["state"], "stopped");
+        running.stop().await.unwrap();
+        assert!(h.doc(&key).await["8"].is_object());
+    }
     h.check();
 }
 
@@ -1571,7 +1823,7 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     admitted.reached().await;
     let turn = h.record().await["turn"]["id"].clone();
     let opts = on(&h.opts, "second");
-    let mut second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+    let mut second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now(), None)
         .await
         .unwrap();
     let end =
@@ -1680,7 +1932,7 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     let mut tests = tester.requests("tester").await.unwrap();
     let mut opts = on(&h.opts, "second");
     opts.data_dir.push("second");
-    let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+    let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now(), None)
         .await
         .unwrap();
 
@@ -1715,6 +1967,7 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     answer["env"]["about"]["ask"] = json!("test-y");
     let desk = json!({"kind":"control","name":"desk"});
     answer["body"] = direct_wrote(&h.p, &desk, &test).await;
+    answer["env"]["about"]["head"] = answer["body"]["head"].clone();
     h.p.seat = "desk".into();
     let (_, place) = h.p.give(&answer, false).unwrap();
     h.ack(&place).await;
@@ -1733,6 +1986,12 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
 
 // Give the command player a real turn example with one checked message.
 fn event_turn(h: &mut H, message: Value) {
+    turn_result(h, "messages", json!([message]));
+}
+
+/// Play a real turn example whose result has `value` as its `field`. The player given
+/// has the runs; `h.roles` stays as it was.
+fn turn_result(h: &mut H, field: &str, value: Value) -> CommandPlayer {
     let id = "cmd.roles.turn.v2";
     let root = h._dir.path().join("event");
     let ok = root.join(format!("{id}.examples/ok"));
@@ -1748,11 +2007,12 @@ fn event_turn(h: &mut H, message: Value) {
             .find(|e| e.file.ends_with(CLEAN))
             .unwrap()
             .value;
-    turn["result"]["messages"] = json!([message]);
+    turn["result"][field] = value;
     std::fs::write(ok.join(CLEAN), turn.to_string()).unwrap();
     let player = CommandPlayer::new(&[root], id, &h._dir.path().join("event-player")).unwrap();
     player.answer(CLEAN).unwrap();
     h.opts.roles = player.program().into();
+    player
 }
 
 #[cfg(feature = "integration")]
@@ -1901,6 +2161,7 @@ async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
             h.p.connect(&format!("bridge.{host}")),
             opts,
             h.p.clock.now(),
+            None,
         )
     };
     let third = start("third").await.unwrap();
@@ -1954,8 +2215,14 @@ async fn retire_a_helped_claim(restart_successor: bool) {
     h.change(json!({})).await;
     let mut opts = on(&h.opts, "second");
     opts.data_dir.push("second");
-    let start_second =
-        || Bridge::start(h.p.connect("bridge.second"), opts.clone(), h.p.clock.now());
+    let start_second = || {
+        Bridge::start(
+            h.p.connect("bridge.second"),
+            opts.clone(),
+            h.p.clock.now(),
+            None,
+        )
+    };
     let mut second = start_second().await.unwrap();
 
     // The successor has already scanned the seat keys at startup.
@@ -2162,7 +2429,7 @@ async fn retire_without_saved_start(helped: bool) {
     assert!(h.events("evt.bridge.drain").is_empty());
     let mut opts = on(&h.opts, "first");
     opts.data_dir.push("first");
-    let sender = Bridge::start(first.clone(), opts, h.p.clock.now())
+    let sender = Bridge::start(first.clone(), opts, h.p.clock.now(), None)
         .await
         .unwrap();
     h.p.hub
@@ -2646,7 +2913,7 @@ async fn recover_event(kind: &str, sent: bool, moved: bool) {
         h.p.clock.advance(chrono::Duration::minutes(3));
         let mut opts = on(&h.opts, "second");
         opts.data_dir.push("second");
-        let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+        let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now(), None)
             .await
             .unwrap();
         if !sent {
@@ -2763,7 +3030,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
     let start_replacement = |h: &H| {
         let mut opts = on(&h.opts, "second");
         opts.data_dir.push("second");
-        Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+        Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now(), None)
     };
     if moved {
         let mut config = rules(json!([]));

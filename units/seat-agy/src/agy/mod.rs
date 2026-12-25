@@ -105,6 +105,9 @@ pub struct Settings {
     /// How long output may stay open after the CLI's exit (`2s`). Any value of
     /// these two reads: a bad one leaves the last good one in force.
     pub drain_timeout: Option<serde_json::Value>,
+    /// How long the transcript of an ended task is kept (`14d`; #4655). Any value reads,
+    /// as for those two.
+    pub keep_transcripts: Option<serde_json::Value>,
 }
 
 /// The settings, resolved.
@@ -127,6 +130,8 @@ pub struct Config {
 
 const CLEANUP: &str = "cleanup_timeout";
 const DRAIN: &str = "drain_timeout";
+const TRANSCRIPTS: &str = "keep_transcripts";
+const KEEP_TRANSCRIPTS: Duration = Duration::from_secs(14 * 86_400);
 
 impl Config {
     /// The waits in force after a CLI's exit.
@@ -136,6 +141,11 @@ impl Config {
             gone: self.kept.get(CLEANUP, default.gone),
             drain: self.kept.get(DRAIN, default.drain),
         }
+    }
+
+    /// How long the transcript of an ended task is kept.
+    pub fn keep_transcripts(&self) -> Duration {
+        self.kept.get(TRANSCRIPTS, KEEP_TRANSCRIPTS)
     }
 
     pub fn native(&self, account: &str) -> Result<PathBuf, LoginError> {
@@ -261,6 +271,7 @@ impl Config {
         let mut kept = kept::Kept::default();
         kept.set(CLEANUP, s.cleanup_timeout.as_ref(), default.gone);
         kept.set(DRAIN, s.drain_timeout.as_ref(), default.drain);
+        kept.set(TRANSCRIPTS, s.keep_transcripts.as_ref(), KEEP_TRANSCRIPTS);
         kept
     }
 
@@ -286,6 +297,7 @@ impl Config {
                 return Ok(seen);
             }
             let Some(lock) = kept::lock(&root) else {
+                seen.kept.unsure = Some("the kept settings cannot be locked".into());
                 return Ok(seen);
             };
             // What was read before the lock may be older than what another
@@ -500,6 +512,45 @@ mod tests {
         assert_eq!(load(&both("\"late\"")), (5, 2, 2));
         assert_eq!(load("drain_timeout = \"4s\""), (5, 4, 0));
         assert_eq!(load("drain_timeout = \"late\""), (5, 4, 1));
+    }
+
+    /// #4655: a bad time must not delete what the last good one keeps.
+    #[test]
+    fn a_bad_time_for_transcripts_keeps_the_last_good_one() {
+        let d = tempfile::tempdir().unwrap();
+        let host = d.path().join("host.toml");
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), d.path().into());
+        let root = d.path().join("logins");
+        // The days in force, whether the value is bad, and whether they are in doubt.
+        let load = |setting: &str| {
+            let text = format!("[seat-agy]\nlogins = \"{}\"\n{setting}\n", root.display());
+            std::fs::write(&host, text).unwrap();
+            let c = Config::load(&host, &ctx).unwrap();
+            let days = c.keep_transcripts().as_secs() / 86_400;
+            (days, c.kept.bad().count() == 1, c.kept.unsure.is_some())
+        };
+        for (setting, days, bad) in [
+            ("keep_transcripts = \"soon\"", 14, true),
+            ("keep_transcripts = \"90d\"", 90, false),
+            ("keep_transcripts = \"90 days\"", 90, true),
+            ("keep_transcripts = \"\"", 90, true),
+            ("keep_transcripts = \"48h\"", 2, false),
+            ("keep_transcripts = \"-1d\"", 2, true),
+            ("", 14, false),
+            ("keep_transcripts = \"0d\"", 0, false),
+            ("keep_transcripts = true", 0, true),
+        ] {
+            assert_eq!(load(setting), (days, bad, false), "{setting}");
+        }
+        // The last good one is lost: the default is in force, and in doubt.
+        std::fs::write(root.join(kept::FILE), "x").unwrap();
+        assert_eq!(load("keep_transcripts = \"soon\""), (14, true, true));
+        assert_eq!(load("keep_transcripts = \"90d\""), (90, false, false));
+        // A good one that cannot be kept is in doubt too.
+        std::fs::remove_file(root.join(kept::FILE)).unwrap();
+        std::fs::create_dir(root.join(kept::FILE)).unwrap();
+        assert_eq!(load("keep_transcripts = \"30d\""), (30, false, true));
     }
 
     /// A command that read the host file before another kept a newer value

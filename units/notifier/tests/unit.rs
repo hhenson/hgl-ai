@@ -25,6 +25,8 @@ use tokio::{sync::mpsc, task::JoinHandle};
 mod inputs;
 use inputs::CONTRACTS;
 
+#[path = "support/instead.rs"]
+mod instead;
 #[path = "support/wakes.rs"]
 mod wakes;
 
@@ -109,6 +111,7 @@ impl Fleet {
             { "event": "evt.deploy.rolled_back" },
             { "event": "evt.receiver.report" },
             { "event": "evt.builder.fault" },
+            { "event": "evt.release.stopped" },
             { "event": "evt.watcher.stall" },
             { "event": "evt.lander.override", "when": { "way": ["merge"] } },
         ]});
@@ -158,12 +161,26 @@ impl Fleet {
     }
 
     async fn question(&self, id: &str, ask: &str, body: Value) {
+        self.question_of("seat-a", id, ask, body).await;
+    }
+
+    async fn question_of(&self, seat: &str, id: &str, ask: &str, body: Value) {
         let about = About {
             ask: Some(ask.into()),
             ..About::default()
         };
-        self.publish("bridge.host-a", "evt.roles.question", id, about, body)
-            .await;
+        let draft = Draft::new("evt.roles.question", body).id(id);
+        let draft = draft.about(about).from_seat(seat, "implementor");
+        let bridge = self.bus.connect("bridge.host-a");
+        bridge.publish(draft).await.unwrap();
+    }
+
+    /// The hub no longer holds the event `id`.
+    fn expired(&self, id: &str) {
+        let stored = self.bus.stored().into_iter();
+        let mut events = stored.filter(|s| s.subject.starts_with("evt."));
+        let event = events.find(|s| s.decode().unwrap().env.id == id);
+        self.bus.remove(&event.unwrap().place);
     }
 
     async fn item(&self, id: &str) -> Option<Value> {
@@ -413,6 +430,134 @@ async fn a_fault_in_main_without_its_row_sends_nothing() {
     assert!(fleet.attempts.try_recv().is_err());
 }
 
+/// The `ok` example `name` of a release run or a sync that stopped.
+fn stop(name: &str) -> Value {
+    let path = format!("release/evt.release.stopped.v1.examples/ok/{name}.json");
+    serde_json::from_str(&CONTRACTS[&path]).unwrap()
+}
+
+impl Fleet {
+    fn stopped(&self, event: &Value) -> hgl_ai_kit::Place {
+        let bytes = serde_json::to_vec(event).unwrap();
+        self.bus.inject("evt.release.stopped", bytes)
+    }
+}
+
+/// hgl-ai#4747: one urgent item for a stop, also where its event is sent again, and one for
+/// each of two that differ in their ids alone.
+#[tokio::test]
+async fn each_stop_of_a_release_is_told_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut event = stop("run-stopped");
+    fleet.stopped(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "hgraph: release stopped: PyPI did not answer until the limit; hgl-ai release again hgraph"
+    );
+    assert_eq!(sent.priority, Priority::Urgent);
+    let first = "01JFX456400000000000000001";
+    fleet.settled(first, "sent", "").await;
+    let again = fleet.stopped(&event);
+    let status = up
+        .running
+        .wait(|s| s.handled.iter().any(|(at, ..)| at.seq == again.seq))
+        .await;
+    let last = status.handled.last().unwrap();
+    assert_eq!((last.1.as_str(), &last.2), (first, &Handled::Done));
+    fleet.check("delivery").await;
+    assert!(fleet.attempts.try_recv().is_err(), "told once");
+    event["env"]["id"] = json!("stop-2");
+    fleet.stopped(&event);
+    assert_eq!(fleet.attempts.recv().await.unwrap(), sent);
+    fleet.settled("stop-2", "sent", "").await;
+    let items = fleet.notifier().doc_keys("doc.notifier.item.").await;
+    assert_eq!(
+        items.unwrap(),
+        [
+            format!("doc.notifier.item.{first}"),
+            "doc.notifier.item.stop-2".into()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stop_without_its_row_sends_nothing() {
+    let mut fleet = Fleet::new(&[]).await;
+    let rules = fleet.bus.connect("rules");
+    let now = rules.doc_get(RULES).await.unwrap().unwrap();
+    let urgent = json!({ "urgent": [{ "event": "evt.builder.fault" }] });
+    rules.doc_update(RULES, urgent, now.revision).await.unwrap();
+    let mut up = fleet.start().await;
+    for name in ["run-stopped", "sync-no-main"] {
+        let event = stop(name);
+        fleet.stopped(&event);
+        let id = event["env"]["id"].as_str().unwrap();
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert_eq!(fleet.item(id).await, None);
+    }
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_stop_without_a_command_says_what_to_put_right() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    fleet.stopped(&stop("run-without-a-version-or-a-command"));
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "hgraph_spec: release stopped: The repository has no label release-blocker."
+    );
+}
+
+#[tokio::test]
+async fn a_long_reason_of_a_stop_is_cut_and_its_command_is_whole() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let mut event = stop("sync-other-tree-after-no-main");
+    fleet.stopped(&event);
+    let title = fleet.attempts.recv().await.unwrap().title;
+    assert_eq!(title.chars().count(), 200, "{title}");
+    let start = "hgraph: sync stopped: GitHub's main of hgraph is at ";
+    assert!(title.starts_with(start), "{title}");
+    let end = "…; hgl-ai release sync hgraph";
+    assert!(title.ends_with(end), "{title}");
+    // Masked, on one line, and a field's name at the end of the reason masks no command.
+    let path = ["", "home", "someone", "key"].join("/");
+    event["env"]["id"] = json!("stop-2");
+    event["body"]["reason"] = json!(format!("It cannot\nread {path} with token:"));
+    fleet.stopped(&event);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "hgraph: sync stopped: It cannot read [redacted] with token:; hgl-ai release sync hgraph"
+    );
+}
+
+/// A part of a command is never shown.
+#[tokio::test]
+async fn a_stop_in_a_short_title_has_its_whole_command_or_none() {
+    let head = "hgraph: sync stopped";
+    let whole = format!("{head}; hgl-ai release sync hgraph");
+    let least = whole.chars().count();
+    let some = format!("{head}: GitHub'…; hgl-ai release sync hgraph");
+    let without = "hgraph: sync stopped: GitHub's hgraph has no m…".to_owned();
+    for (chars, title) in [
+        (least + 10, some),
+        (least, whole),
+        (least - 1, without),
+        (20, head.into()),
+    ] {
+        let mut fleet = Fleet::new(&[]).await;
+        let mut settings = settings();
+        settings.tuning.title_chars = chars.try_into().unwrap();
+        fleet.live = Arc::new(Live::fixed(settings));
+        let _up = fleet.start().await;
+        fleet.stopped(&stop("sync-no-main"));
+        assert_eq!(fleet.attempts.recv().await.unwrap().title, title);
+    }
+}
+
 /// The `ok` example `name` of a release that is out.
 fn release(name: &str) -> Value {
     let path = format!("release/evt.release.published.v1.examples/ok/{name}.json");
@@ -442,6 +587,7 @@ async fn a_release_without_a_question_is_told_at_once() {
                 .into(),
             priority: Priority::Normal,
             link: "https://github.example/hgraph/releases/0.9.42".into(),
+            said: None,
         }
     );
     assert_eq!(sent.headline(), "hgraph 0.9.42 is out");
@@ -733,6 +879,72 @@ async fn a_withdrawn_question_is_not_tried_again() {
     assert_eq!(sent.title, "p1 question: Two");
     fleet.settled("ask-2", "sent", "").await;
     assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// The owner unit refuses the withdrawal of a seat that did not ask, so the question is open.
+#[tokio::test]
+async fn another_seats_withdrawal_drops_nothing() {
+    let mut fleet = Fleet::new(&[Some("down")]).await;
+    let mut up = fleet.start().await;
+    let ask = ask("p1", "One");
+    fleet.question("ask-1", "q-00000001", ask).await;
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("ask-1", "unsent", "down").await;
+    let gone = json!({ "type": "withdraw", "reason": "" });
+    let thread = "q-00000001";
+    fleet.question_of("seat-b", "gone-1", thread, gone).await;
+    assert_eq!(handled(&mut up, "gone-1").await, Handled::Done);
+    assert_eq!(fleet.item("ask-1").await.unwrap()["state"], "unsent");
+    fleet.after(30);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(sent.title, "p1 question: One");
+    fleet.settled("ask-1", "sent", "").await;
+}
+
+/// The channels were down for longer than the hub keeps an event.
+#[tokio::test]
+async fn a_question_is_withdrawn_after_its_event_has_expired() {
+    let mut fleet = Fleet::new(&[Some("down")]).await;
+    let mut up = fleet.start().await;
+    let ask = ask("p1", "One");
+    fleet.question("ask-1", "q-00000001", ask).await;
+    fleet.attempts.recv().await.unwrap();
+    let item = fleet.settled("ask-1", "unsent", "down").await;
+    assert_eq!(
+        item["asked"],
+        json!({ "ask": "q-00000001", "seat": "seat-a" })
+    );
+    fleet.expired("ask-1");
+    let gone = json!({ "type": "withdraw", "reason": "" });
+    fleet.question("gone-1", "q-00000001", gone).await;
+    assert_eq!(handled(&mut up, "gone-1").await, Handled::Done);
+    assert_eq!(fleet.item("ask-1").await.unwrap()["state"], "dropped");
+}
+
+/// An item of an earlier version does not say whose question it is. Its event does, and
+/// where that has expired too, the withdrawal holds nothing back.
+#[tokio::test]
+async fn a_withdrawal_reads_the_event_of_an_older_item() {
+    for (expired, state) in [(false, "dropped"), (true, "unsent")] {
+        let mut fleet = Fleet::new(&[Some("down")]).await;
+        let mut up = fleet.start().await;
+        let ask = ask("p1", "One");
+        fleet.question("ask-1", "q-00000001", ask).await;
+        fleet.attempts.recv().await.unwrap();
+        fleet.settled("ask-1", "unsent", "down").await;
+        let (hub, name) = (fleet.notifier(), "doc.notifier.item.ask-1");
+        let mut doc = hub.doc_get(name).await.unwrap().unwrap();
+        doc.value.as_object_mut().unwrap().remove("asked").unwrap();
+        let written = hub.doc_update(name, doc.value, doc.revision).await;
+        written.unwrap();
+        if expired {
+            fleet.expired("ask-1");
+        }
+        let gone = json!({ "type": "withdraw", "reason": "" });
+        fleet.question("gone-1", "q-00000001", gone).await;
+        assert_eq!(handled(&mut up, "gone-1").await, Handled::Done);
+        assert_eq!(fleet.item("ask-1").await.unwrap()["state"], state);
+    }
 }
 
 /// It is withdrawn while a channel has it: the record says what happened.

@@ -1,0 +1,44 @@
+{
+  "days": {
+    "20261223": [
+      {
+        "event": "evt.roles.question",
+        "when": {
+          "(rows)": [
+            "others"
+          ]
+        },
+        "stage": "beside",
+        "wakes": 41,
+        "events": 58,
+        "notes": 12
+      }
+    ],
+    "20261224": [
+      {
+        "event": "evt.roles.question",
+        "when": {
+          "(rows)": [
+            "others"
+          ]
+        },
+        "stage": "beside",
+        "wakes": 40,
+        "events": 52,
+        "notes": 10
+      },
+      {
+        "event": "evt.roles.question",
+        "when": {
+          "priority": [
+            "p2"
+          ]
+        },
+        "stage": "beside",
+        "wakes": 1,
+        "events": 2,
+        "notes": 1
+      }
+    ]
+  }
+}

@@ -251,6 +251,12 @@ impl Shown {
         })
     }
 
+    /// Whether the login ran out at `at`, and later than is known here.
+    fn behind(&self, name: &str, at: Option<Time>) -> bool {
+        let seen = self.0.lock().unwrap();
+        seen.get(name).is_some_and(|seen| at > seen.ran_out)
+    }
+
     /// Something was read since this last returned.
     pub async fn changed(&self) {
         self.1.notified().await;
@@ -268,6 +274,47 @@ impl Shown {
             None => Err(Bar::Not("not registered on this host".into())),
         };
         bar.err().map(|bar| bar.of(name))
+    }
+
+    /// When the last of the windows that keep the login of `binding` from its model is
+    /// over: the spent ones, and those at a stop of the rules. None: there is none, or one
+    /// of them states no end.
+    pub fn resets(&self, login: &str, binding: &Value, rules: &Value, now: Time) -> Option<Time> {
+        let seen = self.0.lock().unwrap();
+        let found = seen.get(login)?.found.as_ref()?;
+        let left = Left { found, now };
+        let model = &binding["model"];
+        let guards = rules["usage_dispatch"]["guards"].as_object();
+        let limits: Vec<_> = guards
+            .into_iter()
+            .flat_map(|all| all.values())
+            .filter(|g| g["profile"] == login && g["runtime"] == binding["runtime"])
+            .filter(|g| g["model"] == *model)
+            .flat_map(|g| bindings::list(g, "limits"))
+            .collect();
+        let ours = |row: &Value| row["scope"] == "all" || row["scope"] == *model;
+        let of_bucket = |b: &Value| {
+            let named = |l: &&&Value| l["scope"] == b["scope"] && l["window"] == b["window"];
+            let mut stops = limits.iter().filter(named).peekable();
+            let counts = ours(b) || stops.peek().is_some();
+            let stop = stops
+                .filter_map(|l| l["stop_at_pct"].as_f64())
+                .fold(100.0, f64::min);
+            counts && b["used_pct"].as_f64().unwrap_or(100.0) >= stop
+        };
+        let of_scope = |e: &Value| ours(e) || limits.iter().any(|l| l["scope"] == e["scope"]);
+        let buckets = bindings::list(found, "buckets").iter();
+        let spent = bindings::list(found, "exhaustion").iter();
+        let mut last: Option<Time> = None;
+        for row in buckets
+            .filter(|b| of_bucket(b))
+            .chain(spent.filter(|e| of_scope(e)))
+        {
+            if !left.over(row) {
+                last = last.max(Some(row["resets_at"].as_str().and_then(parse_stamp)?));
+            }
+        }
+        last
     }
 
     pub fn checks(&self) -> Vec<Check> {
@@ -539,9 +586,72 @@ impl Drop for Following {
 pub(super) struct Accounts {
     logins: BTreeMap<String, Following>,
     shown: Shown,
+    /// What a bridge that leaves told last ([`tell`]).
+    last: Value,
+    /// The end of the last turn under each login that was taken from it.
+    told: BTreeMap<String, Time>,
+}
+
+/// Where a bridge that leaves, and reads no login any more, tells the next one of its host
+/// which logins its last turns ran under: `ended_at`, and `ran_out_at` where one spent the
+/// allowance (hgl-ai#4089).
+pub(super) fn last_turns(host: &str) -> String {
+    format!("doc.bridge.last-turns.{host}")
+}
+
+/// `value` as an object that can be written to: what is none gives an empty one.
+fn object(value: Value) -> Value {
+    if value.is_object() { value } else { json!({}) }
+}
+
+pub(super) async fn tell(bus: &Bus, login: &Value, at: Time, spent: bool) -> Result<()> {
+    let Some(login) = login.as_str() else {
+        return Ok(());
+    };
+    let name = last_turns(bus.host()?);
+    loop {
+        let old = bus.hub.doc_get(&name).await?;
+        let revision = old.as_ref().map(|doc| doc.revision);
+        let mut all = object(old.map_or(Value::Null, |doc| doc.value));
+        let mut row = object(all[login].take());
+        row["ended_at"] = json!(utc_stamp(at));
+        if spent {
+            row["ran_out_at"] = json!(utc_stamp(at));
+        }
+        all[login] = row;
+        match bus.put(&name, all, revision).await {
+            Err(HubError::Conflict { .. }) => continue,
+            written => return Ok(written.map(|_| ())?),
+        }
+    }
+}
+
+fn told_at(all: &Value, login: &str, key: &str) -> Option<Time> {
+    all[login][key].as_str().and_then(parse_stamp)
+}
+
+/// Whether a bridge that leaves told that `login` ran out, and this one has not heard it
+/// yet. An admission asks once its turn is written: what is told later comes after a start
+/// that no reading spoke against. The note waits until the loop has heard, and then as
+/// the login's reading says.
+pub(super) async fn unheard(bus: &Bus, login: &Value) -> Result<bool> {
+    let (Some(link), Some(login)) = (&bus.link, login.as_str()) else {
+        return Ok(false);
+    };
+    let told = bus.hub.doc_get(&last_turns(bus.host()?)).await?;
+    let ran_out = told.and_then(|doc| told_at(&doc.value, login, "ran_out_at"));
+    Ok(link.logins().behind(login, ran_out))
 }
 
 impl Accounts {
+    /// The readings that `shown` shows.
+    pub fn of(shown: Shown) -> Self {
+        Self {
+            shown,
+            ..Self::default()
+        }
+    }
+
     /// Follow the logins of the host file as it is now. Read at each beat, so
     /// a login that install adds needs no restart, and no row of the rules.
     pub fn set(&mut self, bus: &Bus, opts: &Options, tuning: &Tuning, rules: &Value) {
@@ -554,6 +664,8 @@ impl Accounts {
                 None => Arc::new(Program::of(opts, login, own.as_deref())),
             }
         });
+        // A login that is new here can have been told of before.
+        self.take_told();
     }
 
     fn follow(
@@ -608,9 +720,29 @@ impl Accounts {
         let Some(name) = account.as_str() else { return };
         if let Some(following) = self.logins.get(name) {
             if ran_out.is_some() {
-                self.shown.change(name, |s| s.ran_out = ran_out);
+                self.shown
+                    .change(name, |s| s.ran_out = s.ran_out.max(ran_out));
             }
             following.turns.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    /// Take what a bridge that leaves told of its last turns ([`tell`]).
+    pub fn heard(&mut self, all: Value) {
+        self.last = all;
+        self.take_told();
+    }
+
+    fn take_told(&mut self) {
+        for login in self.logins.keys().cloned().collect::<Vec<_>>() {
+            let ended = told_at(&self.last, &login, "ended_at");
+            // Stamps are of whole seconds: a second turn can end in the same one, and
+            // only the later of the two run out.
+            let ran_out = told_at(&self.last, &login, "ran_out_at");
+            if ended > self.told.get(&login).copied() || self.shown.behind(&login, ran_out) {
+                self.told.extend(ended.map(|ended| (login.clone(), ended)));
+                self.turn_ended(&json!(login), ran_out);
+            }
         }
     }
 

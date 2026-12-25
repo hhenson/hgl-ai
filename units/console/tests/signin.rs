@@ -111,6 +111,8 @@ async fn github_then_passkey_then_sign_out_and_in() {
     let info: serde_json::Value = b.get("/api/session").await.json().await.unwrap();
     assert_eq!(info["user"], "This Dude");
     assert_eq!(info["may_enrol"], false, "it came by a provider");
+    let id = info["id"].as_str().unwrap();
+    assert!(id.starts_with("console:") && !id.contains('@'), "{id}");
 
     // The passkeys file is private and holds no session.
     #[cfg(unix)]
@@ -341,6 +343,35 @@ async fn the_cookies_alone_open_nothing() {
     assert!(page.text().await.unwrap().contains("passkey-signin"));
     assert_eq!(sign_in(&mut again, &mut device).await.status(), 200);
     assert_eq!(again.get("/api/session").await.status(), 200);
+}
+
+/// The browser can hear the answer to a sign-out after it has signed in again (hgl-ai#5000).
+#[tokio::test]
+async fn a_late_sign_out_ends_its_own_session_alone() {
+    let (_p, _h, base) = setup().await;
+    let (mut b, mut device) = signed_in(&base).await;
+    // The console hears the sign-out before the new sign-in, then after it.
+    for (out_first, status) in [(true, 303), (false, 401)] {
+        let mut old = b.clone();
+        assert_eq!(old.get("/api/session").await.status(), 200);
+        // Its answer is applied to `b` below, once that has signed in again.
+        let mut leaving = b.clone();
+        let late = if out_first {
+            let late = leaving.post_form("/auth/signout", &[], Some(ORIGIN)).await;
+            assert_eq!(sign_in(&mut b, &mut device).await.status(), 200);
+            late
+        } else {
+            assert_eq!(sign_in(&mut b, &mut device).await.status(), 200);
+            leaving.post_form("/auth/signout", &[], Some(ORIGIN)).await
+        };
+        assert_eq!(late.status(), status);
+        let newer = b.jar["hgl_v3_session"].clone();
+        b.keep(late).await;
+        assert_eq!(b.jar.get("hgl_v3_session"), Some(&newer));
+        assert_eq!(b.get("/api/session").await.status(), 200);
+        // With the cookie and the page key of the earlier session.
+        assert_eq!(old.get("/api/session").await.status(), 401);
+    }
 }
 
 /// A service on another port of the name can set an earlier session cookie again, with a
@@ -921,10 +952,20 @@ async fn every_provider_reaches_the_same_user_by_email() {
     assert_eq!(google(&mut go, "owner@example.com", "").await.status(), 200);
     let mut key2 = SoftPasskey::new(true);
     assert_eq!(register(&mut go, &mut key2).await.status(), 200);
+    let mut ids = Vec::new();
     for b in [&mut gh, &mut go] {
         let info: serde_json::Value = b.get("/api/session").await.json().await.unwrap();
         assert_eq!(info["user"], "This Dude");
+        ids.push(info["id"].clone());
     }
+    assert_eq!(ids[0], ids[1]);
+    let mut other = Browser::new(&base);
+    let r = google(&mut other, "second@example.com", "").await;
+    assert_eq!(r.status(), 200);
+    let mut key3 = SoftPasskey::new(true);
+    assert_eq!(register(&mut other, &mut key3).await.status(), 200);
+    let info: serde_json::Value = other.get("/api/session").await.json().await.unwrap();
+    assert_ne!(info["id"], ids[0]);
     // Apple's own address is not this user's Apple link (the relay is).
     let mut ap = Browser::new(&base);
     let r = ap.get("/auth/apple").await;

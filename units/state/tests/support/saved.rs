@@ -221,6 +221,35 @@ async fn health_tells_how_far_the_reading_is() {
 }
 
 #[tokio::test]
+async fn a_start_opens_its_consumer_before_up_and_reads_it_after() {
+    let (bus, c) = context();
+    let event = example("override-record.v1", "merge-done");
+    let kind = event["env"]["kind"].as_str().unwrap().to_owned();
+    let place = bus.inject(&kind, serde_json::to_vec(&event).unwrap());
+    let ups = || bus.stored().iter().filter(|s| s.subject == UP).count();
+
+    let hub = rejection::RejectOnce::new(c.hub.clone());
+    hub.arm("consume:state");
+    assert!(hgl_ai_state::start(hub.clone()).await.is_err());
+    assert!(hub.fired());
+    assert_eq!(ups(), 0, "deploy would take it as ready");
+
+    hub.take_reads();
+    let mut service = hgl_ai_state::start(hub.clone()).await.unwrap();
+    service
+        .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+        .await;
+    assert_eq!(ups(), 1);
+    let calls = hub.take_reads();
+    let first = |call: &str| calls.iter().position(|c| c == call).expect(call);
+    let restored = first("doc.state.picture.head");
+    let up = first(&format!("publish:{UP}"));
+    assert!(first("consume:state") < restored, "{calls:?}");
+    assert!(restored < up && up < first("given"), "{calls:?}");
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_older_build_in_between_makes_the_next_start_read_everything() {
     let (_, c) = context();
     let p = Projector::saving_every(1);

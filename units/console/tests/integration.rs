@@ -180,7 +180,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     let coord_id = own("coordinator");
     let units = [
         "console", "state", "rules", &builder, &tester, "deploy", "usage", "owner", &bridge,
-        &coord_id,
+        &coord_id, "notifier",
     ];
     let live = LaidOut::start(&layout, &units).await;
     let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
@@ -211,12 +211,14 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     for (of, contract) in [
         ("doc.state.host", "doc.state.host.v1"),
         ("doc.state.thread", "doc.state.thread.v2"),
+        ("doc.state.seat.control", "doc.state.seat.v2"),
         ("doc.deploy.host", "doc.deploy.host.v1"),
         ("doc.rules.alive", "alive.v1"),
         ("doc.bridge.alive", "alive.v1"),
         ("doc.builder.build", "doc.builder.build.v2"),
         ("doc.tester.run", "doc.tester.run.v2"),
         ("doc.usage.account", "doc.usage.account.v1"),
+        ("doc.usage.seat.control", "doc.usage.seat.v1"),
         ("doc.bridge.load", "doc.bridge.load.v1"),
         ("doc.owner.thread", "doc.owner.thread.v1"),
     ] {
@@ -237,6 +239,10 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
                 }
                 continue;
             }
+            // Of a seat only the turns by day.
+            if contract == "doc.usage.seat.v1" && doc.get("days").is_none() {
+                continue;
+            }
             let status = doc["status"].as_str();
             if status.is_none_or(|s| ["queued", "paused", "running"].contains(&s)) {
                 others.insert(name, doc);
@@ -244,7 +250,21 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         }
         assert!(others.len() > before, "{of}");
     }
-    // One document, which is its own name.
+    // Three that are one document each, which is its own name.
+    let (_, acts) = examples("doc.owner.acts.v1")
+        .find(|(n, _)| n == "two-acts")
+        .unwrap();
+    let owner = connect("owner").await.unwrap();
+    let name = "doc.owner.acts";
+    owner.doc_create(name, acts.clone()).await.unwrap();
+    others.insert(name.into(), acts);
+    let (_, counts) = examples("doc.notifier.wakes.v1")
+        .find(|(n, _)| n == "rows-by-day")
+        .unwrap();
+    let notifier = connect("notifier").await.unwrap();
+    let name = "doc.notifier.wakes";
+    notifier.doc_create(name, counts.clone()).await.unwrap();
+    others.insert(name.into(), counts);
     let (_, accounts) = examples("doc.coordinator.accounts.v1")
         .find(|(n, _)| n == "every-other-cause")
         .unwrap();
@@ -343,6 +363,8 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("/", "app.js"),
         ("/app.js", "model.js"),
         ("/model.js", "export function tasks"),
+        ("/chat.js", "export function chatting"),
+        ("/drafts.js", "export function desk"),
         ("/find.js", "export function parse"),
         ("/smooth.js", "export function change"),
         ("/tap.js", "export function tapping"),
@@ -365,6 +387,10 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
 fn the_pages_own_tests() {
     let dir = OwnedDir::new("console-web").unwrap();
     for (name, text) in [
+        ("chat.js", include_str!("../web/chat.js")),
+        ("chat.test.mjs", include_str!("chat.test.mjs")),
+        ("drafts.js", include_str!("../web/drafts.js")),
+        ("drafts.test.mjs", include_str!("drafts.test.mjs")),
         ("find.js", include_str!("../web/find.js")),
         ("find.test.mjs", include_str!("find.test.mjs")),
         ("model.js", include_str!("../web/model.js")),
@@ -376,7 +402,14 @@ fn the_pages_own_tests() {
         fs::write(dir.path().join(name), text).unwrap();
     }
     let run = Command::new("node")
-        .args(["--test", "find.test.mjs", "model.test.mjs", "tap.test.mjs"])
+        .args([
+            "--test",
+            "chat.test.mjs",
+            "drafts.test.mjs",
+            "find.test.mjs",
+            "model.test.mjs",
+            "tap.test.mjs",
+        ])
         .current_dir(dir.path())
         .output()
         .expect("node");
@@ -404,7 +437,7 @@ fn a_browser_that_stops_is_reported() {
     assert!(run.status.success(), "{text}");
 }
 
-/// How the page changes, and the list of threads, in a real browser with the page's files as they are embedded. A
+/// How the page changes, the chat, and the list of threads, in a real browser with the page's files as they are embedded. A
 /// host without one, or whose sandbox does not let it start, runs the rest and says so: a
 /// need of the step in `tests.toml` would leave the whole verdict open there.
 #[test]
@@ -416,6 +449,8 @@ fn a_change_moves_the_page_smoothly() {
         ("web/app.css", include_str!("../web/app.css")),
         ("web/signin.css", include_str!("../web/signin.css")),
         ("web/app.js", include_str!("../web/app.js")),
+        ("web/chat.js", include_str!("../web/chat.js")),
+        ("web/drafts.js", include_str!("../web/drafts.js")),
         ("web/find.js", include_str!("../web/find.js")),
         ("web/key.js", include_str!("../web/key.js")),
         ("web/model.js", include_str!("../web/model.js")),
@@ -426,6 +461,7 @@ fn a_change_moves_the_page_smoothly() {
         ("browser.mjs", include_str!("browser.mjs")),
         ("burst.mjs", include_str!("burst.mjs")),
         ("smooth.test.mjs", include_str!("smooth.test.mjs")),
+        ("talk.test.mjs", include_str!("talk.test.mjs")),
         ("threads.mjs", include_str!("threads.mjs")),
         ("threads.test.mjs", include_str!("threads.test.mjs")),
         ("package.json", r#"{ "type": "module" }"#),
@@ -433,7 +469,12 @@ fn a_change_moves_the_page_smoothly() {
         fs::write(dir.path().join(name), text).unwrap();
     }
     let run = Command::new("node")
-        .args(["--test", "smooth.test.mjs", "threads.test.mjs"])
+        .args([
+            "--test",
+            "smooth.test.mjs",
+            "talk.test.mjs",
+            "threads.test.mjs",
+        ])
         .current_dir(dir.path())
         .output()
         .expect("node");

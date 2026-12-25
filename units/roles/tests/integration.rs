@@ -17,14 +17,23 @@ mod ask;
 mod busy;
 mod close;
 mod conflict;
+mod deputy;
+mod distil;
 mod ended;
+mod escalate;
+mod layers;
+mod lines;
 mod main_moved;
 mod overridden;
 mod pin;
 mod platform;
 mod prepared;
+mod record;
 mod relay;
 mod review;
+mod said;
+mod stalled;
+mod triage;
 
 #[path = "support/inputs.rs"]
 mod inputs;
@@ -83,6 +92,8 @@ struct Fixture {
     cap: CommandPlayer,
     location: CommandPlayer,
     run: CommandPlayer,
+    /// The role that [`Fixture::asked`] waits for, to kill it from another thread.
+    asking: prepared::Shared,
 }
 
 impl Fixture {
@@ -117,7 +128,7 @@ impl Fixture {
         let free = player("free", "cmd.tree.free.v1", "gate-builder.json");
         let remove = player("remove", "cmd.tree.remove.v2", "removed.json");
         let location = player("location", "cmd.seat.where.v1", "where.json");
-        let cap = player("cap", "cmd.cap.run.v1", "passed.json");
+        let cap = player("cap", "cmd.cap.run.v2", "passed.json");
         let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
         fs::create_dir(root.join("bin")).unwrap();
         std::os::unix::fs::symlink(program(), root.join("bin/roles")).unwrap();
@@ -139,6 +150,9 @@ tree)
     elif [ "$2" = free ]; then
         free/program "$@" >released || { cat released; exit 1; }
         sed 's/=gate"/"/' released
+    elif [ -f make-answer ]; then
+        # A refusal that tree's examples do not have.
+        cat make-answer; exit 1
     elif [ -f task-main ]; then
         tree/program "$@" >made || { cat made; exit 1; }
         if [ -f detached ]; then
@@ -149,7 +163,7 @@ tree)
     else
         exec tree/program "$@"
     fi ;;
-note|ask) exec roles "$@" ;;
+note|ask|roles|issue|record) exec roles "$@" ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {
@@ -200,8 +214,11 @@ esac"#
             cap,
             location,
             run,
+            asking: prepared::Shared::default(),
         };
         f.adaptor("exec run/program \"$@\"");
+        // Never the settings of the user who runs these tests, which name a real forge.
+        f.host_file("[roles]\n");
         f
     }
 
@@ -344,6 +361,15 @@ impl Fixture {
     }
 }
 
+/// The turn failed for `reason`, and its text gives the operator each of `ways`.
+fn names(result: &Value, reason: &str, ways: &[&str]) {
+    let why = result["failure"]["why"].as_str().or(result["why"].as_str());
+    let why = why.unwrap_or_else(|| panic!("no reason: {result}"));
+    for part in std::iter::once(&reason).chain(ways) {
+        assert!(why.contains(*part), "{part}: {why}");
+    }
+}
+
 fn find<'a>(result: &'a Value, kind: &str) -> Option<&'a Value> {
     result["messages"]
         .as_array()
@@ -403,6 +429,26 @@ exec run/program "$@""#,
         find(&r, "evt.roles.done").unwrap()["body"]["text"],
         "first\nsecond\n"
     );
+}
+
+#[test]
+fn only_agy_gets_a_terminal_in_its_sandbox() {
+    for runtime in ["claude", "agy"] {
+        let f = Fixture::new();
+        let adaptor = f.root.join(format!("bin/seat-{runtime}"));
+        if runtime != "claude" {
+            fs::copy(f.root.join("bin/seat-claude"), adaptor).unwrap();
+        }
+        let mut req = assign();
+        req["binding"]["runtime"] = json!(runtime);
+        let r = f.turn(&req);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        let cap = f.cap.runs();
+        let args = cap[0]["args"].as_array().unwrap();
+        let own = args.iter().take_while(|a| **a != "--");
+        let asked = own.filter(|a| **a == "--terminal").count();
+        assert_eq!(asked, usize::from(runtime == "agy"), "{args:?}");
+    }
 }
 
 #[test]
@@ -559,6 +605,39 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
             .trim(),
         first
     );
+}
+
+/// hgl-ai#4523: state folds a comment after the turn began that it was made before.
+#[test]
+fn a_late_comment_reaches_the_saved_session_once_its_turn_ends_well() {
+    let f = Fixture::new();
+    let prompt = || fs::read_to_string(f.root.join("prompt")).unwrap();
+    let say = |id: u64, text: &str| json!({"id":id,"author":"alex","body":text,"at":"2026-12-01T10:00:00Z"});
+    let mut j = assign();
+    j["thread"]["text"]["comments"] = json!([say(8, "a punctual word")]);
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(prompt().contains("a punctual word"));
+
+    j["thread"]["text"]["comments"] = json!([say(7, "folded late"), say(8, "a punctual word")]);
+    j["binding"]["session"] = json!("continued");
+    let next = |j: &mut Value, n: u64| {
+        j["turn_id"] = json!(format!("20261219T1{n}0000Z-host-a-impl-demo-12-1-{n}"));
+    };
+    // A run without an allowance may have read nothing, so the next one is told again.
+    f.run.answer("claude-quota.json").unwrap();
+    next(&mut j, 2);
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "quota", "{r}");
+    f.run.answer("codex-ok.json").unwrap();
+    next(&mut j, 3);
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(prompt().contains("folded late") && !prompt().contains("a punctual word"));
+    next(&mut j, 4);
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(prompt().contains("No comment on the task is new") && !prompt().contains("folded"));
 }
 
 #[test]
@@ -1238,7 +1317,7 @@ fn hard_limits_win_over_truncated_stdout() {
 fn cap_and_pre_spawn_failures_name_the_start_error() {
     let f = Fixture::new();
     f.cap.answer("not-found.json").unwrap();
-    let why = contract("cap/cmd.cap.run.v1.examples/ok/not-found.json")["error"].clone();
+    let why = contract("cap/cmd.cap.run.v2.examples/ok/not-found.json")["error"].clone();
     fs::write(f.root.join("cap-error"), why.as_str().unwrap()).unwrap();
     let r = f.turn(&assign());
     assert_eq!(
@@ -1391,6 +1470,23 @@ fn assert_cap_crash_keeps_writer(marker: &str, why: &str) {
     assert_writer(&r, &j, &start);
     assert!(find(&r, "evt.roles.run").is_none());
     assert!(r.get("run").is_none());
+}
+
+#[test]
+fn a_cap_the_host_did_not_admit_is_a_start_failure() {
+    let f = Fixture::new();
+    f.cap.answer("not-admitted.json").unwrap();
+    let why = contract("cap/cmd.cap.run.v2.examples/ok/not-admitted.json")["error"].clone();
+    fs::write(f.root.join("cap-error"), why.as_str().unwrap()).unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"start-failed","why":why}),
+        "{r}"
+    );
+    assert_no_provider(&r);
+    f.pushed(&r);
+    assert!(f.run.runs().is_empty());
 }
 
 fn cap_without_start(code: i32, time_limit: bool) -> String {

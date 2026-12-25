@@ -79,6 +79,11 @@ pub struct Figures {
     pub recheck_seconds: u32,
     /// How long a builder has to answer a gate request.
     pub ask_seconds: u32,
+    /// How many asks have a gate under way at once. 1: only the first in line.
+    pub gates_ahead: u32,
+    /// How many changes a gate may stand on that are to land first. 0: each gate is on
+    /// `main` alone.
+    pub stack_ahead: u32,
     /// How long the forge has to read a change's risk again, within the lease.
     pub risk_seconds: u32,
     /// How long one Git command has, a push included.
@@ -128,6 +133,8 @@ impl Default for Figures {
             retry_seconds: 30,
             recheck_seconds: 60,
             ask_seconds: 30,
+            gates_ahead: 6,
+            stack_ahead: 0,
             risk_seconds: 60,
             git_seconds: 60,
             override_wait_seconds: 5,
@@ -184,6 +191,7 @@ impl Figures {
             ("retry_seconds", self.retry_seconds),
             ("recheck_seconds", self.recheck_seconds),
             ("ask_seconds", self.ask_seconds),
+            ("gates_ahead", self.gates_ahead),
             ("risk_seconds", self.risk_seconds),
             ("git_seconds", self.git_seconds),
             ("override_wait_seconds", self.override_wait_seconds),
@@ -254,8 +262,8 @@ impl Figures {
     fn line(&self) -> String {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
-             recheck_seconds {}, ask_seconds {}, risk_seconds {}, git_seconds {}, \
-             override_wait_seconds {}, override_judge_seconds {}, override_late_seconds {}, \
+             recheck_seconds {}, ask_seconds {}, gates_ahead {}, stack_ahead {}, risk_seconds {}, \
+             git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, override_late_seconds {}, \
              page_bytes {}, attempts_counted {}, attempts_reason_chars {}, \
              attempts_hub_percent {}, overdue_seconds {}, override_request_seconds {}, \
              review_search_limit {}, review_value_bytes {}, review_reason_bytes {}, \
@@ -266,6 +274,8 @@ impl Figures {
             self.retry_seconds,
             self.recheck_seconds,
             self.ask_seconds,
+            self.gates_ahead,
+            self.stack_ahead,
             self.risk_seconds,
             self.git_seconds,
             self.override_wait_seconds,
@@ -404,6 +414,7 @@ mod tests {
         assert_eq!(live.current().figures, Figures::default());
         write("[lander.figures]\nretry_seconds=7\n")?;
         assert_eq!(live.current().figures.retry_seconds, 7);
+        assert_eq!(live.current().figures.stack_ahead, 0);
         assert!(live.shown().1.is_none());
         for bad in [
             "retry_seconds=0",
@@ -411,6 +422,8 @@ mod tests {
             "retry=5",
             "page_bytes=0",
             "risk_seconds=0",
+            "gates_ahead=0",
+            "stack_ahead=-1",
             "page_bytes=100000000",
             "lease_refreshes=1",
             "override_wait_seconds=0",

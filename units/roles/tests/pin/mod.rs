@@ -2,12 +2,12 @@
 use super::prepared::accept;
 use super::*;
 
-const AT: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344";
-const WANT: &str = "2c2d6c6fe25b39721abd419a26d0e02e56d000b6";
+pub const AT: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344";
+pub const WANT: &str = "2c2d6c6fe25b39721abd419a26d0e02e56d000b6";
 const SECOND: &str = "20261219T110000Z-host-a-pin-demo-12-1-2";
 
 /// The contract's request, for the task that the played tree has.
-fn pin() -> Value {
+pub fn pin() -> Value {
     let mut v = contract("roles/cmd.roles.turn.v2.examples/ok/pin-worker.json")["request"].take();
     v["turn_id"] = json!("20261219T091000Z-host-a-pin-demo-12-1-1");
     for path in ["/seat", "/target", "/notes/0/note/env/about"] {
@@ -24,7 +24,7 @@ impl Fixture {
     }
 
     /// The tree has a submodule at `vendor/demo` and one that no note names.
-    fn pinned() -> Self {
+    pub fn pinned() -> Self {
         let f = Self::new();
         for path in ["vendor/demo", "vendor/other"] {
             let info = format!("160000,{AT},{path}");
@@ -36,7 +36,7 @@ impl Fixture {
         f
     }
 
-    fn gitlink(&self, path: &str) -> String {
+    pub fn gitlink(&self, path: &str) -> String {
         self.sh(&["rev-parse", &format!("HEAD:{path}")])
     }
 
@@ -45,9 +45,29 @@ impl Fixture {
         self.sh(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])
     }
 
-    /// No seat adaptor and no cap, and the turn says nothing.
+    /// The turn says nothing.
     fn quiet(&self, r: &Value) {
         assert_eq!(r["messages"], json!([]), "{r}");
+        self.no_model(r);
+    }
+
+    /// The turn sends the contract's Ready at HEAD, and nothing else.
+    fn readied(&self, r: &Value) {
+        let example = contract("roles/cmd.roles.turn.v2.examples/ok/pin-worker-ready.json");
+        let mut sent = example["result"]["messages"].clone();
+        let (about, head) = (sent[0]["about"].take(), self.head());
+        let text = sent[0]["body"]["text"].as_str().unwrap();
+        let text = text
+            .replace("app#17", "demo#12")
+            .replace(about["head"].as_str().unwrap(), &head);
+        sent[0]["body"] = json!({"text":text,"branch":"q12-fix"});
+        sent[0]["about"] = json!({"repo":"demo","issue":12,"head":head});
+        assert_eq!(r["messages"], sent, "{r}");
+        self.no_model(r);
+    }
+
+    /// No seat adaptor and no cap.
+    fn no_model(&self, r: &Value) {
         assert!(r.get("run").is_none());
         assert!(self.location.runs().is_empty() && self.cap.runs().is_empty());
         assert_eq!(r["record"]["family"], Value::Null);
@@ -63,7 +83,7 @@ fn a_pin_is_one_commit_of_its_path_alone_and_a_replay_makes_none() {
     let start = f.head();
     let (r, prepared) = f.bound(&pin(), accept);
     assert_eq!(r["outcome"], "clean", "{r}");
-    f.quiet(&r);
+    f.readied(&r);
     f.pushed(&r);
     assert_eq!(
         prepared.unwrap(),
@@ -90,7 +110,7 @@ fn a_pin_is_one_commit_of_its_path_alone_and_a_replay_makes_none() {
     let head = f.head();
     let r = f.turn(&again);
     assert_eq!(r["outcome"], "clean", "{r}");
-    f.quiet(&r);
+    f.readied(&r);
     f.pushed(&r);
     assert_eq!(f.head(), head);
     assert_eq!(r["round_end"]["commits"], json!([]));
@@ -118,7 +138,7 @@ fn a_pin_s_commit_does_not_depend_on_the_submodule_s_directory() {
         let start = f.head();
         let r = f.turn(&pin());
         assert_eq!(r["outcome"], "clean", "{state}: {r}");
-        f.quiet(&r);
+        f.readied(&r);
         assert_eq!(r["round_end"]["commits"], json!([f.head()]), "{state}");
         assert_eq!(f.sh(&["rev-parse", "HEAD^"]), start);
         assert_eq!(f.changed(), "vendor/demo", "{state}");
@@ -192,7 +212,7 @@ fn a_pin_turn_killed_before_its_commit_is_done_again() {
     next["owed"] = json!({"turn":"evt-first"});
     let (r, prepared) = f.bound(&next, accept);
     assert_eq!(r["outcome"], "clean", "{r}");
-    f.quiet(&r);
+    f.readied(&r);
     assert_eq!(r["owed_end"]["commits"], json!([]));
     assert_eq!(prepared.unwrap()["start_head"], start);
     assert_eq!(r["round_end"]["commits"], json!([f.head()]));
@@ -207,6 +227,7 @@ fn a_pin_whose_push_was_refused_is_pushed_once_by_the_next_turn() {
     let r = f.turn(&pin());
     assert_eq!(r["outcome"], "failed", "{r}");
     assert_eq!(r["round_end"]["pushed"], false);
+    f.quiet(&r);
     assert_eq!(r["handoff"]["role"]["owed"], true);
     assert_eq!(r["record"]["can_write"], true);
     let head = f.head();
@@ -219,9 +240,66 @@ fn a_pin_whose_push_was_refused_is_pushed_once_by_the_next_turn() {
     next["owed"] = json!({"turn":"evt-first","refusal":"declined","committed":head});
     let (r, prepared) = f.bound(&next, accept);
     assert_eq!(r["outcome"], "clean", "{r}");
-    f.quiet(&r);
+    f.readied(&r);
     f.pushed(&r);
     assert_eq!(f.head(), head);
     assert_eq!(r["owed_end"]["pushed"], true);
     assert_eq!(prepared.unwrap()["checkpoint"]["committed"], json!(head));
+}
+
+#[test]
+fn a_pin_that_main_has_already_sends_no_ready() {
+    let f = Fixture::pinned();
+    let info = format!("160000,{WANT},vendor/demo");
+    f.sh(&["update-index", "--cacheinfo", &info]);
+    f.sh(&["commit", "-qm", "landed"]);
+    f.sh(&["push", "-q", "origin", "HEAD:main"]);
+    let head = f.head();
+    let r = f.turn(&pin());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.quiet(&r);
+    f.pushed(&r);
+    assert_eq!(f.head(), head);
+    assert_eq!(r["round_end"]["commits"], json!([]));
+}
+
+#[test]
+fn a_ready_that_could_not_be_checked_is_sent_when_the_note_comes_again() {
+    let f = Fixture::pinned();
+    let forge = |args: &[&str]| f.git.run(&f.forge, args).unwrap().trim().to_owned();
+    // Without a main there is nothing to compare with, and the push goes through.
+    let main = forge(&["rev-parse", "main"]);
+    forge(&["update-ref", "-d", "refs/heads/main"]);
+    let r = f.turn(&pin());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    f.quiet(&r);
+    f.pushed(&r);
+    let why = r["failure"]["why"].as_str().unwrap();
+    assert!(why.contains("no Ready was sent"), "{why}");
+    let head = f.head();
+
+    forge(&["update-ref", "refs/heads/main", &main]);
+    let mut again = pin();
+    again["turn_id"] = json!(SECOND);
+    again["handoff"] = json!({"revision":1,"record":r["handoff"]});
+    let r = f.turn(&again);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.readied(&r);
+    f.pushed(&r);
+    assert_eq!(f.head(), head);
+}
+
+/// A second note can name the pull request that the first Ready got.
+#[test]
+fn a_later_ready_names_the_pull_request_of_its_note() {
+    let f = Fixture::pinned();
+    let mut req = pin();
+    req["notes"][0]["note"]["env"]["about"]["pr"] = json!(40);
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let (sent, head) = (&r["messages"][0], f.head());
+    let about = json!({"repo":"demo","issue":12,"head":head,"pr":40});
+    assert_eq!(sent["about"], about);
+    let text = format!("[pin-updater] Ready: demo#40 at {head}.");
+    assert_eq!(sent["body"]["text"], text);
 }

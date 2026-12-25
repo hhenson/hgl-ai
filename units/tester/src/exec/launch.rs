@@ -19,19 +19,7 @@ impl Method {
         {
             static METHOD: std::sync::OnceLock<Method> = std::sync::OnceLock::new();
             *METHOD.get_or_init(|| {
-                let out =
-                    cap_command(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()))
-                        .args([
-                            "1G",
-                            "--time",
-                            "10s",
-                            "--profile",
-                            PROFILE,
-                            "--",
-                            "/usr/bin/true",
-                        ])
-                        .stdin(Stdio::null())
-                        .output();
+                let out = probe().stdin(Stdio::null()).output();
                 if let Ok(out) = out
                     && out.status.success()
                     && let Ok(CapReply::Result(r)) =
@@ -49,6 +37,18 @@ impl Method {
             Method::Rlimit
         }
     }
+}
+
+/// The cap that [`Method::detect`] runs. It asks the host for no share of its memory, which
+/// it does not need: a full host would keep it waiting, outside `--time`, or refuse it
+/// (125), and neither says whether scopes work (hgl-ai#5028).
+#[cfg(target_os = "linux")]
+fn probe() -> Command {
+    let mut cap = cap_command(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
+    mark_pooled(&mut cap, true);
+    cap.args(["1G", "--time", "10s", "--profile", PROFILE])
+        .args(["--", "/usr/bin/true"]);
+    cap
 }
 
 /// Read while a child is between its fork and its exec.
@@ -110,6 +110,8 @@ fn let_go_of_writers(cmd: &mut Command) {
 fn let_go_of_writers(_: &mut Command) {}
 
 /// How long a recorded command's leftovers have between TERM and KILL.
+/// Tells cap that the pool holds the memory of this step (units/cap, `POOLED_ENV`).
+const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
 const GRACE: Duration = Duration::from_secs(5);
 
 /// The most bytes of a piped child's output kept in its log.
@@ -231,6 +233,8 @@ pub struct Launch {
     pub(super) readable: Vec<PathBuf>,
     /// The one directory below which the command may have named Unix sockets.
     pub(super) sockets: Option<PathBuf>,
+    /// The command may open a pseudo-terminal.
+    pub(super) terminal: bool,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
@@ -325,6 +329,7 @@ impl Launcher {
             roots: writable.collect(),
             readable: Vec::new(),
             sockets: None,
+            terminal: false,
             diagnostics: None,
             registration: None,
         })
@@ -541,6 +546,7 @@ impl Launch {
         if !spec.address_limit {
             command.arg("--no-address-limit");
         }
+        mark_pooled(&mut command, spec.pooled);
         for root in &self.roots {
             command.arg("--writable").arg(root);
         }
@@ -549,6 +555,9 @@ impl Launch {
         }
         if let Some(dir) = &self.sockets {
             command.arg("--sockets").arg(dir);
+        }
+        if self.terminal {
+            command.arg("--terminal");
         }
         if self.packed {
             // Grant the tester executable itself. Recipe variables are data
@@ -890,7 +899,7 @@ enum CapReply {
 fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> {
     let outcome = match reply {
         CapReply::Result(outcome) => outcome,
-        CapReply::Error(message) if matches!(status, 1 | 2 | 126 | 127) => {
+        CapReply::Error(message) if matches!(status, 1 | 2 | 125 | 126 | 127) => {
             r.launched = None;
             r.error = Some(crate::redact::single_line(&message, 240));
             return Ok(());
@@ -1031,6 +1040,15 @@ if ! IFS= read -r go || [ "$go" != go ]; then
 fi
 trap '' TERM
 "#;
+
+/// Set on cap alone: what a recipe or a checkout sets reaches only cap's child.
+fn mark_pooled(cap: &mut Command, pooled: bool) {
+    if pooled {
+        cap.env(POOLED_ENV, "1");
+    } else {
+        cap.env_remove(POOLED_ENV);
+    }
+}
 
 /// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
 fn gate(cmd: &Command) -> Command {
@@ -1610,6 +1628,50 @@ dd if=/dev/zero bs=1048576 count="$1" >&2
                 assert_eq!(run.limit, Some("memory"))
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_125_is_a_refusal_without_a_result_and_the_commands_own_with_one() {
+        let apply = |lines: &str| {
+            let mut run = StepRun {
+                launched: Some(tokio::time::Instant::now().into_std()),
+                ..Default::default()
+            };
+            let reply = cap_output(lines.as_bytes(), io::sink()).unwrap();
+            apply_reply(&mut run, 125, reply).unwrap();
+            run
+        };
+        let why = "hgl-ai cap: not admitted: no room on this host";
+        let refused = apply(&format!("{why}\n"));
+        assert!(refused.launched.is_none() && refused.exit.is_none());
+        assert_eq!(refused.error.as_deref(), Some(why));
+
+        let result = serde_json::json!({"cap":"result","status":125,"command_status":125,
+            "memory_limit":false,"time_limit":false,"stopped":false});
+        let own = apply(&format!("{result}\n"));
+        assert!(own.launched.is_some() && own.error.is_none());
+        assert_eq!(own.exit, Some(125));
+    }
+
+    #[test]
+    fn only_a_pooled_step_tells_cap_so_and_the_gate_keeps_it() {
+        for (pooled, value) in [(true, Some("1")), (false, None)] {
+            let mut cap = Command::new("cap");
+            cap.env(POOLED_ENV, "forged");
+            mark_pooled(&mut cap, pooled);
+            let gated = gate(&cap);
+            let found = gated.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
+            assert_eq!(found.1.and_then(|v| v.to_str()), value);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_for_scopes_never_waits_for_room_on_the_host() {
+        let probe = probe();
+        let pooled = probe.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
+        assert_eq!(pooled.1.and_then(|v| v.to_str()), Some("1"));
+        assert!(probe.get_args().any(|a| a == "/usr/bin/true"));
     }
 
     #[cfg(feature = "integration")]

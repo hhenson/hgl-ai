@@ -1,3 +1,4 @@
+pub mod apple;
 pub mod at;
 pub mod deps;
 pub mod fetch_env;

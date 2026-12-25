@@ -525,9 +525,10 @@ impl Rule {
                 "0-9",
                 false,
             ),
+            // `port` is a word of its own in the name: `report` and `support` hold none.
             NamedPort => (
                 re!(
-                    r###"(?i)\b[a-z_]*(?:port|listen|endpoint)[a-z_]*\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']?([1-9][0-9]{1,4})"###
+                    r###"(?i)\b(?:(?:[a-z_]*_)?port(?:_[a-z_]*)?|[a-z_]*(?:listen|endpoint)[a-z_]*)\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']?([1-9][0-9]{1,4})"###
                 ),
                 "port",
                 "",
@@ -972,6 +973,37 @@ const WINDOWS: &str = "C:\\Users\\actual\\project";
 
     fn found_one(text: &str) -> Vec<String> {
         found(&[("units/demo/src/lib.rs", text)])
+    }
+
+    #[test]
+    fn a_port_is_a_word_of_its_own_in_the_name() {
+        for line in [
+            "helper_report_s: 3600,",
+            "report = 3600",
+            "support_s: u32 = 3600;",
+            "import_limit = 3600",
+            "portion: 3600",
+        ] {
+            let found = found_one(line);
+            assert!(found.is_empty(), "{line}: {found:?}");
+        }
+        for line in [
+            "port = 9444",
+            "http_port: 9444,",
+            "port_http = '9444'",
+            "const HUB_PORT_MAIN: u16 = 9444;",
+            "report_port = 9444",
+            "http-port: 9444",
+            "listen = 9444",
+            "listener_s: 9444",
+            "hub_endpoint = 9444",
+        ] {
+            let found = found_one(line);
+            assert!(
+                found.len() == 1 && found[0].ends_with(" port 9444"),
+                "{line}: {found:?}"
+            );
+        }
     }
 
     #[test]

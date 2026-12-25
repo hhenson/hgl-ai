@@ -4,6 +4,9 @@ use super::*;
 use crate::managed::CUT;
 use std::sync::{Arc, atomic::Ordering};
 
+#[path = "rights.rs"]
+mod rights_given;
+
 const HEALTH: &str = "req.*.health";
 
 /// The contracts without the forge's receiver, and without the operator's right to ask for
@@ -36,6 +39,16 @@ struct Live {
     _dir: OwnedDir,
 }
 
+fn key_in(file: &Path) -> Result<Credential> {
+    Credential::parse(&fs::read_to_string(file)?).map_err(|_| anyhow::anyhow!("key"))
+}
+
+fn options(key: &Credential) -> Result<async_nats::ConnectOptions> {
+    Ok(async_nats::ConnectOptions::new()
+        .nkey(key.keypair().seed()?)
+        .custom_inbox_prefix(key.inbox_prefix()))
+}
+
 impl Live {
     async fn start(layout: Layout) -> Result<Self> {
         let (dir, p, paths, server) = setup()?;
@@ -45,12 +58,9 @@ impl Live {
         enabled(&paths, "rules")?;
         let mut all = vec![];
         for entry in fs::read_dir(paths.root.join("credentials"))? {
-            let text = fs::read_to_string(entry?.path())?;
-            let key = Credential::parse(&text).map_err(|_| anyhow::anyhow!("key"))?;
-            let options = async_nats::ConnectOptions::new()
-                .nkey(key.keypair().seed()?)
-                .custom_inbox_prefix(key.inbox_prefix());
-            all.push((key.identity.clone(), options.connect(manager.url()).await?));
+            let key = key_in(&entry?.path())?;
+            let client = options(&key)?.connect(manager.url()).await?;
+            all.push((key.identity.clone(), client));
         }
         let name = hub::checked_name(&fs::read_to_string(paths.root.join("nats.conf"))?)?;
         let pid = manager.inspect(&paths, true)?;
@@ -328,4 +338,243 @@ async fn an_apply_cut_off_at_any_write_ends_at_the_next_run() -> Result<()> {
     live.untouched(1).await?;
     live.connect("receiver").await?;
     Ok(())
+}
+
+/// The intent of a second change takes the place of the first's record that the hub still has
+/// to read its file (hgl-ai#4646).
+#[tokio::test]
+async fn a_second_cut_off_apply_keeps_the_reload_that_waits() -> Result<()> {
+    let full = hub::contracts()?;
+    let live = Live::start(less()?).await?;
+    let journal = || fs::read_to_string(live.paths.root.join("generation"));
+    // The file has the new key, and the hub has not read it.
+    live.manager.interrupt.set(true);
+    assert!(live.run(Mode::Apply, &full).await.is_err());
+    assert_eq!(journal()?, format!("{0}\n{0}", live.name));
+
+    // A smaller store, cut off between its intent and its file.
+    live.manager.busy.replace(vec![]);
+    let mut smaller = live.p.clone();
+    smaller.file_mib -= 1;
+    CUT.set(Some(2));
+    let cut = run_with(&smaller, &live.manager, Mode::Apply, full.clone()).await;
+    CUT.set(None);
+    assert_eq!(cut.unwrap_err().to_string(), "cut off");
+    let names = journal()?;
+    let names: Vec<_> = names.lines().collect();
+    assert!(names.len() == 2 && names[0] == live.name && names[1] != live.name);
+    live.untouched(0).await?;
+    assert!(live.connect("receiver").await.is_err());
+
+    let why = live.run(Mode::Verify, &full).await.unwrap_err();
+    assert!(why.to_string().contains("service drift"), "{why}");
+    live.run(Mode::Apply, &full).await?;
+    live.untouched(1).await?;
+    live.connect("receiver").await?;
+    assert_eq!(journal()?, live.name);
+    live.run(Mode::Verify, &full).await?;
+    live.run(Mode::Apply, &full).await?;
+    live.untouched(1).await
+}
+
+/// hgl-ai#2777: a hub with the bridges of two hosts more, and the deploy agent of each.
+async fn with_agents() -> Result<Live> {
+    let full = hub::contracts()?;
+    let mut live = Live::start(full.clone()).await?;
+    live.p.other_hosts = vec!["two".into(), "three".into()];
+    live.run(Mode::Apply, &full).await?;
+    // Their bridges bring none.
+    for host in ["two", "three"] {
+        live.connect(&format!("bridge.{host}")).await?;
+        assert!(!live.agent(host).exists());
+    }
+    live.p.deploy_agents = vec!["two".into(), "three".into()];
+    live.run(Mode::Apply, &full).await?;
+    live.untouched(2).await?;
+    // From here on it is one of those that stay.
+    let key = key_in(&live.agent("three"))?;
+    let client = options(&key)?.connect(live.manager.url()).await?;
+    live.all.push(("deploy-agent.three".into(), client));
+    Ok(live)
+}
+
+impl Live {
+    fn agent(&self, host: &str) -> PathBuf {
+        Revocation::file(&self.paths.root, host)
+    }
+
+    fn conf(&self) -> Result<String> {
+        Ok(fs::read_to_string(self.paths.root.join("nats.conf"))?)
+    }
+
+    /// The profile that ends the agent of `two`.
+    fn without_two(&self) -> Profile {
+        let mut p = self.p.clone();
+        p.deploy_agents = vec!["three".into()];
+        p.remove_deploy_agents = vec!["two".into()];
+        p
+    }
+
+    /// The key of `two` is refused and gone, and all others are as they were.
+    async fn two_is_out(&self, key: &Credential, others: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+        hub::refused(&self.manager.url(), key).await?;
+        assert!(!self.agent("two").exists());
+        assert!(!Revocation::record(&self.paths.root, "two").exists());
+        assert!(!self.conf()?.contains(&key.public_key()));
+        for (file, text) in others {
+            assert!(fs::read(file)? == *text, "{}", file.display());
+        }
+        let left = agents(&self.paths.managed, &self.paths.root, &self.conf()?)?;
+        assert_eq!(left, ["three"]);
+        self.untouched(self.manager.reloads.get() / 2).await
+    }
+
+    /// Every key but that of the agent of `two`.
+    fn others(&self) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        let mut out = vec![];
+        for entry in fs::read_dir(self.paths.root.join("credentials"))? {
+            let file = entry?.path();
+            if file != self.agent("two") {
+                out.push((file.clone(), fs::read(file)?));
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[tokio::test]
+async fn a_remote_deploy_agent_gets_and_loses_a_key_of_its_own() -> Result<()> {
+    let full = hub::contracts()?;
+    let live = with_agents().await?;
+    let [key, three] = [key_in(&live.agent("two"))?, key_in(&live.agent("three"))?];
+    assert_ne!(key.public_key(), three.public_key());
+    // Each has the identity of deploy and exactly its rights.
+    let conf = live.conf()?;
+    let rights: Vec<_> = conf
+        .lines()
+        .filter(|l| l.ends_with("  # deploy"))
+        .filter_map(|l| l.split_once("nkey: \"")?.1.split_once('"'))
+        // Its inbox has the name of its key.
+        .map(|(key, may)| may.replace(key, "KEY"))
+        .collect();
+    assert_eq!(rights.len(), 4);
+    assert!(rights.iter().all(|may| *may == rights[0]));
+    let clock = Arc::new(hgl_ai_kit::UtcClock);
+    let agent = NatsHub::connect_with(&live.manager.url(), &key, clock).await?;
+    assert_eq!(agent.identity(), "deploy");
+    agent.doc_get("doc.deploy.check").await?;
+
+    // The same profile again changes nothing.
+    let files = live.files()?;
+    live.run(Mode::Apply, &full).await?;
+    live.run(Mode::Verify, &full).await?;
+    assert!(live.files()? == files);
+    live.untouched(2).await?;
+
+    // Left out by mistake, it stays and the profile is refused.
+    let mut omitted = live.p.clone();
+    omitted.deploy_agents = vec!["three".into()];
+    for mode in [Mode::Prepare, Mode::Apply, Mode::Verify] {
+        let why = run_with(&omitted, &live.manager, mode, full.clone()).await;
+        let why = why.unwrap_err().to_string();
+        assert!(why.contains("the deploy agent of two has a key"), "{why}");
+    }
+    assert!(live.files()? == files);
+
+    // It ends while its connection is open.
+    let others = live.others()?;
+    let (tell, mut events) = futures::channel::mpsc::unbounded();
+    let connected = options(&key)?.event_callback(move |event| {
+        let _ = tell.unbounded_send(event);
+        async {}
+    });
+    let open = connected.connect(live.manager.url()).await?;
+    open.flush().await?;
+    let ends = live.without_two();
+    run_with(&ends, &live.manager, Mode::Prepare, full.clone()).await?;
+    assert!(live.files()? == files);
+    run_with(&ends, &live.manager, Mode::Apply, full.clone()).await?;
+    while let Some(event) = events.next().await {
+        if matches!(event, async_nats::Event::Disconnected) {
+            break;
+        }
+    }
+    live.untouched(3).await?;
+    live.two_is_out(&key, &others).await?;
+
+    // The same profile again finds nothing to end. A new key is another one.
+    run_with(&ends, &live.manager, Mode::Apply, full.clone()).await?;
+    run_with(&ends, &live.manager, Mode::Verify, full.clone()).await?;
+    live.untouched(3).await?;
+    live.run(Mode::Apply, &full).await?;
+    live.untouched(4).await?;
+    let new = key_in(&live.agent("two"))?;
+    assert_ne!(new.public_key(), key.public_key());
+    options(&new)?.connect(live.manager.url()).await?;
+    hub::refused(&live.manager.url(), &key).await?;
+
+    // Another key in its file is not taken for it.
+    let file = live.agent("two");
+    let text = fs::read_to_string(&file)?;
+    write(&file, &key.render())?;
+    for p in [&live.p, &live.without_two()] {
+        let why = run_with(p, &live.manager, Mode::Apply, full.clone()).await;
+        assert!(why.unwrap_err().to_string().contains("foreign"));
+    }
+    write(&file, &text)?;
+    live.run(Mode::Verify, &full).await?;
+    live.untouched(4).await
+}
+
+/// Cut off before each file that it writes, and between the file and the reload.
+#[tokio::test]
+async fn a_removal_of_an_agent_that_is_cut_off_ends_at_the_next_run() -> Result<()> {
+    let full = hub::contracts()?;
+    let (mut cuts, mut recorded) = (0, 0);
+    loop {
+        let live = with_agents().await?;
+        let (key, others) = (key_in(&live.agent("two"))?, live.others()?);
+        let ends = live.without_two();
+        CUT.set(Some(cuts));
+        let cut = run_with(&ends, &live.manager, Mode::Apply, full.clone()).await;
+        CUT.set(None);
+        let whole = cut.is_ok();
+        if let Err(e) = cut {
+            assert_eq!(e.to_string(), "cut off");
+            cuts += 1;
+        }
+        live.untouched(live.manager.reloads.get() / 2).await?;
+        // Once it has begun, no other profile goes on in its place.
+        if Revocation::record(&live.paths.root, "two").exists() {
+            recorded += 1;
+            let why = live.run(Mode::Apply, &full).await.unwrap_err().to_string();
+            assert!(
+                why.contains("pending removal of the deploy agent of two"),
+                "{why}"
+            );
+            let why = run_with(&ends, &live.manager, Mode::Verify, full.clone()).await;
+            assert!(why.is_err());
+        }
+        run_with(&ends, &live.manager, Mode::Apply, full.clone()).await?;
+        run_with(&ends, &live.manager, Mode::Verify, full.clone()).await?;
+        live.two_is_out(&key, &others).await?;
+        if whole {
+            break;
+        }
+    }
+    // Before the reload come the names that may run and the file, after it the name that runs.
+    assert!(recorded >= 3 && cuts > recorded, "{cuts} {recorded}");
+
+    let live = with_agents().await?;
+    let (key, others) = (key_in(&live.agent("two"))?, live.others()?);
+    let ends = live.without_two();
+    live.manager.interrupt.set(true);
+    let cut = run_with(&ends, &live.manager, Mode::Apply, full.clone()).await;
+    assert_eq!(cut.unwrap_err().to_string(), "interrupted");
+    // The file is without the key, and the hub has not read it.
+    assert!(!live.conf()?.contains(&key.public_key()));
+    options(&key)?.connect(live.manager.url()).await?;
+    assert!(live.agent("two").exists());
+    run_with(&ends, &live.manager, Mode::Apply, full.clone()).await?;
+    live.two_is_out(&key, &others).await
 }

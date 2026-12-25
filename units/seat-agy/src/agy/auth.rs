@@ -7,11 +7,13 @@ use std::{
     path::Path,
 };
 pub const NATIVE: &str = ".gemini/antigravity-cli";
-/// agy's saved file login: 1.6 writes `-unified` (hgl-ai#2458), 1.5 the plain name.
+/// agy's saved file login: 1.5 has the plain name alone. From 1.6 it is `-unified` (hgl-ai#2458)
+/// while [`SIDECAR`] is there, and the plain name without it.
 pub const UNIFIED: &str = "antigravity-oauth-token-unified";
 pub const LEGACY: &str = "antigravity-oauth-token";
 pub const AGY_TOKEN_FILES: [&str; 2] = [UNIFIED, LEGACY];
 
+/// By being there it tells the CLI, from 1.6 on, to use [`UNIFIED`].
 pub const SIDECAR: &str = "antigravity-oauth-token-unified-session";
 
 /// Check ancestors in order, without following even a dangling link.
@@ -78,7 +80,9 @@ pub fn has_candidate(dir: &Path) -> bool {
         .any(|name| dir.join(name).symlink_metadata().is_ok())
 }
 
-pub(super) fn for_version(version: Option<&str>) -> io::Result<&'static str> {
+/// The file that the CLI of `version` reads, as 1.6.1 and 1.6.4 choose it: `session` is
+/// whether [`SIDECAR`] is beside it.
+pub(super) fn for_version(version: Option<&str>, session: bool) -> io::Result<&'static str> {
     let pair = version
         .and_then(|v| {
             let mut parts = v.split(['.', '-', '+']);
@@ -88,7 +92,11 @@ pub(super) fn for_version(version: Option<&str>) -> io::Result<&'static str> {
             ))
         })
         .ok_or_else(|| std::io::Error::other("need CLI version to select the login"))?;
-    Ok(if pair < (1, 6) { LEGACY } else { UNIFIED })
+    Ok(if pair >= (1, 6) && session {
+        UNIFIED
+    } else {
+        LEGACY
+    })
 }
 
 /// Never use a stale token when the active layout is signed out.
@@ -99,7 +107,9 @@ pub fn token(dir: &Path, version: Option<&str>) -> io::Result<Option<&'static st
     if !has_candidate(dir) {
         return Ok(None);
     }
-    let name = for_version(version)?;
+    // Safe above, so what is there is a regular file.
+    let session = dir.join(SIDECAR).symlink_metadata().is_ok();
+    let name = for_version(version, session)?;
     let source = if name == LEGACY && migration_alias(dir) {
         UNIFIED
     } else {
@@ -140,7 +150,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = &root.path().join(NATIVE);
         hgl_ai_kit::adaptor::login::private_dir(dir).unwrap();
-        for (name, bytes) in [(LEGACY, "old"), (UNIFIED, " ")] {
+        for (name, bytes) in [(LEGACY, "old"), (UNIFIED, " "), (SIDECAR, "s")] {
             fs::write(dir.join(name), bytes).unwrap();
             fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o600)).unwrap();
         }
@@ -150,13 +160,47 @@ mod tests {
     }
 
     #[test]
+    fn from_1_6_the_session_file_selects_the_unified_token() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let dir = &root.path().join(NATIVE);
+        hgl_ai_kit::adaptor::login::private_dir(dir).unwrap();
+        let put = |name: &str| {
+            fs::write(dir.join(name), "fixture").unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let selected = |version| token(dir, Some(version)).unwrap();
+        // A sign-in that writes the plain file alone.
+        put(LEGACY);
+        for version in ["1.5.29", "1.6.0", "1.6.4", "2.0.0"] {
+            assert_eq!(selected(version), Some(LEGACY), "{version}");
+        }
+        // The unified file alone selects nothing.
+        put(UNIFIED);
+        assert_eq!(selected("1.6.4"), Some(LEGACY));
+        fs::remove_file(dir.join(LEGACY)).unwrap();
+        assert_eq!(selected("1.6.4"), None);
+        // Its content is not read: an empty session file counts.
+        put(SIDECAR);
+        fs::write(dir.join(SIDECAR), "").unwrap();
+        assert_eq!(selected("1.6.4"), Some(UNIFIED));
+        assert_eq!(selected("1.5.29"), None);
+        // One that is no file of ours stays refused.
+        fs::remove_file(dir.join(SIDECAR)).unwrap();
+        std::os::unix::fs::symlink(UNIFIED, dir.join(SIDECAR)).unwrap();
+        assert!(token(dir, Some("1.6.4")).is_err());
+    }
+
+    #[test]
     fn agy_file_login_is_read_in_both_layouts() {
         for name in AGY_TOKEN_FILES {
             let d = tempfile::tempdir().unwrap();
             let agy = d.path().join(NATIVE);
             hgl_ai_kit::adaptor::login::private_dir(&agy).unwrap();
-            fs::write(agy.join(SIDECAR), "s").unwrap();
-            fs::set_permissions(agy.join(SIDECAR), fs::Permissions::from_mode(0o600)).unwrap();
+            if name == UNIFIED {
+                fs::write(agy.join(SIDECAR), "s").unwrap();
+                fs::set_permissions(agy.join(SIDECAR), fs::Permissions::from_mode(0o600)).unwrap();
+            }
             let (version, other) = if name == UNIFIED {
                 ("1.6.1", "1.5.29")
             } else {
@@ -171,7 +215,9 @@ mod tests {
             fs::write(agy.join(name), "fixture").unwrap();
             assert!(present(&agy));
             assert!(token(&agy, None).is_err());
-            assert_eq!(token(&agy, Some(other)).unwrap(), None);
+            // The plain file alone is also the login of a later CLI.
+            let later = (name == LEGACY).then_some(LEGACY);
+            assert_eq!(token(&agy, Some(other)).unwrap(), later);
             fs::remove_file(agy.join(name)).unwrap();
             assert!(!present(&agy));
             std::os::unix::fs::symlink("antigravity-oauth-token-unified-session", agy.join(name))

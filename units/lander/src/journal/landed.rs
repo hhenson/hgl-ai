@@ -246,6 +246,7 @@ mod tests {
             platform: platform.into(),
             build: 7,
             verdict: 8,
+            main: None,
             records: [("doc.builder.build.x".to_owned(), 1)].into(),
         };
         record.unit.unit = "kit".into();

@@ -1,13 +1,13 @@
 // How the page changes, in a real browser. Run by tests/integration.rs with node, and by hand:
 // `node --test tests/smooth.test.mjs`. HGL_AI_TEST_BROWSER names another browser than the first
-// Chrome on PATH. HGL_AI_TEST_PICTURES names a directory for pictures of the page "How you work".
+// Chrome on PATH. HGL_AI_TEST_PICTURES names a directory for pictures of the pages "How you work" and "The deputy".
 import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, mock, test } from "node:test";
 import { browser, open, start } from "./browser.mjs";
-import { burst, proposal, question, update, ways, whole } from "./burst.mjs";
+import { burst, deputy, proposal, question, update, ways, whole } from "./burst.mjs";
 
 /** The most layout shift, as the browser counts it, over a burst. It counts none for an element
  *  that was made again, so the test holds the elements too. */
@@ -243,7 +243,51 @@ test("what was written stays while an answer is not recorded, and goes with a si
 
   await page.run(() => [...document.querySelectorAll("#who button")].find((b) => b.textContent === "Sign out").click());
   await page.run(() => until(() => !document.getElementById("send-q-1")));
-  assert.deepEqual(await page.run(() => [sessionStorage.getItem("drafts"), document.querySelector(".failed")]), ["{}", null]);
+  assert.deepEqual(await page.run(() => [sessionStorage.getItem("drafts"), document.querySelector(".failed")]), [null, null]);
+});
+
+test("what was written before the page was loaded is shown to its own user alone", options, async (t) => {
+  const session = { sign_in: true, user: "Owner" };
+  for (const [first, on] of [
+    [() => sessionStorage.setItem("drafts", JSON.stringify({ of: "console:Owner", drafts: { "q-1": { choice: "option a" } } })), true],
+    [() => sessionStorage.setItem("drafts", JSON.stringify({ of: "console:Other", drafts: { "q-1": { choice: "option a" } } })), false],
+  ]) {
+    const page = await shown(t, { draw_ms: 0 }, { session, first });
+    page.say(update(question("q-1", 9)));
+    await page.run(() => until(() => document.getElementById("option-a-q-1")));
+    assert.deepEqual(await page.run(() => [document.getElementById("option-a-q-1").checked, sessionStorage.getItem("drafts") !== null]), [on, on]);
+  }
+});
+
+test("a browser that keeps no site data shows the page, and has what is written in memory", options, async (t) => {
+  const first = () => {
+    for (const name of ["localStorage", "sessionStorage"]) {
+      Object.defineProperty(window, name, { get() { throw new DOMException("Access is denied for this document.", "SecurityError"); } });
+    }
+  };
+  const page = await shown(t, { draw_ms: 0 }, { session: { sign_in: true, user: "Owner" }, first });
+  page.say(update(question("q-1", 9)));
+  await page.run(() => until(() => document.getElementById("option-a-q-1")));
+  await page.run(() => document.getElementById("option-a-q-1").click());
+  await page.run(() => document.getElementById("note-q-1").focus());
+  await page.type("not before noon");
+  await page.run(() => document.getElementById("send-q-1").click());
+  await page.run(() => until(() => document.querySelector(".failed")));
+  assert.equal(await page.run(() => document.getElementById("note-q-1").value), "not before noon");
+});
+
+test("a card that changes after its tap takes another one", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 }, { session: { sign_in: true, user: "Owner" } });
+  page.say(update(proposal("c-1", 5)));
+  await page.run(() => until(() => document.querySelector('[data-tap="accept"]')));
+  await page.run(() => {
+    window.card = document.querySelector('[data-row="c-1/p1"]');
+    card.querySelector('[data-tap="accept"]').click();
+  });
+  await page.run(() => until(() => card.textContent.includes("Your tap is recorded")));
+  page.say(update(proposal("c-1", 5, { shows: { key: "tasks_in_hand", now: 7, then: 8 } })));
+  await page.run(() => until(() => card.textContent.includes("its value now was 6, and is 7")));
+  assert.deepEqual(await page.run(() => [...card.querySelectorAll("[data-tap]")].map((b) => b.disabled)), [false, false]);
 });
 
 test("a card is tapped once, and says on its own element what came of it", options, async (t) => {
@@ -455,5 +499,77 @@ test("the page fits in light, in dark and on a phone", options, async (t) => {
     if (!process.env.HGL_AI_TEST_PICTURES) continue;
     const { data } = await page.call("Page.captureScreenshot", { format: "png" });
     writeFileSync(join(process.env.HGL_AI_TEST_PICTURES, `ways-${name}.png`), Buffer.from(data, "base64"));
+  }
+});
+
+/** The page "The deputy". */
+async function theDeputy(t, settings = {}) {
+  const page = await shown(t, { draw_ms: 0 }, settings);
+  page.say(update(deputy()));
+  await page.run(async () => {
+    location.hash = "#deputy";
+    window.act = (name) => document.querySelector(`[data-part="powers"] [data-row="${name}"]`)?.textContent;
+    await until(() => act("task"));
+  });
+  return page;
+}
+
+test("a row with enough says so until it is at once, and there is no button that would be refused", options, async (t) => {
+  for (const session of [{ sign_in: true }, OWNER.session]) {
+    const page = await theDeputy(t, { session });
+    const [task, rule, deploy] = await page.run(() => [act("task"), act("rule"), act("deploy")]);
+    assert.match(task, /at once, up to 20 a day.*on your tap.*20 cards: 20 taken unchanged.*Enough to let it/);
+    assert.match(rule, /7 cards: 4 taken unchanged \(1 undone within a week\), 2 declined, 1 replaced/);
+    assert.doesNotMatch(rule, /Enough/);
+    assert.match(deploy, /nevernever/);
+    assert.equal(await page.run(() => document.querySelectorAll("main button").length), 0);
+    page.say(update(deputy({ task: { asked: "at_once", alone: "at_once" } })));
+    await page.run(() => until(() => !act("task").includes("Enough")));
+    // Taken back.
+    page.say(update(deputy()));
+    await page.run(() => until(() => act("task").includes("Enough")));
+  }
+});
+
+test("without a table of powers the cards still show, and the page does not send the owner to the deputy", options, async (t) => {
+  const page = await theDeputy(t);
+  const part = (name) => page.run((n) => document.querySelector(`[data-part="${n}"]`).textContent, name);
+  assert.match(await part("powers"), /ask the deputy for it.*each of its last 20 cards unchanged/);
+  assert.match(await part("wakes"), /within 5 min are one wake.*one note at most tells of it/);
+  assert.match(await part("counts"), /counted together.*evt\.deploy\.rolled_backcountcounts only250.*kind is "stuck_bridge"beside.*at least 2at least 3at least 1.*their sum\.beside.*314410$/);
+  // The year is in the text: a phone shows no title.
+  assert.match(await part("counts"), /2026/);
+  const docs = deputy();
+  delete docs["doc.rules.rules"].powers;
+  page.say(update(docs));
+  await page.run(() => until(() => act("task").includes("nevernever")));
+  assert.match(await page.run(() => act("task")), /20 cards: 20 taken unchanged$/);
+  assert.match(await part("powers"), /no table of powers.*cannot propose a change.*operator can change it/);
+});
+
+test("the page says that no wake is counted yet, or why the counts cannot be shown", options, async (t) => {
+  const page = await theDeputy(t);
+  const says = () => page.run(() => document.querySelector('[data-part="counts"]').textContent);
+  page.say(update({ "doc.notifier.wakes": null }));
+  await page.run(() => until(() => !document.querySelector(".counts")));
+  assert.match(await says(), /No wake is counted yet/);
+  const { status } = whole({ draw_ms: 0 });
+  page.say({ ...update({}), status: { ...status, refused: ["doc.notifier.wakes"] } });
+  await page.run(() => until(() => document.querySelector('[data-part="counts"]').textContent.includes("cannot be shown")));
+  assert.match(await says(), /not what their contract says/);
+});
+
+test("the page of the deputy fits in light, in dark and on a phone", options, async (t) => {
+  for (const [name, scheme, width] of [["light", "light", 1280], ["dark", "dark", 1280], ["phone", "light", 390]]) {
+    const page = await theDeputy(t, { width, height: 1800, media: [{ name: "prefers-color-scheme", value: scheme }] });
+    await page.run(() => rest());
+    assert.ok(await page.run(() => document.documentElement.scrollWidth <= innerWidth), name);
+    assert.deepEqual(await page.run(() => [document.querySelectorAll('[data-part="turns"] > .card tbody tr').length, document.querySelectorAll('[data-part="turns"] details tbody tr').length, document.querySelectorAll(".wakes li").length, document.querySelectorAll(".counts tbody tr").length]), [14, 2, 2, 4]);
+    if (!process.env.HGL_AI_TEST_PICTURES) continue;
+    for (const part of ["deputy", "counts"]) {
+      if (part === "counts") await page.run(() => { document.querySelector('[data-part="counts"]').scrollIntoView(); return frame(); });
+      const { data } = await page.call("Page.captureScreenshot", { format: "png" });
+      writeFileSync(join(process.env.HGL_AI_TEST_PICTURES, `${part}-${name}.png`), Buffer.from(data, "base64"));
+    }
   }
 });

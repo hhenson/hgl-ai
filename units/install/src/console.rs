@@ -213,7 +213,7 @@ pub fn login(name: &str) -> Result<Option<String>> {
     }
 }
 
-fn user_of(unit: &str) -> Option<String> {
+pub fn user_of(unit: &str) -> Option<String> {
     let user = unit.lines().find_map(|l| l.strip_prefix("User="));
     user.map(str::to_owned)
 }

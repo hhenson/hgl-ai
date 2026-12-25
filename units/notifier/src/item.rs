@@ -4,18 +4,23 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use hgl_ai_kit::{About, Message, Time};
+use hgl_ai_kit::{About, Message, Time, adaptor::stamp::sha256_hex, redact::redact};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     notify::{Notification, Priority},
-    redact::redact,
+    redact::bound,
     release,
     settings::Settings,
 };
 
 pub const PREFIX: &str = "doc.notifier.item.";
+pub(crate) const QUESTION: &str = "evt.roles.question";
+/// The most bytes of the deputy's message that go out. All of it is in its thread.
+const SAID_BYTES: usize = 1500;
+/// A message is not cut to fewer bytes than this: it is left out.
+const SAID_LEAST: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,10 +39,35 @@ pub struct Source {
     pub seq: Option<u64>,
 }
 
+/// The thread of a question, and the seat that wrote there, as the owner unit writes it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Asked {
+    pub ask: String,
+    pub seat: String,
+}
+
+impl Asked {
+    /// `None` where `msg` lacks one of them: the owner unit refuses such a message.
+    pub fn of(msg: &Message) -> Option<Self> {
+        Some(Self {
+            ask: msg.env.about.as_ref()?.ask.clone()?,
+            seat: msg.env.from_seat()?.written(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Failed {
     pub kind: String,
     pub reason: String,
+}
+
+/// The deputy's message that goes out above the title and the link.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Said {
+    /// The id of its `evt.roles.question`.
+    pub id: String,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,6 +78,9 @@ pub struct Item {
     pub link: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
+    /// Of a question: kept here, since its event can expire before a channel takes the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
     pub state: ItemState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
@@ -62,6 +95,8 @@ pub struct Item {
     /// The `wake` note that the deputy got for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<Said>,
 }
 
 use hgl_ai_kit::clock::compact::option as stamp;
@@ -75,7 +110,7 @@ impl Item {
             let (text, link) = release::message(msg, settings);
             (text, Priority::Normal, link)
         } else {
-            let title = shown(&title(msg), settings.tuning.title_chars as usize);
+            let title = title(msg, settings.tuning.title_chars as usize);
             let link = settings.link(msg.env.about.as_ref());
             (title, Priority::Urgent, link)
         };
@@ -89,6 +124,7 @@ impl Item {
                 id: msg.env.id.clone(),
                 seq: Some(msg.place.seq),
             }),
+            asked: Asked::of(msg).filter(|_| msg.env.kind == QUESTION),
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),
@@ -96,6 +132,7 @@ impl Item {
             sent_at: None,
             next_at: Some(now),
             wake: None,
+            said: None,
         }
     }
 
@@ -108,7 +145,31 @@ impl Item {
             title: self.title.clone(),
             priority: self.priority,
             link: self.link.clone(),
+            said: self.said.as_ref().map(|said| said.text.clone()),
         }
+    }
+
+    /// Whether it still waits for its first attempt at `until`, unanswered. One that was tried
+    /// can be due at the same second.
+    pub(crate) fn untried(&self, until: Time) -> bool {
+        self.state == ItemState::Unsent
+            && self.said.is_none()
+            && self.failures.is_empty()
+            && self.next_at == Some(until)
+    }
+
+    /// The deputy's `text` as it goes out above this item: masked, without blank lines, and
+    /// cut so that the title and the link stay whole. `None` where nothing of it is left.
+    pub(crate) fn above(&self, text: &str) -> Option<String> {
+        let masked = redact(text);
+        let lines = masked.lines().map(|line| shown(line, usize::MAX));
+        let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+        let text = lines.join("\n");
+        // With the blank line between the two.
+        let taken = self.title.len() + self.link.len() + 2;
+        let room = release::MOST_BYTES.saturating_sub(taken).min(SAID_BYTES);
+        let fits = text.len() <= room || room >= SAID_LEAST;
+        Some(bound(text, room)).filter(|text| fits && !text.is_empty())
     }
 }
 
@@ -120,7 +181,40 @@ pub struct Row {
     when: BTreeMap<String, Vec<String>>,
 }
 
+/// The longest text, or row as JSON, that the record of wakes keeps as it is, in bytes.
+const LONG: usize = 1024;
+
+/// `text`, or its digest where it is long: the same text always gives the same.
+pub(crate) fn short(text: String) -> String {
+    match text.len() <= LONG {
+        true => text,
+        false => format!("sha256:{}", sha256_hex(text.as_bytes())),
+    }
+}
+
 impl Row {
+    /// The row as the record of wakes names it: itself, or its event and a digest where it
+    /// is long, since the rules can give one row nearly a whole document.
+    pub(crate) fn kept(&self) -> Self {
+        let whole = serde_json::to_string(self).expect("a row is JSON");
+        match whole.len() <= LONG {
+            true => self.clone(),
+            false => Self::named(&self.event, "(row)", short(whole)),
+        }
+    }
+
+    /// What stands for several rows of `event` that are counted together.
+    pub(crate) fn others(event: &str) -> Self {
+        Self::named(event, "(rows)", "others".into())
+    }
+
+    fn named(event: &str, field: &str, value: String) -> Self {
+        Self {
+            event: event.to_owned(),
+            when: BTreeMap::from([(field.to_owned(), vec![value])]),
+        }
+    }
+
     /// Whether the row names this event: each field that it names has one of its
     /// values.
     pub fn matches(&self, kind: &str, body: &Value) -> bool {
@@ -195,11 +289,12 @@ pub fn subject(msg: &Message) -> String {
     }
 }
 
-fn title(msg: &Message) -> String {
+/// One masked line of at most `max` characters.
+fn title(msg: &Message, max: usize) -> String {
     let b = &msg.body;
     let text = |field: &str| b[field].as_str().unwrap_or_default();
     let on = about(msg.env.about.as_ref());
-    match msg.env.kind.as_str() {
+    let title = match msg.env.kind.as_str() {
         "evt.roles.question" => match text("type") {
             "ask" => format!("{} question: {}", text("priority"), text("title")),
             "message" => format!("{on}: a message to you: {}", text("text")),
@@ -218,6 +313,7 @@ fn title(msg: &Message) -> String {
         ),
         "evt.receiver.report" => format!("landing on {on}: {}", text("text")),
         "evt.builder.fault" => format!("{on} {}: {}", text("step"), text("text")),
+        "evt.release.stopped" => return stopped(&on, b, max),
         // `evt.<unit>.override`.
         kind => {
             let unit = kind.split('.').nth(1).unwrap_or_default();
@@ -234,7 +330,41 @@ fn title(msg: &Message) -> String {
             let (way, reason) = (text("way"), text("reason"));
             format!("override {unit} {way}{item} {end}: {reason}")
         }
+    };
+    shown(&title, max)
+}
+
+/// What stopped, why, and the command that goes on. Where that is too long the reason is
+/// cut. A part of a command is none, so one that does not fit even without the reason is
+/// left out. No word here is there for style alone: it would take that room.
+fn stopped(on: &str, body: &Value, max: usize) -> String {
+    let text = |field: &str| body[field].as_str().unwrap_or_default();
+    let count = |s: &str| s.chars().count();
+    let what = match text("what") {
+        "sync" => "sync",
+        _ => "release",
+    };
+    let head = shown(&format!("{on}: {what} stopped"), max);
+    let left = max - count(&head);
+    // Each part is masked by itself, so that no part's mask takes in the next.
+    let command = shown(text("command"), usize::MAX);
+    let mut end = String::new();
+    if !command.is_empty() {
+        end = format!("; {command}");
     }
+    if count(&end) > left {
+        end.clear();
+    }
+    let mut reason = shown(text("reason"), usize::MAX);
+    if !end.is_empty() {
+        reason.truncate(reason.trim_end_matches('.').len());
+    }
+    // Without the colon and the space before it.
+    let room = (left - count(&end)).saturating_sub(2);
+    if reason.is_empty() || room == 0 {
+        return head + &end;
+    }
+    format!("{head}: {}{end}", shown(&reason, room))
 }
 
 /// Fit to leave the fleet: known secrets and home paths masked, on one line, and at most
@@ -302,5 +432,28 @@ mod tests {
         assert_eq!(line, "a b [redacted] [redacted] é");
         assert_eq!(shown("ééééé", 5), "ééééé");
         assert_eq!(shown("éééééé", 5), "éééé…");
+    }
+
+    /// The deputy's words never push the event out of what a channel takes.
+    #[test]
+    fn what_the_deputy_said_is_masked_and_leaves_room_for_the_event() {
+        let mut item: Item = serde_json::from_value(json!({ "id": "e1", "title": "t",
+            "priority": "urgent", "link": "l", "state": "unsent" }))
+        .unwrap();
+        assert_eq!(
+            item.above("It  runs.\n\n\n token=SECRET\r\n"),
+            Some("It runs.\n[redacted]".into())
+        );
+        assert_eq!(item.above(" \n\t\n"), None);
+        let long = "é".repeat(3000);
+        let cut = item.above(&long).unwrap();
+        assert!(cut.len() <= SAID_BYTES && cut.ends_with('…'));
+        item.title = "t".repeat(release::MOST_BYTES - 203);
+        assert_eq!(item.above(&long).unwrap().len(), 199);
+        item.title = "t".repeat(release::MOST_BYTES - 53);
+        assert_eq!(item.above(&long), None);
+        assert_eq!(item.above("Harmless."), Some("Harmless.".into()));
+        item.title = "t".repeat(release::MOST_BYTES);
+        assert_eq!(item.above("Harmless."), None);
     }
 }

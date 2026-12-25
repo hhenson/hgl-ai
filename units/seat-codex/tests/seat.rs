@@ -86,6 +86,12 @@ impl Host {
         std::fs::write(&self.host_file, text).unwrap();
     }
 
+    /// Add `line` to the adaptor's table of the host file.
+    fn set(&self, line: &str) {
+        let text = std::fs::read_to_string(&self.host_file).unwrap();
+        std::fs::write(&self.host_file, format!("{text}{line}\n")).unwrap();
+    }
+
     /// Run the program with `args`, `input` on stdin, and wait for its exit.
     fn call(&self, args: &[&str], input: &[u8]) -> Out {
         let mut child = Command::new(binary())
@@ -346,6 +352,19 @@ fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
     assert_eq!(r["quota"], false);
     assert_eq!(r["ended"], json!({"kind": "exited", "status": 1}));
 
+    // The provider's content refusal, after work.
+    let flagged = h.run("codex-a", 1, MODEL, None, "flagged");
+    let r = flagged.result();
+    assert_eq!(r["refused"], true, "{}", flagged.stdout);
+    assert_eq!(
+        (r["activity"].clone(), r["quota"].clone()),
+        (json!(true), json!(false))
+    );
+    assert_eq!(
+        r["error"],
+        "This content was flagged for possible cybersecurity risk."
+    );
+
     let crash = h.run("codex-a", 1, MODEL, None, "crash");
     let r = crash.result();
     assert_eq!(r["result_ok"], Value::Null, "{}", crash.stdout);
@@ -418,6 +437,42 @@ fn two_bindings_keep_two_copies_and_forgetting_one_keeps_the_other() {
     let kept = h.run("codex-a", 2, MODEL, Some(&id2), "go on");
     assert_eq!(kept.result()["session_id"], id2.as_str());
     assert_eq!(kept.code, 0);
+
+    // hgl-ai#4125: its transcript can still be read, until its time is up.
+    let ended = h.root.join("logins/codex-a/sessions/.ended");
+    let list = || {
+        std::fs::read_dir(&ended)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+    };
+    let transcript = list()
+        .next()
+        .unwrap()
+        .join(file(&d1, &id1).file_name().unwrap());
+    let text = std::fs::read_to_string(transcript).unwrap();
+    assert!(text.contains(&id1), "{text}");
+    h.set("keep_transcripts = \"0d\"");
+    h.where_("codex-a", 2);
+    assert_eq!(list().count(), 0);
+}
+
+/// #4824: the triage control seat, which has no topic, has a directory of its own.
+#[test]
+fn where_and_forget_take_a_control_seat_without_a_topic() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let req = json!({"account": "codex-a",
+                     "binding": {"seat": {"kind": "control", "name": "triage"}, "number": 1}});
+    let out = h.request("where", req.clone());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let dir = PathBuf::from(out.result()["dir"].as_str().unwrap());
+    assert!(dir.ends_with("sessions/control.triage.1"), "{dir:?}");
+    assert!(dir.is_dir());
+
+    let out = h.request("forget", req);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.result(), &json!({"forgotten": true}));
+    assert!(!dir.exists());
 }
 
 #[test]
@@ -611,7 +666,7 @@ fn usage_errors_exit_2_with_no_result() {
 }
 
 #[test]
-fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
+fn where_and_forget_name_a_missing_login() {
     let h = Host::new();
     let req = json!({"account": "codex-z", "binding": binding(1)});
     for verb in ["where", "forget"] {
@@ -620,19 +675,6 @@ fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
             (out.code, &out.result()["code"]),
             (1, &json!("no-login")),
             "{verb}"
-        );
-    }
-    h.signed_in("codex-a");
-    let control = json!({"account": "codex-a",
-                         "binding": {"seat": {"kind": "control", "name": "controller"}, "number": 1}});
-    for verb in ["where", "forget"] {
-        let out = h.request(verb, control.clone());
-        assert_eq!(out.code, 1, "{verb}");
-        assert!(
-            out.result()["error"]
-                .as_str()
-                .unwrap()
-                .contains("control seat alone")
         );
     }
 }
@@ -829,6 +871,14 @@ fn describe_and_health_read_the_cli() {
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     assert_eq!(health.result()["unit"], "seat-codex");
+    // hgl-ai#4125: the time in force is shown, and a bad one stops nothing.
+    let shown = "the transcript of an ended task is kept for 14d";
+    assert!(health.stdout.contains(shown), "{}", health.stdout);
+    h.set("keep_transcripts = \"soon\"");
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    let shown = format!("{shown}: keep_transcripts is not a duration");
+    assert!(health.stdout.contains(&shown), "{}", health.stdout);
 }
 
 #[test]
@@ -981,8 +1031,9 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
     assert_eq!(ok.code, 0);
     assert_eq!(h.run("codex-a", 1, MODEL, None, "quota").code, 1);
 
-    // where, forget: 0, 1 no-login, 1 without a code (a control seat alone), 2.
-    let control = json!({"seat": {"kind": "control", "name": "controller"}, "number": 1});
+    // where, forget: 0, 1 no-login, 1 without a code (a login directory with mode 0755), 2.
+    let open = h.signed_in("codex-open");
+    std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     for verb in ["where", "forget"] {
         let b = if verb == "forget" { 9 } else { 1 };
         assert_eq!(
@@ -992,7 +1043,10 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
         );
         let none = h.request(verb, json!({"account": "codex-z", "binding": binding(1)}));
         assert_eq!(exits(&none), (1, code("no-login")));
-        let out = h.request(verb, json!({"account": "codex-a", "binding": control}));
+        let out = h.request(
+            verb,
+            json!({"account": "codex-open", "binding": binding(1)}),
+        );
         assert_eq!(exits(&out), (1, None));
         bad(verb);
     }

@@ -288,7 +288,16 @@ impl Harness {
 
     /// `more` is put into `[console]` of the host file.
     pub fn on(providers: &Providers, apple_pem: &str, more: &str) -> Harness {
-        let dir = tempfile::tempdir().unwrap();
+        Self::within(tempfile::tempdir().unwrap(), providers, apple_pem, more)
+    }
+
+    /// [`Self::on`], with its files in `dir`.
+    pub fn within(
+        dir: tempfile::TempDir,
+        providers: &Providers,
+        apple_pem: &str,
+        more: &str,
+    ) -> Harness {
         let at = |name: &str| dir.path().join(name).display().to_string();
         write_secret(&dir.path().join("github.secret"), "gh-secret\n");
         write_secret(&dir.path().join("apple.p8"), apple_pem);
@@ -442,7 +451,7 @@ impl Browser {
 
     /// Keep the cookies, and of the body what the scripts keep: the page key, and the ticket
     /// of an answer or of a page.
-    async fn keep(&mut self, r: reqwest::Response) -> reqwest::Response {
+    pub async fn keep(&mut self, r: reqwest::Response) -> reqwest::Response {
         for v in r.headers().get_all("set-cookie") {
             let v = v.to_str().unwrap();
             assert!(v.contains("HttpOnly; Secure;"), "{v}");

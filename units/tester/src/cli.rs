@@ -4,14 +4,14 @@ use crate::{
     build::{check_build_id, new_build_id},
     lane::{Lane, Settings},
     lock::FileLock,
-    service::{Tester, Worker, records, way_out},
+    service::{Tester, Worker, records, resources::IN_FORCE, way_out},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, Running, State, UtcClock,
-    command::{Command, Ctx, Done},
+    command::{self, Command, Ctx, Done},
     hub::nats::NatsHub,
     settings::{self, HubSettings},
     testing::player::Contracts,
@@ -20,6 +20,24 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{sync::Arc, task::Poll};
 pub struct Test;
+/// What `--help` prints.
+const HELP: &str = "\
+hgl-ai test COMMAND [--json]
+status RUN                                  a run, and the command that gets past its state
+list [UNIT]                                 the runs
+flakes [UNIT]                               how often each test gives another result
+log RUN [--step STEP] [--bytes START-END]   the output of a step, at most 64 KiB, by default
+                                            the end of the first step that did not pass.
+                                            STEP@first: its first attempt
+again RUN                                   run it again
+run --repo REPO --build BUILD [--steps A,B] [--times N] [--keep-going]
+                                            run the tests of a build
+override                                    the ways past a stall
+resources [HOST]                            the step figures in force, and what was refused
+recipe FILE                                 read a tests.toml
+health                                      check the settings of this host
+serve                                       be this host's tester
+A worker reads the logs of its own task alone.";
 /// `test override` alone. `skip` and `unskip` are the kit's.
 const WAYS: &str = "\
 end RUN [--host HOST]    end it as not run; HOST: a tester that acts for one that is gone
@@ -56,6 +74,9 @@ impl Command for Test {
             args = &args[1..];
         }
         let (cmd, args) = args.split_first().context("expected test command")?;
+        if matches!(cmd.as_str(), "--help" | "-h") {
+            return Ok(Done::new(json!({"help":HELP}), HELP));
+        }
         if cmd == "override" && args.is_empty() && ctx.request.is_none() {
             let ways = [Tester::WAYS, &[SKIP, UNSKIP]].concat();
             return Ok(Done::new(json!(ways), WAYS));
@@ -76,22 +97,21 @@ impl Command for Test {
             }
             return display(value);
         }
-        let path = ctx.host_file()?;
-        let config: HubSettings = settings::load_from(&path, "hub")?;
         tokio::runtime::Runtime::new()?.block_on(async {
-            let hub = Arc::new(
-                NatsHub::connect(&config.url, &config.credential_path()?, Arc::new(UtcClock))
-                    .await?,
-            );
-            match cmd.as_str() {
-                "serve" => {
-                    ensure!(args.is_empty(), "unexpected arguments");
-                    let mut cfg: Settings = settings::load_from(&path, "tester")?;
-                    cfg.host_file = Some(path);
-                    serve(hub, cfg, stops()?).await
-                }
-                _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
+            if cmd != "serve" {
+                // In a turn this is the turn's relay, and no setting is read.
+                let hub = command::hub(ctx, || Ok(settings::load_from(&ctx.host_file()?, "hub")?))
+                    .await?;
+                return client(hub.as_ref(), cmd, args, ctx.request.clone()).await;
             }
+            ensure!(args.is_empty(), "unexpected arguments");
+            let path = ctx.host_file()?;
+            let config: HubSettings = settings::load_from(&path, "hub")?;
+            let credential = config.credential_path()?;
+            let hub = NatsHub::connect(&config.url, &credential, Arc::new(UtcClock)).await?;
+            let mut cfg: Settings = settings::load_from(&path, "tester")?;
+            cfg.host_file = Some(path);
+            serve(Arc::new(hub), cfg, stops()?).await
         })
     }
 }
@@ -117,19 +137,28 @@ fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
     cfg: Settings,
+    stops: impl Stream<Item = ()> + Unpin,
+) -> Result<Done> {
+    serve_lane(h, cfg, stops, Lane::new).await
+}
+/// `serve`, with the lane that `lane` makes of the settings once `tester.lock` was tried.
+pub(crate) async fn serve_lane(
+    h: Arc<dyn Hub>,
+    cfg: Settings,
     mut stops: impl Stream<Item = ()> + Unpin,
+    lane: impl FnOnce(Settings) -> Result<Lane>,
 ) -> Result<Done> {
     let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("tester.lock");
     let mut lock = FileLock::try_lock(&path)?;
     let host = cfg.host.clone();
-    let worker = Worker::new(Lane::new(cfg)?);
+    let worker = Worker::new(lane(cfg)?);
     let served: Result<()> = async {
         let (hub, open) = if lock.is_some() {
             // A start waits for a cap that an earlier process left.
             tokio::select! {
-                started = worker.start(h.clone()) => started?,
+                started = begin(&worker, &h) => started?,
                 Some(()) = stops.next() => return Ok(()),
             }
             (h.clone(), None)
@@ -148,13 +177,13 @@ pub(crate) async fn serve(
             .start(Tester::new(contracts, worker.clone()))
             .await?;
         if let Some(open) = open {
-            let begin = async {
+            let take = async {
                 lock = Some(FileLock::wait(path).await?);
                 tracing::info!("the other tester has ended: taking work");
-                worker.start(h.clone()).await
+                begin(&worker, &h).await
             };
             let begun = tokio::select! {
-                begun = begin => begun,
+                begun = take => begun,
                 _ = running.wait(|_| false) => return Ok(running.join().await?),
                 Some(()) = stops.next() => return Ok(running.stop().await?),
             };
@@ -172,11 +201,20 @@ pub(crate) async fn serve(
         Ok(())
     }
     .await;
-    // Keep tester.lock until any work dispatched before the error has ended.
+    // Keep tester.lock until any work dispatched before the error has ended,
+    // and a takeover that a stop interrupted.
     worker.shutdown().await;
     drop(lock);
     served?;
     display(json!({"stopped":true}))
+}
+/// Take work, with `tester.lock` held. The step figures come first, however long the hub
+/// takes to give them, so that no queued run starts under those of the host file alone.
+pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+    // Before the host's row is written, which may be another host's.
+    worker.check_identity(h.as_ref())?;
+    worker.follow_figures(h.clone()).await;
+    worker.start(h.clone()).await
 }
 /// Take no more messages and begin no more runs, and wait for those that run.
 async fn finish(
@@ -309,6 +347,20 @@ pub(crate) async fn client(
             }
             display(rows.into())
         }
+        // By host: each tester writes its own.
+        "resources" => {
+            let names = match args {
+                [] => h.doc_keys(IN_FORCE).await?,
+                [host] if hgl_ai_kit::hub::is_host(host) => vec![format!("{IN_FORCE}{host}")],
+                _ => bail!("resources [HOST]"),
+            };
+            let mut rows = Vec::new();
+            for name in names {
+                let doc = h.doc_get(&name).await?;
+                rows.push(doc.with_context(|| format!("no {name}"))?.value);
+            }
+            display(rows.into())
+        }
         "status" => {
             let id = args.first().context("status RUN")?;
             check_build_id(id)?;
@@ -437,6 +489,121 @@ fn bare_override_lists_ways_without_a_hub() {
     let first = |line: &str| line.split(' ').next().unwrap().to_owned();
     let shown: Vec<_> = done.text.lines().map(first).collect();
     assert_eq!(shown[..4], ways);
+}
+
+#[test]
+fn help_reads_no_host_file_and_no_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    for flag in ["--help", "-h"] {
+        let ctx = Ctx {
+            args: vec!["test".into(), flag.into()],
+            host_file: Some(dir.path().join("missing.toml")),
+            env: [("HGL_AI_RELAY".into(), "nothing".into())].into(),
+            ..Ctx::default()
+        };
+        let done = Test.run(&ctx).unwrap();
+        for command in ["status RUN", "log RUN [--step STEP]", "again RUN"] {
+            assert!(done.text.contains(command), "{}", done.text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod in_a_turn {
+    use super::*;
+    use hgl_ai_kit::{
+        ScriptedClock,
+        hub::memory::{MemoryClient, MemoryHub},
+        testing::relay::PlayedRelay,
+    };
+
+    const RUN: &str = "20261218-181500-6e7f80";
+
+    /// A hub with the tester's rights and one run, and a controller's turn on it.
+    async fn turn() -> (MemoryHub, ScriptedClock, MemoryClient, PlayedRelay) {
+        let (hub, clock) = MemoryHub::scripted();
+        let rights = include_str!("../../../contracts/tester/hub.toml");
+        let mut rights: Value = toml::from_str(rights).unwrap();
+        rights["per_host"] = true.into();
+        hub.rights(&rights);
+        hub.unit("bridge", "bridge", true);
+        let run = include_str!(
+            "../../../contracts/tester/doc.tester.run.v2.examples/ok/ready-from-built.json"
+        );
+        let mut run: Value = serde_json::from_str(run).unwrap();
+        run["id"] = RUN.into();
+        let tester = hub.connect("tester.test-a");
+        let name = format!("doc.tester.run.{RUN}");
+        tester.doc_create(&name, run).await.unwrap();
+        let sends = [("req.tester.log", 1), ("req.tester.again", 1)];
+        let bridge = Arc::new(hub.connect("bridge.host-a"));
+        let relay = PlayedRelay::serve(bridge, "desk", "controller", &sends).await;
+        (hub, clock, tester, relay.unwrap())
+    }
+
+    /// The command as the turn runs it. It has no host file.
+    async fn run(relay: &PlayedRelay, args: &[&str]) -> Result<Done> {
+        let words = ["test"].iter().chain(args);
+        let ctx = Ctx {
+            args: words.map(|a| (*a).to_owned()).collect(),
+            host_file: Some("missing.toml".into()),
+            env: relay.env(),
+            ..Ctx::default()
+        };
+        let run = tokio::task::spawn_blocking(move || Test.run(&ctx));
+        run.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_command_gives_what_it_gives_on_the_hub() {
+        let (hub, _clock, tester, relay) = turn().await;
+        let mut requests = tester.requests("tester").await.unwrap();
+        tokio::spawn(async move {
+            while let Some(given) = requests.next().await {
+                let given = given.unwrap();
+                let m = given.message.clone().unwrap();
+                let value = match m.env.kind.as_str() {
+                    "req.tester.log" => json!({"data":STANDARD.encode("test unit ... ok\n")}),
+                    _ => json!({"id":"20261218-181501-6e7f80"}),
+                };
+                let reply = Reply::value(value).body(&m.env.id);
+                tester.answer(&m, reply).await.unwrap();
+                given.ack().await.unwrap();
+            }
+        });
+        let operator = hub.connect("operator");
+        for args in [
+            &["status", RUN][..],
+            &["list"],
+            &["list", "builder"],
+            &["log", RUN, "--step", "unit"],
+            &["again", RUN],
+        ] {
+            let given: Vec<_> = args[1..].iter().map(|a| (*a).to_owned()).collect();
+            let on_the_hub = client(&operator, args[0], &given, None).await.unwrap();
+            // An empty list is `[]`.
+            assert!(on_the_hub.text.len() > 2, "{args:?}");
+            let before = relay.exchanges().len();
+            assert_eq!(run(&relay, args).await.unwrap(), on_the_hub, "{args:?}");
+            assert!(relay.exchanges().len() > before, "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_again_with_no_answer_names_its_request() {
+        let (_hub, clock, tester, relay) = turn().await;
+        let mut requests = tester.requests("tester").await.unwrap();
+        let taken = async {
+            let given = requests.next().await.unwrap().unwrap();
+            let id = given.message.as_ref().unwrap().env.id.clone();
+            given.ack().await.unwrap();
+            clock.advance(chrono::Duration::minutes(5));
+            id
+        };
+        let (lost, id) = tokio::join!(run(&relay, &["again", RUN]), taken);
+        let lost = lost.unwrap_err().to_string();
+        assert_eq!(lost, format!("outcome unknown for {id}"));
+    }
 }
 
 #[test]

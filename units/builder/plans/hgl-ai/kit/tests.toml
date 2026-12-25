@@ -3,12 +3,26 @@
 repo = "hgl-ai"
 unit = "kit"
 
+# The programs with `mod ready` make a service manager's socket on Linux, so their steps need
+# `sockets`, which the tester refuses on macOS (hgl-ai#4412): one step for each.
+#
 # Not in the root of the pack: a test of it expects no `contracts/` where it runs.
 [[step]]
 name = "unit"
 cwd = "tests"
 run = "./hgl_ai_kit"
 parser = "cargo"
+platforms = ["linux"]
+sockets = true
+needs = ["tool:nats-server"]
+time = "20m"
+
+[[step]]
+name = "unit-macos"
+cwd = "tests"
+run = "./hgl_ai_kit"
+parser = "cargo"
+platforms = ["macos"]
 needs = ["tool:nats-server"]
 time = "20m"
 
@@ -28,6 +42,15 @@ time = "10m"
 name = "sample-unit"
 run = "tests/sample_unit"
 parser = "cargo"
+platforms = ["linux"]
+sockets = true
+time = "10m"
+
+[[step]]
+name = "sample-unit-macos"
+run = "tests/sample_unit"
+parser = "cargo"
+platforms = ["macos"]
 time = "10m"
 
 [[step]]
@@ -41,4 +64,13 @@ time = "20m"
 name = "proc"
 run = "tests/proc"
 parser = "cargo"
+platforms = ["linux"]
+sockets = true
+time = "10m"
+
+[[step]]
+name = "proc-macos"
+run = "tests/proc"
+parser = "cargo"
+platforms = ["macos"]
 time = "10m"

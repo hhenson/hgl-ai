@@ -181,9 +181,10 @@ impl Host {
         assert_eq!(account, "agy-a");
         let dir = self.root.join(NATIVE);
         private_dir(&dir.join("log")).unwrap();
-        let token = dir.join(AGY_TOKEN_FILES[0]);
-        fs::write(&token, "disposable").unwrap();
-        fs::set_permissions(token, fs::Permissions::from_mode(0o600)).unwrap();
+        for (name, text) in [(UNIFIED, "disposable"), (SIDECAR, "session")] {
+            fs::write(dir.join(name), text).unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
         fs::write(
             dir.join("log/cli-20261127_214126.log"),
             include_bytes!("../fixtures/agy-cli.log"),
@@ -391,7 +392,7 @@ fn usage_errors_exit_2_with_no_result() {
 }
 
 #[test]
-fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
+fn where_and_forget_name_a_missing_login() {
     let h = Host::new();
     let req = json!({"account": "agy-z", "binding": binding(1)});
     for verb in ["where", "forget"] {
@@ -400,19 +401,6 @@ fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
             (out.code, &out.result()["code"]),
             (1, &json!("no-login")),
             "{verb}"
-        );
-    }
-    h.signed_in("agy-a");
-    let control = json!({"account": "agy-a",
-                         "binding": {"seat": {"kind": "control", "name": "controller"}, "number": 1}});
-    for verb in ["where", "forget"] {
-        let out = h.request(verb, control.clone());
-        assert_eq!(out.code, 1, "{verb}");
-        assert!(
-            out.result()["error"]
-                .as_str()
-                .unwrap()
-                .contains("control seat alone")
         );
     }
 }
@@ -754,7 +742,7 @@ fn a_binding_without_a_directory_is_held_during_the_version_check() {
     h.signed_in("agy-a");
     let mut open = fifo(&h.root.join("helper"));
     let hang = h.root.join("hang");
-    drop(fifo(&hang));
+    make_fifo(&hang);
     let dir = h.root.join("logins/agy-a/sessions/worker.impl.demo.12.1");
     std::thread::scope(|s| {
         let first = s.spawn(|| h.where_("agy-a", 1));
@@ -821,11 +809,18 @@ fn a_recovered_turn_reports_no_limit() {
     }
 }
 
-/// A FIFO that the stand-in's processes read until the returned file closes.
-fn fifo(path: &Path) -> fs::File {
+/// A FIFO that nobody has open yet. Where the stand-in is to be the only writer,
+/// the test must not open it for writing, not even briefly: a child that another
+/// test forks then holds a copy, and a read ends empty when that closes (#3742).
+fn make_fifo(path: &Path) {
     let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
     // SAFETY: the name is a valid C string.
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// A FIFO that the stand-in's processes read until the returned file closes.
+fn fifo(path: &Path) -> fs::File {
+    make_fifo(path);
     fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -909,7 +904,7 @@ async fn a_timed_out_check_takes_the_whole_group_with_it() {
     h.signed_in("agy-a");
     let _open = fifo(&h.root.join("helper"));
     let hang = h.root.join("hang");
-    drop(fifo(&hang));
+    make_fifo(&hang);
     let cfg = config(&h);
     tokio::time::pause();
     let started = tokio::task::spawn_blocking(move || fs::read_to_string(hang).unwrap());
@@ -1065,6 +1060,97 @@ fn forget_reports_an_inaccessible_binding_and_can_be_retried() {
     assert!(!dir.exists());
 }
 
+/// #4825: the triage pass serves no topic, so its binding is its name alone.
+#[test]
+fn where_and_forget_take_the_triage_control_seat_without_a_topic() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let req = json!({"account": "agy-a",
+                     "binding": {"seat": {"kind": "control", "name": "triage"}, "number": 1}});
+    let out = h.request("where", req.clone());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let dir = Path::new(out.result()["dir"].as_str().unwrap());
+    assert!(dir.ends_with("sessions/control.triage.1"), "{dir:?}");
+    assert!(dir.is_dir());
+    let out = h.request("forget", req);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.result()["forgotten"], true);
+    assert!(!dir.exists());
+}
+
+/// #4655: the transcript of an ended task can still be read, until its time is up.
+#[test]
+fn forget_keeps_the_transcript_for_the_time_that_is_set() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let text = fs::read_to_string(&h.host_file).unwrap();
+    let set = |time: &str| {
+        let text = format!("{text}keep_transcripts = \"{time}\"\n");
+        fs::write(&h.host_file, text).unwrap();
+    };
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    let said = fs::read(dir.join(NATIVE).join("conversations/C1.pb")).unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    assert!(!dir.exists());
+    let list = || {
+        let ended = dir.parent().unwrap().join(".ended");
+        let dirs = fs::read_dir(ended).unwrap();
+        dirs.map(|e| e.unwrap().path()).collect::<Vec<_>>()
+    };
+    let kept = list();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].read_dir().unwrap().count(), 1);
+    assert_eq!(fs::read(kept[0].join("C1.pb")).unwrap(), said);
+
+    // A bad time deletes nothing, and health shows it with the one in force.
+    let health = || h.call(&["health", "--json"], b"").stdout;
+    assert!(health().contains("keep_transcripts 14d"), "{}", health());
+    set("soon");
+    h.where_("agy-a", 2);
+    assert_eq!(list(), kept);
+    let shown = health();
+    for part in ["keep_transcripts: not a duration", "keep_transcripts 14d"] {
+        assert!(shown.contains(part), "{shown}");
+    }
+    // Nor does a good one that cannot be kept, and health says so.
+    let file = h.root.join("logins").join(hgl_ai_seat_agy::agy::kept::FILE);
+    fs::create_dir(&file).unwrap();
+    set("0d");
+    h.where_("agy-a", 2);
+    assert_eq!(list(), kept);
+    let shown = health();
+    assert!(
+        shown.contains("no transcript of an ended task is deleted"),
+        "{shown}"
+    );
+    fs::remove_dir(&file).unwrap();
+    h.where_("agy-a", 2);
+    assert!(list().is_empty());
+}
+
+/// #4655: forget works after the native login is removed, and so what it kept has to go
+/// then too.
+#[test]
+fn a_transcript_goes_in_time_without_a_native_login() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    fs::remove_dir_all(&native).unwrap();
+    let ended = dir.parent().unwrap().join(".ended");
+    let old = ended.join("worker.impl.demo.12.1.20200101T000000000Z");
+    let refused = |out: Out| {
+        assert_eq!(out.result()["code"], "no-login", "{}", out.stdout);
+        assert!(!old.exists());
+    };
+    private_dir(&old).unwrap();
+    refused(h.call(&["usage", "--account", "agy-a"], b""));
+    private_dir(&old).unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    refused(h.request("where", req));
+}
+
 #[test]
 fn forget_clears_the_store_after_native_login_removal() {
     let h = Host::new();
@@ -1215,8 +1301,6 @@ fn stale_sibling_credentials_cannot_replace_a_missing_or_blank_active_token() {
 fn where_and_run_select_the_same_layout_as_the_installed_cli() {
     let h = Host::new();
     let native = h.signed_in("agy-a");
-    fs::write(native.join(SIDECAR), "session").unwrap();
-    fs::set_permissions(native.join(SIDECAR), fs::Permissions::from_mode(0o600)).unwrap();
     let marker = h.root.join("legacy-cli");
     for (selected, stale) in [(UNIFIED, LEGACY), (LEGACY, UNIFIED), (UNIFIED, LEGACY)] {
         if selected == LEGACY {
@@ -1268,7 +1352,7 @@ fn where_and_run_recover_a_login_the_cli_rewrote_in_the_binding() {
         assert_eq!(out.code, 0, "{}", out.stdout);
     }
     assert_eq!(dir.join(UNIFIED).read_link().unwrap(), native.join(UNIFIED));
-    assert!(!dir.join(SIDECAR).exists());
+    assert_eq!(dir.join(SIDECAR).read_link().unwrap(), native.join(SIDECAR));
     h.where_("agy-a", 1);
     assert_eq!(dir.join(UNIFIED).read_link().unwrap(), native.join(UNIFIED));
 
@@ -1300,8 +1384,49 @@ fn the_migration_alias_uses_only_the_checked_unified_file() {
         assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
         assert_eq!(dir.join(LEGACY).read_link().unwrap(), Path::new(UNIFIED));
         fs::remove_file(marker).unwrap();
+        // So does a later CLI without its session file.
+        fs::remove_file(native.join(SIDECAR)).unwrap();
+        h.where_("agy-a", 1);
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+        assert_eq!(dir.join(LEGACY).read_link().unwrap(), Path::new(UNIFIED));
+        h.signed_in("agy-a");
         fs::remove_file(native.join(LEGACY)).unwrap();
     }
+}
+
+/// The CLI is 1.6 here, and its session file alone says which token it reads.
+#[test]
+fn a_sign_in_works_in_the_layout_that_the_cli_wrote() {
+    let h = Host::new();
+    let plain = h.root.join("plain-login");
+    fs::write(&plain, "").unwrap();
+    let login = h.pasted_login();
+    assert_eq!(login.code, 0, "{}", login.stdout);
+    let native = h.root.join(NATIVE);
+    assert!(native.join(LEGACY).is_file() && !native.join(UNIFIED).exists());
+    let turn = |selected: &str, others: [&str; 2]| {
+        let dir = h.where_("agy-a", 1).join(NATIVE);
+        assert_eq!(
+            dir.join(selected).read_link().unwrap(),
+            native.join(selected)
+        );
+        let out = h.run("agy-a", 1, NEON, None, "go");
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        others.map(|name| dir.join(name).is_symlink())
+    };
+    assert_eq!(turn(LEGACY, [UNIFIED, SIDECAR]), [false, false]);
+
+    // Between that sign-in and the next turn the CLI goes over to the other layout.
+    fs::remove_file(plain).unwrap();
+    fs::write(native.join(LEGACY), "stale").unwrap();
+    h.signed_in("agy-a");
+    assert_eq!(turn(UNIFIED, [LEGACY, SIDECAR]), [false, true]);
+    assert_eq!(h.pasted_login().code, 0);
+
+    // The unified file without the session file is no login of this CLI.
+    fs::remove_file(native.join(SIDECAR)).unwrap();
+    let usage = h.call(&["usage", "--account", "agy-a"], b"");
+    assert_eq!(usage.result()["code"], "not-signed-in");
 }
 
 #[test]

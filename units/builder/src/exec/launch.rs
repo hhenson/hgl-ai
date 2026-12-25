@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::cap::{CapSpec, Method};
 use crate::container::{self, NONCE_ENV, SLICE_ENV};
 
+use super::memory::{Groups, Sampler};
 use super::record::{Container, Dead, Held, Record, Records};
 use super::{Cancel, StepRun};
 
@@ -18,19 +19,8 @@ impl Method {
         {
             static METHOD: std::sync::OnceLock<Method> = std::sync::OnceLock::new();
             *METHOD.get_or_init(|| {
-                let out =
-                    Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()))
-                        .args([
-                            "1G",
-                            "--time",
-                            "10s",
-                            "--profile",
-                            Profile::Build.name(),
-                            "--",
-                            "/usr/bin/true",
-                        ])
-                        .stdin(Stdio::null())
-                        .output();
+                let cap = std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into());
+                let out = probe(cap).output();
                 if let Ok(out) = out
                     && out.status.success()
                     && let Ok(CapReply::Result(r)) =
@@ -50,11 +40,74 @@ impl Method {
     }
 }
 
+/// The cap command that [`Method::detect`] runs. It takes no share of the host's memory:
+/// on a full host cap would hold it back or refuse it, and the answer is kept (hgl-ai#5076).
+#[cfg(any(target_os = "linux", test))]
+fn probe(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cap = Command::new(program);
+    cap.args(["1G", "--time", "10s", "--profile", Profile::Build.name()])
+        .args(["--", "/usr/bin/true"])
+        .stdin(Stdio::null());
+    mark_pooled(&mut cap, true);
+    cap
+}
+
+/// Tells cap that the pool holds the memory of this step (units/cap, `POOLED_ENV`).
+const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
 /// How long a recorded command's leftovers have between TERM and KILL.
 const GRACE: Duration = Duration::from_secs(5);
 
 /// The most bytes of a piped child's output kept in its log.
 const PIPED_LOG_BYTES: u64 = 64 << 20;
+/// More than any pipe holds.
+const PIPE_BYTES: usize = 1 << 20;
+
+/// Copy the output of a child to its log, at most `most` bytes, until the pipe closes or
+/// the child has ended (`finish`) and the pipe is empty. A descendant that keeps the pipe
+/// open, or floods it, holds up nothing: what the child wrote fits in the pipe.
+fn copy_output(
+    reader: &mut impl io::Read,
+    log: &mut impl io::Write,
+    most: u64,
+    finish: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    let mut buf = vec![0u8; 64 << 10];
+    let mut kept = 0u64;
+    let mut late = 0;
+    let mut written = Ok(());
+    loop {
+        // Before the read: a pipe that was empty while the child ran can hold its last
+        // output by now.
+        let ended = finish.load(std::sync::atomic::Ordering::Acquire);
+        if ended && late >= PIPE_BYTES {
+            return written;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => return written,
+            Ok(n) => {
+                if ended {
+                    late += buf.len();
+                }
+                let room = most.saturating_sub(kept).min(n as u64);
+                if room > 0 && written.is_ok() {
+                    written = log.write_all(&buf[..room as usize]);
+                    kept += room;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if ended {
+                    return written;
+                }
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let why = format!("reading the output: {e}");
+                return written.and(Err(io::Error::new(e.kind(), why)));
+            }
+        }
+    }
+}
 
 /// A captured command's memory: Git's, with no time limit (as before it was recorded).
 const CAPTURE_MEM: u64 = 8 << 30;
@@ -65,6 +118,10 @@ const CAPTURE_TIME: Duration = Duration::from_secs(1800);
 pub struct Launcher {
     recorder: Option<Arc<Recorder>>,
     waits: crate::waits::Live,
+    /// The builder's host, for the command that an error names.
+    host: Option<String>,
+    /// The records of the builder beside this process, which records nothing itself.
+    observed: Option<Records>,
 }
 
 struct Recorder {
@@ -77,6 +134,11 @@ struct Recorder {
     slice: Option<String>,
     /// Former holders' records whose command is not proven gone. Their locks stay held.
     kept: std::sync::Mutex<Vec<Arc<Dead>>>,
+    /// Held while one of them is judged and removed: a second caller would find its
+    /// files gone, and take that for no proof.
+    settling: std::sync::Mutex<()>,
+    /// Changes when a record is kept, or no longer.
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 /// The profiles that this unit asks cap for. A launch takes only one of these, so the
@@ -104,7 +166,9 @@ profiles!(Build = "build", Fetch = "fetch", Source = "source");
 
 /// One command about to start, recorded or not.
 pub struct Launch {
-    recorded: Option<(Held, Method)>,
+    recorded: Option<(Held, Arc<Recorder>)>,
+    /// The gate was opened, so cap may have started the command.
+    released: bool,
     roots: Vec<PathBuf>,
     readable: Vec<PathBuf>,
     profile: Profile,
@@ -112,6 +176,8 @@ pub struct Launch {
     config_dir: Option<PathBuf>,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
+    /// Where the launcher has its cgroups and its records.
+    places: Option<(PathBuf, PathBuf)>,
 }
 /// What a takeover found in the records of former holders.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -138,8 +204,7 @@ impl Launcher {
     /// [`Method::Scope`], else a session.
     pub fn recorded(dir: PathBuf, method: Method) -> Launcher {
         let own = new_nonce().ok().filter(|_| method == Method::Scope);
-        let slice =
-            own.map(|id| format!("{}{id}.slice", slice_prefix(&dir, outer_slice().as_deref())));
+        let slice = own.and_then(|id| own_slice(&dir, outer_slice().as_deref(), &id));
         Launcher {
             recorder: Some(Arc::new(Recorder {
                 records: Records::new(dir),
@@ -147,13 +212,51 @@ impl Launcher {
                 cgroups: cfg!(not(target_os = "macos")).then(|| container::CGROUPS.into()),
                 slice,
                 kept: Default::default(),
+                settling: Default::default(),
+                changes: Default::default(),
             })),
-            waits: Default::default(),
+            ..Launcher::default()
         }
+    }
+
+    /// For a process beside the builder that records in `dir` (`build shell`): it records
+    /// nothing, and takes no checkout where a recorded command may still write.
+    pub fn observing(dir: PathBuf) -> Launcher {
+        Launcher {
+            observed: Some(Records::new(dir)),
+            ..Launcher::default()
+        }
+    }
+
+    /// An error if one of the observed commands that `pick` takes may still run. One of a
+    /// build that runs now counts too: nothing tells it from one that is kept.
+    fn observe(&self, pick: impl Fn(&Dead) -> bool) -> io::Result<()> {
+        let Some(records) = &self.observed else {
+            return Ok(());
+        };
+        let cgroups = cfg!(not(target_os = "macos")).then(|| Path::new(container::CGROUPS));
+        for dead in records.seen()? {
+            if pick(&dead) && !dead.past() && !dead.finished(cgroups).unwrap_or(false) {
+                return Err(io::Error::other(format!(
+                    "a command of the builder may still write there. Try again once it has \
+                     ended. If the builder keeps its record, first make sure that it is gone, \
+                     then `{SETTLE}{} --host {} --reason TEXT` (record {})",
+                    dead.nonce(),
+                    self.host(),
+                    dead.path().display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn with_waits(mut self, waits: crate::waits::Live) -> Launcher {
         self.waits = waits;
+        self
+    }
+
+    pub(crate) fn on_host(mut self, host: Option<String>) -> Launcher {
+        self.host = host;
         self
     }
 
@@ -193,17 +296,22 @@ impl Launcher {
                 boot: crate::procs::boot_id(),
                 slice: r.slice.clone(),
             })?;
-            Some((held, r.method))
+            Some((held, r.clone()))
         } else {
             None
         };
         Ok(Launch {
             recorded,
+            released: false,
             roots: roots.iter().map(|p| p.to_path_buf()).collect(),
             readable: readable.iter().map(|p| p.to_path_buf()).collect(),
             config_dir: None,
             diagnostics: None,
             registration: None,
+            places: self.recorder.as_ref().and_then(|r| {
+                let cgroups = r.cgroups.clone()?;
+                Some((cgroups, r.records.dir().to_owned()))
+            }),
             profile: match what {
                 "fetch" | "toolchain" => Profile::Fetch,
                 "source" => Profile::Source,
@@ -228,6 +336,7 @@ impl Launcher {
             kept.extend(dead.into_iter().map(Arc::new));
             kept.clone()
         };
+        r.changes.send_replace(());
         // Nothing gets a signal for a record of an earlier start of the host.
         let running: Vec<_> = found.iter().filter(|dead| !dead.past()).collect();
         // Each cap gets its TERM first, so that they end their commands side by side. Each
@@ -292,31 +401,81 @@ impl Launcher {
         Ok(s)
     }
 
+    /// Its `changed` returns when a command is kept as not proven gone, or no longer.
+    pub fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.recorder.as_ref().map(|r| r.changes.subscribe())
+    }
+
     /// Whether some former holder's command is not proven gone.
     pub fn unsettled(&self) -> bool {
         self.recorder.as_ref().is_some_and(|r| !r.kept().is_empty())
+            || self.observe(|_| true).is_err()
     }
 
     /// Whether no former holder's command may still write in `dir` (anywhere, for
     /// `None`). What the nonce finds of one is killed again; the error names the record.
     pub fn settle(&self, dir: Option<&str>) -> io::Result<()> {
         let Some(r) = &self.recorder else {
-            return Ok(());
+            return self.observe(|dead| dead.touches(dir));
         };
-        r.settle(|dead| dead.touches(dir))
+        r.settle(self.host(), |dead| dead.touches(dir))
     }
 
     /// The same for every command that may write outside each of `others`.
     pub fn settle_outside(&self, others: &[String]) -> io::Result<()> {
         let Some(r) = &self.recorder else {
-            return Ok(());
+            return self.observe(|dead| dead.leaves(others));
         };
-        r.settle(|dead| dead.leaves(others))
+        r.settle(self.host(), |dead| dead.leaves(others))
+    }
+
+    fn host(&self) -> &str {
+        self.host.as_deref().unwrap_or("HOST")
+    }
+
+    fn kept(&self, nonce: &str) -> Option<(&Recorder, Arc<Dead>)> {
+        let r = self.recorder.as_deref()?;
+        let dead = r.kept().iter().find(|d| d.nonce() == nonce).cloned();
+        dead.map(|dead| (r, dead))
+    }
+
+    /// Whether the record `nonce` is kept, for want of a proof that its command has ended.
+    /// An error: a process still carries the nonce, so the command has not.
+    pub fn keeps(&self, nonce: &str) -> io::Result<bool> {
+        let Some((_, dead)) = self.kept(nonce) else {
+            return Ok(false);
+        };
+        if !dead.past()
+            && let Some(process) = container::nonce_carriers(nonce).first()
+        {
+            return Err(io::Error::other(format!(
+                "process {} still runs, and it is of the command of record {nonce}: end it first",
+                process.pid()
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Set aside the missing proof for the record `nonce`, so that it holds no checkout any
+    /// more. That no process carries the nonce is no proof ([`container::nonce_carriers`]):
+    /// the operator has made sure that the command is gone.
+    pub fn set_aside(&self, nonce: &str) -> io::Result<()> {
+        if self.keeps(nonce)?
+            && let Some((r, dead)) = self.kept(nonce)
+        {
+            let _one = r.settling();
+            r.remove(&dead)?;
+            tracing::warn!(record = %dead.path().display(), "set aside by an override");
+        }
+        Ok(())
     }
 }
 
+/// How the command begins that sets aside the missing proof of a record.
+pub(crate) const SETTLE: &str = "hgl-ai build override settle ";
+
 impl Recorder {
-    fn settle(&self, pick: impl Fn(&Dead) -> bool) -> io::Result<()> {
+    fn settle(&self, host: &str, pick: impl Fn(&Dead) -> bool) -> io::Result<()> {
         let r = self;
         // They stay listed meanwhile: a second caller must not read an empty list.
         let mut found = r.kept().clone();
@@ -327,15 +486,18 @@ impl Recorder {
                 container::kill_carriers(dead.nonce());
             }
             if !r.settled(dead)? {
-                unproven.get_or_insert(dead.path());
+                unproven.get_or_insert(dead);
             }
         }
         match unproven {
             None => Ok(()),
-            Some(name) => Err(io::Error::other(format!(
-                "the command of a former builder may still run (record {}); a reboot of the \
-                 host clears that",
-                name.display()
+            // The command comes first: a build's `reason` is cut at 240 bytes.
+            Some(dead) => Err(io::Error::other(format!(
+                "a former command may still write there. First make sure that it is gone, then \
+                 `{SETTLE}{} --host {host} --reason TEXT` (record {}; a restart of the host \
+                 clears it too)",
+                dead.nonce(),
+                dead.path().display()
             ))),
         }
     }
@@ -344,9 +506,18 @@ impl Recorder {
         self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn settling(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.settling.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Remove the record of a command proven gone, or keep it. Whether it is gone. A
     /// process that has the nonce outweighs the proof.
     fn settled(&self, dead: &Dead) -> io::Result<bool> {
+        let _one = self.settling();
+        // Another caller has settled it since this one listed it.
+        if !self.kept().iter().any(|k| k.nonce() == dead.nonce()) {
+            return Ok(true);
+        }
         let finished = || {
             dead.finished(self.cgroups.as_deref())
                 .unwrap_or_else(|error| {
@@ -360,7 +531,7 @@ impl Recorder {
         if gone {
             self.remove(dead)?;
         } else {
-            tracing::warn!(record = %dead.path().display(), "a former builder's command may still run");
+            tracing::warn!(record = %dead.path().display(), "a command whose cap is gone may still run");
         }
         Ok(gone)
     }
@@ -391,10 +562,27 @@ impl Recorder {
         }
     }
 
+    /// The cap of `held` is gone. Unless its command has `ended` too, the record is one of
+    /// a former holder: without the proof that those need, it fences its roots, now and
+    /// after a restart.
+    fn release(&self, held: Held, ended: bool) {
+        if ended {
+            let _ = held.remove();
+            return;
+        }
+        let dead = Arc::new(held.into_dead());
+        self.kept().push(dead.clone());
+        self.changes.send_replace(());
+        if let Err(error) = self.settled(&dead) {
+            tracing::warn!(%error, "cannot remove the record of an ended command");
+        }
+    }
+
     /// It stays kept if its files cannot be removed.
     fn remove(&self, dead: &Dead) -> io::Result<()> {
         dead.remove()?;
         self.kept().retain(|k| k.nonce() != dead.nonce());
+        self.changes.send_replace(());
         Ok(())
     }
 }
@@ -423,6 +611,13 @@ fn slice_prefix(dir: &Path, outer: Option<&str>) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or("app");
     format!("{outer}-hgl_ai_builder_{tag}_")
+}
+
+/// The slice of the start `id`. `None` where cap would not take the name, as inside one
+/// that is long already: cap would use another slice, and this one would look empty.
+fn own_slice(dir: &Path, outer: Option<&str>, id: &str) -> Option<String> {
+    Some(format!("{}{id}.slice", slice_prefix(dir, outer)))
+        .filter(|name| container::valid_slice(name))
 }
 
 pub(crate) fn new_nonce() -> io::Result<String> {
@@ -568,6 +763,14 @@ impl Launch {
         self.recorded.as_ref()?.0.record().slice.as_deref()
     }
 
+    /// Samples a step of the pool, where it has cgroups.
+    fn sampler(&self) -> Option<Sampler> {
+        self.registration.as_ref()?;
+        let (root, records) = self.places.clone()?;
+        let groups = Groups::new(root, self.slice()?, self.nonce()?, records);
+        Sampler::start(groups)
+    }
+
     /// `cmd` carrying the nonce, and the slice for a cap: in its environment, and as the first assignment of an
     /// `env -i` command, whose own environment does not reach what it starts. A wrapper
     /// that does not carry the environment (a Seatbelt launch) wraps the tagged command.
@@ -626,13 +829,38 @@ impl Launch {
         self.capped(cmd, spec, file.into(), Box::new(err), cancel, r)
     }
 
+    /// [`Launch::run`] for a step of a macOS profile (hgl-ai#4609): a program that looks at
+    /// its stdout (`cat`) or opens `/dev/fd/1` may do so with a pipe, and not with the
+    /// log, which no profile grants. The log holds everything, as with [`Launch::run`]: the
+    /// builder reads Cargo's messages from it.
+    pub(super) fn run_whole(
+        self,
+        cmd: &Command,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> StepRun {
+        self.piped(cmd, spec, log, cancel, u64::MAX)
+    }
+
     /// [`Launch::run`] for a child that must not hold the supervisor's log (hgl-ai#559
     /// A5): its stdout and stderr are the write ends of one pipe, and a supervisor thread
     /// copies at most 64 MiB of it into `log`. The child never has a descriptor of the
     /// log file, which it could seek, truncate or keep after the build. The copier has
     /// ended and released `log` before this returns, even if a descendant holds the pipe.
     pub fn run_piped(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-        use std::io::{Read as _, Write as _};
+        self.piped(cmd, spec, log, cancel, PIPED_LOG_BYTES)
+    }
+
+    /// The log keeps at most `most` bytes. A log that cannot be written is an error.
+    fn piped(
+        self,
+        cmd: &Command,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+        most: u64,
+    ) -> StepRun {
         let mut r = StepRun {
             cap: Some(spec.mem_bytes),
             ..StepRun::default()
@@ -649,62 +877,39 @@ impl Launch {
         let (mut reader, writer) = match std::io::pipe() {
             Ok(p) => p,
             Err(e) => {
-                r.error = Some(format!("a pipe for the fetch's output: {e}"));
+                r.error = Some(format!("a pipe for the output: {e}"));
                 return r;
             }
         };
         if let Err(e) = rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK) {
-            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            r.error = Some(format!("a pipe for the output: {e}"));
             return r;
         }
         let err = match writer.try_clone() {
             Ok(w) => w,
             Err(e) => {
-                r.error = Some(format!("a pipe for the fetch's output: {e}"));
+                r.error = Some(format!("a pipe for the output: {e}"));
                 return r;
             }
         };
         let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let copier = {
             let finish = finish.clone();
-            std::thread::spawn(move || {
-                let mut buf = vec![0u8; 64 << 10];
-                let mut kept = 0u64;
-                loop {
-                    // Once the child has ended, a descendant flooding the pipe cannot
-                    // keep the copier alive after the log's byte cap is reached.
-                    if finish.load(std::sync::atomic::Ordering::Acquire) && kept >= PIPED_LOG_BYTES
-                    {
-                        break;
-                    }
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let room = PIPED_LOG_BYTES.saturating_sub(kept) as usize;
-                            if room > 0 {
-                                let _ = file.write_all(&buf[..n.min(room)]);
-                                kept += n.min(room) as u64;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            // Drain what is already available after the child ends, then
-                            // release the log even if a descendant keeps the pipe open.
-                            if finish.load(std::sync::atomic::Ordering::Acquire) {
-                                break;
-                            }
-                            std::thread::park_timeout(Duration::from_millis(10));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })
+            std::thread::spawn(move || copy_output(&mut reader, &mut file, most, &finish))
         };
         // The command, and with it this process's copies of the write end, is consumed
         // by the spawn.
-        let r = self.capped(cmd, spec, writer.into(), Box::new(err), cancel, r);
+        let mut r = self.capped(cmd, spec, writer.into(), Box::new(err), cancel, r);
         finish.store(true, std::sync::atomic::Ordering::Release);
         copier.thread().unpark();
-        let _ = copier.join();
+        let copied = copier
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the copy of the output panicked")));
+        if let Err(e) = copied
+            && r.error.is_none()
+        {
+            r.error = Some(format!("the log is not whole: {}: {e}", log.display()));
+        }
         r
     }
 
@@ -742,6 +947,7 @@ impl Launch {
         if !spec.address_limit {
             command.arg("--no-address-limit");
         }
+        mark_pooled(&mut command, spec.pooled);
         for root in &self.roots {
             command.arg("--writable").arg(root);
         }
@@ -799,6 +1005,7 @@ impl Launch {
                 Some((held, _)) => held.cap_report()?,
                 None => tempfile::tempfile()?,
             };
+            report.write_all(WAITING)?;
             gated.stderr(report.try_clone()?);
             let Some(((mut child, pid), _hook)) = cancel.launch(|| {
                 let child = gated.spawn()?;
@@ -836,15 +1043,26 @@ impl Launch {
                 let _ = child.wait();
                 return Err(e);
             }
+            self.released = true;
             r.launched = Some(started);
+            let memory = self.sampler();
             // Sweep the session before reaping its leader.
             let exited = wait_for_exit(&child);
             r.ended = exited.is_ok().then(chrono::Utc::now);
             *pid.lock().unwrap() = None;
-            self.finish(exited.is_ok().then_some(&child));
+            r.held = memory.and_then(Sampler::finish);
+            let swept = self.sweep(exited.is_ok().then_some(&child));
             let status = reap(&child);
-            report.rewind()?;
-            let line = cap_output(report, stderr);
+            let line = report
+                .rewind()
+                .and_then(|()| past_gate(report))
+                .and_then(|(_, report)| cap_output(report, stderr));
+            if let Some((held, recorder)) = swept {
+                let ended = status
+                    .as_ref()
+                    .is_ok_and(|(status, _)| command_ended(*status, &line));
+                recorder.release(held, exited.is_ok() && ended);
+            }
             exited?;
             let (status, used) = status?;
             cpu = Some(used);
@@ -863,33 +1081,39 @@ impl Launch {
         }
         r
     }
+    /// Fetch with the account's Git configuration. Also returns the end of what Git wrote
+    /// to stderr, as it is: it can name an address with a credential.
     pub(super) fn fetch_git(
         mut self,
         cmd: &Command,
         remaining: Duration,
         cancel: &Cancel,
-    ) -> StepRun {
+    ) -> (StepRun, String) {
         self.profile = Profile::Fetch;
-        let (_config, cmd) = match self.configure_git(cmd, true) {
+        let (config, cmd) = match self.configure_git(cmd, true) {
             Ok(configured) => configured,
             Err(e) => {
-                return StepRun {
+                let run = StepRun {
                     error: Some(e.to_string()),
                     ..StepRun::default()
                 };
+                return (run, String::new());
             }
         };
+        let err = config.path().join("stderr");
+        self.diagnostics = Some(err.clone());
         let spec = CapSpec::new(CAPTURE_MEM)
             .with_address_limit(false)
             .with_time(remaining.min(Duration::from_secs(30 * 60)));
-        self.capped(
+        let run = self.capped(
             &cmd,
             spec,
             Stdio::null(),
             Box::new(io::sink()),
             cancel,
             StepRun::default(),
-        )
+        );
+        (run, last_lines(&err, 64 << 10).unwrap_or_default())
     }
 
     /// For small queries of job-controlled Git data. The child's cap does
@@ -1015,10 +1239,9 @@ impl Launch {
         })
     }
 
-    fn finish(&mut self, child: Option<&std::process::Child>) {
-        let Some((held, _)) = self.recorded.take() else {
-            return;
-        };
+    /// End what is left in the command's session. The record is the caller's to release.
+    fn sweep(&mut self, child: Option<&std::process::Child>) -> Option<(Held, Arc<Recorder>)> {
+        let (held, recorder) = self.recorded.take()?;
         let record = held.record();
         if let Container::Session {
             sid: Some(sid),
@@ -1036,13 +1259,32 @@ impl Launch {
                 container::empty_session(&session, GRACE);
             }
         }
-        let _ = held.remove();
+        Some((held, recorder))
     }
 }
 impl Drop for Launch {
     fn drop(&mut self) {
-        self.finish(None);
+        if let Some((held, recorder)) = self.sweep(None) {
+            recorder.release(held, !self.released);
+        }
     }
+}
+
+/// The whole lines in the last `most` bytes of `file`. A part of a line is left out, since
+/// it could hold the end of a secret whose start is not there to tell it.
+fn last_lines(file: &Path, most: u64) -> io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(file)?;
+    let cut = file.metadata()?.len().saturating_sub(most);
+    file.seek(SeekFrom::Start(cut))?;
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let whole = match cut {
+        0 => text.as_ref(),
+        _ => text.split_once('\n').map_or("", |(_, rest)| rest),
+    };
+    Ok(whole.to_owned())
 }
 
 fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
@@ -1092,7 +1334,7 @@ pub(super) fn remote_reply(r: &mut StepRun, status: i32, bytes: &[u8]) -> io::Re
 fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> {
     let outcome = match reply {
         CapReply::Result(outcome) => outcome,
-        CapReply::Error(message) if matches!(status, 1 | 2 | 126 | 127) => {
+        CapReply::Error(message) if matches!(status, 1 | 2 | 125..=127) => {
             r.launched = None;
             r.error = Some(crate::redact::single_line(&message, 240));
             return Ok(());
@@ -1130,6 +1372,20 @@ fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> 
         None
     };
     Ok(())
+}
+
+/// Whether the end of cap and what it said show that its command has ended or never ran.
+/// The command is in a session of its own, where it can outlive cap. After a signal, TERM
+/// too, only [`Dead::finished`] can tell.
+fn command_ended(status: std::process::ExitStatus, reply: &io::Result<CapReply>) -> bool {
+    match (status.code(), reply) {
+        // cap gives it last, once it has cleaned up.
+        (Some(_), Ok(CapReply::Result(_))) => true,
+        // Bad arguments, no room on the host, or a command that could not be started. A 1
+        // is for all else, also for processes that are still there after their KILL.
+        (Some(2 | 125 | 126 | 127), Ok(CapReply::Error(_))) => true,
+        _ => false,
+    }
 }
 
 /// If cap's messages end with its result: whether it ran the command in a scope.
@@ -1198,7 +1454,7 @@ fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Re
 /// The start token of a session's leader that waits behind its gate. macOS can answer
 /// `ESRCH` for a child in the moment after it started (seen on a builder): the gate
 /// cannot exit before it is released, so the read is tried again for a short while.
-fn leader_token(pid: u32) -> io::Result<u64> {
+pub(crate) fn leader_token(pid: u32) -> io::Result<u64> {
     let mut tries = 0;
     loop {
         match crate::procs::Process::open(pid).and_then(|p| p.start_token()) {
@@ -1213,9 +1469,51 @@ fn leader_token(pid: u32) -> io::Result<u64> {
 }
 
 /// What a session's leader runs first: it waits for its owner's word on stdin, then
-/// becomes the command; on end of file (the owner gone) it runs nothing.
-const GATE: &str =
-    r#"IFS= read -r go || exit 125; [ "$go" = go ] || exit 125; exec "$@" </dev/null"#;
+/// becomes the command; on end of file (the owner gone) it runs nothing. It says which
+/// where cap reports ([`past_gate`]), and runs nothing if it cannot.
+const GATE: &str = r#"IFS= read -r go && [ "$go" = go ] || { echo 'hgl-ai-gate: closed' >&2; exit 125; }; echo 'hgl-ai-gate: open' >&2 && exec "$@" </dev/null"#;
+
+/// What the owner writes at the start of the report before it starts the gate. A gate that
+/// is gone and has added nothing never became cap, however it ended.
+const WAITING: &[u8] = b"hgl-ai-gate: waiting\n";
+const CLOSED: &[u8] = b"hgl-ai-gate: closed\n";
+const OPEN: &[u8] = b"hgl-ai-gate: open\n";
+
+/// What a report says of the gate.
+pub(super) enum Gate {
+    /// It has not had its owner's word, or not acted on it yet.
+    Waiting,
+    /// It ended, and never became cap.
+    Closed,
+    /// It became cap, or the report does not say.
+    Open,
+}
+
+/// What `report` says of the gate, and the rest, which is cap's.
+pub(super) fn past_gate(mut report: impl io::Read) -> io::Result<(Gate, impl io::Read)> {
+    use io::Read as _;
+    let mut start = Vec::new();
+    let most = WAITING.len() + CLOSED.len() + 1;
+    (&mut report).take(most as u64).read_to_end(&mut start)?;
+    let noted = start.strip_prefix(WAITING);
+    let gate = match noted {
+        Some([]) => Gate::Waiting,
+        _ if noted.unwrap_or(&start) == CLOSED => Gate::Closed,
+        _ => Gate::Open,
+    };
+    let rest = noted.and_then(|said| said.strip_prefix(OPEN));
+    let rest = rest.unwrap_or(&start).to_vec();
+    Ok((gate, io::Cursor::new(rest).chain(report)))
+}
+
+/// Set on cap alone: what a recipe or a checkout sets reaches only cap's child.
+fn mark_pooled(cap: &mut Command, pooled: bool) {
+    if pooled {
+        cap.env(POOLED_ENV, "1");
+    } else {
+        cap.env_remove(POOLED_ENV);
+    }
+}
 
 /// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
 fn gate(cmd: &Command) -> Command {
@@ -1421,6 +1719,62 @@ mod tests {
                 assert_eq!(run.limit, Some("memory"))
             }
         }
+    }
+
+    /// cmd.cap.run.v2: 125 with an error is cap's own, with a result the command's.
+    #[tokio::test(start_paused = true)]
+    async fn a_cap_that_was_not_admitted_did_not_launch_the_step() {
+        let reply = |bytes: &[u8]| {
+            let mut run = StepRun {
+                launched: Some(tokio::time::Instant::now().into_std()),
+                ..StepRun::default()
+            };
+            let reply = cap_output(bytes, Box::new(io::sink())).unwrap();
+            apply_reply(&mut run, 125, reply).unwrap();
+            run
+        };
+        let why = "hgl-ai cap: a cap of 500G never fits this host; the command did not run";
+        let run = reply(format!("{why}\n").as_bytes());
+        assert!(run.launched.is_none() && run.exit.is_none(), "{run:?}");
+        assert_eq!(run.error.as_deref(), Some(why));
+
+        let own = br#"{"cap":"result","status":125,"command_status":125,"method":"scope","memory_limit":false,"time_limit":false,"stopped":false}
+"#;
+        let run = reply(own);
+        assert!(run.launched.is_some() && run.error.is_none(), "{run:?}");
+        assert_eq!(run.exit, Some(125));
+    }
+
+    #[test]
+    fn the_end_of_a_file_has_whole_lines_only() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let end = |text: &str| {
+            std::fs::write(file.path(), text).unwrap();
+            last_lines(file.path(), 8).unwrap()
+        };
+        assert_eq!(end("a\nb\n"), "a\nb\n");
+        assert_eq!(end("https://secret\nb\nc\n"), "b\nc\n");
+        assert_eq!(end("one long line"), "");
+    }
+
+    #[test]
+    fn only_a_pooled_step_tells_cap_so_and_the_gate_keeps_it() {
+        for (pooled, value) in [(true, Some("1")), (false, None)] {
+            let mut cap = Command::new("cap");
+            cap.env(POOLED_ENV, "forged");
+            mark_pooled(&mut cap, pooled);
+            let gated = gate(&cap);
+            let found = gated.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
+            assert_eq!(found.1.and_then(|v| v.to_str()), value);
+        }
+    }
+
+    /// hgl-ai#5076: a full host neither holds back nor refuses the probe.
+    #[test]
+    fn the_probe_asks_the_host_for_no_memory() {
+        let cap = probe("cap");
+        let marked = cap.get_envs().find(|(k, _)| *k == POOLED_ENV);
+        assert_eq!(marked.and_then(|(_, v)| v?.to_str()), Some("1"));
     }
 
     #[cfg(feature = "integration")]
@@ -1673,6 +2027,106 @@ mod tests {
         );
     }
 
+    /// hgl-ai#4609: the child writes its last output and ends right after the copier found
+    /// the pipe empty. An interrupted read is tried again, and a failed one is an error.
+    #[test]
+    fn the_copier_reads_what_came_between_an_empty_pipe_and_the_end() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Pipe<'a>(Vec<io::Result<&'static [u8]>>, &'a AtomicBool);
+        impl io::Read for Pipe<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let next = self.0.remove(0);
+                if matches!(&next, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                    self.1.store(true, Ordering::Release);
+                    std::thread::current().unpark();
+                }
+                next.map(|text| {
+                    buf[..text.len()].copy_from_slice(text);
+                    text.len()
+                })
+            }
+        }
+        let empty = || Err(io::ErrorKind::WouldBlock.into());
+        let copy = |reads| {
+            let (finish, mut log) = (AtomicBool::new(false), Vec::new());
+            let copied = copy_output(&mut Pipe(reads, &finish), &mut log, 8, &finish);
+            (log, copied.map_err(|e| e.to_string()))
+        };
+        let interrupted = Err(io::ErrorKind::Interrupted.into());
+        let reads = vec![Ok(&b"one "[..]), empty(), interrupted, Ok(b"two"), empty()];
+        assert_eq!(copy(reads), (b"one two".to_vec(), Ok(())));
+
+        let (log, copied) = copy(vec![Ok(b"one"), Err(io::Error::other("broken"))]);
+        assert_eq!(log, b"one");
+        assert_eq!(copied.unwrap_err(), "reading the output: broken");
+    }
+
+    /// hgl-ai#4609: a macOS step writes a pipe. Its log is still whole, however long; a
+    /// process that the step leaves with the pipe open holds up nothing; and a log that
+    /// could not be written is an error of a step that passed.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_piped_step_has_its_whole_log_and_waits_for_no_descendant() {
+        use std::io::{BufRead as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("step.log");
+        let (never, hold) = fifo(dir.path(), "never");
+        let run = |script: &str, log: &Path| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+            let launch = Launcher::unrecorded().start("step", &[], &[]).unwrap();
+            launch.run_whole(&cmd, CapSpec::new(1 << 30), log, &Cancel::default())
+        };
+        let long = PIPED_LOG_BYTES + 5;
+        let ran = run(&format!("head -c {long} /dev/zero; echo end"), &log);
+        assert_eq!((ran.exit, ran.error), (Some(0), None));
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), long + 4);
+
+        for left in [format!("read -r _ < '{never}'"), "yes".into()] {
+            let ran = run(
+                &format!("({left}) & echo out > /dev/fd/1; echo err >&2"),
+                &log,
+            );
+            assert_eq!((ran.exit, ran.error), (Some(0), None), "{left}");
+            let text = std::fs::read_to_string(&log).unwrap();
+            assert!(text.contains("out\n") && text.contains("err\n"), "{left}");
+        }
+        drop(hold);
+
+        // The log is a pipe that loses its reader once the step runs. The tester's sandbox
+        // has no /dev/full. The step writes more than a pipe holds, so the write fails even
+        // if a process that another test forks has the reader for a moment.
+        let ((lost, reader), (up, held), (go, mut release)) = (
+            fifo(dir.path(), "lost"),
+            fifo(dir.path(), "up"),
+            fifo(dir.path(), "go"),
+        );
+        let script = format!(
+            "echo up > '{up}'; read -r _ < '{go}'; head -c {} /dev/zero",
+            2 * PIPE_BYTES
+        );
+        // A reader alone, opened while the hold lets it: the step's thread takes the hold
+        // along, so a step that ends before it says `up` ends the read too.
+        let mut says = io::BufReader::new(std::fs::File::open(&up).unwrap());
+        let (said, ran) = std::thread::scope(|scope| {
+            let step = scope.spawn(|| {
+                let _held = held;
+                run(&script, Path::new(&lost))
+            });
+            let mut said = String::new();
+            says.read_line(&mut said).unwrap();
+            drop(reader);
+            release.write_all(b"go\n").unwrap();
+            (said, step.join().unwrap())
+        });
+        assert_eq!((&*said, ran.exit), ("up\n", Some(0)), "{:?}", ran.error);
+        let why = ran.error.unwrap();
+        assert!(
+            why.starts_with(&format!("the log is not whole: {lost}: ")),
+            "{why}"
+        );
+    }
+
     /// hgl-ai#3165: a process that the first command left holds up the cleanup after it,
     /// until a second command has run.
     #[cfg(feature = "integration")]
@@ -1881,6 +2335,270 @@ mod tests {
         }
     }
 
+    /// hgl-ai#3219: the second caller listed the record before the first one removed it.
+    #[test]
+    fn a_record_that_another_caller_has_settled_is_gone() {
+        for kind in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let nonce = new_nonce().unwrap();
+            let record = left(dir.path(), &nonce, std::process::id(), Some(1));
+            let launcher = &launchers(dir.path())[kind];
+            launcher.take_over().unwrap();
+            let (recorder, listed) = launcher.kept(&nonce).unwrap();
+            assert!(!recorder.settled(&listed).unwrap());
+            std::fs::write(record.with_extension("out"), RESULT).unwrap();
+            launcher.settle(None).unwrap();
+            assert!(!record.exists());
+            assert!(recorder.settled(&listed).unwrap());
+        }
+    }
+
+    /// hgl-ai#3219: the builder died after it had recorded the gate and before it opened it.
+    #[test]
+    fn a_gate_that_closed_frees_the_checkout() {
+        for (said, freed) in [
+            ("hgl-ai-gate: closed\n", true),
+            ("hgl-ai-gate: closed", false),
+            ("hgl-ai-gate: closed\nmore\n", false),
+            ("hgl-ai-gate: waiting\nhgl-ai-gate: closed\n", true),
+            // It was ended before it had a word to act on.
+            ("hgl-ai-gate: waiting\n", true),
+            ("hgl-ai-gate: waiting\nhgl-ai-gate: open\n", false),
+            // An older builder did not say that its gate waits.
+            ("", false),
+        ] {
+            for kind in 0..2 {
+                let dir = tempfile::tempdir().unwrap();
+                let nonce = new_nonce().unwrap();
+                let record = left(dir.path(), &nonce, std::process::id(), Some(1));
+                std::fs::write(record.with_extension("out"), said).unwrap();
+                let launcher = &launchers(dir.path())[kind];
+                launcher.take_over().unwrap();
+                assert_eq!(launcher.settle(None).is_ok(), freed, "{said:?}");
+                assert_eq!(record.exists(), !freed);
+            }
+        }
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_gate_whose_owner_is_gone_says_that_it_closed() {
+        let mut echo = Command::new("/bin/echo");
+        echo.arg("ran");
+        let out = gate(&echo).stdin(Stdio::null()).output().unwrap();
+        assert_eq!((out.status.code(), &*out.stdout), (Some(125), &b""[..]));
+        let (gate, _) = past_gate(&*out.stderr).unwrap();
+        assert!(matches!(gate, Gate::Closed), "{out:?}");
+    }
+
+    #[test]
+    fn what_cap_says_begins_after_the_words_of_its_gate() {
+        let open = "hgl-ai-gate: waiting\nhgl-ai-gate: open\n";
+        for before in [open, ""] {
+            let said = format!("{before}{RESULT}");
+            let (gate, mut report) = past_gate(said.as_bytes()).unwrap();
+            let mut rest = String::new();
+            io::Read::read_to_string(&mut report, &mut rest).unwrap();
+            assert!(matches!(gate, Gate::Open) && rest == RESULT, "{rest}");
+        }
+    }
+
+    /// hgl-ai#3219: the gate still waits when the takeover ends it, so it cannot say that it
+    /// closed.
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn a_gate_that_a_takeover_ends_frees_the_checkout() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let nonce = new_nonce().unwrap();
+        let out = dir.path().join(format!("records/{nonce}.out"));
+        std::fs::create_dir(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, WAITING).unwrap();
+        let report = std::fs::File::options().append(true).open(&out).unwrap();
+        let mut gated = gate(&Command::new("/usr/bin/true"));
+        gated.stdin(Stdio::piped()).stderr(report);
+        // It holds the gate's stdin open.
+        let mut child = in_own_session(&mut gated).spawn().unwrap();
+        let token = leader_token(child.id()).unwrap();
+        let record = left(dir.path(), &nonce, child.id(), Some(token));
+        // While the gate lives it can still open.
+        let dead = Records::new(dir.path().join("records")).dead().unwrap();
+        assert!(!dead[0].finished(None).unwrap());
+        drop(dead);
+        let [launcher, _] = launchers(dir.path());
+        launcher.take_over().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert!(!launcher.unsettled() && !record.exists());
+    }
+
+    /// hgl-ai#3219: cap was killed after its result, and the kernel still shows a process.
+    #[test]
+    fn a_signalled_cap_with_a_result_needs_an_empty_slice() {
+        for (processes, freed) in [("1", false), ("0", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let [launcher, _] = launchers(dir.path());
+            populated(dir.path(), processes);
+            let recorder = launcher.recorder.as_ref().unwrap();
+            let nonce = new_nonce().unwrap();
+            let record = Record {
+                nonce: nonce.clone(),
+                what: "step".into(),
+                owner: std::process::id(),
+                container: Container::Session {
+                    sid: Some(std::process::id()),
+                    leader: Some(1),
+                },
+                roots: vec![dir.path().join("place").display().to_string()],
+                boot: crate::procs::boot_id(),
+                slice: Some(SLICE.into()),
+            };
+            let held = recorder.records.create(record).unwrap();
+            let out = dir.path().join(format!("records/{nonce}.out"));
+            std::fs::write(out, RESULT).unwrap();
+            recorder.release(held, false);
+            assert_eq!(!launcher.unsettled(), freed);
+            populated(dir.path(), "0");
+            launcher.settle(None).unwrap();
+        }
+    }
+
+    /// hgl-ai#3219: also a cap that ends by itself can leave its command.
+    #[test]
+    fn only_a_word_of_cap_shows_that_its_command_has_ended() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let still = "hgl-ai cap: a process is still there after KILL\n";
+        let exit = |code: i32| code << 8;
+        for (status, said, ended) in [
+            (exit(143), RESULT, true),
+            (exit(1), still, false),
+            (exit(101), "panicked\n", false),
+            (exit(0), "", false),
+            (exit(2), "hgl-ai cap: invalid arguments\n", true),
+            (exit(125), "hgl-ai cap: the command did not run\n", true),
+            (exit(126), "hgl-ai cap: permission denied\n", true),
+            (exit(127), "hgl-ai cap: command not found\n", true),
+            // Its handlers can be gone before it says that a process is left.
+            (libc::SIGTERM, "", false),
+            (libc::SIGTERM, still, false),
+            // The slice must be looked at too.
+            (libc::SIGKILL, RESULT, false),
+            (libc::SIGKILL, "", false),
+        ] {
+            let reply = cap_output(said.as_bytes(), Box::new(io::sink()));
+            let status = std::process::ExitStatus::from_raw(status);
+            assert_eq!(command_ended(status, &reply), ended, "{status}: {said:?}");
+        }
+    }
+
+    /// hgl-ai#3219: the builder stays up while its cap is killed.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_killed_cap_leaves_its_record_and_the_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let [place, other] = ["place", "other"].map(|name| dir.path().join(name));
+        std::fs::create_dir(&place).unwrap();
+        let records = dir.path().join("records");
+        let launcher = Launcher::recorded(records.clone(), Method::Rlimit);
+        let run = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+            let launch = launcher.start("step", &[&place], &[]).unwrap();
+            let log = dir.path().join("log");
+            launch.run(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default())
+        };
+        let kept = launcher.kept_changes().unwrap();
+        assert_eq!(run("exit 3").exit, Some(3));
+        assert!(!launcher.unsettled() && !kept.has_changed().unwrap());
+        // The step's parent is its cap.
+        let ran = run("kill -9 $PPID");
+        assert!(ran.error.is_some() && ran.exit.is_none(), "{ran:?}");
+        assert!(launcher.unsettled() && kept.has_changed().unwrap());
+        assert!(launcher.settle(place.to_str()).is_err());
+        launcher.settle(other.to_str()).unwrap();
+        drop(launcher);
+        // So does the next start.
+        let next = Launcher::recorded(records, Method::Rlimit);
+        assert_eq!(next.take_over().unwrap().dead, 1);
+        assert!(next.settle(place.to_str()).is_err());
+    }
+
+    /// hgl-ai#3219: `build shell` runs beside the builder that keeps the record.
+    #[test]
+    fn a_process_beside_the_builder_sees_what_may_still_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = |name: &str| dir.path().join(name).display().to_string();
+        let beside = Launcher::observing(dir.path().join("records"));
+        assert!(!beside.unsettled());
+        let nonce = new_nonce().unwrap();
+        let record = left(dir.path(), &nonce, std::process::id(), Some(1));
+        let [builder, _] = launchers(dir.path());
+        // With no builder up, then with one that keeps the record.
+        for _ in 0..2 {
+            assert!(beside.unsettled());
+            let why = beside.settle(Some(&place("place"))).unwrap_err();
+            assert!(why.to_string().contains(record.to_str().unwrap()), "{why}");
+            beside.settle(Some(&place("other"))).unwrap();
+            beside.settle_outside(&[place("place")]).unwrap();
+            assert!(beside.settle_outside(&[place("other")]).is_err());
+            builder.take_over().unwrap();
+        }
+        // It took nothing from the builder.
+        assert!(builder.keeps(&nonce).unwrap() && record.exists());
+        builder.set_aside(&nonce).unwrap();
+        assert!(!beside.unsettled());
+    }
+
+    /// hgl-ai#4390
+    #[test]
+    fn a_record_that_is_set_aside_holds_nothing_and_any_other_still_does() {
+        for kind in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let place = |name: &str| dir.path().join(name).display().to_string();
+            let [a, b] = ["a", "b"].map(|name| {
+                let nonce = new_nonce().unwrap();
+                let boot = crate::procs::boot_id();
+                let record = left_in(dir.path(), &nonce, std::process::id(), Some(1), name, boot);
+                (nonce, record)
+            });
+            let launcher = launchers(dir.path())[kind].clone();
+            let launcher = launcher.on_host(Some("host-a".into()));
+            launcher.take_over().unwrap();
+            let why = launcher.settle(Some(&place("a"))).unwrap_err().to_string();
+            let way = format!("`{SETTLE}{} --host host-a --reason TEXT`", a.0);
+            assert!(why.contains(&way) && why.contains("make sure"), "{why}");
+            assert!(launcher.keeps(&a.0).unwrap());
+            launcher.set_aside(&a.0).unwrap();
+            assert!(!launcher.keeps(&a.0).unwrap() && !a.1.exists());
+            launcher.settle(Some(&place("a"))).unwrap();
+            assert!(launcher.settle(Some(&place("b"))).is_err() && b.1.exists());
+        }
+    }
+
+    /// hgl-ai#4390
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn a_record_whose_command_is_seen_to_run_is_not_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let nonce = new_nonce().unwrap();
+        let record = left(dir.path(), &nonce, std::process::id(), Some(1));
+        let [launcher, _] = launchers(dir.path());
+        launcher.take_over().unwrap();
+        // It ends by itself as its input closes, also if the test fails.
+        let mut child = Command::new("cat")
+            .env(NONCE_ENV, &nonce)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let why = launcher.set_aside(&nonce).unwrap_err().to_string();
+        assert!(why.contains(&format!("process {} ", child.id())), "{why}");
+        assert!(record.exists() && launcher.unsettled());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        launcher.set_aside(&nonce).unwrap();
+        assert!(!record.exists() && !launcher.unsettled());
+    }
+
     /// hgl-ai#3007: on Linux cap can give its result while something still runs, so the
     /// kernel must show that the slice is empty.
     #[test]
@@ -1961,6 +2679,11 @@ mod tests {
         // The limits of a turn hold for a builder in it.
         let turn = prefix("/a", Some("app-hgl_ai_turn_1.slice"));
         assert!(turn.starts_with("app-hgl_ai_turn_1-hgl_ai_builder_"));
+        // cap would take no such name, so none is recorded.
+        let own = |outer: &str| own_slice(Path::new("/a"), Some(outer), "1");
+        assert!(own("app-hgl_ai_turn_1.slice").is_some());
+        assert_eq!(own("app-a b.slice"), None);
+        assert_eq!(own(&format!("{}.slice", "a".repeat(249))), None);
     }
 
     /// A cap that the command starts must put its own scope in the same slice.
@@ -2180,7 +2903,10 @@ mod tests {
         let nonce = new_nonce().unwrap();
         // The kernel hides the environment of a program that its user may not read.
         let helper = dir.path().join("cat");
-        std::fs::copy("/bin/cat", &helper).unwrap();
+        // Not copied here: a child that another test forks meanwhile would hold the file open
+        // for writing until its `exec`, and the helper could not start (ETXTBSY).
+        let copied = Command::new("cp").arg("/bin/cat").arg(&helper).status();
+        assert!(copied.unwrap().success());
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o111)).unwrap();
         let (hello, end) = (dir.path().join("hello"), dir.path().join("end"));
         std::fs::write(&hello, "x").unwrap();
@@ -2217,19 +2943,19 @@ mod tests {
     #[test]
     fn a_takeover_ends_a_step_that_outlives_its_cap() {
         for cap_lives in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tempfile::Builder::new().prefix("a b").tempdir().unwrap();
             // Of this run alone: the kill looks at every process of the host.
             let nonce = new_nonce().unwrap();
             let (never, _hold) = fifo(dir.path(), "never");
-            let step = format!("trap '' TERM; echo up; read -r _ < {never}");
+            let step = r#"trap '' TERM; echo up; read -r _ < "$1""#;
             let errors = dir.path().join("stderr");
             let mut cap = Command::new("/bin/sh");
             // It exits on TERM and leaves the step.
             cap.args([
                 "-c",
-                r#"trap 'exit 143' TERM; setsid sh -c "$1" 2>&- & wait"#,
+                r#"trap 'exit 143' TERM; setsid sh -c "$1" step "$2" 2>&- & wait"#,
             ])
-            .args(["cap", &step])
+            .args(["cap", step, &never])
             .env(NONCE_ENV, &nonce)
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&errors).unwrap());
@@ -2312,13 +3038,13 @@ mod tests {
                 .start("step", &[&place], &[])
                 .unwrap();
             let slice = launch.slice().unwrap().to_owned();
-            let wait = format!("echo up; read -r _ < {never}");
+            let wait = r#"echo up; read -r _ < "$1""#;
             let mut cap = Command::new(&program);
             cap.args(["cap", "1G", "--profile", "build", "--writable"])
                 .arg(&place)
                 .args(["--", "/bin/sh", "-c"])
-                .arg(r#"trap '' TERM; env -i /usr/bin/setsid /bin/sh -c "$1" & wait"#)
-                .args(["step", &wait]);
+                .arg(r#"trap '' TERM; env -i /usr/bin/setsid /bin/sh -c "$1" wait "$2" & wait"#)
+                .args(["step", wait, &never]);
             let mut cap = launch.tag(&cap);
             let (mut held, _) = launch.recorded.take().unwrap();
             cap.stdin(Stdio::null())
@@ -2339,7 +3065,7 @@ mod tests {
                 let mut other = Command::new("systemd-run")
                     .args(["--user", "--scope", "--quiet", "--collect"])
                     .arg(format!("--slice={slice}"))
-                    .args(["--", "/bin/sh", "-c", &wait])
+                    .args(["--", "/bin/sh", "-c", wait, "wait", &never])
                     .env("XDG_RUNTIME_DIR", runtime_dir())
                     .stdout(Stdio::piped())
                     .stderr(std::fs::File::create(&errors).unwrap())

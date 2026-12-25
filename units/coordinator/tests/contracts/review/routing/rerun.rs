@@ -11,8 +11,8 @@ const SEAT: &str = "doc.state.seat.worker.impl.demo.12";
 const TIMES: [&str; 5] = ["100100", "100200", "100300", "100400", "100500"];
 
 /// The build or the run of this try, and what a worker waits for.
-struct Work {
-    test: bool,
+pub(super) struct Work {
+    pub test: bool,
 }
 const WORKS: [Work; 2] = [Work { test: false }, Work { test: true }];
 
@@ -32,7 +32,7 @@ impl Work {
         all(p, kind)
     }
     /// The work of this try was not run, and state shows the wait.
-    async fn ends(&self, p: &Player, n: usize, edit: impl FnOnce(&mut Message)) -> Message {
+    pub async fn ends(&self, p: &Player, n: usize, edit: impl FnOnce(&mut Message)) -> Message {
         let path = if self.test {
             "tester/evt.tester.not_run.v1.examples/ok/custom-topic"
         } else {
@@ -113,11 +113,14 @@ fn wakes(p: &Player) -> Vec<Message> {
     said
 }
 /// Let this many seconds pass, and take the wake if one is due.
-async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
+pub(super) async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
     p.clock.advance(chrono::Duration::seconds(seconds));
     if due {
         let n = wakes(p).len();
-        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            ctx.hub.clone(),
+            Default::default(),
+        ));
         p.hub.until(|_| wakes(p).len() > n).await;
         watch.abort();
         play(ctx, wakes(p).last().unwrap()).await;
@@ -136,7 +139,7 @@ fn passing(p: &Player) -> Message {
     )
 }
 /// The next try goes out after this many seconds, and no reply comes in time.
-async fn unanswered(work: &Work, p: &Player, ctx: &Ctx, seconds: i64) {
+pub(super) async fn unanswered(work: &Work, p: &Player, ctx: &Ctx, seconds: i64) {
     let n = work.asked(p).len();
     p.clock.advance(chrono::Duration::seconds(seconds));
     let m = passing(p);
@@ -158,13 +161,13 @@ fn invalid(m: &mut Message) {
         m.body["purpose"] = json!("iterate");
     }
 }
-async fn answered(work: &Work, reply: Reply) -> (Player, UnitToml, Ctx, Answering) {
+pub(super) async fn answered(work: &Work, reply: Reply) -> (Player, UnitToml, Ctx, Answering) {
     let (mut p, unit, ctx) = coding().await;
     p.fixtures = p.fixtures.reply(work.contract(), reply);
     let a = p.answer_requests(&unit).await;
     (p, unit, ctx, a)
 }
-fn runs(work: &Work, n: usize) -> Reply {
+pub(super) fn runs(work: &Work, n: usize) -> Reply {
     let mut reply = Reply::accepted();
     reply.value = Some(json!({"id":work.id(n)}));
     reply
@@ -366,7 +369,7 @@ async fn tries_that_start_after_the_wait_for_a_reply_are_counted() {
 const REFUSAL: &str = "checks change refuses the change: it touches units/demo and design";
 
 /// The builder refuses the change of a Ready.
-fn unfit(m: &mut Message) {
+pub(super) fn unfit(m: &mut Message) {
     m.body["status"] = json!("not-run");
     m.body["not_run_cause"] = json!("invalid-request");
     m.body["reason"] = json!(REFUSAL);
@@ -694,6 +697,58 @@ async fn a_silent_producer_is_asked_again_under_the_same_id() {
     assert_eq!(ids, BTreeSet::from([format!("again-{}", work.id(0))]));
     assert_eq!(health().await, Level::Ok);
     assert!(told(&p).is_empty());
+}
+
+pub(super) async fn allow(p: &Player, tries: usize) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["stall_limits"]["not_run_tries"] = json!(tries);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_try_that_the_rules_take_back_during_the_wait_is_not_sent() {
+    for work in WORKS {
+        let (mut p, unit, ctx, _a) = answered(&work, runs(&work, 1)).await;
+        allow(&p, 1).await;
+        let m = work.ends(&p, 0, |_| ()).await;
+        play(&ctx, &m).await;
+        allow(&p, 0).await;
+        after(&p, &ctx, 59, false).await;
+        assert!(told(&p).is_empty());
+        after(&p, &ctx, 1, true).await;
+        // The controller has it now, also if the rules allow more again.
+        allow(&p, 3).await;
+        play(&ctx, &m).await;
+        after(&p, &ctx, 86_400, false).await;
+        let said = told(&p);
+        assert_eq!((said.len(), work.asked(&p).len()), (1, 0));
+        assert_eq!(said[0].body["to"], "controller");
+        for part in ["no try is left", &work.id(0)] {
+            assert!(reason(&said[0]).contains(part), "{}", reason(&said[0]));
+        }
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_is_out_is_settled_after_the_rules_allow_no_try() {
+    for work in WORKS {
+        let (mut p, unit, ctx) = coding().await;
+        allow(&p, 1).await;
+        play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+        unanswered(&work, &p, &ctx, 60).await;
+        allow(&p, 0).await;
+        p.fixtures = p.fixtures.reply(work.contract(), runs(&work, 1));
+        let _a = p.answer_requests(&unit).await;
+        after(&p, &ctx, 300, true).await;
+        let ids: BTreeSet<_> = work.asked(&p).into_iter().map(|m| m.env.id).collect();
+        assert_eq!(ids, BTreeSet::from([format!("again-{}", work.id(0))]));
+        // It has the answer, so nothing is listed any more.
+        let doc = ctx.hub.doc_get("doc.coordinator.reruns").await.unwrap();
+        assert_eq!(doc.unwrap().value["asks"], json!([]));
+        assert!(told(&p).is_empty());
+    }
 }
 
 #[tokio::test]

@@ -6,7 +6,7 @@ import { test } from "node:test";
 const who = { replaceChildren(...parts) { this.parts = parts; }, append(...parts) { this.parts.push(...parts); } };
 globalThis.document = {
   getElementById: () => who,
-  createElement: () => ({ addEventListener(_, act) { this.click = act; } }),
+  createElement: () => ({ addEventListener(_, act) { this.click = act; }, setAttribute(name, value) { this[name] = value; } }),
 };
 /** What a browser keeps for one origin. */
 const storage = () => {
@@ -29,7 +29,7 @@ globalThis.fetch = async (path, request) => {
 };
 
 const OUT = [401, { error: "not signed in", sign_in: true }];
-const signed = (user, may_enrol = false) => [200, { user, may_enrol }];
+const signed = (user, may_enrol = false, id = `id of ${user}`) => [200, { id, user, may_enrol }];
 /** The page key of the last request, or of the one at `i`. */
 const keyOf = (i = -1) => asked.at(i)[1].headers["X-HGL-Page-Key"];
 
@@ -86,18 +86,88 @@ test("a new touch is asked for in the session, and its proof goes back", async (
 });
 
 test("the key of a sign-in in another tab is taken at once", async () => {
+  const before = asked.length;
   keepPageKey("two");
+  answers.push(signed("Owner"), [200, {}]);
+  await send("api/x", said);
+  assert.deepEqual(asked.slice(before).map(([path]) => path), ["api/session", "api/x"]);
+  assert.deepEqual([keyOf(-2), keyOf()], ["two", "two"]);
+});
+
+test("after another user signed in in another tab nothing is sent until they decide", async () => {
+  const owner = signedIn();
+  const before = asked.length;
+  keepPageKey("others");
+  answers.push(signed("Other"));
+  await assert.rejects(send("api/x", said), { status: 409, message: /showed Owner, and now Other is signed in/ });
+  assert.deepEqual(asked.slice(before).map(([path]) => path), ["api/session"]);
+  assert.equal(header(), "Other Passkeys Sign out");
+  // What Owner began before the header changed is not Other's either.
+  await assert.rejects(send("api/x", said, owner), { status: 409, changed: true });
+  await assert.rejects(touch(owner), { status: 409, changed: true });
+  assert.equal(asked.length, before + 1);
   answers.push([200, {}]);
   await send("api/x", said);
-  assert.equal(keyOf(), "two");
+  assert.equal(keyOf(), "others");
+  keepPageKey("two");
+  answers.push(signed("Owner"));
+  await assert.rejects(send("api/x", said), { status: 409 });
+});
+
+test("two users of one name are two", async () => {
+  const [before, owner] = [asked.length, signedIn()];
+  keepPageKey("others");
+  answers.push(signed("Owner", false, "another id"));
+  await assert.rejects(send("api/x", said), { status: 409, changed: true, message: /another user of that name is signed in/ });
+  await assert.rejects(touch(owner), { status: 409 });
+  assert.deepEqual(asked.slice(before).map(([path]) => path), ["api/session"]);
+  // The same user under another name is the same.
+  keepPageKey("two");
+  answers.push(signed("Renamed", false, "another id"), [200, {}]);
+  await send("api/x", said);
+  assert.equal(asked.at(-1)[0], "api/x");
+  keepPageKey("one");
+  answers.push(signed("Owner"));
+  await assert.rejects(send("api/x", said), { status: 409 });
+  keepPageKey("two");
+  answers.push(signed("Owner"), [200, {}]);
+  await send("api/x", said);
+});
+
+test("where it cannot be read who is signed in nothing is sent", async () => {
+  const before = asked.length;
+  keepPageKey("three");
+  answers.push([503, { error: "try again" }]);
+  await assert.rejects(send("api/x", said), { status: 503, message: "try again" });
+  assert.deepEqual([asked.length, signedIn().user], [before + 1, "Owner"]);
+  keepPageKey("two");
+});
+
+test("a sign-in that changes while a send is under way does not get it", async () => {
+  // The other tab's key comes after this page looked: the console is asked with the page's own.
+  const before = asked.length;
+  const { fetch } = globalThis;
+  globalThis.fetch = (path, request) => {
+    if (path === "api/x") keepPageKey("others");
+    return fetch(path, request);
+  };
+  answers.push([401, { error: "not signed in" }], signed("Other"));
+  await assert.rejects(send("api/x", said), { status: 409, message: /now Other is signed in/ });
+  globalThis.fetch = fetch;
+  assert.deepEqual(asked.slice(before).map(([path]) => path), ["api/x", "api/session"]);
+  assert.deepEqual([keyOf(-2), keyOf()], ["two", "others"]);
+  keepPageKey("two");
+  answers.push(signed("Owner"));
+  await assert.rejects(send("api/x", said), { status: 409 });
 });
 
 test("a refusal of the sign-in is looked into, and nothing is sent twice", async () => {
   const before = asked.length;
-  answers.push([403, { error: "not from the console's page" }], signed("Other"));
+  answers.push([403, { error: "not from the console's page" }], signed("Owner"));
+  const heard = seen.length;
   await assert.rejects(send("api/x", said), /not from the console/);
   assert.deepEqual(asked.slice(before).map(([path]) => path), ["api/x", "api/session"]);
-  assert.equal(seen.at(-1), "Other");
+  assert.deepEqual(seen.slice(heard), ["Owner"]);
 });
 
 test("when the sign-in has ended the watcher hears it, and nothing more is sent", async () => {
@@ -125,7 +195,7 @@ async function press(label) {
   await new Promise((done) => setImmediate(done));
 }
 
-test("the header's buttons send the page key, and a sign-out deletes it", async () => {
+test("the header's buttons send the page key, also to sign out", async () => {
   keepPageKey("three");
   answers.push(signed("Owner", true));
   const page = await import("./session.js?another");
@@ -143,12 +213,88 @@ test("the header's buttons send the page key, and a sign-out deletes it", async 
   await press("Sign out");
   assert.equal(localStorage.getItem("hgl_v3_page_key"), "three");
   assert.deepEqual(left, []);
-  who.parts.find((p) => p.textContent?.startsWith("Sign out")).textContent = "Sign out";
+  assert.equal(header(), "Owner Add a passkey for this device Passkeys Sign out Sign out: HTTP 500");
+  assert.equal(who.parts.at(-1).role, "alert");
   answers.push([200, {}], OUT);
   await press("Sign out");
   assert.deepEqual(asked.slice(-2).map(([path]) => path), ["auth/signout", "api/session"]);
   // Before the page is drawn anew.
   assert.deepEqual(left, ["auth/signout"]);
-  assert.deepEqual([keyOf(-2), keyOf()], ["three", undefined]);
+  assert.deepEqual([keyOf(-2), keyOf()], ["three", "three"]);
   assert.deepEqual([page.signedIn(), header()], [null, "Sign in"]);
+});
+
+/** A page of its own, on which Owner is signed in with the page key `key`. */
+async function ownPage(key) {
+  keepPageKey(key);
+  answers.push(signed("Owner", true));
+  const page = await import(`./session.js?${key}`);
+  await new Promise((heard) => page.onSession(heard));
+  const left = [];
+  page.onSignOut(() => left.push(page.signedIn()?.user ?? null));
+  return { page, left };
+}
+
+test("the header's buttons do nothing for another user, and say so", async () => {
+  const { page, left } = await ownPage("four");
+  for (const [label, key, user] of [["Add a passkey for this device", "five", "Other"], ["Sign out", "six", "Owner"]]) {
+    const before = asked.length;
+    keepPageKey(key);
+    answers.push(signed(user, true));
+    await press(label);
+    assert.deepEqual(asked.slice(before).map(([path]) => path), ["api/session"], label);
+    assert.equal(page.signedIn().user, user);
+    assert.match(header(), new RegExp(`${label}: Nothing was done: .* now ${user} is signed in`));
+  }
+  assert.deepEqual([left, localStorage.getItem("hgl_v3_page_key")], [[], "six"]);
+  // The same user signed in anew, and then the request fails.
+  keepPageKey("seven");
+  answers.push(signed("Owner", true), [500, {}]);
+  await press("Sign out");
+  assert.match(header(), /Sign out: HTTP 500$/);
+  // What was said goes once the header is read again.
+  keepPageKey("eight");
+  answers.push(signed("Owner", true), [200, {}]);
+  await page.send("api/x", said);
+  assert.equal(header(), "Owner Add a passkey for this device Passkeys Sign out");
+});
+
+test("a sign-out of a sign-in that is over leaves nothing of its user", async () => {
+  const { left } = await ownPage("nine");
+  answers.push(OUT, OUT, OUT);
+  await press("Sign out");
+  assert.deepEqual([left, header()], [[null], "Sign in"]);
+});
+
+test("a sign-out deletes no page key, so none of a newer sign-in", async (t) => {
+  // Between a look at the key and its removal another tab can keep its own.
+  const { removeItem } = localStorage;
+  const removed = [];
+  localStorage.removeItem = (name) => { removed.push(name); removeItem(name); };
+  t.after(() => { localStorage.removeItem = removeItem; });
+  const { fetch } = globalThis;
+  /** Another tab signs in while `at` is asked. */
+  const during = (at, key) => {
+    globalThis.fetch = (path, request) => {
+      if (path === at) {
+        globalThis.fetch = fetch;
+        keepPageKey(key);
+      }
+      return fetch(path, request);
+    };
+  };
+  // While the page reads that its own sign-in is over.
+  const { page, left } = await ownPage("ten");
+  during("api/session", "newer");
+  answers.push(OUT, OUT, signed("Other", true));
+  await press("Sign out");
+  assert.deepEqual([localStorage.getItem("hgl_v3_page_key"), page.signedIn().user, left], ["newer", "Other", []]);
+  assert.match(header(), /now Other is signed in/);
+  // While its own sign-in is signed out.
+  const next = await ownPage("eleven");
+  during("auth/signout", "newest");
+  answers.push([200, {}], signed("Other", true));
+  await press("Sign out");
+  assert.deepEqual([localStorage.getItem("hgl_v3_page_key"), next.page.signedIn().user, next.left], ["newest", "Other", ["Owner"]]);
+  assert.deepEqual(removed, []);
 });

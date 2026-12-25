@@ -751,6 +751,37 @@ test("a card says what became of it, and leaves the first screen after a day", (
   assert.equal(waits(all), "1 question and 2 proposals wait for you.");
 });
 
+test("a thread keeps its older cards, and none of them is taken back", () => {
+  const all = talk("c-1", [ruled("late", 8, 9), ruled("old", 6, 8, ended("20261222T115900Z", { at: "20261222T110000Z" }))]);
+  const { all: cards, over } = model.proposals(all, STATUS, NOW);
+  assert.deepEqual([cards.map((p) => [p.id, p.back]), over], [[["old", false], ["late", false]], []]);
+  assert.equal(cards[0].became.says, "✓ Done");
+});
+
+test("the card of a way of working has the line as its own page shows it", () => {
+  const line = { text: "Short: the decision first.", roles: ["architect", "deputy"], thread: "c-1", at: "20261223T100000Z" };
+  const way = (id, now, then) => proposed(id, "way", { shows: { key: "ways.short", now, then }, request: { kind: "req.rules.set", body: { key: "ways.short", value: then } } });
+  const docs = { ...talk("c-1", [
+    way("add", null, line), way("out", line, null),
+    proposed("unread", "way", { request: { kind: "req.rules.set", body: { key: "ways.short", value: line } } }),
+    proposed("whole", "way", { shows: { key: "ways", now: null, then: {} } }),
+  ]), "doc.rules.rules": { ways: { short: line } } };
+  const by = Object.fromEntries(model.proposals(docs, STATUS, NOW).open.map((p) => [p.id, p]));
+  assert.deepEqual(said(by.add), [["Key", "ways.short"], ["Now", "no such line"], ["Then", line.text]]);
+  assert.deepEqual(said(by.out), [["Key", "ways.short"], ["Now", line.text], ["Then", "taken out"]]);
+  assert.deepEqual(said(by.unread), [["Key", "ways.short"], ["Now", "not stated"], ["Then", line.text]]);
+  assert.deepEqual(said(by.whole), [["Key", "ways"], ["Now", "not set"], ["Then", "{}"]]);
+  const [{ text, roles, thread, at }] = model.ways(docs).lines;
+  assert.deepEqual(by.add.facts[2].line, { text, roles, thread, at });
+});
+
+test("a waiting card that shows something else is another one for a tap", () => {
+  const mark = (now, more) => model.proposals(talk("c-1", [ruled("one", now, 8, more)]), STATUS, NOW).open[0].mark;
+  assert.equal(mark(6), mark(6));
+  assert.notEqual(mark(6), mark(7));
+  assert.notEqual(mark(6), mark(6, { sentence: "Another one." }));
+});
+
 test("only the last change of a rule is taken back", () => {
   const back = (...proposals) => model.proposals(talk("c-1", proposals), STATUS, NOW).over.filter((p) => p.back).map((p) => p.id);
   const [one, two] = [ruled("one", 6, 8, ended("20261223T100000Z")), ruled("two", 8, 6, ended("20261223T110000Z", { by: "table" }))];
@@ -769,4 +800,161 @@ test("only the last change of a rule is taken back", () => {
   const marks = (...more) => model.proposals(talk("c-1", [one, ...more]), STATUS, NOW).over.find((p) => p.id === "one").mark;
   assert.notEqual(marks(), marks(ruled("back", 8, 6, ended("20261223T113000Z", { state: "refused" }))));
   assert.deepEqual(back(proposed("six", "task", ended("20261223T100000Z", { shows: { title: "t" } }))), []);
+});
+
+const deputyWith = (rules, rows, days) => ({ "doc.rules.rules": rules, ...(rows && { "doc.owner.acts": { rows } }), ...(days && { "doc.usage.seat.control.deputy": { days } }) });
+const enough = (act) => ({ act, cards: 20, unchanged: 20, declined: 0, replaced: 0, undone: 0, offer: true });
+
+test("the table of powers is in words, and an act without a row is never done", () => {
+  const powers = { task: { asked: "at_once", alone: "tap" }, pass: { asked: "at_once", alone: "at_once" }, way: { asked: "at_once", alone: "tap" }, rule: { asked: "at_once", alone: "tap" } };
+  const { acts } = model.deputy(deputyWith({ powers, deputy: { limits: { task: 20, pass: 0 } } }));
+  const row = (act) => { const { asked, alone, cards, note } = acts.find((r) => r.act === act); return [asked, alone, cards, note]; };
+  assert.deepEqual(acts.map((r) => r.act), Object.keys(model.POWERS));
+  assert.deepEqual(row("task"), ["at once, up to 20 a day", "on your tap", "not counted yet", ""]);
+  // With a limit of 0 none is done at once.
+  assert.deepEqual(row("pass"), ["on your tap", "on your tap", "not counted yet", ""]);
+  assert.deepEqual(row("way"), ["on your tap, always", "on your tap, always", "not counted yet", ""]);
+  assert.deepEqual(row("rule"), ["at once", "on your tap", "not counted yet", "Some rules always wait for your tap."]);
+  assert.deepEqual(row("land"), ["never", "never", "not counted yet", ""]);
+  assert.equal(model.deputy({}).powers, false);
+});
+
+test("a row has enough where its cards say so and a tap is still needed", () => {
+  const ready = (row, cards = enough("task")) => model.deputy(deputyWith({ powers: { task: row } }, [cards])).acts[0].ready;
+  assert.equal(ready({ asked: "at_once", alone: "tap" }), true);
+  assert.equal(ready({ asked: "at_once", alone: "at_once" }), false);
+  // What waits only when it was asked for is no act of its own.
+  assert.equal(ready({ asked: "tap", alone: "never" }), false);
+  assert.equal(ready({ asked: "tap", alone: "at_once" }), false);
+  const limited = (task) => model.deputy(deputyWith({ powers: { task: { asked: "tap", alone: "tap" } }, deputy: { limits: { task } } }, [enough("task")])).acts[0].ready;
+  assert.deepEqual([limited(0), limited(1)], [false, true]);
+  assert.equal(ready({ asked: "never", alone: "never" }), false);
+  assert.equal(ready({ asked: "tap", alone: "tap" }, { ...enough("task"), offer: false }), false);
+  assert.equal(ready({ asked: "tap", alone: "tap" }, enough("rule")), false);
+  const [task, pass] = model.deputy(deputyWith({ powers: {} }, [{ act: "task", cards: 1, offer: false }])).acts;
+  assert.deepEqual([task.cards, pass.cards], ["1 card", "no card yet"]);
+});
+
+test("the deputy's turns are summed by day, with what is known of their cost", () => {
+  const said = { day: "2026-12-24", for: "said", model: "a", turns: 3, cost: { input_tokens: 410000, output_tokens: 9200, cost: 1.84, currency: "USD" } };
+  const of = (...days) => model.deputy(deputyWith({}, null, days), "en-GB").days;
+  assert.deepEqual(of(
+    { day: "2026-12-23", for: "answer", model: "a", turns: 2, cost: { input_tokens: 98000, output_tokens: 2400 } },
+    said,
+    { day: "2026-12-24", for: "said", model: "b", turns: 1, unknown: 1 },
+    { day: "2026-12-24", for: "wake", turns: 1 },
+  ), [
+    { day: "2026-12-24", said: 4, woken: 1, other: 0, turns: 5, cost: { says: "at least 1.84 USD", tokens: "410,000 tokens in, 9,200 out, 1 turn without a full figure" } },
+    { day: "2026-12-23", said: 0, woken: 0, other: 2, turns: 2, cost: { says: "not stated", tokens: "98,000 tokens in, 2,400 out" } },
+  ]);
+  assert.equal(of(said)[0].cost.says, "1.84 USD");
+  assert.deepEqual(of({ day: "2026-12-24", for: "wake", turns: 1 })[0].cost, { says: "none", tokens: "" });
+  assert.deepEqual(of(), []);
+});
+
+test("the deputy's turns are found by its name as the hub's key has it", () => {
+  const days = [{ day: "2026-12-24", for: "said", turns: 1 }];
+  for (const [name, key] of [[undefined, "deputy"], ["seat_a", "seat_5fa"], ["aide-2", "aide-2"]]) {
+    const all = { "doc.rules.rules": { deputy: { host: "host-a", name } }, [`doc.usage.seat.control.${key}`]: { days } };
+    assert.equal(model.deputy(all).days.length, 1, key);
+  }
+});
+
+test("a change of the table is asked of the deputy only where it can propose one", () => {
+  const asks = (rules) => { const { there, asks } = model.deputy(deputyWith(rules)); return [there, asks]; };
+  const [host, tap] = [{ host: "host-a" }, { rule: { asked: "tap", alone: "never" } }];
+  assert.deepEqual(asks({ deputy: host, powers: tap }), [true, true]);
+  assert.deepEqual(asks({ deputy: host, powers: { rule: { asked: "never", alone: "never" } } }), [true, false]);
+  assert.deepEqual(asks({ deputy: host }), [true, false]);
+  assert.deepEqual(asks({ powers: tap }), [false, false]);
+});
+
+test("the cards of an act are shown without a table of powers", () => {
+  const [task] = model.deputy(deputyWith({}, [enough("task")])).acts;
+  assert.deepEqual([task.asked, task.alone, task.cards, task.ready], ["never", "never", "20 cards: 20 taken unchanged", false]);
+});
+
+test("each row of what wakes the deputy is in words", () => {
+  const rows = [
+    { event: "evt.a.b", stage: "count" },
+    { event: "evt.c.d", when: { kind: ["x", "y"], host: ["h"] }, stage: "beside", per_day: 10 },
+    { event: "evt.a.b", stage: "instead", minutes: 9, per_day: 1 },
+  ];
+  const { wakes, gather } = model.deputy(deputyWith({ wakes: { rows } }));
+  assert.equal(gather, 5);
+  assert.equal(model.deputy(deputyWith({ wakes: { rows, gather_minutes: 0 } })).gather, 0);
+  // Notifier takes a day at most.
+  const long = model.deputy(deputyWith({ wakes: { rows: [{ ...rows[2], minutes: 2880 }], gather_minutes: 2880 } }));
+  assert.equal(long.gather, 1440);
+  assert.match(long.wakes[0].does, /waits up to 1440 min/);
+  assert.deepEqual(wakes.map((w) => w.when), ["", 'kind is "x" or "y", and host is "h"', ""]);
+  assert.match(wakes[0].does, /starts nothing/);
+  assert.match(wakes[1].does, /Can send the deputy a note for a wake, at most 10 notes a day/);
+  assert.match(wakes[2].does, /at most 1 note a day\. Where it sends the note, .*waits up to 9 min.*P1 never waits/);
+});
+
+const countsOf = (days) => model.counts({ "doc.notifier.wakes": { days } });
+const wake = (event, stage, [wakes, events, notes], when) => ({ event, ...(when && { when }), stage, wakes, events, notes });
+const figures = ({ wakes, events, notes }) => [wakes, events, notes];
+
+test("what each row counted is by day, the newest first, and a row at another stage is another row", () => {
+  const days = countsOf({
+    20261223: [wake("evt.a.b", "count", [2, 3, 0])],
+    20261224: [
+      wake("evt.c.d", "instead", [4, 6, 3], { priority: ["p2", "p3"], type: ["question"] }),
+      wake("evt.a.b", "beside", [1, 4, 1]),
+      wake("evt.a.b", "count", [2, 2, 0]),
+    ],
+  });
+  assert.deepEqual(days.map((d) => d.day), ["2026-12-24", "2026-12-23"]);
+  assert.deepEqual(days[0].rows.map((r) => [r.event, r.stage, r.when, ...figures(r)]), [
+    ["evt.a.b", "count", "", "2", "2", "0"],
+    ["evt.a.b", "beside", "", "1", "4", "1"],
+    ["evt.c.d", "instead", 'priority is "p2" or "p3", and type is "question"', "4", "6", "3"],
+  ]);
+  assert.deepEqual(figures(days[1].rows[0]), ["2", "3", "0"]);
+  const keys = days.flatMap((d) => d.rows.map((r) => r.key));
+  assert.equal(new Set(keys).size, keys.length);
+});
+
+test("rows counted together are a sum, and a single row beside it has at least its own count", () => {
+  const [today, before] = countsOf({
+    20261223: [wake("evt.a.b", "beside", [1, 1, 1], { kind: ["x"] })],
+    20261224: [
+      wake("evt.a.b", "beside", [40, 52, 10], { "(rows)": ["others"] }),
+      wake("evt.a.b", "beside", [1, 2, 1], { kind: ["x"] }),
+      wake("evt.a.b", "count", [3, 3, 0]),
+    ],
+  });
+  const [count, own, sum] = today.rows;
+  assert.deepEqual([own.sum, own.when, ...figures(own)], [false, 'kind is "x"', "at least 1", "at least 2", "at least 1"]);
+  assert.deepEqual([sum.sum, sum.when, ...figures(sum)], [true, "", "40", "52", "10"]);
+  assert.match(sum.note, /counted together.*sum/);
+  // Another stage, and another day.
+  assert.deepEqual(figures(count), ["3", "3", "0"]);
+  assert.deepEqual(figures(before.rows[0]), ["1", "1", "1"]);
+});
+
+test("rows whose values read alike are told apart", () => {
+  const [{ rows }] = countsOf({ 20261224: [
+    wake("evt.a.b", "count", [1, 1, 0], { title: ["Build or release"] }),
+    wake("evt.a.b", "count", [2, 2, 0], { title: ["Build", "release"] }),
+  ] });
+  assert.deepEqual(rows.map((r) => [r.when, r.wakes]).sort(), [['title is "Build or release"', "1"], ['title is "Build" or "release"', "2"]].sort());
+  assert.notEqual(rows[0].key, rows[1].key);
+});
+
+test("the stage instead promises neither a note nor a wait", () => {
+  const [{ rows: [row] }] = countsOf({ 20261224: [wake("evt.a.b", "instead", [3, 3, 0])] });
+  assert.equal(row.means, "can send a note, and your event can wait for the answer");
+});
+
+test("a row kept by its digest is named so", () => {
+  const [{ rows: [row] }] = countsOf({ 20261224: [wake("evt.a.b", "count", [1, 1, 0], { "(row)": [`sha256:${"3f9a1c07".repeat(8)}`] })] });
+  assert.equal(row.when, "");
+  assert.match(row.note, /too long to keep whole: sha256:3f9a1c073f9a…$/);
+});
+
+test("without a count there is no day", () => {
+  assert.deepEqual([model.counts({}), countsOf({}), countsOf({ 20261224: [] })], [[], [], []]);
 });

@@ -4,6 +4,7 @@
 # "Identities"), so the hub proves which host's builder published a build's result.
 unit = "builder"
 identity = "builder"
+# <host> has at most 24 characters, as `host` in summary.v1 (hgl-ai#4665).
 per_host = true
 
 # The exception: the `build` note to the seat that asked.

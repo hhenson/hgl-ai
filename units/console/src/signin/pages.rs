@@ -12,9 +12,7 @@ use webauthn_rs::prelude::{
     PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse,
 };
 
-use super::auth::{
-    AuthError, FLOW_COOKIE, LOGIN_COOKIE, OWN_COOKIES, Provider, SESSION_COOKIE, Session,
-};
+use super::auth::{AuthError, FLOW_COOKIE, LOGIN_COOKIE, OWN_COOKIES, Provider, Session};
 use super::settings::Identity;
 use super::store::Known;
 use crate::web::App;
@@ -118,15 +116,23 @@ pub fn poster(app: &App, h: &HeaderMap) -> Result<Session, Refused> {
     Ok(s)
 }
 
-/// `GET /api/session`: who is signed in, by the handle and never the email. Without a
-/// session, whether there is a sign-in at all.
+/// `GET /api/session`: who is signed in, by the handle and never the email. `id` tells two
+/// users apart, since a handle can go to another one, and some have none (hgl-ai#4654). Without
+/// a session, whether there is a sign-in at all.
 pub async fn session_info(State(app): AppState, h: HeaderMap) -> Response {
     match session(&app, &h) {
-        Some(s) => Json(json!({
-            "user": app.auth.handle_only(&s.user),
-            "may_enrol": app.auth.may_enrol(&s),
-        }))
-        .into_response(),
+        Some(s) => match app.auth.id_of(&s.user) {
+            Some(id) => Json(json!({
+                "id": id,
+                "user": app.auth.handle_only(&s.user),
+                "may_enrol": app.auth.may_enrol(&s),
+            }))
+            .into_response(),
+            None => json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the console cannot read who you are; try again",
+            ),
+        },
         None => {
             let ready = app.auth.ready().is_ok();
             let answer = json!({ "error": "not signed in", "sign_in": ready });
@@ -505,18 +511,17 @@ pub async fn remove(State(app): AppState, h: HeaderMap, Json(r): Json<Removal>) 
     }
 }
 
+/// End the session of the request. Its cookie stays, and opens nothing: an answer that takes it
+/// away can reach the browser after a new sign-in, and would take that one's (hgl-ai#5000).
 pub async fn signout(State(app): AppState, h: HeaderMap) -> Response {
     let s = match poster(&app, &h) {
         Ok(s) => s,
         Err(r) => return r.into_response(),
     };
-    if let Err(e) = app.auth.sign_out(&s) {
-        return json_auth_error(e);
+    match app.auth.sign_out(&s) {
+        Ok(()) => Redirect::to("/").into_response(),
+        Err(e) => json_auth_error(e),
     }
-    with_cookies(
-        Redirect::to("/").into_response(),
-        [Ok(app.auth.clear_cookie(SESSION_COOKIE))],
-    )
 }
 
 #[cfg(test)]

@@ -33,6 +33,9 @@ pub(crate) fn number(s: &str) -> Result<u64> {
 pub(crate) fn build_id(s: &str) -> bool {
     pattern(s, "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 }
+pub(crate) fn turn_id(s: &str) -> bool {
+    pattern(s, "^[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9_-]{1,143}$")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -58,6 +61,13 @@ pub(crate) enum Actor {
         name: String,
     },
 }
+/// The way past a claim that no service will end (`release.rs`).
+fn release(key: &str, at: &str) -> String {
+    format!(
+        "`hgl-ai tree override release {key} --at {at} --reason TEXT` on the host ends the claim"
+    )
+}
+
 impl User {
     pub fn read(v: &Value) -> Result<Self> {
         let user: Self = parse(v)?;
@@ -88,7 +98,7 @@ impl User {
                                 .all(|k| v["seat"].get(k).is_none())
                     }
                 };
-                right_seat && pattern(turn, "^[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9_-]{1,143}$")
+                right_seat && turn_id(turn)
             }
         };
         let known = json!(user);
@@ -107,8 +117,45 @@ impl User {
     pub fn review(&self) -> bool {
         matches!(self, Self::Turn{seat:Actor::Worker{role,..},..} if role=="review"||role.starts_with("review-"))
     }
+    /// What `tree override release --at` names it by.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Turn { turn, .. } => turn,
+            Self::Build { build } => build,
+            Self::Run { run } => run,
+        }
+    }
+    pub fn named(&self) -> String {
+        let kind = match self {
+            Self::Turn { .. } => "turn",
+            Self::Build { .. } => "build",
+            Self::Run { .. } => "run",
+        };
+        format!("{kind} {}", self.id())
+    }
     pub fn busy(&self, key: &str) -> TreeError {
-        TreeError::Refused("in-use", format!("{} has {key}", json!(self)))
+        let release = release(key, self.id());
+        let end = match self {
+            Self::Turn { .. } => {
+                format!(
+                    "the end of the turn frees it, or the start of the bridge on its host. If the \
+                     turn has ended and the claim stays, {release}"
+                )
+            }
+            Self::Build { build } => {
+                format!(
+                    "`hgl-ai build override end {build} --reason TEXT` ends it. If the build has \
+                     ended and the claim stays, {release}"
+                )
+            }
+            Self::Run { run } => {
+                format!(
+                    "`hgl-ai test override end {run} --reason TEXT` ends it. If the run has ended \
+                     and the claim stays, {release}"
+                )
+            }
+        };
+        TreeError::Refused("in-use", format!("{} has {key}: {end}", json!(self)))
     }
 }
 
@@ -125,7 +172,8 @@ pub(crate) fn user_at(dir: &Path) -> Result<Option<User>> {
         return Ok(None);
     }
     let file = dir.join("user.json");
-    match read_regular(&file) {
+    // Whole: the start of a longer file is no claim.
+    match read_record(&file) {
         Ok(s) => Ok(Some(User::read(
             &serde_json::from_str(&s).map_err(|_| invalid("invalid user record"))?,
         )?)),
@@ -140,6 +188,14 @@ pub(crate) fn publish(path: &Path, v: &impl Serialize) -> Result<()> {
         path: path.into(),
         source,
     })?;
+    let bytes = tmp
+        .as_file()
+        .metadata()
+        .map_err(|e| TreeError::io(path, e))?;
+    if bytes.len() > RECORD_BYTES {
+        // Nothing could read it back.
+        return Err(invalid("a record of the place is too large"));
+    }
     tmp.persist(path)
         .map_err(|e| TreeError::io(path, e.error))?;
     Ok(())
@@ -152,6 +208,8 @@ pub(crate) struct Place {
     pub repo: String,
     pub task: Option<TaskKey>,
     pub suffix: Option<&'static str>,
+    /// Where the host keeps what is saved of any place.
+    pub salvage: PathBuf,
 }
 impl Place {
     pub fn parse(t: &Trees, key: &str) -> Result<Self> {
@@ -197,18 +255,26 @@ impl Place {
             repo: repo.to_string(),
             task,
             suffix,
+            salvage: t.layout.salvage_dir(),
         })
     }
     pub fn primary(&self, t: &Trees) -> Result<Self> {
         Self::parse(t, self.key.rsplit_once('=').unwrap().0)
     }
-    pub fn trees(&self, t: &Trees) -> Result<Vec<Self>> {
+    /// The trees that the place can hold, whatever stands there.
+    pub fn every(&self, t: &Trees) -> Result<Vec<Self>> {
         let mut found = Vec::new();
         for tail in ["", "=test", "=debug", "=gate"] {
             if self.task.is_none() && !tail.is_empty() {
                 break;
             }
-            let tree = Self::parse(t, &format!("{}{tail}", self.key))?;
+            found.push(Self::parse(t, &format!("{}{tail}", self.key))?);
+        }
+        Ok(found)
+    }
+    pub fn trees(&self, t: &Trees) -> Result<Vec<Self>> {
+        let mut found = Vec::new();
+        for tree in self.every(t)? {
             if real_dir(&tree.dir)? {
                 found.push(tree)
             }
@@ -233,16 +299,18 @@ impl Place {
     /// A missing task record can also leave a previous free's proof behind.
     /// Any nonempty src still needs Git inspection.
     pub fn partial_has_source(&self) -> Result<bool> {
-        clean::only_bridge_entries(
-            &self.dir,
-            &[
-                ("tmp", true),
-                ("build", true),
-                ("src", true),
-                (PUSHED_HEAD, false),
-            ],
-        )
-        .map_err(|why| TreeError::Invalid(format!("{}: partial tree holds {why}", self.key)))?;
+        let mut own = vec![
+            ("tmp", true),
+            ("build", true),
+            ("src", true),
+            (PUSHED_HEAD, false),
+        ];
+        if self.task.is_none() {
+            // Its directory is the place, which has the records of releases.
+            own.push((crate::release::RELEASED, true));
+        }
+        clean::only_bridge_entries(&self.dir, &own)
+            .map_err(|why| TreeError::Invalid(format!("{}: partial tree holds {why}", self.key)))?;
         let src = self.dir.join("src");
         Ok(real_dir(&src)?
             && std::fs::read_dir(&src)
@@ -287,8 +355,29 @@ impl Place {
         clean::write_fresh(&self.dir, PUSHED_HEAD, &head)
     }
 
+    /// The tree's user. One whose record cannot be read may still work there, so nothing
+    /// takes the tree, the operator's removal included.
+    pub fn owner(&self) -> Result<Option<User>> {
+        // Nobody works in a file. A link can lead to where somebody does.
+        if matches!(self.dir.symlink_metadata(), Ok(m) if m.is_file()) {
+            return Ok(None);
+        }
+        user_at(&self.dir).map_err(|e| {
+            let key = &self.key;
+            let why = format!(
+                "who uses {key} cannot be read ({e}). If neither its bridge, its builder nor its \
+                 tester runs anything in the tree, {}",
+                release(key, "unreadable")
+            );
+            TreeError::Refused("user-unknown", why)
+        })
+    }
+
+    /// Whether the `expected` user has the tree. An error if another one has. Requires the
+    /// place lock: what a release that stopped left is settled first.
     pub fn check_user(&self, expected: Option<&User>) -> Result<bool> {
-        if let Some(owner) = user_at(&self.dir)? {
+        self.settle_releases()?;
+        if let Some(owner) = self.owner()? {
             if Some(&owner) != expected {
                 return Err(owner.busy(&self.key));
             }
@@ -312,6 +401,18 @@ impl Place {
     pub fn mark(&self) -> PathBuf {
         self.root.with_file_name(format!(
             ".removed-{}",
+            self.root.file_name().unwrap().to_string_lossy()
+        ))
+    }
+    /// The record that keeps the receipt of the last removal for one that asks again. A
+    /// task's mark has it. Main can be made again at once, so its record stands apart from the
+    /// journal and refuses nothing.
+    pub fn receipt_path(&self) -> PathBuf {
+        if self.task.is_some() {
+            return self.mark();
+        }
+        self.root.with_file_name(format!(
+            ".gone-{}",
             self.root.file_name().unwrap().to_string_lossy()
         ))
     }
@@ -364,12 +465,13 @@ impl Trees {
                 let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else {
                     continue;
                 };
-                let place =
-                    Place::parse(self, &format!("{}={}", self.host, name.replace('#', "=")))?;
-                if place.root != entry.path() || place.suffix.is_some() {
-                    return Err(invalid("unexpected place name"));
+                // What tree did not make is no place. It hides no other one.
+                match Place::parse(self, &format!("{}={}", self.host, name.replace('#', "="))) {
+                    Ok(place) if place.root == entry.path() && place.suffix.is_none() => {
+                        places.push(place)
+                    }
+                    _ => tracing::warn!(path = %entry.path().display(), "no place of a task"),
                 }
-                places.push(place);
             }
         }
         Ok(places)

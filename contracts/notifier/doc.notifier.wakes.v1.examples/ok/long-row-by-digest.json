@@ -1,0 +1,18 @@
+{
+  "days": {
+    "20261224": [
+      {
+        "event": "evt.roles.question",
+        "when": {
+          "(row)": [
+            "sha256:3f9a1c073f9a1c073f9a1c073f9a1c073f9a1c073f9a1c073f9a1c073f9a1c07"
+          ]
+        },
+        "stage": "count",
+        "wakes": 1,
+        "events": 1,
+        "notes": 0
+      }
+    ]
+  }
+}

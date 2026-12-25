@@ -35,8 +35,9 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::{
+    acts::Since,
     ask::{self, Asked, Heard},
-    event::{Body, Event, Refused, Sender, passed_text, refuse},
+    event::{Body, CUT_OFF, Event, Refused, Sender, passed_text, refuse},
     index::{Index, Noted},
     model::{
         Act, Change, ChangeKind, Decision, DecisionRef, Fate, Leave, Limits, OPERATOR, OWNER,
@@ -49,31 +50,39 @@ use crate::{
         self, Carried, DECIDED, DEPUTY, ENVELOPE_ROOM, Error, NOTE, RULES, Result, THREAD, create,
         decode, encode, read, thread_doc, written,
     },
+    way::close,
 };
 
 /// `<thread>.<proposal>` ([`Proposed`]).
-const PROPOSED: &str = "doc.owner.proposed.";
+pub(crate) const PROPOSED: &str = "doc.owner.proposed.";
 /// `<thread>.<proposal>`: an act on its way ([`Doing`]).
 const DOING: &str = "doc.owner.doing.";
+/// `<thread>.<proposal>`: an act that the operator's close ended ([`Gone`]).
+const GONE: &str = "doc.owner.gone.";
 /// `<act>`: what was done at once today ([`Count`]).
 const COUNT: &str = "doc.owner.count.";
+/// `<thread>.<proposal>`, written once, as the proposal gets its end: its revision is the place
+/// of that end among all others, which their times in whole seconds do not give.
+const ENDED: &str = "doc.owner.ended.";
 const TASK: &str = "doc.state.task.";
 const WRITE: &str = "req.forge.write";
 const WRITE_V: u32 = 2;
 const SET: &str = "req.rules.set";
 const SET_V: u32 = 1;
+/// Ends the id of a request that only asks whether a change needs a tap ([`without_a_tap`]).
+const UNTAPPED: &str = "-untapped";
 
 /// A proposal as it came, and what the rules made of it then.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Proposed {
+pub(crate) struct Proposed {
     /// The event that brought it.
-    event: String,
+    pub event: String,
     /// Whole, in the state that it got first. What a rule's card shows as `now` is the value
     /// that it showed last.
-    proposal: Proposal,
+    pub proposal: Proposal,
     /// The older proposal that it replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    replaces: Option<String>,
+    pub replaces: Option<String>,
     /// The deputy's name then.
     deputy: String,
     /// Its note carried the owner's words.
@@ -85,7 +94,7 @@ struct Proposed {
     page: Option<String>,
     /// The request of the owner's tap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tap: Option<String>,
+    pub tap: Option<String>,
     /// The requests of taps after which the card was shown again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spent: Vec<String>,
@@ -94,13 +103,19 @@ struct Proposed {
     tries: u32,
     /// The owner's request that ended the wait for its event ([`waits`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    dropped: Option<String>,
+    pub dropped: Option<String>,
     /// The owner pressed a plain button, and the deputy proposed nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    button: bool,
+    pub button: bool,
+    /// What its cards are counted by ([`crate::acts`]).
+    #[serde(default, skip_serializing_if = "is_nothing")]
+    pub since: Since,
     /// As the record had it last, once the record has dropped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last: Option<Proposal>,
+    pub last: Option<Proposal>,
+    /// The operator's close that wrote `last` ([`lost`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_by: Option<String>,
 }
 
 /// An act that is let through, as it goes out.
@@ -116,6 +131,10 @@ struct Doing {
     #[serde(default, skip_serializing_if = "is_none_yet")]
     tries: u32,
     out: Out,
+}
+
+fn is_nothing(since: &Since) -> bool {
+    *since == Since::default()
 }
 
 fn is_none_yet(tries: &u32) -> bool {
@@ -135,8 +154,28 @@ impl Doing {
 }
 
 /// The id of the act that a proposal is.
-fn act_id(thread: &str, proposal: &str) -> String {
+pub(crate) fn act_id(thread: &str, proposal: &str) -> String {
     derived("act", &format!("{thread}.{proposal}"))
+}
+
+/// The id of the act by which the deputy made the decision `d` of `thread`; `None` where it proposed
+/// none such, or one that rests on another message.
+pub(crate) async fn act_of(hub: &dyn Hub, thread: &str, d: &Decision) -> Result<Option<String>> {
+    let of = format!("{PROPOSED}{thread}.");
+    for name in hub.doc_keys(&of).await? {
+        let act = act_id(thread, name.strip_prefix(&of).unwrap_or_default());
+        if decision_id(&act) != d.id {
+            continue;
+        }
+        let s = match read::<Proposed>(hub, &name).await {
+            Err(Error::Hub(HubError::Invalid(_))) => None,
+            s => s?,
+        };
+        let same =
+            |s: &Proposed| s.proposal.act == Act::Decision && s.proposal.message == d.message;
+        return Ok(s.is_some_and(|s| same(&s)).then_some(act));
+    }
+    Ok(None)
 }
 
 /// Whether `request` is one that this unit sent for a proposal of `thread`.
@@ -178,6 +217,15 @@ struct Passed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     about: Option<About>,
     body: Value,
+}
+
+/// The end of an act whose proposal is gone or cannot be read. It stands for that one, so that
+/// what asked for the act does not ask for it anew.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Gone {
+    at: String,
+    /// The operator's close that ended it.
+    closed_by: String,
 }
 
 /// The proposals of one act that were done at once on `day`, in UTC.
@@ -225,6 +273,10 @@ fn proposed_name(thread: &str, id: &str) -> String {
     format!("{PROPOSED}{thread}.{id}")
 }
 
+pub(crate) fn ended_name(thread: &str, id: &str) -> String {
+    format!("{ENDED}{thread}.{id}")
+}
+
 fn doing_name(thread: &str, id: &str) -> String {
     format!("{DOING}{thread}.{id}")
 }
@@ -236,14 +288,14 @@ async fn rules(hub: &dyn Hub) -> Result<(Value, u64)> {
 }
 
 /// The section of the rules that `key` is in.
-fn section(key: &str) -> &str {
+pub(crate) fn section(key: &str) -> &str {
     key.split_once('.').map_or(key, |(section, _)| section)
 }
 
 /// The value of `key` in the rules, null where it has none. A key is read as unit rules
 /// writes it (`write` in `units/rules/src/edit.rs`): in a section that is a map all that
 /// follows is one name.
-fn value_of(rules: &Value, key: &str) -> Value {
+pub(crate) fn value_of(rules: &Value, key: &str) -> Value {
     let Some((section, sub)) = key.split_once('.') else {
         return rules[key].clone();
     };
@@ -379,6 +431,10 @@ async fn step(
         {
             older.state = ProposalState::Replaced;
             older.ended_at = Some(p.at.clone());
+            create(hub, &ended_name(thread, &older.id), &json!({})).await?;
+        }
+        if matches!(step, Step::End(_)) {
+            create(hub, &ended_name(thread, id), &json!({})).await?;
         }
         match at {
             Some(at) => t.proposals[at] = p.clone(),
@@ -398,7 +454,11 @@ pub(crate) async fn keep(hub: &dyn Hub, thread: &str, p: &Proposal) -> Result<()
     let name = proposed_name(thread, &p.id);
     while let Some(doc) = hub.doc_get(&name).await? {
         let revision = doc.revision;
-        let mut s: Proposed = decode(doc)?;
+        // One that cannot be read is never begun again, and keeps nobody from the thread.
+        let Ok(mut s) = decode::<Proposed>(doc) else {
+            tracing::warn!(act = name, "the end of a dropped card is not kept");
+            break;
+        };
         if s.last.as_ref() == Some(p) {
             break;
         }
@@ -408,6 +468,35 @@ pub(crate) async fn keep(hub: &dyn Hub, thread: &str, p: &Proposal) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Write something down on the proposal's own document, where it does not say so yet.
+pub(crate) async fn mark(
+    hub: &dyn Hub,
+    thread: &str,
+    id: &str,
+    set: impl Fn(&mut Proposed),
+) -> Result<()> {
+    let name = proposed_name(thread, id);
+    while let Some(doc) = hub.doc_get(&name).await? {
+        let revision = doc.revision;
+        let there: Proposed = decode(doc)?;
+        let mut s = there.clone();
+        set(&mut s);
+        if s == there || written(hub.doc_update(&name, encode(&s), revision).await)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// [`mark`] something that only the count of the cards needs ([`crate::acts`]). It waits for the write
+/// as `mark` does, but an error is only logged, so no act fails by it: what could not be written is
+/// missing there, and then the act is not offered.
+async fn mark_for_the_count(hub: &dyn Hub, thread: &str, id: &str, set: impl Fn(&mut Proposed)) {
+    if let Err(e) = mark(hub, thread, id, set).await {
+        tracing::warn!(thread, proposal = id, %e, "something of a card is not kept for its count");
+    }
 }
 
 /// Give `t` every proposal, each with its texts whole.
@@ -468,6 +557,8 @@ pub async fn proposed(
     let id = msg.body["id"].as_str().unwrap_or_default();
     let name = proposed_name(&thread, id);
     // One that comes again goes on as it was recorded, whatever the rules say by now.
+    // First, as it can also be there and not be readable.
+    not_gone(hub, &thread, id).await?;
     let there = read::<Proposed>(hub, &name).await?;
     let s = match there {
         Some(s) => s,
@@ -477,8 +568,9 @@ pub async fn proposed(
             let Some((t, _)) = thread_doc(hub, &thread).await? else {
                 return Err(refuse(format!("no thread {thread}")).into());
             };
-            if t.is_v2s() {
-                return Err(refuse(format!("{thread} is v2's until v2 is retired")).into());
+            let how = store::opened(hub, &thread).await?;
+            if store::is_v2s(hub, &t, how.as_ref()).await? {
+                return Err(store::v2s(&thread).into());
             }
             let came = Came {
                 by: &msg.env.id,
@@ -567,7 +659,9 @@ async fn weigh(
         tries: 0,
         dropped: None,
         button: came.button,
+        since: Since::default(),
         last: None,
+        closed_by: None,
     };
     // The one that it replaces makes room for it.
     let gives_way =
@@ -579,7 +673,10 @@ async fn weigh(
         s.proposal.ended_at = Some(at);
         return Ok(s);
     } else if open >= limits.proposals {
-        Err(refuse(format!("{open} proposals of this thread are open")).into())
+        Err(refuse(format!(
+            "{open} proposals of this thread are open: decline one, or go on in a new conversation"
+        ))
+        .into())
     } else {
         match row(rules, &s) {
             Err(why) => Err(why.into()),
@@ -604,11 +701,15 @@ async fn weigh(
 fn row<'a>(rules: &'a Value, s: &Proposed) -> std::result::Result<&'a str, Refused> {
     let act = s.proposal.act.as_str();
     let column = if s.asked { "asked" } else { "alone" };
-    match rules["powers"][act][column].as_str() {
-        Some(leave @ ("at_once" | "tap")) => Ok(leave),
-        Some(_) => Err(refuse(format!("the table of powers never lets {act}"))),
-        None => Err(refuse(format!("the table of powers has no row {act}"))),
-    }
+    let why = match rules["powers"][act][column].as_str() {
+        Some(leave @ ("at_once" | "tap")) => return Ok(leave),
+        Some(_) => "never lets",
+        None => "has no row",
+    };
+    Err(refuse(format!(
+        "the table of powers {why} {act}: the owner or the operator changes that with `hgl-ai \
+         rules set powers.{act} JSON --reason TEXT`"
+    )))
 }
 
 /// What the card shows, which the unit reads itself.
@@ -922,6 +1023,7 @@ async fn show_again(
         tap: None,
         dropped: None,
         last: None,
+        closed_by: None,
         ..s.clone()
     };
     // One that a button or the table let through is not in the record yet. There it says that it
@@ -964,9 +1066,9 @@ async fn begin(
                 return Err(HubError::Invalid(format!("there is no thread {thread}")).into());
             };
             // Without the document one that is not waiting has ended.
-            let now = t.proposal(id).or(s.last.as_ref()).map(|p| p.state);
-            if let Some(now) = now.filter(|now| *now != ProposalState::Waiting) {
-                return Ok(not_asked(thread, id, now));
+            let now = t.proposal(id).or(s.last.as_ref());
+            if let Some(now) = now.filter(|now| now.state != ProposalState::Waiting) {
+                return Ok(not_asked(thread, now));
             }
             let (rules, revision) = rules(hub).await?;
             let ready = match row(&rules, s) {
@@ -1027,6 +1129,12 @@ async fn begin(
             }
         }
     };
+    if let Out::Ask(a) = &doing.out
+        && !a.before.is_empty()
+    {
+        // Before the request goes out, so that each of its events finds them.
+        mark_for_the_count(hub, thread, id, |s| s.since.goes_to(&a.before)).await;
+    }
     let made = match &doing.out {
         Out::Decision { decision, .. } => Some(decision),
         _ => None,
@@ -1035,23 +1143,47 @@ async fn begin(
     if now.state != ProposalState::Doing {
         // It has its end, so nothing goes out any more.
         forget(hub, &name).await?;
-        return Ok(not_asked(thread, id, now.state));
+        return Ok(not_asked(thread, &now));
     }
     tell(hub, thread, id, &doing, limits).await?;
     Ok(None)
 }
 
-/// Why nothing was asked, where the recorded `state` says that. The first answer to a tap can be
-/// lost with a stop, so the record gives it again.
-fn not_asked(thread: &str, id: &str, state: ProposalState) -> Option<String> {
-    match state {
+/// Why nothing was asked, where the record `p` says that, or that nobody knows whether it was
+/// done. The first answer to a tap can be lost with a stop, so the record gives it again.
+fn not_asked(thread: &str, p: &Proposal) -> Option<String> {
+    let id = &p.id;
+    match p.state {
         ProposalState::Replaced => Some(format!(
             "nothing was asked: proposal {id} is replaced, see the newer card in {thread}"
         )),
+        // The operator closed the thread while it was on its way.
+        ProposalState::Closed if p.reason.is_some() => {
+            Some(unsure(id, p.reason.as_deref().unwrap_or_default()))
+        }
         ProposalState::Closed => Some(format!(
             "nothing was asked: proposal {id} is closed with {thread}"
         )),
         _ => None,
+    }
+}
+
+/// The answer where nobody knows whether the proposal `id` was done.
+fn unsure(id: &str, reason: &str) -> String {
+    format!("proposal {id} is {reason}. Look whether it was done before you ask for it again")
+}
+
+async fn is_gone(hub: &dyn Hub, thread: &str, id: &str) -> Result<bool> {
+    let there = hub.doc_get(&format!("{GONE}{thread}.{id}")).await?;
+    Ok(there.is_some())
+}
+
+/// Refused where the operator ended the act of the proposal `id`, which is gone or cannot be read
+/// ([`Gone`]).
+async fn not_gone(hub: &dyn Hub, thread: &str, id: &str) -> Result<()> {
+    match is_gone(hub, thread, id).await? {
+        true => Err(refuse(unsure(id, CUT_OFF)).into()),
+        false => Ok(()),
     }
 }
 
@@ -1124,7 +1256,7 @@ async fn end(
 }
 
 /// Delete the document of an act that has its end.
-async fn forget(hub: &dyn Hub, name: &str) -> Result<()> {
+pub(crate) async fn forget(hub: &dyn Hub, name: &str) -> Result<()> {
     if let Some(doc) = hub.doc_get(name).await? {
         match hub.doc_delete(name, doc.revision).await {
             Ok(()) | Err(HubError::Conflict { .. }) => {}
@@ -1132,6 +1264,150 @@ async fn forget(hub: &dyn Hub, name: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Delete the documents of the acts of `t`, which the operator closed: each has its end. None is
+/// read, so one that cannot be read goes too. What a stop leaves here [`send`] clears up.
+pub(crate) async fn clear(hub: &dyn Hub, t: &Thread) -> Result<()> {
+    let prefix = format!("{DOING}{}.", t.id);
+    for name in hub.doc_keys(&prefix).await? {
+        let id = name.strip_prefix(&prefix).unwrap_or_default();
+        match t.proposal(id) {
+            // A later one, where the same close runs twice.
+            Some(p) if !p.state.ended() => continue,
+            Some(_) => {}
+            // One that is not recorded yet. Without its proposal nothing can go on with it.
+            None if known(hub, &t.id, id)
+                .await?
+                .is_some_and(|s| s.last.is_none()) =>
+            {
+                continue;
+            }
+            None => {}
+        }
+        forget(hub, &name).await?;
+    }
+    Ok(())
+}
+
+/// The proposal `id` as it came; `None` where it is gone or cannot be read.
+async fn known(hub: &dyn Hub, thread: &str, id: &str) -> Result<Option<Proposed>> {
+    match read(hub, &proposed_name(thread, id)).await {
+        Err(Error::Hub(HubError::Invalid(_))) => Ok(None),
+        read => read,
+    }
+}
+
+/// Whether the proposal `id`, for which the record of `thread` has no card, has its end.
+async fn dropped(hub: &dyn Hub, thread: &str, id: &str) -> Result<bool> {
+    if is_gone(hub, thread, id).await? {
+        return Ok(true);
+    }
+    let s = known(hub, thread, id).await?;
+    Ok(s.and_then(|s| s.last).is_some_and(|p| p.state.ended()))
+}
+
+/// The ids under `prefix` of the thread.
+async fn ids(hub: &dyn Hub, prefix: &str, thread: &str) -> Result<Vec<String>> {
+    let of = format!("{prefix}{thread}.");
+    let names = hub.doc_keys(&of).await?;
+    let ids = names.iter().filter_map(|name| name.strip_prefix(&of));
+    Ok(ids.map(str::to_owned).collect())
+}
+
+/// The ids under `prefix` of `t` that its record has no card for.
+async fn cardless(hub: &dyn Hub, prefix: &str, t: &Thread) -> Result<Vec<String>> {
+    let mut ids = ids(hub, prefix, &t.id).await?;
+    ids.retain(|id| t.proposal(id).is_none());
+    Ok(ids)
+}
+
+/// Whether the operator's close `request` has a proposal or an act of `t` to end that the record
+/// does not show: one without an end, or one that this close ended before it was stopped.
+pub(crate) async fn has_lost(hub: &dyn Hub, t: &Thread, request: &str) -> Result<bool> {
+    for id in cardless(hub, PROPOSED, t).await? {
+        let s = known(hub, &t.id, &id).await?;
+        if s.is_some_and(|s| s.last.is_none() || s.closed_by.as_deref() == Some(request)) {
+            return Ok(true);
+        }
+    }
+    for id in cardless(hub, DOING, t).await? {
+        if known(hub, &t.id, &id).await?.is_none() {
+            return Ok(true);
+        }
+    }
+    // Its act can be cleared up since.
+    for id in cardless(hub, GONE, t).await? {
+        let gone = read::<Gone>(hub, &format!("{GONE}{}.{id}", t.id)).await?;
+        if gone.is_some_and(|gone| gone.closed_by == request) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// End each proposal that `t`, as the operator's close `request` leaves it, has no card for: it
+/// was lost, or is not recorded yet. And keep the end of each act whose proposal is gone, also
+/// where the record has its card, which it can drop later. This comes before the record is
+/// written, so once that is there nothing brings such a proposal back or sends its act. Whether
+/// there is an end beside the record.
+pub(crate) async fn end_lost(hub: &dyn Hub, t: &Thread, request: &str) -> Result<bool> {
+    let mut any = false;
+    for id in cardless(hub, PROPOSED, t).await? {
+        any |= lost(hub, t, &id, request).await?;
+    }
+    let cut_off = |p: &Proposal| p.state == ProposalState::Closed && p.reason.is_some();
+    let mut acts: BTreeSet<_> = ids(hub, DOING, &t.id).await?.into_iter().collect();
+    acts.retain(|id| t.proposal(id).is_none_or(cut_off));
+    let cards = t.proposals.iter().filter(|p| cut_off(p));
+    acts.extend(cards.map(|p| p.id.clone()));
+    for id in acts {
+        if known(hub, &t.id, &id).await?.is_none() {
+            let gone = Gone {
+                at: t.updated_at.clone(),
+                closed_by: request.to_owned(),
+            };
+            create(hub, &format!("{GONE}{}.{id}", t.id), &gone).await?;
+        }
+    }
+    Ok(any)
+}
+
+/// Write the end of the proposal `id` where a dropped one has it. `false`: it cannot be read, so
+/// nothing can go on with it.
+async fn lost(hub: &dyn Hub, t: &Thread, id: &str, request: &str) -> Result<bool> {
+    let name = proposed_name(&t.id, id);
+    loop {
+        let doc = match hub.doc_get(&name).await {
+            Ok(Some(doc)) => doc,
+            Ok(None) | Err(HubError::Invalid(_)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let revision = doc.revision;
+        let Ok(mut s) = decode::<Proposed>(doc) else {
+            return Ok(false);
+        };
+        if s.last.is_some() {
+            return Ok(true);
+        }
+        // Without its long parts, which would stand in the document twice: [`whole`] gives them
+        // back.
+        let mut ended = Proposal {
+            request: None,
+            shows: None,
+            ..s.proposal.clone()
+        };
+        if !ended.state.ended() {
+            ended.state = ProposalState::Closed;
+            ended.ended_at = Some(t.updated_at.clone());
+            ended.reason = Some(CUT_OFF.to_owned());
+        }
+        s.last = Some(ended);
+        s.closed_by = Some(request.to_owned());
+        if written(hub.doc_update(&name, encode(&s), revision).await)? {
+            return Ok(true);
+        }
+    }
 }
 
 /// [`forget`], where the act is of a round before the try `tries`: the owner can have tapped
@@ -1236,6 +1512,10 @@ async fn again(
         }
         s.spent.extend(s.tap.take());
         s.at_once = false;
+        if !schema::same(&now, &card(&s)) {
+            // It is another change by now, and that can need a tap or not.
+            s.since.free = None;
+        }
         s.tries = s.tries.max(tried.map_or(0, |tried| tried + 1));
         if let Some(shows) = &mut s.proposal.shows {
             shows["now"] = now.clone();
@@ -1280,7 +1560,7 @@ async fn stale(
     let let_through = doing.by == Leave::Tap || leave == "at_once";
     if !let_through || !schema::same(&now, &card(s)) {
         again(hub, thread, id, now, Some(doing.tries), limits).await?;
-        return Ok(Sent::Ended);
+        return Ok(Sent::Shown);
     }
     next_try(hub, thread, id, doing, Some(revision)).await?;
     Ok(match body["if_revision"].as_u64() == Some(revision) {
@@ -1389,6 +1669,7 @@ pub(crate) async fn may_tap(
     tap: &Tap,
     limits: &Limits,
 ) -> Result<()> {
+    not_gone(hub, thread, id).await?;
     let s = read::<Proposed>(hub, &proposed_name(thread, id)).await?;
     let t = thread_doc(hub, thread).await?.map(|(t, _)| t);
     let (Some(s), Some(t)) = (s, t) else {
@@ -1401,10 +1682,21 @@ pub(crate) async fn may_tap(
     let state = t.proposal(id).or(s.last.as_ref()).map(|p| p.state);
     match state {
         Some(ProposalState::Waiting) if s.tap.is_none() => {
+            // It can have been recorded before its thread was known to be v2's.
+            let how = store::opened(hub, thread).await?;
+            if tap.accept && store::is_v2s(hub, &t, how.as_ref()).await? {
+                return Err(store::v2s(thread).into());
+            }
             says_shown(&s, tap)?;
             touched(hub, &s, tap, limits)
         }
         Some(ProposalState::Doing) if !tap.accept && waits(hub, thread, id).await? => Ok(()),
+        Some(ProposalState::Doing) => Err(refuse(format!(
+            "proposal {id} does not wait for a tap: it is doing. Where it comes to no end, {} ends \
+             it with its thread",
+            close(thread)
+        ))
+        .into()),
         Some(state) => Err(refuse(format!(
             "proposal {id} does not wait for a tap: it is {state}"
         ))
@@ -1421,6 +1713,7 @@ pub(crate) async fn tap(
     tap: &Tap,
     limits: &Limits,
 ) -> Result<bool> {
+    not_gone(hub, thread, id).await?;
     let name = proposed_name(thread, id);
     let on_its_way = !tap.accept && waits(hub, thread, id).await?;
     let (s, repeated) = loop {
@@ -1530,8 +1823,9 @@ pub(crate) async fn may_press(
     limits: &Limits,
     console: Option<&str>,
 ) -> Result<()> {
-    let name = proposed_name(&t.id, &pressed_id(&b.request));
-    if hub.doc_get(&name).await?.is_none() {
+    let id = pressed_id(&b.request);
+    not_gone(hub, &t.id, &id).await?;
+    if hub.doc_get(&proposed_name(&t.id, &id)).await?.is_none() {
         pressed(hub, t, b, limits, console).await?;
     }
     Ok(())
@@ -1545,7 +1839,9 @@ pub(crate) async fn press(
     limits: &Limits,
     console: Option<&str>,
 ) -> Result<bool> {
-    let name = proposed_name(thread, &pressed_id(&b.request));
+    let id = pressed_id(&b.request);
+    not_gone(hub, thread, &id).await?;
+    let name = proposed_name(thread, &id);
     let there = read::<Proposed>(hub, &name).await?;
     let repeated = there.is_some();
     let s = match there {
@@ -1673,8 +1969,9 @@ impl Work {
     }
 
     pub async fn check(&self, hub: &dyn Hub) -> Check {
-        let waiting = match accepted_ones(hub).await {
-            Ok(waiting) => waiting,
+        let read = async { Ok::<_, Error>((accepted_ones(hub).await?, stranded(hub).await?)) };
+        let (waiting, stranded) = match read.await {
+            Ok(read) => read,
             Err(e) => {
                 let why = format!("what is on its way cannot be read: {e}");
                 return Check::warn(
@@ -1684,6 +1981,19 @@ impl Work {
                 );
             }
         };
+        if let Some((thread, id)) = stranded.first() {
+            return Check::warn(
+                "proposals",
+                format!(
+                    "{} on their way with no card in their thread, first {thread}.{id}: whether \
+                     it was done is not known ({} ends it)",
+                    stranded.len(),
+                    close(thread)
+                ),
+                "end each such thread, also one that is answered: `hgl-ai thread override close \
+                 ID --reason TEXT`",
+            );
+        }
         let late = self.late();
         match late.first_key_value() {
             None if waiting.is_empty() => {
@@ -1700,7 +2010,8 @@ impl Work {
                     waited_for(&waiting)
                 ),
                 "see the health of the unit that is asked; the same request goes out again. \
-                 `hgl-ai thread decline ID PROPOSAL` ends the wait for a landing or a roll",
+                 `hgl-ai thread decline ID PROPOSAL` ends the wait for a landing or a roll, and \
+                 `hgl-ai thread override close ID --reason TEXT` any act, with its thread",
             ),
         }
     }
@@ -1776,6 +2087,8 @@ impl Work {
 enum Sent {
     /// Nothing is left to be sent.
     Ended,
+    /// The card waits for a tap again.
+    Shown,
     /// The next try is written down, and goes now.
     Stale,
     /// It has no end yet, and why.
@@ -1794,6 +2107,28 @@ async fn accepted_ones(hub: &dyn Hub) -> Result<Vec<String>> {
             && matches!(&doing.out, Out::Ask(a) if a.taken.is_some())
         {
             all.push(name.strip_prefix(DOING).unwrap_or(&name).to_owned());
+        }
+    }
+    Ok(all)
+}
+
+/// The acts, each with its thread, that nothing goes on with: the record has no card for them,
+/// and no end is kept. No other of the unit's calls runs meanwhile, which could be about to write
+/// the card. A record that cannot be read is told of by the check `texts`.
+async fn stranded(hub: &dyn Hub) -> Result<Vec<(String, String)>> {
+    let mut all = Vec::new();
+    for name in hub.doc_keys(DOING).await? {
+        let key = name.strip_prefix(DOING).unwrap_or_default();
+        let Some((thread, id)) = key.split_once('.') else {
+            continue;
+        };
+        let t = match thread_doc(hub, thread).await {
+            Ok(Some((t, _))) => t,
+            Ok(None) | Err(Error::Hub(HubError::Invalid(_))) => continue,
+            Err(e) => return Err(e),
+        };
+        if t.proposal(id).is_none() && !dropped(hub, thread, id).await? {
+            all.push((thread.to_owned(), id.to_owned()));
         }
     }
     Ok(all)
@@ -1819,7 +2154,7 @@ async fn one(hub: &dyn Hub, name: String, live: &Live) -> (String, Result<Option
         Some((thread, id)) => loop {
             match send(hub, thread, id, live).await {
                 Ok(Sent::Stale) => {}
-                Ok(Sent::Ended) => break Ok(None),
+                Ok(Sent::Ended | Sent::Shown) => break Ok(None),
                 Ok(Sent::Later(why)) => break Ok(Some(why)),
                 Err(e) => break Err(e),
             }
@@ -1863,11 +2198,31 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
     let now = thread_doc(hub, thread).await?;
     let now = now.and_then(|(t, _)| t.proposal(id).map(|p| p.state));
     let name = doing_name(thread, id);
-    let Some(doing) = read::<Doing>(hub, &name).await? else {
+    // An end is final. The document goes unread, since one that cannot be read is ended so.
+    if now.is_some_and(ProposalState::ended) {
+        forget(hub, &name).await?;
         return Ok(Sent::Ended);
+    }
+    let doing = match read::<Doing>(hub, &name).await {
+        Ok(Some(doing)) => doing,
+        Ok(None) => return Ok(Sent::Ended),
+        Err(e @ Error::Hub(HubError::Invalid(_))) => {
+            // The record can have dropped its end.
+            if now.is_none() && dropped(hub, thread, id).await? {
+                forget(hub, &name).await?;
+                return Ok(Sent::Ended);
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
     };
-    let Some(s) = read::<Proposed>(hub, &proposed_name(thread, id)).await? else {
-        return Err(HubError::Invalid(format!("no proposal {id} in {thread}")).into());
+    let Some(s) = known(hub, thread, id).await? else {
+        if now.is_none() && dropped(hub, thread, id).await? {
+            forget(hub, &name).await?;
+            return Ok(Sent::Ended);
+        }
+        let why = format!("no proposal {id} in {thread} that can be read");
+        return Err(HubError::Invalid(why).into());
     };
     // The record can have dropped it.
     let now = now.or(s.last.as_ref().map(|last| last.state));
@@ -1909,12 +2264,43 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
             return Ok(Sent::Ended);
         }
     };
-    let rule = matches!(doing.out, Out::Rule { .. });
-    let draft = draft.id(doing.request());
     let until = hub.clock().now() + tuning.act_wait();
-    let answer = hub.request(draft, until).await?;
+    let act = asks(hub, thread, &s, &doing, draft, until, limits);
+    let tapped = doing.by == Leave::Tap && s.proposal.act == Act::Rule;
+    if !tapped || s.since.free.is_some() {
+        return act.await;
+    }
+    // Only the cards are counted by it, so the act waits for no part of it.
+    let question = needs_a_tap(hub, thread, id, &doing, body, until);
+    tokio::pin!(act, question);
+    let sent = tokio::select! {
+        // The question goes first: after the change it has no answer.
+        biased;
+        () = &mut question => return act.await,
+        sent = &mut act => sent?,
+    };
+    if matches!(sent, Sent::Ended) {
+        question.await;
+    }
+    Ok(sent)
+}
+
+/// Send the request `draft` of `doing`, and go on with its answer.
+async fn asks(
+    hub: &dyn Hub,
+    thread: &str,
+    s: &Proposed,
+    doing: &Doing,
+    draft: Draft,
+    until: Time,
+    limits: &Limits,
+) -> Result<Sent> {
+    let id = &s.proposal.id;
+    let rule = matches!(doing.out, Out::Rule { .. });
+    let body = &draft.body.clone();
+    let answer = hub.request(draft.id(doing.request()), until).await?;
     if let Out::Ask(a) = &doing.out {
-        let why = replied(hub, thread, id, &doing, a, answer, limits).await?;
+        let why = replied(hub, thread, id, doing, a, answer, limits).await?;
         return Ok(why.map_or(Sent::Ended, Sent::Later));
     }
     let reply = match answer {
@@ -1926,7 +2312,7 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
     let Some(reply) = reply.map(Reply::with_reason) else {
         // Under another id a rule that is set already would look like another's change.
         if !rule {
-            next_try(hub, thread, id, &doing, None).await?;
+            next_try(hub, thread, id, doing, None).await?;
         }
         return unreadable();
     };
@@ -1936,10 +2322,11 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
         State::Accepted => return Ok(Sent::Later("accepted, and not done yet".into())),
         // Which keys always need a tap, unit rules alone knows.
         State::Refused if rule && doing.by == Leave::Table && value["needs"] == "tap" => {
+            judged(hub, thread, id, doing, false).await;
             let (rules, _) = rules(hub).await?;
             let now = value_of(&rules, key(body));
             again(hub, thread, id, now, Some(doing.tries), limits).await?;
-            return Ok(Sent::Ended);
+            return Ok(Sent::Shown);
         }
         State::Refused => {
             let why = reply.reason.unwrap_or_default();
@@ -1949,22 +2336,94 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
                 false => undecided(&why),
             };
             if open {
-                next_try(hub, thread, id, &doing, None).await?;
+                next_try(hub, thread, id, doing, None).await?;
                 return Ok(Sent::Later(why));
             }
             Err(why)
         }
         State::Done if rule => match value["state"].as_str() {
-            Some("changed") => Ok(Some(rule_change(&doing, body, &value, at))),
+            Some("changed") => Ok(Some(rule_change(doing, body, &value, at))),
             // The key had this value already, so nothing was changed.
             Some("unchanged") => Ok(None),
-            Some("stale") => return stale(hub, thread, &s, &doing, body, limits).await,
+            Some("stale") => return stale(hub, thread, s, doing, body, limits).await,
             _ => return unreadable(),
         },
-        State::Done => change(&doing, body, &value, at).map(Some),
+        State::Done => change(doing, body, &value, at).map(Some),
     };
-    end(hub, thread, id, &doing, how, limits).await?;
+    end(hub, thread, id, doing, how, limits).await?;
     Ok(Sent::Ended)
+}
+
+/// Ask whether the change `body` of `doing` needs the owner's tap, and write that down. Where that
+/// fails it is not known, and nothing else comes of it.
+async fn needs_a_tap(
+    hub: &dyn Hub,
+    thread: &str,
+    id: &str,
+    doing: &Doing,
+    body: &Value,
+    until: Time,
+) {
+    match without_a_tap(hub, doing, body, until).await {
+        Ok(Some(free)) => judged(hub, thread, id, doing, free).await,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(thread, proposal = id, %e, "whether a rule needs a tap is not known");
+        }
+    }
+}
+
+/// Write down whether unit rules takes the change of `doing` without a tap, unless its card was
+/// shown again since. That it does not is never taken back.
+async fn judged(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing, free: bool) {
+    let set = |s: &mut Proposed| {
+        if s.tries <= doing.tries && s.since.free != Some(false) {
+            s.since.free = Some(free);
+        }
+    };
+    mark_for_the_count(hub, thread, id, set).await;
+}
+
+/// Whether unit rules would take the change `body` without the owner's tap; `None` where it does
+/// not say. It alone knows, and says so only of a request without one. So it is asked for the
+/// same change without the tap, on a revision that is over: it looks at the rights first, and
+/// then changes no rule, as the revision is stale.
+async fn without_a_tap(
+    hub: &dyn Hub,
+    doing: &Doing,
+    body: &Value,
+    until: Time,
+) -> Result<Option<bool>> {
+    let read = body["if_revision"].as_u64();
+    let Some(over) = read.and_then(|n| n.checked_sub(1)) else {
+        return Ok(None);
+    };
+    let mut body = body.clone();
+    body["if_revision"] = json!(over);
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("tapped");
+    }
+    let id = format!("{}{UNTAPPED}", doing.request());
+    let draft = Draft::new(SET, body).v(SET_V).id(id);
+    let Answer::Reply(m) = hub.request(draft, until).await? else {
+        return Ok(None);
+    };
+    let Some((_, reply)) = Reply::of(&m.body) else {
+        return Ok(None);
+    };
+    let value = reply.value.unwrap_or_default();
+    Ok(match reply.state {
+        State::Refused if value["needs"] == "tap" => Some(false),
+        // Of the rules that the change was made for, and no later ones.
+        State::Done if value["state"] == "stale" && value["stale"]["current"].as_u64() == read => {
+            Some(true)
+        }
+        // The key had the value already. At a later revision it can be from the change itself.
+        State::Done if value["state"] == "unchanged" && value["revision"].as_u64() == read => {
+            Some(true)
+        }
+        _ => None,
+    })
 }
 
 /// Go on with the request `a` of `doing` after its answer; why it has no end yet. With no answer
@@ -2069,7 +2528,12 @@ pub async fn came(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()> {
             };
             let own = doing.request();
             let Out::Ask(a) = &mut doing.out else { break };
-            let how = match a.hear(&own, msg) {
+            let heard = a.hear(&own, msg);
+            if !matches!(heard, Heard::Nothing) && a.change() == ChangeKind::Deploy {
+                // First: once the event is written down here, it is not looked at again.
+                mark_for_the_count(hub, thread, id, |s| s.since.rolls(msg)).await;
+            }
+            let how = match heard {
                 Heard::Nothing => break,
                 Heard::Noted => {
                     if written(hub.doc_update(&name, encode(&doing), revision).await)? {

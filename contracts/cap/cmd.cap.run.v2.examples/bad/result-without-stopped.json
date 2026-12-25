@@ -1,0 +1,18 @@
+{
+  "args": [
+    "8G",
+    "--",
+    "cargo",
+    "test"
+  ],
+  "exit": 137,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 137,
+    "command_status": 137,
+    "method": "rlimit",
+    "memory_limit": false,
+    "time_limit": false
+  }
+}

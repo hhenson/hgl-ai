@@ -38,6 +38,7 @@ fn writer() -> Message {
 }
 
 mod deputy;
+mod refused;
 mod replay;
 mod revocation;
 

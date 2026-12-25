@@ -22,12 +22,16 @@ use hgl_ai_release::{
     figures::Live,
     installed::Installed,
     prepare::{Preparer, Started},
-    run,
-    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged},
+    revoked::Rules,
+    run, schema,
+    sources::{
+        Answered, At, Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged, Unanswered,
+        WorkflowRun, wrong_by,
+    },
     sync::Syncer,
 };
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use super::inputs::CONTRACTS;
 
@@ -54,6 +58,60 @@ struct Repo {
     own_at: Option<Time>,
     /// Why a sync of this repository fails, while it does.
     down: Option<String>,
+    /// What is wrong with GitHub's `main`: the cause and what it names.
+    wrong: Option<(&'static str, Option<String>)>,
+    /// The status by which GitHub refuses a push.
+    refuses: Option<u16>,
+    /// The one read that fails: `pins`, `is_synced` or `on_main`; or `after`, that after a push.
+    fails: Option<&'static str>,
+    /// Every landing is on GitHub's `main`.
+    whole: bool,
+    /// GitHub does not show what its `main` has, while this holds.
+    lags: bool,
+    /// The copy is new, and has nothing until the forge is looked at.
+    bare: bool,
+    gate: Option<Arc<Gate>>,
+    rehearsals: Rehearsals,
+}
+
+/// Holds each push of a sync until it is let on.
+pub struct Gate {
+    came: Semaphore,
+    open: Semaphore,
+}
+
+impl Gate {
+    /// Wait until a push has come, which is then held.
+    pub async fn came(&self) {
+        self.came.acquire().await.unwrap().forget();
+    }
+
+    /// Let one push on.
+    pub fn open(&self) {
+        self.open.add_permits(1);
+    }
+}
+
+/// What GitHub has of the workflows of one repository.
+#[derive(Default)]
+pub struct Rehearsals {
+    /// Each commit has a run that ended well, which somebody started before.
+    pub there: bool,
+    /// How each run that is started from now on ends. `None`: it goes on.
+    pub ends: Option<&'static str>,
+    /// Each that was started: its workflow, its branch, its commit and its end.
+    pub runs: Vec<(String, String, String, Option<&'static str>)>,
+    /// Every commit that a branch was at, in order.
+    pub branches: Vec<(String, String)>,
+    /// GitHub refuses each start with this status, while there is one; 429 is the limit of
+    /// requests.
+    pub refuses: Option<u16>,
+    /// The answer to a start is lost, while this holds.
+    pub loses: bool,
+    /// GitHub takes a start and nothing comes of it, while this holds.
+    pub drops: bool,
+    /// How often one was asked to start.
+    pub asked: usize,
 }
 
 #[derive(Default)]
@@ -120,6 +178,13 @@ impl World {
         });
     }
 
+    /// The last landing pins nothing, whatever the one before did.
+    pub fn unpin(&self, repo: &str) {
+        let mut state = self.lock();
+        let line = &mut state.repos.get_mut(repo).unwrap().line;
+        line.last_mut().unwrap().pins.clear();
+    }
+
     /// GitHub has the tag, on `commit` of the forge.
     pub fn publish(&self, repo: &str, tag: &str, commit: &str, at: Time) {
         let mut state = self.lock();
@@ -127,7 +192,13 @@ impl World {
         let on = repo.line.iter().find(|c| c.landing.commit == commit);
         let tree = on.unwrap().landing.tree.clone();
         let commit = commit.into();
-        repo.public.insert(tag.into(), Tagged { commit, tree, at });
+        let tagged = Tagged {
+            commit,
+            tree,
+            at,
+            parents: Vec::new(),
+        };
+        repo.public.insert(tag.into(), tagged);
     }
 
     /// The forge never had the commit.
@@ -143,6 +214,38 @@ impl World {
         let mut state = self.lock();
         let public = &mut state.repos.get_mut(repo).unwrap().public;
         public.get_mut(tag).unwrap().commit = "f".repeat(40);
+    }
+
+    /// The commit that the tag is on names these parents.
+    pub fn parents(&self, repo: &str, tag: &str, parents: &[&str]) {
+        let mut state = self.lock();
+        let public = &mut state.repos.get_mut(repo).unwrap().public;
+        let parents = parents.iter().map(|p| (*p).to_owned()).collect();
+        public.get_mut(tag).unwrap().parents = parents;
+    }
+
+    /// The last landing has the tree of `of`, as a revert to it has.
+    pub fn like(&self, repo: &str, of: &str) {
+        let mut state = self.lock();
+        let line = &mut state.repos.get_mut(repo).unwrap().line;
+        let tree = line.iter().find(|c| c.landing.commit == of);
+        let tree = tree.unwrap().landing.tree.clone();
+        line.last_mut().unwrap().landing.tree = tree;
+    }
+
+    /// The last landing has the tree that GitHub's tag has.
+    pub fn like_tag(&self, repo: &str, tag: &str) {
+        let mut state = self.lock();
+        let repo = state.repos.get_mut(repo).unwrap();
+        let tree = repo.public[tag].tree.clone();
+        repo.line.last_mut().unwrap().landing.tree = tree;
+    }
+
+    /// GitHub's tag is moved to another commit of its own, with the same tree.
+    pub fn move_tag(&self, repo: &str, tag: &str, to: &str) {
+        let mut state = self.lock();
+        let public = &mut state.repos.get_mut(repo).unwrap().public;
+        public.get_mut(tag).unwrap().commit = to.into();
     }
 
     /// The forge gets the tag: the release is out.
@@ -193,6 +296,70 @@ impl World {
         state.repos.get_mut(repo).unwrap().down = why.map(str::to_owned);
     }
 
+    /// Something is wrong with GitHub's `main`, or no longer.
+    pub fn wrong(&self, repo: &str, cause: Option<(&'static str, Option<&str>)>) {
+        let cause = cause.map(|(cause, of)| (cause, of.map(str::to_owned)));
+        self.lock().repos.get_mut(repo).unwrap().wrong = cause;
+    }
+
+    /// This one read fails, or none does.
+    pub fn fails(&self, repo: &str, read: Option<&'static str>) {
+        self.lock().repos.get_mut(repo).unwrap().fails = read;
+    }
+
+    fn can(&self, repo: &str, read: &str) -> anyhow::Result<()> {
+        match self.of(repo, |r| r.fails == Some(read))? {
+            true => anyhow::bail!("{read} failed"),
+            false => Ok(()),
+        }
+    }
+
+    /// GitHub refuses each push, or no longer.
+    pub fn refuses(&self, repo: &str, status: Option<u16>) {
+        self.lock().repos.get_mut(repo).unwrap().refuses = status;
+    }
+
+    /// GitHub's `main` has every landing, and each cut was rehearsed there.
+    pub fn rehearsed(&self, repo: &str) {
+        self.lock().repos.get_mut(repo).unwrap().whole = true;
+        self.rehearsals(repo, |r| r.there = true);
+    }
+
+    pub fn lags(&self, repo: &str, lags: bool) {
+        self.lock().repos.get_mut(repo).unwrap().lags = lags;
+    }
+
+    /// The copy of the repository is made anew.
+    pub fn bare(&self, repo: &str) {
+        self.lock().repos.get_mut(repo).unwrap().bare = true;
+    }
+
+    /// Hold each push of a sync of this repository from now on.
+    pub fn gate(&self, repo: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            came: Semaphore::new(0),
+            open: Semaphore::new(0),
+        });
+        self.lock().repos.get_mut(repo).unwrap().gate = Some(gate.clone());
+        gate
+    }
+
+    /// Wait until a workflow of the repository was started.
+    pub async fn until_rehearsed(&self, repo: &str) {
+        let moved = self.lock().moved.clone();
+        loop {
+            let next = moved.notified();
+            if self.rehearsals(repo, |r| !r.runs.is_empty()) {
+                return;
+            }
+            next.await;
+        }
+    }
+
+    pub fn rehearsals<T>(&self, repo: &str, with: impl FnOnce(&mut Rehearsals) -> T) -> T {
+        with(&mut self.lock().repos.get_mut(repo).unwrap().rehearsals)
+    }
+
     /// What was synced since the last time.
     pub fn synced(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().synced)
@@ -215,6 +382,13 @@ impl World {
         let state = self.lock();
         let last = state.repos[repo].line.last().unwrap();
         last.landing.commit.clone()
+    }
+
+    fn copied(&self, repo: &str) -> anyhow::Result<()> {
+        match self.of(repo, |r| r.bare)? {
+            true => anyhow::bail!("the copy of {repo} has no such commit"),
+            false => Ok(()),
+        }
     }
 
     fn up(&self, repo: &str) -> anyhow::Result<()> {
@@ -242,12 +416,15 @@ impl World {
 #[async_trait]
 impl Forge for World {
     async fn look(&self, repo: &str) -> anyhow::Result<Seen> {
-        self.of(repo, |r| Seen {
+        let seen = self.of(repo, |r| Seen {
             main: r.line.last().unwrap().landing.commit.clone(),
             tags: r.tags.clone(),
-        })
+        })?;
+        self.lock().repos.get_mut(repo).unwrap().bare = false;
+        Ok(seen)
     }
     async fn line(&self, repo: &str, upto: &str) -> anyhow::Result<Vec<Landing>> {
+        self.copied(repo)?;
         self.of(repo, |r| {
             let at = r.line.iter().position(|c| c.landing.commit == upto);
             let line = r.line[..=at.unwrap()].iter();
@@ -268,6 +445,7 @@ impl Forge for World {
         })
     }
     async fn pins(&self, repo: &str, commit: &str) -> anyhow::Result<Vec<Pin>> {
+        self.can(repo, "pins")?;
         self.of(repo, |r| {
             let at = r.line.iter().find(|c| c.landing.commit == commit);
             at.unwrap().pins.clone()
@@ -311,18 +489,34 @@ impl Github for World {
         self.of(repo, |r| r.public[tag].clone())
     }
     async fn on_main(&self, repo: &str, commit: &str) -> anyhow::Result<bool> {
-        self.of(repo, |r| r.pushed.contains(commit))
+        self.can(repo, "on_main")?;
+        self.of(repo, |r| !r.lags && (r.whole || r.pushed.contains(commit)))
     }
     async fn is_synced(&self, repo: &str, main: &str) -> anyhow::Result<bool> {
+        self.can(repo, "is_synced")?;
+        if let Some((cause, of)) = self.of(repo, |r| r.wrong.clone())? {
+            return Err(wrong_by(cause, of.as_deref(), "GitHub's main is wrong"));
+        }
         self.on_main(repo, main).await
     }
     async fn bring_up(&self, repo: &str, main: &str, _: &str) -> anyhow::Result<String> {
         self.up(repo)?;
+        if let Some(gate) = self.of(repo, |r| r.gate.clone())? {
+            gate.came.add_permits(1);
+            gate.open.acquire().await?.forget();
+        }
         let mut state = self.lock();
         let of = state.repos.get_mut(repo).unwrap();
         if let Some(commit) = of.own.clone() {
             let at = of.own_at.unwrap_or(Time::UNIX_EPOCH);
             return Err(Foreign { commit, at }.into());
+        }
+        if let Some(status) = of.refuses {
+            let why = format!("GitHub answered {status}");
+            return At::Push.of(Err(Answered { status, why }.into()));
+        }
+        if of.fails == Some("after") {
+            return Err(wrong_by("no_main", None, "GitHub has no main").context(At::After));
         }
         let line = of.line.iter().map(|c| c.landing.commit.clone());
         of.pushed.extend(line);
@@ -333,6 +527,70 @@ impl Github for World {
     async fn take_main(&self, repo: &str) -> anyhow::Result<String> {
         self.up(repo)?;
         self.of(repo, |r| r.first.clone().unwrap())
+    }
+    async fn branch(&self, repo: &str, branch: &str, commit: &str) -> anyhow::Result<()> {
+        self.can(repo, "branch")?;
+        self.copied(repo)?;
+        self.rehearsals(repo, |r| {
+            let at = (branch.to_owned(), commit.to_owned());
+            if r.branches.iter().rfind(|(name, _)| name == branch) != Some(&at) {
+                r.branches.push(at);
+            }
+        });
+        Ok(())
+    }
+    async fn rehearsal(
+        &self,
+        repo: &str,
+        workflow: &str,
+        branch: &str,
+        commit: &str,
+    ) -> anyhow::Result<Option<WorkflowRun>> {
+        self.can(repo, "rehearsal")?;
+        self.of(repo, |r| {
+            let mut all = r.rehearsals.runs.iter().enumerate();
+            let its = |(_, (w, b, c, _)): &(usize, &(String, String, String, _))| {
+                w == workflow && b == branch && c == commit
+            };
+            let run = |id: usize, ends: Option<&str>| WorkflowRun {
+                id: id as u64,
+                url: format!("https://pages.example/runs/{id}"),
+                over: ends.map(|ends| match ends {
+                    "success" => Ok(()),
+                    _ => Err(format!("the workflow {workflow} ended with {ends}")),
+                }),
+            };
+            let newest = all.rfind(its);
+            let newest = newest.map(|(at, (_, _, _, ends))| run(at + 1, *ends));
+            newest.or_else(|| r.rehearsals.there.then(|| run(1, Some("success"))))
+        })
+    }
+    async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> anyhow::Result<()> {
+        self.of(repo, |_| ())?;
+        self.rehearsals(repo, |r| {
+            r.asked += 1;
+            if let Some(status) = r.refuses {
+                let why = format!("GitHub answered {status}");
+                // As the client has it: the limit of requests is no `Answered`.
+                return Err(match status {
+                    429 => anyhow::anyhow!(why),
+                    _ => Answered { status, why }.into(),
+                });
+            }
+            if r.drops {
+                return Ok(());
+            }
+            let at = r.branches.iter().rfind(|(name, _)| name == branch);
+            let commit = at.expect("the branch is there").1.clone();
+            r.runs
+                .push((workflow.into(), branch.into(), commit, r.ends));
+            match r.loses {
+                true => Err(anyhow::anyhow!("it broke off").context(Unanswered)),
+                false => Ok(()),
+            }
+        })?;
+        self.lock().moved.notify_waiters();
+        Ok(())
     }
 }
 
@@ -360,6 +618,14 @@ pub struct Board {
     pub statuses: BTreeMap<String, Vec<Value>>,
     /// The statuses cannot be read, while this holds.
     pub no_statuses: bool,
+    /// No comment is answered with what came of it, while this holds.
+    pub no_comments: bool,
+    /// Every comment is refused with this reason, while there is one.
+    pub refuses_comments: Option<String>,
+    /// The forge declines a new comment, while this holds.
+    pub declines_comments: bool,
+    /// An issue is filed and the reply is lost, while this holds.
+    pub no_number: bool,
     /// The labels that the repository does not have.
     pub no_label: Vec<String>,
 }
@@ -407,9 +673,22 @@ impl Unit for Adaptor {
             return self.read(&msg.body);
         }
         if msg.body["op"] == "post_comment" {
-            self.0.1.lock().unwrap().push(msg.body.clone());
+            let board = self.2.lock().unwrap();
+            if board.no_comments {
+                return Reply::accepted();
+            }
+            if let Some(why) = &board.refuses_comments {
+                return Reply::refused(why.clone());
+            }
+            let outcome = match board.declines_comments {
+                true => "declined",
+                false => "posted",
+            };
+            if outcome == "posted" {
+                self.0.1.lock().unwrap().push(msg.body.clone());
+            }
             return Reply::value(json!({
-                "op": "post_comment", "key": msg.body["key"], "outcome": "posted",
+                "op": "post_comment", "key": msg.body["key"], "outcome": outcome,
             }));
         }
         let mut issues = self.0.0.lock().unwrap();
@@ -421,10 +700,83 @@ impl Unit for Adaptor {
         if msg.env.v != 2 || issues[at] != msg.body {
             return Reply::refused("the key names another write");
         }
+        if self.2.lock().unwrap().no_number {
+            return Reply::accepted();
+        }
         Reply::value(json!({
             "op": "create_issue", "key": msg.body["key"], "number": 800 + at,
             "created": known.is_none(),
         }))
+    }
+}
+
+/// What the coordinator says to a new request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Says {
+    Asked,
+    NotYet,
+    /// Not yet, since the issue is closed.
+    Closed,
+    Refused,
+    /// It is a version that does not serve the request.
+    NotServed,
+}
+
+/// The coordinator, as far as `req.coordinator.review` goes: an id gets its first answer
+/// again, unless the kit refused it.
+#[derive(Clone)]
+pub struct Reviews {
+    pub says: Arc<Mutex<Says>>,
+    /// Each request that was taken: its id, its `about` and its body.
+    taken: Arc<Mutex<Vec<(String, Value, Value)>>>,
+    /// What each id was answered.
+    answers: Arc<Mutex<BTreeMap<String, Reply>>>,
+}
+
+impl Reviews {
+    pub fn taken(&self) -> Vec<(String, Value, Value)> {
+        self.taken.lock().unwrap().clone()
+    }
+
+    pub fn say(&self, says: Says) {
+        *self.says.lock().unwrap() = says;
+    }
+}
+
+#[async_trait]
+impl Unit for Reviews {
+    async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
+        let says = *self.says.lock().unwrap();
+        if says == Says::NotServed {
+            return Reply::refused("req.coordinator.review does not match a contract here");
+        }
+        let body = &msg.body;
+        assert!(schema::accepts("req.coordinator.review.v1", body), "{body}");
+        let about = json!(msg.env.about);
+        let mut answers = self.answers.lock().unwrap();
+        if let Some(first) = answers.get(&msg.env.id) {
+            return first.clone();
+        }
+        let mut taken = self.taken.lock().unwrap();
+        taken.push((msg.env.id.clone(), about, body.clone()));
+        let refused = |why: &str, again: bool| Reply {
+            value: Some(json!({ "again": again })),
+            ..Reply::refused(why)
+        };
+        let answer = match says {
+            Says::Asked => Reply {
+                value: Some(json!({ "id": format!("review-{}", taken.len()) })),
+                ..Reply::accepted()
+            },
+            Says::NotYet => refused("no reviewer is free", true),
+            Says::Closed => refused(
+                "hgraph#800 is closed: open it again, and the review is asked for",
+                true,
+            ),
+            _ => refused("the writers of the pull request are not known", false),
+        };
+        answers.insert(msg.env.id.clone(), answer.clone());
+        answer
     }
 }
 
@@ -435,6 +787,7 @@ pub struct Bench {
     pub issues: Issues,
     pub board: Arc<Mutex<Board>>,
     pub list: Arc<List>,
+    pub reviews: Reviews,
     dir: OwnedDir,
 }
 
@@ -459,9 +812,15 @@ impl Bench {
             issues: Issues::default(),
             board: Arc::default(),
             list: Arc::new(list),
+            reviews: Reviews {
+                says: Arc::new(Mutex::new(Says::Asked)),
+                taken: Arc::default(),
+                answers: Arc::default(),
+            },
             dir: OwnedDir::new("release-prepare").unwrap(),
         };
         bench.settings("");
+        bench.revoked("");
         bench
     }
 
@@ -472,8 +831,22 @@ impl Bench {
     /// `[release.prepare]` with every release served, and `more`.
     pub fn settings(&self, more: &str) {
         let served: Vec<_> = self.list.releases.iter().map(|r| r.repo.clone()).collect();
-        let text = format!("[release.prepare]\nserves = {served:?}\n{more}\n");
+        let landing = self.landing();
+        let text = format!(
+            "[release]\nlanding = {landing:?}\n[release.prepare]\nserves = {served:?}\n{more}\n"
+        );
         fs::write(self.file(), text).unwrap();
+    }
+
+    /// The lander's settings.
+    pub fn landing(&self) -> PathBuf {
+        self.dir.path().join("landing.toml")
+    }
+
+    /// The lander's settings with these rows of `landing.revoked`.
+    pub fn revoked(&self, rows: &str) {
+        let text = format!("[github.gate]\n[landing]\noverriders = []\nrevoked = [{rows}]\n");
+        fs::write(self.landing(), text).unwrap();
     }
 
     pub fn now(&self) -> Time {
@@ -496,6 +869,7 @@ impl Bench {
             Arc::new(Live::new(Some(self.file()))),
             Arc::new(self.world.clone()),
             Arc::new(self.world.clone()),
+            Rules::new(Some(self.file())),
         )
     }
 
@@ -531,6 +905,13 @@ impl Bench {
             .unwrap()
     }
 
+    /// Serve the coordinator.
+    pub async fn coordinator(&self) -> Running {
+        let hub = Arc::new(self.bus.connect("coordinator"));
+        let service = Service::new("coordinator", "0.1.0", hub);
+        service.start(self.reviews.clone()).await.unwrap()
+    }
+
     /// The operator's `prepare REPO`, and the run as far as it goes.
     pub async fn prepare(&self, repo: &str, id: &str) -> Value {
         let unit = self.preparer();
@@ -558,6 +939,30 @@ impl Bench {
         let doc = run::of(&self.unit(), repo).await.unwrap().unwrap();
         doc.run.unwrap();
         doc.value
+    }
+
+    /// Each alert that is on the hub, in its order: its id, its repository and its body.
+    pub fn alerts(&self) -> Vec<(String, String, Value)> {
+        let stored = self.bus.stored().into_iter();
+        let stored = stored.filter(|m| m.subject == "evt.release.stopped");
+        let alerts = stored.map(|m| {
+            let m = m.decode().unwrap();
+            let body = m.body;
+            assert!(schema::accepts("evt.release.stopped.v1", &body), "{body}");
+            (m.env.id, m.env.about.unwrap().repo.unwrap(), body)
+        });
+        alerts.collect()
+    }
+
+    /// The cause of each, and what it names.
+    pub fn causes(&self) -> Vec<String> {
+        let alerts = self.alerts().into_iter();
+        let word = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let cause =
+            |(_, _, body): (_, _, Value)| format!("{} {}", word(&body["cause"]), word(&body["of"]));
+        alerts
+            .map(|alert| cause(alert).trim_end().to_owned())
+            .collect()
     }
 
     /// Change the run's document, as a later piece of the unit or another version would.

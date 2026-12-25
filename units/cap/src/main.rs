@@ -5,6 +5,11 @@ use hgl_ai_cap::{
     CapSpec, Method, PREFIX, SoftLimits,
     sandbox::{self, Profile},
 };
+#[cfg(target_os = "linux")]
+use hgl_ai_cap::{
+    POOLED_ENV, SHARE_ENV, SLICE_ENV,
+    admission::{self, Host, Inside, Nested, Share},
+};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -23,10 +28,11 @@ enum Cli {
         ruleset: i32,
         #[arg(long, allow_negative_numbers = true)]
         refused: i32,
-        /// The line to the supervisor that serves the run's named Unix sockets.
+        /// The line to the supervisor, which makes the calls the filter hands it: those
+        /// that name a Unix socket or, with --no-network, that change a mode or times.
         #[arg(long)]
-        sockets: Option<i32>,
-        /// Refuse every socket.
+        supervisor: Option<i32>,
+        /// Refuse every socket. Needs --supervisor.
         #[arg(long)]
         no_network: bool,
         #[arg(last = true, required = true)]
@@ -70,6 +76,11 @@ pub struct Args {
     /// Without it a sandboxed run on Linux has none. Linux only.
     #[arg(long, value_name = "DIR")]
     sockets: Option<PathBuf>,
+    /// Allow a sandboxed run on Linux pseudo-terminals. It then reaches every terminal of
+    /// its account. Refused for source and fetch. On macOS it adds no terminal rights: the
+    /// other profiles have them. Alone it selects the seat sandbox, on both systems.
+    #[arg(long)]
+    terminal: bool,
     /// The command and its arguments.
     #[arg(value_name = "CMD", required = true, allow_hyphen_values = true, value_parser = clap::value_parser!(OsString))]
     command: Vec<OsString>,
@@ -90,6 +101,46 @@ fn soft_size(s: &str) -> Result<(u64, String), String> {
 
 fn soft_duration(s: &str) -> Result<(Duration, String), String> {
     Ok((duration(s)?, s.into()))
+}
+
+/// The status when the host gave no share of its memory, so nothing ran (as `timeout` has it).
+#[cfg(target_os = "linux")]
+const NOT_ADMITTED: i32 = 125;
+
+#[cfg(target_os = "linux")]
+enum Admission {
+    /// In a step that the pool of v2's builder admitted.
+    Exempt,
+    /// In an admitted cap, which holds this one: its share too, unless a sandbox forbids it.
+    Inside {
+        _share: Option<Inside>,
+    },
+    Share(Share),
+}
+
+/// Wait for the host to have room (hgl-ai#3177, v2's hgl-ai#3051).
+#[cfg(target_os = "linux")]
+fn admit(bytes: u64) -> std::io::Result<Admission> {
+    let var = |name| std::env::var(name).ok();
+    if var(POOLED_ENV).is_some() {
+        return Ok(Admission::Exempt);
+    }
+    if admission::confined() {
+        admission::in_sandbox()?;
+        return Ok(Admission::Inside { _share: None });
+    }
+    let (share, slice) = (var(SHARE_ENV), var(SLICE_ENV));
+    let file = hgl_ai_kit::settings::default_path().ok();
+    let (default, read) = admission::host_settings(file);
+    let host = Host::native(default, read)?;
+    let say = |line| eprintln!("{PREFIX}: {line}");
+    match host.join(share.as_deref(), slice.as_deref(), say)? {
+        Nested::Inside(inside) => Ok(Admission::Inside {
+            _share: Some(inside),
+        }),
+        Nested::Loose => host.admit_now(bytes, say).map(Admission::Share),
+        Nested::Outside => host.admit(bytes, say).map(Admission::Share),
+    }
 }
 
 fn run(args: Args) -> std::io::Result<i32> {
@@ -126,6 +177,7 @@ fn run(args: Args) -> std::io::Result<i32> {
         &args.writable,
         &args.readable,
         args.sockets.as_deref(),
+        args.terminal,
         &executable,
         &args.command[1..],
     )?;
@@ -134,7 +186,27 @@ fn run(args: Args) -> std::io::Result<i32> {
         None => Command::new(program),
     };
     cmd.args(&args.command[1..]);
-    hgl_ai_cap::run_command(&spec, Method::detect(), &cmd, soft, launch.as_ref())
+    #[cfg(target_os = "linux")]
+    let _signals = hgl_ai_cap::catch_signals();
+    // Held until the command and all that it started have ended.
+    #[cfg(target_os = "linux")]
+    let admission = match admit(spec.mem_bytes) {
+        Ok(admission) => admission,
+        Err(e) => {
+            let why = e.to_string();
+            eprintln!("{PREFIX}: {}; the command did not run", why.escape_debug());
+            return Ok(NOT_ADMITTED);
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let share = match &admission {
+        Admission::Share(share) => Some(share.admitted()),
+        Admission::Exempt | Admission::Inside { .. } => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let share = None;
+    let method = Method::detect();
+    hgl_ai_cap::run_command(&spec, method, &cmd, soft, launch.as_ref(), share.as_ref())
 }
 
 fn main() -> ExitCode {
@@ -155,11 +227,12 @@ fn main() -> ExitCode {
         Cli::Step {
             ruleset,
             refused,
-            sockets,
+            supervisor,
             no_network,
             command,
         } => {
-            let status = sandbox::confine_and_exec(ruleset, refused, sockets, no_network, &command);
+            let status =
+                sandbox::confine_and_exec(ruleset, refused, supervisor, no_network, &command);
             return ExitCode::from(status as u8);
         }
     };

@@ -1,5 +1,5 @@
 //! One coordinator request, one worker and one receipt, or one control seat and its one
-//! answer: an architect's sign-off, or a designer's read of a contract change
+//! answer: an architect's sign-off, or a designer's read of a change
 //! (hgl-ai#2692). Neither the checkout's
 //! old sessions nor the agent's headers select the worker or the pull request.
 use crate::{
@@ -19,8 +19,8 @@ pub enum Kind {
     Review,
     /// The architect's `note.signoff`, answered by a sign-off or a blocked note.
     Signoff,
-    /// The designer's `note.assign` for the read of a contract change, answered by a done
-    /// or a blocked note.
+    /// The designer's `note.assign` for the read of a change, answered by a done or a
+    /// blocked note.
     Read,
 }
 
@@ -237,20 +237,15 @@ pub struct Scope {
     pub earlier_fetched: bool,
     /// None where the reviewer has to read the whole assigned diff.
     pub delta: Option<Delta>,
+    /// Whether a designer's read is of a change to `contracts/`. False in any other turn.
+    pub contract: bool,
     branch: Option<String>,
 }
 
-/// File names for the prompt: escaped, and bounded with the rest counted.
+/// File names for the prompt, all of them and escaped. [`fits`] bounds the whole.
 fn listed(names: &[String]) -> String {
-    const MAX: usize = 20;
-    let mut out: Vec<_> = names
-        .iter()
-        .take(MAX)
-        .map(|n| crate::redact::single_line(n, 200))
-        .collect();
-    if names.len() > MAX {
-        out.push(format!("and {} more", names.len() - MAX));
-    }
+    use crate::redact::{escape, redact};
+    let out: Vec<_> = names.iter().map(|n| escape(&redact(n))).collect();
     out.join(", ")
 }
 
@@ -258,7 +253,8 @@ fn listed(names: &[String]) -> String {
 fn fits(patch: u64, prompt: &str) -> Result<()> {
     ensure!(
         patch + prompt.len() as u64 <= 16 << 20,
-        "review prompt with diff is too large"
+        "review prompt with diff is too large: over 16 MiB. Make the change smaller, or the \
+         operator lands it with `hgl-ai land override merge REPO#PR HEAD --reason TEXT`"
     );
     Ok(())
 }
@@ -350,18 +346,43 @@ impl Scope {
             main,
             earlier_fetched,
             delta: None,
+            contract: false,
             branch: file.local().map(str::to_owned),
         };
         scope.check(trees, review)?;
         scope.delta = scope.since(trees, review)?;
         if review.kind == Kind::Read {
-            scope.has_contract(trees, review)?;
+            scope.has_change(trees, review)?;
+            scope.contract = scope.touches_contract(trees, review)?;
         }
         Ok(scope)
     }
 
-    /// Refuse the read of a change that has no contract: there is nothing to agree to.
-    fn has_contract(&self, trees: &Trees, review: &Review) -> Result<()> {
+    /// Refuse the read of a change that is on main already: there is nothing to agree to.
+    /// Which changes are read is the coordinator's to say (hgl-ai#5143).
+    fn has_change(&self, trees: &Trees, review: &Review) -> Result<()> {
+        // The diff from the merge base still shows a change that landed as another commit.
+        let (tree, conflicts) = self.merge(trees, &review.head)?;
+        let args = [
+            "--no-replace-objects",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            &self.main,
+            &tree,
+            "--",
+        ];
+        // A conflict can leave main's own files in the tree, and is a change all the same.
+        ensure!(
+            conflicts.is_some() || !trees.git.run(&trees.checkout, args)?.is_empty(),
+            "the change is on main already: merged onto it, it changes no file"
+        );
+        Ok(())
+    }
+
+    /// Whether the assigned diff has a file of `contracts/`.
+    fn touches_contract(&self, trees: &Trees, review: &Review) -> Result<bool> {
         let merged = self.merged_tree(trees, review)?;
         let mut args = vec![
             "--no-replace-objects",
@@ -377,11 +398,7 @@ impl Scope {
             }
         };
         args.extend([self.main.as_str(), to, "--", "contracts"]);
-        ensure!(
-            !trees.git.run(&trees.checkout, args)?.is_empty(),
-            "the change touches no file of contracts/"
-        );
-        Ok(())
+        Ok(!trees.git.run(&trees.checkout, args)?.is_empty())
     }
 
     /// The delta since the round before. None for another stack predecessor, for a commit
@@ -560,7 +577,7 @@ impl Scope {
         ensure!(
             matches!(out.code, Some(0 | 1)),
             "merging main and the head for their diff failed: {}",
-            crate::redact::single_line(out.stderr.trim(), 300)
+            trees.diagnostic(&out.stderr)
         );
         let mut fields = out.stdout.split_terminator('\0').map(str::to_owned);
         let tree = fields.next().context("missing merge tree")?;
@@ -657,9 +674,14 @@ impl Scope {
             "the role states the request of a receipt"
         );
         if review.kind == Kind::Read {
+            ensure!(
+                receipt.findings.is_empty() && receipt.disputes.is_empty(),
+                "an agreement has no findings and no disputes. Send them with --kind blocked instead"
+            );
             // evt.roles.done has text alone. Its `about` names the request.
+            let what = if self.contract { "contract" } else { "change" };
             let mut text = format!(
-                "[{}] (designer) The contract is right: {}#{} at {}, read against main {}.\n\n{}",
+                "[{}] (designer) The {what} is right: {}#{} at {}, read against main {}.\n\n{}",
                 j.binding.runtime,
                 j.repo(),
                 review.pr,
@@ -781,6 +803,15 @@ mod tests {
         let mut prompt = String::new();
         append_patch("caf\u{e9}".as_bytes(), &mut prompt).unwrap();
         assert_eq!(prompt, "caf\u{e9}");
+    }
+
+    #[test]
+    fn a_list_of_files_is_whole() {
+        let long = "d/".repeat(200);
+        let names: Vec<_> = (0..30).map(|n| format!("{long}{n}\n")).collect();
+        let text = listed(&names);
+        assert_eq!(text.matches(&long).count(), 30);
+        assert!(text.ends_with("29\\n"), "{text}");
     }
 
     #[test]
@@ -980,7 +1011,8 @@ mod tests {
     fn only_an_explicit_agreement_at_the_asked_head_is_a_done() {
         let j = Job::parse(&contract_read()).unwrap();
         let review = j.review.as_ref().unwrap();
-        let scope = scope();
+        let mut scope = scope();
+        scope.contract = true;
         let valid = json!({"kind":"contract-read","repo":"demo","pr":40,"head":review.head,
             "main":scope.main,"reviewer":{"kind":"control","name":"designer"},
             "family":j.binding.family,"model":j.binding.model,"verdict":"clean",
@@ -1013,7 +1045,25 @@ mod tests {
             bad[key] = value;
             assert!(check(&bad).is_err(), "{key}");
         }
+        // An agreement has no place for these, so they are not dropped in silence.
+        for (key, value, none) in [
+            ("findings", json!([{"rule":"PC-4"}]), json!([])),
+            ("findings", json!([{}]), json!([])),
+            ("disputes", json!({"PC-4":"upheld"}), json!({})),
+        ] {
+            let mut other = valid.clone();
+            other[key] = value;
+            let why = check(&other).unwrap_err().to_string();
+            assert!(why.contains("--kind blocked"), "{key}: {why}");
+            other[key] = none;
+            assert_eq!(check(&other).unwrap(), body, "{key}");
+        }
         assert!(scope.receipt(&j, review, "Done, it is all right.").is_err());
+        // The same JSON agrees to a change without a contract.
+        scope.contract = false;
+        let other = scope.receipt(&j, review, &valid.to_string()).unwrap();
+        let text = text.replace("The contract is right", "The change is right");
+        assert_eq!(other, json!({"text":text}));
     }
 
     #[test]
@@ -1081,6 +1131,7 @@ mod tests {
             main: "b".repeat(40),
             earlier_fetched: true,
             delta: None,
+            contract: false,
             branch: None,
         }
     }
@@ -1121,6 +1172,7 @@ mod tests {
             &job,
             job.review.as_ref().unwrap(),
             &scope(),
+            None,
             &Limits::default(),
         );
         assert!(prompt.contains(&link) && prompt.contains(&text));
@@ -1140,6 +1192,7 @@ mod tests {
                 &job,
                 job.review.as_ref().unwrap(),
                 scope,
+                None,
                 &Limits::default(),
             )
         };
@@ -1188,61 +1241,42 @@ mod tests {
     }
 
     #[test]
-    fn a_later_round_has_the_comments_since_the_note_of_the_round_before() {
+    fn a_later_round_has_the_comments_that_the_session_was_not_given() {
         let mut j = request();
-        let at =
-            |id: u64, at: &str| json!({"id":id,"author":"alex","body":format!("say {id}"),"at":at});
-        let mut edited = at(3, "2026-12-19T09:00:00Z");
-        edited["revision"] =
-            json!({"updated_at":"2026-12-19T12:00:00.500Z","fingerprint":"a".repeat(64)});
-        let mut undated = at(4, "");
-        undated.as_object_mut().unwrap().remove("at");
-        j["thread"]["text"]["comments"] = json!([
-            at(1, "2026-12-19T09:00:00Z"),
-            at(2, "2026-12-19T11:00:00Z"),
-            edited,
-            undated,
-            at(5, "2026-12-19T12:00:00Z"),
-        ]);
+        let say = |id: u64, text: &str| json!({"id":id,"author":"alex","body":text,"at":"2026-12-19T09:00:00Z"});
+        j["thread"]["text"]["comments"] = json!([say(1, "one"), say(3, "three")]);
+        let given = prompt::given(&j["thread"], None, &Limits::default());
+        // The second was made before the third, and state folded it later.
+        j["thread"]["text"]["comments"] =
+            json!([say(1, "one"), say(2, "two"), say(3, "three, edited")]);
         let session = Job::parse(&j).unwrap().session_name();
         j["binding"]["session"] = json!(session);
-        let note = |id: &str, kind: &str, time: &str| json!({"env":{"id":id,"kind":kind,"time":time},"body":{}});
-        // A retry's own note is not the round before, and neither is another kind.
-        let own = j["notes"][0]["note"]["env"]["id"].clone();
-        j["history"] = json!([
-            note("round-one", "note.review", "20261219T100000Z"),
-            note("round-two", "note.review", "20261219T120000Z"),
-            note("other", "note.said", "20261219T130000Z"),
-            note(own.as_str().unwrap(), "note.review", "20261219T130000Z"),
-        ]);
         j["notes"][0]["note"]["body"]["review"] = json!({"round":3,"earlier":"d".repeat(40)});
-        let said = |j: &Value| {
+        let said = |j: &Value, given: Option<&crate::work::Given>| {
             let job = Job::parse(j).unwrap();
             let prompt = prompt::review(
                 &job,
                 job.review.as_ref().unwrap(),
                 &scope(),
+                given,
                 &Limits::default(),
             );
-            let ids = (1..=5).filter(|n| prompt.contains(&format!("say {n}\"")));
-            (ids.collect::<Vec<_>>(), prompt)
+            let said = ["\"one\"", "\"two\"", "\"three, edited\""];
+            let ids = (1..=3).filter(|n| prompt.contains(said[n - 1]));
+            (ids.collect::<Vec<usize>>(), prompt)
         };
-        let (ids, prompt) = said(&j);
-        assert_eq!(ids, [3, 4, 5]);
-        assert!(!prompt.contains("Task thread") && !prompt.contains("Earlier note"));
-        let mut quiet = j.clone();
-        quiet["thread"]["text"]
-            .as_object_mut()
-            .unwrap()
-            .remove("comments");
-        assert!(said(&quiet).1.contains("No comment on the task"));
-        // Without that note every comment may be new, and a new session reads the thread.
-        let mut lost = j.clone();
-        lost.as_object_mut().unwrap().remove("history");
-        assert_eq!(said(&lost).0, [1, 2, 3, 4, 5]);
+        let (ids, prompt) = said(&j, Some(&given));
+        assert_eq!(ids, [2, 3]);
+        assert!(prompt.contains("three, edited") && prompt.contains("since your last round"));
+        assert!(!prompt.contains("Task thread"));
+        let all = prompt::given(&j["thread"], Some(&given), &Limits::default());
+        let quiet = said(&j, Some(&all)).1;
+        assert!(quiet.contains("No comment on the task is new"), "{quiet}");
+        // Where nothing is known every comment may be new, and a new session reads the thread.
+        assert_eq!(said(&j, None).0, [1, 2, 3]);
         j["binding"].as_object_mut().unwrap().remove("session");
-        let (ids, prompt) = said(&j);
-        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        let (ids, prompt) = said(&j, None);
+        assert_eq!(ids, [1, 2, 3]);
         assert!(prompt.contains("Task thread") && !prompt.contains("since your last round"));
     }
 

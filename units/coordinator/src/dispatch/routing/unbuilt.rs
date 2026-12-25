@@ -122,7 +122,7 @@ fn holds_notes(doc: &Value) -> bool {
     asks.any(|a| a["kind"] == "build" || a["kind"] == "test")
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep the builder's refusal of this Ready for its implementor, if one is
     /// bound that can still put it right. The caller saves the row.
     pub(super) async fn ready_back(
@@ -192,6 +192,7 @@ impl Dispatch {
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
+        trigger: u64,
     ) -> Result<()> {
         if j.row.work.ended || j.row.closing.replay.is_some() {
             return Ok(());
@@ -236,6 +237,9 @@ impl Dispatch {
             if assigns || !holds_notes(&doc) {
                 return Ok(());
             }
+        }
+        if self.held_now(hub, j, rev, trigger).await? {
+            return Ok(());
         }
         let note = unbuilt.note(&j.row.task);
         self.notes.send(hub, &worker.seat(), note).await?;

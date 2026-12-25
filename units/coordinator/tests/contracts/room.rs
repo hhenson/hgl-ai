@@ -810,3 +810,22 @@ async fn the_health_check_names_a_bad_document_of_no_task() {
     assert_eq!(level, Level::Warn);
     assert!(detail.contains(key), "{detail}");
 }
+
+/// A seat's document that keeps a refused end, which only v3 can.
+#[tokio::test]
+async fn a_seat_document_with_a_refused_end_is_read() {
+    let (p, _, ctx, _) = setup().await;
+    let doc = example("bridge/doc.bridge.seat.v3.examples/ok/end-refused.json");
+    let worker: Worker = serde_json::from_value(doc["seat"].clone()).unwrap();
+    let mut seen = hgl_ai_coordinator::Snapshot::default();
+    seen.seat(doc.clone()).unwrap();
+    let current = seen.workers[&worker].current.as_ref().unwrap();
+    assert_eq!((current.number, current.host.as_str()), (2, "host-b"));
+
+    let key = format!("doc.bridge.seat.{}", worker.seat().key().unwrap());
+    let bridge = p.connect("bridge.host-b");
+    bridge.doc_create(&key, doc).await.unwrap();
+    let checks = dispatch().checks(&ctx).await;
+    let check = checks.iter().find(|c| c.name == "seat-documents").unwrap();
+    assert_eq!(check.level, hgl_ai_kit::Level::Ok, "{}", check.detail);
+}

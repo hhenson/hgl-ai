@@ -793,7 +793,10 @@ async fn a_review_goes_out_once_usage_has_the_reading_of_the_sign_in() {
         hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
         assert!(resets(&p).is_empty(), "{before}");
 
-        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(
+            ctx.hub.clone(),
+            Default::default(),
+        ));
         let new = record(8, now);
         match usage.doc_get(KEY).await.unwrap() {
             Some(d) => usage.doc_update(KEY, new, d.revision).await.unwrap(),
@@ -894,7 +897,7 @@ fn arch(seq: u64, head: &str) -> Message {
         name: "arch".into()
     });
     m.body["head"] = json!(head);
-    m.body["family"] = json!("family-0");
+    m.body["family"] = json!("claude");
     m
 }
 #[tokio::test]
@@ -1236,10 +1239,13 @@ async fn a_new_writer_invalidates_an_outstanding_stage() {
 
 #[path = "routing/altered.rs"]
 pub(crate) mod altered;
-use altered::{Altered, during, expire, keeping};
+use altered::{Altered, counted, during, expire, keeping};
 
 #[path = "routing/recovery.rs"]
 mod recovery;
+
+#[path = "routing/seats.rs"]
+mod seats;
 
 #[path = "routing/originals.rs"]
 mod originals;

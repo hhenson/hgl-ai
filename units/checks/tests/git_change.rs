@@ -80,6 +80,46 @@ fn only_the_kits_dependencies_may_refresh_each_units_lock() {
 }
 
 #[test]
+fn a_refresh_takes_only_regular_files() {
+    // The link is made in the index: its blob is its target's text.
+    let link = |repo: &Fixture, target: &str| {
+        repo.write("target", target);
+        repo.git(&["add", "target"]);
+        let object = repo.rev(":target");
+        repo.git(&["rm", "-q", "-f", "target"]);
+        let entry = format!("120000,{object},units/tree/Cargo.lock");
+        repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
+        repo.git(&["commit", "-qm", "link"]);
+        repo.git(&["checkout", "-q", "-f", "HEAD"]);
+    };
+    let refused = |repo: &Fixture, base: &str| {
+        assert_output(
+            repo.check("change", &["--base", base]),
+            3,
+            &["one-area", "units/tree/Cargo.lock"],
+        );
+    };
+    let repo = repo();
+    repo.write("kit/Cargo.toml", "b\n");
+    repo.commit();
+    link(&repo, "../cap/Cargo.lock");
+    refused(&repo, "main");
+    // A link that changes its target.
+    let linked = repo.rev("HEAD");
+    repo.write("kit/Cargo.toml", "c\n");
+    repo.commit();
+    link(&repo, "../../kit/Cargo.lock");
+    refused(&repo, &linked);
+    // A link that becomes a file.
+    let linked = repo.rev("HEAD");
+    repo.write("kit/Cargo.toml", "d\n");
+    repo.git(&["rm", "-q", "units/tree/Cargo.lock"]);
+    repo.write("units/tree/Cargo.lock", "d\n");
+    repo.commit();
+    refused(&repo, &linked);
+}
+
+#[test]
 fn a_rename_counts_the_old_path_and_the_new() {
     let repo = repo();
     repo.write("units/tree/src/lib.rs", "a\n");
@@ -128,6 +168,143 @@ fn a_unit_with_the_name_of_another_target_is_refused() {
             &["unit-name", &file, "a reserved name"],
         );
     }
+}
+
+#[test]
+fn a_reserved_unit_may_be_removed_whole() {
+    let repo = repo();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("units/kit/a.rs", "a\n");
+    repo.write("units/kit/b.rs", "b\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.git(&["rm", "-q", "units/kit/a.rs"]);
+    let run = || repo.check("change", &["--base", "main"]);
+    assert_output(run(), 3, &["unit-name", "units/kit/a.rs"]);
+    // Gone from the disk is gone, staged or not.
+    std::fs::remove_file(repo.root().join("units/kit/b.rs")).unwrap();
+    assert_output(run(), 0, &["change: pass"]);
+    // Also a file that only the index has: neither the base nor the disk does.
+    let new = repo.write("units/kit/c.rs", "c\n");
+    repo.git(&["add", "units/kit/c.rs"]);
+    assert_output(run(), 3, &["unit-name", "units/kit/a.rs"]);
+    std::fs::remove_file(new).unwrap();
+    assert_output(run(), 0, &["change: pass"]);
+    repo.commit();
+    assert_output(run(), 0, &["change: pass"]);
+}
+
+#[test]
+fn a_submodule_that_stays_keeps_a_reserved_unit() {
+    let vendor = "units/kit/vendor";
+    for ignored in [false, true] {
+        let repo = repo();
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write("units/kit/a.rs", "a\n");
+        if ignored {
+            repo.ignored_submodule(vendor);
+        } else {
+            repo.stage();
+            repo.pin(vendor, &repo.rev("HEAD"));
+            repo.git(&["commit", "-qm", "submodule"]);
+        }
+        repo.git(&["checkout", "-q", "-B", "change", "main"]);
+        repo.git(&["rm", "-q", "units/kit/a.rs"]);
+        let run = || repo.check("change", &["--base", "main"]);
+        assert_output(run(), 3, &["unit-name", "units/kit/a.rs"]);
+        std::fs::remove_dir(repo.root().join(vendor)).unwrap();
+        assert_output(run(), 0, &["change: pass"]);
+    }
+}
+
+/// `repo`, with a submodule in the kit whose changes git is told not to show.
+fn vendored() -> Fixture {
+    let repo = repo();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.ignored_submodule("kit/vendor");
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo
+}
+
+#[test]
+fn a_pin_of_an_ignored_submodule_is_a_change_of_its_area() {
+    let repo = vendored();
+    let run = || repo.check("change", &["--base", "main", "--json"]);
+    repo.pin("kit/vendor", &repo.rev("main"));
+    // Staged, then committed.
+    assert_output(run(), 0, &["\"areas\":[\"kit\"]"]);
+    repo.git(&["commit", "-qm", "pin"]);
+    assert_output(run(), 0, &["\"areas\":[\"kit\"]"]);
+    repo.write("units/tree/src/lib.rs", "b\n");
+    repo.commit();
+    assert_output(
+        run(),
+        3,
+        &[
+            "one-area",
+            "units/tree/src/lib.rs",
+            "touches kit units/tree",
+        ],
+    );
+}
+
+#[test]
+fn a_batch_counts_the_pin_of_an_ignored_submodule() {
+    let refused = |repo: &Fixture, why: &str| {
+        assert_output(
+            repo.check("change", &["--base", "main"]),
+            3,
+            &["one-area", why],
+        );
+    };
+    // In a member.
+    let repo = vendored();
+    repo.git(&["checkout", "-q", "-b", "pr-11"]);
+    repo.write("units/tree/src/lib.rs", "b\n");
+    repo.stage();
+    repo.pin("kit/vendor", &repo.rev("main"));
+    repo.git(&["commit", "-qm", "both"]);
+    repo.git(&["checkout", "-q", "change"]);
+    repo.merge_member(11);
+    let named = format!(
+        "batch member #11 at {} alone touches kit units/tree",
+        repo.rev("pr-11")
+    );
+    refused(&repo, &named);
+    // In no member: staged over the batch, then in the tree that a merge records.
+    let repo = vendored();
+    repo.pull_request(11, "main", &[("units/tree/src/lib.rs", "b\n")]);
+    repo.merge_member(11);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        0,
+        &["change: pass"],
+    );
+    repo.pin("kit/vendor", &repo.rev("main"));
+    refused(&repo, "the checkout changes kit/vendor");
+    repo.git(&["commit", "-q", "--amend", "--no-edit"]);
+    refused(&repo, "the merge of member #11 has tree");
+}
+
+/// Two names that are no UTF-8 and read the same as text. Linux alone takes such a name on
+/// each of its file systems.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reserved_unit_is_found_by_a_file_whose_name_is_no_text() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+    let repo = repo();
+    let dir = repo.root().join("units/kit");
+    fs::create_dir(&dir).unwrap();
+    let [one, two] = [b"\xfe", b"\xff"].map(|name| dir.join(OsStr::from_bytes(name)));
+    fs::write(&one, "a\n").unwrap();
+    fs::write(&two, "b\n").unwrap();
+    repo.stage();
+    let run = || repo.check("change", &["--base", "main"]);
+    assert_output(run(), 3, &["unit-name", "a reserved name"]);
+    // One goes from the disk, and the other stays.
+    fs::remove_file(&one).unwrap();
+    assert_output(run(), 3, &["unit-name", "a reserved name"]);
 }
 
 /// How a native caller reads a run (README.md, "The native selection"): the one target
@@ -552,6 +729,27 @@ fn a_member_that_crosses_areas_is_refused_where_the_whole_passes() {
     );
 }
 
+/// Each member keeps `unit-name` too, where a later one takes the directory away again. The
+/// one that removes it is not refused.
+#[test]
+fn a_member_that_adds_a_reserved_unit_is_refused_where_the_whole_passes() {
+    let repo = repo();
+    let head = repo.pull_request(11, "main", &[("units/kit/src/lib.rs", "b\n")]);
+    repo.git(&["checkout", "-q", "-b", "pr-12", "pr-11"]);
+    repo.git(&["rm", "-q", "units/kit/src/lib.rs"]);
+    repo.commit();
+    repo.git(&["checkout", "-q", "change"]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    let named = format!("batch member #11 at {head} alone");
+    let (stdout, stderr) = assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &["unit-name", "units/kit/src/lib.rs", &named],
+    );
+    assert!(!format!("{stdout}{stderr}").contains("#12"), "{stdout}");
+}
+
 /// A claim to be a batch that its commits do not prove is refused where the whole keeps one
 /// area too: that may be a member's change that another reverts.
 #[test]
@@ -759,11 +957,17 @@ fn a_member_is_judged_where_its_files_are_on_the_base() {
 }
 
 /// A builder's sandbox does not let a step write into the checkout's object store, and the
-/// replayed merges are objects that the checkout does not have.
+/// replayed merges are objects that the checkout does not have. A privileged runner writes
+/// there whatever the modes say, so the store must also hold what it held.
 #[cfg(unix)]
 #[test]
 fn a_batch_is_read_where_the_object_store_is_read_only() {
-    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+    use std::{
+        collections::BTreeSet,
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
 
     fn set_dirs(dir: &Path, mode: u32) {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -774,6 +978,18 @@ fn a_batch_is_read_where_the_object_store_is_read_only() {
             }
         }
         fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn held(dir: &Path) -> BTreeSet<PathBuf> {
+        let mut paths = BTreeSet::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                paths.extend(held(&entry.path()));
+            }
+            paths.insert(entry.path());
+        }
+        paths
     }
 
     let repo = repo();
@@ -789,12 +1005,12 @@ fn a_batch_is_read_where_the_object_store_is_read_only() {
     repo.git(&["checkout", "-q", "--detach", "main"]);
     repo.git(&["merge", "-q", "-m", "Build merge of a onto b", "change"]);
     let objects = repo.root().join(".git/objects");
+    let before = held(&objects);
     set_dirs(&objects, 0o555);
-    let probe = fs::write(objects.join("probe"), "");
     let out = repo.check("change", &["--base", "main"]);
     set_dirs(&objects, 0o755);
-    assert!(probe.is_err(), "the object store is writable; not as root");
     assert_output(out, 0, &["change: pass"]);
+    assert_eq!(held(&objects), before);
 }
 
 /// A later member's merge attribute does not make a conflict of an earlier merge.

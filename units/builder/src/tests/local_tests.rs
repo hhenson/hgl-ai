@@ -796,6 +796,25 @@ fn a_local_origin_file_url_decodes_escapes_and_accepts_localhost() {
     assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
 }
 
+/// hgl-ai#2266: a clone of a directory whose name ends in two line feeds.
+#[test]
+#[cfg(feature = "integration")]
+fn a_local_origin_that_ends_in_line_feeds_keeps_its_identity() {
+    use crate::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("source\n\n");
+    checkout_with_origin(&source, "https://forge.example.test/owner/hgl_core.git");
+    let review = root.join("review");
+    checkout_with_origin(&review, source.to_str().unwrap());
+    let wrong = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(wrong.status, BuildStatus::NotRun, "{:?}", wrong.reason);
+    assert!(wrong.reason.unwrap_or_default().contains("hgl_core"));
+    assert!(wrong.steps.is_empty(), "{:?}", wrong.steps);
+    let right = local_recipe_summary(root, &review, "hgl_core");
+    assert_eq!(right.status, BuildStatus::Pass, "{:?}", right.reason);
+}
+
 /// Git keeps a literal percent and still decodes an immediately following escape.
 #[test]
 #[cfg(feature = "integration")]
@@ -1196,6 +1215,44 @@ impl crate::exec::Again for Never {
     }
 }
 
+/// The declared artifacts of a step share its limit. Each packed file has it alone.
+#[test]
+fn a_packed_file_leaves_the_limit_of_the_next_one_whole() {
+    use crate::exec::{Cancel, Spent, Tries, Workspace};
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let dir = |name: &str| root.join("work").join(name).display().to_string();
+    let ws = Workspace {
+        src: dir("src"),
+        build: dir("build"),
+        tmp: dir("tmp"),
+        job: Some(root.join("work").display().to_string()),
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    std::fs::create_dir_all(&ws.src).unwrap();
+    for (name, size) in [("a", 600), ("b", 600), ("c", 1001)] {
+        std::fs::write(std::path::Path::new(&ws.src).join(name), vec![0; size]).unwrap();
+    }
+    let ex = Local::new(root.join("builder"), Default::default(), Git::default());
+    for (mut spent, names) in [(Spent::each(), &["a", "b"][..]), (Spent::default(), &["a"])] {
+        let dest = root.join(names.concat());
+        let target = crate::exec::ArtifactTarget {
+            dir: &dest,
+            kept: &[],
+            spent: &mut spent,
+            seen: &mut Default::default(),
+            limit: 1000,
+            again: &mut Tries::new(Default::default()),
+        };
+        let all = ["a", "b", "c"].map(String::from);
+        let got = ex.collect(&ws, ".", &all, &[], target, &Cancel::default());
+        let kept: Vec<_> = names.iter().map(|name| dest.join(name)).collect();
+        assert_eq!(got.files, kept, "{got:?}");
+    }
+}
+
 /// hgl-ai#4038: the destination cannot be made until the first try is over.
 #[test]
 fn a_local_copy_that_the_host_fails_is_tried_again() {
@@ -1375,7 +1432,10 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
         slot: false,
     };
     let collect = |dest: &str, limit: u64, files: usize| {
-        let mut spent = crate::exec::Spent { files, bytes: 0 };
+        let mut spent = crate::exec::Spent {
+            files,
+            ..Default::default()
+        };
         let target = crate::exec::ArtifactTarget {
             dir: &root.path().join(dest),
             kept: &[],

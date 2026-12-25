@@ -75,6 +75,9 @@ pub struct Proof {
     pub platform: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// The proof is a passed run of the unit `integration`. Absent or `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<bool>,
 }
 
 /// The side that changes first.
@@ -174,7 +177,22 @@ pub fn count(list: &List) -> String {
 impl List {
     /// The list of this version of the unit.
     pub fn own() -> Result<Self> {
-        Self::parse(OWN, &holder()?).context("the release list, units/release/release.toml")
+        Self::parse(OWN, &holder()?)
+            .and_then(Self::served)
+            .context("the release list, units/release/release.toml")
+    }
+
+    /// The list, if this version of the unit serves all of it. Nothing proves a cut by the
+    /// unit `integration` before hgl-ai#5156.
+    pub fn served(self) -> Result<Self> {
+        for r in &self.releases {
+            ensure!(
+                r.proof.iter().all(|p| p.integration.is_none()),
+                "{}: this version does not serve a proof with `integration`",
+                r.repo
+            );
+        }
+        Ok(self)
     }
 
     /// `holder` is the repository that holds the list: an entry without `repo` is of it.
@@ -322,6 +340,10 @@ impl Entry {
             self.rehearsal == Rehearsal::None || !self.how.workflows().is_empty(),
             "there is no workflow to rehearse"
         );
+        ensure!(
+            self.pypi.is_empty() || !self.how.target_names().contains(&"pypi"),
+            "a target is named `pypi`, as the check of the PyPI packages is"
+        );
         if let Some(note) = &self.note {
             ensure!(
                 note.matches("{version}").count() == 1
@@ -336,8 +358,22 @@ impl Entry {
                 "a need's key must be a dotted TOML key"
             );
         }
-        let platforms = self.proof.iter().map(|p| p.platform.as_str());
-        unique(platforms, component, "proof platforms")?;
+        for p in &self.proof {
+            ensure!(
+                p.integration != Some(false),
+                "a proof's `integration` is `true` or absent"
+            );
+            ensure!(
+                p.integration.is_none() || p.status.is_none(),
+                "a proof has `integration` or a `status`, not both"
+            );
+        }
+        // A platform may have one of each kind.
+        for integration in [None, Some(true)] {
+            let of_kind = self.proof.iter().filter(|p| p.integration == integration);
+            let platforms = of_kind.map(|p| p.platform.as_str());
+            unique(platforms, component, "proof platforms")?;
+        }
         let mut statuses = self.proof.iter().filter_map(|p| p.status.as_deref());
         ensure!(statuses.all(text), "a proof has no valid commit status");
         unique(
@@ -507,7 +543,7 @@ impl Release {
         self.trigger.validate()?;
         unique(
             self.targets.iter().map(Target::name),
-            component,
+            target_name,
             "publish target names",
         )?;
         self.targets.iter().try_for_each(Target::validate)
@@ -718,6 +754,13 @@ impl How {
         }
     }
 
+    fn target_names(&self) -> Vec<&str> {
+        match self {
+            Self::Sources(r) => r.targets.iter().map(Target::name).collect(),
+            Self::Adapter(r) => r.target.iter().map(|t| t.name.as_str()).collect(),
+        }
+    }
+
     pub fn next(&self) -> Next {
         match self {
             Self::Sources(r) => r.version.next,
@@ -832,7 +875,7 @@ impl How {
         );
         unique(
             r.target.iter().map(|t| t.name.as_str()),
-            component,
+            target_name,
             "publish target names",
         )
     }
@@ -942,6 +985,12 @@ fn component(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
         && !s.ends_with('.')
         && !s.contains("..")
+}
+
+/// A target's name, so that `check-` and it is a step that the run, `settle` and the
+/// published event can all hold (`file.release.release.v1`).
+fn target_name(s: &str) -> bool {
+    component(s) && s.len() <= 94 && !s.starts_with('_')
 }
 
 fn dotted(key: &str) -> bool {

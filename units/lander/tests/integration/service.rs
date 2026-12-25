@@ -14,12 +14,14 @@ use hgl_ai_lander::{
 };
 use std::sync::Mutex;
 
+mod ahead;
 mod attempt;
 mod byhand;
 mod follow;
 mod loss;
 mod matrix;
 mod merge;
+mod queue_renew;
 mod renew;
 mod repository;
 mod skip;
@@ -150,6 +152,21 @@ pub(super) enum Work {
     Planned(&'static str, &'static [(&'static str, bool)]),
     /// Passes all but this target on this system, which stays silent.
     Without(&'static str, &'static str),
+    /// Passes all, and none before it was asked for this many.
+    Together(usize),
+    /// Passes all but this target, whose build is recorded and does not end.
+    Slow(&'static str),
+    /// Passes all but this target, whose requests always come too late.
+    Late(&'static str),
+    /// The first target is as in `Late`, the second as in `Slow`.
+    LateAndSlow(&'static str, &'static str),
+    /// Passes all but this target. Its build is recorded, no reply about it can be read,
+    /// and it has no verdict. `true`: the build passes.
+    Lost(&'static str, bool),
+    /// Passes all but this target. Its requests for another system than Linux come too late.
+    /// The build for Linux is recorded and does not end, and the first reply about it cannot
+    /// be read.
+    LateAndLost(&'static str),
     /// Passes, with another test recipe for this target.
     Swapped(&'static str),
 }
@@ -261,6 +278,9 @@ impl Fleet {
         let made = lander.stream_state("evt.forge.pr").await?.created;
         let seen =
             |pr| json!({"visit":visit_of(&rig.visit, pr),"after":0,"made":made,"told":u64::MAX});
+        // Its head is there before any other document. The next start adds the time of the seats.
+        let head = json!({"made":made,"through":0,"missing":[],"pages":[],"facts":0});
+        lander.doc_create(EVIDENCE, head).await?;
         lander
             .doc_create(VISITS, json!({"seen":{"34":seen(34),"35":seen(35)}}))
             .await?;
@@ -270,7 +290,7 @@ impl Fleet {
             connect("tester"),
             work,
             gates.clone(),
-            rig.staged.tree.clone(),
+            rig.primary.clone(),
         );
         let builder = tokio::spawn(async move { play.await.expect("played gate") });
         let (adaptor, _playing) = adaptor::Adaptor::play(connect("forge"), adaptor::Events::Hub);
@@ -431,9 +451,10 @@ async fn play_gate(
     tester: Arc<dyn Hub>,
     work: Work,
     gates: Arc<Mutex<Vec<Message>>>,
-    tree: String,
+    ws: Arc<GitWorkspace>,
 ) -> Result<()> {
     let mut requests = builder.requests("builder").await?;
+    let mut waiting = Vec::new();
     while let Some(delivery) = requests.next().await {
         let delivery = delivery?;
         let m = delivery.message.clone().unwrap();
@@ -445,6 +466,12 @@ async fn play_gate(
         let refusal = match work {
             Work::Refused => Some("no builder of the platform"),
             Work::Once(why) if nth == 1 => Some(why),
+            Work::Late(unit) | Work::LateAndSlow(unit, _) if m.body["unit"] == unit => {
+                Some("late: received after its until")
+            }
+            Work::LateAndLost(unit) if m.body["unit"] == unit && m.body["platform"] != "linux" => {
+                Some("late: received after its until")
+            }
             _ => None,
         };
         if let Some(why) = refusal {
@@ -460,15 +487,50 @@ async fn play_gate(
             .doc_get(&format!("doc.builder.build.{id}"))
             .await?
             .is_some();
-        builder.answer(&m, reply.body(&m.env.id)).await?;
-        delivery.ack().await?;
+        let slow = match work {
+            Work::Slow(unit)
+            | Work::LateAndSlow(_, unit)
+            | Work::Lost(unit, _)
+            | Work::LateAndLost(unit) => m.body["unit"] == unit,
+            _ => false,
+        };
+        // As the builder does, before its answer.
+        if slow && !known {
+            let queued = json!({"id":id,"status":"queued"});
+            let key = format!("doc.builder.build.{id}");
+            builder.doc_create(&key, queued).await?;
+        }
         let silent = match work {
             Work::Silent => true,
+            Work::Slow(_) | Work::LateAndSlow(..) | Work::LateAndLost(_) => slow,
+            Work::Lost(_, built) => slow && !built,
             Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
             Work::LinuxAsX86 => m.body["platform"] != "linux",
             _ => false,
         };
-        if !known && !silent {
+        // Git runs before the answer, so that the events follow that at once.
+        let tree = match known || silent {
+            true => None,
+            false => {
+                let [base, head] = ["base", "head"].map(|k| m.body[k].as_str().unwrap());
+                ws.merge_tree(base, head).await?
+            }
+        };
+        let body = match work {
+            // It states no outcome, so the lander knows as much as without a reply.
+            Work::Lost(..) if slow => json!({"id":m.env.id}),
+            Work::LateAndLost(_) if slow && !known => json!({"id":m.env.id}),
+            _ => reply.body(&m.env.id),
+        };
+        builder.answer(&m, body).await?;
+        delivery.ack().await?;
+        if let Some(tree) = tree {
+            waiting.push((m, id, tree));
+        }
+        if matches!(work, Work::Together(all) if nth < all) {
+            continue;
+        }
+        for (m, id, tree) in waiting.drain(..) {
             answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
         }
     }
@@ -542,13 +604,16 @@ async fn answer_gate(
     }
     let mut build = built.clone();
     build["asked"] = json!({"request":m.to_json()});
-    builder
-        .doc_create(&format!("doc.builder.build.{id}"), build)
-        .await?;
+    let key = format!("doc.builder.build.{id}");
+    match builder.doc_get(&key).await? {
+        Some(queued) => builder.doc_update(&key, build, queued.revision).await?,
+        None => builder.doc_create(&key, build).await?,
+    };
     let event = Draft::new("evt.builder.built", built.clone()).v(2);
     let event = event.id(format!("built-{id}")).about(about.clone());
     builder.publish(event).await?;
-    if work == Work::BuildFails {
+    let untested = matches!(work, Work::Lost(unit, _) if m.body["unit"] == unit);
+    if untested || work == Work::BuildFails {
         return Ok(());
     }
     let mut run: Value = serde_json::from_str(include_str!(
@@ -2272,6 +2337,8 @@ async fn a_later_platform_that_cannot_be_planned_leaves_the_turn_to_the_next() -
     let (fleet, hub) = Fleet::on_memory(Work::LinuxAsX86).await?;
     let units = "[github.gate.demo.units.demo]\nverdicts=['macos-arm64','linux-arm64']\n";
     Fleet::rows(fleet.dir.path(), units)?;
+    // The turn of one alone.
+    fleet.figures("gates_ahead=1")?;
     let s = &fleet.rig.staged;
     let ws = &fleet.rig.primary;
     let files = [("a", "3\n"), ("tests.toml", TESTS)];
@@ -2301,17 +2368,23 @@ async fn a_later_platform_that_cannot_be_planned_leaves_the_turn_to_the_next() -
 
 /// The facts of PR 34 and task 12, as those of PR 35 and task 13.
 fn for_35(facts: &[Message], from: &str, head: &str) -> Vec<Message> {
+    for_other(facts, from, head, 1)
+}
+
+/// The same, as those of the pull request and the task this many after them.
+fn for_other(facts: &[Message], from: &str, head: &str, n: u64) -> Vec<Message> {
+    let (pr, task) = (34 + n, 12 + n);
     let one = |m: &Message| {
         let mut v = m.to_json();
-        v["env"]["id"] = json!(format!("{}-b", m.env.id));
+        v["env"]["id"] = json!(format!("{}-other-{n}", m.env.id));
         let text = v.to_string().replace(from, head);
         let text = text
-            .replace("\"pr\":34", "\"pr\":35")
-            .replace("\"issue\":12", "\"issue\":13");
-        let text = text.replace("\"number\":12", "\"number\":13");
+            .replace("\"pr\":34", &format!("\"pr\":{pr}"))
+            .replace("\"issue\":12", &format!("\"issue\":{task}"));
+        let text = text.replace("\"number\":12", &format!("\"number\":{task}"));
         let text = text
-            .replace("\"request\":20", "\"request\":21")
-            .replace("-demo-12", "-demo-13");
+            .replace("\"request\":20", &format!("\"request\":{}", 20 + n))
+            .replace("-demo-12", &format!("-demo-{task}"));
         Message::decode(text.as_bytes(), m.place.clone()).unwrap()
     };
     facts.iter().map(one).collect()
@@ -2877,6 +2950,105 @@ async fn an_evt_made_again_after_the_attempt_was_saved_stops_the_push() -> Resul
     assert!(stated(&hub, LANDED).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     assert!(health(&fleet).await?.contains(REMADE));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: every other request waits behind an ask, so it does not wait for the lease of
+/// another holder.
+#[tokio::test]
+async fn an_ask_does_not_wait_for_the_lease_of_another() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let hub = fleet.hub("lander");
+    let other = hgl_ai_kit::lock_acquire(hub, KEY, "other", seconds(200)).await?;
+    // The clock stands still.
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    not_now(&reply, "is held by other");
+    assert!(other.release().await?);
+    let next = fleet.landing().id("land-34-2");
+    let reply = fleet.ask("coordinator", next).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: the drop could not begin, and the repository is followed when the kit asks
+/// again. A dispatch document would say that this lander had served it.
+#[tokio::test]
+async fn a_drop_that_did_nothing_makes_no_queue_of_a_repository_followed_since() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, mut running) = fleet.start(fleet.site()).await?;
+    hub.cut(KEY, 0);
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":1,"id":"land-34"});
+    let body = json!({"way":"drop","item":item,"reason":"stuck"});
+    let request = Draft::new("req.lander.override", body).id("drop-1");
+    let (reply, changed) = tokio::join!(fleet.ask("operator", request), async {
+        running.wait(|s| s.deferred.len() == 1).await;
+        let changed = follow::settings(&fleet, "followed=true");
+        fleet.clock.advance(seconds(30));
+        changed
+    });
+    changed?;
+    let reply = reply?;
+    assert_eq!(reply.state, Said::Refused, "{reply:?}");
+    assert!(reply.reason.unwrap().contains("another lander"));
+    assert_eq!(fleet.hub("lander").doc_get(KEY).await?, None);
+    assert!(!health(&fleet).await?.contains("holds a lease"));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: the save of an ask fails, and so does letting go of the lease. That is this
+/// lander's own lease, so the ask does not wait for its end.
+#[tokio::test]
+async fn an_ask_takes_back_the_lease_that_its_own_lander_could_not_let_go() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let writes = || hub.writes().into_iter().filter(|w| w.name == KEY);
+    let token = |w: hgl_ai_kit::Doc| w.value["_lease"]["token"].clone();
+    let before = fleet.hub("lander").doc_get(KEY).await?.map(token);
+    let known = writes().count();
+    // The save, then the release.
+    hub.cut(KEY, 0);
+    hub.cut(KEY, 0);
+    let next = fleet.landing().id("land-34-2");
+    // The clock stands still.
+    let reply = tokio::select! {
+        biased;
+        reply = fleet.ask("coordinator", next) => reply?,
+        () = idle.notified() => panic!("the ask waits for its own lease"),
+    };
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let after = fleet.hub("lander").doc_get(KEY).await?.map(token);
+    assert_ne!(after, before);
+    // No write let the lease go.
+    assert!(writes().skip(known).all(|w| w.value["_lease"].is_object()));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: a dropped head whose fence cannot be read is met after EVT was made again. The
+/// copy of the old EVT cannot say whether the branch came back since, so nothing is decided.
+#[tokio::test]
+async fn a_lost_fence_is_not_judged_by_the_evidence_of_another_evt() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let ask = async |who: &str, id: &str| fleet.ask(who, fleet.landing().id(id)).await;
+    ask("owner", "owner-1").await?;
+    dropped(&fleet, "owner-1", "drop-1").await?;
+    // Its save moves the fence to its document.
+    assert_eq!(ask("owner", "owner-2").await?.state, Said::Accepted);
+    let head = &fleet.rig.staged.head;
+    let fence = format!("doc.lander.fence.demo.34.12.{head}");
+    unread::spoil(&fleet, &fence, &json!("text")).await?;
+    hub.remake_stream("EVT");
+    let reply = ask("coordinator", "late-1").await?;
+    not_now(&reply, "not known to be of this EVT");
+    assert_eq!(fleet.asks().await?[0]["request"], "owner-2");
     running.stop().await?;
     Ok(())
 }

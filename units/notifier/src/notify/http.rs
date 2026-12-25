@@ -7,7 +7,7 @@ use super::{Notification, Priority, chain, one_line, secret};
 /// Bound on the response text kept in a failure reason.
 const REASON_TEXT: usize = 200;
 
-/// `POST <url>`: the body is the title and the link; `Title` (its first line), `Priority`, `Click` and
+/// `POST <url>`: the body is the text and the link; `Title` (the title's first line), `Priority`, `Click` and
 /// `Tags` headers; a bearer token from `token_file` for a protected topic.
 pub(crate) async fn ntfy(
     http: &reqwest::Client,
@@ -21,7 +21,7 @@ pub(crate) async fn ntfy(
         .header("Priority", ntfy_priority(n.priority))
         .header("Click", header_url(&n.link))
         .header("Tags", "hgl-ai")
-        .body(format!("{}\n{}\n", n.title, n.link));
+        .body(format!("{}\n{}\n", n.text(), n.link));
     if let Some(f) = token_file {
         req = req.bearer_auth(secret::read(f).await?);
     }
@@ -42,7 +42,7 @@ fn ntfy_priority(p: Priority) -> &'static str {
     }
 }
 
-/// `POST` `{"text": "<title>\n<link>"}` to the webhook URL held in `webhook_file`. The
+/// `POST` `{"text": "<text>\n<link>"}` to the webhook URL held in `webhook_file`. The
 /// URL is a secret: no reason or log names it.
 pub(crate) async fn slack(
     http: &reqwest::Client,
@@ -54,7 +54,7 @@ pub(crate) async fn slack(
         Ok(u) if matches!(u.scheme(), "https" | "http") => {}
         _ => return Err(format!("{webhook_file}: not an http(s) URL")),
     }
-    let body = serde_json::json!({ "text": format!("{}\n{}", slack_escape(&n.title), n.link) });
+    let body = serde_json::json!({ "text": format!("{}\n{}", slack_escape(&n.text()), n.link) });
     let resp = http
         .post(url)
         .header("Content-Type", "application/json")

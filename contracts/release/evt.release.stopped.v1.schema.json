@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.release.stopped: a release run or a sync does not go on until a person acts (hgl-ai#4564; the design on hgl-ai#4341, section 5). New: v2 has no such event. It is for the operator, who is no seat and gets no note, so it goes the way of evt.builder.fault: the notifier sends it, at once where a row of `urgent` in the rules names it, to the channel that the owner and the operator both read. `env.about` names the repository alone. What is a stop: the `stop` of doc.release.run; a sync that stopped; and whatever else a run waits for that neither the unit nor an agent brings, such as a build that was not run. What is still tried again, what an issue asks of the agents, and what another run or sync under way brings is none, and sends nothing. One event for a stop, not at each tick and not again after a restart: `env.id` is the stop's. The unit makes it when the stop begins and writes it down before it sends, so an event sent again keeps it, and two stops never share one, also not in the same second. A stop is of one `cause` and, where that names something, one `of`, never of the wording of `reason`. It begins when the unit meets that, and ends when the unit finds it gone: the run went on (`again`), the build has a fresh attempt, the sync passed or came past the check that stopped it. Met again after that, it is a new stop. A try that fails before it comes to that check ends nothing, nor does a restart. Two stops at one time, such as builds on two platforms, are two events.",
+  "type": "object",
+  "required": [
+    "what",
+    "cause",
+    "reason",
+    "at"
+  ],
+  "properties": {
+    "what": {
+      "description": "`run`: the release run of the repository. `sync`: its sync with GitHub.",
+      "type": "string",
+      "enum": [
+        "run",
+        "sync"
+      ]
+    },
+    "cause": {
+      "description": "What has to be mended. Two things that need another repair have another `cause` or another `of`. Open list: `stopped`, `not_run`, `need`, `no_receipt`, `setting`, `foreign_commit`, `pin`, `no_main`, `other_tree`, `submodule`, `limit`; a reader takes any other as \"other\". run: `stopped`, the `stop` of doc.release.run, whose `id` is `env.id`. `not_run`, a release build or its test run was not run. `need`, a needed release or commit that no run or sync under way brings. `no_receipt`, a landing that no receipt can name, so that only `override publish` passes it. `setting`, a setting or a label that is wrong or missing. sync: `foreign_commit`, the side that is brought up holds a commit of its own. `pin`, a commit that it pins is not on GitHub's `main`. `no_main`, GitHub has no `main`. `other_tree`, GitHub's `main` holds the forge's and has another tree. `submodule`, a submodule that cannot be read. `limit`, an act that failed until the limit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "of": {
+      "description": "What the cause names. Absent where it names nothing. `not_run`: the id of the build or the test run. `need`: the repository and the version or commit, with a space between. `no_receipt`: the landing's commit. `setting`: its name. `foreign_commit`: that commit. `pin`: the repository whose commit is pinned. `other_tree`: the commit of GitHub's `main`. `submodule`: its path, where one is known. `limit`: `read-forge`, `read-github`, `push-forge` or `push-github`, and where that was refused `:` and the HTTP status, such as `push-github:403`.",
+      "type": "string",
+      "minLength": 1
+    },
+    "reason": {
+      "description": "Why, in one line for a person, as `hgl-ai release status` shows it. It never holds a secret.",
+      "type": "string",
+      "minLength": 1
+    },
+    "command": {
+      "description": "The way on, as `hgl-ai release status` shows it. Absent where a person has to put something right first and `reason` says what.",
+      "type": "string",
+      "minLength": 1
+    },
+    "at": {
+      "description": "When the stop began. An event can be sent later than that, such as after a restart. It tells no two stops apart: `env.id` does.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "run": {
+      "description": "run: the `id` of doc.release.run.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "step": {
+      "description": "run: the `name` of the step, as doc.release.run has it.",
+      "type": "string",
+      "pattern": "^[a-z][A-Za-z0-9._-]{0,99}$"
+    },
+    "version": {
+      "description": "run: the version to release. Absent where it is not known yet.",
+      "type": "string",
+      "pattern": "^[0-9][0-9A-Za-z.+-]{0,63}$"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "what": {
+          "const": "run"
+        }
+      },
+      "required": [
+        "run",
+        "step"
+      ]
+    },
+    {
+      "properties": {
+        "what": {
+          "const": "sync"
+        }
+      }
+    }
+  ]
+}

@@ -232,7 +232,8 @@ fn seat(v: &Value) -> bool {
     }
 }
 
-fn turn(b: &Value) -> Result<()> {
+fn turn(b: &Value, v: u32) -> Result<()> {
+    let schema = format!("evt.bridge.turn.v{v}");
     let id = b["id"].as_str().context("missing turn id")?;
     let (stamp, suffix) = id.split_once('-').context("turn id")?;
     ensure!(
@@ -248,7 +249,7 @@ fn turn(b: &Value) -> Result<()> {
     // A round end names no role. Any other name must be the contract's.
     ensure!(
         b.get("role").is_none_or(|role| crate::schema::accepts_at(
-            "evt.bridge.turn.v2",
+            &schema,
             "#/properties/role",
             role
         )),
@@ -260,7 +261,7 @@ fn turn(b: &Value) -> Result<()> {
                 && b["outcome"] == "clean"
                 && b["seat"]["kind"] == "worker"
                 && b["notes"].as_array().is_some_and(|n| !n.is_empty())
-                && crate::schema::accepts_at("evt.bridge.turn.v2", "#/properties/idle", idle),
+                && crate::schema::accepts_at(&schema, "#/properties/idle", idle),
             "invalid idle"
         );
     }
@@ -301,7 +302,11 @@ fn turn(b: &Value) -> Result<()> {
         Some("ended") => ensure!(b["duration_ms"].is_u64(), "missing duration"),
         Some("failed") => ensure!(
             b["ending"]["kind"].is_string()
-                && (b["ending"]["kind"] != "limit" || b["ending"].get("limit").is_some()),
+                && (b["ending"]["kind"] != "limit" || b["ending"].get("limit").is_some())
+                && (b["ending"]["kind"] != "refused"
+                    || b["ending"]["why"]
+                        .as_str()
+                        .is_some_and(|why| !why.is_empty())),
             "missing ending"
         ),
         _ => bail!("unknown phase"),
@@ -604,9 +609,9 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 _ => bail!("invalid issue event"),
             }
         }
-        ("evt.bridge.turn", 2) => {
+        ("evt.bridge.turn", v @ (2 | 3)) => {
             ensure!(bridge, "invalid turn sender");
-            turn(b)?;
+            turn(b, v)?;
             // The deputy answers the owner. Its turn can name the task that
             // the thread is about, yet is no work on it. One that claims to
             // write goes on, so that the task's writers refuse it.
@@ -781,6 +786,9 @@ pub(crate) struct Resent {
     /// After a failed turn: which try in a row this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<usize>,
+    /// That turn ended `busy` (#5040).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
     /// The send-back of a refused commit, and no repeat of a request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
@@ -966,7 +974,7 @@ impl Step {
             trigger: self.trigger,
             worker: &self.worker,
             binding: &self.choice.as_ref().unwrap().binding,
-            again: false,
+            life: None,
             over: self.asked.as_ref().is_some_and(|a| a.over),
         }
     }
@@ -1024,15 +1032,16 @@ pub(crate) struct Bind<'a> {
     pub trigger: u64,
     pub worker: &'a Worker,
     pub binding: &'a crate::Binding,
-    /// The task's issue was opened again: a cleared worker can be bound.
-    pub again: bool,
+    /// The EVT place of the event that opened the task's issue again. None in
+    /// the first life. With one, a cleared worker can be bound.
+    pub life: Option<u64>,
     /// Write over what a host that does not answer left open.
     pub over: bool,
 }
 
 impl Bind<'_> {
-    pub fn again(self, again: bool) -> Self {
-        Self { again, ..self }
+    pub fn of_life(self, life: Option<u64>) -> Self {
+        Self { life, ..self }
     }
     pub fn parts(&self) -> Value {
         let mut body = json!(self.binding);
@@ -1042,8 +1051,9 @@ impl Bind<'_> {
     pub fn bind(&self) -> Draft {
         let mut body = self.parts();
         body["step"] = json!(self.id);
-        if self.again {
+        if let Some(life) = self.life {
             body["again"] = json!(true);
+            body["life"] = json!(life);
         }
         if self.over {
             body["over"] = json!(true);
@@ -1068,6 +1078,7 @@ impl Bind<'_> {
         body.remove("account");
         body.remove("model");
         body.remove("again");
+        body.remove("life");
         body.remove("over");
         body.insert("void".into(), json!(true));
         request

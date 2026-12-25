@@ -5,7 +5,7 @@ const DEBUG: &str = "evt-0034-7c1e";
 const RUN: &str = "20261218-170500-9c2e41";
 
 /// The ask is on the hub, and its row in the document `name` of its asker.
-async fn ask_for_a_debugger(w: &W, name: &str) {
+pub(super) async fn ask_for_a_debugger(w: &W, name: &str) {
     let hub = w.h.p.connect(&w.h.p.identity("bridge"));
     let body = json!({"ask":"debug","run":RUN,"text":"Investigate"});
     let event = Draft::new("evt.roles.asked", body).id(DEBUG).about(demo());
@@ -17,7 +17,7 @@ async fn ask_for_a_debugger(w: &W, name: &str) {
     .await;
 }
 
-fn words(hub: &MemoryHub) -> Vec<Message> {
+pub(super) fn words(hub: &MemoryHub) -> Vec<Message> {
     let stored = hub.stored().into_iter().map(|s| s.decode().unwrap());
     stored.filter(|m| m.env.kind == "note.report").collect()
 }
@@ -26,7 +26,8 @@ fn words(hub: &MemoryHub) -> Vec<Message> {
 async fn a_worker_goes_on_when_no_report_came_in_time() {
     let mut w = W::new().await;
     w.h.opts.tuning.helper_report_s = 120;
-    w.roles.answers(quiet());
+    // A writer's turn with no round end would owe one, which runs alone after it.
+    w.roles.answers(wrote(H1));
     let running = w.start().await;
     w.bind("impl", 1).await;
     ask_for_a_debugger(&w, DOC).await;
@@ -45,6 +46,41 @@ async fn a_worker_goes_on_when_no_report_came_in_time() {
     running.stop().await.unwrap();
     let running = w.start().await;
     w.beats(2).await;
+    assert_eq!(words(&w.h.p.hub).len(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The coordinator refuses the ask: the wait ends at once, with its text.
+#[tokio::test(start_paused = true)]
+async fn a_worker_goes_on_when_the_coordinator_refuses_its_ask() {
+    let mut w = W::new().await;
+    // A writer's turn with no round end would owe one, which runs alone after it.
+    w.roles.answers(wrote(H1));
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    ask_for_a_debugger(&w, DOC).await;
+    w.beats(1).await;
+    assert!(w.roles.runs().is_empty());
+    let text = "No debugger starts: the role `debug` has no entry in the mix.";
+    let body = json!({"of":"debug","ask":DEBUG,"run":RUN,"text":text});
+    let about = kit::About {
+        ask: Some(DEBUG.into()),
+        ..demo()
+    };
+    let note = Draft::new("note.report", body).v(3);
+    let note = note.id("refusal").about(about);
+    let hub = w.h.p.connect("coordinator");
+    let place = hub.send_note_to(&worker("impl"), note).await.unwrap().place;
+    w.h.ack(&place).await;
+    let doc = w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+    assert_eq!(doc["asks"], json!([]));
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), [json!("refusal")]);
+    let given = &runs[0]["notes"][0];
+    assert_eq!(given["matched"]["id"], DEBUG);
+    assert_eq!(given["note"]["body"]["text"], text);
+    // The bridge adds no word of its own.
     assert_eq!(words(&w.h.p.hub).len(), 1);
     running.stop().await.unwrap();
     w.check();

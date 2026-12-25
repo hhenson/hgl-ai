@@ -3,8 +3,12 @@
 //! health check, so a change needs no restart. A bad value keeps the last
 //! good one of its own key, and the health check names both.
 use crate::Settings;
-use hgl_ai_kit::{Check, settings};
+use hgl_ai_kit::{
+    Check, command,
+    settings::{self, ConfigError},
+};
 use std::{
+    io::ErrorKind,
     ops::RangeInclusive,
     path::PathBuf,
     sync::{Mutex, PoisonError},
@@ -61,6 +65,27 @@ pub struct Tuning {
     /// 1 if the forge adaptor states that a head does not merge only once the
     /// forge has checked it. Such a statement then sends work back by itself.
     pub forge_conflicts: usize,
+    /// Seconds for which a statement of a reviewer's seat stands for each
+    /// repeat of it. The next one after that routes the task again.
+    pub seat_repeat_s: usize,
+    /// Documents asked for at once.
+    pub document_reads: usize,
+    /// Seconds before work that was not run is first asked for again, where
+    /// the rules name no wait.
+    pub not_run_wait_seconds: usize,
+    /// Seconds that the command `override` waits for its answer, without
+    /// `--wait`.
+    pub override_request_seconds: usize,
+    /// Seconds that the command `again` waits for its answer. In a turn the
+    /// bridge sets the request's own deadline, and this ends only the command.
+    pub again_request_seconds: usize,
+}
+
+/// The part of the unit's table that a command needs. The host file of an
+/// operator can have no such table.
+#[derive(serde::Deserialize)]
+struct Own {
+    tuning: Option<toml::Value>,
 }
 
 impl Default for Tuning {
@@ -87,6 +112,11 @@ impl Default for Tuning {
             failed_turn_tries: 3,
             accounts_look_seconds: 5,
             forge_conflicts: 0,
+            seat_repeat_s: 300,
+            document_reads: 64,
+            not_run_wait_seconds: 60,
+            override_request_seconds: 300,
+            again_request_seconds: 70,
         }
     }
 }
@@ -97,7 +127,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 21] = [
+const KEYS: [Key; 26] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -208,9 +238,56 @@ const KEYS: [Key; 21] = [
         range: 0..=1,
         slot: |t| &mut t.forge_conflicts,
     },
+    Key {
+        name: "seat_repeat_s",
+        // 0 routes each repeat.
+        range: 0..=86_400,
+        slot: |t| &mut t.seat_repeat_s,
+    },
+    Key {
+        name: "document_reads",
+        range: 1..=1024,
+        slot: |t| &mut t.document_reads,
+    },
+    Key {
+        name: "not_run_wait_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.not_run_wait_seconds,
+    },
+    Key {
+        name: "override_request_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.override_request_seconds,
+    },
+    Key {
+        name: "again_request_seconds",
+        range: 1..=3600,
+        slot: |t| &mut t.again_request_seconds,
+    },
 ];
 
 impl Tuning {
+    /// The figures of a command that ends, and what its host file asks for in
+    /// vain. A turn can have no host file: then the defaults.
+    pub fn of_command(ctx: &command::Ctx) -> (Self, Vec<String>) {
+        let mut tuning = Self::default();
+        let Ok(path) = ctx.host_file() else {
+            return (tuning, Vec::new());
+        };
+        let bad = match settings::load_from::<Own>(&path, "coordinator") {
+            Ok(own) => tuning.apply(own.tuning.as_ref()),
+            Err(ConfigError::Read { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Vec::new()
+            }
+            Err(ConfigError::Read { source, .. }) => {
+                vec![format!("the host file cannot be read ({})", source.kind())]
+            }
+            // The parser's error can quote the file, so it is not shown.
+            Err(_) => vec!["the host file does not hold valid coordinator settings".into()],
+        };
+        (tuning, bad)
+    }
+
     /// The same figures, with the text a review quotes left whole.
     pub(crate) fn uncut(self) -> Self {
         Self {
@@ -351,7 +428,10 @@ mod tests {
                     land_retry_seconds = 90\nland_valid_seconds = 172800\n\
                     step_tries = 5\nstep_retry_seconds = 70\nstep_reason_bytes = 500\n\
                     not_run_tries = 1\nfailed_turn_tries = 2\n\
-                    accounts_look_seconds = 9\nforge_conflicts = 1";
+                    accounts_look_seconds = 9\nforge_conflicts = 1\n\
+                    seat_repeat_s = 60\ndocument_reads = 16\n\
+                    not_run_wait_seconds = 20\noverride_request_seconds = 40\n\
+                    again_request_seconds = 50";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
@@ -375,6 +455,11 @@ mod tests {
             failed_turn_tries: 2,
             accounts_look_seconds: 9,
             forge_conflicts: 1,
+            seat_repeat_s: 60,
+            document_reads: 16,
+            not_run_wait_seconds: 20,
+            override_request_seconds: 40,
+            again_request_seconds: 50,
         };
         assert_eq!(t, first);
 
@@ -388,7 +473,10 @@ mod tests {
                      land_retry_seconds = 86401\nland_valid_seconds = 86400\n\
                      step_tries = 0\nstep_retry_seconds = 0\nstep_reason_bytes = 63\n\
                      not_run_tries = 21\nfailed_turn_tries = 21\n\
-                     accounts_look_seconds = 0\nforge_conflicts = 2\nother = 1";
+                     accounts_look_seconds = 0\nforge_conflicts = 2\n\
+                     seat_repeat_s = 86401\ndocument_reads = 0\n\
+                     not_run_wait_seconds = 0\noverride_request_seconds = 0\n\
+                     again_request_seconds = 3601\nother = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
             t,
@@ -420,6 +508,11 @@ mod tests {
                 "failed_turn_tries is 21, not an integer from 0 to 20",
                 "accounts_look_seconds is 0, not an integer from 1 to 3600",
                 "forge_conflicts is 2, not an integer from 0 to 1",
+                "seat_repeat_s is 86401, not an integer from 0 to 86400",
+                "document_reads is 0, not an integer from 1 to 1024",
+                "not_run_wait_seconds is 0, not an integer from 1 to 86400",
+                "override_request_seconds is 0, not an integer from 1 to 86400",
+                "again_request_seconds is 3601, not an integer from 1 to 3600",
                 "unknown key other",
             ]
         );
@@ -434,6 +527,48 @@ mod tests {
         // A key taken out of the file, or the whole table, is the default.
         assert!(t.apply(None).is_empty());
         assert_eq!(t, Tuning::default());
+    }
+
+    #[test]
+    fn a_command_takes_the_figures_of_a_host_file_or_the_defaults() {
+        let name = format!("coordinator-{}-command.toml", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let ctx = command::Ctx {
+            host_file: Some(path.clone()),
+            ..Default::default()
+        };
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(Tuning::of_command(&ctx), (Tuning::default(), Vec::new()));
+
+        // An operator's file has no table of this unit, or a part of one.
+        for (text, wait, bad) in [
+            ("[hub]\n", 300, 0),
+            ("[coordinator.tuning]\noverride_request_seconds = 7\n", 7, 0),
+            (
+                "[coordinator.tuning]\noverride_request_seconds = 0\n",
+                300,
+                1,
+            ),
+            ("[coord", 300, 1),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let (tuning, found) = Tuning::of_command(&ctx);
+            assert_eq!(
+                (tuning.override_request_seconds, found.len()),
+                (wait, bad),
+                "{text}"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+
+        // A file that is there and cannot be read is no missing one.
+        let ctx = command::Ctx {
+            host_file: Some(std::env::temp_dir()),
+            ..Default::default()
+        };
+        let (tuning, found) = Tuning::of_command(&ctx);
+        assert_eq!((tuning, found.len()), (Tuning::default(), 1));
+        assert!(found[0].contains("cannot be read"), "{}", found[0]);
     }
 
     #[test]

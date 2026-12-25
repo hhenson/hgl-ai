@@ -324,6 +324,105 @@ fn a_list_that_contradicts_itself_is_refused() {
     assert!(matches!(&chain.releases[2].prepare, Some(Prepare::After(a)) if a == "a"));
 }
 
+/// The reader takes a proof by the unit `integration`; the unit's own list may not have it
+/// yet (hgl-ai#5177).
+#[test]
+fn a_proof_by_integration_is_read_and_not_yet_served() {
+    let with = |rows: &str| tagged("a", &format!("proof = [{rows}]"));
+    let build = r#"{ platform = "linux-x86_64" }"#;
+    let run = r#"{ platform = "linux-x86_64", integration = true }"#;
+    for (rows, wanted) in [
+        (
+            run.to_owned(),
+            json!([{ "platform": "linux-x86_64", "integration": true }]),
+        ),
+        (
+            format!("{build}, {run}"),
+            json!([
+                { "platform": "linux-x86_64" },
+                { "platform": "linux-x86_64", "integration": true },
+            ]),
+        ),
+    ] {
+        let list = list(&with(&rows));
+        assert_eq!(json!(list.releases[0].proof), wanted);
+        let got = format!("{:#}", list.served().unwrap_err());
+        assert!(got.contains("does not serve"), "{got}");
+    }
+    let beside = run.replace("true", "true, status = \"ci\"");
+    // The contract refuses this one too from hgl-ai#5152 on, and it is asked first: by whose
+    // words it is refused is not held here.
+    refused(&with(&run.replace("true", "false")));
+    for (rows, why) in [
+        (beside, "not both"),
+        (format!("{run}, {run}"), "proof platforms"),
+        (format!("{run}, {build}, {build}"), "proof platforms"),
+    ] {
+        let got = refused(&with(&rows));
+        assert!(got.contains(why), "{why}: {got}");
+    }
+    list(&with(build)).served().unwrap();
+    list(OWN).served().unwrap();
+}
+
+/// Each check after publication is a step of its own, by a name that the run, `settle` and
+/// the published event all take (hgl-ai#4665).
+#[test]
+fn a_target_whose_check_cannot_be_named_is_refused() {
+    let sources = |name: &str, more: &str| {
+        V2.replace("name = \"assets\"", &format!("name = \"{name}\""))
+            .replacen("[[release]]", &format!("[[release]]\n{more}"), 1)
+    };
+    let adapter = |name: &str, more: &str| {
+        format!(
+            "[[release]]\n{more}\n\
+             [release.version]\nsource = \"file\"\nscheme = \"semver\"\ntag = \"{{version}}\"\n\
+             path = \"VERSION\"\n[release.trigger]\nkind = \"none\"\n\
+             [[release.target]]\nname = \"{name}\"\nkind = \"script\"\n"
+        )
+    };
+    let pypi = "pypi = [\"demo\"]";
+    let longest = "a".repeat(94);
+    let patterns = [
+        (
+            "doc.release.run.v1",
+            "/properties/steps/items/properties/name",
+        ),
+        ("doc.release.run.v1", "/properties/stop/properties/step"),
+        (
+            "override.release.v3",
+            "/oneOf/2/properties/item/properties/step",
+        ),
+        (
+            "evt.release.published.v1",
+            "/properties/set_aside/items/properties/step",
+        ),
+    ]
+    .map(|(id, at)| {
+        let schema: Value =
+            serde_json::from_str(&CONTRACTS[&format!("release/{id}.schema.json")]).unwrap();
+        let pattern = schema.pointer(at).unwrap()["pattern"].as_str().unwrap();
+        regex::Regex::new(pattern).unwrap()
+    });
+    for form in [&sources as &dyn Fn(&str, &str) -> String, &adapter] {
+        for name in [&longest, "Assets.2_x-y", "pypi"] {
+            let list = list(&form(name, ""));
+            let check = format!("check-{name}");
+            assert!(names(&plan::after(&list.releases[0])).contains(&check.as_str()));
+            for pattern in &patterns {
+                assert!(pattern.is_match(&check), "{check} by {pattern}");
+            }
+        }
+        for name in [&format!("{longest}a"), "_assets", "-assets", ""] {
+            let got = refused(&form(name, ""));
+            assert!(got.contains("publish target names"), "{name}: {got}");
+        }
+        let got = refused(&form("pypi", pypi));
+        assert!(got.contains("is named `pypi`"), "{got}");
+        list(&form("assets", pypi));
+    }
+}
+
 /// The steps of each repository, in their order, by their names in `doc.release.run.v1`.
 #[test]
 fn the_plan_has_the_steps_of_each_repository() {
@@ -594,11 +693,12 @@ async fn a_need_that_is_not_met_names_the_way_to_it() {
         stop("needs", "hgl-ai release sync hgl_spec"),
     ];
     assert_eq!(stops(run.clone()).await, two);
-    // One that the list never sends to GitHub has no command.
-    run["needs"][1]["repo"] = json!("elsewhere");
-    assert_eq!(stops(run.clone()).await[1], ("needs".into(), None));
-    run["needs"][1]["repo"] = json!("homebrew-hgraph");
-    assert_eq!(stops(run).await[1], ("needs".into(), None));
+    // One that the list never sends to GitHub does not come: another cut is needed.
+    let ends = stop("needs", "hgl-ai release withdraw hgl-compiler");
+    for repo in ["elsewhere", "homebrew-hgraph"] {
+        run["needs"][1]["repo"] = json!(repo);
+        assert_eq!(stops(run.clone()).await[1], ends, "{repo}");
+    }
 }
 
 #[tokio::test]

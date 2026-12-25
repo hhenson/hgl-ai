@@ -9,8 +9,8 @@ use super::{
     landings,
     missed::Missed,
 };
-use crate::{MAX_JSON, fact::digest, redact::redact};
-use hgl_ai_kit::{Check, Handled, Hub, HubError, Message};
+use crate::{MAX_JSON, fact::digest};
+use hgl_ai_kit::{Check, Handled, Hub, HubError, Message, redact::redact};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -361,6 +361,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     if let Some((repo, writer)) = ours(ingress, &comment) {
         let posted = post(repo, writer, &comment).await;
         posted.map_err(|why| (comment.name(), why))?;
+        ingress.changed(&comment.repo, comment.pr);
     }
     comment.settled = true;
     comment.text.clear();

@@ -17,6 +17,8 @@ use hgl_ai_owner::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/acts.rs"]
+mod acts;
 #[path = "support/gate.rs"]
 mod gate;
 #[path = "support/inputs.rs"]
@@ -32,6 +34,8 @@ mod rules;
 mod search;
 #[path = "support/since.rs"]
 mod since;
+#[path = "support/ways.rs"]
+mod ways;
 
 const Q: &str = "q-0123abcd";
 
@@ -779,6 +783,101 @@ async fn a_note_has_its_place_and_the_model() {
     }
 }
 
+/// A choice that stays is the thread's for each later message that names none, until the next
+/// one that stays.
+#[tokio::test]
+async fn a_model_chosen_later_stays() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.give_deputy(None, &["quick", "deep", "long"]).await;
+    let stays = |mut body: Value, stays: bool| {
+        body["model_stays"] = json!(stays);
+        body
+    };
+    let c = fleet.said("r-1", chosen(start("A model"), "quick")).await;
+    let say = |text: &str| say(&c, text);
+    let says = async |id: &str, body: Value| {
+        let draft = Draft::new("req.owner.answer", body).v(2).id(id);
+        fleet.ask("console", draft).await
+    };
+    for (id, body, of_thread) in [
+        (
+            "r-2",
+            stays(chosen(say("From now on"), "deep"), true),
+            "deep",
+        ),
+        ("r-3", say("Which?"), "deep"),
+        (
+            "r-4",
+            stays(chosen(say("Only this"), "quick"), false),
+            "deep",
+        ),
+        ("r-5", chosen(say("This too"), "quick"), "deep"),
+        ("r-6", say("And now?"), "deep"),
+        ("r-7", stays(chosen(say("Another"), "long"), true), "long"),
+        ("r-8", say("At last?"), "long"),
+    ] {
+        let reply = says(id, body).await;
+        assert_eq!(reply.state, State::Done, "{id}: {reply:?}");
+        assert_eq!(fleet.thread(&c).await["model"], of_thread, "{id}");
+    }
+    // The same request again sets nothing back.
+    let again = stays(chosen(say("From now on"), "deep"), true);
+    let again = says("r-2", again).await;
+    assert_ne!(again.state, State::Refused);
+    let before = fleet.thread(&c).await;
+    assert_eq!(before["model"], "long");
+
+    let none = says("r-9", stays(say("No model"), true)).await;
+    assert!(refusal(&none).contains("`model_stays`"));
+    let unknown = stays(chosen(say("Not there"), "best"), true);
+    let unknown = says("r-10", unknown).await;
+    assert!(refusal(&unknown).contains("\"best\""));
+    assert_eq!(fleet.thread(&c).await, before);
+
+    let notes = fleet.notes(8).await;
+    for (message, model) in [
+        ("r-1", "quick"),
+        ("r-2", "deep"),
+        ("r-3", "deep"),
+        ("r-4", "quick"),
+        ("r-5", "quick"),
+        ("r-6", "deep"),
+        ("r-7", "long"),
+        ("r-8", "long"),
+    ] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.2["model"], model, "{message}");
+    }
+}
+
+/// In v1 `model_stays` is a field that nobody knows, whatever is in it.
+#[tokio::test]
+async fn a_model_does_not_stay_by_v1() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.give_deputy(None, &["quick", "deep"]).await;
+    let c = fleet.said("r-1", chosen(start("A model"), "quick")).await;
+    for (id, model, stays) in [
+        ("r-2", Some("deep"), json!(true)),
+        ("r-3", Some("deep"), json!("thread")),
+        ("r-4", None, json!(true)),
+    ] {
+        let mut body = say(&c, "By v1");
+        if let Some(model) = model {
+            body["model"] = json!(model);
+        }
+        body["model_stays"] = stays;
+        fleet.said(id, body).await;
+        assert_eq!(fleet.thread(&c).await["model"], "quick", "{id}");
+    }
+    let notes = fleet.notes(4).await;
+    for (message, model) in [("r-2", "deep"), ("r-3", "deep"), ("r-4", "quick")] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.2["model"], model, "{message}");
+    }
+}
+
 /// What the deputy says keeps what it rests on, and the model that said it.
 #[tokio::test]
 async fn the_deputys_messages_keep_their_links() {
@@ -987,6 +1086,54 @@ async fn every_word_is_kept() {
     let refused = fleet.owner_says("console", "r-huge", say(Q, &huge)).await;
     assert!(refusal(&refused).contains("too long to deliver"));
     assert_eq!(fleet.thread(Q).await["older"], 11);
+}
+
+/// The note clips a long option, and the thread keeps it whole: an answer that would not fit
+/// there is refused before anything is written, and a shorter one is taken.
+#[tokio::test]
+async fn an_answer_fits_where_it_is_kept() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    let mut asked = ask();
+    asked["options"][1]["line"] = json!("o".repeat(700 << 10));
+    fleet.seat_says(worker(), Q, "ask-1", asked).await;
+    assert_eq!(handled(&mut up, "ask-1").await, Handled::Done);
+    let mut long = accept(Q);
+    long["note"] = json!("n".repeat(400 << 10));
+    let refused = fleet.owner_says("console", "r-1", long).await;
+    assert!(refusal(&refused).contains("too long to keep"));
+    assert!(fleet.pending().await.is_empty() && fleet.events().is_empty());
+    assert_eq!(fleet.thread(Q).await["state"], "open");
+    fleet.said("r-2", accept(Q)).await;
+    fleet.notes(1).await;
+}
+
+/// What the hub takes for no repository names no task: the conversation goes on without one,
+/// also where it was opened with it before that was checked.
+#[tokio::test]
+async fn a_bad_repository_strands_no_conversation() {
+    let fleet = Fleet::new().await;
+    let up = fleet.start().await;
+    let mut ids = Vec::new();
+    for issue in [".demo#1".to_owned(), format!("{}#1", "r".repeat(101))] {
+        let mut body = start("Cadence");
+        body["issue"] = json!(issue);
+        let id = fleet.said(&format!("r-{}", ids.len()), body).await;
+        assert_eq!(fleet.thread(&id).await["issue"], json!(issue));
+        ids.push(id);
+    }
+    fleet.notes(2).await;
+    up.stop().await.unwrap();
+    let hub = fleet.owner();
+    let name = format!("doc.owner.opened.{}", ids[0]);
+    let doc = hub.doc_get(&name).await.unwrap().unwrap();
+    let mut old = doc.value;
+    assert!(old["about"].is_null());
+    old["about"] = json!({ "repo": ".demo", "issue": 1 });
+    hub.doc_update(&name, old, doc.revision).await.unwrap();
+    let _up = fleet.start().await;
+    fleet.said("r-9", say(&ids[0], "And now?")).await;
+    fleet.notes(3).await;
 }
 
 /// The words of a card: what each option leads to, why one is suggested and an example, as

@@ -1,0 +1,7 @@
+- A layer is what every new session of your role reads first: rulings, past decisions with their reasons, pitfalls. It is an index with one short line for each, and no record.
+- Say whether your work on this task showed something that the layer should hold, because your next topic would else have to find it out again. Mostly there is nothing, and that is a good answer. What holds for this task alone is nothing for a layer.
+- If this task was itself a change to a layer, propose nothing.
+- Each line is one fact of at most 400 characters, and names in `rests_on` the record that it rests on: an issue, a ruling or a rule id. Propose 10 lines at most, and keep the whole proposal under 5000 characters: one that is too long is not taken.
+- {text}
+- You change no file. The role opens a task for the change from your answer, and the change is made, reviewed and landed there. `hgl-ai note send` and `hgl-ai ask` are refused in this turn.
+- End with one JSON object and nothing after it. With a proposal: {"title":"what the change says, in one line","lines":[{"line":"the fact","rests_on":"demo#12","replaces":"the old line, if there is one"}]}. Without one: {"lines":[]}.

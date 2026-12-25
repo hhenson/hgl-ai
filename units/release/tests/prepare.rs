@@ -66,6 +66,12 @@ fn land_compiler(bench: &Bench, version: &str) -> String {
     bench.world.land("hgl-compiler", &subject, &files)
 }
 
+/// The operator ended the run.
+fn withdrawn(bench: &Bench, run: &mut Value) {
+    run["state"] = json!("withdrawn");
+    run["ended_at"] = json!(utc_stamp(bench.now()));
+}
+
 // --- What is new, the version and the cut ----------------------------------------------
 
 #[tokio::test]
@@ -117,6 +123,34 @@ async fn a_tag_on_a_sync_commit_stands_for_the_landing_with_its_tree() {
     let run = bench.prepare("hgraph", "ask-1").await;
     assert_eq!(run["changes"].as_array().unwrap().len(), 1);
     assert_eq!(run["changes"][0]["commit"], json!(next));
+
+    // A revert has the tree of an earlier landing. The parent of the tag's commit says which
+    // of the two was released; without one that is not guessed, and no row is taken away.
+    bench.world.land("hgraph", "Revert \"Newer\" (#6)", &[]);
+    bench.world.like("hgraph", &new);
+    let start = async |id: &str| {
+        bench.change("hgraph", |run| withdrawn(&bench, run)).await;
+        bench.preparer().start("hgraph", id, None).await
+    };
+    let error = format!("{:#}", start("ask-2").await.unwrap_err());
+    assert!(
+        error.contains("2 landings") && error.contains(&new),
+        "{error}"
+    );
+    bench.world.parents("hgraph", "0.9.42", &["0", &new]);
+    start("ask-3").await.unwrap();
+    let run = bench.run("hgraph").await;
+    assert_eq!(run["changes"].as_array().unwrap().len(), 2);
+    // GitHub had the older one, and got the revert: that is out, and nothing is new.
+    let revert = run["changes"][1]["commit"].as_str().unwrap();
+    bench.world.parents("hgraph", "0.9.42", &[&new, revert]);
+    bench.change("hgraph", |run| withdrawn(&bench, run)).await;
+    let why = bench.refused("hgraph", None).await;
+    assert_eq!(why, "nothing is new in hgraph since 0.9.42");
+    // The commit that GitHub had before alone does not say which of the two it got.
+    bench.world.parents("hgraph", "0.9.42", &[&new]);
+    let error = bench.preparer().start("hgraph", "ask-4", None).await;
+    assert!(format!("{:#}", error.unwrap_err()).contains("2 landings"));
 
     // One whose commit and tree the forge never had is no place to count from.
     bench.world.publish_sync("hgl_std", "2026.12.1", &old, at);
@@ -292,6 +326,27 @@ async fn a_version_that_is_on_main_is_found_and_not_asked_for() {
     assert_eq!(step(&run, "version")["found"], true);
     assert_eq!(run["issue"], Value::Null);
     assert!(bench.issues.all().is_empty());
+}
+
+/// What landed after the version is not in the release: it does not count for its size.
+#[tokio::test]
+async fn landings_after_a_version_that_is_on_main_are_not_counted() {
+    let bench = Bench::new();
+    compiler(&bench);
+    let landed = land_compiler(&bench, "2026.12.7");
+    let first = bench.prepare("hgl-compiler", "tick-1").await;
+    let count = first["changes"].as_array().unwrap().len();
+    for n in 0..5 {
+        let subject = format!("Later (#{})", 90 + n);
+        bench.world.land("hgl-compiler", &subject, &[]);
+    }
+    bench
+        .change("hgl-compiler", |run| withdrawn(&bench, run))
+        .await;
+    bench.settings(&format!("max_changes = {count}"));
+    let run = bench.prepare("hgl-compiler", "tick-2").await;
+    assert_eq!(run["commit"], json!(landed));
+    assert_eq!(run["changes"], first["changes"]);
 }
 
 #[tokio::test]
@@ -682,6 +737,45 @@ async fn a_cut_that_names_nothing_stops_at_once() {
 
 // --- Going on ----------------------------------------------------------------------------
 
+/// Another HGRAPH_TAG alone does not help: the cut is where the version landed. The stops say
+/// that a new version has to land, and that one is cut with the mend.
+#[tokio::test]
+async fn a_need_that_never_comes_is_mended_by_a_new_version() {
+    for (named, unmet) in [("0.9.42\n", true), ("main\n", false)] {
+        let bench = Bench::new();
+        compiler(&bench);
+        let land = |subject: &str, value: &str| {
+            let world = &bench.world;
+            world.land("hgl-compiler", subject, &[("HGRAPH_TAG", value)]);
+        };
+        land("Name one that never comes", named);
+        land_compiler(&bench, "2026.12.4");
+        let run = bench.prepare("hgl-compiler", "ask-1").await;
+        let operator = bench.bus.connect("operator");
+        let shown = status::status(&operator, &bench.list, &Ok(Vec::new())).await;
+        let text = shown.unwrap().text;
+        let says = "a landing that sets a new version in Cargo.toml";
+        assert!(text.contains(says), "{text}");
+        assert_eq!(run["stop"].is_null(), unmet, "{run}");
+
+        land("Name one that is there", "0.9.41\n");
+        let again = async |ask: &str| {
+            let end = |run: &mut Value| {
+                withdrawn(&bench, run);
+                run.as_object_mut().unwrap().remove("stop");
+            };
+            bench.change("hgl-compiler", end).await;
+            bench.prepare("hgl-compiler", ask).await
+        };
+        let same = again("ask-2").await;
+        assert_eq!(same["commit"], run["commit"]);
+        let new = land_compiler(&bench, "2026.12.5");
+        let next = again("ask-3").await;
+        assert_eq!(next["commit"], json!(new));
+        assert_eq!(step(&next, "needs")["state"], "done", "{next}");
+    }
+}
+
 /// The run of hgl-compiler from its start to what it needs, with the hub going away at each
 /// of its writes in turn, and a new start of the unit after that.
 #[tokio::test]
@@ -956,7 +1050,9 @@ async fn the_service_starts_runs_and_takes_them_on() {
     let has = |key: &'static str| {
         move |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
             let writes = hub.writes();
-            let last = writes.iter().rfind(|w| w.name.ends_with("hgl-compiler"));
+            let last = writes
+                .iter()
+                .rfind(|w| w.name == "doc.release.run.hgl-compiler");
             last.is_some_and(|w| !w.value[key].is_null())
         }
     };
@@ -998,9 +1094,14 @@ async fn the_service_starts_runs_and_takes_them_on() {
     );
     assert_eq!(bench.run("hgraph").await["id"], "tick-b");
 
-    // What this version does not do is refused by its name.
-    for (action, why) in [("withdraw", "hgl-ai#4357"), ("again", "hgl-ai#4357")] {
-        let body = json!({ "action": action, "repo": "hgraph" });
+    // What the run is not in the state for is refused by its reason.
+    for (action, version, why) in [
+        ("abandon", "0.9.1", "is for 0.9.42"),
+        ("withdraw", "0.9.1", "is for 0.9.42"),
+        ("again", "0.9.1", "is for 0.9.42"),
+        ("again", "0.9.42", "has not stopped"),
+    ] {
+        let body = json!({ "action": action, "repo": "hgraph", "version": version });
         let asked = Draft::new("req.release.run", body);
         let answer = operator.request(asked, bench.now() + wait).await.unwrap();
         let Answer::Reply(m) = answer else {

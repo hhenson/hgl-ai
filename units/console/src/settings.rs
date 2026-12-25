@@ -10,13 +10,10 @@ use std::{
     time::Duration,
 };
 
-use hgl_ai_kit::{Check, settings};
+use hgl_ai_kit::{Check, redact::single_line, settings};
 use toml::{Table, Value};
 
-use crate::{
-    redact::single_line,
-    signin::{Unguarded, guarded, settings::SignIn},
-};
+use crate::signin::{Unguarded, guarded, settings::SignIn};
 
 const FIX: &str = "correct [console] in the host file, no restart is needed";
 /// While others can write the host file. What they wrote is still in it once it is closed, and
@@ -39,7 +36,7 @@ pub struct Tuning {
     /// Seconds without a change after which the page is told that all is well. It takes
     /// the console for lost after three of them.
     pub beat_seconds: u32,
-    /// Seconds for which unit owner's reply to an answer or a search is awaited.
+    /// Seconds for which unit owner's reply to an answer, a message or a search is awaited.
     pub answer_seconds: u32,
     /// Milliseconds for which the page gathers changes before it draws again.
     pub draw_ms: u32,
@@ -48,6 +45,11 @@ pub struct Tuning {
     /// Days from now within which a time on another day has its weekday, not its date.
     /// At most 6: a week away the weekday is today's.
     pub weekday_days: u32,
+    /// Hours without a word after which a message from the first screen starts a new thread.
+    pub quiet_hours: u32,
+    /// Minutes for which unit owner may still take a message of the chat, as after a stop. The
+    /// page itself is told after `answer_seconds` that no reply has come.
+    pub message_minutes: u32,
 }
 
 impl Default for Tuning {
@@ -61,6 +63,8 @@ impl Default for Tuning {
             draw_ms: 1000,
             glide_ms: 300,
             weekday_days: 6,
+            quiet_hours: 4,
+            message_minutes: 60,
         }
     }
 }
@@ -71,7 +75,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 8] = [
+const KEYS: [Key; 10] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -111,6 +115,16 @@ const KEYS: [Key; 8] = [
         name: "weekday_days",
         range: 0..=6,
         slot: |t| &mut t.weekday_days,
+    },
+    Key {
+        name: "quiet_hours",
+        range: 1..=168,
+        slot: |t| &mut t.quiet_hours,
+    },
+    Key {
+        name: "message_minutes",
+        range: 1..=600,
+        slot: |t| &mut t.message_minutes,
     },
 ];
 
@@ -161,6 +175,10 @@ impl Tuning {
 
     pub fn answer(&self) -> Duration {
         Duration::from_secs(self.answer_seconds.into())
+    }
+
+    pub fn message(&self) -> Duration {
+        Duration::from_secs(u64::from(self.message_minutes) * 60)
     }
 
     fn shown(mut self) -> String {

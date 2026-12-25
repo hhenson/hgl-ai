@@ -120,6 +120,37 @@ async fn a_unit_that_was_out_comes_back_with_another_version_and_rolls() {
     running.stop().await.unwrap();
 }
 
+/// The unit is out on one host. It goes back on the other.
+#[tokio::test(start_paused = true)]
+async fn a_unit_that_is_out_on_one_host_can_be_rolled_back_on_the_others() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    let p = f.tick().await;
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    f.tick().await;
+    let h = f.hub("deploy");
+    let mut other = f.report().await;
+    let out = other["units"]["builder"].as_object_mut().unwrap();
+    for gone in ["installed", "prior", "build", "prior_build"] {
+        out.remove(gone);
+    }
+    // Before and after the host that has it.
+    for name in ["a-host", "other"] {
+        let name = format!("doc.deploy.host.{name}");
+        h.doc_create(&name, other.clone()).await.unwrap();
+    }
+    let mut set = h.doc_get(SET).await.unwrap().unwrap();
+    set.value["landed"]["builder"][OLD] = json!(["linux-x86_64"]);
+    h.doc_update(SET, set.value, set.revision).await.unwrap();
+    let args = ["deploy", "rollback", "builder"].map(String::from);
+    hgl_ai_deploy::command(h, &args).await.unwrap();
+    let (p, _) = Plan::load(h).await.unwrap();
+    let asked: Vec<_> = p.asks.values().collect();
+    assert_eq!(asked.len(), 1);
+    assert_eq!((&*asked[0].unit, &*asked[0].version), ("builder", OLD));
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_unit_with_an_order_under_way_keeps_its_record() {
     let (f, running) = memory().await;

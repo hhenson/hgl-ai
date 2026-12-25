@@ -13,6 +13,7 @@ pub mod command;
 pub mod hub;
 pub mod lease;
 pub mod log;
+pub mod redact;
 pub mod service;
 pub mod settings;
 pub mod testing;
@@ -20,9 +21,9 @@ pub mod way;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
 pub use hub::{
-    About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, EventStep, Hub,
-    HubError, Malformed, Message, NoteInbox, Place, Revision, Revisions, Seat, SeatKind,
-    SendReceipt, StreamState, key_token, read_key_token,
+    About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, EventStep, Held,
+    HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place, Revision, Revisions, Seat,
+    SeatKind, SendReceipt, StreamState, key_token, read_key_token,
 };
 pub use lease::{
     Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,

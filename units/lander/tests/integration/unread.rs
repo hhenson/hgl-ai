@@ -1,5 +1,6 @@
 //! A saved document of the lander that cannot be read (hgl-ai#4478): it keeps the old
-//! value, rebuilds the document and goes on.
+//! value, rebuilds the document and goes on. `queue_renew.rs` has the one that it does not
+//! rebuild by itself.
 use super::follow::{merged, recorded, told};
 use super::loss::{is_turn, keep_worker, start};
 use super::repository::with_text;
@@ -9,7 +10,7 @@ use super::*;
 const BYHAND: &str = "doc.lander.byhand.demo";
 
 /// Write this value over a saved document.
-async fn spoil(fleet: &Fleet, name: &str, value: &Value) -> Result<()> {
+pub(super) async fn spoil(fleet: &Fleet, name: &str, value: &Value) -> Result<()> {
     let own = fleet.hub("lander");
     let doc = own.doc_get(name).await?.unwrap();
     own.doc_update(name, value.clone(), doc.revision).await?;
@@ -17,7 +18,7 @@ async fn spoil(fleet: &Fleet, name: &str, value: &Value) -> Result<()> {
 }
 
 /// The old value is kept whole, and the health check names the document.
-async fn rebuilt(fleet: &Fleet, name: &str, old: &Value) -> Result<()> {
+pub(super) async fn rebuilt(fleet: &Fleet, name: &str, old: &Value) -> Result<()> {
     let own = fleet.hub("lander");
     let of = name.strip_prefix("doc.lander.").unwrap();
     let prefix = format!("doc.lander.unread.{of}.");

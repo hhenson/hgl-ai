@@ -130,6 +130,7 @@ async fn seed(hub: &dyn Hub) {
             about: None,
             ask: None,
             import: None,
+            ended: false,
             release: None,
         };
         let opened = serde_json::to_value(opened).unwrap();
@@ -243,6 +244,23 @@ fn the_thread_examples_are_read_and_written_as_the_contract_has_them() {
         }
     }
     assert!(ok > 0 && bad > 0);
+}
+
+/// Before the contract has an example of it: the row that a message asked for is not lost when
+/// the record is written again.
+#[test]
+fn the_row_that_a_message_asked_for_is_read_and_written() {
+    let value = json!({
+        "id": "c-0123abcd", "kind": "conversation", "title": "A model", "state": "open",
+        "seat": "deputy", "created_at": "20261223T160000Z", "updated_at": "20261223T160000Z",
+        "messages": [{ "id": "r-1", "sender": "owner", "at": "20261223T160000Z",
+            "body": "Shortly?", "asked_model": "quick" }],
+        "seq": 1,
+    });
+    assert!(schema::accepts("doc.owner.thread.v1", &value));
+    let read: Thread = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(read.messages[0].asked_model.as_deref(), Some("quick"));
+    assert_eq!(serde_json::to_value(read).unwrap(), value);
 }
 
 /// The kit and the unit read `find-result.v1` alike, with its references into other files.

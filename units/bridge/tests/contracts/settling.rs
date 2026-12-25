@@ -94,6 +94,9 @@ impl Hub for Lossy {
         }
         self.hub.fetch(id).await
     }
+    async fn read_at(&self, place: &Place) -> hub::Result<Option<Message>> {
+        self.hub.read_at(place).await
+    }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
@@ -137,6 +140,12 @@ impl Hub for Lossy {
     async fn doc_watch(&self, name: &str) -> hub::Result<Revisions> {
         self.hub.doc_watch(name).await
     }
+    async fn stream_state(&self, of: &str) -> hub::Result<hub::StreamState> {
+        self.hub.stream_state(of).await
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> hub::Result<Revisions> {
+        self.hub.doc_watch_all(prefix).await
+    }
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }
@@ -144,7 +153,7 @@ impl Hub for Lossy {
 
 impl W {
     async fn start_on(&self, hub: Arc<Lossy>, opts: Options) -> Running {
-        Bridge::start(hub, opts, self.h.p.clock.now())
+        Bridge::start(hub, opts, self.h.p.clock.now(), None)
             .await
             .unwrap()
     }
@@ -161,7 +170,7 @@ impl W {
     }
 
     /// Wait until a note is queued at its worker.
-    async fn taken(&self, note: &str) {
+    pub(super) async fn taken(&self, note: &str) {
         self.h
             .p
             .hub
@@ -239,7 +248,8 @@ async fn a_worker_runs_only_once_every_build_it_awaits_is_answered() {
 async fn an_ask_ends_with_its_admitted_answer_though_the_note_is_gone() {
     for displaced in [false, true] {
         let mut w = W::new().await;
-        w.roles.answers(quiet());
+        // A writer's turn with no round end would owe one, which runs alone after it.
+        w.roles.answers(wrote(H1));
         let running = w.start().await;
         w.bind("impl", 1).await;
         w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([build(ASK)]))
@@ -364,7 +374,7 @@ async fn a_close_that_fails_before_it_acts_runs_again() {
         w.h.ack(&landed).await;
         let doc = w.until(DOC, |d| d["closing"].is_object()).await;
         let end = &doc["turns"][1];
-        assert_eq!(end["body"]["ending"]["kind"], "start-failed", "{end:#}");
+        assert_eq!(end["body"]["outcome"], "prep-failed", "{end:#}");
         assert_eq!(end["prepared"] == true, saved, "{end:#}");
         assert!(w.roles.reply(2)["error"].is_string());
         assert!(doc.get("ended").is_none() && doc["handoff"].is_object());
@@ -482,6 +492,123 @@ async fn a_look_that_fails_after_the_other_host_ended_the_turn_is_taken_again_at
     w.check();
 }
 
+/// The workers' rules under a hold of the whole host.
+fn all_held() -> Value {
+    let mut all = hold();
+    all.as_object_mut().unwrap().remove("seats");
+    let mut rules = worker_rules();
+    rules["dispatch_hold"] = json!({"holds":[all]});
+    rules
+}
+
+/// How often the implementor has said that it is held with two notes.
+fn held_with_two(hub: &MemoryHub) -> usize {
+    let seat = json!(worker("impl"));
+    let seats = messages(hub, "evt.bridge.seat");
+    let both = seats
+        .iter()
+        .filter(|m| m.body["seat"] == seat && m.body["held"]["queued"] == 2);
+    both.count()
+}
+
+/// A worker is set aside with a note that the hub has dropped, while an older reader's
+/// note is still to come. The dropped one is not in the count of the inbox that is
+/// opened again, so it does not stand for the other: that one keeps its place (#3539).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_dropped_note_hides_no_other_that_is_still_to_come() {
+    use futures::StreamExt;
+    use sha2::{Digest, Sha256};
+    let mut w = W::new().await;
+    w.roles.answers(wrote(H1));
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    running.stop().await.unwrap();
+    w.h.change(all_held()).await;
+    let kept = w.assign("kept").await;
+    let late = w.assign("late").await;
+    // The stopped bridge's inbox had both. One comes at once, the other after more
+    // than three beats.
+    let reader = w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}"));
+    let durable = format!("seat-{:x}", Sha256::digest("worker.impl.demo.12"));
+    let mut inbox = reader.note_inbox(&durable, &worker("impl")).await.unwrap();
+    let one = inbox.deliveries.next().await.unwrap().unwrap();
+    let two = inbox.deliveries.next().await.unwrap().unwrap();
+    assert_eq!((one.place(), two.place()), (&kept, &late));
+    one.nak(std::time::Duration::ZERO).await.unwrap();
+    two.nak(std::time::Duration::from_secs(120)).await.unwrap();
+    drop(inbox);
+    let new = w.assign("new").await;
+
+    let hub = Lossy::new(&w, PLAYED_HOST, vec![]);
+    let running = w.start_on(hub.clone(), w.h.opts.clone()).await;
+    w.h.p.hub.until(|hub| held_with_two(hub) > 0).await;
+    w.h.p.hub.remove(&kept);
+    let before = held_with_two(&w.h.p.hub);
+    hub.lose("doc.bridge.note.kept", 0);
+    w.beats(1).await;
+    hub.made().await;
+    w.beats(1).await;
+    w.h.p.hub.until(|hub| held_with_two(hub) > before).await;
+    w.h.change(worker_rules()).await;
+    // Loop steps past the end of the hold.
+    w.bind("review", 1).await;
+    w.beats(1).await;
+    assert!(w.roles.runs().is_empty());
+    w.beats(1).await;
+    for place in [&kept, &late, &new] {
+        w.acked_by(place, 1).await;
+    }
+    assert_eq!(notes_of(&w.roles.runs()), ["kept", "late", "new"]);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The hub has dropped a note that waits at a held worker, and then a read of the
+/// note's document fails: at a beat, and as its turn is admitted. The worker keeps
+/// the note through both, and each note has its turn, in order (#3539).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_worker_set_aside_keeps_the_notes_that_the_hub_dropped() {
+    const NOTE: &str = "doc.bridge.note.kept";
+    let mut w = W::new().await;
+    // A writer's turn with no round end would owe one, which runs alone in between.
+    w.roles.answers(wrote(H1));
+    let hub = Lossy::new(&w, PLAYED_HOST, vec![]);
+    let running = w.start_on(hub.clone(), w.h.opts.clone()).await;
+    w.bind("impl", 1).await;
+    w.h.change(all_held()).await;
+    let kept = w.assign("kept").await;
+    let later = w.assign("later").await;
+    w.h.p.hub.until(|hub| held_with_two(hub) > 0).await;
+    w.h.p.hub.remove(&kept);
+
+    let before = held_with_two(&w.h.p.hub);
+    hub.lose(NOTE, 0);
+    w.beats(1).await;
+    hub.made().await;
+    w.beats(1).await;
+    // It says so again once its inbox is open again.
+    w.h.p.hub.until(|hub| held_with_two(hub) > before).await;
+    hub.made.send_replace(false);
+    hub.lose(NOTE, 0);
+    w.h.change(worker_rules()).await;
+    hub.made().await;
+    w.beats(2).await;
+    for place in [&kept, &later] {
+        w.acked_by(place, 1).await;
+        // The host's late inbox ends its own copy, and nobody returned one.
+        let events = w.h.p.hub.events(place);
+        let returned = events.iter().any(|e| matches!(e, Ev::Nak(_)));
+        assert!(!returned, "{events:?}");
+    }
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["kept", "later"]);
+    assert_eq!(runs[0]["notes"][0]["note"]["body"], json!({"text":"work"}));
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// A hub fault after a chore is that seat's alone. The loop of them all goes
 /// on, and the chore comes again after a beat (#3342). Here the cleared
 /// topic's removal from its seat's list fails.
@@ -595,6 +722,44 @@ async fn messages_alone_of_an_unprepared_turn_are_not_sent() {
     w.check();
 }
 
+/// A turn that prepared nothing states no handoff and no layers of its own.
+/// The run alone of a debt has a handoff, and keeps it beside a message that
+/// it may not send.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn an_unprepared_turn_hands_over_only_the_debt_that_it_recovered() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let handoff = json!({"role":{"turn":"TURN_ID","head":H1,"commits":[H1],"asked":[]}});
+    let mut states = quiet();
+    states["handoff"] = handoff.clone();
+    states["layers"] = json!({"core":H1,"project":H2,"role":H3});
+    w.roles.answer(1, states);
+    w.roles.stops(1);
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    let doc = w.h.doc(DOC).await;
+    assert!(doc.get("handoff").is_none(), "{doc:#}");
+    assert!(doc["bindings"][0].get("layers").is_none(), "{doc:#}");
+
+    w.roles.answer(2, refused(H1));
+    let mut pays = alone(H1);
+    pays["handoff"] = handoff;
+    pays["messages"] = json!([{"kind":"evt.roles.done","body":{"text":"done"}}]);
+    w.roles.answer(3, pays);
+    w.assign("owing").await;
+    let doc = w.until(DOC, |d| d["turns"][2]["published"] == true).await;
+    let run = &doc["turns"][2]["body"];
+    assert_eq!(run["error"], "the turn acted without preparing");
+    assert_eq!(doc["turns"][1]["owed"]["done"]["body"]["end_head"], H1);
+    assert_eq!(doc["handoff"]["turn"], run["id"]);
+    assert_eq!(w.h.doc(HANDOFF).await["role"]["head"], H1);
+    assert!(w.h.events("evt.roles.done").is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// A turn that prepared to run no model and says that one ran is a crash. It
 /// proves no binding and keeps no session (item 9).
 #[cfg(feature = "integration")]
@@ -629,44 +794,52 @@ async fn a_model_that_was_not_prepared_proves_no_binding() {
 }
 
 /// The first writer states what the task was carried from, though the bind
-/// that said so never ran a turn and a later one does not repeat it (item 12).
+/// that said so never ran a turn and a later one repeats none of it, or the
+/// head alone (item 12).
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_rebind_before_the_first_writer_keeps_what_was_carried() {
-    let mut w = W::new().await;
-    let running = w.start().await;
-    let mut carries = here("impl", 1);
-    carries["carried"] = json!(H0);
-    carries["wrote"] = json!(["claude", "kimi"]);
-    assert_eq!(w.ask(carries).await["state"], "done");
-    w.roles.stops(1);
-    w.roles.answer(
-        1,
-        json!({"outcome":"cannot-start","why":"no login","messages":[]}),
-    );
-    let first = w.assign("first").await;
-    w.h.ack(&first).await;
-    w.bind("impl", 2).await;
-    let doc = w.h.doc(DOC).await;
-    assert_eq!(doc["bindings"][0]["void"], true);
-    assert!(doc["bindings"][1].get("carried").is_none());
-    for (note, head) in [("second", H1), ("third", H2)] {
-        w.roles.answers(wrote(head));
-        let place = w.assign(note).await;
-        w.h.ack(&place).await;
+    for repeats in [false, true] {
+        let mut w = W::new().await;
+        let running = w.start().await;
+        let mut carries = here("impl", 1);
+        carries["carried"] = json!(H0);
+        carries["wrote"] = json!(["claude", "kimi"]);
+        assert_eq!(w.ask(carries).await["state"], "done");
+        w.roles.stops(1);
+        w.roles.answer(
+            1,
+            json!({"outcome":"cannot-start","why":"no login","messages":[]}),
+        );
+        let first = w.assign("first").await;
+        w.h.ack(&first).await;
+        let mut again = here("impl", 2);
+        if repeats {
+            again["carried"] = json!(H0);
+        }
+        assert_eq!(w.ask(again).await["state"], "done");
+        let doc = w.h.doc(DOC).await;
+        assert_eq!(doc["bindings"][0]["void"], true);
+        assert_eq!(doc["bindings"][1].get("carried").is_some(), repeats);
+        assert!(doc["bindings"][1].get("wrote").is_none());
+        for (note, head) in [("second", H1), ("third", H2)] {
+            w.roles.answers(wrote(head));
+            let place = w.assign(note).await;
+            w.h.ack(&place).await;
+        }
+        let started = w.turns("started");
+        let writers: Vec<_> = started
+            .iter()
+            .filter(|t| t.body["can_write"] == true)
+            .collect();
+        assert_eq!(writers.len(), 2);
+        assert_eq!(writers[0].body["binding"], 2);
+        assert_eq!(writers[0].body["carried"], H0);
+        assert_eq!(writers[0].body["wrote"], json!(["claude", "kimi"]));
+        assert!(writers[1].body.get("carried").is_none() && writers[1].body.get("wrote").is_none());
+        running.stop().await.unwrap();
+        w.check();
     }
-    let started = w.turns("started");
-    let writers: Vec<_> = started
-        .iter()
-        .filter(|t| t.body["can_write"] == true)
-        .collect();
-    assert_eq!(writers.len(), 2);
-    assert_eq!(writers[0].body["binding"], 2);
-    assert_eq!(writers[0].body["carried"], H0);
-    assert_eq!(writers[0].body["wrote"], json!(["claude", "kimi"]));
-    assert!(writers[1].body.get("carried").is_none() && writers[1].body.get("wrote").is_none());
-    running.stop().await.unwrap();
-    w.check();
 }
 
 /// The figures of the host file hold from the next beat, without a restart,

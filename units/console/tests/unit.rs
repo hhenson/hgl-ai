@@ -135,6 +135,74 @@ async fn the_page_has_the_ways_of_working() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_page_has_what_the_deputy_may_do_and_its_turns() {
+    let page = Page::new();
+    let ok = "rules/doc.rules.v2.examples/ok";
+    let mut all = example(&format!("{ok}/deputy.json"));
+    for part in ["powers", "wakes"] {
+        all[part] = example(&format!("{ok}/{part}.json"))[part].take();
+    }
+    all["deputy"]["name"] = json!("aide_1");
+    let acts = example("owner/doc.owner.acts.v1.examples/ok/two-acts.json");
+    let seat = example("usage/doc.usage.seat.v1.examples/ok/deputy-days.json");
+    let counted =
+        example("notifier/doc.notifier.wakes.v1.examples/ok/with-the-notifiers-own-parts.json");
+    let (cards, turns) = ("doc.owner.acts", "doc.usage.seat.control.aide_5f1");
+    let counts = "doc.notifier.wakes";
+    for (unit, name, doc) in [
+        ("rules", RULES, &all),
+        ("owner", cards, &acts),
+        ("usage", turns, &seat),
+        ("notifier", counts, &counted),
+    ] {
+        let hub = page.hub.connect(unit);
+        hub.doc_create(name, doc.clone()).await.unwrap();
+    }
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        // Not its issue for decisions, nor its last turn.
+        let mut deputy = all["deputy"].clone();
+        deputy.as_object_mut().unwrap().remove("decisions_issue");
+        let rules = json!({ "powers": all["powers"], "wakes": all["wakes"], "deputy": deputy });
+        let turned = json!({ "days": seat["days"] });
+        // Not what still gathers.
+        let by_day = json!({ "days": counted["days"] });
+        assert_eq!(
+            whole["docs"],
+            json!({ RULES: rules, cards: acts, turns: turned, counts: by_day })
+        );
+    })
+    .await;
+}
+
+/// Of the seats the page follows those that answer in a thread, and not the workers.
+#[tokio::test(start_paused = true)]
+async fn the_page_has_what_a_control_seat_does_now() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let ok = "state/doc.state.seat.v2.examples/ok";
+    let mut seat = example(&format!("{ok}/v3-deputy.json"));
+    seat["state"] = json!("busy");
+    seat["turn"] = json!({ "started_at": "20261223T160000Z" });
+    let worker = example(&format!("{ok}/v3-worker-bound.json"));
+    let name = "doc.state.seat.control.deputy";
+    state.doc_create(name, seat.clone()).await.unwrap();
+    let other = "doc.state.seat.worker.impl.demo.12";
+    state.doc_create(other, worker).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        let shown = json!({ "role": "deputy", "state": "busy", "turn": seat["turn"] });
+        assert_eq!(whole["docs"], json!({ name: shown }));
+        assert_eq!(whole["status"]["quiet_hours"], 4);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_withdrawn_task_goes_and_a_bad_one_is_named() {
     let page = Page::new();
     let state = page.hub.connect("state");

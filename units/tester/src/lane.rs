@@ -2,7 +2,7 @@
 use crate::{
     build::check_build_id,
     cap::Method,
-    config::{Figures, Peer, Reserve},
+    config::{Figures, Peer},
     driver::{self, peaks},
     exec::{Cancel, Workspace, launch::Launcher, local::Local},
     live::Live,
@@ -20,18 +20,17 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{Arc, Mutex, MutexGuard},
 };
 
 pub(crate) mod cleanup;
+mod followed;
+use followed::{Followed, InForce};
 
 #[derive(Deserialize)]
 pub struct Settings {
     pub host: String,
     pub root: PathBuf,
-    /// Only needed to release claims and locate output from pre-#2869 runs.
-    pub tree: Option<PathBuf>,
     #[serde(flatten)]
     pub figures: Figures,
     /// Where the figures are read again. Without it they stay as they are.
@@ -42,69 +41,13 @@ pub struct Settings {
     #[serde(default)]
     pub resources: crate::config::Builder,
 }
-/// The figures last read well, and why the host file was refused since.
-struct InForce {
-    figures: Figures,
-    reserve: Reserve,
-    refused: Option<String>,
-}
-impl std::fmt::Display for InForce {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.reserve, self.figures)
-    }
-}
-/// The figures that the running service follows, with the file that it reads them from.
-struct Followed {
-    file: Option<PathBuf>,
-    now: Mutex<InForce>,
-}
-impl Followed {
-    /// The figures in force. A host file that cannot be read, or that has a
-    /// figure out of its range, leaves the last good ones.
-    fn read(&self) -> MutexGuard<'_, InForce> {
-        let mut now = self.now.lock().unwrap();
-        let Some(path) = &self.file else {
-            return now;
-        };
-        // All settings, so that a file cut short does not pass for defaults.
-        use hgl_ai_kit::settings::{ConfigError, load_from};
-        let read = load_from::<Settings>(path, "tester")
-            .map_err(|e| match e {
-                // The parser goes on to quote the line, whatever it holds.
-                ConfigError::Parse { source, .. } => {
-                    let text = source.to_string();
-                    text.lines().next().unwrap_or_default().to_owned()
-                }
-                e => e.to_string(),
-            })
-            .and_then(|s| {
-                s.figures.check()?;
-                s.resources.reserve.check()?;
-                Ok((s.figures, s.resources.reserve))
-            });
-        match read {
-            Ok((figures, reserve)) => {
-                if figures != now.figures || reserve != now.reserve {
-                    let from = now.to_string();
-                    (now.figures, now.reserve) = (figures, reserve);
-                    tracing::info!(%from, to = %*now, "settings changed");
-                }
-                now.refused = None;
-            }
-            Err(e) => {
-                let e = crate::redact::single_line(&e, crate::client::summary::HUB_MESSAGE);
-                if now.refused.as_ref() != Some(&e) {
-                    tracing::warn!(why = %e, in_force = %*now, "settings refused");
-                    now.refused = Some(e);
-                }
-            }
-        }
-        now
-    }
-}
 pub struct Lane {
     pub cfg: Settings,
+    /// The root as set and as the system names it, the longest first.
+    roots: Vec<PathBuf>,
     pub launcher: Launcher,
+    /// Held while a run's directory is made, and while a task's empty one is removed.
+    task_dirs: Mutex<()>,
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
@@ -126,6 +69,11 @@ pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 pub fn digest(input: &[u8]) -> u64 {
     u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
 }
+/// What kind of error it is and where. The parser's own text quotes the value it refuses.
+fn place(e: &serde_json::Error) -> String {
+    let kind = format!("{:?}", e.classify()).to_lowercase();
+    format!("{kind} error at line {} column {}", e.line(), e.column())
+}
 /// Whether a run is shared work: an artifact, release or nightly run and a
 /// rehearsal are for no task, whatever their build says about its origin. A
 /// custom request for the same artifact is its asker's own.
@@ -139,10 +87,17 @@ pub fn shared(r: &Value) -> bool {
         ),
     }
 }
+/// What a run is about. Without the copy, the request that the record keeps says it.
+pub fn about(r: &Value) -> &Value {
+    match &r["about"] {
+        Value::Null => &r["asked"]["request"]["env"]["about"],
+        about => about,
+    }
+}
 /// The task a run is for, by the issue it names. A pull request's number is no
 /// issue. Shared work is for no task ([`shared`]).
 pub fn task(r: &Value) -> Option<Value> {
-    let issue = r["about"]["issue"].as_u64().filter(|_| !shared(r))?;
+    let issue = about(r)["issue"].as_u64().filter(|_| !shared(r))?;
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
@@ -169,6 +124,33 @@ pub struct Prepared {
     pub recipe: Recipe,
     pub opts: driver::Options,
     pub meta: driver::Meta,
+}
+
+/// The host that has a build's artifacts: where the work was done, also for a build that
+/// states another's.
+fn artifact_host(build: &Value) -> Result<&str> {
+    match build["reused"]["host"].as_str() {
+        Some(host) => Ok(host),
+        None => field(build, "host"),
+    }
+}
+
+/// Why nothing may be stated of the build `b`, if its work is replaced.
+pub(crate) fn replaced(b: &Value) -> Option<String> {
+    let id = b["id"].as_str().unwrap_or_default();
+    (!b["replaced"].is_null()).then(|| match b["replaced"]["by"].as_str() {
+        Some(by) => format!("build replaced: {by} is in place of {id}"),
+        None => format!("build replaced: {id}"),
+    })
+}
+
+/// An artifact or a release build is of one version. An older tester did not save it.
+pub(crate) fn check_version(r: &Value, b: &Value) -> Result<()> {
+    ensure!(
+        r["version"].is_null() || r["version"] == b["version"],
+        "build is of another version than its event says"
+    );
+    Ok(())
 }
 
 /// Reads the artifacts of one build, one piece after the other.
@@ -204,11 +186,13 @@ impl<'a> Pieces<'a> {
             body["taken"] = taken.as_str().into();
         }
         let id = field(b, "id")?;
+        // Without it the hub keeps a document of who took each piece (hgl-ai#4855).
+        let host = artifact_host(b)?;
         let mut tries = 0;
         let m = loop {
             let ask = || async {
                 let until = h.clock().now() + self.lane.artifact_wait();
-                let ask = Draft::new("req.builder.artifact", body.clone());
+                let ask = Draft::new("req.builder.artifact", body.clone()).host(host);
                 Ok(h.request(ask, until).await?)
             };
             let answer = match self.once {
@@ -346,23 +330,15 @@ impl Lane {
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
-        cfg.figures.check().map_err(anyhow::Error::msg)?;
         // Also without a pool, so that turning it on later cannot stop the start.
-        cfg.resources.min_jobs()?;
-        cfg.resources.reserve.check().map_err(anyhow::Error::msg)?;
-        let now = InForce {
-            figures: cfg.figures.clone(),
-            reserve: cfg.resources.reserve,
-            refused: None,
-        };
-        tracing::info!(figures = %now, "settings in force");
-        let followed = Arc::new(Followed {
-            file: cfg.host_file.clone(),
-            now: Mutex::new(now),
-        });
+        let ram = driver::admission::physical_memory()?;
+        let followed = Arc::new(Followed::new(&cfg, ram).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
         fs::create_dir_all(&cfg.root)?;
+        let mut roots = vec![cfg.root.clone(), cfg.root.canonicalize()?];
+        roots.sort_by_key(|root| std::cmp::Reverse(root.as_os_str().len()));
+        roots.dedup();
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
         let admission = if cfg.resources.concurrency > 0 {
@@ -371,10 +347,9 @@ impl Lane {
                 false,
                 #[cfg(target_os = "macos")]
                 crate::exec::record::Records::new(records.clone()),
-                cfg.resources.step_pool_gib.unwrap_or(u32::MAX),
-                &cfg.resources,
+                cfg.resources.concurrency,
                 &cfg.root.join("ledger"),
-                move || figures.read().reserve,
+                move || figures.read().rules,
             )?)
         } else {
             None
@@ -383,19 +358,29 @@ impl Lane {
             live: Live::new(&logs),
             here: Peer::here(),
             launcher: Launcher::recorded(records, method),
+            task_dirs: Mutex::default(),
             followed,
+            roots,
             cfg,
             admission,
             contracts: Mutex::new(build_contracts()?),
         })
     }
+    /// The names of this tester's directory, which no other host is told.
+    pub(crate) fn roots(&self) -> Vec<&Path> {
+        self.roots.iter().map(PathBuf::as_path).collect()
+    }
+    /// The settings in force, read again.
+    fn in_force_now(&self) -> MutexGuard<'_, InForce> {
+        self.followed.read()
+    }
     /// The figures in force now.
     pub fn figures(&self) -> Figures {
-        self.followed.read().figures.clone()
+        self.in_force_now().figures.clone()
     }
     /// The figures in force, for those who ask the running service.
     pub fn figures_check(&self) -> hgl_ai_kit::Check {
-        let now = self.followed.read();
+        let now = self.in_force_now();
         match now.refused {
             None => hgl_ai_kit::Check::ok("figures", now.to_string()),
             Some(_) => hgl_ai_kit::Check::warn(
@@ -404,6 +389,41 @@ impl Lane {
                 "correct [tester] in the host file, the tester's log says why",
             ),
         }
+    }
+    /// Put what the rules document sets for this host in the place of the host file's step
+    /// figures. A bad set changes nothing, and the answer is why.
+    pub(crate) fn set_step_figures(&self, set: Value) -> std::result::Result<(), String> {
+        self.followed.set(set)?;
+        self.wake_steps();
+        Ok(())
+    }
+    /// Have the waiting steps go by the figures as they are now. A step that asks has them
+    /// already.
+    pub(crate) fn wake_steps(&self) {
+        if let Some(pool) = self.admission.clone() {
+            // The pool's ledger is on disk.
+            tokio::task::spawn_blocking(move || pool.reread());
+        }
+    }
+    /// The step pool takes steps from now on.
+    pub(crate) fn open_pool(&self) {
+        if let Some(pool) = &self.admission {
+            pool.open();
+        }
+    }
+    /// The step figures in force by name, and the bytes of the pool, if there is one.
+    pub(crate) fn step_figures(&self) -> (Value, Option<u64>) {
+        let rules = self.in_force_now().rules;
+        let pool = self.admission.as_ref().map(|_| rules.total);
+        (rules.report(), pool)
+    }
+    /// Told when the host file changed a step figure.
+    pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.followed.changes()
+    }
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
+        self.admission.as_ref()
     }
     /// The steps of later runs reserve what these records show that theirs used.
     pub(crate) fn learn(&self, runs: &[Value]) {
@@ -492,6 +512,47 @@ impl Lane {
         ensure!(doc.value["status"] == "pass", "build did not pass");
         Ok(doc.value)
     }
+    /// Refuse a build whose work is replaced: its own, or that of the build it reuses. That
+    /// one must be of the same unit and platform too, as `b` alone says whose work it is.
+    pub(crate) async fn in_force(&self, h: &dyn Hub, b: &Value) -> Result<()> {
+        if let Some(why) = replaced(b) {
+            bail!(why);
+        }
+        let Some(from) = b["reused"]["from"].as_str() else {
+            return Ok(());
+        };
+        let maker = self.build(h, from).await?;
+        ensure!(
+            ["repo", "unit", "platform", "arch"]
+                .iter()
+                .all(|k| maker[k] == b[k]),
+            "build reuses the work of another unit or platform"
+        );
+        // A gate has no version, and an artifact can state its work.
+        ensure!(
+            maker["version"].is_null()
+                || b["version"].is_null()
+                || maker["version"] == b["version"],
+            "build reuses the work of another version"
+        );
+        match replaced(&maker) {
+            Some(why) => bail!(why),
+            None => Ok(()),
+        }
+    }
+    /// The build under test of the run `r`, where that is not the one with its tests.
+    async fn under_test(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+        let Some(id) = r["for"].as_str() else {
+            return Ok(None);
+        };
+        let source = self.build(h, id).await?;
+        ensure!(
+            source["unit"] == r["unit"] && source["repo"] == r["repo"],
+            "wrong artifact under test"
+        );
+        self.in_force(h, &source).await?;
+        Ok(Some(source))
+    }
     fn task_root(&self, t: &Value) -> Result<PathBuf> {
         let repo = field(t, "repo")?;
         crate::build::check_repo(repo)?;
@@ -510,6 +571,7 @@ impl Lane {
         } else {
             self.cfg.root.join("logs")
         };
+        let making = self.task_dirs.lock().unwrap();
         fs::create_dir_all(&root)?;
         ensure!(
             root.symlink_metadata()?.is_dir(),
@@ -517,6 +579,7 @@ impl Lane {
         );
         let dir = root.canonicalize()?.join(id);
         fs::create_dir(&dir)?;
+        drop(making);
         let index = self.cfg.root.join("index");
         fs::create_dir_all(&index)?;
         // A recovering owner must see either a complete directory name or
@@ -533,9 +596,10 @@ impl Lane {
             other => other?,
         };
         let dir: PathBuf = match serde_json::from_slice(&bytes) {
-            // Older owners created the destination before writing the path.
+            // A host that lost power can leave the name without its data.
             Err(e) if e.is_eof() => return Ok(None),
-            other => other?,
+            Err(e) => bail!("unreadable run index: {}", place(&e)),
+            Ok(dir) => dir,
         };
         ensure!(
             dir.file_name() == Some(id.as_ref()),
@@ -559,7 +623,7 @@ impl Lane {
         let s: crate::build::Summary = match serde_json::from_slice(&bytes) {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(%id, %e, "unreadable saved result");
+                tracing::warn!(%id, e = %place(&e), "unreadable saved result");
                 return Ok(None);
             }
         };
@@ -583,122 +647,29 @@ impl Lane {
     }
     pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
         let dir = self.indexed(id)?.context("missing run directory")?;
-        crate::log::saved_redacted(
-            &dir,
-            id,
-            &self.cfg.host,
-            body["step"].as_str(),
-            body["bytes"].as_str(),
-        )
-        .map_err(anyhow::Error::msg)
+        let (host, step) = (&self.cfg.host, body["step"].as_str());
+        crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str())
     }
-    fn legacy_key(&self, t: &Value) -> Result<String> {
-        let repo = field(t, "repo")?;
-        crate::build::check_repo(repo)?;
-        let issue = t["issue"].as_u64().context("missing task")?;
-        Ok(format!("{}={repo}={issue}", self.cfg.host))
-    }
-
-    fn legacy_tree(&self, args: &[&str], request: Option<&Path>) -> Result<(Option<i32>, Value)> {
-        let tree = self.cfg.tree.as_ref().context("legacy run needs tree")?;
-        let invoke = |prefix: &[&str]| {
-            let mut cmd = Command::new(tree);
-            cmd.args(prefix)
-                .args(args)
-                .arg("--json")
-                .stdin(Stdio::null());
-            if let Some(path) = request {
-                cmd.arg("--request").arg(path);
-            }
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            crate::exec::launch::start_child(&mut cmd)?.wait_with_output()
-        };
-        // Legacy wrappers take the verb directly. The standalone v3
-        // program requires the unit name and returns usage before dispatch.
-        let mut out = invoke(&[])?;
-        if out.status.code() == Some(hgl_ai_kit::command::EXIT_USAGE) && out.stdout.is_empty() {
-            out = invoke(&["tree"])?;
-        }
-        let v = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
-        Ok((out.status.code(), v))
-    }
-
-    // An older worker may have died after tree make, before even the
-    // directory index existed. Release only that run's claim.
-    pub fn free_legacy(&self, t: &Value, id: &str) -> Result<()> {
-        let key = self.legacy_key(t)?;
-        let mut request = tempfile::NamedTempFile::new_in(&self.cfg.root)?;
-        serde_json::to_writer(
-            &mut request,
-            &json!({"key":key,"user":{"kind":"run","run":id}}),
-        )?;
-        let (exit, v) = self.legacy_tree(&["free"], Some(request.path()))?;
-        // Both the place lock and a conflicting user report in-use.
-        // Only the latter identifies an owner (tree's JSON user and key,
-        // or the human-readable form in the free contract example).
-        let another_owner = exit == Some(1)
-            && v["code"] == "in-use"
-            && v["error"]
-                .as_str()
-                .and_then(|s| s.rsplit_once(" has "))
-                .is_some_and(|(owner, place)| {
-                    // Tree sanitizes the diagnostic, including the key.
-                    // Compare its rendering of this request's key only.
-                    !owner.is_empty()
-                        && (place == key
-                            || place == "the tree"
-                            || place == crate::redact::redact(&key))
-                });
-        ensure!(
-            (exit == Some(0) && v["key"] == key && v["freed"].is_boolean())
-                || another_owner
-                || matches!(v["code"].as_str(), Some("gone" | "not-owner")),
-            "could not release task place"
-        );
-        Ok(())
-    }
-
-    fn remove_legacy(&self, t: &Value, legacy: &[String]) -> Result<()> {
-        let key = self.legacy_key(t)?;
-        let (exit, listing) = self.legacy_tree(&["list", "--local"], None)?;
-        ensure!(exit == Some(0), "could not locate legacy run output");
-        let mut rows = listing
-            .as_array()
-            .context("invalid tree listing")?
-            .iter()
-            .filter(|row| row["key"] == key);
-        if let Some(row) = rows.next() {
-            let primary = Path::new(field(row, "path")?);
-            ensure!(
-                rows.next().is_none()
-                    && row["host"] == self.cfg.host
-                    && row["kind"] == "task"
-                    && row["task"] == *t
-                    && primary.is_absolute(),
-                "invalid legacy task tree"
-            );
-            cleanup::legacy(primary, legacy)?;
-        }
-        // A missing place normally means another service already removed
-        // it. Refuse to forget evidence still present at an old location.
-        for id in legacy {
-            if let Some(dir) = self.indexed(id)? {
-                ensure!(!dir.try_exists()?, "legacy run output remains");
-            }
-        }
-        Ok(())
-    }
-
-    pub fn remove(&self, t: &Value, ids: &[String], legacy: &[String]) -> Result<()> {
+    pub fn remove(&self, t: &Value, ids: &[String]) -> Result<()> {
         // Derive deletion targets from the task and the run records,
-        // never the index. Both layouts can predate index publication.
-        for id in ids.iter().chain(legacy) {
+        // never the index. A stop can come before the index is written.
+        for id in ids {
             check_build_id(id)?;
         }
-        if !legacy.is_empty() {
-            self.remove_legacy(t, legacy)?;
+        // The task can be open again by now, with output of new runs (hgl-ai#4642).
+        let root = self.task_root(t)?;
+        cleanup::runs(&root, ids)?;
+        {
+            let _making = self.task_dirs.lock().unwrap();
+            if let Err(e) = fs::remove_dir(&root)
+                && !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                )
+            {
+                return Err(e.into());
+            }
         }
-        cleanup::task(&self.task_root(t)?)?;
         let index = self.cfg.root.join("index");
         if !index.try_exists()? {
             return Ok(());
@@ -731,6 +702,14 @@ impl Lane {
                 && b["host"] == r["builder"],
             "build changed"
         );
+        // The steps and the result follow this read, not the one before admission.
+        // So what that one was held to holds for this one, before anything is fetched.
+        check_version(r, &b)?;
+        crate::asker::check_build(r, &b)?;
+        crate::plan::same_plan(r, &b)?;
+        crate::plan::check_plan(r, &b)?;
+        self.in_force(h, &b).await?;
+        let under_test = self.under_test(h, r).await?;
         let root = dir.join("work");
         let mut inputs = BTreeMap::new();
         fetch(h, &b, &root, &mut inputs, cancel, self).await?;
@@ -739,12 +718,7 @@ impl Lane {
             ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
             ("HGL_AI_RUN_ID".into(), id.into()),
         ];
-        if let Some(other) = r["for"].as_str() {
-            let source = self.build(h, other).await?;
-            ensure!(
-                source["unit"] == r["unit"] && source["repo"] == r["repo"],
-                "wrong artifact under test"
-            );
+        if let Some(source) = under_test {
             let under = pack.join("under-test");
             fs::create_dir(&under)?;
             fetch(h, &source, &under, &mut inputs, cancel, self).await?;
@@ -863,22 +837,31 @@ impl Lane {
     }
 }
 
+/// Ends the name of a run's directory that is being removed.
+const PRUNED: &str = ".pruned";
+
 /// Only published, successful runs outside a task can age out. The marker
 /// follows the last send so interrupted runs keep their evidence on restart.
+/// A stop can come between any two steps: the next prune goes on from there.
 pub fn prune_logs(root: &Path, keep: usize) {
-    let (logs, index) = (root.join("logs"), root.join("index"));
+    let logs = root.join("logs");
     let Ok(rd) = fs::read_dir(&logs) else {
         return;
     };
-    let mut dirs: Vec<_> = rd
-        .flatten()
-        .filter(|e| {
-            e.file_type().is_ok_and(|t| t.is_dir())
-                && check_build_id(&e.file_name().to_string_lossy()).is_ok()
-                && e.path().join("published").is_file()
-        })
-        .map(|e| e.path())
-        .collect();
+    let is_run = |id: &str| check_build_id(id).is_ok();
+    let mut dirs = Vec::new();
+    for e in rd.flatten() {
+        let (name, path) = (e.file_name(), e.path());
+        let Some(name) = name.to_str() else { continue };
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if is_run(name) && path.join("published").is_file() {
+            dirs.push(path);
+        } else if name.strip_suffix(PRUNED).is_some_and(is_run) {
+            remove_pruned(&path);
+        }
+    }
     dirs.sort();
     let n = dirs.len().saturating_sub(keep);
     let live = Live::new(&logs);
@@ -889,15 +872,26 @@ pub fn prune_logs(root: &Path, keep: usize) {
         let Ok(Some(_idle)) = live.try_idle(id) else {
             continue;
         };
-        // The next prune finds a run by its directory, so its index goes
-        // first. Taking the lock made its file anew, so that goes last.
         let gone = |r: std::io::Result<()>| match r {
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             Ok(()) => true,
         };
-        if gone(fs::remove_file(index.join(id))) && gone(fs::remove_dir_all(dir)) {
-            let _ = fs::remove_file(live.dir().join(id));
+        // The next prune finds a run by its directory with the marker, so the directory
+        // goes last, and under another name first: a removal cut short can take the marker
+        // before the rest. Taking the lock made its file anew.
+        let pruned = logs.join(format!("{id}{PRUNED}"));
+        if gone(fs::remove_file(live.dir().join(id)))
+            && gone(fs::remove_file(root.join("index").join(id)))
+            && fs::rename(dir, &pruned).is_ok()
+        {
+            remove_pruned(&pruned);
         }
+    }
+}
+
+fn remove_pruned(dir: &Path) {
+    if let Err(e) = cleanup::task(dir) {
+        tracing::warn!(%e, "the output of a pruned run is left for the next prune");
     }
 }
 
@@ -921,7 +915,16 @@ fn only_an_issue_on_task_work_names_a_task() {
         assert!(!shared(&json!({"kind":"custom","purpose":purpose})));
     }
     assert!(!shared(&json!({"kind":"release","purpose":"gate"})));
-    assert_eq!(of("rehearsal", "custom", both), None);
+    assert_eq!(of("rehearsal", "custom", both.clone()), None);
+    // Without the copy the kept request names it, under the same exclusions.
+    let mut r = json!({"repo":"demo","kind":"custom","purpose":"ready",
+        "asked":{"request":{"env":{"about":both}}}});
+    assert_eq!(task(&r), bound);
+    r["taking"] = true.into();
+    assert_eq!(task(&r), bound);
+    r["kind"] = "release".into();
+    r["purpose"] = "artifact".into();
+    assert_eq!(task(&r), None);
 }
 
 /// hgl-ai#4086: an old and a new tester on one host each check with their own.
@@ -996,9 +999,12 @@ fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
     fs::remove_file(index.join(&ids[0])).unwrap();
     fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
     let task = task(&first).unwrap();
+    // A run that is not named keeps its output.
+    lane.remove(&task, &ids[..1]).unwrap();
+    assert!(!dir.exists() && second.exists());
     for _ in 0..2 {
-        lane.remove(&task, &ids, &[]).unwrap();
-        assert!(!dir.exists() && !second.exists());
+        lane.remove(&task, &ids).unwrap();
+        assert!(!second.exists() && !second.parent().unwrap().exists());
         assert!(other.exists());
         assert!(index.join(other.file_name().unwrap()).is_file());
     }
@@ -1063,6 +1069,51 @@ fn prune_leaves_no_file_of_a_pruned_run_and_every_file_of_a_locked_one() {
     assert!(ids(live.dir()).is_empty());
 }
 
+/// hgl-ai#3196: a stop between two steps of a prune left files that no later one found.
+#[test]
+fn a_prune_that_was_cut_short_is_finished_by_the_next() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = root.path().join("logs");
+    let live = Live::new(&logs);
+    let id = "20261218-172233-9c04ee";
+    let (dir, index) = (logs.join(id), root.path().join("index").join(id));
+    let pruned = logs.join(format!("{id}{PRUNED}"));
+    fs::create_dir_all(dir.join("artifacts")).unwrap();
+    fs::write(dir.join("published"), b"").unwrap();
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(&index, b"{}").unwrap();
+    let held = live.register(id, 1).unwrap();
+    prune_logs(root.path(), 0);
+    assert!(dir.join("published").is_file() && index.is_file());
+    assert!(live.dir().join(id).is_file());
+    drop(held);
+
+    // A file in the way ends it before the directory goes: the lock file is gone by then,
+    // and the marker still names the run.
+    fs::write(&pruned, b"").unwrap();
+    prune_logs(root.path(), 0);
+    assert!(dir.join("published").is_file() && !index.exists());
+    assert!(!live.dir().join(id).exists());
+    fs::remove_file(&pruned).unwrap();
+    prune_logs(root.path(), 0);
+    assert!(!dir.exists() && !pruned.exists() && !live.dir().join(id).exists());
+
+    // Cut short in the directory, after the marker went.
+    fs::create_dir_all(pruned.join("artifacts")).unwrap();
+    prune_logs(root.path(), 100);
+    assert!(!pruned.exists());
+}
+
+#[test]
+fn an_unreadable_saved_result_is_told_by_its_place_only() {
+    let text = r#"{"status":"password=fixture"}"#;
+    let e = serde_json::from_str::<crate::build::Summary>(text).unwrap_err();
+    assert!(e.to_string().contains("fixture"));
+    let told = place(&e);
+    assert!(told.starts_with("data error at line 1 column "), "{told}");
+    assert!(!told.contains("fixture"));
+}
+
 #[cfg(test)]
 mod piece_tests {
     use super::*;
@@ -1084,7 +1135,9 @@ mod piece_tests {
         let cfg = json!({"host":"test-a","root":dir.path(),
             "artifact_wait_seconds":60,"artifact_tries":2});
         let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
-        let build = json!({"id":BUILD});
+        // The builder of the work's host alone is given the request.
+        let build = json!({"id":BUILD,"host":"test-b",
+            "reused":{"from":"20261219-100000-abcdef","host":"test-a","how":"pass"}});
         let mut pieces = Pieces::of(&h, &lane, &build);
         let mut asks = builder.requests("builder").await.unwrap();
         let mut ids = Vec::new();
@@ -1103,6 +1156,7 @@ mod piece_tests {
                     for n in 0..=silent {
                         let d = asks.next().await.unwrap().unwrap();
                         let m = d.message.clone().unwrap();
+                        assert_eq!(m.env.host.as_deref(), Some("test-a"));
                         assert_eq!(m.body["taken"].as_str(), ids.last().map(String::as_str));
                         if n == silent {
                             let data = STANDARD.encode(vec![b'x'; CHUNK as usize]);

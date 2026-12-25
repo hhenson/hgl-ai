@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "evt-0308-7c1e",
+    "kind": "evt.bridge.note",
+    "v": 1,
+    "time": "20261220T050400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "x",
+      "issue": 7,
+      "ask": "ask-custom-final-review-x"
+    }
+  },
+  "body": {
+    "note": "test-20261220-050200-cd0003",
+    "kind": "note.test",
+    "sender": "tester",
+    "seat": {
+      "kind": "worker",
+      "role": "review-final",
+      "repo": "x",
+      "issue": 7
+    },
+    "task": {
+      "repo": "x",
+      "issue": 7
+    },
+    "state": "ended",
+    "end": "turn",
+    "turn": "20261220T050400Z-host-a-review-final-x-7-1-2"
+  }
+}

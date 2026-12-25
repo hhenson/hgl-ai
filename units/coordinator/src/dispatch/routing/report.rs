@@ -69,9 +69,9 @@ enum Halt {
         /// How often its request went out again before this turn.
         tries: usize,
     },
-    /// Its turn ended `prep-failed`, and does not go out again.
+    /// Its turn ended `prep-failed` or `busy`, and does not go out again.
     Unprepared {
-        /// How many in a row.
+        /// How many: `prep-failed` in a row, `busy` since the last clean turn.
         times: usize,
         /// What the task waits for now, if this turn left anything open.
         next: Option<String>,
@@ -97,7 +97,7 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
     }
     let halt = match b["phase"].as_str()? {
         // It has no `idle`, which only a clean turn gets (#4419).
-        "ended" if failed::prep_failed(b) => Halt::Failed { tries: 0 },
+        "ended" if failed::not_run(b) => Halt::Failed { tries: 0 },
         "ended" => {
             let refused = b.get("idle")?["refused"].as_array();
             let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -119,7 +119,7 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
 }
 
 /// What a failed turn says of its failure.
-fn failure(b: &Value) -> Vec<(String, String)> {
+pub(super) fn failure(b: &Value) -> Vec<(String, String)> {
     let ending = &b["ending"];
     [
         ("error", &b["error"]),
@@ -204,7 +204,12 @@ impl Row {
 
     /// What starts the work again that this worker's last turn left. None if
     /// it left nothing: the Ready is in hand, or no review is owed.
-    async fn next_step(&self, hub: &dyn Hub, worker: &Worker, b: &Value) -> Result<Option<String>> {
+    pub(super) async fn next_step(
+        &self,
+        hub: &dyn Hub,
+        worker: &Worker,
+        b: &Value,
+    ) -> Result<Option<String>> {
         if crate::worker::review(&worker.role) {
             // An assign goes to the implementor alone.
             let order = self.owed_review(hub, worker, &b["notes"]).await?;
@@ -298,8 +303,11 @@ impl Halted {
                 ("turn-failed", what, failure(b))
             }
             Halt::Unprepared { times, next } => {
-                let mut what = format!("turn {turn} of {name} ended prep-failed");
-                if times > 1 {
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!("turn {turn} of {name} ended {outcome}");
+                if times > 1 && failed::busy(b) {
+                    what += &format!(", {times} times since its last clean turn");
+                } else if times > 1 {
                     what += &format!(", {times} in a row");
                 }
                 what += ": it is not run again";
@@ -466,7 +474,7 @@ pub(super) fn id(task: &Task, trigger: u64) -> String {
     format!("halted-{trigger}-{}", crate::review::scope(task))
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep what the controller has to know of this event of a worker, if it
     /// is anything. The caller saves the row.
     pub(in crate::dispatch) async fn halted(
@@ -520,8 +528,14 @@ impl Dispatch {
             }
             let last = row.failures.get(&worker.role);
             *tries = last.map_or(0, |f| f.tries);
-            if failed::prep_failed(&m.body) {
-                let times = last.map_or(0, |f| f.unprepared);
+            if failed::not_run(&m.body) {
+                let times = last.map_or(0, |f| {
+                    if failed::busy(&m.body) {
+                        f.busy
+                    } else {
+                        f.unprepared
+                    }
+                });
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Unprepared { times, next };
             } else if failed::ended_on_purpose(&m.body) {

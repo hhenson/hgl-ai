@@ -1,6 +1,7 @@
 //! One real local run against played neighbours.
 use crate::{
     lane::Lane,
+    program::executable,
     service::{Builder, Worker},
 };
 use hgl_ai_kit::{
@@ -32,6 +33,45 @@ pub(crate) fn git(src: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
+
+pub(crate) fn mkfifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+}
+
+/// Do `work`, whose command writes a line to the new pipe `path` and then waits: `then`
+/// gets the line and must let it end, and checks nothing before that. The line, and what
+/// `work` gave.
+pub(crate) fn during<T: std::fmt::Debug + Send>(
+    path: &Path,
+    work: impl FnOnce() -> T + Send,
+    then: impl FnOnce(&str),
+) -> (String, T) {
+    use std::io::{BufRead as _, Write as _};
+    mkfifo(path);
+    // Both ends are open before the work starts. If it ends without its command, also by a
+    // panic, the reader gets its result or the end of the file.
+    let hold = fs::File::options().read(true).write(true).open(path);
+    let hold = hold.unwrap();
+    let events = fs::File::open(path).unwrap();
+    let mut end = fs::File::options().write(true).open(path).unwrap();
+    drop(hold);
+    std::thread::scope(|s| {
+        let work = s.spawn(move || {
+            let done = work();
+            let _ = writeln!(end, "no command: {:.4000}", format!("{done:?}"));
+            done
+        });
+        let mut line = String::new();
+        std::io::BufReader::new(&events)
+            .read_line(&mut line)
+            .unwrap();
+        line.truncate(line.trim_end().len());
+        then(&line);
+        (line, work.join().unwrap())
+    })
+}
+
 async fn ask(player: &mut Player, example: &Value) -> Value {
     let (id, _) = player.give(example, false).unwrap();
     player.hub.until(|_| player.reply(&id).is_some()).await;
@@ -880,8 +920,7 @@ impl LinkedFixture {
              exec git-upload-pack \"$@\"\n",
             self.root.display()
         );
-        fs::write(&server, script).unwrap();
-        fs::set_permissions(&server, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        executable(&server, &script);
         let key = "remote.origin.uploadpack";
         git(&self.common, &["config", key, server.to_str().unwrap()]);
         // Open for both, so that neither end waits for the other.
@@ -1082,6 +1121,67 @@ async fn linked_empty_commit_without_index_uses_private_objects() {
     assert_proofs(&src, &["write-tree"]);
 }
 
+/// hgl-ai#5192: tree makes a removed place again only for a request that names a later life.
+#[tokio::test]
+async fn each_checkout_of_a_task_is_asked_for_in_the_life_of_its_build() {
+    let mut fixture = LinkedFixture::new().await;
+    let landed = fixture.head.clone();
+    fixture.change();
+    let head = fixture.head.clone();
+    let task = fixture.linked("task", ".tasks/hgl-ai#12", &head);
+    let main = fixture.linked("main", ".main/hgl-ai", &landed);
+    let place = "host-a=hgl-ai=12";
+    let mut number = 0;
+    let mut asked = |purpose: &str, command: &str, key: &str, rows: &Value, life: Option<u64>| {
+        let (src, at) = match purpose {
+            "artifact" => (&main, &landed),
+            _ => (&task, &head),
+        };
+        let mut body = json!({"repo":"hgl-ai","issue":12,"head":at,"unit":"demo",
+            "purpose":purpose});
+        if let Some(life) = life {
+            body["life"] = life.into();
+        }
+        if key.ends_with("=debug") {
+            body["tree"] = key.into();
+        }
+        // A custom build is of a commit on top of the one that its note names.
+        let about = json!({"repo":"hgl-ai","issue":12,"head":landed});
+        number += 1;
+        let mut record = json!({"id":format!("20261218-163500-{number:06x}"),"repo":"hgl-ai",
+            "issue":12,"head":at,"unit":"demo","purpose":purpose,
+            "asked":{"request":{"env":{"about":about},"body":body}}});
+        if purpose == "gate" {
+            record["base"] = landed.clone().into();
+        }
+        fs::write(fixture.root.join("list.json"), rows.to_string()).unwrap();
+        fixture.play(command, key, src);
+        let request = fixture.root.join(format!("{command}.json"));
+        let _ = fs::remove_file(&request);
+        fixture.lane.take(&record, &Default::default()).unwrap();
+        serde_json::from_slice::<Value>(&fs::read(request).unwrap()).unwrap()
+    };
+    let none = json!([]);
+    let worked = json!([{"host":"host-a","key":place,"path":task.parent().unwrap(),
+        "kind":"task","user":null}]);
+    let [debug, test, gate] = ["debug", "test", "gate"].map(|p| format!("{place}={p}"));
+    for (purpose, command, key, rows) in [
+        ("ready", "make", place, &none),
+        ("iterate", "copy", debug.as_str(), &none),
+        ("custom", "copy", test.as_str(), &none),
+        ("gate", "make", place, &none),
+        ("gate", "copy", gate.as_str(), &worked),
+    ] {
+        let named = asked(purpose, command, key, rows, Some(118204));
+        assert_eq!(named["life"], 118204, "{purpose} {command}");
+        let first = asked(purpose, command, key, rows, None);
+        assert!(first.get("life").is_none(), "{purpose} {command}");
+    }
+    // The checkout of main is of no task.
+    let of_main = asked("artifact", "make", "host-a=hgl-ai", &none, Some(118204));
+    assert!(of_main["kind"] == "main" && of_main.get("life").is_none());
+}
+
 /// hgl-ai#2913: an unbased fallback reads the shared `origin/main` while
 /// it runs, and the ref can move after preparation. Two jobs prepared at
 /// one head, tree and main must not share an admission, so a follower
@@ -1239,6 +1339,55 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
             .map(|_| ()),
     );
     refused(lane.remove_ended_place("host-a=hgl-ai=13"));
+}
+
+/// hgl-ai#3219: the service root is configured through a link, and `build shell` has the
+/// fence of the builder beside it.
+#[tokio::test]
+async fn a_former_command_below_a_linked_root_keeps_no_new_checkout() {
+    use crate::exec::record::{Container, Record, Records};
+    let fixture = LinkedFixture::new().await;
+    let root = &fixture.root;
+    std::os::unix::fs::symlink(root, root.join("link")).unwrap();
+    let mut cfg = fixture.lane.cfg.clone();
+    cfg.root = root.join("link/service");
+    let records = Records::new(cfg.root.join("records"));
+    let leave = |nonce: &str, place: std::path::PathBuf| {
+        let record = Record {
+            nonce: nonce.repeat(32),
+            what: "step".into(),
+            owner: 1,
+            container: Container::Session {
+                sid: Some(std::process::id()),
+                leader: Some(1),
+            },
+            roots: vec![place.display().to_string()],
+            boot: crate::procs::boot_id(),
+            slice: None,
+        };
+        drop(records.create(record).unwrap());
+    };
+    let cancel = crate::exec::Cancel::default();
+    let lane = Lane::new(cfg.clone()).await.unwrap();
+    leave("a", cfg.root.join("cargo/slot"));
+    lane.exec.take_over(&cancel).unwrap();
+    lane.look_new();
+    assert!(lane.exec.unsettled() && !lane.refuses());
+
+    leave("b", root.join("elsewhere"));
+    lane.exec.take_over(&cancel).unwrap();
+    lane.look_new();
+    assert!(lane.refuses());
+    let shell = Lane::for_shell(cfg).await.unwrap();
+    let record = json!({"id":"20261224-163500-4c2a50","repo":"hgl-ai","issue":12,
+        "head":fixture.head,"unit":"demo","purpose":"iterate","asked":{"request":{"body":{}}}});
+    let why = shell.take(&record, &cancel).unwrap_err().to_string();
+    assert!(why.starts_with("the checkout is not free"), "{why}");
+    assert!(!root.join("make.json").exists());
+    lane.exec.set_aside(&"b".repeat(32)).unwrap();
+    // The other record is still kept, so only the next look (`waits.kept_retry`) tells.
+    lane.look_new();
+    assert!(lane.exec.unsettled() && !lane.refuses());
 }
 
 /// The cap of this tree, for the grants that the stub cannot apply. It has a build
@@ -1402,11 +1551,12 @@ if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
     let build = "20261218-163500-4c2a60";
     let packed = root.join("service/artifacts").join(build).join("pack/bin");
     fs::create_dir_all(&packed).unwrap();
-    fs::copy(
-        real_program("checks", "hgl-ai-checks"),
-        packed.join("hgl-ai-checks"),
-    )
-    .unwrap();
+    // Not copied here, for the reason that `executable` gives.
+    let copied = Command::new("cp")
+        .arg(real_program("checks", "hgl-ai-checks"))
+        .arg(packed.join("hgl-ai-checks"))
+        .status();
+    assert!(copied.unwrap().success());
     let row = json!({"repo":"hgl-ai","unit":"checks","version":version});
     let landed = [fixture.lane.landed_checks(&row, build).unwrap()];
     fixture.use_real_cap();
@@ -1434,12 +1584,138 @@ if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
             passes,
             "{literals:?}"
         );
+        // The findings as `evt.builder.fault` tells them.
+        let id = record["id"].as_str().unwrap();
+        // Another check finds a fault of main in both.
+        let met = lane.met(id).unwrap();
+        let met: Vec<_> = met.iter().filter(|f| f.step == literals.name).collect();
+        assert_eq!(met.len(), usize::from(passes));
+        for finding in met.iter().flat_map(|fault| &fault.findings) {
+            assert_eq!(finding["file"], "units/next/notes.md");
+            assert!(finding["rule"].is_string() && finding["message"].is_string());
+        }
         let why = literals.reason.clone().unwrap_or_default();
         assert_eq!(
             why.contains("units/next/notes.md") && why.contains(build),
             passes,
             "{why}"
         );
+    }
+}
+
+/// hgl-ai#3522: a script can set the stamp for its own children. Deploy could not verify
+/// the service that this makes, so the artifact fails. A command has no commit to verify.
+#[tokio::test]
+async fn an_artifact_whose_script_replaced_the_stamp_of_a_service_fails() {
+    use crate::build::{BuildStatus, StepStatus};
+    // A script that has the name whole is refused before it runs.
+    let other = format!("export HGL_AI_BUILD_\"\"COMMIT={}", "f".repeat(40));
+    let other = other.as_str();
+    let service = "unit = 'demo'\nidentity = 'demo'\n";
+    // As Cargo's messages name the program, and as the step declares it.
+    let cargo = "parser='cargo'";
+    let declared = "artifacts=['$HGL_AI_BUILD_DIR/hgl-ai-demo']";
+    for (made, script, hub, passes) in [
+        (cargo, "", service, true),
+        (cargo, other, service, false),
+        (cargo, "unset HGL_AI_BUILD_\"\"COMMIT", service, false),
+        (cargo, other, "unit = 'demo'\n", true),
+        (declared, "", service, true),
+        (declared, other, service, false),
+        (declared, other, "unit = 'demo'\n", true),
+    ] {
+        let recipe = r#"repo='hgl-ai'
+unit='demo'
+[[step]]
+name='compile'
+MADE
+run='''
+SCRIPT
+program="$HGL_AI_BUILD_DIR/hgl-ai-demo"
+echo "program $(printenv HGL_AI_BUILD_""COMMIT) end" > "$program"
+printf '{"reason":"compiler-artifact","target":{"name":"hgl-ai-demo","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$program"
+'''
+"#
+        .replace("MADE", made)
+        .replace("SCRIPT", script);
+        let fixture = LinkedFixture::with_recipe(&recipe).await;
+        let origin = fixture.root.join("origin");
+        fs::create_dir_all(origin.join("contracts/demo")).unwrap();
+        fs::write(origin.join("contracts/demo/hub.toml"), hub).unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-m", "rights"]);
+        let head = git(&origin, &["rev-parse", "HEAD"]);
+        let fetch = ["-c", "fetch.unpackLimit=100", "fetch", "origin"];
+        git(&fixture.common, &fetch);
+        let main = fixture.linked("main", ".main/hgl-ai", &head);
+        fixture.play("make", "host-a=hgl-ai", &main);
+        let id = "20261218-163500-4c2a42";
+        let record = json!({"id":id,"repo":"hgl-ai","head":head,"unit":"demo",
+            "purpose":"artifact","asked":{"request":{"body":{"id":id,"repo":"hgl-ai",
+            "head":head,"unit":"demo","purpose":"artifact"}}}});
+        let lane = &fixture.lane;
+        let job = lane.prepare(&record, &[], &Default::default()).unwrap();
+        assert!(job.stamp.is_some());
+        let s = lane
+            .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
+            .unwrap();
+        let kept = fixture.root.join("service/artifacts").join(id);
+        assert_eq!(kept.exists(), passes, "{made} {script}: {s:?}");
+        if passes {
+            assert_eq!(s.status, BuildStatus::Pass, "{made} {script}: {s:?}");
+            continue;
+        }
+        assert_eq!(s.status, BuildStatus::Fail, "{made} {script}: {s:?}");
+        let pack = s.steps.iter().find(|s| s.name == "pack").unwrap();
+        assert_eq!(pack.status, StepStatus::Fail, "{made} {script}: {s:?}");
+        let why = pack.reason.as_deref().unwrap();
+        let start = "hgl-ai-demo was not compiled with HGL_AI_BUILD_COMMIT=";
+        assert!(why.starts_with(start), "{why}");
+    }
+}
+
+/// hgl-ai#3522: whatever the program is called and whatever else is in it.
+#[tokio::test]
+async fn a_unit_whose_scripts_name_the_stamp_is_refused_before_it_runs() {
+    let named = "HGL_AI_BUILD_COMMIT=1 cargo build";
+    let head = "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='compile'\n";
+    let one = format!("{head}run='{named}'\n");
+    let other = format!("{head}run={{default='true',windows='{named}'}}\n");
+    let file = format!("{head}run='sh tools/pack.sh'\n");
+    for (recipe, by) in [
+        (&one, "the script of step compile"),
+        (&other, "the script of step compile"),
+        (&file, "units/demo/tools/pack.sh"),
+    ] {
+        for purpose in ["artifact", "ready"] {
+            let mut fixture = LinkedFixture::with_recipe(recipe).await;
+            let origin = fixture.root.join("origin");
+            if recipe == &file {
+                fs::create_dir_all(origin.join("units/demo/tools")).unwrap();
+                fs::write(origin.join("units/demo/tools/pack.sh"), named).unwrap();
+                git(&origin, &["add", "."]);
+                git(&origin, &["commit", "-m", "script"]);
+            }
+            // The change is a branch from main, and an artifact is of main itself.
+            let main = git(&origin, &["rev-parse", "HEAD"]);
+            fixture.change();
+            let (at, dir, key) = match purpose {
+                "ready" => (&fixture.head, ".tasks/hgl-ai#12", "host-a=hgl-ai=12"),
+                _ => (&main, ".main/hgl-ai", "host-a=hgl-ai"),
+            };
+            let src = fixture.linked("work", dir, at);
+            fixture.play("make", key, &src);
+            let id = "20261218-163500-4c2a43";
+            let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":at,"unit":"demo",
+                "purpose":purpose,"asked":{"request":{"body":{"id":id,"issue":12,
+                "repo":"hgl-ai","head":at,"unit":"demo","purpose":purpose}}}});
+            let job = fixture.lane.prepare(&record, &[], &Default::default());
+            let error = job.err().expect("the unit is refused");
+            assert!(error.is::<crate::lane::InvalidSteps>(), "{error}");
+            let why = error.to_string();
+            let says = format!("{by} names HGL_AI_BUILD_COMMIT");
+            assert!(why.contains(&says), "{purpose}: {why}");
+        }
     }
 }
 
@@ -1566,6 +1842,78 @@ parser='cargo'
     assert_ne!(homes[0], homes[1]);
 }
 
+/// hgl-ai#3563: what a step leaves in the Cargo home would change each later build of the
+/// checkout, and no diff shows it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_next_build_of_a_checkout_uses_no_settings_or_sources_that_a_step_left() {
+    let fixture = LinkedFixture::new().await;
+    let head = fixture.head.clone();
+    let src = fixture.linked("task", ".tasks/hgl-ai#12", &head);
+    fixture.play("make", "host-a=hgl-ai=12", &src);
+    let prepare = |id: &str| {
+        let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":head,"unit":"demo",
+            "purpose":"iterate","asked":{"request":{"body":{"issue":12,"repo":"hgl-ai",
+            "head":head,"unit":"demo","purpose":"iterate"}}}});
+        let lane = &fixture.lane;
+        lane.prepare(&record, &[], &Default::default()).unwrap()
+    };
+    let first = prepare("20261218-163500-4c2a30");
+    let home = Path::new(&first.ws.build).join("cargo-home");
+    let left = [
+        "config.toml",
+        "config",
+        "bin/cargo",
+        "registry/src/a/lib.rs",
+    ];
+    let kept = "registry/cache/a.crate";
+    for path in left.iter().chain([&kept]) {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "left").unwrap();
+    }
+    let second = prepare("20261218-163500-4c2a31");
+    assert_eq!(second.ws.build, first.ws.build);
+    for path in left {
+        assert!(!home.join(path).exists(), "{path}");
+    }
+    assert!(home.join(kept).is_file());
+}
+
+/// hgl-ai#3563: the approvals of a landed recipe count for the repository that it names.
+#[tokio::test]
+async fn a_landed_recipe_of_another_repository_approves_nothing() {
+    let text = |repo: &str| {
+        format!(
+            "repo='{repo}'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\npackage='a'\n\
+             [[left_out]]\nwhat='package'\npackage='a'\nby='a'\non='2026-12-23'\nwhy='a'\n"
+        )
+    };
+    let fixture = LinkedFixture::with_recipe(&text("other")).await;
+    let origin = fixture.root.join("origin");
+    git(&origin, &["switch", "-q", "-c", "topic"]);
+    fs::write(origin.join("units/demo/recipe.toml"), text("hgl-ai")).unwrap();
+    git(&origin, &["commit", "-qam", "change"]);
+    let head = git(&origin, &["rev-parse", "HEAD"]);
+    git(&origin, &["switch", "-q", "main"]);
+    git(&fixture.common, &["fetch", "-q", "origin"]);
+    let src = fixture.linked("task", ".tasks/hgl-ai#12", &head);
+    fixture.play("make", "host-a=hgl-ai=12", &src);
+    // The second load has the recipe that the first one kept.
+    for (n, purpose) in ["iterate", "custom"].into_iter().enumerate() {
+        let id = format!("20261218-163500-4c2a3{n}");
+        let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":head,"unit":"demo",
+            "purpose":purpose,"asked":{"request":{"body":{"issue":12,"repo":"hgl-ai",
+            "head":head,"unit":"demo","purpose":purpose}}}});
+        let job = fixture.lane.prepare(&record, &[], &Default::default());
+        let why = job
+            .err()
+            .expect("the landed recipe is another's")
+            .to_string();
+        assert_eq!(why, "recipe names another repository", "{purpose}");
+    }
+}
+
 /// Make `unit` a package with one dependency, from a registry in its own directory.
 #[cfg(target_os = "linux")]
 fn registry_crate(unit: &Path) {
@@ -1674,7 +2022,8 @@ fn real_cap_gives_a_fetch_the_accounts_git_configuration() {
 }
 
 /// hgl-ai#4539: a Mac build home has a plain Rust in `toolchain` and no rustup. Its Cargo
-/// runs in the dependency fetch, which reads that directory and nothing beside it.
+/// runs in the dependency fetch, which reads its `bin` and `lib` and nothing beside them, in
+/// that directory or in the home.
 #[cfg(target_os = "linux")]
 #[test]
 fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
@@ -1682,7 +2031,6 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
         cap::Method,
         exec::local::{FetchChild, Local},
     };
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let home = root.join("home");
@@ -1692,17 +2040,19 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
     }
     fs::write(home.join("src/real-cap"), real_cap()).unwrap();
     fs::write(toolchain.join("lib/library"), "library").unwrap();
-    fs::write(home.join("private"), "private").unwrap();
+    for dir in [&home, &toolchain] {
+        fs::write(dir.join("private"), "private").unwrap();
+    }
     let cargo = toolchain.join("bin/cargo");
     let script = format!(
         "#!/bin/sh\nset -eu\ncat '{0}/lib/library'\n\
          if cat '{1}/private'; then exit 11; fi\n\
+         if cat '{0}/private'; then exit 13; fi\n\
          if echo no > '{0}/lib/new'; then exit 12; fi\necho; echo done\n",
         toolchain.display(),
         home.display()
     );
-    fs::write(&cargo, script).unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&cargo, &script);
 
     let local = Local::new(
         root.join("service"),
@@ -1783,6 +2133,7 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
         "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n\
          dependencies = [\n \"near\",\n]\n\n[[package]]\nname = \"near\"\nversion = \"0.1.0\"\n",
     );
+    put("units/demo/main.c", "int main(void) { return 0; }\n");
     put(".git/config", "secret");
     put("near/.git", "secret");
     fs::write(root.join("tree/beside"), "beside").unwrap();
@@ -1860,7 +2211,12 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
             scratch: Some(crate::exec::step_tmp(&indices, 0)),
             cargo: None,
             name: "compile".into(),
-            script: "cargo build --locked --offline".into(),
+            // Apple's `cc` cannot link in one call without the account's own temporary
+            // directory, and `cat` looks at its stdout.
+            script: "set -e\ncargo build --locked --offline\n\
+                     cc main.c -o \"$CARGO_TARGET_DIR/main\"\n\"$CARGO_TARGET_DIR/main\"\n\
+                     cat main.c\necho opened > /dev/fd/1"
+                .into(),
             cwd: "units/demo".into(),
             env: vec![(
                 "CARGO_TARGET_DIR".into(),
@@ -1869,12 +2225,15 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
             mem_bytes: 4 << 30,
             time: std::time::Duration::from_secs(300),
             address_limit: false,
+            pooled: false,
             macos_debug: false,
         };
         let log = logs.join("compile.log");
         let ran = local.run_step(&ws, &step, &log, &cancel);
         let text = fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(ran.exit, Some(0), "{ran:?}\n{text}");
+        assert!(text.ends_with("return 0; }\nopened\n"), "{text}");
+        assert!(!text.contains("xcrun"), "{text}");
     }
 }
 

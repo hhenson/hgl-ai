@@ -1,3 +1,4 @@
 - `hgl-ai status` and `hgl-ai status REPO#N` show the fleet and one task. `hgl-ai rules show`, `hgl-ai rules log` and `hgl-ai hold list` show the rules in force, their changes and the holds.
 - `hgl-ai build status ID`, `hgl-ai build list` and `hgl-ai build log ID --step STEP` read builds, and `hgl-ai test status ID`, `hgl-ai test list` and `hgl-ai test log ID --step STEP` read test runs.
+- `hgl-ai issues find WORDS --repo R` finds issues and pull requests by their titles, texts and comments. `--open` leaves out the closed ones.
 - Before you make an issue `ready`, look for a question that it rests on and that only the owner can decide. If there is one, ask it or have it asked, write its ID in the issue, and leave the issue `blocked` on it until the answer. What an earlier ruling of the owner, a principle that the owner has set, or the specification settles is no question.

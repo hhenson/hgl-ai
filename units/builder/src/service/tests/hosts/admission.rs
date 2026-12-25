@@ -79,8 +79,8 @@ async fn a_later_release_waits_for_a_peer_claim_and_follows_the_finished_package
 }
 
 #[tokio::test(start_paused = true)]
-async fn release_waits_only_for_a_possible_version_in_a_queue_or_a_claim() {
-    for queued in [false, true] {
+async fn release_waits_only_for_a_possible_version_queued_claimed_or_saved_by_fresh() {
+    for producer_is in ["claimed", "queued", "saved"] {
         for matching in [false, true] {
             let (memory, _) = fleet();
             let a = Site::new(&memory, LINUX).await;
@@ -108,8 +108,16 @@ async fn release_waits_only_for_a_possible_version_in_a_queue_or_a_claim() {
             producer["purpose"] = "artifact".into();
             producer["host"] = MAC.into();
             producer["head"] = old.into();
-            if queued {
+            if producer_is == "queued" {
                 b.h.doc_create(&key(FIRST), producer).await.unwrap();
+            } else if producer_is == "saved" {
+                // `fresh` marks the old build first, and then submits the new one.
+                let mut replaced = producer.clone();
+                replaced["status"] = "pass".into();
+                producer["id"] = THIRD.into();
+                replaced["replaced"] = json!({"by":THIRD});
+                replaced["replacement"] = producer;
+                b.h.doc_create(&key(FIRST), replaced).await.unwrap();
             } else {
                 b.h.doc_create(
                     &format!("doc.builder.artifact-owner.{FIRST}"),
@@ -123,7 +131,7 @@ async fn release_waits_only_for_a_possible_version_in_a_queue_or_a_claim() {
             let id = next_id(&event, "release-linux-x86_64");
             worker.handle(a.h.clone(), &event).await.unwrap();
             let row = h.doc_get(&key(&id)).await.unwrap();
-            assert_eq!(row.is_none(), matching, "queued={queued}");
+            assert_eq!(row.is_none(), matching, "{producer_is}");
             if let Some(row) = row {
                 assert_eq!(row.value["status"], "queued");
             }

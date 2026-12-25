@@ -6,6 +6,7 @@ mod fault;
 mod inputs;
 mod lifecycle;
 mod relay;
+mod repos;
 mod review;
 mod tap;
 mod ways;
@@ -355,6 +356,8 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
         ("fleet", json!({"owner_only":actions})),
         ("builder.step_growth_percent.build-1", json!(50)),
         ("builder", json!({"step_growth_percent":{"build-1":25}})),
+        ("tester.step_pool_gib.test-1", json!(96)),
+        ("tester", json!({"step_pool_gib":{"test-1":48}})),
     ];
     for (i, (key, value)) in cases.into_iter().enumerate() {
         let m = set(&format!("c{i}"), key, value);
@@ -375,6 +378,8 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
         ("fleet", json!({})),
         ("builder", json!({})),
         ("builder.step_growth_percent.build-1", Value::Null),
+        ("tester", json!({})),
+        ("tester.step_pool_gib.test-1", Value::Null),
     ] {
         refuse_intact(&ctx, &controller(set("clear", key, value))).await;
     }
@@ -386,6 +391,7 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
         "accounts",
         "fleet",
         "builder",
+        "tester",
     ] {
         let same = ok(&ctx, &set(&format!("same-{key}"), key, doc[key].clone())).await;
         assert_eq!(same["state"], "unchanged", "{key}");
@@ -408,22 +414,25 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
 }
 
 #[tokio::test]
-async fn the_controller_neither_sets_a_builder_figure_nor_reverts_past_one() {
-    let (_, ctx) = fixture();
-    let first = ok(&ctx, &controller(set("one", "tasks_in_hand", json!(1)))).await;
-    let figure = set("figure", "builder.step_pool_gib.build-1", json!(96));
-    let refused = Rules.request(&ctx, &controller(figure.clone())).await;
-    assert_eq!(refused.state, State::Refused);
-    let why = "only the owner and the operator may set builder.step_pool_gib.build-1";
-    assert!(format!("{refused:?}").contains(why), "{refused:?}");
-    ok(&ctx, &figure).await;
-    refuse_intact(&ctx, &controller(revert("undo", &first["revision"]))).await;
-    assert_eq!(
-        current(&ctx).await["builder"],
-        json!({"step_pool_gib":{"build-1":96}})
-    );
-    // Its own keys stay open beside the figure.
-    ok(&ctx, &controller(set("two", "tasks_in_hand", json!(2)))).await;
+async fn the_controller_neither_sets_a_step_figure_nor_reverts_past_one() {
+    for section in ["builder", "tester"] {
+        let (_, ctx) = fixture();
+        let first = ok(&ctx, &controller(set("one", "tasks_in_hand", json!(1)))).await;
+        let key = format!("{section}.step_pool_gib.host-a");
+        let figure = set("figure", &key, json!(96));
+        let refused = Rules.request(&ctx, &controller(figure.clone())).await;
+        assert_eq!(refused.state, State::Refused);
+        let why = format!("only the owner and the operator may set {key}");
+        assert!(format!("{refused:?}").contains(&why), "{refused:?}");
+        ok(&ctx, &figure).await;
+        refuse_intact(&ctx, &controller(revert("undo", &first["revision"]))).await;
+        assert_eq!(
+            current(&ctx).await[section],
+            json!({"step_pool_gib":{"host-a":96}})
+        );
+        // Its own keys stay open beside the figure.
+        ok(&ctx, &controller(set("two", "tasks_in_hand", json!(2)))).await;
+    }
 }
 
 /// hgl-ai#3311: the edit of one host needs the figure's own words in the schema.
@@ -797,6 +806,56 @@ async fn deploy_can_only_manage_its_restart_hold_and_set_a_pin() {
     refuse(&ctx, &deploy("ordinary", "dispatch_hold.2", hold.clone())).await;
     ok(&ctx, &set("regular", "dispatch_hold.2", hold)).await;
     refuse(&ctx, &deploy("clear", "dispatch_hold.2", Value::Null)).await;
+}
+
+/// Deploy clears only a restart hold of its own name: one that comes back under the
+/// controller's would hold the host for good.
+#[tokio::test]
+async fn a_controller_neither_adds_nor_brings_back_a_restart_hold() {
+    let (_, ctx) = fixture();
+    let deploy = |id: &str, key: &str, value: Value| {
+        message(
+            "deploy",
+            id,
+            json!({"by":"deploy","reason":"reboot","key":key,"value":value}),
+        )
+    };
+    let mut hold = fleet()["dispatch_hold"]["holds"][1].clone();
+    hold["id"] = json!(1);
+    let held = ok(&ctx, &deploy("restart", "dispatch_hold.1", hold.clone())).await;
+
+    // One in force stays through a controller's other changes and its revert.
+    ok(&ctx, &controller(set("cap", "tasks_in_hand", json!(2)))).await;
+    ok(&ctx, &controller(revert("calm", &held["revision"]))).await;
+    assert_eq!(actors(&ctx).await.1, json!([[1, "deploy"]]));
+    let mut moved = hold.clone();
+    moved["host"] = json!("build-2");
+    let moved = json!({"next":2,"holds":[moved]});
+    refuse_intact(&ctx, &controller(set("move", "dispatch_hold", moved))).await;
+
+    ok(&ctx, &deploy("end", "dispatch_hold.1", Value::Null)).await;
+    let undo = revert("undo", &held["revision"]);
+    let mut next = hold.clone();
+    next["id"] = json!(2);
+    for m in [
+        undo.clone(),
+        set("one", "dispatch_hold.2", next),
+        set("all", "dispatch_hold", json!({"next":2,"holds":[hold]})),
+    ] {
+        let asked = controller(m.clone());
+        let refused = format!("{:?}", Rules.request(&ctx, &asked).await);
+        let why = "only the owner and the operator may set a restart hold";
+        assert!(refused.contains(why), "{refused}");
+        refuse_intact(&ctx, &asked).await;
+        // Unit owner without a tap has the controller's rights.
+        refuse_intact(&ctx, &from("owner", m)).await;
+    }
+
+    // The operator's revert keeps deploy's name, so deploy can clear it.
+    ok(&ctx, &undo).await;
+    assert_eq!(actors(&ctx).await.1, json!([[2, "deploy"]]));
+    ok(&ctx, &deploy("end2", "dispatch_hold.2", Value::Null)).await;
+    assert_eq!(actors(&ctx).await.1, json!([]));
 }
 
 async fn hold_command(h: &dyn Hub, args: &[&str]) -> anyhow::Result<Value> {
@@ -1689,32 +1748,71 @@ async fn pin_and_freeze_reasons_and_authors_are_bounded_lines() {
     }
 }
 #[tokio::test]
-async fn context_layers_are_for_defined_roles() {
+async fn context_layers_go_by_the_role_of_a_turn() {
     let (_, ctx) = fixture();
     let place = json!({"repo":"hgl-ai","path":"context/role"});
     for role in [
         "controller",
-        "designer",
+        "architect",
+        "triage",
         "implementor",
-        "impl",
-        "review",
-        "pin",
-        "review-final",
+        "reviewer",
+        "debugger",
+        "test-writer",
+        "pin-updater",
+        "screen",
+        "designer",
+        "deputy",
     ] {
         let key = format!("context.layers.{role}");
         ok(&ctx, &set(role, &key, place.clone())).await;
     }
-    for role in [
-        "deputy",
-        "Impl",
-        "review-",
-        "review-Final",
-        "impl-1",
-        "core",
-        "",
-    ] {
+    for role in ["Impl", "review-", "review-Final", "impl-1", "core", ""] {
         refuse(&ctx, &set("bad", "context", json!({"layers":{role:place}}))).await;
     }
+    for (worker, turn) in [
+        ("impl", "implementor"),
+        ("review", "reviewer"),
+        ("review-light", "reviewer"),
+        ("review-final", "reviewer"),
+        ("debug", "debugger"),
+        ("test", "test-writer"),
+        ("pin", "pin-updater"),
+    ] {
+        let key = format!("context.layers.{worker}");
+        for m in [
+            set("bad", &key, place.clone()),
+            set("bad", "context", json!({"layers":{worker:place}})),
+        ] {
+            refuse(&ctx, &m).await;
+            let reason = Rules.request(&ctx, &m).await.reason.unwrap();
+            assert!(reason.contains(&key), "{reason}");
+            let right = format!("use context.layers.{turn}");
+            assert!(reason.contains(&right), "{reason}");
+        }
+    }
+}
+/// Earlier versions took a worker's role.
+#[tokio::test]
+async fn a_stored_layer_of_a_workers_role_can_only_be_removed() {
+    let (_, ctx) = fixture();
+    let place = json!({"repo":"hgl-ai","path":"context/role"});
+    let stored = json!({"context":{"layers":{"impl":place}}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    let right = set("right", "context.layers.implementor", place.clone());
+    ok(&ctx, &right).await;
+    assert_eq!(current(&ctx).await["context"]["layers"]["impl"], place);
+    let gone = ok(&ctx, &set("gone", "context.layers.impl", Value::Null)).await;
+    assert_eq!(gone["state"], "changed");
+    let layers = current(&ctx).await["context"]["layers"].clone();
+    assert_eq!(layers, json!({"implementor":place}));
+
+    let back = revert("back", &kept["revision"]);
+    refuse(&ctx, &back).await;
+    let reason = Rules.request(&ctx, &back).await.reason.unwrap();
+    assert!(reason.contains("context.layers.implementor"), "{reason}");
 }
 /// Earlier versions stored such rows.
 #[tokio::test]
@@ -1733,7 +1831,7 @@ async fn stored_rows_that_break_a_later_check_block_nothing_else() {
     let stored = json!({
         "pins":{"Bridge":pin, "deploy":with(&pin, "reason", json!("a".repeat(300)))},
         "freezes":{"demo":with(&freeze, "by", json!("a".repeat(65)))},
-        "context":{"layers":{"deputy":place}},
+        "context":{"layers":{"impl":place}},
         "schedules":{"watch":with(&watch, "extra", json!(1))},
         "dispatch_hold":fleet()["dispatch_hold"],
     });
@@ -1769,7 +1867,7 @@ async fn stored_rows_that_break_a_later_check_block_nothing_else() {
             with(&freeze, "by", json!("b".repeat(65))),
             freeze.clone(),
         ),
-        ("context.layers.deputy", moved, Value::Null),
+        ("context.layers.impl", moved, Value::Null),
         (
             "schedules.watch",
             with(&watch, "extra", json!(2)),
@@ -1861,13 +1959,14 @@ async fn notification_policy() {
         .await
         .unwrap();
     let doc = current(&ctx).await;
-    // v2's rows, then what v3 alone has to tell the owner (#2400, #3329).
+    // v2's rows, then what v3 alone has to tell the owner (#2400, #3329, #4748).
     let mut urgent = fleet()["urgent"].clone();
     urgent.as_array_mut().unwrap().extend([
         json!({"event":"evt.coordinator.decision",
             "when":{"action":["escalate"],"state":["applied"]}}),
         json!({"event":"evt.deploy.rolled_back"}),
         json!({"event":"evt.receiver.report"}),
+        json!({"event":"evt.release.stopped"}),
     ]);
     assert_eq!(doc["urgent"], urgent);
     assert_eq!(doc["stall_limits"], fleet()["stall_limits"]);
@@ -1966,8 +2065,10 @@ fn every_mix_example_is_accepted_but_the_one_without_models() {
     // From before the document had `models`. An example is never changed, readers still
     // accept its shape, and rules never infers a model's family (hgl-ai#3117).
     const WITHOUT_MODELS: &str = "rules/doc.rules.v2.examples/ok/v3-accounts-mix-and-holds.json";
+    // The same document with them.
+    const WITH_MODELS: &str = "rules/doc.rules.v2.examples/ok/v3-mix-with-model-families.json";
     let mut old = None;
-    let mut passed = 0;
+    let mut passed = Vec::new();
     for (name, text) in inputs::CONTRACTS
         .iter()
         .filter(|(name, _)| name.starts_with("rules/doc.rules.v2.examples/ok/"))
@@ -1982,9 +2083,9 @@ fn every_mix_example_is_accepted_but_the_one_without_models() {
             continue;
         }
         validate::typed(&doc).unwrap_or_else(|e| panic!("{name}: {e}"));
-        passed += 1;
+        passed.push(name.as_str());
     }
-    assert!(passed > 0);
+    assert!(passed.contains(&WITH_MODELS), "{passed:?}");
 
     let mut old = old.expect(WITHOUT_MODELS);
     let refused = |doc: &Value| validate::typed(doc).unwrap_err().to_string();

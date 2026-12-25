@@ -17,6 +17,8 @@ use hgl_ai_usage::{
 };
 use serde_json::{Value, json};
 
+#[path = "unit/seats.rs"]
+mod seats;
 #[path = "unit/tasks.rs"]
 mod tasks;
 
@@ -3063,4 +3065,315 @@ fn a_reading_without_a_plan_in_a_hold_has_no_plan() {
     assert_eq!(after.buckets[0].used_pct, 100.0);
     assert!(after.exhaustion.is_empty());
     assert_eq!(after.plan, None);
+}
+
+/// The reading `r`, published as its host's bridge and not yet given to the service.
+async fn sent(bus: &MemoryHub, r: &AccountReading, id: &str) -> Message {
+    let mut d = reading_draft(r);
+    d.body = strip_nulls(d.body);
+    let bridge = bridge_of(bus, &r.host);
+    bridge.publish(d.id(id)).await.unwrap();
+    bridge.fetch(id).await.unwrap().unwrap()
+}
+
+fn stuck_on(handled: hgl_ai_kit::Handled) -> String {
+    match handled {
+        hgl_ai_kit::Handled::Stuck(why) => why,
+        other => panic!("not stuck: {other:?}"),
+    }
+}
+
+/// Put `value` where the record of `r` is.
+async fn spoil(hub: &dyn Hub, r: &AccountReading, value: Value) {
+    store::update_cas(hub, &usage_doc_name(r.runtime, &r.account), |_| {
+        Ok(Some(value.clone()))
+    })
+    .await
+    .unwrap();
+}
+
+/// hgl-ai#4778: a fault in the window that a rewrite names, or in a field that holds no work
+/// off, stops each reading of the account. The rewrite mends it, keeps every other hold and
+/// spent window, and the readings go on.
+#[tokio::test]
+async fn a_rewrite_mends_a_record_and_keeps_the_other_holds() {
+    for (n, (at, junk)) in [
+        ("/buckets/0/used_pct", json!(150)),
+        ("/label", json!("-not a label")),
+        ("/limit_reached", json!("")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (bus, hub, svc, ctx) = fixture();
+        let bucket = |window: &str, used_pct: f64, resets_at: &str| UsageBucket {
+            scope: "all".into(),
+            window: window.into(),
+            used_pct,
+            resets_at: Some(resets_at.into()),
+        };
+        let mut r = reading("host-1", &format!("mend-{n}"), "20261218T160000Z");
+        r.buckets = vec![
+            bucket("5h", 20.0, "20261218T200000Z"),
+            bucket("week", 10.0, "20261221T000000Z"),
+            bucket("month", 10.0, "20270101T000000Z"),
+        ];
+        r.exhaustion = vec![UsageExhaustion {
+            scope: "all".into(),
+            window: "month".into(),
+            observed_at: "20261218T160000Z".into(),
+            resets_at: "20270101T000000Z".into(),
+            plan: None,
+        }];
+        give(&bus, &svc, &ctx, &r, "mend-1").await;
+        // The operator stopped the week.
+        let stop = [bucket("week", 100.0, "20261221T000000Z")];
+        let held = apply_rewrite(&stored(&hub, &r).await, "ov-week", &stop).unwrap();
+        let mut value = serde_json::to_value(held).unwrap();
+        value["label"] = json!("max-1");
+        value["limit_reached"] = json!("primary");
+        *value.pointer_mut(at).unwrap() = junk;
+        spoil(&hub, &r, value.clone()).await;
+
+        r.observed_at = "20261218T163000Z".into();
+        r.exhaustion.clear();
+        let held_up = sent(&bus, &r, "mend-2").await;
+        let command = format!("hgl-ai usage override rewrite codex.{}", r.account);
+        let why = stuck_on(svc.handle(&ctx, &held_up).await);
+        assert!(why.contains(&command), "{why}");
+        let shown = command::run(&hub, &["show".into()]).await.unwrap();
+        assert!(shown.text.contains(&command), "{}", shown.text);
+        assert_eq!(
+            shown.value["unreadable"],
+            json!([format!("codex.{}", r.account)])
+        );
+
+        let (req, ov) = rewrite_req("ov-mend", "codex", &r.account, 5.0, "20261218T200000Z");
+        let hgl_ai_kit::WayOutcome::Done(changed) = svc.way(&ctx, &req, &ov).await else {
+            panic!("case {n}: the rewrite was refused");
+        };
+        assert_eq!(changed.before, Some(value));
+        assert_eq!(svc.handle(&ctx, &held_up).await, hgl_ai_kit::Handled::Done);
+        let record = stored(&hub, &r).await;
+        assert_eq!(record.place, held_up.place.seq);
+        let figures: Vec<_> = record
+            .buckets
+            .iter()
+            .map(|b| (b.window.as_str(), b.used_pct))
+            .collect();
+        assert_eq!(figures.len(), 3, "{figures:?}");
+        assert!(figures.contains(&("5h", 5.0)), "{figures:?}");
+        assert!(figures.contains(&("week", 100.0)), "{figures:?}");
+        assert!(figures.contains(&("month", 10.0)), "{figures:?}");
+        assert_eq!(record.exhaustion.len(), 1);
+        assert_eq!(record.exhaustion[0].window, "month");
+        let holds = &record.operator.as_ref().unwrap().windows;
+        let mut requests: Vec<_> = holds.iter().map(|w| w.request.as_str()).collect();
+        requests.sort_unstable();
+        assert_eq!(requests, ["ov-mend", "ov-week"]);
+    }
+}
+
+/// hgl-ai#4778: where a rewrite cannot tell what else holds the account it is refused, and
+/// says what is left. Neither it nor `forget` changes the record.
+#[tokio::test]
+async fn a_record_that_no_rewrite_can_mend_is_left_as_it_is() {
+    let other = record_from(&reading("host-1", "other", "20261218T160000Z"), 1);
+    for (n, junk) in [
+        json!("junk"),
+        json!({"not": "a record"}),
+        serde_json::to_value(&other).unwrap(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (bus, hub, svc, ctx) = fixture();
+        let r = reading("host-1", &format!("junk-{n}"), "20261218T160000Z");
+        spoil(&hub, &r, junk.clone()).await;
+        let held_up = sent(&bus, &r, "junk-1").await;
+        stuck_on(svc.handle(&ctx, &held_up).await);
+
+        let (req, ov) = rewrite_req("ov-junk", "codex", &r.account, 5.0, "20261218T200000Z");
+        let hgl_ai_kit::WayOutcome::Refused(why) = svc.way(&ctx, &req, &ov).await else {
+            panic!("case {n}: the rewrite was not refused");
+        };
+        assert!(why.contains("no way drops the record yet"), "{why}");
+        assert!(why.contains("hgl-ai usage override skip MESSAGE"), "{why}");
+        let forget = ["forget".into(), r.account.clone()];
+        command::run(&hub, &forget).await.unwrap_err();
+        let name = usage_doc_name(r.runtime, &r.account);
+        assert_eq!(hub.doc_get(&name).await.unwrap().unwrap().value, junk);
+    }
+}
+
+/// hgl-ai#4778: a rewrite that a stop left unfinished, on a record that cannot be read now,
+/// kept the service from its start. The start finishes it where it mends the record, and
+/// refuses it where it cannot.
+#[tokio::test]
+async fn an_unfinished_rewrite_of_an_unreadable_record_does_not_stop_the_start() {
+    for (n, mends) in [true, false].into_iter().enumerate() {
+        let (_bus, hub, _svc, _ctx) = fixture();
+        let r = reading("host-1", &format!("unfinished-{n}"), "20261218T160000Z");
+        let mut junk = json!({"not": "a record"});
+        if mends {
+            junk = serde_json::to_value(record_from(&r, 1)).unwrap();
+            junk["buckets"][0]["used_pct"] = json!(150);
+        }
+        spoil(&hub, &r, junk).await;
+        hub.doc_create(
+            &rewrite_doc_name("ov-unfinished"),
+            json!({
+                "state": "pending",
+                "target": usage_doc_name(r.runtime, &r.account),
+                "request_id": "ov-unfinished",
+                "buckets": [{"scope": "all", "window": "5h", "used_pct": 5.0,
+                    "resets_at": "20261218T200000Z"}],
+                // The record moved since.
+                "before_rev": 0,
+                "before": {},
+                "after": {},
+            }),
+        )
+        .await
+        .unwrap();
+
+        let running = hgl_ai_usage::start(Arc::new(hub.clone())).await.unwrap();
+        running.stop().await.unwrap();
+        let journal = hub
+            .doc_get(&rewrite_doc_name("ov-unfinished"))
+            .await
+            .unwrap()
+            .unwrap();
+        if mends {
+            assert_eq!(journal.value["state"], "done");
+            assert_eq!(stored(&hub, &r).await.buckets[0].used_pct, 5.0);
+        } else {
+            assert_eq!(journal.value["state"], "refused");
+        }
+    }
+}
+
+/// hgl-ai#4778: a reading that names one window twice left the second figure in place, so the
+/// account stayed spent after a rewrite that was done.
+#[tokio::test]
+async fn a_rewrite_replaces_each_figure_of_its_window() {
+    let (bus, hub, svc, ctx) = fixture();
+    let mut r = reading("host-1", "twice", "20261218T160000Z");
+    r.buckets[0].used_pct = 100.0;
+    let again = r.buckets[0].clone();
+    r.buckets.push(again);
+    give(&bus, &svc, &ctx, &r, "twice-1").await;
+    assert_eq!(stored(&hub, &r).await.buckets.len(), 2);
+    let (req, ov) = rewrite_req("ov-twice", "codex", &r.account, 5.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req, &ov).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let held = stored(&hub, &r).await;
+    assert_eq!((held.buckets.len(), held.buckets[0].used_pct), (1, 5.0));
+    // Nor does the next one inside the hold bring it back.
+    r.observed_at = "20261218T163000Z".into();
+    give(&bus, &svc, &ctx, &r, "twice-2").await;
+    let held = stored(&hub, &r).await;
+    assert_eq!((held.buckets.len(), held.buckets[0].used_pct), (1, 5.0));
+}
+
+/// hgl-ai#4778: usage's own label and forgotten marker hold up no figures when they cannot
+/// be read, and their commands set them again.
+#[tokio::test]
+async fn an_unreadable_label_or_marker_does_not_hold_up_a_reading() {
+    let (bus, hub, svc, ctx) = fixture();
+    let mut r = reading("host-1", "marks", "20261218T160000Z");
+    let marker = format!("doc.usage.forgotten.{}", r.account);
+    for name in [label_doc_name(&r.account), marker] {
+        hub.doc_create(&name, json!("junk")).await.unwrap();
+    }
+    give(&bus, &svc, &ctx, &r, "marks-1").await;
+    assert_eq!(stored(&hub, &r).await.label, None);
+
+    store::write_label(&hub, &r.account, Some("max-1"))
+        .await
+        .unwrap();
+    r.observed_at = "20261218T163000Z".into();
+    give(&bus, &svc, &ctx, &r, "marks-2").await;
+    assert_eq!(stored(&hub, &r).await.label.as_deref(), Some("max-1"));
+    store::forget_account(&hub, &r.account).await.unwrap();
+    assert!(store::read_records(&hub).await.unwrap().is_empty());
+}
+
+/// hgl-ai#4778: a login whose clock ran ahead reported a shared account and is gone, so the
+/// other login's readings do not count. `usage show` names `forget`, and then they do.
+#[tokio::test]
+async fn forget_gets_past_an_observation_ahead_of_the_clock() {
+    let clock = Arc::new(ScriptedClock::new(parse_stamp("20261218T170000Z").unwrap()));
+    let bus = MemoryHub::new(clock);
+    let hub = bus.connect("usage");
+    let svc = UsageService::default();
+    let ctx = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(hub.clone()),
+    };
+    let ahead = reading("host-1", "shared", "20270101T000000Z");
+    give(&bus, &svc, &ctx, &ahead, "ahead-1").await;
+    let mut right = reading("host-2", "shared", "20261218T165000Z");
+    right.buckets[0].used_pct = 5.0;
+    give(&bus, &svc, &ctx, &right, "right-1").await;
+    assert_eq!(stored(&hub, &right).await.host, "host-1");
+
+    let shown = command::run(&hub, &["show".into()]).await.unwrap();
+    let command = format!("`hgl-ai usage forget {}`", right.account);
+    assert!(shown.text.contains(&command), "{}", shown.text);
+    command::run(&hub, &["forget".into(), right.account.clone()])
+        .await
+        .unwrap();
+    give(&bus, &svc, &ctx, &right, "right-2").await;
+    let held = stored(&hub, &right).await;
+    assert_eq!(
+        (held.host.as_str(), held.buckets[0].used_pct),
+        ("host-2", 5.0)
+    );
+}
+
+/// hgl-ai#4778: `usage show` says which window keeps work off an account, also where its own
+/// figure is low, and names the rewrite.
+#[test]
+fn show_names_what_is_spent_and_the_way_past_it() {
+    let now = parse_stamp("20261218T170000Z").unwrap();
+    let mut rec = record_from(&reading("host-1", "spent", "20261218T165000Z"), 1);
+    let command = format!("hgl-ai usage override rewrite {}", rec.key());
+    assert!(!hgl_ai_usage::table(std::slice::from_ref(&rec), now).contains(&command));
+    rec.exhaustion = vec![
+        UsageExhaustion {
+            scope: "all".into(),
+            window: "5h".into(),
+            observed_at: "20261218T160000Z".into(),
+            resets_at: "20261218T200000Z".into(),
+            plan: None,
+        },
+        UsageExhaustion {
+            scope: "all".into(),
+            window: "5h".into(),
+            observed_at: "20261218T160500Z".into(),
+            resets_at: "20261218T200000Z".into(),
+            plan: Some("pro".into()),
+        },
+    ];
+    let shown = hgl_ai_usage::table(std::slice::from_ref(&rec), now);
+    assert_eq!(
+        shown.matches("spent: all 5h until 20261218T200000Z").count(),
+        1,
+        "{shown}"
+    );
+    assert!(shown.contains(&command), "{shown}");
+
+    // A full window keeps work off until a reading, also after its reset.
+    rec.exhaustion.clear();
+    rec.buckets[0].used_pct = 100.0;
+    rec.buckets[0].resets_at = Some("20261218T165500Z".into());
+    let shown = hgl_ai_usage::table(&[rec], now);
+    assert!(
+        shown.contains("spent: all 5h: its reset 20261218T165500Z has passed"),
+        "{shown}"
+    );
+    assert!(shown.contains(&command), "{shown}");
 }

@@ -1,4 +1,4 @@
-//! The designer's read of a contract change (hgl-ai#2692), with the coordinator's note and
+//! The designer's read of a change (hgl-ai#2692), with the coordinator's note and
 //! the bridge played.
 use super::super::prepared::accept;
 use super::*;
@@ -8,7 +8,7 @@ const DONE: &str = "hgl-ai note send --kind done";
 
 impl Fixture {
     /// A checkout whose change is one of `contracts/`, and a designer that sends `receipt`.
-    fn designer() -> Self {
+    pub fn designer() -> Self {
         let f = Self::architect();
         let adaptor = f.root.join("bin/seat-claude");
         let text = fs::read_to_string(&adaptor).unwrap();
@@ -30,7 +30,7 @@ impl Fixture {
     }
 
     /// The request as the coordinator's note and the bridge make it.
-    fn read(&self) -> Value {
+    pub fn read(&self) -> Value {
         let mut req = self.signoff();
         req["turn_id"] = json!("20261219T100000Z-host-a-designer-demo-12-1-1");
         req["role"] = json!("designer");
@@ -52,6 +52,10 @@ impl Fixture {
         fs::write(self.root.join("session"), session).unwrap();
         req
     }
+}
+
+fn task_main(f: &Fixture) -> String {
+    fs::read_to_string(f.root.join("task-main")).unwrap()
 }
 
 /// What the lander and the coordinator match the answer by.
@@ -146,7 +150,7 @@ fn a_designer_objects_with_its_reasons_and_no_agreement_leaves() {
         fs::remove_file(f.root.join(file)).unwrap();
     }
     let r = f.signed(&req, "failed", &[]);
-    assert_eq!(r["failure"]["why"], "missing answer to the contract read");
+    names(&r, "missing answer to the contract read", &[&merge(&req)]);
 }
 
 #[test]
@@ -194,12 +198,64 @@ fn an_ended_turn_takes_its_agreement_back() {
     assert!(find(&r, "evt.roles.done").is_none(), "{r}");
 }
 
+/// The layer of a role, and no file besides.
 #[test]
-fn a_change_without_a_contract_gets_no_read() {
-    let f = Fixture::architect();
+fn a_change_outside_contracts_is_read_with_the_items_for_a_layer() {
+    let f = Fixture::designer();
+    let git = |args: &[&str]| f.git.run(&f.src, args.iter().copied()).unwrap();
+    let layer = "context/roles/architect.md";
+    git(&["reset", "-q", "--hard", &task_main(&f)]);
+    fs::create_dir_all(f.src.join("context/roles")).unwrap();
+    fs::write(f.src.join(layer), "<!-- hgl-ai:layer role architect -->\n").unwrap();
+    git(&["add", layer]);
+    git(&["commit", "-qm", "layer"]);
+    git(&["push", "-q", "--force", "origin", "HEAD"]);
+    let r = f.signed(&f.read(), "clean", &["evt.roles.done"]);
+    let done = find(&r, "evt.roles.done").unwrap();
+    assert_eq!(done["about"], about(&f));
+    let text = done["body"]["text"].as_str().unwrap();
+    assert!(text.contains("The change is right: demo#40"), "{text}");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    for part in [
+        "asks you to read the change demo#40 for task demo#12",
+        "starts with `<!-- hgl-ai:layer`",
+        "Open the record that the line names.",
+        "Send exactly one answer in this turn.",
+        r#""kind":"contract-read""#,
+        "+++ b/context/roles/architect.md",
+    ] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+    for part in ["contract cards", "contract change"] {
+        assert!(!prompt.contains(part), "{part}: {prompt}");
+    }
+}
+
+#[test]
+fn a_contract_change_keeps_its_prompt() {
+    let f = Fixture::designer();
+    f.signed(&f.read(), "clean", &["evt.roles.done"]);
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    let whole = include_str!("contract-read.txt")
+        .replace("HEAD", &f.head())
+        .replace("MAIN", &task_main(&f));
+    assert!(prompt.contains(&whole), "{prompt}");
+}
+
+/// It landed as another commit, so the head is not on main and its files are.
+#[test]
+fn a_change_that_is_on_main_already_gets_no_read() {
+    let f = Fixture::designer();
+    let git = |args: &[&str]| f.git.run(&f.src, args.iter().copied()).unwrap();
+    let head = f.head();
+    git(&["reset", "-q", "--soft", &task_main(&f)]);
+    git(&["commit", "-qm", "landed"]);
+    git(&["push", "-q", "origin", "HEAD:main"]);
+    fs::write(f.root.join("task-main"), f.head()).unwrap();
+    git(&["reset", "-q", "--hard", &head]);
     let r = f.turn(&f.read());
     assert_eq!(r["outcome"], "prep-failed", "{r}");
     let why = r["why"].as_str().unwrap();
-    assert!(why.contains("no file of contracts/"), "{why}");
+    assert!(why.contains("on main already"), "{why}");
     assert!(f.cap.runs().is_empty());
 }

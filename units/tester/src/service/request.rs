@@ -2,6 +2,7 @@
 //! have committed, resolve the write and finish the saved submission.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use hgl_ai_kit::hub::Seat;
 use std::collections::BTreeMap;
 
 const RUN: &str = "doc.tester.request.";
@@ -54,6 +55,21 @@ async fn before_deadline<T>(
     }
 }
 
+/// A worker reads the logs of its own task's runs alone (hgl-ai#4334). `run` is the record
+/// that it names: one that reuses another task's work is still its own.
+fn check_reader(m: &Message, run: &Value) -> Result<()> {
+    let Some(Seat::Worker { repo, issue, .. }) = m.env.from_seat() else {
+        return Ok(());
+    };
+    ensure!(
+        !crate::asker::from_bridge(&m.env.sender)
+            || task(run) == Some(json!({"repo":repo,"issue":issue})),
+        "no run of your task {repo}#{issue}: a worker reads the logs of its own task alone, \
+         and a reused result under the ID of the run of its own task"
+    );
+    Ok(())
+}
+
 impl Worker {
     pub(super) async fn request(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
         if m.env.kind == "req.tester.log" {
@@ -86,6 +102,7 @@ impl Worker {
 
     async fn log_reply(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
         let d = get(h, field(&m.body, "id")?).await?;
+        check_reader(m, &d.value)?;
         let leader = get(h, work(&d.value)).await?.value;
         ensure!(
             self.owns(&leader),
@@ -100,11 +117,12 @@ impl Worker {
         match self.lane.log(id, &m.body) {
             Ok(bytes) => Ok(Reply::value(json!({"data":STANDARD.encode(bytes)}))),
             Err(e) => {
-                // Closure removes the output first and marks the run after. Its tombstone
-                // is older than both. A task can be open again: then only the runs that
+                // Closure removes the output first, one file after another, and marks the run
+                // after. Its tombstone is older than both. What the files that are left show
+                // to be a wrong request is still told. A task can be open again: then only the runs that
                 // the closure found are gone with it.
                 if let Some(t) = task(&leader)
-                    && !self.lane.has_output(id)?
+                    && (e.is::<crate::log::Gone>() || !self.lane.has_output(id)?)
                     && (leader["closed"] == true || closing::is_closed(h, &t).await?)
                 {
                     return Ok(gone());
@@ -248,7 +266,7 @@ impl Worker {
 
     async fn queue_saved(&self, h: &dyn Hub, mut doc: Doc, known: &BTreeSet<String>) -> Result<()> {
         let run = doc.value["submission"].take();
-        // Older bindings contain the ID and ask only.
+        // Another host's run is its own to queue, and an expiry marker holds none.
         if !self.owns(&run) {
             return Ok(());
         }
@@ -373,18 +391,11 @@ async fn bind(h: &dyn Hub, m: &Message, proposed: &str, plan: &Value) -> Result<
         "binding exceeds hub document limit"
     );
     let first = save_binding(h, m, &binding_name(m), binding).await?;
-    let (id, mut run) = submission_of(m, first)?;
-    if run.is_null() {
-        // Bindings from before startup recovery only froze the winning ID.
-        run = plan.clone();
-        run["id"] = id.clone().into();
-    }
-    ensure!(run["id"] == id, "binding names another run");
-    Ok(run)
+    submission_of(m, first)
 }
 
-/// The run id and submission that a binding holds, if it is for this ask.
-fn submission_of(m: &Message, mut first: Value) -> Result<(String, Value)> {
+/// The submission that a binding holds, if it is for this ask.
+fn submission_of(m: &Message, mut first: Value) -> Result<Value> {
     let id = field(&first, "id")?.to_owned();
     let run = first["submission"].take();
     let saved = if first["ask"].is_object() {
@@ -405,18 +416,36 @@ fn submission_of(m: &Message, mut first: Value) -> Result<(String, Value)> {
             "request id names another run"
         );
     }
-    Ok((id, run))
+    ensure!(run["id"] == id, "binding names another run");
+    Ok(run)
 }
 
-/// What an earlier delivery of a late request saved. An expiry marker, or
-/// a binding with no submission, leaves nothing to answer with.
+/// What an earlier delivery of a late request saved. An absent binding or an
+/// expiry marker leaves nothing to answer with. The write of an earlier
+/// delivery can still be on its way to either of these, so a marker on the
+/// same precondition shuts it out before the request is refused. If that write
+/// won, it is the answer.
 async fn saved_submission(h: &dyn Hub, m: &Message) -> Result<Option<Value>> {
     let name = binding_name(m);
-    let doc = retry_unreachable(h, &m.env.id, || async { Ok(h.doc_get(&name).await?) }).await?;
-    let Some(doc) = doc.filter(|d| d.value["submission"].is_object()) else {
-        return Ok(None);
+    let settle = || async {
+        loop {
+            let before = match h.doc_get(&name).await? {
+                None => None,
+                Some(doc) if doc.value["expired"] == true => Some(doc.revision),
+                saved => return Ok(saved),
+            };
+            let marker = json!({"expired":true});
+            let written = match before {
+                None => h.doc_create(&name, marker).await,
+                Some(rev) => h.doc_update(&name, marker, rev).await,
+            };
+            match written {
+                Ok(_) => return Ok(None),
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
     };
-    let (id, run) = submission_of(m, doc.value)?;
-    ensure!(run["id"] == id, "binding names another run");
-    Ok(Some(run))
+    let doc = retry_unreachable(h, &m.env.id, settle).await?;
+    doc.map(|d| submission_of(m, d.value)).transpose()
 }

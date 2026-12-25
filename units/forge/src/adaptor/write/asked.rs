@@ -1,7 +1,6 @@
 //! What a `req.forge.write` asks, and who may ask it.
 use crate::fact::digest;
-use crate::redact::redact;
-use hgl_ai_kit::{Message, Time, hub::is_host};
+use hgl_ai_kit::{Message, Time, hub::is_host, redact::redact};
 use serde_json::{Value, json};
 
 pub(super) enum Op {
@@ -231,15 +230,21 @@ impl Asked {
     /// The writes that wait for one another: those on one issue, or on the labels of one
     /// repository. A new issue waits for none but its own key's.
     pub fn lane(&self) -> String {
+        match (self.number(), &self.op) {
+            (Some(number), _) => format!("{}#{number}", self.repo),
+            (None, Op::Rename { .. }) => format!("{} labels", self.repo),
+            (None, _) => format!("{} {}", self.repo, self.document()),
+        }
+    }
+
+    /// The issue that it is on. None: a new one, or the labels of the repository.
+    pub fn number(&self) -> Option<u64> {
         match &self.op {
-            Op::Issue { .. } => format!("{} {}", self.repo, self.document()),
-            Op::Rename { .. } => format!("{} labels", self.repo),
+            Op::Issue { .. } | Op::Rename { .. } => None,
             Op::Comment { number, .. }
             | Op::Label { number, .. }
             | Op::Wait { number, .. }
-            | Op::Close { number, .. } => {
-                format!("{}#{number}", self.repo)
-            }
+            | Op::Close { number, .. } => Some(*number),
         }
     }
 
@@ -261,14 +266,39 @@ impl Asked {
     }
 
     /// v2's marker line, by which a repeat finds the write. The key stands in public
-    /// text, so one that looks like a secret is named by its digest.
+    /// text, so one that looks like a secret is named by its digest, in a form that no key
+    /// as it stands can have. So is one that reads as such a name in [`Self::old_marker`].
     pub fn marker(&self) -> String {
+        let key = &self.key;
+        if redact(key) == *key && !key.starts_with("sha256:") {
+            format!("<!-- hgl-ai-key:{key} -->")
+        } else {
+            format!("<!-- hgl-ai-key-sha256:{} -->", digest(key))
+        }
+    }
+
+    /// The line until #4633. One key's could be another's: see [`Self::clash`].
+    pub fn old_marker(&self) -> String {
         let key = &self.key;
         if redact(key) == *key {
             format!("<!-- hgl-ai-key:{key} -->")
         } else {
             format!("<!-- hgl-ai-key:sha256:{} -->", digest(key))
         }
+    }
+
+    /// The document of the one other key that can have had the same old marker: of a masked
+    /// key the literal one that reads as its digest, and the other way round.
+    pub fn clash(&self) -> Option<String> {
+        let key = &self.key;
+        if redact(key) != *key {
+            let literal = format!("sha256:{}", digest(key));
+            return Some(format!("{}{}", super::PREFIX, digest(&literal)));
+        }
+        let named = key.strip_prefix("sha256:")?;
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        let digest = named.len() == 64 && named.bytes().all(hex);
+        digest.then(|| format!("{}{named}", super::PREFIX))
     }
 
     /// `forge-write-result.v1`, or v2, which differs only in the close, with what is of this op.

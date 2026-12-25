@@ -222,6 +222,42 @@ impl Owner<'_> {
         Ok((own, hubs))
     }
 
+    /// Neither this login nor its home is that of another service with a login of its own: the
+    /// two would share `host.toml`, and each other's keys (hgl-ai#4646).
+    pub(super) fn one_service(&self, name: &str, login: &str, own: &User) -> Result<()> {
+        for other in crate::hub::APART.iter().filter(|other| **other != name) {
+            // The first that its login gets, so it also shows a run that was cut off.
+            let key = own.home.join(crate::console::key_file(other));
+            ensure!(
+                self.at(&key).symlink_metadata().is_err(),
+                "{} is there, so {login} is the login of the {other}. The {name} needs a login \
+                 and a home of its own",
+                key.display()
+            );
+            let service = service(other);
+            let text = match fs::read_to_string(self.at(&Path::new(UNITS).join(&service))) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                text => text.with_context(|| format!("cannot read {service}"))?,
+            };
+            let Some(theirs) = crate::console::user_of(&text) else {
+                continue;
+            };
+            // Two names can be one user. A service of a user that is gone shares nothing.
+            let there = Cmd::new("getent").args(["passwd", &theirs]);
+            let same = theirs == login
+                || self.sys.run(&there)?.ok() && {
+                    let theirs = self.user(&theirs)?;
+                    theirs.uid == own.uid || theirs.home == own.home
+                };
+            ensure!(
+                !same,
+                "{service} runs as {theirs}, which has the user or the home of {login}. The \
+                 {name} needs a login and a home of its own"
+            );
+        }
+        Ok(())
+    }
+
     /// Nobody else is let into this login, as far as this host's rules say.
     pub(super) fn no_way_in(
         &self,
@@ -483,6 +519,7 @@ impl Owner<'_> {
         crate::client::own_manifest(NAME, &manifest)?;
         let port = self.port(&plan.settings)?;
         let (own, hubs) = self.apart(login, account)?;
+        self.one_service(NAME, login, &own)?;
         self.no_way_in(login, &own, account, &plan.agents)?;
         self.protected(&own.home)?;
         if self.at(&own.home).symlink_metadata().is_ok() && !self.unclaimed(&own)? {
@@ -748,6 +785,30 @@ mod tests {
             }
         }
         all
+    }
+
+    #[test]
+    fn the_login_of_the_release_is_refused_before_any_change() {
+        let host = Host::new();
+        let unit = host.file("base/etc/systemd/system/hgl-v3-release.service");
+        fs::write(&unit, "[Service]\nUser=page\n").unwrap();
+        let said = host.run().unwrap_err();
+        assert!(said.contains("release.service runs as page"), "{said}");
+        assert!(host.untouched());
+
+        // Of a release whose first run was cut off before its service.
+        let host = Host::new();
+        let home = host.file(HOME);
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        for file in ["release.cred", "host.toml"] {
+            fs::write(home.join(file), "[release]\n").unwrap();
+        }
+        let said = host.run().unwrap_err();
+        assert!(said.contains("the login of the release"), "{said}");
+        let kept = fs::read_to_string(home.join("host.toml")).unwrap();
+        assert_eq!(kept, "[release]\n");
+        assert!(!host.file(UNIT).exists() && !host.file(KEPT).exists());
     }
 
     #[test]

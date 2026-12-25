@@ -23,12 +23,20 @@ pub struct Tuning {
     pub debt_retry_s: u32,
     /// A cleared worker's inbox closes after this many beats with no note.
     pub quiet_beats: u32,
+    /// What a bound worker does now is stated at once when it changes, and
+    /// again after this many beats without a change. Every reader of the event
+    /// pays for each.
+    pub state_beats: u32,
     /// A late note for a clearing that is not marked yet is looked at again
     /// after this.
     pub late_note_s: u32,
     /// A control seat's call that the hub did not answer is made again after
     /// this. At most a beat, for the lease ends two beats after a missed one.
     pub hub_retry_s: u32,
+    /// A control seat that another host serves is taken over, or its document
+    /// written, only once that host has not written it for this long. At least
+    /// [`activity::GAP`], for which a bridge takes its own seat as held.
+    pub seat_lease_s: u32,
     /// Each login is read again after this, or sooner where a guard of the
     /// rules takes only younger figures.
     pub usage_every_s: u32,
@@ -39,12 +47,13 @@ pub struct Tuning {
     /// No model starts under a login that was last read longer ago than this,
     /// or than a guard of the rules takes.
     pub usage_age_s: u32,
-    /// How many waiting notes of one worker's inbox stay whole in memory,
-    /// replies apart. A later one is read again when a turn takes it.
-    pub held_notes: u32,
+    /// Without effect: every waiting note stays whole. It is still taken, so
+    /// that a bridge starts with a host file that sets it.
+    pub held_notes: serde::de::IgnoredAny,
     /// A note returned at a stop comes again after this, by when the stopping
-    /// process no longer pulls it. At most the hub's wait for an acknowledgement:
-    /// the next start keeps the notes' order for that long.
+    /// process no longer pulls it. So does a request that a standby gives back.
+    /// At most the hub's wait for an acknowledgement: the next start keeps the
+    /// notes' order for that long.
     pub return_after_s: u32,
     /// The load of this machine is read and written this often.
     pub load_every_s: u32,
@@ -71,9 +80,15 @@ pub struct Tuning {
     /// How long `hgl-ai bridge override` waits for the answer. The command reads it
     /// from its own host's file, each time that it runs.
     pub override_wait_s: u32,
+    /// How many receipts of ended waits a seat's document keeps, the newest. A
+    /// repeat of a request whose receipt is gone is refused.
+    pub wait_receipts: u32,
 }
 
 const HOUR_S: u32 = 3600;
+const LEAST_LEASE_S: u32 = activity::GAP.num_seconds() as u32;
+/// The receipts share the seat's document, and its limit, with all else in it.
+const MOST_RECEIPTS: u32 = 64;
 
 impl Default for Tuning {
     fn default() -> Self {
@@ -81,13 +96,15 @@ impl Default for Tuning {
             close_again_s: 30,
             debt_retry_s: HOUR_S,
             quiet_beats: 10,
+            state_beats: 20,
             late_note_s: 30,
             hub_retry_s: 2,
+            seat_lease_s: LEAST_LEASE_S,
             usage_every_s: 900,
             usage_min_s: 60,
             usage_limit_s: 300,
             usage_age_s: HOUR_S,
-            held_notes: 64,
+            held_notes: serde::de::IgnoredAny,
             return_after_s: 1,
             load_every_s: 30,
             load_history_every_s: 600,
@@ -99,23 +116,25 @@ impl Default for Tuning {
             helper_report_s: HOUR_S,
             tree_limit_s: 600,
             override_wait_s: 300,
+            wait_receipts: 32,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 21] {
+    fn rows(&self) -> [(&'static str, u32); 23] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
             ("quiet_beats", self.quiet_beats),
+            ("state_beats", self.state_beats),
             ("late_note_s", self.late_note_s),
             ("hub_retry_s", self.hub_retry_s),
+            ("seat_lease_s", self.seat_lease_s),
             ("usage_every_s", self.usage_every_s),
             ("usage_min_s", self.usage_min_s),
             ("usage_limit_s", self.usage_limit_s),
             ("usage_age_s", self.usage_age_s),
-            ("held_notes", self.held_notes),
             ("return_after_s", self.return_after_s),
             ("load_every_s", self.load_every_s),
             ("load_history_every_s", self.load_history_every_s),
@@ -127,6 +146,7 @@ impl Tuning {
             ("helper_report_s", self.helper_report_s),
             ("tree_limit_s", self.tree_limit_s),
             ("override_wait_s", self.override_wait_s),
+            ("wait_receipts", self.wait_receipts),
         ]
     }
 
@@ -136,6 +156,8 @@ impl Tuning {
             format!("{key} is 0")
         } else if self.hub_retry_s > BEAT_S {
             format!("hub_retry_s is over {BEAT_S}, the beat")
+        } else if self.seat_lease_s < LEAST_LEASE_S {
+            format!("seat_lease_s is under {LEAST_LEASE_S}, so a seat could have two bridges")
         } else if self.return_after() > ACK_WAIT {
             // The next start keeps the order of what came before it for no longer.
             format!(
@@ -149,6 +171,8 @@ impl Tuning {
                 "load_history_s is over {} times load_history_every_s, the most rows",
                 load::MOST_ROWS
             )
+        } else if self.wait_receipts > MOST_RECEIPTS {
+            format!("wait_receipts is over {MOST_RECEIPTS}")
         } else {
             return Ok(self);
         };
@@ -193,6 +217,10 @@ impl Tuning {
 
     pub(super) fn hub_retry(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.hub_retry_s.into())
+    }
+
+    pub(super) fn seat_lease(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.seat_lease_s.into())
     }
 
     pub(super) fn host_every(&self) -> chrono::Duration {
@@ -257,6 +285,7 @@ impl Bridge {
                     tracing::info!("the settings in force are now: {}", opts.tuning);
                 }
                 self.state.tuning = opts.tuning;
+                self.opts.tuning = opts.tuning;
                 self.opts.logins = opts.logins;
                 None
             }
@@ -272,6 +301,109 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Writes to its thread's [`LOG`]: a test here runs on one thread.
+    struct ThreadLog;
+
+    impl std::io::Write for ThreadLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            LOG.with(|log| log.borrow_mut().extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retune_error_shows_no_text_of_the_host_file() {
+        use kit::testing::player::{PLAYED_HOST, Player};
+        const MARKER: &str = "marker-0b1e";
+        // For the whole process: a scoped one can miss the lines of a call that
+        // another test's thread made first. No other test here sets one.
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(|| ThreadLog)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let write = |tuning: &str, rest: &str| {
+            let text = format!(
+                "[bridge]\nhost='{PLAYED_HOST}'\nroles='roles'\ndata_dir='d'\n\
+                 [bridge.tuning]\n{tuning}\n{rest}\n"
+            );
+            std::fs::write(&file, text).unwrap();
+        };
+        write("quiet_beats=3", "");
+        let opts = Options::load_from(&file).unwrap();
+        let p = Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let mut bridge = Bridge {
+            shown: Default::default(),
+            waiting: Default::default(),
+            accounts: Default::default(),
+            drain: service::Drain::load(
+                &bus,
+                PLAYED_HOST,
+                &service::Boot::new(bus.hub.clock().now(), None),
+            )
+            .await
+            .unwrap(),
+            opts,
+            boot: service::Boot::new(bus.hub.clock().now(), None),
+            seats: BTreeMap::new(),
+            state: Default::default(),
+            bound: BTreeMap::new(),
+            astray: Default::default(),
+            binds: Vec::new(),
+            chores: Default::default(),
+            turns: Turns::new(),
+            bus,
+        };
+        bridge.retune();
+        let line = bridge.shown.check().line();
+        assert!(line.starts_with("ok"), "{line}");
+
+        for (tuning, rest) in [
+            // Not TOML, in the bridge's own table and in another unit's.
+            (format!("quiet_beats={MARKER}"), String::new()),
+            (format!("quiet_beats='{MARKER}"), String::new()),
+            (
+                "quiet_beats=5".into(),
+                format!("[other]\ntoken='{MARKER}' {MARKER}"),
+            ),
+            // TOML, with a value that the bridge does not take.
+            (format!("quiet_beats='{MARKER}'"), String::new()),
+        ] {
+            write(&tuning, &rest);
+            LOG.with(|log| log.borrow_mut().clear());
+            bridge.retune();
+            let log = LOG.with(|log| String::from_utf8(log.borrow().clone()).unwrap());
+            assert!(log.contains("the settings stay as they were"), "{log}");
+            assert!(!log.contains(MARKER), "{log}");
+            let check = bridge.shown.check();
+            let line = check.line();
+            assert!(line.starts_with("warn"), "{line}");
+            assert!(line.contains("quiet_beats 3,"), "{line}");
+            assert!(!format!("{check:?}").contains(MARKER), "{line}");
+            assert_eq!(bridge.state.tuning.quiet_beats, 3);
+            assert_eq!(bridge.opts.tuning, bridge.state.tuning);
+        }
+    }
 
     #[test]
     fn the_health_check_shows_the_figures_in_force() {
@@ -340,12 +472,22 @@ mod tests {
         assert_eq!(set.load_history_s, 288 * 60);
         let set = read("[bridge.tuning]\nreturn_after_s=300\n").unwrap();
         assert_eq!(set.return_after_s, 300);
+        let set = read("[bridge.tuning]\nwait_receipts=64\n").unwrap();
+        assert_eq!(set.wait_receipts, 64);
+        assert_eq!(set.seat_lease_s, 120);
+        let set = read("[bridge.tuning]\nseat_lease_s=121\n").unwrap();
+        assert_eq!(set.seat_lease(), chrono::Duration::seconds(121));
+        // An older host file can set this one, which has no effect any more.
+        let set = read("[bridge.tuning]\nheld_notes=1\n").unwrap();
+        assert_eq!(set, Tuning::default());
         for bad in [
             "quiet_beats=0",
             "quiet_beats=-1",
             "quiet_beats='x'",
             "hub_retry_s=0",
             "hub_retry_s=31",
+            "seat_lease_s=0",
+            "seat_lease_s=119",
             "return_after_s=0",
             "return_after_s=301",
             "quite_beats=3",
@@ -360,6 +502,8 @@ mod tests {
             "helper_report_s=0",
             "tree_limit_s=0",
             "override_wait_s=0",
+            "wait_receipts=0",
+            "wait_receipts=65",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }

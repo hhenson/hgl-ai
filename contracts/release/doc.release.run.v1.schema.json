@@ -181,6 +181,17 @@
             "type": "string",
             "minLength": 1
           },
+          "integration": {
+            "description": "Added (hgl-ai#5152): marks the row of the list that has `integration`, from the start. The proof is then a passed run of the unit `integration` at the cut, in the place of `build` and `run`. A row without it is a build's or a status's, also where it has no `build` yet, so one platform can have a row of each kind.",
+            "type": "object",
+            "properties": {
+              "run": {
+                "description": "The `run` of `doc.integration.run` at the cut. Absent until one is known.",
+                "type": "string",
+                "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+              }
+            }
+          },
           "url": {
             "type": "string"
           }
@@ -198,7 +209,7 @@
         ],
         "properties": {
           "name": {
-            "description": "Open list: `version`, `needs`, `proof`, `reviews`, `blockers`, `sync`, `rehearsal`, `question`, `recheck`, `tag`, `github-release`, `workflow`, `tap`, `forge-tag`, `event`; a reader takes any other as \"other\". A check after publication is `check-` and the name of the list's target, or `check-pypi`.",
+            "description": "Open list: `version`, `needs`, `proof`, `reviews`, `blockers`, `sync`, `rehearsal`, `question`, `recheck`, `tag`, `github-release`, `workflow`, `tap`, `forge-tag`, `event`; a reader takes any other as \"other\". A check after publication is `check-` and the name of the list's target, or `check-pypi` for the list's `pypi`. No two steps have one name, and `settle` can name each check: `file.release.release` bounds a target's name for both.",
             "type": "string",
             "pattern": "^[a-z][A-Za-z0-9._-]{0,99}$"
           },
@@ -365,6 +376,11 @@
         "at": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        },
+        "id": {
+          "description": "Added (hgl-ai#4564): this stop's own id, new each time the run stops and written with it. It is the envelope id of the `evt.release.stopped` that tells of it, so that a restart sends no second one. Absent in a stop from before.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
         }
       }
     },

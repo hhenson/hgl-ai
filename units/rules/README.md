@@ -41,17 +41,24 @@ removed and blocks no other edit.
 
 A pin's key is a unit name, a freeze's a repository name. Their reasons are
 one line of 1 to 200 bytes. Their authors, and a schedule's, are one line of 1
-to 64. A key of `context.layers` is a role of a `seat` row or a worker's role
-(`impl`, `review-final`). A schedule may hold no unknown field. Edits and
+to 64. A key of `context.layers` is the role of a turn: a role of a `seat` row, or
+`deputy`. A worker's role (`impl`, `review-final`) is refused: its layer is under
+`implementor` or `reviewer`. A schedule may hold no unknown field. Edits and
 reverts may not add or change a row that breaks one of these. A stored one can
 be corrected or removed and blocks no other edit, hold expiry or recovery.
+
+`repos` and `triage.repos` have no name twice. Each name of `triage.repos` is in
+`repos`, and so is each of `queue_priority` where `repos` is set. So a name that
+one of them still has cannot be taken out of `repos`. Edits and reverts check a
+list when it changes, and a pair when either of its lists does. A stored document
+that breaks one of these blocks no other edit, hold expiry or recovery.
 
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner, the operator and the controller. The rows
 for the owner and the operator alone are `runbook`, `seat`, `context`,
-`screen_rules`, `review`, `deputy`, `powers`, `ways`, `wakes`, `builder` (the
-builder's figures), an account's host, user or runtime, `fleet.bridge_hosts`
-and `fleet.owner_only`. To widen one, add the asker to its row. The controller
+`screen_rules`, `review`, `deputy`, `powers`, `ways`, `wakes`, `builder` and
+`tester` (their figures), an account's host, user or runtime,
+`fleet.bridge_hosts` and `fleet.owner_only`. To widen one, add the asker to its row. The controller
 may not name those keys. Its field edits, replacements and reverts must
 leave their effective values unchanged. Review rows compare in full because
 even an empty selector can name a group. Elsewhere absent, null and empty
@@ -59,6 +66,8 @@ maps are equal at any depth, screen rules compare with their defaults,
 bridge seats are sets, and an absent `owner_only` is the default list.
 A controller's change, and each hold it adds or restores, is recorded under
 its seat's name, whatever `by` the request gives. Holds in force keep theirs.
+A controller may not add or bring back a hold with `restart`, by an edit or a
+revert: deploy clears only its own.
 
 Unit owner asks for the owner. With `tapped: true` it has the owner's rights,
 without it the controller's. A change that then needs the tap, by its key or by
@@ -122,7 +131,9 @@ requested revert to these steps:
 - To act, the row in force must be in shadow, not retired or expired, and have
   the same definition: every field but `mode`, `act_thread`, `shadow_reason` and
   `retired_at`. The request's `--thread` and the row's `act_thread` name one
-  answered question. The answer must name the rule's id. The question must have
+  answered question. The answer must name the rule's id. An option that the
+  thread's record has shortened is read from the answer's message there. Where that
+  is gone or cut too, or the answer's note is shortened, only the whole words left count. The question must have
   been asked no earlier than the row got its definition, and the row must have
   had it for 7 days, by the stamps in the archive. A revert needs `--thread` too.
 - An acting rule keeps its definition and thread. It can be retired, moved to
@@ -136,10 +147,11 @@ one decision. No v3 document counts decisions, so neither is checked.
 
 ## Urgent events
 
-The first document sends the owner v2's urgent events, and three that v3 adds: the
-coordinator's escalations, a roll-back and a report of the forge's receiver (#2400,
-#3329). A hub that has a document keeps its own rows. `rules set urgent` replaces the
-whole list, so send every row.
+The first document sends the owner v2's urgent events, and four that v3 adds: the
+coordinator's escalations, a roll-back, a report of the forge's receiver (#2400,
+#3329) and a release run or GitHub sync that stopped until a person acts (#4748). A hub
+that has a document keeps its own rows. `rules set urgent` replaces the whole list, so
+send every row.
 
 ## Review history
 

@@ -19,102 +19,116 @@ impl Bridge {
                 self.state.retiring_docs.push(key);
                 continue;
             }
-            let Some(old) = bus.hub.doc_get(&key).await? else {
-                continue;
-            };
-            let pending = old.value["events"]
-                .as_array()
-                .is_some_and(|events| !events.is_empty());
-            let journal = if pending {
-                recovery::read(&bus, &key).await?
-            } else {
-                recovery::Journal::default()
-            };
-            let host = self.opts.host.as_str();
-            // A restart can leave our seal committed while the seat still
-            // shows the previous holder. Finish that exact claim before
-            // retiring the draft or allowing the drain to stop.
-            let sealed = journal.claimant(old.revision) == Some(host);
-            if !sealed && journal.owner(&old.value, Some(old.revision)) != Some(host) {
-                continue;
-            }
-            ensure!(
-                kit::hub::is_seat(name)
-                    && old.value["seat"] == json!({"kind":"control","name":name}),
-                "wrong retired seat"
-            );
-            let path = self
-                .opts
-                .data_dir
-                .join("seats")
-                .join(format!("{name}.lock"));
-            let Some(lock) = FileLock::try_exclusive(&path)? else {
+            self.state.unread.remove(name);
+            if let Err(error) = self.recover_seat(&bus, &key).await {
+                let error = seat::cause(&bus, name, error).await;
+                self.hold_unread(error)?;
                 self.state.retiring_docs.push(key);
-                continue;
-            };
-            let prepared = match completion::prepare(&bus, &old.value).await {
-                Ok(plan) => plan,
-                Err(error) => {
-                    tracing::warn!("retirement of {key} still pending: {error}");
-                    self.state.retiring_docs.push(key);
-                    continue;
-                }
-            };
-            let mut doc = Record {
-                name: key.clone(),
-                revision: Some(old.revision),
-                value: Value::Null,
-                writing: None,
-            };
-            // A retry with only events left can use this revision directly.
-            // Retirement, replay and release all compare the seat revision.
-            let only_events = old.value.get("turn").is_none()
-                && !old.value["turns"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|end| end["published"] == false)
-                && pending;
-            if only_events && !sealed {
-                bus.check("doc.bridge.seat.v2", &old.value)?;
-                doc.value = old.value;
-            } else {
-                let next = if sealed {
-                    recovery::claimed_value(&old.value, host)
-                } else {
-                    old.value
-                };
-                if !doc.save_if_current(&bus, next).await? {
-                    // A helper may have completed our sealed claim first.
-                    // Recheck the seat on the next pass.
-                    self.state.retiring_docs.push(key);
-                    continue;
-                }
             }
-            if !only_events {
-                let mut activity = Activity::load(
-                    self.opts
-                        .data_dir
-                        .join("activity")
-                        .join(format!("{name}.json")),
-                    bus.hub.clock().now(),
-                );
-                if !completion::recover(&bus, &mut doc, None, &mut activity, prepared).await? {
-                    self.state.retiring_docs.push(key);
-                    continue;
-                }
-            }
-            self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
-                .await?;
         }
-        Ok(())
+        self.forget_left_behind().await
+    }
+
+    async fn recover_seat(&mut self, bus: &Bus, key: &str) -> Result<()> {
+        let name = &key[CONTROL.len()..];
+        // One that is no JSON does not say whose it is, so each host holds it.
+        let old = bus.hub.doc_get(key).await;
+        let old = old.map_err(|e| seat::Unread::undecoded(key, e))?;
+        let Some(old) = old else {
+            return Ok(());
+        };
+        let pending = old.value["events"]
+            .as_array()
+            .is_some_and(|events| !events.is_empty());
+        self.left_behind(key, &old.value);
+        // A stop between the last replay and the release leaves no holder and no event. The
+        // journal alone says then who is to settle what they left open.
+        let journal = if pending || deputy::open(&old.value) {
+            recovery::read(bus, key).await?
+        } else {
+            recovery::Journal::default()
+        };
+        let host = self.opts.host.as_str();
+        // A restart can leave our seal committed while the seat still
+        // shows the previous holder. Finish that exact claim before
+        // retiring the draft or allowing the drain to stop.
+        let sealed = journal.claimant(old.revision) == Some(host);
+        if !sealed && journal.owner(&old.value, Some(old.revision)) != Some(host) {
+            return Ok(());
+        }
+        let locks = &self.bus.bound.locks;
+        let Some(lock) = locks.serve(&self.opts.data_dir, name)? else {
+            self.state.retiring_docs.push(key.to_owned());
+            return Ok(());
+        };
+        // Another bridge of this host can have written it before it let the lock go.
+        let live = bus.hub.doc_get(key).await;
+        let live = live.map_err(|e| seat::Unread::undecoded(key, e))?;
+        if live.is_none_or(|live| live.revision != old.revision) {
+            self.state.retiring_docs.push(key.to_owned());
+            return Ok(());
+        }
+        seat::check(bus, name, Some(old.revision), &old.value)?;
+        let prepared = match completion::prepare(bus, &old.value).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                tracing::warn!("retirement of {key} still pending: {error}");
+                self.state.retiring_docs.push(key.to_owned());
+                return Ok(());
+            }
+        };
+        let mut doc = Record {
+            name: key.to_owned(),
+            revision: Some(old.revision),
+            value: Value::Null,
+            writing: None,
+        };
+        // A retry with only events left can use this revision directly.
+        // Retirement, replay and release all compare the seat revision.
+        let only_events = old.value.get("turn").is_none()
+            && !old.value["turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|end| end["published"] == false)
+            && pending;
+        if only_events && !sealed {
+            doc.value = old.value;
+        } else {
+            let next = if sealed {
+                recovery::claimed_value(&old.value, host)
+            } else {
+                old.value
+            };
+            if !doc.save_if_current(bus, next).await? {
+                // A helper may have completed our sealed claim first.
+                // Recheck the seat on the next pass.
+                self.state.retiring_docs.push(key.to_owned());
+                return Ok(());
+            }
+        }
+        if !only_events {
+            let mut activity = Activity::load(
+                self.opts
+                    .data_dir
+                    .join("activity")
+                    .join(format!("{name}.json")),
+                bus.hub.clock().now(),
+            );
+            if !completion::recover(bus, &mut doc, None, &mut activity, prepared).await? {
+                self.state.retiring_docs.push(key.to_owned());
+                return Ok(());
+            }
+        }
+        self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
+            .await
     }
 
     // A retired seat has no inbox and may never have another holder.
     // Keep the lock through replay without making other seats wait for
     // a remote sender. Offer a handoff only when a successor can claim it.
     // A full seat replays without renewing its existing lease.
-    pub(super) async fn retire(&mut self, record: Document, lock: FileLock) -> Result<()> {
+    pub(super) async fn retire(&mut self, record: Document, lock: Serving) -> Result<()> {
         let bus = self.bus.waiting();
         let mut doc = bus.record(&record).await?;
         let events = events::pending(&doc.value)?;
@@ -183,6 +197,11 @@ impl Bridge {
 impl Record {
     async fn release(&mut self, bus: &Bus) -> Result<bool> {
         ensure!(events::pending(&self.value)?.is_empty(), "unsettled events");
+        // Its drafts are settled, and with them what they left open of a deputy's death.
+        match deputy::settle(bus, self).await {
+            Err(error) if lost(&error) => return Ok(false),
+            settled => settled?,
+        };
         let mut released = self.value.clone();
         let fields = released.as_object_mut().unwrap();
         fields.remove("serving");
@@ -194,17 +213,18 @@ impl Record {
     pub(super) async fn save_if_current(&mut self, bus: &Bus, value: Value) -> Result<bool> {
         match self.save(bus, value).await {
             Ok(()) => Ok(true),
-            Err(e)
-                if matches!(
-                    e.downcast_ref::<kit::HubError>(),
-                    Some(kit::HubError::Conflict { .. })
-                ) =>
-            {
-                Ok(false)
-            }
+            Err(e) if lost(&e) => Ok(false),
             Err(e) => Err(e),
         }
     }
+}
+
+/// Whether a write failed as another one was first.
+fn lost(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<kit::HubError>(),
+        Some(kit::HubError::Conflict { .. })
+    )
 }
 
 pub(super) fn task(msg: &Message) -> Value {
@@ -333,8 +353,9 @@ async fn for_topic(bus: &Bus, control: &str, msg: &Message) -> Result<bool> {
     let Some(name) = topics::name(control, msg)? else {
         return Ok(false);
     };
-    let topic = bus.hub.doc_get(&seat::document(&name)).await?;
-    Ok(topic.is_some_and(|t| replies_to(&bus.senders, &t.value, msg)))
+    let mut topic = Record::unknown(&name);
+    seat::read(bus, &mut topic).await?;
+    Ok(replies_to(&bus.senders, &topic.value, msg))
 }
 
 /// The ids of the asks of `value` that the closure `msg` ends.
@@ -425,33 +446,72 @@ pub(super) fn releases(by: &Senders, value: &Value, msg: &Message) -> bool {
         .any(|a| waiting(a) && settles(by, value, a, msg))
 }
 
+/// Give up a wake that the seat of `cfg` does not take, and state that. False: it stays, as
+/// its document cannot be read or names another seat.
+async fn turn_away(bus: &Bus, cfg: &SeatConfig, d: &Delivery) -> Result<bool> {
+    let msg = d.message.as_ref().ok().context("no message")?;
+    let (id, name) = (&msg.env.id, &cfg.name);
+    let seat = json!(ways::addressee(name, msg)?);
+    let key = note_key(id);
+    let why = "a wake is the notifier's, to the deputy alone";
+    loop {
+        let old = bus.hub.doc_get(&key).await?;
+        let mut note = match &old {
+            Some(doc)
+                if !passed::readable(bus, id, &doc.value)
+                    || !ways::ours(name, &doc.value["seat"]) =>
+            {
+                return Ok(false);
+            }
+            // It is over, and whoever wrote that states it.
+            Some(doc) if doc.value.get("end").is_some() => {
+                d.ack().await?;
+                return Ok(true);
+            }
+            Some(doc) => doc.value.clone(),
+            None => json!({"seat":seat,"note":id,"seq":msg.place.seq}),
+        };
+        // Decided before, and perhaps not stated yet.
+        if note.get(passed::GIVEN_UP).is_some() {
+            break;
+        }
+        ways::settle(&mut note, "refused");
+        // Every later override finds this, and one that read the note before loses its
+        // revision.
+        note[passed::GIVEN_UP] = json!({"at":utc_stamp(bus.hub.clock().now()),"why":why});
+        match bus.put(&key, note, old.map(|doc| doc.revision)).await {
+            Err(kit::HubError::Conflict { .. }) => continue,
+            other => other?,
+        };
+        break;
+    }
+    tracing::warn!("{name} takes no wake {id} from {}: {why}", msg.env.sender);
+    let of = format!("{name}\0{id}");
+    completion::given_up(bus, (id, Some(msg)), &seat, &of, why).await?;
+    d.term().await?;
+    Ok(true)
+}
+
 impl SeatRt {
     pub async fn take_seat(opts: &Options, bus: &Bus, cfg: SeatConfig) -> Result<Option<Self>> {
-        let path = opts
-            .data_dir
-            .join("seats")
-            .join(format!("{}.lock", cfg.name));
-        let Some(lock) = FileLock::try_exclusive(&path)? else {
+        let Some(lock) = bus.bound.locks.serve(&opts.data_dir, &cfg.name)? else {
             return Ok(None);
         };
         let now = bus.hub.clock().now();
         let name = format!("doc.bridge.seat.control.{}", cfg.name);
-        let old = bus.hub.doc_get(&name).await?;
+        let old = bus.hub.doc_get(&name).await;
+        let old = old.map_err(|e| seat::Unread::undecoded(&name, e))?;
         let value = old
             .as_ref()
             .map(|d| d.value.clone())
             .unwrap_or_else(|| json!({"seat":cfg.seat(),"asks":[],"topics":[],"turns":[]}));
-        bus.check("doc.bridge.seat.v2", &value)?;
-        ensure!(
-            value["seat"]["kind"] == "control" && value["seat"]["name"] == cfg.name,
-            "wrong seat"
-        );
+        seat::check(bus, &cfg.name, old.as_ref().map(|d| d.revision), &value)?;
         // Local exclusion allows immediate same-host crash takeover. A new
         // host waits for retirement, release or expiry, then fences by revision.
         if let Some(d) = &old
             && value.get("serving").is_some()
             && value["serving"] != opts.host
-            && now - d.created < activity::GAP
+            && now - d.created < opts.tuning.seat_lease()
         {
             return Ok(None);
         }
@@ -515,12 +575,18 @@ impl SeatRt {
             activity,
             doc: Arc::new(tokio::sync::Mutex::new(record)),
             topics: BTreeMap::new(),
+            unread: BTreeMap::new(),
+            ends: BTreeMap::new(),
+            held: None,
+            renewed: false,
             inbox,
             replays: requests::Replays::new(),
             owed,
             pending: VecDeque::new(),
             known: Default::default(),
+            desk: Default::default(),
             running: None,
+            done: None,
             retiring: false,
         };
         seat.open_topics(bus).await?;
@@ -529,21 +595,25 @@ impl SeatRt {
     }
 
     pub async fn refresh(&mut self, bus: &Bus) -> Result<()> {
-        let mut doc = bus.record(&self.doc).await?;
-        let next = doc.value.clone();
-        doc.save(bus, next).await?;
-        for d in &self.pending {
+        let held = self.held.is_some();
+        if !held {
+            let mut doc = bus.record(&self.doc).await?;
+            let next = doc.value.clone();
+            doc.save(bus, next).await?;
+        }
+        for d in self
+            .pending
+            .iter()
+            .chain(aside::kept(&self.running, &self.ends))
+        {
             d.in_progress().await?;
         }
-        let running = self.running.as_ref().and_then(|r| r.delivery.as_ref());
-        if let Some(d) = running {
-            d.in_progress().await?;
+        if held {
+            return Ok(());
         }
-        drop(doc);
+        let kept = aside::kept(&self.running, &self.ends);
         let name = &self.cfg.name;
-        let look = self
-            .known
-            .look(bus, name, &mut self.pending, running.into_iter());
+        let look = self.known.look(bus, name, &mut self.pending, kept);
         let gone = look.await?;
         // A note that was moved ends the wait that it answers here too.
         let away = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
@@ -559,7 +629,7 @@ impl SeatRt {
                 d.ack().await?;
             }
         }
-        Ok(())
+        self.reopen_topics(bus).await
     }
 
     pub async fn on_delivery(&mut self, bus: &Bus, d: Delivery) -> Result<()> {
@@ -589,7 +659,9 @@ impl SeatRt {
         let to = ways::addressee(&self.cfg.name, msg)?;
         // Redelivery replaces the handle, even while the command is out.
         let running = self.running.as_mut().and_then(|r| r.delivery.as_mut());
-        let held = running.into_iter().chain(&mut self.pending);
+        let ends = self.ends.values_mut();
+        let ends = ends.filter_map(|(run, _)| run.delivery.as_mut());
+        let held = running.into_iter().chain(&mut self.pending).chain(ends);
         if let Some(held) = held.into_iter().find(|p| p.place() == d.place()) {
             self.known.again(held, d, moved).await?;
         } else {
@@ -604,7 +676,12 @@ impl SeatRt {
                     return Ok(());
                 }
                 if let Some(end) = existing.value.get("end") {
-                    let topic = topics::name(&self.cfg.name, msg)?;
+                    // Its turn died, and a stop came before the next one.
+                    if end["kind"] == "turn" && self.runs_again(&id).await {
+                        held::queue(&mut self.pending, d);
+                        return Ok(());
+                    }
+                    let topic = self.topic_of(msg)?;
                     // A drop at a topic's clearing is stated before the note goes.
                     if end["kind"] == "drop" && end.get("cleared").is_some() {
                         let name = topic.as_deref().unwrap_or(&self.cfg.name);
@@ -639,7 +716,7 @@ impl SeatRt {
         let record = bus.record(&self.doc).await?;
         let mut body = json!({"seat":self.cfg.seat(),"role":self.cfg.role,
             "activity":self.activity.advertise()});
-        self.cfg.stamp_binding(&mut body);
+        self.bound().stamp_binding(&mut body);
         if let Some(profile) = self.cfg.binding.get("profile") {
             body["profile"] = profile.clone();
         }
@@ -654,6 +731,9 @@ impl SeatRt {
                 turn.remove("question_receipts");
                 turn.remove("answers");
                 turn.remove("claim");
+                // The deputy's, for what follows its turn.
+                turn.remove("spoke");
+                turn.remove("again");
             }
             "busy"
         } else if self.retiring {
@@ -661,9 +741,14 @@ impl SeatRt {
         } else if state.stopped {
             "stopped"
         } else if state.invalid {
-            body["held"] =
-                json!({"reason":"the rules could not be read","queued":self.pending.len()});
+            body["held"] = json!({"reason":passed::UNREAD,"queued":self.pending.len()});
             "held"
+        } else if deputy::is(&self.cfg) {
+            let (status, held) = self.desk.status(state, &self.cfg, self.pending.len());
+            if let Some(held) = held {
+                body["held"] = held;
+            }
+            status
         } else if let Some(h) = state.holding(&self.cfg, &Value::Null).or_else(|| {
             self.pending
                 .iter()
@@ -700,7 +785,23 @@ impl SeatRt {
         turns: &mut Turns,
         trees: &bound::Trees,
     ) -> Result<()> {
-        if self.retiring || self.running.is_some() {
+        // Not as a wake comes: the rules can give the deputy's name to another seat later.
+        let mut i = 0;
+        while let Some(d) = self.pending.get(i).filter(|_| !self.retiring) {
+            let msg = d.message.as_ref();
+            let astray =
+                msg.is_ok_and(|msg| !deputy::takes(&self.cfg, msg) || self.known.given_up(msg));
+            if astray && turn_away(bus, &self.cfg, d).await? {
+                self.pending.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let deputy = deputy::is(&self.cfg);
+        if deputy && !self.retiring {
+            self.choose(bus, state).await?;
+        }
+        if self.retiring || self.running.is_some() || self.desk.forgetting {
             return Ok(());
         }
         if self.close_again(bus, state, opts, turns).await? {
@@ -717,25 +818,49 @@ impl SeatRt {
         // it cannot block another task in the same admission pass.
         let mut i = 0;
         let mut stays = BTreeMap::new();
+        // A note of the deputy waits, and those after it with it.
+        let mut behind = false;
         let (key, old, mut note, found) = loop {
             let Some(d) = self.pending.get(i) else {
                 return Ok(());
             };
             let msg = d.message.as_ref().unwrap();
-            let topic = topics::name(&self.cfg.name, msg)?;
-            let kept = state.holding(&self.cfg, &task(msg)).is_some()
-                || (topic.is_none()
-                    && state
-                        .barred(&self.cfg, &task(msg), bus.hub.clock().now())
-                        .is_some());
-            if self.owed.holds(msg, bus.hub.clock().now())
+            let topic = self.topic_of(msg)?;
+            let offer = self.desk.offer(&msg.env.id);
+            let kept = if deputy {
+                behind || !offer.free
+            } else {
+                state.holding(&self.cfg, &task(msg)).is_some()
+                    || (topic.is_none()
+                        && state
+                            .barred(&self.cfg, &task(msg), bus.hub.clock().now())
+                            .is_some())
+            };
+            if (deputy && offer.cfg.is_none())
+                || self.owed.holds(msg, bus.hub.clock().now())
                 || self.known.stays(msg)
                 || (kept && !self.known.delivers(msg))
-                || (waits(&bus.senders, &own, msg) && !for_topic(bus, &self.cfg.name, msg).await?)
                 || publishing(&bus.senders, &own, &seat_journal, msg)
             {
+                // One that was moved is another seat's.
+                behind |= !self.known.away(msg);
                 i += 1;
                 continue;
+            }
+            if waits(&bus.senders, &own, msg) {
+                // A topic that cannot be read is held. Whether the note is its reply is
+                // asked again once a beat has opened it.
+                let passes = match for_topic(bus, &self.cfg.name, msg).await {
+                    Ok(replies) => replies,
+                    Err(error) => {
+                        topics::hold(&mut self.unread, error)?;
+                        false
+                    }
+                };
+                if !passes {
+                    i += 1;
+                    continue;
+                }
             }
             if let Some(topic) = topic {
                 let passes = self.known.delivers(msg);
@@ -763,21 +888,31 @@ impl SeatRt {
             // The claim replaces this revision, so what lets the note past the
             // hold is read in it too.
             if kept && !old.as_ref().is_some_and(|old| ways::delivers(&old.value)) {
+                behind = true;
                 i += 1;
                 continue;
             }
             if let Some(old) = &old {
                 if !passed::readable(bus, &msg.env.id, &old.value) {
+                    behind = true;
                     i += 1;
                     continue;
                 }
-                if old.value.get("end").is_some() {
-                    d.ack().await?;
-                    self.pending.remove(i);
+                // Its statement failed. After the next beat's look it is stated and goes.
+                if old.value.get(passed::GIVEN_UP).is_some() {
+                    i += 1;
                     continue;
                 }
+                // Also with its end there: the wait that it answers here is ended
+                // before it goes, at the next beat ([`SeatRt::refresh`]).
                 if !ways::ours(&self.cfg.name, &old.value["seat"]) {
                     i += 1;
+                    continue;
+                }
+                let again = deputy && deputy::owed(&own, &msg.env.id).is_some();
+                if old.value.get("end").is_some() && !again {
+                    d.ack().await?;
+                    self.pending.remove(i);
                     continue;
                 }
                 // A moved note can return to this seat while still queued.
@@ -797,35 +932,45 @@ impl SeatRt {
             };
             break (key, at, note, found);
         };
-        let mut d = self.pending.remove(i).unwrap();
+        let d = self.pending.remove(i).unwrap();
         let msg = d.message.as_ref().unwrap();
-        let Some(whole) = held::whole(bus, msg).await? else {
-            tracing::warn!("a note of {} is gone from the hub", self.cfg.name);
-            return Ok(d.term().await?);
-        };
-        d.message = Ok(whole);
-        let msg = d.message.as_ref().unwrap();
-        let mut job = Job::new(
-            &self.cfg,
-            &doc.value["topics"],
-            state.revision,
-            msg,
-            d.delivered,
-            bus.hub.clock().now(),
-        );
         let before = doc.value.clone();
         let mut next = before.clone();
+        // The deputy has a binding for each turn, and no topics.
+        let offered = self.desk.offer(&msg.env.id).cfg.filter(|_| deputy);
+        let cfg = offered.unwrap_or_else(|| self.cfg.clone());
+        let none = Value::Null;
+        let topics = if deputy { &none } else { &before["topics"] };
+        let now = bus.hub.clock().now();
+        let mut job = Job::new(&cfg, topics, state.revision, msg, d.delivered, now);
+        let thread = deputy::thread_of(msg).map(str::to_owned);
+        // No session goes on here: roles starts one for each turn with no topic.
+        let ways = &state.rules["ways"];
+        if let Some(ways) = owner_ways::given(ways, state.revision, &cfg.role, None) {
+            job.request["ways"] = ways;
+        }
+        let mut again = false;
+        if deputy {
+            deputy::complete(bus, &mut job, msg, &before).await?;
+            deputy::leaves(&mut next, &cfg.binding);
+            again = deputy::pay(&mut next, &msg.env.id);
+        }
         next["turn"] = job.turn.clone();
         next["turn"]["answers"] = replies::ends(&doc.name, &before, msg, found.as_ref());
         if let Some(found) = &found {
             replies::claim(&mut next["turn"], &msg.env.id, old, found);
         }
+        if bus.stopping() {
+            self.pending.insert(i, d);
+            return Ok(());
+        }
         doc.save(bus, next.clone()).await?;
         note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
         ways::settle(&mut note, "done");
-        // A rule or the reply's work changed during admission. Process it in
-        // watch order.
+        // A rule, the login's allowance or the reply's work changed during admission.
+        // Process it in watch order.
         let changed = !current(bus, state.revision).await?
+            || accounts::unheard(bus, &cfg.binding["account"]).await?
             || match &found {
                 Some(found) => {
                     !replies::stands(bus, (&doc.name, &doc.value), None, msg, found).await?
@@ -837,16 +982,19 @@ impl SeatRt {
             self.pending.insert(i, d);
             return Ok(());
         }
-        match bus.put(&key, note, old).await {
-            Err(kit::HubError::Conflict { .. }) => {
-                doc.save(bus, before).await?;
-                drop(doc);
-                return self.take_in(bus, d, None).await;
-            }
-            // An unknown outcome must be resolved by recovery, never by
-            // guessing that the note write failed.
-            other => {
-                other?;
+        // A note that runs again keeps the end that its first turn wrote.
+        if !again {
+            match bus.put(&key, note, old).await {
+                Err(kit::HubError::Conflict { .. }) => {
+                    doc.save(bus, before).await?;
+                    drop(doc);
+                    return self.take_in(bus, d, None).await;
+                }
+                // An unknown outcome must be resolved by recovery, never by
+                // guessing that the note write failed.
+                other => {
+                    other?;
+                }
             }
         }
         replies::commit(&doc.name, &mut next);
@@ -858,25 +1006,33 @@ impl SeatRt {
         job.publish(bus).await?;
         let (decision, rx) = mpsc::channel(4);
         let warning = Arc::new(Mutex::new(None));
-        let relay = crate::note_send::Handler::new(
+        let mut relay = crate::note_send::Handler::new(
             bus.direct(),
-            self.cfg.clone(),
+            cfg.clone(),
             self.doc.clone(),
             (job.id.clone(), job.id.clone()),
             warning.clone(),
         );
+        relay.thread = thread;
         self.running = Some(RunningTurn {
             id: job.id.clone(),
             job: job.id.clone(),
             delivery: Some(d),
             topic: None,
             claims: None,
+            login: cfg.binding["account"].clone(),
             decision,
             warning,
             ending: false,
         });
+        if deputy {
+            self.desk.started(&cfg.binding);
+        }
         let name = self.cfg.name.clone();
         let program = opts.roles.clone();
+        if let Some(link) = &bus.link {
+            link.runs(true);
+        }
         turns.spawn(async move { (name, role_service::turn(program, job, relay, rx).await) });
         Ok(())
     }
@@ -897,7 +1053,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stale_retirement_state_cannot_displace_a_legacy_holder() {
         let dir = tempfile::tempdir().unwrap();
-        let opts = Options {
+        let mut opts = Options {
             host: "third".into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
@@ -975,10 +1131,59 @@ mod tests {
             .unwrap();
 
         cfg.binding["host"] = json!("third");
+        let taken = SeatRt::take_seat(&opts, &bus, cfg.clone()).await;
+        assert!(taken.unwrap().is_none());
+        // The host's own figure says how long it waits for the lease of another.
+        opts.tuning.seat_lease_s = 180;
+        p.clock.advance(chrono::Duration::seconds(179));
         assert!(SeatRt::take_seat(&opts, &bus, cfg).await.unwrap().is_none());
         let live = bus.hub.doc_get(key).await.unwrap().unwrap();
         assert_eq!(live.revision, refreshed);
         assert_eq!(live.value, claimed);
+    }
+
+    /// Nobody may serve the seat again, so a release leaves nothing of a deputy's death
+    /// open. The end of its turn was confirmed long ago, and is not stated again.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_states_what_a_settled_draft_left_open() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let id = "20261219T120000Z-first-deputy-1";
+        let seat = json!({"kind":"control","name":"deputy"});
+        let end = json!({"phase":"failed","id":id,"host":"first","seat":seat,
+            "role":deputy::ROLE,"family":"gpt","can_write":false,"notes":[{"id":"one"}],
+            "started_at":"20261219T120000Z","ended_at":"20261219T120000Z","duration_ms":0,
+            "outcome":"failed","ending":{"kind":"restart"}});
+        let notice = json!({"note":"one","seat":seat,"kind":"note.said","sender":"owner",
+            "state":"ended","end":"turn","turn":id,"reason":"why"});
+        let value = json!({"seat":seat,"serving":"first",
+            "turns":[{"id":"end","body":end,"model_ran":false,"published":true}],
+            "undecided":[{"note":"one","turn":id,"events":["sent"],"notice":notice}]});
+        let name = seat::document("deputy");
+        let revision = bus.hub.doc_create(&name, value.clone()).await.unwrap();
+        let mut doc = Record {
+            name: name.clone(),
+            revision: Some(revision),
+            value,
+            writing: None,
+        };
+        assert!(doc.release(&bus).await.unwrap());
+        let stored = p.hub.stored();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].decode().unwrap().body, notice);
+        let live = bus.hub.doc_get(&name).await.unwrap().unwrap().value;
+        assert_eq!(live["turns"][0]["died"], notice);
+        for gone in ["serving", "undecided"] {
+            assert!(live.get(gone).is_none(), "{gone}");
+        }
+        assert!(live["turns"][0].get("untold").is_none());
     }
 
     #[test]

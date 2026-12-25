@@ -152,12 +152,14 @@ impl Lane {
         (unit, purpose): (&str, &str),
         main: &str,
         tree: &str,
-        checks: &str,
+        judge: &super::checks::Judge,
     ) -> Result<()> {
         let base = self.branched_at(ws, main)?;
         let request = self.change(&ws.src, &base, tree)?;
-        let (exit, result) = self.checks_change(ws, checks, &request)?;
-        let of = primary(exit, &result)?;
+        let (exit, result) = self.checks_change(ws, &judge.path, &request)?;
+        // The operator can set a landed program aside, by its version.
+        let of = primary(exit, &result)
+            .map_err(|WrongTarget(why)| WrongTarget(format!("{why} (by {})", judge.name)))?;
         let member = purpose == "gate"
             && of == KIT
             && unit != REPOSITORY
@@ -245,7 +247,9 @@ impl Lane {
                 .get(name)
                 .with_context(|| format!("no {dir}/{name}"))?;
             let text = self.blob(src, object)?;
-            let recipe = Recipe::parse(&text).with_context(|| format!("{dir}/{name}"))?;
+            let recipe = Recipe::parse(&text)
+                .map_err(crate::recipe::RecipeError::told)
+                .with_context(|| format!("{dir}/{name}"))?;
             ensure!(
                 recipe.repo == repo && recipe.unit.as_deref() == Some(unit),
                 "{dir}/{name} names another unit or repository"

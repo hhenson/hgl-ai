@@ -9,9 +9,11 @@ use std::{
 };
 
 use chrono::Duration;
+use futures::StreamExt as _;
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, UtcClock,
     hub::memory::MemoryHub,
+    key_token,
     testing::{
         hub_process::OwnedDir,
         layout::{LaidOut, Layout},
@@ -88,10 +90,13 @@ async fn live_service_and_commands() {
     };
     let url = live.url();
     let list = host_file("list.toml", include_str!("../release.toml").into());
+    let rules = "[github.gate]\n[landing]\noverriders = []\n\
+                 revoked = [{ identity = \"bridge.host-a\", through_seq = 7 }]\n";
+    let landing = host_file("landing.toml", rules.into());
     let served = host_file(
         "served.toml",
         format!(
-            "[release]\nlist = {list:?}\n\
+            "[release]\nlist = {list:?}\nlanding = {landing:?}\n\
              [release.hub]\nurl = {url:?}\ncredential = {service:?}\n"
         ),
     );
@@ -137,6 +142,8 @@ async fn live_service_and_commands() {
             .any(|c| c["name"] == "list" && c["level"] == "ok"),
         "{health}"
     );
+    let revoked = checks.iter().find(|c| c["name"] == "landing").unwrap();
+    assert_eq!(revoked["detail"], "bridge.host-a through 7", "{health}");
 
     // It prepares what the host file names, from the next read of it, and without the
     // address of GitHub nothing.
@@ -159,14 +166,35 @@ async fn live_service_and_commands() {
     let refused = String::from_utf8(asked.stderr).unwrap();
     assert!(refused.contains("does not sync hgl_spec"), "{refused}");
     let text = fs::read_to_string(&served).unwrap();
-    let serves = "[release.sync]\nserves = [\"hgl_spec\"]\n";
+    let serves = "[release.sync]\nserves = [\"hgl_spec\"]\n\
+                  retry_every = \"1s\"\nretry_for = \"1s\"\n";
     fs::write(&served, format!("{text}{serves}")).unwrap();
     let asked = sync("hgl_spec");
     assert!(asked.status.success(), "{asked:?}");
+    // There is no forge here, so it stops, and by its own rights the service says so.
+    let unit = live.connect("release", Arc::new(UtcClock)).await.unwrap();
+    let record = format!("doc.release.stops.sync.{}", key_token("hgl_spec").unwrap());
+    let mut record = unit.doc_watch(&record).await.unwrap();
+    let row = loop {
+        let doc = record.next().await.unwrap().unwrap();
+        let row = doc.value["stops"][0].clone();
+        if row["told"] == true {
+            break row;
+        }
+    };
+    let id = row["id"].as_str().unwrap();
+    let event = unit.fetch(id).await.unwrap().unwrap();
+    assert_eq!(
+        (event.env.kind.as_str(), &event.body),
+        ("evt.release.stopped", &row["body"])
+    );
+    assert_eq!(
+        (&event.body["cause"], &event.body["of"]),
+        (&json!("limit"), &json!("read-forge"))
+    );
 
     let path = "release/doc.release.run.v1.examples/ok/stopped.json";
     let stopped: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
-    let unit = live.connect("release", Arc::new(UtcClock)).await.unwrap();
     unit.doc_create("doc.release.run.hgraph", stopped)
         .await
         .unwrap();
@@ -182,6 +210,33 @@ async fn live_service_and_commands() {
         text.contains("\nhgl_core: only synced\n  sync: not synced: "),
         "{text}"
     );
+
+    // The ways past a stop, with the rights that the hub gives to each side.
+    let again = run(&["release", "again", "hgraph", "--wait", "2m"], &called);
+    assert!(again.status.success(), "{again:?}");
+    let ends = ["release", "abandon", "hgraph", "0.9.42", "--wait", "2m"];
+    let ends = run(&ends, &called);
+    assert!(ends.status.success(), "{ends:?}");
+    let doc = unit.doc_get("doc.release.run.hgraph").await.unwrap();
+    assert_eq!(doc.unwrap().value["state"], "abandoned");
+    let skip = "release override skip no-such-message --reason test --wait 2m";
+    let skip = run(&skip.split(' ').collect::<Vec<_>>(), &called);
+    let refused = String::from_utf8(skip.stderr).unwrap();
+    assert!(
+        refused.contains("skip no-such-message refused"),
+        "{refused}"
+    );
+    assert!(!refused.contains("is not read here"), "{refused}");
+    // There is no forge here, so the word is refused, and the unit writes that down first.
+    let head = "89abcdef".repeat(5);
+    let base = format!("release override base hgraph {head} 0.9.41 --reason test --wait 2m");
+    let base = run(&base.split(' ').collect::<Vec<_>>(), &called);
+    let refused = String::from_utf8(base.stderr).unwrap();
+    assert!(refused.contains("0.9.41 refused"), "{refused}");
+    let doc = unit.doc_get("doc.release.base.hgraph").await.unwrap();
+    let decided = &doc.unwrap().value["decided"][0]["refused"];
+    let why = decided.as_str().unwrap();
+    assert!(refused.contains(why), "{refused}: {why}");
 }
 
 /// The unit's copy of a repository, by real Git from a server that wants the token.

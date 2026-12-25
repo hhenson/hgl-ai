@@ -52,7 +52,10 @@ pub fn missing_sdk(reason: &str) -> Option<&str> {
 }
 
 use anyhow::{Result, bail, ensure};
-use hgl_ai_kit::{Message, hub};
+use hgl_ai_kit::{
+    Message,
+    hub::{self, Seat},
+};
 use serde_json::{Value, json};
 
 /// req.builder.run keeps the body as received, including fields a newer
@@ -101,6 +104,14 @@ pub fn check(m: &Message) -> Result<()> {
                     && about.and_then(|a| a.issue) == b["issue"].as_u64(),
                 "role does not match task"
             );
+            if let Some(Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. }) =
+                env.from_seat()
+            {
+                ensure!(
+                    b["repo"] == repo.as_str() && b["issue"].as_u64() == Some(issue),
+                    "the asking seat has another task"
+                );
+            }
             // Only a control seat may repeat its stamped name.
             ensure!(
                 b["notify"].is_null() || b["notify"].as_str() == env.seat.as_deref(),
@@ -225,6 +236,9 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
         ]
         .iter()
         .all(|k| a["body"][k] == b["body"][k])
+        // A build of main is of no task, and nothing reads its `life`.
+        && (matches!(a["body"]["purpose"].as_str(), Some("release" | "artifact"))
+            || a["body"]["life"] == b["body"]["life"])
 }
 
 #[cfg(test)]
@@ -284,10 +298,29 @@ mod tests {
             ("body", "test"),
             ("body", "head"),
             ("body", "tree"),
+            ("body", "life"),
         ] {
             let mut changed = next.clone();
             changed["request"][part][key] = "other".into();
             assert!(!same_ask(&first, &changed));
+        }
+        for (purpose, same) in [
+            ("ready", false),
+            ("iterate", false),
+            ("custom", false),
+            ("gate", false),
+            ("release", true),
+            ("artifact", true),
+        ] {
+            let mut none = first.clone();
+            none["request"]["body"]["purpose"] = purpose.into();
+            let mut one = none.clone();
+            one["request"]["body"]["life"] = 118204.into();
+            let mut later = none.clone();
+            later["request"]["body"]["life"] = 118205.into();
+            for (a, b) in [(&none, &one), (&one, &none), (&one, &later)] {
+                assert_eq!(same_ask(a, b), same, "{purpose}");
+            }
         }
     }
 }

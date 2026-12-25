@@ -921,6 +921,345 @@ fn conflict_markers_of_a_configured_size_are_refused() {
     assert!(!is_marker("<<<<<<<< x", 7) && !is_marker("<<<<<<<x", 7) && !is_marker("<<", 3));
 }
 
+/// hgl-ai#4997: the merge's own labels tell its markers, whatever their size.
+#[test]
+fn the_markers_of_a_merge_are_known_by_their_labels_and_the_sizes_it_used() {
+    let (main, base) = ("a1".repeat(20), "b2".repeat(20));
+    let short = &base[..7];
+    for n in [1, 3, 7, 8, 10] {
+        let mut labels = Labels {
+            heads: vec![main.clone()],
+            bases: vec![base.clone()],
+            sizes: Some([n].into()),
+        };
+        let line = |c: &str, label: &str| format!("{} {label}", c.repeat(n));
+        let mark = |c: &str, label: &str| labels.mark(&line(c, label));
+        assert!(mark("<", "HEAD") && mark("<", "HEAD:old name") && mark("<", "HEAD\r"));
+        assert!(mark(">", &main) && mark(">", &format!("{main}:new")));
+        assert!(mark("=", &main) && mark("=", &format!("{main}\r")));
+        assert!(!mark("=", "HEAD") && !mark("=", "") && !labels.mark(&"=".repeat(n)));
+        assert!(mark("|", short) && mark("|", &format!("{short}:old")));
+        assert!(mark("|", "merged common ancestors") && mark("|", "empty tree"));
+        assert!(!mark("<", "HEADER") && !mark(">", "HEAD") && !mark(">", &base));
+        assert!(!mark("|", "cell") && !mark("|", &main[..7]) && !mark("|", ""));
+        assert!(!labels.mark("") && !labels.mark("HEAD") && !labels.mark("<<<HEAD"));
+        // Text of another size is a quote, or a shell's redirection.
+        assert!(!labels.mark(&format!("{} {main}", ">".repeat(n + 1))));
+        assert!(!labels.mark(&format!("{} HEAD", "<".repeat(n + 1))));
+        // Where the sizes are not known, the label tells.
+        labels.sizes = None;
+        assert!(labels.mark(&line("<", "HEAD")));
+        labels.sizes = Some(Default::default());
+        assert!(
+            !labels.mark(&line("<", "HEAD")),
+            "a merge without a conflict"
+        );
+    }
+}
+
+/// hgl-ai#4997: a merged file can be more than the memory holds, and a marker of any length.
+#[test]
+fn the_sizes_of_a_merge_are_those_of_its_whole_conflicts() {
+    use std::collections::BTreeSet;
+    let main = "a1".repeat(20);
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![],
+        sizes: None,
+    };
+    let sizes = |text: &[u8]| labels.written(text).unwrap();
+    let open = |n: usize| format!("{} HEAD", "<".repeat(n));
+    let end = |n: usize| format!("{} {main}", ">".repeat(n));
+    for n in [1, 7, 4096, 10_000] {
+        // A quote of the merged commit closes nothing, and the last line needs no end.
+        let quoted = format!("> {main}\n{}\r\nx\n{}", open(n), end(n));
+        assert_eq!(sizes(quoted.as_bytes()), BTreeSet::from([n]));
+    }
+    let path = "name ".repeat(1000);
+    let two = [
+        open(7),
+        end(7),
+        format!("{}:{path}", open(8)),
+        format!("{}:{path}", end(8)),
+    ];
+    assert_eq!(sizes(two.join("\n").as_bytes()), BTreeSet::from([7, 8]));
+    for none in [
+        String::new(),
+        format!("{}\n{}\n", open(7), end(8)),
+        format!("{}\nx{}\n", open(7), end(7)),
+        format!("{}\n>x{}\n", open(7), end(7)),
+        format!("{}\n>>>>>>> side\n", open(7)),
+        format!("{}\n>>>>>>>{main}\n", open(7)),
+    ] {
+        assert!(sizes(none.as_bytes()).is_empty(), "{none}");
+    }
+}
+
+/// hgl-ai#5056: which `===` line is Git's, where a side's text has one of the same length.
+#[test]
+fn the_separator_of_a_conflict_is_labeled_and_a_side_s_own_line_is_not() {
+    let (main, base) = ("a1".repeat(20), "b2".repeat(20));
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![base.clone()],
+        sizes: None,
+    };
+    let conflict = |n: usize, [ours, common, theirs]: [&str; 3], separator: &str| {
+        let line = |c: &str| c.repeat(n);
+        format!(
+            "{} HEAD\n{ours}{} {}\n{common}{separator}\n{theirs}{} {main}\n",
+            line("<"),
+            line("|"),
+            &base[..7],
+            line(">"),
+        )
+    };
+    let title = |t: &str| format!("{t}\n=======\n");
+    let (ours, old, new) = (title("Ours"), title("Old"), title("New"));
+    let quote = format!("<<<<<<< HEAD\n{new}");
+    let (ours, old, new, quote) = (&ours[..], &old[..], &new[..], &quote[..]);
+    let many: String = (0..100).map(|n| title(&format!("Title {n}"))).collect();
+    let many = &many[..];
+    for (n, sides) in [
+        (7, ["o\n", "b\n", "t\n"]),
+        (1, ["o\n", "b\n", "t\n"]),
+        (4096, ["o\n", "b\n", "t\n"]),
+        (7, [ours, "", ""]),
+        (7, [ours, old, "t\n"]),
+        (7, [ours, "b\n", new]),
+        (7, [ours, old, new]),
+        (7, ["o\n", "", new]),
+        (7, ["o\n", "b\n", quote]),
+        (7, ["o\n", "b\n", many]),
+    ] {
+        let bare = "=".repeat(n);
+        let label = format!("{bare} {main}");
+        let around = |separator: &str| {
+            let conflict = conflict(n, sides, separator);
+            format!("Top\n{bare}\n{conflict}End\n{bare}\n{conflict}")
+        };
+        let known = Some((sides[1].as_bytes(), sides[2].as_bytes()));
+        let labeled = |text: &str| {
+            let out = labels.separated(text.as_bytes(), &[n].into(), &main, known);
+            out.map(|text| String::from_utf8(text).unwrap())
+        };
+        assert_eq!(labeled(&around(&bare)), Some(around(&label)), "{sides:?}");
+        let crlf = |text: String| text.replace('\n', "\r\n");
+        assert_eq!(labeled(&crlf(around(&bare))), Some(crlf(around(&label))));
+        assert_eq!(labeled(&title("Top")), None);
+    }
+
+    // Where the sides are not known or do not tell, no line that can be Git's is left out.
+    let text = conflict(7, ["o\n", old, new], "=======");
+    for unknown in [None, Some((&b"x\n"[..], &b"y\n"[..]))] {
+        let out = labels.separated(text.as_bytes(), &[7].into(), &main, unknown);
+        let out = String::from_utf8(out.unwrap()).unwrap();
+        assert_eq!(out.matches(&format!("======= {main}\n")).count(), 3);
+    }
+}
+
+/// hgl-ai#5056: repeated lines are not compared again from each place where they begin. In
+/// pairs, this would be 10 billion lines.
+#[test]
+fn the_separator_is_found_in_a_long_text_of_one_line() {
+    let same = |n: usize| vec![&b"x"[..]; n];
+    let separator = &b"======="[..];
+    let mut part = same(100_000);
+    part.extend([&b"Title"[..], separator]);
+    let mut theirs = same(200_000);
+    theirs.extend(&part);
+    let mut common = same(200_000);
+    common.push(b"base");
+    let mut lines = vec![&b"base"[..], separator];
+    lines.extend(&part);
+    assert_eq!(separators_of(&lines, 7, Some(&(common, theirs))), [1]);
+
+    let text =
+        |t: &'static str| -> Vec<&'static [u8]> { t.split(' ').map(str::as_bytes).collect() };
+    for (part, of, wanted) in [
+        ("a b", "a a b", 2),
+        ("a a b", "a a a b", 3),
+        ("a b a b c", "a b a b a b c", 5),
+        ("a b c", "b c a b", 2),
+        ("a b", "b c", 0),
+    ] {
+        assert_eq!(
+            longest_start(&text(part), &text(of)),
+            wanted,
+            "{part}: {of}"
+        );
+    }
+    assert_eq!(
+        (longest_start(&[], &same(1)), longest_start(&same(1), &[])),
+        (0, 0)
+    );
+}
+
+/// hgl-ai#5056: a quoted marker names no path outside a conflict, and none that no command
+/// can take.
+#[test]
+fn the_paths_of_the_sides_are_those_that_a_conflict_names() {
+    let main = "a1".repeat(20);
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![],
+        sizes: None,
+    };
+    let paths = |text: &str| {
+        let (common, theirs) = labels.paths(text.as_bytes(), &[7].into());
+        let text = |p: &[u8]| String::from_utf8(p.to_vec()).unwrap();
+        (
+            common.into_iter().map(text).collect::<Vec<_>>(),
+            theirs.map(text),
+        )
+    };
+    let base = "||||||| empty tree";
+    let conflict = |common: &str, theirs: &str| {
+        format!("<<<<<<< HEAD:o\n{base}{common}\n=======\n>>>>>>> {main}{theirs}\n")
+    };
+    let quoted = format!("{base}:../quote\n>>>>>>> {main}:quote\n");
+    let real = conflict(":b: c", ":t");
+    let wanted = (vec!["b: c".to_string()], Some("t".to_string()));
+    assert_eq!(paths(&format!("{quoted}{real}{quoted}")), wanted);
+    for none in [
+        "".to_string(),
+        ":a\0b".into(),
+        format!(":{}", "x".repeat(4097)),
+    ] {
+        assert_eq!(paths(&conflict(&none, &none)), (vec![], None));
+    }
+}
+
+/// hgl-ai#5056: a conflict in the merged text of another one, each with its own size.
+#[test]
+fn a_conflict_in_another_one_leaves_no_separator_without_a_label() {
+    let main = "a1".repeat(20);
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![],
+        sizes: None,
+    };
+    let conflict = |n: usize, ours: &str, label: &str| {
+        let line = |c: &str| c.repeat(n);
+        format!(
+            "{} HEAD\n{ours}{} empty tree\n{}{label}\nt\n{} {main}\n",
+            line("<"),
+            line("|"),
+            line("="),
+            line(">"),
+        )
+    };
+    let both = |label: &str| conflict(7, &conflict(8, "o\n", label), label);
+    let out = labels.separated(both("").as_bytes(), &[7, 8].into(), &main, None);
+    let out = String::from_utf8(out.unwrap()).unwrap();
+    assert_eq!(out, both(&format!(" {main}")));
+}
+
+/// hgl-ai#5056: a separator without a label would be committed, so there is no such merge.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_with_a_conflict_in_a_file_too_large_to_label_is_not_kept() {
+    let e = env();
+    let text = |side: &str| format!("{}\n1\n2\n3\n{side}\n", "x".repeat(MAX_LABELED as usize));
+    commit(&e.git, &e.src(), "c.txt", &text("ours"), "ours");
+    commit(&e.git, &e.seed, "c.txt", &text("theirs"), "theirs");
+    let base = e.land(&[]);
+    let before = (e.head(), e.status());
+    let merged = e.trees.merge_main(&e.dir, &base, MergeFor::SentBack);
+    let Merged::No(why) = merged.unwrap() else {
+        panic!("the merge was kept");
+    };
+    assert!(
+        why.contains("the conflict in c.txt") && why.contains("too large"),
+        "{why}"
+    );
+    assert_eq!((e.head(), e.status()), before);
+    assert_eq!(e.record().merging, None);
+    assert!(!e.git_dir().join("MERGE_HEAD").exists());
+}
+
+/// hgl-ai#4997: the journal has the sizes of the markers, and none for a merge without any.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_journals_the_sizes_of_its_markers() {
+    use std::collections::BTreeSet;
+    let sizes = |e: &Env| e.record().merging.unwrap().sizes;
+    let e = env();
+    commit(&e.git, &e.seed, "more.txt", "more\n", "main moved");
+    e.shown(&e.land(&[]));
+    assert_eq!(sizes(&e), Some(Default::default()));
+
+    for (attributes, wanted) in [
+        ("", Some(BTreeSet::from([7]))),
+        (
+            "c.txt conflict-marker-size=10\n",
+            Some(BTreeSet::from([10])),
+        ),
+        // Git takes one side whole and writes no marker.
+        (
+            "c.txt -merge conflict-marker-size=1\n",
+            Some(BTreeSet::new()),
+        ),
+        // The work tree has the markers in another form.
+        (
+            "c.txt filter=signs conflict-marker-size=10\n",
+            Some(BTreeSet::from([10])),
+        ),
+    ] {
+        let e = env();
+        for (name, tr) in [("smudge", "tr '<>' '()'"), ("clean", "tr '()' '<>'")] {
+            let name = format!("filter.signs.{name}");
+            e.git.run(&e.src(), ["config", &name, tr]).unwrap();
+        }
+        commit(&e.git, &e.src(), ".gitattributes", attributes, "attributes");
+        commit(&e.git, &e.src(), "c.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "c.txt", "theirs\n", "theirs");
+        e.shown(&e.land(&[]));
+        assert_eq!(sizes(&e), wanted, "{attributes}");
+    }
+}
+
+/// hgl-ai#4997: more than a pipe holds, before the text itself.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merged_file_is_read_beside_all_that_git_says() {
+    let e = env();
+    commit(&e.git, &e.src(), "c.txt", "ours\n", "ours");
+    commit(&e.git, &e.seed, "c.txt", "theirs\n", "theirs");
+    let base = e.land(&[]);
+    e.at("blob", "head -c 300000 /dev/zero | tr '\\0' x >&2\n");
+    e.shown(&base);
+    assert!(e.root.join("at-blob.run").exists());
+    assert_eq!(e.record().merging.unwrap().sizes, Some([7].into()));
+}
+
+#[test]
+fn a_file_that_git_cannot_read_is_an_error_and_not_an_empty_one() {
+    let f = crate::scripted::fixture();
+    let read = || {
+        let blob = args(&["cat-file", "blob", "x"]);
+        f.trees.git.read(&f.dir.join("src"), &blob, |text| {
+            let mut all = String::new();
+            text.read_to_string(&mut all).map(|_| all)
+        })
+    };
+    f.script.expect(&[("cat-file blob x", 0, "text")]);
+    assert_eq!(read().unwrap(), "text");
+    f.script.expect(&[("cat-file blob x", 128, "")]);
+    let why = read().unwrap_err();
+    assert!(
+        matches!(
+            why,
+            TreeError::Git {
+                code: Some(128),
+                ..
+            }
+        ),
+        "{why}"
+    );
+    f.script.done();
+}
+
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.
 #[cfg(feature = "integration")]
 #[test]
@@ -2471,7 +2810,10 @@ fn a_merge_that_no_model_was_shown_is_undone() {
         .unwrap();
     e.trees.on_main(&base).now().unwrap();
     for stopped_inside in [false, true] {
-        let merged = e.trees.merge_main(&e.dir, &base, false).unwrap();
+        let merged = e
+            .trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap();
         assert_eq!(merged, Merged::Yes);
         let (at, conflicts) = e.trees.merging(&e.dir).unwrap().unwrap();
         assert_eq!((at, conflicts.len()), (base.clone(), 1));
@@ -2488,7 +2830,9 @@ fn a_merge_that_no_model_was_shown_is_undone() {
     }
 
     // Once shown, only an untouched one goes, and only after a failed run.
-    e.trees.merge_main(&e.dir, &base, false).unwrap();
+    e.trees
+        .merge_main(&e.dir, &base, MergeFor::SentBack)
+        .unwrap();
     let mut rec = e.record();
     rec.merging.as_mut().unwrap().shown = true;
     write_work(&e.dir, &rec).unwrap();
@@ -2506,4 +2850,221 @@ fn a_merge_that_no_model_was_shown_is_undone() {
         .unwrap();
     assert_eq!(parents.trim(), format!("{before} {base}"));
     assert_eq!((e.status(), e.record().merging), (String::new(), None));
+}
+
+/// hgl-ai#4572: Git would remove these, with what they hold, to write the file.
+#[test]
+fn a_file_is_not_put_back_over_what_else_stands_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::create_dir_all(src.join("a/dir")).unwrap();
+    std::fs::write(src.join("a/file"), "x").unwrap();
+    std::os::unix::fs::symlink("a", src.join("link")).unwrap();
+    for (file, way) in [
+        ("a/file", None),
+        ("a/new", None),
+        ("no/such/file", None),
+        ("link", None),
+        ("a", Some("a")),
+        ("a/dir", Some("a/dir")),
+        ("a/file/b/c", Some("a/file")),
+        ("link/file", Some("link")),
+    ] {
+        assert_eq!(obstacle(src, file).unwrap().as_deref(), way, "{file}");
+    }
+}
+
+/// hgl-ai#4572: nothing is changed for a command that is gone, or beside another step.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_begins_again_only_while_it_is_wanted_and_no_step_runs() {
+    let e = env();
+    e.write("both.txt", "ours\n");
+    e.turn_end().unwrap();
+    let base = commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    e.git
+        .run(&e.seed, ["push", "-q", "origin", "main"])
+        .unwrap();
+    e.trees.on_main(&base).now().unwrap();
+    e.trees
+        .merge_main(&e.dir, &base, MergeFor::SentBack)
+        .unwrap();
+    let text = || std::fs::read_to_string(e.src().join("both.txt")).unwrap();
+    let merged = text();
+    e.write("both.txt", "spoiled\n");
+    let record = e.record();
+    // The command goes away during the last Git command before the first change.
+    let gone = e.root.join("gone");
+    for (file, last) in [(None, "write-tree"), (Some("both.txt"), "ls-tree")] {
+        e.at(last, &format!(": >'{}'\n", gone.display()));
+        let why = e.trees.merge_again(&e.dir, file, || !gone.exists());
+        let why = why.unwrap_err().to_string();
+        assert!(why.contains("the command that asked is gone"), "{why}");
+        std::fs::remove_file(&gone).unwrap();
+        let step = WorkLock::take(&e.dir, Duration::ZERO).unwrap();
+        let why = e.trees.merge_again(&e.dir, file, || true).unwrap_err();
+        assert!(why.to_string().contains("held by another step"), "{why}");
+        drop(step);
+        assert_eq!((text(), e.record()), ("spoiled\n".into(), record.clone()));
+    }
+    for file in [Some("both.txt"), None] {
+        e.write("both.txt", "spoiled\n");
+        let left = e.trees.merge_again(&e.dir, file, || true).unwrap();
+        assert_eq!((left.len(), text()), (1, merged.clone()), "{file:?}");
+    }
+    assert!(e.record().merging.unwrap().shown);
+}
+
+#[cfg(feature = "integration")]
+impl Env {
+    /// The branch and main with a submodule at `dep`, checked out at the first of two commits.
+    fn with_dep(&self) -> (String, String) {
+        let dep = self.src().join("dep");
+        std::fs::create_dir(&dep).unwrap();
+        self.git
+            .run(&dep, ["init", "--quiet", "-b", "main"])
+            .unwrap();
+        let old = commit(&self.git, &dep, "s.txt", "1\n", "s1");
+        let new = commit(&self.git, &dep, "s.txt", "2\n", "s2");
+        self.git
+            .run(&dep, ["checkout", "--quiet", "--detach", &old])
+            .unwrap();
+        self.turn_end().unwrap();
+        for args in [
+            ["fetch", "--quiet", "origin", self.branch()],
+            ["merge", "--quiet", "--ff-only", "FETCH_HEAD"],
+        ] {
+            self.git.run(&self.seed, args).unwrap();
+        }
+        (old, new)
+    }
+    /// Commit what the seed's index has, or its last commit, as origin's main.
+    fn land(&self, staged: &[&str]) -> String {
+        if !staged.is_empty() {
+            self.git.run(&self.seed, staged).unwrap();
+            self.git
+                .run(&self.seed, ["commit", "--quiet", "-m", "main moved"])
+                .unwrap();
+        }
+        self.git
+            .run(&self.seed, ["push", "--quiet", "origin", "main"])
+            .unwrap();
+        let base = self.rev(&self.seed, "HEAD");
+        self.trees.on_main(&base).now().unwrap();
+        base
+    }
+    /// Main's merge as a model was shown it.
+    fn shown(&self, base: &str) {
+        let merged = self
+            .trees
+            .merge_main(&self.dir, base, MergeFor::SentBack)
+            .unwrap();
+        assert_eq!(merged, Merged::Yes);
+        let mut rec = self.record();
+        rec.merging.as_mut().unwrap().shown = true;
+        write_work(&self.dir, &rec).unwrap();
+    }
+    fn ready(&self) -> std::result::Result<(), String> {
+        let head = self.head();
+        self.trees.check_ready(&self.dir, &self.file, &head).now()
+    }
+}
+
+/// hgl-ai#4661: a run that failed can have put something else in the submodule's place.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_is_not_undone_over_what_replaced_a_submodule() {
+    let e = env();
+    let (old, new) = e.with_dep();
+    let pin = format!("160000,{new},dep");
+    let base = e.land(&["update-index", "--cacheinfo", &pin]);
+    e.shown(&base);
+    assert_eq!(e.record().behind, Behind::from([("dep".into(), old)]));
+    // Untouched, it goes.
+    e.trees.drop_merge(&e.dir, true).unwrap();
+    assert_eq!((e.record().merging, e.status()), (None, String::new()));
+
+    e.shown(&base);
+    let dep = e.src().join("dep");
+    std::fs::remove_dir_all(&dep).unwrap();
+    std::fs::write(&dep, "mine\n").unwrap();
+    e.trees.drop_merge(&e.dir, true).unwrap();
+    assert!(e.record().merging.is_some());
+    assert_eq!(std::fs::read_to_string(&dep).unwrap(), "mine\n");
+}
+
+/// hgl-ai#4661: undoing a later merge would delete the untracked repository.
+#[cfg(feature = "integration")]
+#[test]
+fn no_merge_begins_over_the_directory_of_a_submodule_that_main_removed() {
+    let e = env();
+    e.with_dep();
+    let base = e.land(&["update-index", "--force-remove", "dep"]);
+    e.shown(&base);
+    e.turn_end().unwrap();
+    let listed = e.git.run(&e.src(), ["ls-tree", "HEAD", "dep"]).unwrap();
+    assert_eq!(listed, "");
+    e.ready().unwrap();
+
+    commit(&e.git, &e.seed, "more.txt", "more\n", "main moved again");
+    let base = e.land(&[]);
+    let before = e.head();
+    let merged = e.trees.merge_main(&e.dir, &base, MergeFor::Ready).unwrap();
+    assert!(
+        matches!(&merged, Merged::No(why) if why.contains("without a commit")),
+        "{merged:?}"
+    );
+    e.trees.drop_merge(&e.dir, false).unwrap();
+    assert_eq!(e.head(), before);
+    assert!(e.src().join("dep/.git").is_dir() && e.src().join("dep/s.txt").is_file());
+}
+
+/// hgl-ai#4921: a file over the limit can be more than the memory holds.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_s_mark_check_reads_a_hidden_file_but_none_over_the_size_limit() {
+    let e = env();
+    commit(&e.git, &e.seed, "more.txt", "more\n", "main moved");
+    let base = e.land(&[]);
+    e.shown(&base);
+    let read = e.root.join("read");
+    e.at("cat-file", &format!(": >'{}'\n", read.display()));
+    e.write("big.bin", &"\0".repeat(65));
+    match e.turn_end().unwrap_err() {
+        Refused::Size(n) => assert_eq!(n.items, ["big.bin (65 bytes)"]),
+        other => panic!("{other:?}"),
+    }
+    let (rules, until) = (rules(), Until::BeforeRepair);
+    let step = e.trees.work_step(&e.dir, &e.file, None, &rules, until);
+    assert_eq!(step.now().unwrap().unwrap().commit, None);
+    assert!(!read.exists());
+
+    std::fs::remove_file(e.src().join("big.bin")).unwrap();
+    e.write("small.bin", "\0\n<<<<<<< lost\n");
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, ["small.bin:2"]),
+        other => panic!("{other:?}"),
+    }
+    assert!(read.exists());
+}
+
+/// hgl-ai#4661: only the directory may differ from the head, and not the index.
+#[cfg(feature = "integration")]
+#[test]
+fn a_pin_staged_over_a_merged_one_is_a_change_to_the_ready_check() {
+    let e = env();
+    let (_, new) = e.with_dep();
+    let pin = format!("160000,{new},dep");
+    let base = e.land(&["update-index", "--cacheinfo", &pin]);
+    e.shown(&base);
+    e.turn_end().unwrap();
+    assert_eq!(e.rev(&e.src(), "HEAD:dep"), new);
+    e.ready().unwrap();
+
+    let other = format!("160000,{},dep", "c".repeat(40));
+    e.git
+        .run(&e.src(), ["update-index", "--cacheinfo", &other])
+        .unwrap();
+    let why = e.ready().unwrap_err();
+    assert!(why.contains("1 uncommitted change"), "{why}");
 }

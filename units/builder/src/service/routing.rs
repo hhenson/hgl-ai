@@ -1,8 +1,9 @@
 //! Read-only placement. The kit pins the first decision. At the
-//! destination only eligibility matters, even if the load has changed.
+//! destination only eligibility matters, even if the load has changed, and
+//! for an artifact whether another builder has more of its packages by now.
 use super::*;
 use crate::{
-    lane::{Peer, reserved_check},
+    lane::{Peer, Settings, reserved_check},
     placement::{BuilderRecord, ChangeSlot, choose_serving, sdk},
 };
 
@@ -12,8 +13,12 @@ enum Target<'a> {
     Request(Option<&'a str>),
     // An election is provisional until the owner commits the submission.
     Claim(&'a str),
+    // The kit passed the request to this builder. It stays unless another has more packages.
+    Passed(&'a str),
     // Any builder that is not retired, also one that takes no work now.
     Later,
+    // The builder of this host alone, as if the operator had resumed it and it were up.
+    Resumed(&'a str),
 }
 
 // A request may have a perfectly good destination even when the
@@ -57,6 +62,18 @@ pub(super) fn away(h: &dyn Hub, r: &mut Value, builder: &BuilderRecord, reason: 
     not_run(h, r, reason, None);
 }
 
+/// Leave out each builder that can make no new checkout, where another one that could serve
+/// has its platform and CPU. The one that a request was `passed` to stays: it compares
+/// itself with the others.
+fn prefer_able(rows: &mut Vec<BuilderRecord>, refusing: &BTreeSet<String>, passed: Option<&str>) {
+    let refuses = |row: &BuilderRecord| refusing.contains(&row.label);
+    let able: Vec<_> = rows.iter().filter(|r| !refuses(r)).cloned().collect();
+    rows.retain(|row| {
+        let equal = |r: &BuilderRecord| r.platform == row.platform && r.arch == row.arch;
+        !refuses(row) || passed == Some(row.label.as_str()) || !able.iter().any(equal)
+    });
+}
+
 /// The state that the operator gave the builder of `host`.
 pub(super) async fn control(h: &dyn Hub, host: &str) -> Result<String> {
     match h.doc_get(&format!("doc.builder.control.{host}")).await? {
@@ -65,25 +82,35 @@ pub(super) async fn control(h: &dyn Hub, host: &str) -> Result<String> {
     }
 }
 
+pub(crate) fn check_identity(h: &dyn Hub, cfg: &Settings) -> Result<()> {
+    ensure!(
+        match h.host() {
+            Some(host) => host == cfg.host,
+            None => cfg.peers.is_empty(),
+        },
+        "builder inventory does not match hub identity"
+    );
+    Ok(())
+}
+
 impl Worker {
     pub(super) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
-        ensure!(
-            match h.host() {
-                Some(host) => host == self.lane.cfg.host,
-                None => self.lane.cfg.peers.is_empty(),
-            },
-            "builder inventory does not match hub identity"
-        );
-        Ok(())
+        check_identity(h, &self.lane.cfg)
     }
 
-    /// The builders that `target` may mean, and why each unreachable one is so.
+    /// The builders that `target` may mean, why each unreachable one is so, and which can
+    /// make no new checkout now.
     async fn inventory(
         &self,
         h: &dyn Hub,
         target: &Target<'_>,
-    ) -> Result<(Vec<BuilderRecord>, HashMap<String, String>)> {
-        let later = matches!(target, Target::Later);
+    ) -> Result<(
+        Vec<BuilderRecord>,
+        HashMap<String, String>,
+        BTreeSet<String>,
+    )> {
+        let resumed = matches!(target, Target::Resumed(_));
+        let later = resumed || matches!(target, Target::Later);
         let lane = &self.lane;
         let local = Peer {
             platform: lane.exec.platform(),
@@ -97,20 +124,46 @@ impl Worker {
         };
         let mut builders = Vec::new();
         let mut why = HashMap::new();
+        let mut refusing = BTreeSet::new();
         for (host, peer) in lane.cfg.peers.iter().chain([(&lane.cfg.host, &local)]) {
+            if matches!(target, Target::Resumed(only) if only != host) {
+                continue;
+            }
             let here = *host == lane.cfg.host;
-            if here && !later && (!lane.available() || self.shutdown.is_cancelled()) {
-                continue;
-            }
+            // As its peers see it: away, and no builder that the platform lacks.
+            let down = if !here || later {
+                None
+            } else if !lane.available() {
+                Some(alive::cut_off(host))
+            } else if self.shutdown.is_cancelled() {
+                Some(format!("builder {host} is away: it is stopping"))
+            } else {
+                None
+            };
             let state = control(h, host).await?;
-            if state == "retired" || !later && !matches!(state.as_str(), "active" | "draining") {
+            // Its successor is about to start. Until then it takes no work, and it is no
+            // builder that the platform lacks (hgl-ai#3219).
+            let handover = state == "handover" && !later;
+            if state == "retired" && !resumed
+                || !later && !handover && !matches!(state.as_str(), "active" | "draining")
+            {
                 continue;
             }
-            let mut alive = here;
-            if !here {
+            let mut alive = !handover && down.is_none() && (here || resumed);
+            if handover {
+                let reason = format!("builder {host} is away: it hands over to its successor");
+                why.insert(host.clone(), reason);
+            } else if let Some(reason) = down {
+                why.insert(host.clone(), reason);
+            } else if !alive {
                 let seen = alive::seen(h, host, now).await?;
                 alive = seen.runs;
                 why.insert(host.clone(), seen.reason(host));
+                if seen.refuses {
+                    refusing.insert(host.clone());
+                }
+            } else if here && lane.refuses() {
+                refusing.insert(host.clone());
             }
             builders.push(serde_json::from_value(json!({
                 "label":host, "platform":peer.platform, "arch":peer.arch, "sdks":peer.sdks,
@@ -118,7 +171,7 @@ impl Worker {
                 "busy":0, "slots":peer.slots.max(1)
             }))?);
         }
-        Ok((builders, why))
+        Ok((builders, why, refusing))
     }
 
     /// Whether some builder may still run the ended build `r` when it is asked again: one
@@ -203,7 +256,7 @@ impl Worker {
         {
             pin = Some(own.into());
         }
-        let (mut rows, why) = self.inventory(h, &target).await?;
+        let (mut rows, why, refusing) = self.inventory(h, &target).await?;
         rows.retain(|r| {
             pin.as_ref().is_none_or(|p| *p == r.label)
                 && b["platform"]
@@ -284,7 +337,7 @@ impl Worker {
             }
             rows.retain(|r| sdk::can_serve(recipe, &plan, r));
         }
-        if let (Target::Later, Some(row)) = (&target, rows.first()) {
+        if let (Target::Later | Target::Resumed(_), Some(row)) = (&target, rows.first()) {
             return Ok(Placement::Run(row.label.clone()));
         }
         let (mut rows, gone): (Vec<_>, Vec<_>) = rows.into_iter().partition(live);
@@ -309,6 +362,14 @@ impl Worker {
         if rows.is_empty() {
             return Ok(Placement::Unsupported);
         }
+        let passed = match target {
+            Target::Passed(here) => Some(here),
+            _ => None,
+        };
+        // For a release the inputs come first (below).
+        if b["unit"] != "release" {
+            prefer_able(&mut rows, &refusing, passed);
+        }
         // A peer may have seen SDK requirements we haven't fetched yet.
         // Sibling affinity alone cannot undo its election. Releases still
         // need their required inputs checked even without a recipe.
@@ -319,25 +380,59 @@ impl Worker {
         {
             return Ok(Placement::Run(owner.to_owned()));
         }
+        if let Target::Passed(here) = target {
+            let Some(own) = rows.iter().find(|r| r.label == here).cloned() else {
+                return Ok(Placement::Run(here.to_owned()));
+            };
+            // The passer may know the recipe where this builder does not. Then only one that
+            // can run all that this one can is surely fit for the build.
+            if recipe.is_none() {
+                let sdks = own.sdks.unwrap_or_default();
+                rows.retain(|r| {
+                    r.label == here
+                        || r.platform == own.platform
+                            && r.arch == own.arch
+                            && r.sdks.as_ref().is_some_and(|has| has.is_superset(&sdks))
+                });
+            }
+        }
         let mut missing = false;
         // Only a choice among several candidates needs the saved load
         // and slot history. In particular, named validation is local.
         if rows.len() > 1 || b["unit"] == "release" {
             let saved = records(h).await?;
+            let none = BTreeSet::new();
             // A release is packed where its inputs are. Do not start one that
             // must fail while the only builder with all of them is away.
             if b["unit"] == "release" && !gone.is_empty() {
                 let mut all: Vec<_> = rows.iter().chain(&gone).cloned().collect();
-                if self.prefer_packages(b, &mut all, &saved, &packages)? && !all.iter().any(live) {
+                if self.prefer_packages(b, &mut all, &saved, &packages, &none, true)?
+                    && !all.iter().any(live)
+                {
                     return Ok(Placement::away(&all, &why));
                 }
             }
             if b["unit"] == "release" || b["purpose"] == "artifact" && pin.is_none() {
-                missing = !self.prefer_packages(b, &mut rows, &saved, &packages)?;
+                let coming = match b["unit"] == "release" {
+                    // It needs the files themselves.
+                    true => none,
+                    false => self.coming_packages(h, b, &packages, &saved).await?,
+                };
+                let affinity = !matches!(target, Target::Passed(_));
+                missing =
+                    !self.prefer_packages(b, &mut rows, &saved, &packages, &coming, affinity)?;
+            }
+            // Without the index nobody knows which of them have the inputs.
+            let known = |r: &BuilderRecord| {
+                let arch = r.arch.as_deref().unwrap_or_default();
+                packages[format!("{}-{arch}", r.platform.as_str())].is_object()
+            };
+            if b["unit"] == "release" && !missing && rows.iter().all(known) {
+                prefer_able(&mut rows, &refusing, passed);
             }
             // Keep a still-eligible owner with the best package affinity.
             // Load changes alone must not bounce an election between peers.
-            if let Target::Claim(owner) = target
+            if let Target::Claim(owner) | Target::Passed(owner) = target
                 && rows.iter().any(|r| r.label == owner)
             {
                 if b["unit"] == "release"
@@ -395,12 +490,18 @@ impl Worker {
         })
     }
 
+    /// Keep the rows with the most of the packages. `coming`: the pending builds of other
+    /// commits that make one of them. Their builder counts as having it, so that one host
+    /// has all the packages of consecutive commits for the release. `affinity`: of rows with
+    /// equally many, keep those with the most built at the commit of `b` itself.
     fn prefer_packages(
         &self,
         b: &Value,
         rows: &mut Vec<BuilderRecord>,
         saved: &[Value],
         packages: &Value,
+        coming: &BTreeSet<String>,
+        affinity: bool,
     ) -> Result<bool> {
         let head = field(b, "head")?;
         // Keep artifacts together, but never guess a release's inputs
@@ -448,6 +549,12 @@ impl Worker {
                     && v["without"].is_null()
                 {
                     current.insert(unit);
+                } else if v["host"] == row.label
+                    && v["platform"] == os
+                    && v["arch"] == arch
+                    && v["id"].as_str().is_some_and(|id| coming.contains(id))
+                {
+                    available.insert(unit);
                 }
             }
             if release {
@@ -460,7 +567,9 @@ impl Worker {
                 // Unrelated historical artifacts must not override the load policy.
                 available.clear();
             }
-            scores.insert(row.label.clone(), (current.len(), available.len()));
+            let all = current.union(&available).count();
+            let same = if affinity { current.len() } else { 0 };
+            scores.insert(row.label.clone(), (all, same));
         }
         let Some(best) = scores.values().copied().max() else {
             return Ok(false);
@@ -541,6 +650,12 @@ impl Worker {
             )
             .await?;
         if matches!(local, Placement::Run(_)) {
+            if let Some(host) = self.better_host(h, m).await? {
+                bail!(
+                    "{host} has more of the packages of this commit by now: ask for a new \
+                     build, with `--host {host}` to name it"
+                );
+            }
             return Ok(());
         }
         // Do not turn a stale or misaddressed delivery into a durable
@@ -562,12 +677,61 @@ impl Worker {
             (Placement::InvalidSteps(_, reason), Placement::InvalidSteps(..)) => {
                 not_run(h, r, &reason, Some("invalid-request"))
             }
-            (_, Placement::Unsupported) if m.env.host.is_none() => unsupported(h, r),
+            (_, Placement::Unsupported) if m.env.host.is_none() => {
+                self.end_unsupported(h, r).await?
+            }
             (_, Placement::Away(builder, reason)) if m.env.host.is_none() => {
                 away(h, r, &builder, &reason)
             }
             _ => bail!(NOT_ELIGIBLE),
         }
+        Ok(())
+    }
+
+    /// The builder that now has more of the packages that the artifact request `m` goes
+    /// with, if the kit passed `m` here. A tie stays here, and so does a request whose asker
+    /// named this builder. The kit passes a request once, so the asker has to ask again. The
+    /// passer may choose by other data each time: only naming the host is sure to end that.
+    async fn better_host(&self, h: &dyn Hub, m: &Message) -> Result<Option<String>> {
+        let (b, here) = (&m.body, self.lane.cfg.host.as_str());
+        if b["purpose"] != "artifact" {
+            return Ok(None);
+        }
+        // The kit's record of where a shared request went (`kit/README.md`).
+        let route = format!("doc.builder.request-host.{}.{}", m.env.kind, m.env.id);
+        let route = h.doc_get(&route).await?;
+        if !route.is_some_and(|d| d.value["passed"] == true) {
+            return Ok(None);
+        }
+        let sender = Some(m.env.sender.as_str());
+        let plan = self.select_plan(h, b, sender, Target::Passed(here), None, None);
+        Ok(plan.await?.host().filter(|host| host != here))
+    }
+
+    /// [`unsupported`]. The reason names each builder that would do but is retired, with
+    /// the way to have it back.
+    pub(super) async fn end_unsupported(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
+        let cfg = &self.lane.cfg;
+        let asked = &r["asked"];
+        let (body, sender) = (
+            asked_body(asked),
+            asked["request"]["env"]["sender"].as_str(),
+        );
+        let mut why = "no eligible builder".to_owned();
+        for host in cfg.peers.keys().chain([&cfg.host]) {
+            if control(h, host).await? != "retired" {
+                continue;
+            }
+            let (target, without) = (Target::Resumed(host), r["without"].as_str());
+            let plan = self.select_plan(h, body, sender, target, without, None);
+            if matches!(plan.await?, Placement::Run(_)) {
+                why.push_str(&format!(
+                    "; {host} is retired: `hgl-ai build override resume {host} --reason TEXT`"
+                ));
+            }
+        }
+        unsupported(h, r);
+        r["reason"] = crate::redact::single_line(&why, 240).into();
         Ok(())
     }
 

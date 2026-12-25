@@ -36,7 +36,7 @@ use crate::{
     git::{Git, Remote},
     list::{From, List},
     redact::line,
-    sources::{Github, Tagged, wrong},
+    sources::{Answered, Github, Tagged, Unanswered, WorkflowRun, wrong},
 };
 
 /// What a token is for. The rights are those that GitHub's documentation names for the
@@ -325,8 +325,14 @@ impl Client {
         let installed: Installed = match reply.status {
             200 => serde_json::from_str(&reply.body)
                 .map_err(|_| anyhow!("GitHub's answer is no installation"))?,
-            404 => bail!("the release App is not installed on {repo}"),
-            _ => bail!("{}", said(&reply, figures, "the App's installation")),
+            404 => {
+                let why = format!("the release App is not installed on {repo}");
+                return Err(answered(&reply, why));
+            }
+            _ => {
+                let why = said(&reply, figures, "the App's installation");
+                return Err(answered(&reply, why));
+            }
         };
         ensure!(
             installed.suspended_at.is_none(),
@@ -352,7 +358,9 @@ impl Client {
             .as_app(figures, Method::POST, &url, Some(&wanted))
             .await?;
         let what = format!("a token for {word} on {repo}");
-        ensure!(reply.status == 201, "{}", said(&reply, figures, &what));
+        if reply.status != 201 {
+            return Err(answered(&reply, said(&reply, figures, &what)));
+        }
         app::token(figures, &reply.body, owner, repo, rights, self.now())
     }
 
@@ -439,9 +447,22 @@ fn shown(words: &str, figures: &Public) -> String {
     line(words).chars().take(figures.max_message).collect()
 }
 
+fn is_limit(reply: &Reply) -> bool {
+    reply.status == 429 || (reply.status == 403 && reply.spent)
+}
+
+/// The error of an answer, which has its status unless only the limit of requests is reached.
+fn answered(reply: &Reply, why: String) -> anyhow::Error {
+    let status = reply.status;
+    match is_limit(reply) {
+        true => anyhow!(why),
+        false => Answered { status, why }.into(),
+    }
+}
+
 /// GitHub's refusal in one line, with its own words where it gave some.
 fn said(reply: &Reply, figures: &Public, what: &str) -> String {
-    if reply.status == 429 || (reply.status == 403 && reply.spent) {
+    if is_limit(reply) {
         return format!("GitHub's limit of requests is reached ({what})");
     }
     let body: Option<Value> = serde_json::from_str(&reply.body).ok();
@@ -449,6 +470,13 @@ fn said(reply: &Reply, figures: &Public, what: &str) -> String {
     let words = shown(words.unwrap_or_default(), figures);
     let colon = if words.is_empty() { "" } else { ": " };
     format!("GitHub answered {} to {what}{colon}{words}", reply.status)
+}
+
+/// The parents of a commit, in its order.
+fn parents(commit: &Value) -> Vec<String> {
+    let all = commit["parents"].as_array().into_iter().flatten();
+    let all = all.filter_map(|parent| parent["sha"].as_str());
+    all.map(str::to_owned).collect()
 }
 
 /// A branch or a tag as `heads/NAME` or `tags/NAME`, of plain characters alone.
@@ -510,7 +538,8 @@ impl Session<'_> {
 
     fn refused(&self, reply: &Reply, what: &str) -> anyhow::Error {
         let step = self.grant.word;
-        anyhow!("{} [step {step}]", said(reply, &self.figures, what))
+        let why = format!("{} [step {step}]", said(reply, &self.figures, what));
+        answered(reply, why)
     }
 
     /// `None`: there is no such thing.
@@ -534,39 +563,61 @@ impl Session<'_> {
         field: Option<&str>,
     ) -> Result<Vec<Value>> {
         let what = path.join("/");
-        let size = self.figures.page_size.to_string();
-        let query = [query, &[("per_page", &size)]].concat();
-        let mut next = Some(self.url(path, &query)?);
-        let (mut all, mut bytes, mut pages) = (Vec::new(), 0, 0);
-        while let Some(url) = next {
-            pages += 1;
-            ensure!(
-                pages <= self.figures.max_pages,
-                "GitHub's {what} has more than {} pages",
-                self.figures.max_pages
-            );
-            let reply = self.send(Method::GET, &url, None).await?;
-            if reply.status != 200 {
-                return Err(self.refused(&reply, &what));
-            }
+        let (mut all, mut bytes) = (Vec::new(), 0);
+        let mut pages = self.pages(path, query)?;
+        while let Some(reply) = self.next(&mut pages, &what).await? {
             bytes += reply.body.len();
             ensure!(
                 bytes <= self.figures.max_bytes,
                 "GitHub's {what} has more than {} bytes",
                 self.figures.max_bytes
             );
-            next = http::next_page(&reply, &self.api)?;
-            let mut page = read(&reply)?;
-            let entries = match field {
-                None => page.take(),
-                Some(field) => page[field].take(),
-            };
-            let Value::Array(entries) = entries else {
-                bail!("GitHub's {what} is no list")
-            };
-            all.extend(entries);
+            all.extend(entries(&reply, &what, field)?);
         }
         Ok(all)
+    }
+
+    /// The first entry of a list that `is` takes, with no page read after it. One page is
+    /// held at a time, so `max_bytes` is of each, and not of a list that only grows.
+    async fn first(&self, path: &[&str], is: impl Fn(&Value) -> bool) -> Result<Option<Value>> {
+        let what = path.join("/");
+        let mut pages = self.pages(path, &[])?;
+        while let Some(reply) = self.next(&mut pages, &what).await? {
+            if let Some(found) = entries(&reply, &what, None)?.into_iter().find(&is) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first page of a list, and how many were read.
+    fn pages(&self, path: &[&str], query: &[(&str, &str)]) -> Result<(Option<String>, usize)> {
+        let size = self.figures.page_size.to_string();
+        let query = [query, &[("per_page", &size)]].concat();
+        Ok((Some(self.url(path, &query)?), 0))
+    }
+
+    /// Read the next page. `None`: there is none.
+    async fn next(
+        &self,
+        (next, pages): &mut (Option<String>, usize),
+        what: &str,
+    ) -> Result<Option<Reply>> {
+        let Some(url) = next.take() else {
+            return Ok(None);
+        };
+        *pages += 1;
+        ensure!(
+            *pages <= self.figures.max_pages,
+            "GitHub's {what} has more than {} pages",
+            self.figures.max_pages
+        );
+        let reply = self.send(Method::GET, &url, None).await?;
+        if reply.status != 200 {
+            return Err(self.refused(&reply, what));
+        }
+        *next = http::next_page(&reply, &self.api)?;
+        Ok(Some(reply))
     }
 
     /// A write that has to succeed. `Value::Null`: without a body.
@@ -617,10 +668,14 @@ impl Session<'_> {
                     let tag = self.get(&["git", "tags", &sha], &[]).await?;
                     held = tag.context("GitHub does not have the tag under a ref")?;
                 }
-                _ => break,
+                _ => return Err(wrong(format!("GitHub's {name} is at no commit"))),
             }
         }
-        Err(wrong(format!("GitHub's {name} is at no commit")))
+        Err(wrong(format!(
+            "GitHub's {name} is a tag of a tag, with no commit in the first {}: `max_tag_depth` of \
+             [release.public]",
+            self.figures.max_tag_depth
+        )))
     }
 
     /// Put a branch or a tag at `commit`, which the unit's copy of the repository has.
@@ -719,6 +774,7 @@ impl Session<'_> {
         match (tree, at) {
             (Some(tree), Some(Ok(at))) => Ok(Tagged {
                 tree: tree.to_owned(),
+                parents: parents(&held),
                 commit,
                 at,
             }),
@@ -787,10 +843,45 @@ impl Session<'_> {
         if there.await?.is_some() {
             return Ok(Put::Was);
         }
-        let path = ["actions", "workflows", file, "dispatches"];
-        let body = json!({ "ref": branch });
-        self.write(Method::POST, &path, &body).await?;
+        self.dispatch(file, branch).await?;
         Ok(Put::Made)
+    }
+
+    async fn dispatch(&self, file: &str, branch: &str) -> Result<()> {
+        ref_parts(&format!("heads/{branch}"))?;
+        let path = ["actions", "workflows", file, "dispatches"];
+        let (url, body) = (self.url(&path, &[])?, json!({ "ref": branch }));
+        // Without a token nothing is sent.
+        self.with_token(|_| ()).await?;
+        let reply = self.send(Method::POST, &url, Some(&body)).await;
+        let reply = reply.context(Unanswered)?;
+        match reply.status {
+            200..300 => Ok(()),
+            _ => Err(self.refused(&reply, &path.join("/"))),
+        }
+    }
+
+    /// The file of the workflow with this name. GitHub knows a new one only some time after it
+    /// came to `main`.
+    async fn file_of(&self, workflow: &str) -> Result<String> {
+        let path = ["actions", "workflows"];
+        let all = self.all(&path, &[], Some("workflows")).await?;
+        let named = |w: &&Value| w["name"] == workflow && w["state"] != "deleted";
+        let file = |w: &Value| {
+            let path = w["path"].as_str()?.strip_prefix(".github/workflows/")?;
+            Some(path.to_owned())
+        };
+        let files: Option<Vec<_>> = all.iter().filter(named).map(file).collect();
+        let files = files.context("GitHub gave a workflow without its file")?;
+        let repo = &self.repo;
+        match &files[..] {
+            [file] => Ok(file.clone()),
+            [] => bail!("GitHub knows no workflow `{workflow}` of {repo}"),
+            _ => bail!(
+                "GitHub knows several workflows `{workflow}` of {repo}: {}",
+                line(&files.join(", "))
+            ),
+        }
     }
 
     /// The checks at a commit, by name, each with its conclusion once it is over.
@@ -813,10 +904,7 @@ impl Session<'_> {
         let there = match self.get(&["releases", "tags", tag], &[]).await? {
             Some(page) => Some(page),
             // A draft is in the list alone.
-            None => {
-                let mut all = self.all(&["releases"], &[], None).await?.into_iter();
-                all.find(|page| page["tag_name"] == tag)
-            }
+            None => self.first(&["releases"], |p| p["tag_name"] == tag).await?,
         };
         let Some(page) = there else {
             return Ok(false);
@@ -846,6 +934,12 @@ impl Session<'_> {
     /// make one, on whatever its `main` is.
     pub async fn page(&self, tag: &str, commit: &str, title: &str, note: &str) -> Result<Put> {
         let held = self.at(&format!("tags/{tag}")).await?;
+        // The step before made it, and GitHub's API can be behind: a later try sees it.
+        ensure!(
+            held.is_some(),
+            "GitHub does not show the tag {tag} of {} yet, so it gets no release page",
+            self.repo
+        );
         self.holds(&format!("tags/{tag}"), held.as_deref(), Some(commit))?;
         if self.has_page(tag, commit, title).await? {
             return Ok(Put::Was);
@@ -898,6 +992,19 @@ impl Session<'_> {
     }
 }
 
+/// The entries of one page of a list.
+fn entries(reply: &Reply, what: &str, field: Option<&str>) -> Result<Vec<Value>> {
+    let mut page = read(reply)?;
+    let entries = match field {
+        None => page.take(),
+        Some(field) => page[field].take(),
+    };
+    match entries {
+        Value::Array(entries) => Ok(entries),
+        _ => bail!("GitHub's {what} is no list"),
+    }
+}
+
 fn read(reply: &Reply) -> Result<Value> {
     serde_json::from_str(&reply.body).map_err(|_| anyhow!("GitHub's answer is not JSON"))
 }
@@ -926,6 +1033,40 @@ impl Github for Client {
 
     async fn take_main(&self, repo: &str) -> Result<String> {
         self.take(repo).await
+    }
+
+    async fn branch(&self, repo: &str, branch: &str, commit: &str) -> Result<()> {
+        let name = format!("heads/{branch}");
+        let make = self.step(repo, Step::Branch).await?;
+        let held = make.at(&name).await?;
+        make.put(&name, commit, held.as_deref()).await.map(drop)
+    }
+
+    async fn rehearsal(
+        &self,
+        repo: &str,
+        workflow: &str,
+        branch: &str,
+        commit: &str,
+    ) -> Result<Option<WorkflowRun>> {
+        let watch = self.step(repo, Step::Watch).await?;
+        let file = watch.file_of(workflow).await?;
+        let run = watch.run(&file, commit, "workflow_dispatch", branch);
+        Ok(run.await?.map(|run| WorkflowRun {
+            id: run.id,
+            url: line(&run.html_url),
+            over: match run.over() {
+                Ok(false) => None,
+                Ok(true) => Some(Ok(())),
+                Err(why) => Some(Err(why.to_string())),
+            },
+        }))
+    }
+
+    async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> Result<()> {
+        let start = self.step(repo, Step::Start).await?;
+        let file = start.file_of(workflow).await?;
+        start.dispatch(&file, branch).await
     }
 
     fn check(&self) -> Option<Check> {

@@ -24,21 +24,26 @@ pub(crate) fn task(root: &Path) -> Result<()> {
     remove(&parent, root.file_name().unwrap())
 }
 
-/// The primary checkout and runs directory belong to tree. Never chmod
-/// or delete either one, or follow a symlink in place of either.
-pub(super) fn legacy(primary: &Path, ids: &[String]) -> Result<()> {
-    let runs = match open(
-        primary,
-        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+/// Remove the directories of the runs `ids` in the task directory `root`. One that is
+/// missing is no failure. What else is there belongs to runs of a later life of the task.
+pub(super) fn runs(root: &Path, ids: &[String]) -> Result<()> {
+    let parent = open(
+        root.parent().unwrap(),
+        OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
-    )
-    .and_then(|dir| open_subdir(&dir, c"runs"))
-    {
+    )?;
+    let name = root.file_name().unwrap();
+    let c_name = CString::new(name.as_bytes()).map_err(|_| Errno::INVAL)?;
+    let st = match statat(&parent, &c_name, AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => return Ok(()),
         other => other?,
     };
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return remove(&parent, name);
+    }
+    let top = open_owned(&parent, &c_name, &st)?;
     for id in ids {
-        remove(&runs, OsStr::new(id))?;
+        remove(&top, OsStr::new(id))?;
     }
     Ok(())
 }

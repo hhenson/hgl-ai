@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "01JFX456400000000000000010",
+    "kind": "evt.release.stopped",
+    "v": 1,
+    "time": "20261224T103001Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph"
+    }
+  },
+  "body": {
+    "what": "sync",
+    "cause": "other_tree",
+    "of": "89abcdef0123456789abcdef0123456789abcdef",
+    "reason": "GitHub's main of hgraph is at 89abcdef0123456789abcdef0123456789abcdef, and its tree is not that of the forge's 0123456789abcdef0123456789abcdef01234567: a sync went wrong, or somebody pushed there",
+    "command": "hgl-ai release sync hgraph",
+    "at": "20261224T103000Z"
+  }
+}

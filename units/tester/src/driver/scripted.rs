@@ -930,6 +930,26 @@ fn pooled_build(
 }
 
 #[test]
+fn only_a_step_that_the_pool_admitted_is_marked_so() {
+    let host = super::admission::Host::new(8 << 30, 8, true);
+    for pooled in [true, false] {
+        let mut build = pooled_build(&host, &[("a", 1, None)]);
+        if !pooled {
+            build.opts.admission = None;
+        }
+        // The recipe's own word for it counts for nothing.
+        let forged = ("HGL_AI_STEP_POOLED".to_owned(), "1".to_owned());
+        build.recipe.env.extend([forged]);
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            assert_eq!(step.pooled, pooled);
+            pass()
+        });
+        let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        assert_eq!(statuses(&done.summary), [StepStatus::Pass]);
+    }
+}
+
+#[test]
 fn only_dispatchable_waiters_can_hold_up_other_builds() {
     for (group, busy, peer_can_start) in [
         ("default", 0, true), // the backfill takes the waiter's group
@@ -1234,151 +1254,11 @@ fn a_failed_prerequisites_group_does_not_take_idle_cores() {
 }
 
 #[test]
-fn census_loss_serializes_queued_steps_without_stopping_a_peer_build() {
-    use super::admission::Host;
-    let mut host = Host::new(9 << 30, 12, false);
-    std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
-    let peer = pooled_build(
-        &host,
-        &[
-            ("first", 4, None),
-            ("second", 4, Some("sdk")),
-            ("third", 2, Some("core")),
-            ("fourth", 2, Some("tools")),
-        ],
-    );
-    let aborted = pooled_build(&host, &[("lost", 1, None)]);
-    let release = Gate::new();
-    let busy = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        if matches!(spec.name.as_str(), "first" | "second") {
-            assert!(spec.track_profile);
-            release.wait();
-        } else {
-            assert!(!spec.track_profile);
-        }
-        pass()
-    });
-    std::thread::scope(|scope| {
-        let running = scope.spawn(|| {
-            peer.run::<1>(&busy, &Cancel::default(), |s| {
-                if s.steps.len() >= 3 {
-                    assert!(
-                        statuses(s)
-                            .iter()
-                            .filter(|s| **s == StepStatus::Running)
-                            .count()
-                            <= 1
-                    );
-                }
-            })
-        });
-        host.wait_for_queued();
-        let lost = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-            assert!(spec.track_profile);
-            host.fall_back("test");
-            assert_eq!(host.build().width(), 1);
-            assert!(host.build().client(|| {}).take(1, false).is_none());
-            StepRun {
-                unreachable: true,
-                ..Default::default()
-            }
-        });
-        assert!(
-            aborted
-                .run::<1>(&lost, &Cancel::default(), |_| {})
-                .unreachable
-        );
-        assert!(host.fence.get().is_none());
-        release.open();
-        release.open();
-        let result = running.join().unwrap();
-        assert!(!result.unreachable);
-        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 4]);
-    });
-    let retry = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        assert!(!spec.track_profile);
-        pass()
-    });
-    assert_eq!(
-        statuses(&aborted.run::<1>(&retry, &Cancel::default(), |_| {}).summary),
-        [StepStatus::Pass]
-    );
-}
-
-#[test]
-fn a_census_abort_retry_stays_serial_while_another_job_regains_parallel_steps() {
-    let mut host = super::admission::Host::new(9 << 30, 12, false);
-    let pool = std::sync::Arc::get_mut(&mut host).unwrap();
-    pool.profiles = true;
-    pool.probe = Some(Box::new(|| Ok(())));
-    host.fall_back("census abort: test");
-    // The probe passes between the abort and the job's retry.
-    assert!(host.reprobe().unwrap().is_ok());
-    let mut retry = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
-    retry.opts.admission = Some(host.retry_build());
-    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        assert!(!spec.track_profile);
-        pass()
-    });
-    let result = retry.run::<1>(&exec, &Cancel::default(), |s| {
-        assert!(
-            statuses(s)
-                .iter()
-                .filter(|s| **s == StepStatus::Running)
-                .count()
-                <= 1
-        );
-    });
-    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
-
-    let other = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
-    let release = Gate::new();
-    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        assert!(spec.track_profile);
-        release.wait();
-        pass()
-    });
-    let mut overlap = false;
-    let result = other.run::<1>(&exec, &Cancel::default(), |s| {
-        if !overlap && statuses(s) == [StepStatus::Running; 2] {
-            overlap = true;
-            release.open();
-            release.open();
-        }
-    });
-    assert!(overlap);
-    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
-}
-
-#[test]
-fn a_reprobed_pool_runs_new_builds_in_parallel_and_keeps_serial_builds_serial() {
+fn a_limit_on_a_profiled_step_spares_its_sibling_and_a_gate_failure_stops_it() {
     use StepStatus::{Fail, Pass, Stopped};
     let mut host = super::admission::Host::new(9 << 30, 12, false);
-    let pool = std::sync::Arc::get_mut(&mut host).unwrap();
-    pool.profiles = true;
-    pool.probe = Some(Box::new(|| Ok(())));
-    host.fall_back("census abort: test");
-    let serial = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
-    // This build saw the pool serial, so it stays serial after the probe passes.
-    assert_eq!(serial.opts.admission.as_ref().unwrap().width(), 1);
-    assert!(host.reprobe().unwrap().is_ok());
-    assert_eq!(host.mode(), "distinct step trees verified");
-    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        assert!(!spec.track_profile);
-        pass()
-    });
-    let result = serial.run::<1>(&exec, &Cancel::default(), |s| {
-        assert!(
-            statuses(s)
-                .iter()
-                .filter(|s| **s == StepStatus::Running)
-                .count()
-                <= 1
-        );
-    });
-    assert_eq!(statuses(&result.summary), [Pass, Pass]);
-
-    // A new build overlaps profiled steps: a limit kills only its own step.
+    std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
+    // Profiled steps overlap: a limit kills only its own step.
     let mut limited = pooled_build(&host, &[("over", 4, None), ("peer", 4, Some("sdk"))]);
     limited.opts.keep_going = true;
     let (started, release) = (Gate::new(), Gate::new());

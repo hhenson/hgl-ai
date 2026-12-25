@@ -58,11 +58,7 @@ fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) ->
     fs::write(place("key"), live.credential(identity).render()).unwrap();
     // A tester that runs here already reads it.
     if !place("cap").exists() {
-        // As the real cap, it ends all that it started. It leads their session.
-        let (one, all) = (r#"'kill "$child""#, r#"'trap "" TERM; kill 0"#);
-        let double = include_str!("support/cap").replace(one, all);
-        assert!(double.contains(all));
-        fs::write(place("double"), double).unwrap();
+        fs::write(place("double"), include_str!("support/cap")).unwrap();
         // The tester starts cap with SIGTERM ignored. Cap then sets a handler of
         // its own, which a shell cannot.
         let env = match cfg!(target_os = "linux") {
@@ -96,6 +92,9 @@ fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) ->
         .env("HGL_AI_HOST_FILE", place("settings.toml"))
         .env("HGL_AI_CAP", place("cap"))
         .env_remove("HGL_AI_LOG")
+        // A worker's run can have its turn's relay (hgl-ai#4334).
+        .env_remove("HGL_AI_RELAY")
+        .env_remove("HGL_AI_NOTE_TOKEN")
         .envs(NOT_PASSED_ON.map(|name| (name, place("account"))))
         .env("RUSTUP_HOME", place("rustup"))
         .stderr(log)

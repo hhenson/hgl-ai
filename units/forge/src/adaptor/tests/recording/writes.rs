@@ -44,6 +44,8 @@ pub(super) struct Board {
     faults: VecDeque<Fault>,
     /// Reads of what starts so fail.
     down: Option<&'static str>,
+    /// A timeline answer with more rows than this is too large.
+    largest: usize,
     /// The account may not set labels on a new issue.
     unlabelled: bool,
 }
@@ -76,6 +78,7 @@ impl Board {
             writes: vec![],
             faults: VecDeque::new(),
             down: None,
+            largest: usize::MAX,
             unlabelled: false,
         }))
     }
@@ -151,8 +154,16 @@ impl Board {
                 rows(self.comments.get(&number(n)).cloned().unwrap_or_default())
             }
             ["issues", n, "timeline"] => {
-                let all = self.timeline.get(&number(n));
-                timeline_page(all.map_or(&[][..], Vec::as_slice), query)
+                // A row with no time is of now, and so after each `before`.
+                let field = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name));
+                let (since, before) = (field("since="), field("before="));
+                let recent = |row: &&Value| {
+                    let at = row["updated_at"].as_str();
+                    at.zip(since).is_none_or(|(at, since)| at >= since)
+                        && before.is_none_or(|before| at.is_some_and(|at| at <= before))
+                };
+                let all = self.timeline.get(&number(n)).into_iter().flatten();
+                timeline_page(&all.filter(recent).cloned().collect::<Vec<_>>(), query)
             }
             // As Forgejo: no count, and an empty page at the end.
             ["issues", n, "dependencies"] => dependencies(
@@ -304,7 +315,15 @@ pub(super) fn repository(name: &str, board: &Shared) -> ForgejoForge {
             });
         };
         match req.method {
-            Method::Get => Ok(board.read(path)),
+            Method::Get => {
+                let reply = board.read(path);
+                let rows = reply.header("x-total-count").map(|n| n.parse::<usize>());
+                let rows = rows.map_or(0, |n| n.unwrap());
+                if path.contains("/timeline?") && rows > board.largest {
+                    return Err(crate::Error::ResponseTooLarge);
+                }
+                Ok(reply)
+            }
             method => board.write(method, path, req.body.cloned().unwrap_or_default()),
         }
     });
@@ -478,6 +497,14 @@ async fn each_write_is_made_once_for_its_key_and_read_back() {
         is_result(&value);
         assert_eq!((&value["op"], &value["key"]), (&body["op"], &json!("k")));
         assert_eq!(rig.writes(), [write]);
+        // The copy of the issues reads what was written on, whether a webhook comes or not.
+        let on = match body["op"].as_str().unwrap() {
+            "create_issue" => value["number"].as_u64(),
+            "rename_label" => None,
+            _ => Some(12),
+        };
+        let on: Vec<_> = on.into_iter().map(|n| ("demo".to_owned(), n)).collect();
+        assert_eq!(rig.ingress.find.take_heard(), on, "{body}");
         // The same request again, also after a restart.
         rig.restart();
         let again = rig.ask("a", "operator", &body);
@@ -909,6 +936,183 @@ async fn secrets_and_private_paths_are_masked() {
     assert_eq!(sent.matches("[redacted]").count(), 3);
     assert_eq!(rig.done("c", "operator", &body)["outcome"], "posted");
     assert_eq!(rig.writes().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_that_reads_as_the_marker_of_another_is_a_write_of_its_own() {
+    let secret = "ghp_abcdefghijklmnop0123";
+    let named = format!("sha256:{}", crate::fact::digest(&secret));
+    for keys in [[secret, named.as_str()], [named.as_str(), secret]] {
+        let rig = Rig::new();
+        for (n, key) in keys.into_iter().enumerate() {
+            let value = rig.done(&format!("a{n}"), "operator", &comment(key, 12));
+            assert_eq!(value["outcome"], "posted");
+            assert_eq!(rig.writes().len(), n + 1, "{key}");
+        }
+        // Neither has the line that both had before.
+        let line = format!("<!-- hgl-ai-key:{named} -->");
+        let own = |row: &Value| row["body"].as_str().unwrap().contains(&line);
+        assert!(!rig.board(|b| b.comments[&12].iter().any(own)));
+    }
+}
+
+impl Rig {
+    /// Issue 12 has this comment of the adaptor from before #4633.
+    fn old_comment(&self, text: &str, line: &str) {
+        let row = json!({"id":50,"user":{"id":WRITER},"created_at":FIRST,
+            "body":format!("{text}\n\n<!-- hgl-ai-key:{line} -->\n")});
+        self.board(|b| b.comments.entry(12).or_default().push(row));
+    }
+
+    /// The document of a write from before #4633 that went out. `made`: what the forge
+    /// answered, if it did.
+    async fn old_document(&self, body: &Value, made: Option<u64>) {
+        let now = self.clock.now();
+        let key = &body["key"];
+        let bound = crate::fact::digest(&("operator", &body["op"], body));
+        let mut record = json!({"key":hgl_ai_kit::redact::redact(key.as_str().unwrap()),
+            "bound":bound,"sender":"operator","op":body["op"],
+            "at":now,"sent":{"at":now,"after":0,"answered":made.is_some()}});
+        if let Some(made) = made {
+            record["sent"]["made"] = json!(made);
+        }
+        let name = format!("doc.forge.write.{}", crate::fact::digest(key));
+        let hub = self.bus.connect(ROLE);
+        hub.doc_create(&name, record).await.unwrap();
+    }
+}
+
+/// A key that is masked, and the literal one that had the same marker.
+fn clashing() -> [String; 2] {
+    let secret = "ghp_abcdefghijklmnop0123".to_owned();
+    let named = format!("sha256:{}", crate::fact::digest(&secret));
+    [secret, named]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_from_before_the_separate_markers_is_not_made_again() {
+    let [secret, named] = clashing();
+    for (key, line, sure) in [
+        ("sha256:demo", "sha256:demo", true),
+        ("k", "k", true),
+        (secret.as_str(), named.as_str(), false),
+        (named.as_str(), named.as_str(), false),
+    ] {
+        // Somebody has changed the text since, and the marker stands.
+        let rig = Rig::new();
+        rig.old_comment("findings, and more", line);
+        let body = comment(key, 12);
+        rig.old_document(&body, None).await;
+        if sure {
+            assert_eq!(rig.done("a", "operator", &body)["outcome"], "posted");
+        } else {
+            // The other key can have made it without a document here.
+            let why = rig.refused("a", "operator", &body);
+            assert!(why.contains("comment 50 on the forge"), "{why}");
+        }
+        assert_eq!((rig.writes().len(), rig.waited()), (0, 0), "{key}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_with_an_old_marker_is_found_or_refused_and_not_made_again() {
+    let [secret, named] = clashing();
+    let old = |line: &str| {
+        let rig = Rig::new();
+        rig.board(|b| {
+            let row = b.issues.get_mut(&13).unwrap();
+            row["user"] = json!({"id":WRITER});
+            row["body"] = json!(format!("details\n\n<!-- hgl-ai-key:{line} -->\n"));
+        });
+        rig
+    };
+    let rig = old("sha256:demo");
+    let value = rig.done("a", "operator", &new_issue("sha256:demo", &[]));
+    assert_eq!(value["number"], 13);
+    assert_eq!(value["created"], false);
+    assert!(rig.writes().is_empty());
+    for (key, other) in [(&secret, &named), (&named, &secret)] {
+        let (body, theirs) = (new_issue(key, &[]), new_issue(other, &[]));
+        // Whether this key's write went out, and what is known of the other key's: no
+        // document, no answer, or issue 13, which can be of another repository.
+        for own in [false, true] {
+            for known in [None, Some(None), Some(Some(13))] {
+                let rig = old(&named);
+                if own {
+                    rig.old_document(&body, None).await;
+                }
+                if let Some(made) = known {
+                    rig.old_document(&theirs, made).await;
+                }
+                let why = rig.refused("a", "operator", &body);
+                assert!(why.contains("issue 13 on the forge"), "{why}");
+                assert!(rig.writes().is_empty(), "{key} {own} {known:?}");
+            }
+        }
+        // The other one was settled by the row that it found, and made none.
+        let rig = old(&named);
+        rig.old_document(&body, None).await;
+        rig.old_document(&theirs, None).await;
+        let name = format!("doc.forge.write.{}", crate::fact::digest(other));
+        let hub = rig.bus.connect(ROLE);
+        let mut doc = hub.doc_get(&name).await.unwrap().unwrap();
+        doc.value.as_object_mut().unwrap().remove("sent");
+        doc.value["settled"] = json!({"request":"b","value":{"number":13,"created":false}});
+        hub.doc_update(&name, doc.value, doc.revision)
+            .await
+            .unwrap();
+        let why = rig.refused("a", "operator", &body);
+        assert!(why.contains("issue 13 on the forge"), "{why}");
+        assert!(rig.writes().is_empty(), "{key}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_comment_that_the_forge_named_to_another_key_settles_no_write() {
+    let [secret, named] = clashing();
+    for (key, other) in [(&secret, &named), (&named, &secret)] {
+        for old in [false, true] {
+            // It has the same text and the line that both had.
+            let rig = Rig::new();
+            rig.old_comment("findings", &named);
+            rig.old_document(&comment(other, 12), Some(50)).await;
+            let body = comment(key, 12);
+            if old {
+                rig.old_document(&body, None).await;
+            }
+            assert_eq!(rig.done("a", "operator", &body)["outcome"], "posted");
+            assert_eq!(rig.writes().len(), 1, "{key} {old}");
+            // An old one can still arrive until it is settled.
+            assert_eq!(rig.waited() > 0, old, "{key}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_old_writes_with_one_marker_never_settle_from_one_comment() {
+    let keys = clashing();
+    // Neither arrived: each is made, though the texts are the same.
+    let rig = Rig::new();
+    for key in &keys {
+        rig.old_document(&comment(key, 12), None).await;
+    }
+    for (n, key) in keys.iter().enumerate() {
+        let value = rig.done(&format!("a{n}"), "operator", &comment(key, 12));
+        assert_eq!(value["outcome"], "posted");
+        assert_eq!(rig.writes().len(), n + 1, "{key}");
+    }
+    // One did, and nothing shows which.
+    let rig = Rig::new();
+    rig.old_comment("findings", &keys[1]);
+    for key in &keys {
+        rig.old_document(&comment(key, 12), None).await;
+    }
+    for (n, key) in keys.iter().enumerate() {
+        let why = rig.refused(&format!("a{n}"), "operator", &comment(key, 12));
+        assert!(why.contains("comment 50 on the forge"), "{why}");
+        assert!(!why.contains("ghp_"), "{why}");
+    }
+    assert!(rig.writes().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

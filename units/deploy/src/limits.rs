@@ -8,7 +8,7 @@ use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
 use hgl_ai_kit::settings::{ConfigError, load_from};
 use serde::de::IgnoredAny;
 use std::path::Path;
-use std::time::Duration;
+use tokio::sync::watch;
 
 // The longest entry of each kind: an ID has at most 160 characters.
 const REQUEST_BYTES: f64 = 192.0;
@@ -81,12 +81,41 @@ pub struct Limits {
     /// The least time for an agent to see its new program and end: a few of its
     /// looks. A roll waits this long, or `health_seconds` if that is more.
     pub own_end_seconds: u64,
+    /// How old the last look at the set may be when the incoming slot starts. An agent
+    /// that was suspended meanwhile looks again, and no build is marked failed.
+    pub authorisation_seconds: u64,
     /// A host whose report did not change for so long after a round is gone:
     /// health has `missing-round`, it gets no order and its flight can be ended.
     pub missing_round_seconds: u64,
     /// An agent that fetches an artifact saves its report each time that this
     /// has passed.
     pub fetch_save_seconds: u64,
+    /// One call of the helper, such as an install: the most for each single wait of
+    /// an agent but `health_seconds`.
+    pub helper_seconds: u64,
+    /// For an inspection before or after an install or after a roll-back, with its retries, the
+    /// time between two of them, and the most for one.
+    pub inspect_seconds: u64,
+    pub inspect_every_seconds: u64,
+    pub inspect_once_seconds: u64,
+    /// A daemon that started and is not ready for so long has failed. One roll waits
+    /// no longer than `health_seconds` for it.
+    pub ready_seconds: u64,
+    /// One request to another unit, a health question too.
+    pub ask_seconds: u64,
+    /// The health command of a unit that is no service.
+    pub command_health_seconds: u64,
+    /// The reboot helper.
+    pub reboot_seconds: u64,
+    /// One `install rights` of the service before an order, the hub's reload included. No
+    /// wait of an agent, so `helper_seconds` does not bound it.
+    pub rights_seconds: u64,
+    /// Health has `behind` for a host that lacks a wanted version for longer.
+    pub behind_seconds: u64,
+    /// Between two looks for a new program of the service or the agent.
+    pub binary_every_seconds: u64,
+    /// Between two looks whether a command has ended, once its output has.
+    pub exit_poll_milliseconds: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -108,8 +137,21 @@ impl Default for Limits {
             health_seconds: 300,
             health_restored_seconds: 30,
             own_end_seconds: 120,
+            authorisation_seconds: 30,
             missing_round_seconds: 900,
             fetch_save_seconds: 60,
+            helper_seconds: 600,
+            inspect_seconds: 150,
+            inspect_every_seconds: 5,
+            inspect_once_seconds: 15,
+            ready_seconds: 120,
+            ask_seconds: 30,
+            command_health_seconds: 30,
+            reboot_seconds: 30,
+            rights_seconds: 120,
+            behind_seconds: 3600,
+            binary_every_seconds: 30,
+            exit_poll_milliseconds: 20,
         }
     }
 }
@@ -124,6 +166,31 @@ impl std::fmt::Display for Limits {
 impl Limits {
     pub fn bytes(share: f64) -> usize {
         (share * MAX_DOC_BYTES as f64) as usize
+    }
+
+    pub(crate) fn helper_wait(&self) -> Duration {
+        Duration::from_secs(self.helper_seconds)
+    }
+    pub(crate) fn inspect_once(&self) -> Duration {
+        Duration::from_secs(self.inspect_once_seconds)
+    }
+    pub(crate) fn ask_wait(&self) -> Duration {
+        Duration::from_secs(self.ask_seconds)
+    }
+    pub(crate) fn command_health(&self) -> Duration {
+        Duration::from_secs(self.command_health_seconds)
+    }
+    pub(crate) fn reboot_wait(&self) -> Duration {
+        Duration::from_secs(self.reboot_seconds)
+    }
+    pub(crate) fn rights_wait(&self) -> Duration {
+        Duration::from_secs(self.rights_seconds)
+    }
+    pub(crate) fn binary_every(&self) -> Duration {
+        Duration::from_secs(self.binary_every_seconds)
+    }
+    pub(crate) fn exit_poll(&self) -> Duration {
+        Duration::from_millis(self.exit_poll_milliseconds)
     }
 
     fn check(&self) -> Result<()> {
@@ -159,16 +226,40 @@ impl Limits {
             0 < every && every <= restored && restored <= most,
             "expected 0 < health_every_seconds {every} <= health_restored_seconds {restored} <= health_seconds {most}"
         );
-        let own = self.own_end_seconds;
-        let wait = local::HELPER_WAIT.as_secs();
+        let (wait, inspect) = (self.helper_seconds, self.inspect_seconds);
+        let day = MISSING_MOST.as_secs();
+        for (key, n, most) in [
+            ("helper_seconds", wait, day),
+            ("own_end_seconds", self.own_end_seconds, wait),
+            ("authorisation_seconds", self.authorisation_seconds, wait),
+            ("inspect_seconds", inspect, wait),
+            ("inspect_every_seconds", self.inspect_every_seconds, inspect),
+            ("inspect_once_seconds", self.inspect_once_seconds, inspect),
+            ("ask_seconds", self.ask_seconds, wait),
+            ("command_health_seconds", self.command_health_seconds, wait),
+            ("reboot_seconds", self.reboot_seconds, wait),
+            (
+                "rights_seconds",
+                self.rights_seconds,
+                self.missing_round_seconds,
+            ),
+            ("ready_seconds", self.ready_seconds, day),
+            ("behind_seconds", self.behind_seconds, day),
+            ("exit_poll_milliseconds", self.exit_poll_milliseconds, 1000),
+        ] {
+            ensure!(0 < n && n <= most, "expected 0 < {key} {n} <= {most}");
+        }
+        // An agent ends for its new program at the second look that shows it. Else each
+        // roll of deploy itself is taken back.
+        let (looks, end) = (self.binary_every_seconds, self.own_end_seconds.max(most));
         ensure!(
-            0 < own && own <= wait,
-            "expected 0 < own_end_seconds {own} <= {wait}"
+            0 < looks && looks <= end / 2,
+            "expected 0 < binary_every_seconds {looks} <= half of {end}, the time for an agent to end"
         );
         // An agent at work must report well within the limit, or its healthy
         // flight could be ended.
         let (missing, fetch) = (self.missing_round_seconds, self.fetch_save_seconds);
-        let least = local::HELPER_WAIT.as_secs().max(most);
+        let least = wait.max(most);
         let least = least.saturating_add(MISSING_MARGIN.as_secs());
         ensure!(
             0 < fetch
@@ -211,6 +302,32 @@ impl Limits {
         }
         limits.check()?;
         Ok(limits)
+    }
+}
+
+/// The figures in force in one process, for the parts of it that hold no document. Who
+/// reads the host file again sets them.
+#[derive(Clone)]
+pub struct Live(Arc<watch::Sender<Limits>>);
+impl Default for Live {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(Limits::default())))
+    }
+}
+impl Live {
+    pub fn get(&self) -> Limits {
+        *self.0.borrow()
+    }
+    pub(crate) fn set(&self, limits: Limits) {
+        self.0.send_if_modified(|now| {
+            let changed = *now != limits;
+            *now = limits;
+            changed
+        });
+    }
+    /// For a wait that a new figure must reach before it is over.
+    pub(crate) fn changes(&self) -> watch::Receiver<Limits> {
+        self.0.subscribe()
     }
 }
 
@@ -326,12 +443,54 @@ mod tests {
             ),
             ("own_end_seconds = 0", "0 < own_end_seconds 0 <= 600"),
             ("own_end_seconds = 601", "0 < own_end_seconds 601 <= 600"),
+            (
+                "authorisation_seconds = 0",
+                "0 < authorisation_seconds 0 <= 600",
+            ),
+            (
+                "authorisation_seconds = 601",
+                "0 < authorisation_seconds 601 <= 600",
+            ),
             ("fetch_save_seconds = 0", "fetch_save_seconds 0 > 0"),
             ("fetch_save_seconds = 181", "720 + 181 <= "),
+            // The other waits follow it.
+            ("helper_seconds = 0", "0 < helper_seconds 0 <= 86400"),
+            ("helper_seconds = 100", "own_end_seconds 120 <= 100"),
+            (
+                "helper_seconds = 721",
+                "841 + 60 <= missing_round_seconds 900",
+            ),
+            ("inspect_seconds = 601", "inspect_seconds 601 <= 600"),
+            (
+                "inspect_every_seconds = 151",
+                "inspect_every_seconds 151 <= 150",
+            ),
+            (
+                "inspect_once_seconds = 151",
+                "inspect_once_seconds 151 <= 150",
+            ),
+            ("ask_seconds = 0", "0 < ask_seconds 0 <= 600"),
+            (
+                "command_health_seconds = 601",
+                "command_health_seconds 601 <= 600",
+            ),
+            ("reboot_seconds = 601", "reboot_seconds 601 <= 600"),
+            ("rights_seconds = 0", "0 < rights_seconds 0"),
+            ("rights_seconds = 901", "rights_seconds 901 <= 900"),
+            ("ready_seconds = 0", "0 < ready_seconds 0"),
+            ("behind_seconds = 0", "0 < behind_seconds 0"),
+            (
+                "binary_every_seconds = 151",
+                "binary_every_seconds 151 <= half of 300",
+            ),
+            ("exit_poll_milliseconds = 0", "0 < exit_poll_milliseconds 0"),
         ] {
             let error = read(&format!("[deploy.limits]\n{limits}\n")).unwrap_err();
             assert!(error.to_string().contains(why), "{limits}: {error}");
         }
+        // Good before `rights_seconds` came, which no figure of an agent bounds.
+        let short = "helper_seconds = 90\nown_end_seconds = 90\ninspect_seconds = 90\n";
+        read(&format!("[deploy.limits]\n{short}")).unwrap();
         // Each threshold is out of place alone, and in place together.
         read("[deploy.limits]\nrest = 0.4\nretire = 0.5\nwarn = 0.6\npressure = 0.9\n").unwrap();
     }
@@ -345,10 +504,11 @@ mod tests {
         let fetch = Duration::from_secs(limits.fetch_save_seconds);
         let health = Duration::from_secs(limits.health_seconds);
         let own = Duration::from_secs(limits.own_end_seconds);
-        for wait in [round::INSPECT_WAIT, health, own, fetch + ASK_WAIT] {
-            assert!(wait <= local::HELPER_WAIT, "{wait:?}");
+        let inspect = Duration::from_secs(limits.inspect_seconds);
+        for wait in [inspect, health, own, fetch + limits.ask_wait()] {
+            assert!(wait <= limits.helper_wait(), "{wait:?}");
         }
-        assert!(local::HELPER_WAIT + fetch + MISSING_MARGIN <= missing);
+        assert!(limits.helper_wait() + fetch + MISSING_MARGIN <= missing);
     }
 
     #[test]
