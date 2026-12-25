@@ -1645,7 +1645,11 @@ impl<'a> Repo<'a> {
         // It waits for the hook, and stops before it can see it end.
         signal_handle(&server, libc::SIGSTOP);
         self.open("held", push);
-        ended_for(&hook.pidfd, "past_the_hook waiting for hook exit", &self.stall());
+        ended_for(
+            &hook.pidfd,
+            "past_the_hook waiting for hook exit",
+            &self.stall(),
+        );
         server
     }
 
