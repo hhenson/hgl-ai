@@ -16,20 +16,25 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
+    collections::BTreeSet,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             fs::{OpenOptionsExt, PermissionsExt},
-            net::UnixDatagram,
+            net::{UnixDatagram, UnixStream},
             process::CommandExt,
         },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::Arc,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 #[path = "receiver/hub.rs"]
@@ -51,14 +56,17 @@ fn text(out: &Output) -> String {
     )
 }
 
+/// Hang guard for every wait in the receiver integration tests (hgl-ai#5558).
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
+
 fn ok(cmd: &mut Command) -> String {
-    let out = cmd.output().unwrap();
+    let out = run_output(cmd, Stall::default());
     assert!(out.status.success(), "{cmd:?}: {}", text(&out));
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
 fn ok_both(cmd: &mut Command) -> String {
-    let out = cmd.output().unwrap();
+    let out = run_output(cmd, Stall::default());
     assert!(out.status.success(), "{cmd:?}: {}", text(&out));
     text(&out)
 }
@@ -169,19 +177,339 @@ async fn event(hub: &LaidOut, who: &str, kind: &str) {
     h.publish(Draft::new(kind, json!({}))).await.unwrap();
 }
 
-/// Wait until `fd` can be read, or until the process ends: then false.
-fn readable(fd: &impl AsRawFd, process: u32) -> bool {
-    let Some(process) = pidfd(process) else {
-        return false;
+/// Outcome of polling an fd (and optionally a watched process) up to a deadline.
+enum Wait {
+    Ready,
+    Exited,
+    TimedOut,
+}
+
+/// What a timed-out wait reports and stops.
+#[derive(Default)]
+struct Stall<'a> {
+    root: Option<&'a Path>,
+    server: Option<u32>,
+    state: Option<PathBuf>,
+    peers: Vec<(String, u32)>,
+}
+
+impl Stall<'_> {
+    fn with_peer(mut self, label: &str, pid: u32) -> Self {
+        if !self.peers.iter().any(|(_, p)| *p == pid) {
+            self.peers.push((label.to_owned(), pid));
+        }
+        self
+    }
+
+    fn with_peers(mut self, peers: &[(&str, u32)]) -> Self {
+        for &(label, pid) in peers {
+            self = self.with_peer(label, pid);
+        }
+        self
+    }
+
+    fn timeout_report(&self, what: &str) -> String {
+        self.report(&format!(
+            "wait timed out after {}s: {what}",
+            WAIT_LIMIT.as_secs()
+        ))
+    }
+
+    fn report(&self, headline: &str) -> String {
+        let mut out = Vec::new();
+        out.push(headline.to_owned());
+        out.push("processes:".into());
+        let procs = self.describe_processes();
+        if procs.is_empty() {
+            out.push("  (none)".into());
+        } else {
+            out.push(procs);
+        }
+        if let Some(root) = self.root {
+            out.push("web.log (tail):".into());
+            let tail = tail_file(&root.join("web.log"), 50);
+            if tail.is_empty() {
+                out.push("  (empty)".into());
+            } else {
+                out.push(tail);
+            }
+        }
+        out.push("refusals:".into());
+        let refusals = self.read_refusals();
+        if refusals.is_empty() {
+            out.push("  (empty)".into());
+        } else {
+            out.push(refusals);
+        }
+        out.join("\n")
+    }
+
+    fn describe_processes(&self) -> String {
+        let mut seen = BTreeSet::new();
+        let mut lines = Vec::new();
+        for (label, pid) in &self.peers {
+            collect_tree(label, *pid, &mut seen, &mut lines);
+        }
+        if let Some(server) = self.server {
+            collect_tree("forgejo", server, &mut seen, &mut lines);
+        }
+        if let Some(root) = self.root {
+            for pid in matching_under(root) {
+                collect_tree("forge-child", pid, &mut seen, &mut lines);
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn read_refusals(&self) -> String {
+        if let Some(state) = &self.state {
+            return std::fs::read_to_string(state.join("refusals")).unwrap_or_default();
+        }
+        let Some(root) = self.root else {
+            return String::new();
+        };
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path().join("refusals");
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && !text.is_empty()
+            {
+                parts.push(text);
+            }
+        }
+        parts.join("\n")
+    }
+
+    fn stop(&self) {
+        for (_, pid) in &self.peers {
+            kill_group(*pid);
+        }
+        if let Some(server) = self.server {
+            kill_group(server);
+        }
+        if let Some(root) = self.root {
+            stop_under(root);
+        }
+    }
+}
+
+fn proc_children(pid: u32) -> Vec<u32> {
+    let mut kids = Vec::new();
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return kids;
     };
-    let mut fds = [fd.as_raw_fd(), process.as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
+    for task in tasks.flatten() {
+        let Ok(list) = std::fs::read_to_string(task.path().join("children")) else {
+            continue;
+        };
+        for word in list.split_whitespace() {
+            if let Ok(child) = word.parse::<u32>() {
+                kids.push(child);
+            }
+        }
+    }
+    kids
+}
+
+fn proc_line(label: &str, pid: u32) -> String {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return format!("  [{label}] pid={pid} state=gone");
+    };
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+            .unwrap_or("?")
+    };
+    let state = field("State:");
+    let ppid = field("PPid:");
+    let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan"))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| "?".into());
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let text = String::from_utf8_lossy(&raw).replace('\0', " ");
+    let cmd = text.trim();
+    let cmd = if cmd.is_empty() { field("Name:") } else { cmd };
+    format!("  [{label}] pid={pid} ppid={ppid} state={state} wchan={wchan} cmd={cmd}")
+}
+
+fn collect_tree(label: &str, pid: u32, seen: &mut BTreeSet<u32>, lines: &mut Vec<String>) {
+    if !seen.insert(pid) {
+        return;
+    }
+    lines.push(proc_line(label, pid));
+    for child in proc_children(pid) {
+        collect_tree(label, child, seen, lines);
+    }
+}
+
+fn matching_under(root: &Path) -> Vec<u32> {
+    let needle = root.as_os_str().as_encoded_bytes();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let self_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        if cmdline.windows(needle.len()).any(|w| w == needle) {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+fn tail_file(path: &Path, max_lines: usize) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let mut lines: Vec<&str> = text.lines().rev().take(max_lines).collect();
+    lines.reverse();
+    lines.join("\n")
+}
+
+fn kill_group(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    if let Ok(pgid) = libc::pid_t::try_from(pid) {
+        // SAFETY: sending SIGKILL to a test child's process group and pid.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+            let _ = libc::kill(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+fn stop_under(root: &Path) {
+    for pid in matching_under(root) {
+        if let Ok(pid) = libc::pid_t::try_from(pid) {
+            // SAFETY: sending SIGKILL to a test subprocess whose cmdline names this TempDir.
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Wait up to `deadline` for `fd` to become readable, or for `watch` to exit.
+fn poll_until(fd: i32, watch: Option<u32>, deadline: Instant) -> Wait {
+    let mut watched = None;
+    if let Some(pid) = watch {
+        let Some(fd) = pidfd(pid) else {
+            return Wait::Exited;
+        };
+        watched = Some(fd);
+    }
+    let mut fds = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: watched.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let count: libc::nfds_t = if watched.is_some() { 2 } else { 1 };
+    // test-sleeps: exception: hang guard for #5558
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: `fds` holds `count` valid entries for the length of the call.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), count, ms) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("poll failed: {err}");
+        }
+        if n == 0 {
+            return Wait::TimedOut;
+        }
+        if fds[0].revents != 0 {
+            return Wait::Ready;
+        }
+        if count == 2 && fds[1].revents != 0 {
+            return Wait::Exited;
+        }
+    }
+}
+
+/// Run `work` on a helper thread and wait up to `WAIT_LIMIT` (or until `watch` exits).
+fn run_guarded<T: Send + 'static>(
+    watch: Option<u32>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Wait> {
+    let (done_rx, done_tx) = UnixStream::pair().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+        drop(done_tx);
     });
-    // SAFETY: `fds` holds two valid entries for the length of the call.
-    assert!(unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } > 0);
-    fds[0].revents != 0
+    match poll_until(done_rx.as_raw_fd(), watch, Instant::now() + WAIT_LIMIT) {
+        Wait::Ready => Ok(rx.recv().unwrap()),
+        other => Err(other),
+    }
+}
+
+/// Wait until `fd` can be read, or until the process ends: then false.
+fn readable(fd: &impl AsRawFd, process: u32, what: &str, stall: &Stall<'_>) -> bool {
+    match poll_until(fd.as_raw_fd(), Some(process), Instant::now() + WAIT_LIMIT) {
+        Wait::Ready => true,
+        Wait::Exited => false,
+        Wait::TimedOut => {
+            let report = stall.timeout_report(what);
+            stall.stop();
+            panic!("{report}");
+        }
+    }
+}
+
+/// Wait for `child` to finish and return its output within `WAIT_LIMIT`.
+fn wait_child(what: &str, child: Child, stall: Stall<'_>) -> Output {
+    let pid = child.id();
+    let stall = stall.with_peer("push", pid);
+    match run_guarded(None, move || child.wait_with_output()) {
+        Ok(out) => out.unwrap(),
+        Err(_) => {
+            let report = stall.timeout_report(what);
+            stall.stop();
+            panic!("{report}");
+        }
+    }
+}
+
+/// Run `cmd` to completion within `WAIT_LIMIT` and return its output.
+fn run_output(cmd: &mut Command, stall: Stall<'_>) -> Output {
+    let what = format!("Command::output {cmd:?}");
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    wait_child(&what, child, stall)
 }
 
 /// None if the process has already ended and was reaped.
@@ -215,8 +543,10 @@ struct Forge {
 
 impl Drop for Forge {
     fn drop(&mut self) {
+        kill_group(self.server.id());
         let _ = self.server.kill();
         let _ = self.server.wait();
+        stop_under(self.dir.path());
     }
 }
 
@@ -289,19 +619,38 @@ impl Forge {
         let at_ready = format!("/proc/self/fd/{}/ready", open.as_raw_fd());
         let ready = UnixDatagram::bind(&at_ready).unwrap();
         let log = std::fs::File::create(root.join("web.log")).unwrap();
-        let server = Self::command(root, &["web"])
+        let mut server = Self::command(root, &["web"])
             .env("NOTIFY_SOCKET", &at_ready)
             .stdout(log.try_clone().unwrap())
             .stderr(log)
+            .process_group(0)
             .spawn()
             .unwrap();
         let mut buf = [0; 512];
+        let deadline = Instant::now() + WAIT_LIMIT;
+        let stall = Stall {
+            root: Some(root),
+            server: Some(server.id()),
+            state: None,
+            peers: Vec::new(),
+        };
         loop {
-            assert!(
-                readable(&ready, server.id()),
-                "the forge ended: {}",
-                std::fs::read_to_string(root.join("web.log")).unwrap()
-            );
+            match poll_until(ready.as_raw_fd(), Some(server.id()), deadline) {
+                Wait::Ready => {}
+                Wait::Exited => {
+                    let _ = server.wait();
+                    panic!(
+                        "the forge ended: {}",
+                        std::fs::read_to_string(root.join("web.log")).unwrap_or_default()
+                    );
+                }
+                Wait::TimedOut => {
+                    let report = stall.timeout_report("Forge::start waiting for READY=1");
+                    stall.stop();
+                    let _ = server.wait();
+                    panic!("{report}");
+                }
+            }
             let n = ready.recv(&mut buf).unwrap();
             if String::from_utf8_lossy(&buf[..n]).contains("READY=1") {
                 break;
@@ -318,9 +667,20 @@ impl Forge {
             at,
             client: reqwest::Client::builder()
                 .tls_backend_preconfigured(tls())
+                // test-sleeps: exception: hang guard for #5558
+                .timeout(WAIT_LIMIT)
                 .build()
                 .unwrap(),
             tokens,
+        }
+    }
+
+    fn stall(&self) -> Stall<'_> {
+        Stall {
+            root: Some(self.dir.path()),
+            server: Some(self.server.id()),
+            state: None,
+            peers: Vec::new(),
         }
     }
 
@@ -335,9 +695,29 @@ impl Forge {
             .body(body.to_string())
             .send()
             .await
-            .unwrap();
+            .unwrap_or_else(|err| {
+                let stall = self.stall();
+                let what = format!("forge.api {method} {path}: {err}");
+                let report = if err.is_timeout() {
+                    stall.timeout_report(&what)
+                } else {
+                    stall.report(&what)
+                };
+                stall.stop();
+                panic!("{report}");
+            });
         let status = reply.status();
-        let body = reply.text().await.unwrap();
+        let body = reply.text().await.unwrap_or_else(|err| {
+            let stall = self.stall();
+            let what = format!("forge.api body {method} {path}: {err}");
+            let report = if err.is_timeout() {
+                stall.timeout_report(&what)
+            } else {
+                stall.report(&what)
+            };
+            stall.stop();
+            panic!("{report}");
+        });
         assert!(status.is_success(), "{method} {path}: {status} {body}");
         serde_json::from_str(&body).unwrap_or(Value::Null)
     }
@@ -447,10 +827,37 @@ impl<'a> Repo<'a> {
         cmd
     }
 
+    fn stall(&self) -> Stall<'_> {
+        Stall {
+            root: Some(self.forge.dir.path()),
+            server: Some(self.forge.server.id()),
+            state: Some(self.state()),
+            peers: Vec::new(),
+        }
+    }
+
+    fn output(&self, cmd: &mut Command) -> Output {
+        run_output(cmd, self.stall())
+    }
+
+    fn ok(&self, cmd: &mut Command) -> String {
+        let out = self.output(cmd);
+        assert!(out.status.success(), "{cmd:?}: {}", text(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn wait_output(&self, what: &str, child: Child) -> Output {
+        self.wait_output_with(what, child, &[])
+    }
+
+    fn wait_output_with(&self, what: &str, child: Child, peers: &[(&str, u32)]) -> Output {
+        wait_child(what, child, self.stall().with_peers(peers))
+    }
+
     fn local(&self, owner: &str, args: &[&str]) -> Output {
         let mut cmd = Command::new("git");
         cmd.arg("--git-dir").arg(self.bare(owner)).args(args);
-        cmd.output().unwrap()
+        self.output(&mut cmd)
     }
 
     /// A new commit each time, even with the same parents.
@@ -602,7 +1009,7 @@ impl<'a> Repo<'a> {
         if let Some(issues) = issues {
             cmd.args(["-o", "hgl-pr=1", "-o", &format!("hgl-issues={issues}")]);
         }
-        let out = cmd.output().unwrap();
+        let out = self.output(&mut cmd);
         assert!(!out.status.success(), "a question is never stored");
         text(&out)
     }
@@ -701,7 +1108,7 @@ impl<'a> Repo<'a> {
             self.fence(&fence),
             self.landing(landing),
         ] {
-            let out = push.output().unwrap();
+            let out = self.output(&mut push);
             assert!(!out.status.success(), "{push:?}");
             let said = text(&out);
             assert!(said.contains("is not recorded"), "{said}");
@@ -728,6 +1135,10 @@ impl<'a> Repo<'a> {
         self.stands(barrier, push)[0]
     }
 
+    fn reached_with(&self, barrier: &str, push: &mut Child, peers: &[(&str, u32)]) -> u32 {
+        self.stands_with(barrier, push, peers)[0]
+    }
+
     /// Git's process, stopped after its `prepared` hook has ended and before it
     /// writes a ref. SIGCONT lets it go on.
     fn past_the_hook(&self, push: &mut Child) -> u32 {
@@ -736,18 +1147,25 @@ impl<'a> Repo<'a> {
         signal(server, libc::SIGSTOP);
         let hook = pidfd(hook).unwrap();
         self.open("held");
-        ended(&hook);
+        let stall = self.stall().with_peer("push", push.id());
+        ended_for(&hook, "past_the_hook waiting for hook exit", &stall);
         server
     }
 
     /// The process that started the script at the barrier, and the script's own.
     fn stands(&self, barrier: &str, push: &mut Child) -> [u32; 2] {
+        self.stands_with(barrier, push, &[])
+    }
+
+    fn stands_with(&self, barrier: &str, push: &mut Child, peers: &[(&str, u32)]) -> [u32; 2] {
         let mut at = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(self.state().join(format!("{barrier}.at")))
             .unwrap();
-        if !readable(&at, push.id()) {
+        let stall = self.stall().with_peer("push", push.id()).with_peers(peers);
+        let what = format!("Repo::stands({barrier:?})");
+        if !readable(&at, push.id(), &what, &stall) {
             let mut said = String::new();
             let mut err = push.stderr.take().unwrap();
             err.read_to_string(&mut said).unwrap();
@@ -761,16 +1179,38 @@ impl<'a> Repo<'a> {
     }
 
     fn open(&self, barrier: &str) {
-        self.gate(barrier).write_all(b"\n").unwrap();
+        self.gate(barrier, None, &[]).write_all(b"\n").unwrap();
     }
 
     /// Only the script that stands at the barrier waits, for a line in this file.
     /// Those that come later pass.
-    fn gate(&self, barrier: &str) -> std::fs::File {
+    fn gate(&self, barrier: &str, watch: Option<&Child>, peers: &[(&str, u32)]) -> std::fs::File {
         let path = self.state().join(barrier);
-        let gate = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-        self.disarm(barrier);
-        gate
+        let open_path = path.clone();
+        let mut stall = self.stall().with_peers(peers);
+        if let Some(push) = watch {
+            stall = stall.with_peer("push", push.id());
+        }
+        let open = move || std::fs::OpenOptions::new().write(true).open(open_path);
+        match run_guarded(watch.map(Child::id), open) {
+            Ok(gate) => {
+                let gate = gate.unwrap();
+                self.disarm(barrier);
+                gate
+            }
+            Err(why) => {
+                let report = match why {
+                    Wait::TimedOut => stall.timeout_report(&format!("Repo::gate({barrier:?})")),
+                    Wait::Exited => stall.report(&format!("Repo::gate({barrier:?}): push exited")),
+                    Wait::Ready => unreachable!(),
+                };
+                // Unblock the helper thread's O_WRONLY open on the FIFO before stopping.
+                let mut opts = std::fs::OpenOptions::new();
+                let _ = opts.read(true).custom_flags(libc::O_NONBLOCK).open(&path);
+                stall.stop();
+                panic!("{report}");
+            }
+        }
     }
 
     /// Without a script at the barrier.
@@ -990,7 +1430,7 @@ async fn a_source_change_that_wins_refuses_both_refs() {
             }
         };
         r.open("before");
-        let out = push.wait_with_output().unwrap();
+        let out = r.wait_output("push wait_with_output", push);
         assert!(!out.status.success(), "{change}: {}", text(&out));
         r.assert_unmoved(change);
         assert!(r.refusals().contains(why), "{change}: {}", r.refusals());
@@ -1049,7 +1489,7 @@ async fn a_pack_passes_and_a_deletion_of_a_packed_mark_does_not() {
             cmd.env("GITEA_REPO_ID", r.id.to_string());
             cmd.env("GITEA_PUSHER_ID", pusher);
         }
-        cmd.output().unwrap()
+        r.output(&mut cmd)
     };
     let record = || std::fs::read_to_string(r.state().join(format!("{}.refs", r.id))).unwrap();
     let (before, reports) = (record(), r.reports());
@@ -1093,7 +1533,7 @@ async fn a_writer_cannot_block_the_first_mark() {
     std::fs::remove_file(r.state().join(format!("{}.refs", r.id))).unwrap();
     for name in ["refs/lander", "refs/lander/mark/x", "refs/lander/other"] {
         let spec = format!("{}:{name}", r.head);
-        let out = r.push("writer", "owner", &spec).output().unwrap();
+        let out = r.output(r.push("writer", "owner", &spec));
         assert!(!out.status.success(), "{name}");
         assert!(text(&out).contains("only the lander"), "{}", text(&out));
         assert_eq!(r.at(name), "");
@@ -1142,7 +1582,7 @@ async fn a_refused_holder_leaves_no_file() {
     assert!(kept.contains(&r.base), "{kept}");
     std::fs::write(&file, kept.replace(&r.base, &r.head)).unwrap();
     r.open("before");
-    assert!(!push.wait_with_output().unwrap().status.success());
+    assert!(!r.wait_output("push wait_with_output", push).status.success());
     r.assert_unmoved("another record");
     let said = r.refusals();
     assert!(said.contains("not where this receiver left it"), "{said}");
@@ -1202,16 +1642,16 @@ async fn an_accepted_landing_commits_before_a_competing_change() {
             let mut db = Command::new("sqlite3");
             db.args(["-batch", "-init", "/dev/null"]);
             db.arg(forge.path("forge.db"));
-            db.arg("UPDATE review SET dismissed = 1;").output().unwrap()
+            r.output(db.arg("UPDATE review SET dismissed = 1;"))
         };
         assert!(text(&dismiss()).contains("locked"));
         r.assert_unmoved("held, not committed");
         let writer = Repo::spawn(r.push("writer", &r.source, &format!("{next}:{TASK}")));
         r.open("held");
-        let out = push.wait_with_output().unwrap();
+        let out = r.wait_output_with("landing wait_with_output", push, &[("writer", writer.id())]);
         assert!(out.status.success(), "{}", text(&out));
         r.assert_landed(&mark);
-        let out = writer.wait_with_output().unwrap();
+        let out = r.wait_output("writer wait_with_output", writer);
         assert!(out.status.success(), "{}", text(&out));
         assert!(dismiss().status.success());
         if !fork {
@@ -1239,7 +1679,7 @@ async fn a_wrong_or_missing_guard_moves_nothing() {
     let good = r.land().await;
     let main = format!("{}:{MAIN}", r.merge);
     let refuse = |mut cmd: Command, why: &str| {
-        let out = cmd.output().unwrap();
+        let out = r.output(&mut cmd);
         assert!(!out.status.success(), "{why}");
         assert!(text(&out).contains(why), "{why}: {}", text(&out));
         r.assert_unmoved(why);
@@ -1320,7 +1760,7 @@ async fn a_wrong_or_missing_guard_moves_nothing() {
         "names another receiver",
     );
     // Protection still decides who may push main at all.
-    let out = r.push("writer", "owner", &main).output().unwrap();
+    let out = r.output(r.push("writer", "owner", &main));
     assert!(!out.status.success());
     r.assert_unmoved("protected");
     let mark = r.mark_after(&r.mark, Some(good));
@@ -1387,7 +1827,7 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
                 .await;
         }
         r.open("before");
-        assert!(!push.wait_with_output().unwrap().status.success());
+        assert!(!r.wait_output("push wait_with_output", push).status.success());
         r.assert_unmoved(change);
         assert!(
             r.refusals().contains("changed on the forge"),
@@ -1436,7 +1876,7 @@ async fn every_forge_fact_changes_the_digest() {
         let mut stdin = hook.stdin.take().unwrap();
         stdin.write_all(question.as_bytes()).unwrap();
         drop(stdin);
-        let said = text(&hook.wait_with_output().unwrap());
+        let said = text(&r.wait_output("hook wait_with_output", hook));
         let answer = said.lines().find_map(|l| l.strip_prefix("hgl-receiver "));
         let answer: Answer = serde_json::from_str(answer.expect(&said)).unwrap();
         answer.source.unwrap().facts
@@ -1501,7 +1941,7 @@ async fn a_fence_refuses_a_late_push_and_keeps_an_accepted_one() {
     ok(r.push("lander", "owner", &format!("{fence}:{MARK}")));
     r.mark = fence;
     r.open("late");
-    assert!(!push.wait_with_output().unwrap().status.success());
+    assert!(!r.wait_output("push wait_with_output", push).status.success());
     r.assert_unmoved("fenced");
 
     let mark = r.mark_after(&r.mark, Some(r.land().await));
@@ -1517,7 +1957,7 @@ async fn a_fence_refuses_a_late_push_and_keeps_an_accepted_one() {
         assert_eq!(r.at(MAIN), r.merge);
         last = fence;
     }
-    assert!(!r.landing(&mark).output().unwrap().status.success());
+    assert!(!r.output(&mut r.landing(&mark)).status.success());
     assert_eq!(r.at(MARK), last);
 }
 
@@ -1530,13 +1970,18 @@ fn end(pid: u32, signal: i32) {
 }
 
 fn ended(process: &OwnedFd) {
-    let mut entry = libc::pollfd {
-        fd: process.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: the call takes one valid entry.
-    assert_eq!(unsafe { libc::poll(&mut entry, 1, -1) }, 1);
+    ended_for(process, "ended waiting for process exit", &Stall::default());
+}
+
+fn ended_for(process: &OwnedFd, what: &str, stall: &Stall<'_>) {
+    match poll_until(process.as_raw_fd(), None, Instant::now() + WAIT_LIMIT) {
+        Wait::Ready => {}
+        Wait::Exited | Wait::TimedOut => {
+            let report = stall.timeout_report(what);
+            stall.stop();
+            panic!("{report}");
+        }
+    }
 }
 
 /// The holder ends with the push it serves. An unfinished push leaves no lock.
@@ -1551,9 +1996,9 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     let holder = pidfd(lockers(server)[0]).unwrap();
     end(server, libc::SIGTERM);
     r.open("held");
-    assert!(!push.wait_with_output().unwrap().status.success());
+    assert!(!r.wait_output("push wait_with_output", push).status.success());
     r.assert_unmoved("killed");
-    ended(&holder);
+    ended_for(&holder, "holder exit", &r.stall());
     let said = r.reports();
     let line = format!(
         "the push that lands pull request 1 at {} was killed",
@@ -1612,6 +2057,7 @@ fn holds_database(forge: &Forge) -> Child {
         .arg(forge.path("forge.db"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .process_group(0)
         .spawn()
         .unwrap();
     let ask = writer.stdin.as_mut().unwrap();
@@ -1635,13 +2081,15 @@ async fn a_check_that_takes_too_long_moves_nothing() {
     r.arm("before");
     let mut push = Repo::spawn(&mut r.landing(&mark));
     r.reached("before", &mut push);
-    let mut writer = holds_database(&forge);
+    let writer = holds_database(&forge);
     r.open("before");
-    assert!(!push.wait_with_output().unwrap().status.success());
+    let out = r.wait_output_with("push wait_with_output", push, &[("writer", writer.id())]);
+    assert!(!out.status.success());
     r.assert_unmoved("slow");
     assert!(r.refusals().contains("took too long"), "{}", r.refusals());
-    // `wait` closes its input first, and that ends the transaction.
-    assert!(writer.wait().unwrap().success());
+    // `wait_with_output` closes its input first, and that ends the transaction.
+    let out = r.wait_output("holds_database wait", writer);
+    assert!(out.status.success());
     r.settings("");
     ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
@@ -1663,7 +2111,7 @@ async fn a_check_that_waits_for_a_file_lock_moves_nothing() {
         // Changed settings need the first lock.
         r.settings("check_limit = \"1s\"\nschema = [305, 306]\n");
         r.open("before");
-        assert!(!push.wait_with_output().unwrap().status.success());
+        assert!(!r.wait_output("push wait_with_output", push).status.success());
         r.assert_unmoved(&name);
         assert!(r.refusals().contains("took too long"), "{}", r.refusals());
         std::fs::remove_file(r.state().join("refusals")).unwrap();
@@ -1749,15 +2197,15 @@ async fn a_restart_of_the_forge_keeps_both_locks_until_git_commits() {
         db.arg("UPDATE review SET dismissed = 1; SELECT changes();");
         db
     };
-    let out = source().output().unwrap();
+    let out = r.output(&mut source());
     assert!(!out.status.success(), "the source moved");
     assert!(text(&out).contains("task.lock"), "{}", text(&out));
-    let out = dismiss().output().unwrap();
+    let out = r.output(&mut dismiss());
     assert!(!out.status.success(), "the review changed");
     assert!(text(&out).contains("locked"), "{}", text(&out));
     r.assert_unmoved("not committed yet");
     signal(server, libc::SIGCONT);
-    let out = push.wait_with_output().unwrap();
+    let out = r.wait_output("push wait_with_output", push);
     assert!(out.status.success(), "{}", text(&out));
     r.assert_landed(&mark);
     // The forge's own work after the push may still write to the database.
@@ -1781,7 +2229,7 @@ async fn a_landing_that_lost_a_lock_is_reported() {
         end(lockers(server)[n], libc::SIGKILL);
         r.assert_unmoved(name);
         signal(server, libc::SIGCONT);
-        let out = push.wait_with_output().unwrap();
+        let out = r.wait_output("push wait_with_output", push);
         assert!(out.status.success(), "{name}: {}", text(&out));
         r.assert_landed(&mark);
         let said = r.reports();
@@ -1812,7 +2260,7 @@ async fn an_end_that_cannot_be_recorded_is_reported() {
     let server = r.past_the_hook(&mut push);
     write(&r.state().join(format!("{}.refs", r.id)), "{", 0o600);
     signal(server, libc::SIGCONT);
-    let out = push.wait_with_output().unwrap();
+    let out = r.wait_output("push wait_with_output", push);
     assert!(out.status.success(), "{}", text(&out));
     r.assert_landed(&mark);
     let event = reported(&forge.hub, "unrecorded").await;
@@ -1824,7 +2272,7 @@ async fn an_end_that_cannot_be_recorded_is_reported() {
     );
     assert!(r.reports().contains(said), "{}", r.reports());
     // A renewal is the way past it, though it cannot read the record either.
-    let out = r.fence(&r.mark_after(&mark, None)).output().unwrap();
+    let out = r.output(&mut r.fence(&r.mark_after(&mark, None)));
     assert!(!out.status.success());
     assert!(
         text(&out).contains(&format!("`renew {}`", r.id)),
@@ -1856,7 +2304,7 @@ async fn a_report_that_the_hub_did_not_take_is_sent_again() {
     let server = r.past_the_hook(&mut push);
     end(lockers(server)[0], libc::SIGKILL);
     signal(server, libc::SIGCONT);
-    let out = push.wait_with_output().unwrap();
+    let out = r.wait_output("push wait_with_output", push);
     assert!(out.status.success(), "{}", text(&out));
     r.assert_landed(&mark);
     let [file] = <[PathBuf; 1]>::try_from(r.waiting()).unwrap();
@@ -1950,11 +2398,11 @@ async fn a_lock_that_gives_no_answer_is_reported_and_released() {
     let holder = pidfd(holder).unwrap();
     signal(database, libc::SIGSTOP);
     signal(server, libc::SIGCONT);
-    let out = push.wait_with_output().unwrap();
+    let out = r.wait_output("push wait_with_output", push);
     assert!(out.status.success(), "{}", text(&out));
     r.assert_landed(&mark);
     assert!(r.reports().contains("gave no answer"), "{}", r.reports());
-    ended(&holder);
+    ended_for(&holder, "holder exit", &r.stall());
     let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
 }
@@ -1997,10 +2445,10 @@ async fn the_hook_and_the_holder_wait_by_the_same_figure() {
         } else {
             signal(holder, libc::SIGCONT);
         }
-        ended(&gone);
+        ended_for(&gone, "holder exit", &r.stall());
         assert!(!socket.exists() && !socket.with_extension("wait").exists());
         r.open("done");
-        let out = push.wait_with_output().unwrap();
+        let out = r.wait_output("push wait_with_output", push);
         assert!(out.status.success(), "{}", text(&out));
     }
 }
@@ -2018,7 +2466,7 @@ async fn a_holder_killed_before_its_answer_moves_nothing() {
     r.arm("database");
     r.open("before");
     end(r.reached("database", &mut push), libc::SIGKILL);
-    assert!(!push.wait_with_output().unwrap().status.success());
+    assert!(!r.wait_output("push wait_with_output", push).status.success());
     r.open("database");
     r.assert_unmoved("early");
     assert!(
@@ -2045,7 +2493,7 @@ async fn a_source_repository_renamed_under_its_lock_keeps_no_lock() {
     let lock = |dir: &Path| dir.join(format!("{TASK}.lock")).exists();
     assert!(lock(&new));
     r.open("held");
-    let out = push.wait_with_output().unwrap();
+    let out = r.wait_output("push wait_with_output", push);
     assert!(out.status.success(), "{}", text(&out));
     r.assert_landed(&mark);
     assert!(!lock(&new));
@@ -2069,7 +2517,7 @@ async fn a_backup_put_back_in_place_is_refused_until_renewed() {
         ("lander", vec![main.as_str(), &format!("{landed}:{MARK}")]),
         ("lander", vec![probe.as_str()]),
     ] {
-        let out = r.push_many(who, "owner", &refs).output().unwrap();
+        let out = r.output(&mut r.push_many(who, "owner", &refs));
         assert!(!out.status.success());
         assert!(
             text(&out).contains("not where this receiver left it"),
@@ -2083,7 +2531,7 @@ async fn a_backup_put_back_in_place_is_refused_until_renewed() {
     let renewed = r.probe(None).receiver;
     assert_ne!(renewed, r.receiver);
     r.receiver = renewed;
-    let out = r.push("lander", "owner", &fence).output().unwrap();
+    let out = r.output(r.push("lander", "owner", &fence));
     assert!(text(&out).contains("names another receiver"));
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     ok(&mut r.landing(&mark));
@@ -2110,23 +2558,26 @@ async fn a_push_that_a_landing_overtakes_leaves_the_record_right() {
         let mut second = r.push_many("owner", "owner", &[&format!("{own}:{MAIN}")]);
         let mut second = Repo::spawn(second.arg("--no-atomic"));
         r.reached("late", &mut second);
-        let mut late = r.gate("late");
+        let mut late = r.gate("late", Some(&second), &[]);
 
         r.arm(barrier);
         let mut landing = Repo::spawn(&mut r.landing(&mark));
-        r.reached(barrier, &mut landing);
-        let mut landed = r.gate(barrier);
+        r.reached_with(barrier, &mut landing, &[("second", second.id())]);
+        let mut landed = r.gate(barrier, Some(&landing), &[("second", second.id())]);
         late.write_all(b"\n").unwrap();
-        let out = second.wait_with_output().unwrap();
+        drop(late);
+        let what = format!("second wait_with_output ({barrier})");
+        let out = r.wait_output_with(&what, second, &[("landing", landing.id())]);
         assert!(!out.status.success(), "{barrier}: {}", text(&out));
 
         landed.write_all(b"\n").unwrap();
-        let out = landing.wait_with_output().unwrap();
+        drop(landed);
+        let out = r.wait_output(&format!("landing wait_with_output ({barrier})"), landing);
         assert!(out.status.success(), "{barrier}: {}", text(&out));
         r.assert_landed(&mark);
         // Nothing is locked: a question is answered and a fence goes through.
         assert_eq!(r.probe(None).receiver, r.receiver, "{barrier}");
-        ok(&mut r.fence(&r.mark_after(&mark, None)));
+        r.ok(&mut r.fence(&r.mark_after(&mark, None)));
     }
 }
 
@@ -2157,15 +2608,15 @@ async fn a_renewal_waits_for_an_accepted_push() {
         let kept = std::fs::read(r.seed()).unwrap() == old;
         r.assert_unmoved("not committed yet");
         signal(server, libc::SIGCONT);
-        let out = push.wait_with_output().unwrap();
+        let out = r.wait_output_with("push wait_with_output", push, &[("renew", renew.id())]);
         assert!(waits && kept, "renewed under an accepted push: {said}");
         assert!(out.status.success(), "{}", text(&out));
         assert_eq!(r.at(MARK), mark);
         assert_eq!(r.at(MAIN), if lands { &*r.merge } else { &*r.base });
-        assert!(renew.wait().unwrap().success());
+        assert!(r.wait_output("renew wait", renew).status.success());
         assert_ne!(std::fs::read(r.seed()).unwrap(), old);
         // Nothing that names the old identity commits from here on.
-        let late = r.fence(&r.mark_after(&mark, None)).output().unwrap();
+        let late = r.output(&mut r.fence(&r.mark_after(&mark, None)));
         assert!(text(&late).contains("names another receiver"));
         assert_eq!(r.at(MARK), mark);
         r.receiver = r.probe(None).receiver;
@@ -2188,7 +2639,7 @@ async fn a_landing_renewed_before_its_locks_moves_nothing() {
     r.reached("database", &mut push);
     ok(&mut r.receive("renew"));
     r.open("database");
-    assert!(!push.wait_with_output().unwrap().status.success());
+    assert!(!r.wait_output("push wait_with_output", push).status.success());
     r.assert_unmoved("renewed");
     let said = r.refusals();
     assert!(said.contains("names another receiver"), "{said}");
@@ -2208,10 +2659,12 @@ async fn a_fence_that_waits_for_a_renewal_moves_nothing() {
     lock.lock().unwrap();
     let opened = opening(&path);
     r.open("before");
-    assert!(readable(&opened, push.id()), "{}", r.refusals());
+    let stall = r.stall().with_peer("push", push.id());
+    let seen = readable(&opened, push.id(), "inotify open record lock", &stall);
+    assert!(seen, "{}", r.refusals());
     write(&r.seed(), &hgl_ai_kit::hub::new_id(), 0o600);
     drop(lock);
-    assert!(!push.wait_with_output().unwrap().status.success());
+    assert!(!r.wait_output("push wait_with_output", push).status.success());
     r.assert_unmoved("renewed");
     let said = r.refusals();
     assert!(said.contains("names another receiver"), "{said}");
@@ -2252,21 +2705,21 @@ async fn a_backup_from_before_an_unrecorded_landing_is_refused() {
             _ => {}
         }
         end(server, libc::SIGKILL);
-        push.wait_with_output().unwrap();
+        r.wait_output("push wait_with_output", push);
         r.disarm("after");
         if holder_looks == "last" {
             r.restore();
             signal(holder, libc::SIGCONT);
-            ended(&gone);
+            ended_for(&gone, "holder exit", &r.stall());
         } else {
-            ended(&gone);
+            ended_for(&gone, "holder exit", &r.stall());
             // Where the push put them the refs prove the landing.
             assert_eq!(r.probe(None).receiver, r.receiver);
             r.restore();
         }
         if holder_looks == "first" {
             let fence = r.mark_after(&r.mark, None);
-            let out = r.fence(&fence).output().unwrap();
+            let out = r.output(&mut r.fence(&fence));
             assert!(text(&out).contains("not where this receiver left it"));
             r.assert_unmoved("restored");
         } else {
@@ -2289,7 +2742,7 @@ async fn a_configured_branch_stays_guarded_without_the_settings() {
     let push = |name: &str| {
         let next = r.commit("owner", &[&r.base]);
         let spec = format!("{next}:refs/heads/{name}");
-        r.push("lander", "owner", &spec).output().unwrap()
+        r.output(r.push("lander", "owner", &spec))
     };
     r.settings("main = \"release\"\n");
     assert!(push("side").status.success());
@@ -2319,7 +2772,7 @@ async fn unreadable_settings_stop_only_the_guarded_refs() {
     let main = format!("{}:{MAIN}", r.merge);
     for refs in [vec![main.clone()], vec![main, format!("{mark}:{MARK}")]] {
         let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
-        let out = r.push_many("lander", "owner", &refs).output().unwrap();
+        let out = r.output(&mut r.push_many("lander", "owner", &refs));
         assert!(!out.status.success());
         assert!(
             text(&out).contains("no last good settings"),
@@ -2343,12 +2796,9 @@ async fn a_copy_of_the_primary_has_another_identity() {
     r.assert_unmoved("the copy has the same refs");
     assert_ne!(r.probe(None).receiver, r.receiver);
     let fence = r.mark_after(&r.mark, None);
-    let refused = r
-        .push("lander", "owner", &format!("{fence}:{MARK}"))
-        .output()
-        .unwrap();
+    let refused = r.output(r.push("lander", "owner", &format!("{fence}:{MARK}")));
     assert!(text(&refused).contains("names another receiver"));
-    assert!(!r.landing(&mark).output().unwrap().status.success());
+    assert!(!r.output(&mut r.landing(&mark)).status.success());
     r.assert_unmoved("the copy");
     std::fs::remove_dir_all(&bare).unwrap();
     std::fs::rename(&real, &bare).unwrap();

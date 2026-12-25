@@ -132,7 +132,7 @@ async fn risk_that_changes_after_the_question_refuses_the_landing() {
             }
         }
         r.open("before");
-        assert!(!push.wait_with_output().unwrap().status.success());
+        assert!(!r.wait_output("push wait_with_output", push).status.success());
         r.assert_unmoved(change);
         let why = r.refusals();
         assert!(why.contains("changed on the forge"), "{change}: {why}");
@@ -158,15 +158,15 @@ async fn a_label_in_another_repository_waits_for_an_accepted_landing() {
     db.args(["-batch", "-init", "/dev/null"]);
     db.arg(forge.path("forge.db"));
     db.arg("INSERT INTO issue_label (issue_id, label_id) VALUES (1, 1);");
-    assert!(text(&db.output().unwrap()).contains("locked"));
+    assert!(text(&r.output(&mut db)).contains("locked"));
     r.open("held");
-    ok_push(push);
+    ok_push(r, push);
     r.assert_landed(&mark);
     add(&forge, &api, &there, &label).await;
 }
 
-fn ok_push(push: Child) {
-    let out = push.wait_with_output().unwrap();
+fn ok_push(r: &Repo<'_>, push: Child) {
+    let out = r.wait_output("push wait_with_output", push);
     assert!(out.status.success(), "{}", text(&out));
 }
 

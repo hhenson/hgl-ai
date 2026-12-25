@@ -37,7 +37,8 @@ async fn a_hub_change_before_the_receivers_read_refuses_both_refs() {
             _ => write(&forge.path("landing.toml"), "tier = 3\n", 0o600),
         }
         r.open("before");
-        assert!(!push.wait_with_output().unwrap().status.success(), "{what}");
+        let out = r.wait_output("push wait_with_output", push);
+        assert!(!out.status.success(), "{what}");
         r.assert_unmoved(what);
         assert!(r.refusals().contains(why), "{what}: {}", r.refusals());
         // Recovery: fence, then read main. It holds no landing.
@@ -67,16 +68,16 @@ async fn a_freeze_after_the_receivers_read_follows_the_landing() {
     change(&forge.hub, "rules", RULES).await;
     r.assert_unmoved("stored before the commit");
     r.open("held");
-    ok_output(push);
+    ok_output(&r, push);
     r.assert_landed(&mark);
-    let out = next.landing(&late).output().unwrap();
+    let out = next.output(&mut next.landing(&late));
     assert!(!out.status.success());
     assert!(text(&out).contains("the hub changed"), "{}", text(&out));
     next.assert_unmoved("bound before the freeze");
 }
 
-fn ok_output(push: Child) {
-    let out = push.wait_with_output().unwrap();
+fn ok_output(r: &Repo<'_>, push: Child) {
+    let out = r.wait_output("push wait_with_output", push);
     assert!(out.status.success(), "{}", text(&out));
 }
 
@@ -120,11 +121,12 @@ async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
             }
         }
         r.open("before");
-        let done = push.wait_with_output();
-        if let Some(mut db) = other {
-            assert!(db.wait().unwrap().success());
+        let peers: Vec<_> = other.iter().map(|db| ("db", db.id())).collect();
+        let done = r.wait_output_with("push wait_with_output", push, &peers);
+        if let Some(db) = other {
+            assert!(r.wait_output("holds_database wait", db).status.success());
         }
-        assert!(!done.unwrap().status.success(), "{what}");
+        assert!(!done.status.success(), "{what}");
         r.assert_unmoved(what);
         assert!(r.refusals().contains(why), "{what}: {}", r.refusals());
     }
@@ -268,7 +270,7 @@ async fn a_refusal_states_the_attempt_and_the_place_that_the_hub_passed() {
         land,
     };
     let refused = |mut push: Command| {
-        let out = push.output().unwrap();
+        let out = r.output(&mut push);
         assert!(!out.status.success());
         r.assert_unmoved("refused");
         let [said] = <[Refusal; 1]>::try_from(stated(&text(&out))).unwrap();
@@ -304,7 +306,7 @@ async fn a_refusal_states_the_attempt_and_the_place_that_the_hub_passed() {
     r.reached("before", &mut push);
     event(&forge.hub, &builder(), "evt.builder.built").await;
     r.open("before");
-    let out = push.wait_with_output().unwrap();
+    let out = r.wait_output("push wait_with_output", push);
     assert!(!out.status.success());
     r.assert_unmoved("late");
     let [said] = <[Refusal; 1]>::try_from(stated(&r.refusals())).unwrap();
