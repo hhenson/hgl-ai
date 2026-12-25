@@ -542,16 +542,16 @@ mod fixtures {
             fs::write(root.join("app.ini"), ini).unwrap();
             ok(&mut admin(root, &["migrate"]));
             // It says when it is ready, and its end is told on the same socket.
-            // The short names are for the limit of a socket's address. Each process uses its
-            // own `self`: in the tester's sandbox no name through another process is found.
-            let open = fs::File::open(root).unwrap();
+            // The short name is for the limit of a socket's address. The tester's sandbox
+            // takes only a process's own `self/fd`, so the forge inherits this descriptor:
+            // a duplicate stays open across exec.
+            let open = rustix::io::dup(fs::File::open(root).unwrap()).unwrap();
             let name = format!("/proc/self/fd/{}/ready", open.as_raw_fd());
             let ready = UnixDatagram::bind(&name).unwrap();
             let teller = UnixDatagram::unbound().unwrap();
             teller.connect(&name).unwrap();
             let mut web = admin(root, &["web"]);
-            web.current_dir(root)
-                .env("NOTIFY_SOCKET", "/proc/self/cwd/ready")
+            web.env("NOTIFY_SOCKET", &name)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             let mut child = web.spawn().unwrap();

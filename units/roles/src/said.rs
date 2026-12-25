@@ -166,7 +166,6 @@ mod tests {
         let topic = in_topic("answer", "designer");
         let both = [
             ("/role", json!("triage")),
-            ("/role", json!("deputy")),
             ("/seat/name", json!("other")),
             ("/target", json!({"kind":"tree","repo":"demo","issue":12})),
             ("/owed", json!({"turn":"evt-1"})),

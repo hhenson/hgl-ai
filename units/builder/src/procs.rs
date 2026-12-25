@@ -43,6 +43,17 @@ pub fn is_gone(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
 }
 
+/// Whether the kernel says that no process has `pid`, not even a zombie. The other reads
+/// here can fail for one that lives, and on macOS they give `ESRCH` for any failure.
+pub fn is_absent(pid: u32) -> bool {
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 1) else {
+        return false;
+    };
+    // SAFETY: signal 0 is not sent, and kill has no memory-safety preconditions.
+    let sent = unsafe { libc::kill(pid, 0) };
+    sent != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 /// The cgroup of a process, from the root of the unified hierarchy, with a `/` at its end.
 /// Linux only.
 pub fn cgroup(pid: u32) -> io::Result<String> {

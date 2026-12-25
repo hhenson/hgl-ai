@@ -3,6 +3,7 @@
 //! checks the role again and stamps what it sends. Its address and token stay here.
 use crate::{
     Env,
+    deputy::ROLE,
     job::Job,
     limits::{BUNDLE_LEAST, BUNDLE_MOST, Limits, RELAY_ANSWER},
     prepared::{Bridge, exchange},
@@ -20,6 +21,8 @@ use tokio::{
 pub const MAX_REPLY: u64 = MAX_REQUEST_BYTES as u64 * 7 + 128 * 1024;
 /// A search of the forge adaptor's copy of the issues.
 pub const FIND: &str = "req.forge.find";
+/// A search of the owner's threads, or a place in one.
+pub const THREADS: &str = "req.owner.find";
 /// A write on the forge. The bridge takes only a new issue of the task's repository from a
 /// worker. Triage has [`WRITES`], and no other control seat has one.
 pub const WRITE: &str = "req.forge.write";
@@ -81,14 +84,17 @@ fn refusal(
             )
         });
     }
-    if ANY.contains(&kind) || (role == "controller" && CONTROLLER.contains(&kind)) {
+    if ANY.contains(&kind)
+        || (role == "controller" && CONTROLLER.contains(&kind))
+        || (role == ROLE && kind == THREADS)
+    {
         return None;
     }
     if role == "triage" && kind == WRITE {
         return write_refusal(repo, &value["body"]);
     }
     let why = match kind.split('.').next() {
-        Some("evt") if role == "controller" => ": its turn sends no event",
+        Some("evt") if matches!(role, "controller" | ROLE) => ": its turn sends no event",
         Some("evt") => ": an event goes out with `hgl-ai note send`",
         Some("note") => ": a turn sends no note to another seat",
         Some("override") => ": only the operator sends an override",
@@ -319,6 +325,38 @@ mod tests {
                 );
             }
             assert!(refusal(false, role, "demo", "send", &json!({"kind":[LOG]})).is_some());
+        }
+    }
+
+    #[test]
+    fn the_deputy_reads_and_searches_and_asks_for_nothing_else() {
+        for operation in ["read", "list"] {
+            assert_eq!(refusal(true, ROLE, "", operation, &json!({})), None);
+        }
+        for kind in [LOG, "req.tester.log", FIND, THREADS] {
+            assert_eq!(refused(true, ROLE, kind), None);
+        }
+        for kind in CONTROLLER.into_iter().chain([
+            WRITE,
+            "req.builder.run",
+            "req.tester.run",
+            "req.owner.answer",
+            "req.lander.land",
+            "req.deploy.roll",
+            "note.said",
+            "override.forge",
+            "",
+        ]) {
+            assert!(refused(true, ROLE, kind).is_some(), "{kind}");
+        }
+        assert!(
+            refused(true, ROLE, "evt.roles.question")
+                .unwrap()
+                .contains("sends no event")
+        );
+        // The search of the threads is the deputy's alone.
+        for role in ["controller", "architect", "designer", "triage"] {
+            assert!(refused(true, role, THREADS).is_some(), "{role}");
         }
     }
 

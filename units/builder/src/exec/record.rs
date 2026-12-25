@@ -101,7 +101,8 @@ pub struct Held {
 
 /// A record whose owner is gone, held by this process now.
 pub struct Dead {
-    lock: FileLock,
+    /// `None`: only looked at ([`Records::seen`]).
+    lock: Option<FileLock>,
     dir: PathBuf,
     nonce: String,
     /// `None` when it could not be read: its command and roots are unknown.
@@ -169,15 +170,14 @@ impl Records {
         })
     }
 
-    /// The records whose owner is gone, each held now. What a gone owner left before its
-    /// command could start (a lock with no record, a part file) is removed.
-    pub fn dead(&self) -> io::Result<Vec<Dead>> {
+    /// The nonces that the files here name.
+    fn nonces(&self) -> io::Result<std::collections::BTreeSet<String>> {
+        let mut nonces = std::collections::BTreeSet::new();
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(nonces),
             Err(e) => return Err(e),
         };
-        let mut nonces = std::collections::BTreeSet::new();
         for entry in entries {
             let path = entry?.path();
             let ext = path.extension().and_then(|e| e.to_str());
@@ -188,8 +188,60 @@ impl Records {
                 nonces.insert(stem.to_owned());
             }
         }
+        Ok(nonces)
+    }
+
+    /// Every record as it is now, whoever holds it. Nothing is locked or changed: a lock
+    /// taken here could hide the record from a builder that starts.
+    /// One that cannot be looked at is an error: it may name any place.
+    pub(crate) fn seen(&self) -> io::Result<Vec<Dead>> {
+        let mut seen = Vec::new();
+        for nonce in self.nonces()? {
+            let json = file(&self.dir, &nonce, "json");
+            if !json.try_exists()? {
+                continue;
+            }
+            let found = self.look(nonce, None);
+            // It can have been removed before it was read.
+            if found.record.is_some() || json.try_exists()? {
+                seen.push(found);
+            }
+        }
+        Ok(seen)
+    }
+
+    fn look(&self, nonce: String, lock: Option<FileLock>) -> Dead {
+        let json = file(&self.dir, &nonce, "json");
+        let record = read(&json).ok().filter(|r: &Record| r.nonce == nonce);
+        let blank =
+            record.is_none() && std::fs::read(&json).is_ok_and(|data| data.iter().all(|b| *b == 0));
+        let known = record.as_ref().and_then(|r| r.boot.clone());
+        let here = crate::procs::boot_id();
+        let current = known.is_some() && known == here;
+        let noted = file(&self.dir, &nonce, "boot");
+        let boot = known.or_else(|| match lock {
+            Some(_) => first_seen(&noted, here),
+            None => std::fs::read_to_string(&noted)
+                .ok()
+                .map(|seen| seen.trim().to_owned())
+                .filter(|seen| !seen.is_empty()),
+        });
+        Dead {
+            boot,
+            current,
+            lock,
+            dir: self.dir.clone(),
+            nonce,
+            record,
+            blank,
+        }
+    }
+
+    /// The records whose owner is gone, each held now. What a gone owner left before its
+    /// command could start (a lock with no record, a part file) is removed.
+    pub fn dead(&self) -> io::Result<Vec<Dead>> {
         let mut dead = Vec::new();
-        for nonce in nonces {
+        for nonce in self.nonces()? {
             let lock_path = file(&self.dir, &nonce, "lock");
             let lock = match FileLock::try_lock(&lock_path)? {
                 Some(l) if l.is_at(&lock_path) => l,
@@ -198,27 +250,12 @@ impl Records {
             };
             let _ = std::fs::remove_file(file(&self.dir, &nonce, "part"));
             let json = file(&self.dir, &nonce, "json");
-            if !json.exists() {
+            if !json.try_exists()? {
                 // Its command never started, or was proven gone.
                 remove(&self.dir, &nonce, &lock)?;
                 continue;
             }
-            let record = read(&json).ok().filter(|r: &Record| r.nonce == nonce);
-            let blank = record.is_none()
-                && std::fs::read(&json).is_ok_and(|data| data.iter().all(|b| *b == 0));
-            let known = record.as_ref().and_then(|r| r.boot.clone());
-            let here = crate::procs::boot_id();
-            let current = known.is_some() && known == here;
-            let boot = known.or_else(|| first_seen(&file(&self.dir, &nonce, "boot"), here));
-            dead.push(Dead {
-                boot,
-                current,
-                lock,
-                dir: self.dir.clone(),
-                nonce,
-                record,
-                blank,
-            });
+            dead.push(self.look(nonce, Some(lock)));
         }
         Ok(dead)
     }
@@ -375,6 +412,20 @@ impl Held {
         Ok(())
     }
 
+    /// Its cap has ended and does not say that the command has: from now on it is as a
+    /// former holder's, still locked by this process.
+    pub(crate) fn into_dead(self) -> Dead {
+        Dead {
+            lock: Some(self.lock),
+            dir: self.dir,
+            nonce: self.record.nonce.clone(),
+            blank: false,
+            current: self.record.boot.is_some(),
+            boot: self.record.boot.clone(),
+            record: Some(self.record),
+        }
+    }
+
     /// The command has ended and its container is empty.
     pub fn remove(self) -> io::Result<()> {
         self.try_remove()
@@ -436,17 +487,35 @@ impl Dead {
     /// cap gives its result only after a complete look that found none of them. On Linux
     /// its last look can be cut short, so the kernel must show too that the slice, in
     /// which cap ran it, is empty: `cgroups` is where to look. That cap itself is gone, or
-    /// that no process carries the nonce, proves nothing.
+    /// that no process carries the nonce, proves nothing. A gate that closed, or that was
+    /// ended while it waited, never became cap, so nothing ran.
     pub(crate) fn finished(&self, cgroups: Option<&Path>) -> io::Result<bool> {
+        use super::launch::{Gate, cap_result, past_gate};
+        // Looked at first: after that nothing can open the gate.
+        let gone = matches!(
+            &self.record,
+            Some(Record {
+                container: Container::Session { sid: Some(sid), leader: Some(leader) },
+                ..
+            }) if crate::container::leader_gone(*sid, *leader)
+        );
         let report = match std::fs::File::open(file(&self.dir, &self.nonce, "out")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            report => super::launch::cap_result(report?),
+            report => report?,
+        };
+        let report = match past_gate(report)? {
+            (Gate::Closed, _) => return Ok(true),
+            (Gate::Waiting, _) => return Ok(gone),
+            (Gate::Open, report) => cap_result(report),
         };
         let slice = self.record.as_ref().and_then(|r| r.slice.as_deref());
         match (report, cgroups, slice) {
             (None, ..) => Ok(false),
             (Some(_), None, _) => Ok(true),
-            (Some(in_scope), Some(root), Some(slice)) if in_scope => {
+            // cap ignored a name that it does not take, and used another slice.
+            (Some(in_scope), Some(root), Some(slice))
+                if in_scope && crate::container::valid_slice(slice) =>
+            {
                 crate::container::slice_is_empty(root, slice)
             }
             _ => Ok(false),
@@ -475,7 +544,10 @@ impl Dead {
 
     /// Its command has ended and its container is empty, or its roots are replaced.
     pub fn remove(&self) -> io::Result<()> {
-        remove(&self.dir, &self.nonce, &self.lock)
+        match &self.lock {
+            Some(lock) => remove(&self.dir, &self.nonce, lock),
+            None => Err(io::Error::other("another process may hold this record")),
+        }
     }
 }
 
@@ -539,6 +611,18 @@ mod tests {
         }
         assert!(records.dead().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(records.dir()).unwrap().count(), 0);
+    }
+
+    /// hgl-ai#3219: it is there, so it is neither left out nor removed.
+    #[test]
+    fn a_record_that_cannot_be_looked_at_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().to_path_buf());
+        let json = dir.path().join(format!("{A}.json"));
+        std::os::unix::fs::symlink(&json, &json).unwrap();
+        assert!(records.seen().is_err());
+        assert!(records.dead().is_err());
+        assert!(json.symlink_metadata().is_ok());
     }
 
     #[test]

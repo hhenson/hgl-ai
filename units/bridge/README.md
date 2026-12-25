@@ -25,13 +25,23 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
-One bridge serves from a data directory: it holds `bridge.lock` there, and a
-second one ends at once. The boot that it states is the machine's, so a restart
-of the program is not a new boot, and a stopped drain stays stopped, also where the
-clock was set in between: a boot is known by its id, and by its time only where the
-host or the stored answer has no id.
+One bridge serves from a data directory: it holds `bridge.lock` there. One that
+starts while another has the lock is a standby (`src/standby.rs`, hgl-ai#4952): it
+sends its `up`, tells the service manager that it is ready and answers `health`, whose
+`standby` check says so. It takes no seat, note or bind, writes no report and no drain
+record, and gives any other request back, which comes again after `return_after_s`.
+Once the other has ended, however it ended, the standby takes the lock and starts as
+any bridge does, with an `up` of its own again. A signal ends a standby at once with
+exit 0, also while it answers `health` or takes over, and a start that then fails ends
+it with the error. It does not wait for its last pull, as a kill does not: a request
+that the hub gives to that pull comes again only after the hub's acknowledgement wait.
 
-SIGTERM or SIGINT ends it with exit 0. Running turns are cut short, as by a
+The boot that a bridge states is the machine's, so a restart of the program is not a
+new boot, and a stopped drain stays stopped, also where the clock was set in between:
+a boot is known by its id, and by its time only where the host or the stored answer
+has no id.
+
+SIGTERM or SIGINT ends a bridge with exit 0. Running turns are cut short, as by a
 crash, and the next start recovers them. It ends with an error, for its service
 manager to start it again, when the seat loop or the request service stops or
 the hub cannot be reached (exit 10).

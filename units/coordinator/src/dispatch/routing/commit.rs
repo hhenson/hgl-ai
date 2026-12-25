@@ -154,6 +154,7 @@ impl Handling<'_> {
             head: visit.map(|v| v.head),
             supersedes: None,
             again: None,
+            busy: false,
             refused: true,
         };
         // A row that was made anew does not know that it is out.
@@ -165,6 +166,7 @@ impl Handling<'_> {
                 notes: taken(doc, turn),
                 tried: 0,
                 short: None,
+                pause: None,
             }));
         }
         Ok(Next::Handled)
