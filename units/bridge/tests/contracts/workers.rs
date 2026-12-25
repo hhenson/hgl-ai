@@ -15,6 +15,9 @@ mod idle;
 #[cfg(feature = "integration")]
 #[path = "logins.rs"]
 mod logins;
+#[cfg(feature = "integration")]
+#[path = "owner_ways.rs"]
+mod owner_ways;
 #[path = "settling.rs"]
 mod settling;
 #[cfg(feature = "integration")]
@@ -321,6 +324,13 @@ fn worker(role: &str) -> Seat {
         repo: "demo".into(),
         issue: 12,
     }
+}
+
+/// What the notifier wakes the deputy with (note.wake.v1).
+fn wake() -> Value {
+    json!({"event":{"kind":"evt.deploy.rolled_back","id":"evt-1",
+        "title":"The owner unit was rolled back","link":"https://console.example/deploy"},
+        "stage":"beside"})
 }
 
 fn worker_rules() -> Value {
