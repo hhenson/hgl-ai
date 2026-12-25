@@ -759,6 +759,12 @@ fn a_figure_that_makes_no_sense_is_refused() {
     };
     let good = url("https://console.example/").valid().unwrap();
     assert_eq!(good.console_url.as_deref(), Some("https://console.example"));
+    // No arbitrary 20_000 cap on quoted.
+    let big = DecidedFigures {
+        quoted: 50_000,
+        ..Default::default()
+    };
+    assert!(big.valid().is_ok());
     for bad in [
         url("console"),
         url("https://user:word@console.example"),
@@ -771,12 +777,59 @@ fn a_figure_that_makes_no_sense_is_refused() {
             quoted: 0,
             ..Default::default()
         },
+        DecidedFigures {
+            short: 0,
+            ..Default::default()
+        },
     ] {
         assert!(bad.valid().is_err());
     }
     // Without the address a comment has no link, and the health check says so.
     let check = decisions::Decisions::new(DecidedFigures::default(), None).check();
     assert_eq!(check.level, Level::Warn);
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_setting_bounds_titles_options_and_names() {
+    let mut rig = Rig::new();
+    rig.stop();
+    rig.ingress = start(&rig.bus, &rig.state);
+    let figures = DecidedFigures {
+        short: 12,
+        console_url: Some("https://console.example".into()),
+        ..Default::default()
+    };
+    Arc::get_mut(&mut rig.ingress).unwrap().decisions = decisions::Decisions::new(figures, None);
+    rig.go();
+    let thread = json!({
+        "id": "q-0123abcd",
+        "title": "A thread title longer than twelve chars",
+        "question": "Which option?",
+        "seat": "impl-very-long-seat-name",
+        "options": [{"label": "a", "line": "An option line longer than twelve chars"}]
+    });
+    rig.put("owner", "doc.owner.thread.q-0123abcd", thread)
+        .await;
+    let body = json!({
+        "id": "q-0123abcd",
+        "type": "answer",
+        "choice": "option",
+        "option": "a",
+        "handle": "owner-with-a-very-long-handle"
+    });
+    let m = rig.message(draft(decisions::ANSWER, "e-1", body, on(12)));
+    assert_eq!(rig.give(&m).await, Handled::Done);
+    let shown = rig.at(12).remove(0);
+    has(
+        &shown,
+        &[
+            "**Answer of the owner (owner-with-a)**",
+            "> ```text\n> A thread tit\n> ```",
+            "The question, as impl-very-lo asked it:",
+            "> ```text\n> An option li\n> ```",
+        ],
+    );
+    assert!(!shown.contains("longer than twelve"), "{shown}");
 }
 
 async fn ask(bus: &MemoryHub, way: &str) -> Value {

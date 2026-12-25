@@ -19,10 +19,6 @@ use std::{
     sync::Arc,
 };
 
-/// The forge's clock can be behind by this.
-const SKEW: Duration = Duration::hours(1);
-/// A list that changes while it is read is begun again so often.
-const TRIES: usize = 3;
 const COMMENTS: &str = "comments of the copy";
 
 /// An item to read again.
@@ -233,7 +229,8 @@ impl Texts {
         repo: &ForgejoForge,
         path: &str,
     ) -> Result<BTreeMap<u64, Value>> {
-        'tries: for _ in 0..TRIES {
+        let tries = self.figures.now().0.comment_tries;
+        'tries: for _ in 0..tries {
             let (mut found, mut total) = (BTreeMap::new(), None);
             for page in 1.. {
                 let (rows, count) = self.page(clock, repo, COMMENTS, path, page).await?;
@@ -427,7 +424,8 @@ impl Texts {
         files: &Files,
         since: Time,
     ) -> Result<()> {
-        let since = (since - SKEW).format("%Y-%m-%dT%H:%M:%SZ");
+        let skew = Duration::seconds(self.figures.now().0.skew_s.into());
+        let since = (since - skew).format("%Y-%m-%dT%H:%M:%SZ");
         let path = format!(
             "{}/issues/comments?since={since}",
             repo.repo_api(&repo.repo)?

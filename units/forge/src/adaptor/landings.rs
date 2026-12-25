@@ -27,8 +27,6 @@ pub(super) const SUBJECT: &str = "evt.lander.landed";
 const PREFIX: &str = "doc.forge.landed.";
 /// How far the landings in EVT are saved: a start reads on from there.
 const THROUGH: &str = "doc.forge.landings";
-/// The health check names so many issues that were left open.
-const NAMED: usize = 5;
 
 /// `[forge.landed]` of the host file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -36,17 +34,22 @@ const NAMED: usize = 5;
 pub struct Figures {
     /// What could not be closed is tried again after this.
     pub retry_s: u32,
+    /// The health check names so many issues that were left open.
+    pub shown: usize,
 }
 
 impl Default for Figures {
     fn default() -> Self {
-        Self { retry_s: 30 }
+        Self {
+            retry_s: 30,
+            shown: 5,
+        }
     }
 }
 
 impl Figures {
     pub(super) fn valid(self) -> crate::Result<Self> {
-        if self.retry_s == 0 {
+        if self.retry_s == 0 || self.shown == 0 {
             return Err(crate::invalid("a figure of [forge.landed] is 0"));
         }
         Ok(self)
@@ -227,12 +230,12 @@ impl Landings {
     }
 
     /// The issues that a landing left open, for the health check.
-    fn left(&self) -> Option<String> {
+    fn left(&self, shown: usize) -> Option<String> {
         let last = self.last.lock().unwrap();
         let mut open = last.iter().filter(|(_, last)| last.open);
         let named: Vec<_> = open
             .by_ref()
-            .take(NAMED)
+            .take(shown)
             .map(|((repo, issue), last)| format!("{repo}#{issue} by #{}", last.pr))
             .collect();
         if named.is_empty() {
@@ -258,12 +261,12 @@ impl Landings {
     }
 
     pub fn check(&self) -> Check {
-        let (Figures { retry_s }, wrong) = self.figures.now();
-        let figures = format!("retry_s {retry_s}");
+        let (Figures { retry_s, shown }, wrong) = self.figures.now();
+        let figures = format!("retry_s {retry_s}, shown {shown}");
         let gone = self.missed.gone();
         // To leave an issue open can be what its pull request asked for, so that alone
         // is no warning.
-        let told: String = [self.left(), gone.clone()]
+        let told: String = [self.left(shown), gone.clone()]
             .into_iter()
             .flatten()
             .map(|told| format!("; {told}"))

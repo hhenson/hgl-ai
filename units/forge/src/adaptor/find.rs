@@ -41,18 +41,11 @@ pub(super) const REQUEST: &str = "req.forge.find";
 /// The one who may read every repository. A bridge asks for a role, and no rule says yet
 /// which role may read a private one.
 const OPERATOR: &str = "operator";
-/// Bytes of an answer, encoded: well under what the hub takes.
-const MAX_ANSWER: usize = 256 << 10;
 /// The copy is complete to no time while it is filled the first time.
 const NEVER: &str = "19700101T000000Z";
 
 /// The repository's bare name and the number.
 type Target = (String, u64);
-
-/// The longest hit in characters: a text can repeat the words without an end.
-const MAX_HIT: usize = 1000;
-/// What the forge said of a repository holds for so many of `visibility_s`.
-const LOOKS: i64 = 3;
 
 /// Whether a repository is public, as far as is known.
 #[derive(Default)]
@@ -70,7 +63,9 @@ struct Seen {
 
 impl Seen {
     fn public(&self, now: Time, figures: &Figures) -> bool {
-        let holds = chrono::Duration::seconds(LOOKS * i64::from(figures.visibility_s));
+        let looks = i64::from(figures.visibility_looks);
+        let secs = looks.saturating_mul(i64::from(figures.visibility_s));
+        let holds = chrono::Duration::try_seconds(secs).unwrap_or(chrono::Duration::MAX);
         self.private == Some(false) && self.at.is_some_and(|at| now - at < holds)
     }
 }
@@ -226,7 +221,7 @@ fn hits(item: &Item, words: &[String], figures: &Figures) -> Vec<Value> {
     all.sort_by_key(|(n, _)| *n);
     let shown = all.into_iter().map(|(_, (comment, found))| {
         let (mut hit, mut after) = (found.hit, found.after);
-        if let Some((end, _)) = hit.char_indices().nth(MAX_HIT) {
+        if let Some((end, _)) = hit.char_indices().nth(figures.hit_chars as usize) {
             hit.truncate(end);
             after = "\u{2026}".into();
         }
@@ -297,7 +292,9 @@ impl Search {
                     Some(item) => {
                         let mut hits = hits(&item, words, &figures);
                         // Whatever the settings allow, one row fits in an answer.
-                        while json!(hits).to_string().len() > MAX_ANSWER / 2 {
+                        while !hits.is_empty()
+                            && json!(hits).to_string().len() > figures.answer_bytes / 2
+                        {
                             hits.pop();
                         }
                         if !hits.is_empty() {
@@ -309,7 +306,7 @@ impl Search {
             }
             size += row.to_string().len() + 1;
             // One row is always given, so that a search goes on.
-            if size > MAX_ANSWER && !issues.is_empty() {
+            if size > figures.answer_bytes && !issues.is_empty() {
                 break;
             }
             issues.push(row);
@@ -578,11 +575,12 @@ impl Texts {
                 "{repo}#{number} is not in the copy of the issues{filling}"
             ));
         }
+        let answer_bytes = self.figures.now().0.answer_bytes;
         let files = self.files.get(&repo).cloned();
         let name = repo.clone();
         let read = tokio::task::spawn_blocking(move || {
             let item = files?.item(number)?;
-            Some(whole::part(&name, &item, &fields, after.as_deref()))
+            Some(whole::part(&name, &item, &fields, after.as_deref(), answer_bytes))
         });
         let Some(part) = read.await.map_err(|_| "the issue could not be read")? else {
             self.hear(&repo, number, clock.now());

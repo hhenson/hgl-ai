@@ -776,3 +776,93 @@ async fn the_command_searches_by_the_relay_of_a_turn() {
     assert_eq!(sent[0]["request"]["send"]["kind"], find::REQUEST);
     running.stop().await.unwrap();
 }
+
+#[test]
+fn find_figures_reject_zero_and_oversized_answers() {
+    assert!(FindFigures::default().valid().is_ok());
+    for bad in [
+        FindFigures {
+            visibility_looks: 0,
+            ..Default::default()
+        },
+        FindFigures {
+            skew_s: 0,
+            ..Default::default()
+        },
+        FindFigures {
+            comment_tries: 0,
+            ..Default::default()
+        },
+        FindFigures {
+            hit_chars: 0,
+            ..Default::default()
+        },
+        FindFigures {
+            answer_bytes: 0,
+            ..Default::default()
+        },
+        FindFigures {
+            answer_bytes: hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES,
+            ..Default::default()
+        },
+    ] {
+        assert!(bad.valid().is_err(), "{bad:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn find_settings_control_hit_cap_answer_bytes_visibility_skew_and_comment_tries() {
+    // hit_chars and answer_bytes in search answers.
+    let mut rig = Rig::new();
+    let body = "passkey ".repeat(50);
+    rig.forge().item(50, "First", &body, "2026-12-17T00:00:00Z");
+    rig.forge()
+        .item(51, "Second", "passkey here", "2026-12-16T00:00:00Z");
+    let figures = FindFigures {
+        hit_chars: 40,
+        answer_bytes: 300,
+        visibility_looks: 2,
+        visibility_s: 60,
+        skew_s: 120,
+        comment_tries: 1,
+        ..FindFigures::default()
+    };
+    let repo = provider(rig.script.clone());
+    let dir = Some(rig.dir.path().to_owned());
+    rig.texts = find::Texts::new(vec![repo], dir, figures, None);
+    let start = rig.clock.now();
+    rig.once().await;
+
+    let found = rig.found(json!({"words":"passkey"})).await;
+    let issues = found["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{found}");
+    assert!(found.get("next").is_some(), "{found}");
+    let hit = &issues[0]["hits"][0];
+    assert_eq!(hit["hit"].as_str().unwrap().chars().count(), 40);
+    assert_eq!(hit["after"], "\u{2026}");
+
+    // visibility_looks = 2 with visibility_s = 60 expires at 120 seconds.
+    *rig.clock.0.lock().unwrap() = start + chrono::Duration::seconds(119);
+    let reply = rig.ask("bridge.host-a", json!({"words":"passkey"})).await;
+    assert_eq!(reply.state, State::Done);
+    *rig.clock.0.lock().unwrap() = start + chrono::Duration::seconds(120);
+    let reply = rig.ask("bridge.host-a", json!({"words":"passkey"})).await;
+    assert_eq!(reply.state, State::Refused);
+
+    // skew_s = 120 controls `?since=` for edited comments, and comment_tries = 1 stops on a
+    // shrinking comment list without retrying.
+    for id in 1000..1060 {
+        rig.forge()
+            .comment(40, id, "the same", "2026-12-18T00:05:00Z");
+    }
+    rig.forge().withdrawn = Some(1003);
+    rig.clock.pass(7);
+    rig.once().await;
+    let calls = rig.script.calls();
+    let edited = calls
+        .iter()
+        .find(|url| url.contains("issues/comments?since="))
+        .expect("edited comments request");
+    assert!(edited.contains("since=2026-12-17T23:58:00Z"), "{edited}");
+    assert!(rig.texts.check().detail.contains("not read"));
+}

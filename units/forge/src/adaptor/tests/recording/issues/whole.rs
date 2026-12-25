@@ -266,6 +266,25 @@ async fn an_issue_with_more_text_than_one_answer_holds_comes_in_parts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn whole_issue_parts_follow_configured_answer_bytes() {
+    let mut rig = Rig::new();
+    let body = "abcdefghij".repeat(20);
+    rig.forge().item(50, "Short", &body, "2026-12-17T00:00:00Z");
+    let figures = FindFigures {
+        answer_bytes: 160,
+        ..FindFigures::default()
+    };
+    let repo = provider(rig.script.clone());
+    let dir = Some(rig.dir.path().to_owned());
+    rig.texts = find::Texts::new(vec![repo], dir, figures, None);
+    rig.once().await;
+    let (texts, parts) = rig.whole(50).await;
+    assert!(parts > 1, "{parts}");
+    assert_eq!(texts.len(), 1);
+    assert_eq!(texts[0]["text"], body);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_part_after_a_text_that_changed_is_refused() {
     let rig = Rig::new();
     let long = "a".repeat(300_000);

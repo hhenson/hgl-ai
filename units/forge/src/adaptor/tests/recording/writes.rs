@@ -1246,14 +1246,57 @@ async fn a_followed_repository_with_a_row_takes_only_a_new_issue_too() {
 #[test]
 fn figures_that_could_make_a_write_twice_are_refused() {
     assert!(WriteFigures::default().valid().is_ok());
-    for (retry_s, settle_s, limit_s) in [(0, 120, 300), (5, 30, 300), (5, 120, 0)] {
+    assert!(HttpFigures::default().valid().is_ok());
+    assert!(HttpFigures { timeout_s: 0 }.valid().is_err());
+    for (retry_s, settle_s, limit_s, skew_s) in [
+        (0, 120, 300, 600),
+        (5, 30, 300, 600),
+        (5, 120, 0, 600),
+        (5, 120, 300, 0),
+    ] {
         let figures = WriteFigures {
             retry_s,
             settle_s,
             limit_s,
+            skew_s,
         };
         assert!(figures.valid().is_err());
     }
+    // settle_s is validated against the configured HTTP transport timeout, not a fixed 60 s floor.
+    let small = WriteFigures {
+        settle_s: 15,
+        ..Default::default()
+    };
+    assert!(small.valid_for(10).is_ok());
+    assert!(small.valid_for(15).is_err());
+    let large = WriteFigures {
+        settle_s: 90,
+        ..Default::default()
+    };
+    assert!(large.valid_for(90).is_err());
+    assert!(large.valid_for(89).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_skew_setting_controls_since_lookback() {
+    let mut rig = Rig::new();
+    let figures = WriteFigures {
+        skew_s: 90,
+        ..Default::default()
+    };
+    Arc::get_mut(&mut rig.ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    let now = rig.clock.now();
+    let expected = (now - chrono::Duration::seconds(90))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    rig.done("a", "operator", &comment("k1", 12));
+    rig.done("b", "operator", &label("add_label", "k2", "triage"));
+    let reads = rig.board(|b| b.reads.clone());
+    let comment_read = format!("issues/12/comments?since={expected}");
+    let timeline_read = format!("issues/12/timeline?page=0&since={expected}");
+    assert!(reads.iter().any(|r| r.contains(&comment_read)), "{reads:?}");
+    assert!(reads.iter().any(|r| r.contains(&timeline_read)), "{reads:?}");
 }
 
 /// The service as the program runs it, with the worker that answers.

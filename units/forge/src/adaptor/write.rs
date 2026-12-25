@@ -37,6 +37,8 @@ pub struct Figures {
     pub settle_s: u32,
     /// A request that names no `until` is given up after this.
     pub limit_s: u32,
+    /// Clock-skew lookback subtracted from `?since=` timestamps when reading back a write.
+    pub skew_s: u32,
 }
 
 impl Default for Figures {
@@ -45,18 +47,25 @@ impl Default for Figures {
             retry_s: 5,
             settle_s: 120,
             limit_s: 300,
+            skew_s: 600,
         }
     }
 }
 
 impl Figures {
+    #[cfg(test)]
     pub(super) fn valid(self) -> crate::Result<Self> {
-        if self.retry_s == 0 || self.limit_s == 0 {
+        self.valid_for(crate::http::TIMEOUT_S)
+    }
+
+    pub(super) fn valid_for(self, transport_timeout_s: u32) -> crate::Result<Self> {
+        if self.retry_s == 0 || self.limit_s == 0 || self.skew_s == 0 {
             return Err(crate::invalid("a figure of [forge.write] is 0"));
         }
-        // The transport itself waits 30 seconds for an answer.
-        if self.settle_s < 60 {
-            return Err(crate::invalid("settle_s of [forge.write] is less than 60"));
+        if self.settle_s <= transport_timeout_s {
+            return Err(crate::invalid(format!(
+                "settle_s of [forge.write] is not above the HTTP timeout ({transport_timeout_s} s)"
+            )));
         }
         Ok(self)
     }
@@ -126,9 +135,9 @@ pub(super) struct Writes {
 }
 
 impl Writes {
-    pub fn new(figures: Figures, file: Option<PathBuf>) -> Self {
+    pub fn new(figures: Figures, timeout_s: u32, file: Option<PathBuf>) -> Self {
         Self {
-            figures: Source::new(figures, file, |cfg| cfg.write.valid()),
+            figures: Source::new(figures, file, move |cfg| cfg.write.valid_for(timeout_s)),
             lanes: Mutex::default(),
             troubles: Mutex::default(),
         }
@@ -169,8 +178,8 @@ impl Writes {
     pub fn check(&self) -> Check {
         let (now, wrong) = self.figures.now();
         let figures = format!(
-            "retry_s {}, settle_s {}, limit_s {}",
-            now.retry_s, now.settle_s, now.limit_s
+            "retry_s {}, settle_s {}, limit_s {}, skew_s {}",
+            now.retry_s, now.settle_s, now.limit_s, now.skew_s
         );
         let troubles = self.troubles.lock().unwrap();
         match (troubles.values().next(), wrong) {
@@ -381,11 +390,13 @@ async fn attempt(
     served(ingress, asked).map_err(Stop::Refused)?;
     let repo = ingress.repos.values().find(|r| r.repo == asked.repo);
     let repo = repo.ok_or_else(|| refused("not a repository of this adaptor"))?;
+    let skew_s = ingress.writes.figures.now().0.skew_s;
     let mut target = Target {
         repo,
         asked,
         writer: 0,
         begun: hub.clock().now(),
+        skew: chrono::Duration::seconds(skew_s.into()),
         hub,
     };
     if let Some(settled) = &saved.record.settled {

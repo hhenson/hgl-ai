@@ -10,8 +10,8 @@ const MERGE: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const COMMENT: &str = "POST issues/40/comments";
 const PULL: &str = "PATCH pulls/40";
 const ISSUE: &str = "PATCH issues/12";
-const QUIET: &str = "retry_s 30";
-const LEFT: &str = "retry_s 30; issues left open: demo#12 by #40";
+const QUIET: &str = "retry_s 30, shown 5";
+const LEFT: &str = "retry_s 30, shown 5; issues left open: demo#12 by #40";
 
 struct Rig {
     bus: MemoryHub,
@@ -289,7 +289,7 @@ async fn the_check_names_five_issues_left_open_and_only_in_repositories_of_ours(
         left("demo", issue).await;
     }
     rig.restart().await;
-    let five = "retry_s 30; issues left open: demo#21 by #51, demo#22 by #52, \
+    let five = "retry_s 30, shown 5; issues left open: demo#21 by #51, demo#22 by #52, \
                 demo#23 by #53, demo#24 by #54, demo#25 by #55";
     assert_eq!(rig.trouble(), five);
     for issue in [26, 27] {
@@ -297,6 +297,39 @@ async fn the_check_names_five_issues_left_open_and_only_in_repositories_of_ours(
     }
     rig.restart().await;
     assert_eq!(rig.trouble(), format!("{five} and 2 more"));
+
+    // `[forge.landed] shown` sets how many open issues the health check names.
+    for bad in [
+        LandedFigures {
+            retry_s: 0,
+            ..Default::default()
+        },
+        LandedFigures {
+            shown: 0,
+            ..Default::default()
+        },
+    ] {
+        assert!(bad.valid().is_err());
+    }
+    let custom = LandedFigures {
+        retry_s: 30,
+        shown: 2,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let host = "[forge]\nurl='http://127.0.0.1:1/x'\nevents=[]\nsecret_file='s'\ntoken_file='t'\n\
+                api_base='https://forge.example'\nowner='o'\nrepositories=[]\nmain_branch='main'\n\
+                review_bot=''\n[forge.hub]\nurl='nats://h'\ncredential='c'\n\
+                [forge.landed]\nshown = 2\n";
+    std::fs::write(&file, host).unwrap();
+    rig.stop();
+    let landings = landings::Landings::new(custom.valid().unwrap(), Some(file));
+    Arc::get_mut(&mut rig.ingress).unwrap().landings = landings;
+    landings::load(&rig.ingress).await.unwrap();
+    assert_eq!(
+        rig.trouble(),
+        "retry_s 30, shown 2; issues left open: demo#21 by #51, demo#22 by #52 and 5 more"
+    );
 }
 
 #[tokio::test(start_paused = true)]

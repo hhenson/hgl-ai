@@ -63,6 +63,8 @@ pub(super) struct Target<'a> {
     pub writer: u64,
     /// When this attempt began: before it sends anything.
     pub begun: Time,
+    /// Clock-skew lookback subtracted from `?since=` timestamps.
+    pub skew: chrono::Duration,
     pub hub: &'a dyn Hub,
 }
 
@@ -84,15 +86,6 @@ pub(super) async fn writer(repo: &ForgejoForge) -> std::result::Result<u64, Stop
         .ok_or_else(|| unread(resp("forge writer", "no id")))
 }
 
-// A little before, whatever the clocks say.
-fn before(at: Time) -> Time {
-    at - chrono::Duration::minutes(10)
-}
-
-fn since(at: Time) -> String {
-    whole_second(before(at))
-}
-
 fn whole_second(at: Time) -> String {
     at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
@@ -108,6 +101,15 @@ fn is_label(row: &Value, label: &str, added: bool) -> bool {
 }
 
 impl Target<'_> {
+    // A little before, whatever the clocks say.
+    fn before(&self, at: Time) -> Time {
+        at - self.skew
+    }
+
+    fn since(&self, at: Time) -> String {
+        whole_second(self.before(at))
+    }
+
     fn api(&self) -> std::result::Result<String, Stop> {
         self.repo.repo_api(&self.repo.repo).map_err(unread)
     }
@@ -247,7 +249,7 @@ impl Target<'_> {
                 .map_err(unread)?
                 .filter(|row| row["number"] == made && self.mine(row)));
         }
-        let path = format!("{issues}?state=all&type=issues&since={}", since(from));
+        let path = format!("{issues}?state=all&type=issues&since={}", self.since(from));
         let mut rows = self.repo.list("issues", &path).await.map_err(unread)?;
         rows.retain(|row| row["pull_request"].is_null());
         rows.sort_by_key(|row| row["number"].as_u64());
@@ -289,7 +291,7 @@ impl Target<'_> {
             let row = row.map_err(unread)?;
             return Ok(row.filter(|row| row["id"] == made && self.mine(row)));
         }
-        let path = format!("{issues}/{number}/comments?since={}", since(record.at));
+        let path = format!("{issues}/{number}/comments?since={}", self.since(record.at));
         // With no such issue the write itself is declined.
         let rows = self.repo.list_opt("issue comments", &path).await;
         let rows = rows.map_err(unread)?.unwrap_or_default();
@@ -586,7 +588,7 @@ impl Target<'_> {
         sent: Option<&Sent>,
     ) -> std::result::Result<(u64, bool), Stop> {
         let issue = format!("{}/issues/{number}", self.api()?);
-        let mut from = before(sent.map_or(self.begun, |sent| sent.at));
+        let mut from = self.before(sent.map_or(self.begun, |sent| sent.at));
         // In seconds. None: up to the end.
         let mut span: Option<i64> = None;
         let mut last = 0;

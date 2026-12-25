@@ -36,8 +36,6 @@ const RULES: &str = "doc.rules.rules";
 const THREAD: &str = "doc.owner.thread.";
 const HUB: &str = "the hub could not be read or written";
 const BEHIND: &str = "it waits for an earlier one on the same issue or of the same decision";
-/// The most that `quoted` may be.
-const MOST_QUOTED: usize = 20_000;
 
 /// `[forge.decided]` of the host file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -47,6 +45,8 @@ pub struct Figures {
     pub retry_s: u32,
     /// The most characters of one text that a comment quotes.
     pub quoted: usize,
+    /// The most characters of a title, an option line or a sanitized name.
+    pub short: usize,
     /// The console, whose `/t/<thread>` a comment links to.
     pub console_url: Option<String>,
 }
@@ -56,6 +56,7 @@ impl Default for Figures {
         Self {
             retry_s: 30,
             quoted: 4000,
+            short: 400,
             console_url: None,
         }
     }
@@ -63,10 +64,8 @@ impl Default for Figures {
 
 impl Figures {
     pub(super) fn valid(mut self) -> crate::Result<Self> {
-        if self.retry_s == 0 || !(1..=MOST_QUOTED).contains(&self.quoted) {
-            return Err(crate::invalid(format!(
-                "a figure of [forge.decided] is 0, or `quoted` is over {MOST_QUOTED}"
-            )));
+        if self.retry_s == 0 || self.quoted == 0 || self.short == 0 {
+            return Err(crate::invalid("a figure of [forge.decided] is 0"));
         }
         if let Some(url) = &mut self.console_url {
             let plain = Url::parse(url).ok().filter(|url| {
@@ -406,10 +405,13 @@ impl Decisions {
         let Figures {
             retry_s,
             quoted,
+            short,
             console_url,
         } = figures;
         let console = console_url.as_deref().unwrap_or("not set");
-        let mut detail = format!("retry_s {retry_s}, quoted {quoted}, console_url {console}");
+        let mut detail = format!(
+            "retry_s {retry_s}, quoted {quoted}, short {short}, console_url {console}"
+        );
         let mut fix = None;
         if let Some(((name, why), more)) = self.due.trouble() {
             detail += &format!("; owed: {name}: {why}; {more} more");

@@ -1,10 +1,7 @@
 //! One issue with its whole text, in parts where one answer does not hold it. `next` names
 //! the place where the part ends, and has a digest of the texts up to there: where one of
 //! them changed since, the reader starts again.
-use super::{
-    MAX_ANSWER,
-    files::{Item, Text},
-};
+use super::files::{Item, Text};
 use crate::fact::digest;
 use serde_json::{Value, json};
 
@@ -75,6 +72,7 @@ pub(super) fn part(
     item: &Item,
     fields: &str,
     after: Option<&str>,
+    answer_bytes: usize,
 ) -> Result<(Value, Option<String>), &'static str> {
     let texts = texts(item);
     let (first, mut byte) = match after {
@@ -85,8 +83,8 @@ pub(super) fn part(
         "state": item.state, "labels": item.labels, "created_at": item.created_at,
         "updated_at": item.updated_at });
     // Whatever the labels are, there is room for some text, so that a reader goes on.
-    let room = MAX_ANSWER.saturating_sub(issue.to_string().len());
-    let mut room = room.max(MAX_ANSWER / 2);
+    let room = answer_bytes.saturating_sub(issue.to_string().len());
+    let mut room = room.max(answer_bytes / 2);
     let (mut shown, mut end) = (Vec::new(), None);
     for (n, (id, text)) in texts.iter().enumerate().skip(first) {
         let rest = &text.body[byte..];
@@ -100,10 +98,13 @@ pub(super) fn part(
             }
         }
         let head = row.to_string().len() + 1;
-        let fits = fitting(rest, room.saturating_sub(head));
+        let mut fits = fitting(rest, room.saturating_sub(head));
         if head > room || fits == 0 && !rest.is_empty() {
-            end = Some((n, byte));
-            break;
+            if !shown.is_empty() {
+                end = Some((n, byte));
+                break;
+            }
+            fits = rest.chars().next().map_or(0, char::len_utf8);
         }
         row["text"] = json!(rest[..fits]);
         if fits < rest.len() {
