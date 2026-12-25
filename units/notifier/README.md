@@ -15,7 +15,7 @@ report ("The report") and times the gates ("Gate speed"). The digest and stalls 
   (`override-record.v1`) and `doc.rules.v2`. For the report `evt.owner.answer.v1`,
   `doc.state.task.v1`, `doc.state.host.v1` and `doc.state.day.v1`, and for the
   gate speed `evt.scheduler.tick.v1`, `doc.builder.build.v2` and `doc.tester.run.v2`.
-- Commands: `hgl-ai notifier serve`, `health`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
+- Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
   `hgl-ai report post`, `report list`.
 
 ## What is sent
@@ -219,8 +219,8 @@ hour before it. `hgl-ai report list --gate-speed` shows the last 24 hours' repor
 
 `[notifier]` of the host file. It is read again before each message, each attempt and each
 health check, so no change needs a restart. A bad value keeps the last good one of its key.
-The health check `settings` shows the values in force and what is wrong. `hgl-ai notifier
-health` after a change tries waiting items on new channels at once.
+The health check `settings` shows the values in force and what is wrong. `req.notifier.health`
+on the running service after a change tries waiting items on new channels at once.
 
 ```toml
 [notifier]
@@ -267,6 +267,22 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `keep_days` | 30 | 15 to 3650 | Records of items that are over, deleted at a start; and the days of `wakes` |
 | `first_start_minutes` | 60 | 0 to 20160 | See "Delivery" |
 | `release_headlines` | 5 | 1 to 20 | Headlines in the message of a release |
+
+## Health of a host
+
+`hgl-ai notifier health [--json]` (and `hgl-ai-notifier health [--json]`) checks what the
+notifier needs of its host offline. It asks no hub, writes nothing, and masks ntfy topics and
+secrets. The running service answers `req.notifier.health` with its own state. `--json` emits
+`health.v1`. It exits with 1 if a check fails, 0 if checks only pass or warn, and 2 on extra
+arguments or `--request`.
+
+| Check | Warns | Fails |
+| --- | --- | --- |
+| `settings` | A value of `[notifier]`, a channel, or `[notifier.tuning]` is invalid | The host file cannot be read or parsed, or `[notifier]` is not a table |
+| `channels` | No `[[notifier.notify]]` channel is in force (omitted when one is set) | |
+| `credential` | | `[notifier.hub]` is missing or invalid, its `url` is empty, or its `credential` is not a readable regular file |
+
+Without a readable host file, `channels` and `credential` are omitted.
 
 ## Source in v2
 
