@@ -214,18 +214,18 @@ pub(crate) fn proved_after(
         return false;
     };
     let last = lost.last();
-    let began = |t: &&Turn| originals.iter().any(|m| t.began(m, last));
+    let began = |t: &Turn| originals.iter().any(|m| t.began(m, last));
     if !turns.iter().all(began) {
         return false;
     }
-    let carried = |m: &&&Message| {
+    let carried = |m: &&Message| {
         let stamped = ["carried", "wrote"].iter().any(|k| m.body.get(k).is_some());
         stamped && turns.iter().any(|t| t.is_of(m))
     };
     if originals.iter().any(carried) {
         return false;
     }
-    let earlier = |m: &&&Message| {
+    let earlier = |m: &&Message| {
         m.place.seq <= last && (earlier_turn(m, repo, issue) || earlier_pull(m, repo, pr))
     };
     !originals.iter().any(earlier)
