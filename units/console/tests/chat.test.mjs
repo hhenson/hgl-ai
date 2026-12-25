@@ -322,6 +322,38 @@ test("a refusal does not bring back what another tab has taken off", async () =>
   assert.equal(store.kept.size, 0);
 });
 
+/** `store`, where `act` runs before each write and can refuse it. */
+const watched = (store, act) => ({ ...store, get length() { return store.length; }, setItem(k, v) { act(k); store.setItem(k, v); } });
+
+test("no other tab sends a message for which the browser has no room", async () => {
+  for (const without of [" shut ", " out "]) {
+    const store = storage();
+    const other = page(store);
+    const runs = [];
+    // The other tab looks at every step, also between the two writes.
+    const one = page(watched(store, (name) => {
+      other.chat.settle();
+      runs.push(other.chat.run());
+      if (name.includes(without)) throw new Error("QuotaExceededError");
+    }));
+    one.write("Once");
+    assert.equal(one.chat.say("home", null), null);
+    runs.push(other.chat.run());
+    await Promise.all(runs);
+    assert.deepEqual([other.asked, one.chat.draft("home").text, store.kept.size], [[], "Once", 0], without);
+  }
+});
+
+test("the mark beside a message outlives another tab that looks before the message is there", async () => {
+  const store = storage();
+  const other = page(store);
+  const one = page(watched(store, () => other.chat.settle()));
+  one.answer = async () => { throw failure(504, "no reply"); };
+  one.write("Once");
+  await one.chat.say("home", null);
+  assert.deepEqual([...store.kept].filter(([name]) => name.includes(" shut ")).map(([, v]) => v), ["0"]);
+});
+
 test("a refused message stays where it is kept while its tab has no room for it", async () => {
   const p = page();
   const { tab } = p;

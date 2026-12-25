@@ -301,12 +301,13 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
     for (const what of ["out", "shut", "reason"]) kept.drop(mine(`${what} ${m.id}`));
     why.delete(m.id);
   };
-  /** What a refusal left beside a message that another tab had taken off just then. */
+  /** What a refusal left beside a message that another tab had taken off just then. A mark of 0 may
+   *  be the room that a tab has just taken for a message which it writes next, so it stays. */
   function sweep() {
     const all = new Set(kept.names());
     for (const name of all) {
       const [, user, id] = /^(\S+) (?:shut|reason) (\S+)$/.exec(name) ?? [];
-      if (id && !all.has(`${user} out ${id}`)) kept.drop(name);
+      if (id && !all.has(`${user} out ${id}`) && kept.get(name) !== 0) kept.drop(name);
     }
   }
 
@@ -438,8 +439,9 @@ export function chatting({ storage, tab, send, signedIn, docs, now, draw, went, 
         text: about && !words.includes(about) ? `${words}\n\n${about}` : words,
         model: typed ? row(to, written.model) : stands, stands, own: typed, keep: typed && written.keep,
       };
-      // Only what the browser has is taken out of the box.
-      if (!kept.set(mine(`out ${m.id}`), m, true) || !kept.set(mine(`shut ${m.id}`), 0, true)) {
+      // Only what the browser has is taken out of the box. The message comes last: from then on
+      // another tab can send it.
+      if (!kept.set(mine(`shut ${m.id}`), 0, true) || !kept.set(mine(`out ${m.id}`), m, true)) {
         drop(m);
         if (!typed && !written.text.includes(words)) change(where, { text: [written.text, words].filter(Boolean).join("\n\n") });
         this.fail(where, FULL);
