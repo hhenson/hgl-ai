@@ -1,15 +1,16 @@
 //! The context layers that a session starts from (page 2, context in layers), as `main` or
 //! the request's version has them on the forge. The turns of [`crate::lines`] and
-//! [`crate::deputy`] load them, and [`crate::open`] reads a record as they are read.
+//! [`crate::deputy`] load them, and [`crate::open`] fetches a record as they are fetched.
 use crate::{
     Env, Git, Result, TreeError, Trees, check_head,
     job::{Job, matches},
-    limits::Limits,
+    limits::{FORGE_ANSWER, Limits, Wait},
     lines::Place,
     redact::single_line,
     soft_limit::Control,
 };
 use serde_json::{Value, json};
+use std::io::Read;
 
 /// Where a project's layer starts. No row of the rules places it.
 const PROJECT: &str = "AGENTS.md";
@@ -123,13 +124,58 @@ fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
     layers
 }
 
-/// The file at `version`, else at the tip of `main`, with that commit.
-pub async fn read(
+/// A repository of the turn's own with one commit of the forge's.
+pub struct Fetched {
+    dir: tempfile::TempDir,
+    trees: Trees,
+    pub commit: String,
+}
+
+impl Fetched {
+    /// Whether the commit has the file or the directory `path`.
+    pub fn has(&self, path: &str) -> Result<bool> {
+        let object = format!("{}:{path}", self.commit);
+        let found = self
+            .trees
+            .git
+            .output(self.dir.path(), ["cat-file", "-e", &object])?;
+        Ok(found.ok)
+    }
+
+    /// The size of the file `path`.
+    fn size(&self, path: &str) -> Result<u64> {
+        let blob = format!("{}:{path}", self.commit);
+        let git = &self.trees.git;
+        let size = git.run(self.dir.path(), ["cat-file", "-s", &blob])?;
+        let size = size.trim();
+        size.parse()
+            .map_err(|_| TreeError::Invalid(format!("{path} has no size: {size}")))
+    }
+
+    /// The first `most` bytes of the file `path` as text, and how many more it has.
+    pub fn start(&self, path: &str, most: u64) -> Result<(String, u64)> {
+        let blob = format!("{}:{path}", self.commit);
+        let args = ["cat-file".to_owned(), "blob".into(), blob];
+        let git = &self.trees.git;
+        let (text, more) = git.read(self.dir.path(), &args, |out| {
+            let mut text = Vec::new();
+            Read::take(&mut *out, most).read_to_end(&mut text)?;
+            // To its end: Git fails where nobody reads on.
+            let more = std::io::copy(out, &mut std::io::sink())?;
+            Ok((text, more))
+        })?;
+        Ok((String::from_utf8_lossy(&text).into_owned(), more))
+    }
+}
+
+/// Fetch `version` of the repository at `url`, else the tip of its `main`. Each Git command has
+/// `answer` for the forge. Without it only `stop` ends one.
+pub async fn fetch(
     url: &str,
-    file: &str,
     version: Option<&str>,
     stop: crate::child::Stop,
-) -> Result<(String, String)> {
+    answer: Option<&'static Wait>,
+) -> Result<Fetched> {
     let dir = tempfile::tempdir().map_err(|e| TreeError::io(&std::env::temp_dir(), e))?;
     let git = Git {
         host: stop.clone(),
@@ -138,12 +184,13 @@ pub async fn read(
     git.run(dir.path(), ["init", "--quiet"])?;
     let mut trees = Trees::new(dir.path().to_owned(), git);
     trees.git.under(stop);
-    let (git, dir) = (&trees.git, dir.path());
+    trees.git.answer = answer;
+    let (git, at) = (&trees.git, dir.path());
     let commit = match version {
         Some(version) => version.to_owned(),
         None => {
             let main = ["ls-remote", "--", url, "refs/heads/main"];
-            let listed = git.remote(dir, main).await?;
+            let listed = git.remote(at, main).await?;
             let tip = listed.split_whitespace().next();
             tip.ok_or_else(|| TreeError::Invalid("the forge has no main of it".into()))?
                 .to_owned()
@@ -159,17 +206,26 @@ pub async fn read(
         url,
         &commit,
     ];
-    git.remote(dir, fetch).await?;
-    let blob = format!("{commit}:{file}");
+    git.remote(at, fetch).await?;
+    Ok(Fetched { dir, trees, commit })
+}
+
+/// The file at `version`, else at the tip of `main`, with that commit.
+async fn read(
+    url: &str,
+    file: &str,
+    version: Option<&str>,
+    stop: crate::child::Stop,
+) -> Result<(String, String)> {
+    let fetched = fetch(url, version, stop, Some(&FORGE_ANSWER)).await?;
     // Before the read, which holds the whole file in memory.
-    let size = git.run(dir, ["cat-file", "-s", &blob])?;
-    let size = size.trim();
-    if !size.parse::<u64>().is_ok_and(|n| n <= MAX_BYTES) {
+    let size = fetched.size(file)?;
+    if size > MAX_BYTES {
         let why = format!("{file} has {size} bytes, over {MAX_BYTES}");
         return Err(TreeError::Invalid(why));
     }
-    let text = git.run_bytes_env(dir, ["cat-file", "blob", &blob], &[])?;
-    Ok((commit, String::from_utf8_lossy(&text).into_owned()))
+    let (text, _) = fetched.start(file, MAX_BYTES)?;
+    Ok((fetched.commit, text))
 }
 
 /// The versions that the session has, as the turn's result states them.

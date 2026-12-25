@@ -521,15 +521,14 @@ pub fn deputy(j: &Job, read: &Read, limits: &Limits, relay: bool) -> String {
         b.model,
         include_str!("../skills/deputy.md")
     );
-    let record = crate::open::told(j, limits);
-    s.push_str(&record);
+    s.push_str(&crate::open::told(j, limits));
     if relay {
         let _ = write!(
             s,
             "Commands that read from this turn\n{}",
             include_str!("../skills/deputy-commands.md")
         );
-    } else if record.is_empty() {
+    } else if crate::open::readable(j, limits).is_empty() {
         s.push_str("No command reads anything from this turn: you know only what is below.\n");
     } else {
         s.push_str("No other command reads anything from this turn.\n");

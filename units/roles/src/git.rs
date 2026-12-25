@@ -323,6 +323,8 @@ pub(crate) struct TreeGit {
     pub(crate) git: Git,
     /// Ends a command that waits on the forge.
     pub(crate) stop: Stop,
+    /// The longest that such a command waits. None: its caller ends it with `stop`.
+    pub(crate) answer: Option<&'static Wait>,
 }
 
 type GitInvocation = (Vec<OsString>, Vec<(String, OsString)>);
@@ -388,8 +390,9 @@ impl TreeGit {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
-        let limit = Some(&FORGE_ANSWER);
-        let out = self.git.stoppable_env(cwd, &args, &vars, &self.stop, limit);
+        let out = self
+            .git
+            .stoppable_env(cwd, &args, &vars, &self.stop, self.answer);
         Ok(Out::from(out.await?))
     }
 

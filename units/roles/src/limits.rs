@@ -18,6 +18,7 @@ const KEPT: &str = "settings.json";
 const LOCK: &str = "settings.lock";
 
 /// One wait, in seconds.
+#[derive(Debug)]
 pub struct Wait {
     name: &'static str,
     default: u64,
@@ -281,6 +282,11 @@ impl Limits {
         let url = self.set.get(CLONE_URL).and_then(Value::as_str);
         url.map(|url| url.replace("{repo}", repo))
             .ok_or_else(|| self.last_good(format!("[roles] {CLONE_URL} is not set")))
+    }
+
+    /// The forge's address, with `{repo}` in the place of a repository.
+    pub fn forge(&self) -> Option<&str> {
+        self.set.get(CLONE_URL).and_then(Value::as_str)
     }
 
     /// What [`RECORD_REPOS`] names; none by default.

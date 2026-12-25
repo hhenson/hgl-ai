@@ -44,12 +44,17 @@ fn a_worker_opens_a_rule_of_another_repository_and_nothing_beyond_the_list() {
     let long = "A line of the page.\n".repeat(200);
     let rules = f.layer("rules", "docs/work.md", ["Old.\n", PAGE]);
     let own = f.layer("demo", "docs/long.md", ["Old.\n", &long]);
+    // Over 1 MiB, where a layer is refused.
+    let large = format!("{PAGE}{}", "\nA line of the page.\n".repeat(60_000));
+    f.layer("large", "large.md", ["Old.\n", &large]);
     f.layer("secret", "docs/work.md", ["Old.\n", PAGE]);
-    f.records("record_repos = [\"rules\"]\nrecord_bytes = 1024");
+    f.records("record_repos = [\"rules\", \"large\"]\nrecord_bytes = 1024");
     f.opens(&[
         ("rule", "rules docs/work.md --find WRK-11"),
         ("json", "rules docs/work.md --find WRK-11 --json"),
         ("long", "demo docs/long.md"),
+        ("large-rule", "large large.md --find WRK-11"),
+        ("large-start", "large large.md"),
         ("outside", "rules ../demo/docs/long.md"),
         ("unlisted", "secret docs/work.md"),
         ("missing", "rules docs/none.md"),
@@ -57,7 +62,7 @@ fn a_worker_opens_a_rule_of_another_repository_and_nothing_beyond_the_list() {
     ]);
     let r = f.turn(&assign());
     assert_eq!(r["outcome"], "clean", "{r}");
-    f.names_the_command("demo, rules");
+    f.names_the_command("demo, rules, large");
 
     let text = "    - **WRK-11 — Whole.** Say what\n      was checked.\n";
     let (exit, rule) = f.opened("rule");
@@ -76,6 +81,15 @@ fn a_worker_opens_a_rule_of_another_repository_and_nothing_beyond_the_list() {
     assert_eq!((exit.as_str(), lines.len()), ("0", 44), "{long}");
     assert!(lines[0].contains(&own[1]));
     assert!(lines[43].starts_with("3792 more bytes") && lines[43].contains("--find"));
+
+    let (exit, rule) = f.opened("large-rule");
+    assert!(exit == "0" && rule.ends_with(text), "{exit} {rule}");
+    let (exit, start) = f.opened("large-start");
+    assert!(
+        exit == "0" && start.contains("    # Work\n"),
+        "{exit} {start}"
+    );
+    assert!(start.len() < 1500 && start.lines().last().unwrap().contains("--find"));
 
     for (name, why) in [
         ("outside", "no path of a file"),

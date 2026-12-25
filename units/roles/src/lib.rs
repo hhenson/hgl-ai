@@ -22,6 +22,7 @@ mod job;
 mod launch;
 mod limits;
 mod lines;
+mod links;
 mod merge_again;
 mod note_checks;
 mod note_send;
@@ -94,6 +95,7 @@ impl Trees {
             git: git::TreeGit {
                 git,
                 stop: child::Stop::new(&Env::new()),
+                answer: Some(&limits::FORGE_ANSWER),
             },
         }
     }

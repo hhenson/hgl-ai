@@ -3,7 +3,7 @@
 //! reads the layers. The bridge has no part in it.
 use crate::{
     ask::Flags,
-    base,
+    base::{self, Fetched},
     child::Stop,
     job::Job,
     limits::{Limits, RECORD_ANSWER, RECORD_BYTES},
@@ -15,6 +15,9 @@ use hgl_ai_kit::command::Done;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{cmp::Reverse, future::Future, time::Duration};
+
+/// The bytes of a file that are looked at. What is beyond them counts as left out.
+const MOST_READ: u64 = 16 << 20;
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -73,7 +76,7 @@ fn printed(sent: &Value) -> String {
 }
 
 /// The repositories that the turn may read: its own first, and those of the setting.
-fn readable(j: &Job, limits: &Limits) -> Vec<String> {
+pub fn readable(j: &Job, limits: &Limits) -> Vec<String> {
     let own = match j.layer.get() {
         Some(place) => place.repo.as_str(),
         None => j.repo(),
@@ -87,11 +90,14 @@ fn readable(j: &Job, limits: &Limits) -> Vec<String> {
     repos
 }
 
-/// The command, for the prompt of a turn that has a repository to read.
+/// The command, for the prompt. A turn with no repository to read is told why.
 pub fn told(j: &Job, limits: &Limits) -> String {
     let repos = readable(j, limits);
     if repos.is_empty() {
-        return String::new();
+        return "Open the record that a line names\n- `hgl-ai record REPO PATH` would print it, but \
+                this turn may read no repository: it has none of its own, and the setting \
+                record_repos of [roles] names none. Say so where you need a record.\n"
+            .into();
     }
     format!(
         "Open the record that a line names\n{}- REPO is one of these: {}.\n",
@@ -162,30 +168,51 @@ impl TurnHandler<'_> {
         }
         let url = limits.clone_url(&asked.repo)?;
         let stop = Stop::new(self.env);
-        let read = base::read(&url, &asked.path, None, stop.clone());
-        let read = within(read, gone, limits.get(&RECORD_ANSWER), &stop).await;
-        let (commit, text) = match read {
-            Ok(read) => read.map_err(|e| format!("the record was not read: {e}"))?,
-            Err(End::Gone) => return Err("the command that asked is gone".into()),
+        let most = usize::try_from(limits.count(&RECORD_BYTES)).unwrap_or(usize::MAX);
+        // `record_answer` holds for all of it, so no Git command has a limit of its own.
+        let fetch = base::fetch(&url, None, stop.clone(), None);
+        let read = async {
+            let fetched = fetch.await.map_err(|e| unread(&e))?;
+            // Beside the runtime, which goes on to serve the run.
+            let work = tokio::task::spawn_blocking(move || answer(&fetched, &asked, most));
+            work.await.map_err(|e| unread(&e))?
+        };
+        match within(read, gone, limits.get(&RECORD_ANSWER), &stop).await {
+            Ok(answer) => answer,
+            Err(End::Gone) => Err("the command that asked is gone".into()),
             Err(End::Late) => {
                 let shown = limits.shown(&RECORD_ANSWER);
-                return Err(format!("the forge gave no answer in time: {shown}"));
+                Err(format!("the forge gave no answer in time: {shown}"))
             }
-        };
-        let text = match &asked.find {
-            Some(wanted) => find(&text, wanted).ok_or_else(|| {
-                let (path, repo) = (&asked.path, &asked.repo);
-                format!("no list item or paragraph of {path} in {repo} at {commit} holds {wanted}")
-            })?,
-            None => text,
-        };
-        let most = usize::try_from(limits.count(&RECORD_BYTES)).unwrap_or(usize::MAX);
-        let (text, missing) = shown(&text, most);
-        Ok(
-            json!({"repo":asked.repo,"path":asked.path,"commit":commit,"text":text,
-            "missing":missing}),
-        )
+        }
     }
+}
+
+/// The answer for the file that was `fetched`. It blocks.
+fn answer(fetched: &Fetched, asked: &Wanted, most: usize) -> Result<Value, String> {
+    let (path, repo, commit) = (&asked.path, &asked.repo, &fetched.commit);
+    let (text, more) = fetched.start(path, MOST_READ).map_err(|e| unread(&e))?;
+    let (text, missing) = match &asked.find {
+        Some(_) if more > 0 => {
+            return Err(format!(
+                "{path} in {repo} at {commit} is too large to look for a text in it: over \
+                 {MOST_READ} bytes"
+            ));
+        }
+        Some(wanted) => {
+            let found = find(&text, wanted).ok_or_else(|| {
+                format!("no list item or paragraph of {path} in {repo} at {commit} holds {wanted}")
+            })?;
+            shown(&found, most)
+        }
+        None => shown(&text, most),
+    };
+    let missing = missing as u64 + more;
+    Ok(json!({"repo":repo,"path":path,"commit":commit,"text":text,"missing":missing}))
+}
+
+fn unread(why: &dyn std::fmt::Display) -> String {
+    format!("the record was not read: {why}")
 }
 
 /// `line` as the forge unit prints others' text: no control character, nor one that turns
@@ -242,8 +269,15 @@ enum Kind {
 /// Some lines of a Markdown text: a paragraph, or an item up to the next part.
 struct Part {
     start: usize,
+    /// Where the next part starts.
+    next: usize,
+    /// Where it ends with all that belongs to it: an item with what is set in below it, and
+    /// a heading with its section.
+    end: usize,
     indent: usize,
     kind: Kind,
+    /// The nearest item that it is set in below.
+    item: Option<usize>,
 }
 
 fn kind(line: &str) -> Kind {
@@ -271,8 +305,11 @@ fn fence(line: &str) -> Option<&str> {
     (mark.len() >= 3 && opens).then_some(mark)
 }
 
+/// The parts in their order, each line looked at once: a file can have very many.
 fn parts(lines: &[&str]) -> Vec<Part> {
     let mut parts: Vec<Part> = Vec::new();
+    // The items and the headings that the next part can still belong to, the outer ones first.
+    let (mut items, mut headings) = (Vec::<usize>::new(), Vec::<(usize, usize)>::new());
     let mut code: Option<&str> = None;
     // Whether the next line of text goes on with the last part.
     let mut goes_on = false;
@@ -290,41 +327,48 @@ fn parts(lines: &[&str]) -> Vec<Part> {
         }
         let kind = kind(text);
         if !goes_on || kind != Kind::Text {
+            let indent = line.len() - line.trim_start().len();
+            let at = parts.len();
+            if let Some(last) = parts.last_mut() {
+                last.next = start;
+                if matches!(last.kind, Kind::Text | Kind::Row) {
+                    last.end = start;
+                }
+            }
+            while let Some(item) = items.pop_if(|item| parts[*item].indent >= indent) {
+                parts[item].end = start;
+            }
+            let item = items.last().copied();
+            if kind == Kind::Item {
+                items.push(at);
+            }
+            if let Kind::Heading(level) = kind {
+                while let Some((_, heading)) = headings.pop_if(|(outer, _)| *outer >= level) {
+                    parts[heading].end = start;
+                }
+                headings.push((level, at));
+            }
             parts.push(Part {
                 start,
-                indent: line.len() - line.trim_start().len(),
+                next: lines.len(),
+                end: lines.len(),
+                indent,
                 kind,
+                item,
             });
         }
-        goes_on = !matches!(kind, Kind::Heading(_));
+        goes_on = !matches!(kind, Kind::Heading(_) | Kind::Row);
         code = fence(text);
     }
     parts
 }
 
-/// Where the part `at` ends with all that belongs to it: an item with what is set in below
-/// it, and a heading with its section.
-fn end(parts: &[Part], at: usize, lines: usize) -> usize {
-    let own = &parts[at];
-    let after = |p: &&Part| match (own.kind, p.kind) {
-        (Kind::Heading(level), Kind::Heading(next)) => next <= level,
-        (Kind::Heading(_), _) => false,
-        (Kind::Item, _) => p.indent <= own.indent,
-        _ => true,
-    };
-    parts[at + 1..]
-        .iter()
-        .find(after)
-        .map_or(lines, |p| p.start)
-}
-
 /// Whether `text` holds `wanted`, wherever its lines break. A number is a whole one: `WRK-1`
 /// is not in `WRK-11`.
 fn holds(text: &[&str], wanted: &str) -> bool {
-    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let (text, wanted) = (words(&text.join("\n")), words(wanted));
+    let text = words(&text.join("\n"));
     let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
-    text.match_indices(&wanted).any(|(at, _)| {
+    text.match_indices(wanted).any(|(at, _)| {
         let (before, after) = (&text[..at], &text[at + wanted.len()..]);
         let starts_in = digit(before.chars().next_back()) && digit(wanted.chars().next());
         let ends_in = digit(wanted.chars().next_back()) && digit(after.chars().next());
@@ -332,28 +376,27 @@ fn holds(text: &[&str], wanted: &str) -> bool {
     })
 }
 
+/// The words of `text` with one space between.
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The list items and paragraphs that hold `wanted`, each whole, or none. A paragraph in an
 /// item stands for that item.
 fn find(text: &str, wanted: &str) -> Option<String> {
     let lines: Vec<_> = text.lines().collect();
+    let wanted = words(wanted);
     let parts = parts(&lines);
     let mut found = Vec::new();
-    for (at, part) in parts.iter().enumerate() {
-        let next = parts.get(at + 1).map_or(lines.len(), |p| p.start);
-        if !holds(&lines[part.start..next], wanted) {
+    for part in &parts {
+        if !holds(&lines[part.start..part.next], &wanted) {
             continue;
         }
-        let around = |i: &usize| {
-            let item = &parts[*i];
-            item.kind == Kind::Item
-                && item.indent < part.indent
-                && end(&parts, *i, lines.len()) > part.start
+        let whole = match (part.kind, part.item) {
+            (Kind::Text | Kind::Row, Some(item)) => &parts[item],
+            _ => part,
         };
-        let whole = match part.kind {
-            Kind::Text | Kind::Row => (0..at).rev().find(around).unwrap_or(at),
-            _ => at,
-        };
-        found.push((parts[whole].start, end(&parts, whole, lines.len())));
+        found.push((whole.start, whole.end));
     }
     // Of two that overlap, one is in the other.
     found.sort_by_key(|(start, end)| (*start, Reverse(*end)));
@@ -404,6 +447,7 @@ Its section.
 | --- | --- |
 | FND-1 | first |
 | FND-2 | second |
+Prose after the table.
 ";
 
     fn args(args: &[&str]) -> Vec<String> {
@@ -431,9 +475,11 @@ Its section.
             ("WRK-2", "Read WRK-2 first."),
             (
                 "WRK-20",
-                "## WRK-20\n\nIts section.\n\n| Rule | What |\n| --- | --- |\n| FND-1 | first |\n| FND-2 | second |",
+                "## WRK-20\n\nIts section.\n\n| Rule | What |\n| --- | --- |\n| FND-1 | first |\n| FND-2 | second |\nProse after the table.",
             ),
             ("FND-1", "| FND-1 | first |"),
+            ("FND-2", "| FND-2 | second |"),
+            ("after the table", "Prose after the table."),
             (
                 "no item",
                 "- **WRK-12 — Last.**\n  ```\n  - no item\n\n  ```\n  After the code.",
@@ -448,6 +494,18 @@ Its section.
         assert_eq!(outer.as_deref(), Some("- a\n  - b x\n\n  then x"));
         assert_eq!(find(PAGE, "WRK-3"), None);
         assert_eq!(find("", "x"), None);
+    }
+
+    /// At this size a look at all earlier parts for each one would take minutes.
+    #[test]
+    fn a_long_table_and_deep_items_are_looked_through_once() {
+        let rows = "| x\n".repeat(200_000);
+        let found = find(&rows, "x").unwrap();
+        assert_eq!(found.matches("| x").count(), 200_000);
+        let under = format!("- a\n{}", "  | x\n".repeat(200_000));
+        assert_eq!(find(&under, "x").as_deref(), Some(under.trim_end()));
+        let headings = "# x\n".repeat(100_000) + &"## x\n".repeat(100_000);
+        assert_eq!(find(&headings, "x").unwrap().matches('x').count(), 200_000);
     }
 
     #[test]
@@ -543,7 +601,8 @@ Its section.
         assert!(own.contains("hgl-ai record REPO PATH [--find TEXT]"));
         assert!(own.ends_with("REPO is one of these: demo.\n"), "{own}");
         // The deputy's turn is about no repository.
-        assert_eq!(told(&deputy, &Limits::read(&env)), "");
+        let none = told(&deputy, &Limits::read(&env));
+        assert!(none.contains("hgl-ai record REPO PATH") && none.contains("record_repos"));
         std::fs::write(&file, "[roles]\nrecord_repos = [\"rules\", \"demo\"]\n").unwrap();
         let limits = Limits::read(&env);
         assert!(told(&worker, &limits).ends_with("these: demo, rules.\n"));
