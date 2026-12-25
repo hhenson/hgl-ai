@@ -133,6 +133,10 @@ async fn live_account_reading_rewrite_restart_and_cli() {
     );
     let bad = offline(&["override", "rewrite", "5e1f0c2a9b77", "--reason", "r"]);
     assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    let bad_pr = offline(&["pr", "not-a-pr"]);
+    assert_eq!(bad_pr.status.code(), Some(2), "{bad_pr:?}");
+    let bad_costs = offline(&["costs", "--limit", "0"]);
+    assert_eq!(bad_costs.status.code(), Some(2), "{bad_costs:?}");
 
     // Rewrite 5h to 0% with the real command, as the operator.
     let out = command()

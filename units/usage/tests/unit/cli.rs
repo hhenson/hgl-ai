@@ -1,5 +1,6 @@
-//! CLI command tests for `usage show` filters, `usage seats [SEAT]`, and `usage task REPO#N`
-//! on `MemoryHub` and `ScriptedClock` (hgl-ai#5447).
+//! CLI command tests for `usage show` filters, `usage seats [SEAT]`, `usage task REPO#N`,
+//! `usage pr REPO#PR`, and `usage costs [--repo REPO] [--limit N]` on `MemoryHub` and
+//! `ScriptedClock` (hgl-ai#5447, hgl-ai#5501).
 
 use std::io;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use hgl_ai_kit::command::{self as kit_cmd, WithValue, exit_code_for};
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::{Hub, ScriptedClock, Seat};
 use hgl_ai_usage::task::{Bound, Change, Task, TaskUsage, Tokens};
-use hgl_ai_usage::{Runtime, command, schema, usage_doc_name};
+use hgl_ai_usage::{Runtime, command, cost, schema, usage_doc_name};
 use serde_json::{Value, json};
 
 use super::tasks::inputs;
@@ -740,4 +741,420 @@ async fn usage_cli_json_flag_and_structured_errors_through_kit() {
             "error": "doc.usage.task.demo.405 cannot be read"
         })
     );
+}
+
+#[tokio::test]
+async fn usage_pr_reads_valid_missing_unreadable_and_rejects_bad_args() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+    let run = async |line: &str| command::run(&hub, &words(line)).await;
+
+    // Missing PR cost record returns exit 1 with structured JSON.
+    let missing = run("pr demo#12").await.unwrap_err();
+    assert_eq!(exit_code_for(&missing), 1);
+    let why = missing.to_string();
+    assert!(
+        why.contains("no cost record for pull request demo#12"),
+        "{why}"
+    );
+    assert_eq!(
+        missing.downcast_ref::<WithValue>().unwrap().value,
+        json!({ "repo": "demo", "pr": 12 })
+    );
+
+    // Valid contract example at canonical cost_doc_name key.
+    let in_review = contract_json("usage/doc.usage.cost.v1.examples/ok/in-review.json");
+    let key = cost::cost_doc_name("hgl-ai", 2410).unwrap();
+    assert_eq!(key, "doc.usage.cost.hgl-ai.2410");
+    hub.doc_create(&key, in_review.clone()).await.unwrap();
+
+    let shown = run("usage pr hgl-ai#2410").await.unwrap();
+    assert_eq!(shown.value, in_review);
+    assert!(schema::accepts("doc.usage.cost.v1", &shown.value));
+    assert!(shown.text.contains("PR:            hgl-ai#2410"));
+    assert!(shown.text.contains("Task:          hgl-ai#2385"));
+    assert!(shown.text.contains("Status:        not landed"));
+    assert!(shown.text.contains("Review rounds: 1"));
+    assert!(shown.text.contains("Escaped:       0"));
+    assert!(shown.text.contains("Turns:         2"));
+    assert!(shown.text.contains("1800000 in, 95000 out (1 unknown)"));
+    assert!(shown.text.contains("implementor"));
+    assert!(shown.text.contains("model-a"));
+    assert!(shown.text.contains("reviewer"));
+    assert!(shown.text.contains("UNKNOWN"));
+
+    // Dotted and leading-hyphen repo names resolve via key_token; landed status + escaped shown.
+    let landed_doc = json!({
+        "repo": "my.repo",
+        "pr": 42,
+        "task": { "repo": "my.repo", "issue": 10 },
+        "turns": [
+            {
+                "id": "20261218T163400Z-impl-1-1",
+                "seat": "impl-1",
+                "role": "implementor",
+                "model": "claude-opus-5-5",
+                "outcome": "clean",
+                "input_tokens": 100_000,
+                "output_tokens": 5_000
+            },
+            {
+                "id": "20261218T170000Z-impl-1-2",
+                "seat": "impl-1",
+                "role": "implementor",
+                "model": "claude-opus-5-5",
+                "outcome": "clean",
+                "input_tokens": 25_000,
+                "output_tokens": 1_500
+            },
+            {
+                "id": "20261218T180000Z-rev-1-1",
+                "seat": "rev-1",
+                "role": "reviewer",
+                "model": "gpt-6.2-sol",
+                "outcome": "clean",
+                "input_tokens": 40_000,
+                "output_tokens": 2_000
+            }
+        ],
+        "review_rounds": 2,
+        "escaped": 1,
+        "landed": {
+            "merge_commit": "0123456789abcdef0123456789abcdef01234567",
+            "at": "20261224T120000Z"
+        },
+        "folded": { "place": 90_000, "id": "evt-pr-42" }
+    });
+    let dot_key = cost::cost_doc_name("my.repo", 42).unwrap();
+    assert_eq!(dot_key, "doc.usage.cost.my_2erepo.42");
+    hub.doc_create(&dot_key, landed_doc.clone()).await.unwrap();
+
+    let dot_shown = run("pr my.repo#42").await.unwrap();
+    assert_eq!(dot_shown.value, landed_doc);
+    assert!(
+        dot_shown
+            .text
+            .contains("landed (20261224T120000Z, 0123456789abcdef")
+    );
+    assert!(dot_shown.text.contains("Review rounds: 2"));
+    assert!(dot_shown.text.contains("Escaped:       1"));
+    assert!(dot_shown.text.contains("165000 in, 8500 out"));
+    assert!(dot_shown.text.contains("125000"));
+    assert!(dot_shown.text.contains("gpt-6.2-sol"));
+    assert!(!dot_shown.text.contains("UNKNOWN"));
+
+    let dash_doc = json!({
+        "repo": "-demo",
+        "pr": 5,
+        "turns": [],
+        "folded": { "place": 91_000, "id": "evt-dash-5" }
+    });
+    let dash_key = cost::cost_doc_name("-demo", 5).unwrap();
+    hub.doc_create(&dash_key, dash_doc.clone()).await.unwrap();
+    let dash_shown = run("pr -demo#5").await.unwrap();
+    assert_eq!(dash_shown.value, dash_doc);
+    assert!(dash_shown.text.contains("Turns:         0"));
+    assert!(dash_shown.text.contains("Tokens:        0 in, 0 out"));
+
+    // Unreadable, schema-invalid, miskeyed, and token-overflowing records return exit 1.
+    hub.doc_create("doc.usage.cost.demo.70", json!("junk"))
+        .await
+        .unwrap();
+    let mut miskeyed = in_review.clone();
+    miskeyed["repo"] = json!("other");
+    hub.doc_create("doc.usage.cost.demo.71", miskeyed)
+        .await
+        .unwrap();
+    let overflow = json!({
+        "repo": "demo",
+        "pr": 72,
+        "turns": [
+            {
+                "id": "20261218T163400Z-impl-1-1",
+                "seat": "impl-1",
+                "outcome": "clean",
+                "input_tokens": u64::MAX,
+                "output_tokens": 0
+            },
+            {
+                "id": "20261218T170000Z-impl-1-2",
+                "seat": "impl-1",
+                "outcome": "clean",
+                "input_tokens": 1,
+                "output_tokens": 0
+            }
+        ],
+        "folded": { "place": 92_000, "id": "evt-overflow" }
+    });
+    hub.doc_create("doc.usage.cost.demo.72", overflow)
+        .await
+        .unwrap();
+
+    for pr_num in [70u64, 71, 72] {
+        let cmd = format!("pr demo#{pr_num}");
+        let err = run(&cmd).await.unwrap_err();
+        assert_eq!(exit_code_for(&err), 1, "{pr_num}: {err:#}");
+        assert!(err.to_string().contains("cannot be read"), "{err:#}");
+        assert_eq!(
+            err.downcast_ref::<WithValue>().unwrap().value["unreadable"],
+            json!([format!("demo.{pr_num}")])
+        );
+    }
+
+    // Malformed targets are rejected with Usage (exit 2) before connecting to any hub.
+    for bad in [
+        "pr",
+        "pr demo#1 extra",
+        "pr demo",
+        "pr #1",
+        "pr demo#0",
+        "pr demo#01",
+        "pr demo#abc",
+        "pr demo#-1",
+        "pr demo#+1",
+        "pr .bad#1",
+        "pr bad/repo#1",
+        "pr --unknown",
+        "pr demo#1#2",
+    ] {
+        let parse_err = command::parse(&words(bad)).unwrap_err();
+        assert_eq!(exit_code_for(&parse_err), 2, "parse {bad}: {parse_err:#}");
+        let run_err = run(bad).await.unwrap_err();
+        assert_eq!(exit_code_for(&run_err), 2, "run {bad}: {run_err:#}");
+    }
+}
+
+#[tokio::test]
+async fn usage_costs_lists_filters_limits_and_skips_unreadable() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+    let run = async |line: &str| command::run(&hub, &words(line)).await;
+
+    // Empty hub (unfiltered and filtered).
+    let none = run("costs").await.unwrap();
+    assert_eq!(none.text, "no cost records\n");
+    assert_eq!(none.value, json!({ "costs": [] }));
+
+    let none_repo = run("costs --repo demo").await.unwrap();
+    assert_eq!(none_repo.text, "no matching cost records\n");
+    assert_eq!(none_repo.value, json!({ "costs": [] }));
+
+    // Private doc.usage.cost-* documents must never appear in `usage costs`.
+    hub.doc_create("doc.usage.cost-pr.demo.1", json!({"private": true}))
+        .await
+        .unwrap();
+    hub.doc_create("doc.usage.cost-task.demo.1", json!({"private": true}))
+        .await
+        .unwrap();
+    hub.doc_create("doc.usage.cost-history", json!({"done": true}))
+        .await
+        .unwrap();
+    assert_eq!(run("costs").await.unwrap().value, json!({ "costs": [] }));
+
+    let make_doc = |repo: &str, pr: u64, place: u64, landed: Option<&str>, unknown: bool| {
+        let mut doc = json!({
+            "repo": repo,
+            "pr": pr,
+            "turns": [{
+                "id": "20261218T163400Z-impl-1-1",
+                "seat": "impl-1",
+                "role": "implementor",
+                "outcome": "clean",
+                "input_tokens": if unknown { Value::Null } else { json!(10_000 * pr) },
+                "output_tokens": if unknown { Value::Null } else { json!(500 * pr) }
+            }],
+            "review_rounds": 1,
+            "folded": { "place": place, "id": format!("evt-{pr}") }
+        });
+        if let Some(at) = landed {
+            doc["landed"] = json!({
+                "merge_commit": "0123456789abcdef0123456789abcdef01234567",
+                "at": at
+            });
+        }
+        doc
+    };
+
+    let d1 = make_doc("demo", 2, 100, Some("20261224T100000Z"), false);
+    let d2 = make_doc("demo", 10, 300, None, false);
+    let d3 = make_doc("my.repo", 7, 200, Some("20261224T110000Z"), true);
+    let d4 = make_doc("alpha", 3, 200, None, false);
+    for (repo, pr, doc) in [
+        ("demo", 2u64, &d1),
+        ("demo", 10, &d2),
+        ("my.repo", 7, &d3),
+        ("alpha", 3, &d4),
+    ] {
+        let key = cost::cost_doc_name(repo, pr).unwrap();
+        hub.doc_create(&key, doc.clone()).await.unwrap();
+    }
+
+    let ids = |val: &Value| -> Vec<String> {
+        val["costs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| format!("{}#{}", c["repo"].as_str().unwrap(), c["pr"]))
+            .collect()
+    };
+
+    // Ordered by folded.place descending, tie-breaking by repo ascending, pr descending.
+    let all = run("usage costs").await.unwrap();
+    assert_eq!(
+        ids(&all.value),
+        ["demo#10", "alpha#3", "my.repo#7", "demo#2"]
+    );
+    assert!(all.text.contains("PR "));
+    assert!(all.text.contains("UNKNOWN"));
+    assert!(all.text.contains("demo#10"));
+    assert!(all.text.contains("not landed"));
+    assert!(all.text.contains("my.repo#7"));
+    assert!(all.text.contains("20261224T110000Z"));
+
+    // --limit caps results after recency sorting.
+    let top2 = run("costs --limit 2").await.unwrap();
+    assert_eq!(ids(&top2.value), ["demo#10", "alpha#3"]);
+    assert!(!top2.text.contains("UNKNOWN"));
+
+    let top1 = run("costs --limit=1").await.unwrap();
+    assert_eq!(ids(&top1.value), ["demo#10"]);
+
+    // --repo filters by canonical key_token prefix (including dotted repo names).
+    let only_dot = run("costs --repo my.repo").await.unwrap();
+    assert_eq!(ids(&only_dot.value), ["my.repo#7"]);
+    assert!(only_dot.text.contains("UNKNOWN"));
+
+    // Combined --repo and --limit in either order.
+    let combined_a = run("costs --repo demo --limit 1").await.unwrap();
+    let combined_b = run("costs --limit=1 --repo=demo").await.unwrap();
+    assert_eq!(ids(&combined_a.value), ["demo#10"]);
+    assert_eq!(combined_a.value, combined_b.value);
+
+    // Unreadable and miskeyed entries are skipped with a warning line and scoped by --repo.
+    hub.doc_create("doc.usage.cost.demo.99", json!("junk"))
+        .await
+        .unwrap();
+    let mut wrong_pr = d1.clone();
+    wrong_pr["pr"] = json!(999);
+    hub.doc_create("doc.usage.cost.my_2erepo.98", wrong_pr)
+        .await
+        .unwrap();
+
+    let with_bad = run("costs").await.unwrap();
+    assert_eq!(with_bad.value["costs"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        with_bad.value["unreadable"],
+        json!(["demo.99", "my_2erepo.98"])
+    );
+    let bad_text = &with_bad.text;
+    assert!(
+        bad_text.contains("demo.99: its record cannot be read\n"),
+        "{bad_text}"
+    );
+    assert!(
+        bad_text.contains("my_2erepo.98: its record cannot be read\n"),
+        "{bad_text}"
+    );
+
+    let scoped_bad = run("costs --repo demo").await.unwrap();
+    assert_eq!(ids(&scoped_bad.value), ["demo#10", "demo#2"]);
+    assert_eq!(scoped_bad.value["unreadable"], json!(["demo.99"]));
+    assert!(!scoped_bad.text.contains("my_2erepo.98"));
+
+    // Invalid flags and values are rejected with Usage (exit 2) before connecting.
+    for bad in [
+        "costs extra",
+        "costs --unknown",
+        "costs --repo",
+        "costs --repo=",
+        "costs --repo .bad",
+        "costs --repo bad/repo",
+        "costs --repo a --repo b",
+        "costs --limit",
+        "costs --limit=",
+        "costs --limit 0",
+        "costs --limit=0",
+        "costs --limit -1",
+        "costs --limit +1",
+        "costs --limit abc",
+        "costs --limit 1.5",
+        "costs --limit 99999999999999999999999999999",
+        "costs --limit 1 --limit 2",
+    ] {
+        let parse_err = command::parse(&words(bad)).unwrap_err();
+        assert_eq!(exit_code_for(&parse_err), 2, "parse {bad}: {parse_err:#}");
+        let run_err = run(bad).await.unwrap_err();
+        assert_eq!(exit_code_for(&run_err), 2, "run {bad}: {run_err:#}");
+    }
+}
+
+#[tokio::test]
+async fn usage_pr_and_costs_json_and_errors_through_kit() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub: Arc<dyn Hub> = Arc::new(bus.connect("usage"));
+
+    let in_review = contract_json("usage/doc.usage.cost.v1.examples/ok/in-review.json");
+    let key = cost::cost_doc_name("hgl-ai", 2410).unwrap();
+    hub.doc_create(&key, in_review.clone()).await.unwrap();
+    hub.doc_create("doc.usage.cost.hgl-ai.9999", json!("junk"))
+        .await
+        .unwrap();
+
+    // `usage pr --json` returns the raw doc.usage.cost.v1 document.
+    let (code, out, err) = invoke_cli(hub.clone(), "usage pr hgl-ai#2410 --json").await;
+    assert_eq!((code, err.as_str()), (0, ""));
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed, in_review);
+
+    // `usage pr` missing returns exit 1 with structured error JSON.
+    let (code, out, err) = invoke_cli(hub.clone(), "usage pr demo#404 --json").await;
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("no cost record for pull request demo#404"),
+        "{err}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({
+            "repo": "demo",
+            "pr": 404,
+            "error": "no cost record for pull request demo#404"
+        })
+    );
+
+    // `usage pr` unreadable returns exit 1 with unreadable key in JSON.
+    let (code, out, err) = invoke_cli(hub.clone(), "usage pr hgl-ai#9999 --json").await;
+    assert_eq!(code, 1);
+    assert!(err.contains("cannot be read"), "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({
+            "repo": "hgl-ai",
+            "pr": 9999,
+            "unreadable": ["hgl-ai.9999"],
+            "error": "doc.usage.cost.hgl-ai.9999 cannot be read"
+        })
+    );
+
+    // `usage pr` malformed exits 2 with empty stdout.
+    let (code, out, err) = invoke_cli(hub.clone(), "usage pr bad --json").await;
+    assert_eq!((code, out.as_str()), (2, ""));
+    assert!(err.starts_with("usage: "), "{err}");
+
+    // `usage costs --repo --limit --json` returns structured JSON with costs and unreadable.
+    let cmd = "usage costs --repo hgl-ai --limit 1 --json";
+    let (code, out, err) = invoke_cli(hub.clone(), cmd).await;
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({
+            "costs": [in_review],
+            "unreadable": ["hgl-ai.9999"]
+        })
+    );
+
+    // `usage costs` invalid --limit exits 2 with empty stdout.
+    let (code, out, err) = invoke_cli(hub, "usage costs --limit 0 --json").await;
+    assert_eq!((code, out.as_str()), (2, ""));
+    assert!(err.starts_with("usage: "), "{err}");
 }
