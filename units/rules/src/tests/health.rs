@@ -155,24 +155,46 @@ fn health_fails_on_missing_or_bad_rules_hub_settings() {
         ),
         (format!("[rules.hub]\nurl = '   '\n{cred_line}\n"), ""),
         (
+            format!("[rules.hub]\nurl = 'nats://hub.example.invalid:badport'\n{cred_line}\n"),
+            "",
+        ),
+        (
+            format!("[rules.hub]\nurl = 'nats://hub.example.invalid:99999'\n{cred_line}\n"),
+            "",
+        ),
+        (
+            format!(
+                "[rules.hub]\n\
+                 url = 'nats://user:badport-secret@hub.example.invalid:badport'\n\
+                 {cred_line}\n"
+            ),
+            "badport-secret",
+        ),
+        (
+            format!("[rules.hub]\nurl = 'nats://:4222'\n{cred_line}\n"),
+            "",
+        ),
+        (
             format!("[rules.hub]\nurl = \"nats://secret\\nforged\"\n{cred_line}\n"),
             "forged",
         ),
     ];
     for (body, forbidden) in bad_cases {
         std::fs::write(&host, &body).unwrap();
-        let (code, out, err) = run_cli(&host, &["rules", "health", "--json"], "");
-        assert_eq!(code, EXIT_FAIL, "{body}");
-        assert!(err.contains("a check failed"), "{body}: {err}");
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_health_v1(&v);
-        assert_eq!(check_names(&v), ["settings", "defaults"], "{body}: {v}");
-        assert_eq!(v["checks"][0]["level"], "fail", "{body}: {v}");
-        assert!(v["checks"][0]["fix"].is_string(), "{body}: {v}");
-        assert_eq!(v["checks"][1]["level"], "ok", "{body}: {v}");
-        if !forbidden.is_empty() {
-            let msg = format!("{body} leaked {forbidden}: {out}");
-            assert!(!out.contains(forbidden), "{msg}");
+        for args in forms {
+            let (code, out, err) = run_cli(&host, args, "");
+            assert_eq!(code, EXIT_FAIL, "{args:?} {body}");
+            assert!(err.contains("a check failed"), "{body}: {err}");
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_health_v1(&v);
+            assert_eq!(check_names(&v), ["settings", "defaults"], "{body}: {v}");
+            assert_eq!(v["checks"][0]["level"], "fail", "{body}: {v}");
+            assert!(v["checks"][0]["fix"].is_string(), "{body}: {v}");
+            assert_eq!(v["checks"][1]["level"], "ok", "{body}: {v}");
+            if !forbidden.is_empty() {
+                let msg = format!("{body} leaked {forbidden}: {out}");
+                assert!(!out.contains(forbidden), "{msg}");
+            }
         }
     }
 }
@@ -336,27 +358,55 @@ fn health_rejects_extra_args_and_request_with_usage() {
 }
 
 #[test]
-fn health_redacts_url_credentials_and_escapes_control_characters() {
+fn health_omits_url_userinfo_and_escapes_control_characters() {
     let dir = OwnedDir::new("rules-health-redact").unwrap();
     let cred = dir.path().join("cred\nFAIL defaults: forged\x1b[31m.nk");
     std::fs::write(&cred, "seed").unwrap();
     let host = dir.path().join("host.toml");
-    let secret = "supersecretpass123";
-    let url = format!("nats://user:{secret}@hub.example.invalid:4222");
-    write_host(&host, &url, &cred);
 
-    let (code, out, err) = run_cli(&host, &["rules", "health"], "");
-    assert_eq!((code, err.as_str()), (EXIT_OK, ""));
-    assert_eq!(out.lines().count(), 4, "{out}");
-    assert!(!out.contains(secret), "{out}");
-    assert!(!out.contains('\x1b'), "{out}");
-    assert!(out.contains("[redacted]"), "{out}");
-    assert!(out.contains(r"\nFAIL defaults: forged"), "{out}");
-    assert!(out.contains(r"\u{1b}"), "{out}");
+    let cases: [(&str, &str, &[&str]); 4] = [
+        (
+            "nats://alice-user:supersecretpass123@hub.example.invalid:4222",
+            "url=nats://hub.example.invalid:4222 (",
+            &["alice-user", "supersecretpass123"],
+        ),
+        (
+            "bob-user:example-pass-456@hub.example.invalid:4222",
+            "url=nats://hub.example.invalid:4222 (",
+            &["bob-user", "example-pass-456"],
+        ),
+        (
+            "bare-secret-789@hub.example.invalid:4222",
+            "url=nats://hub.example.invalid:4222 (",
+            &["bare-secret-789"],
+        ),
+        (
+            "tls://carol-user:tls-secret-999@hub.example.invalid:4222",
+            "url=tls://hub.example.invalid:4222 (",
+            &["carol-user", "tls-secret-999"],
+        ),
+    ];
+    for (url, expected, leaks) in cases {
+        write_host(&host, url, &cred);
+        let (code, out, err) = run_cli(&host, &["rules", "health"], "");
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""), "{url}");
+        assert_eq!(out.lines().count(), 4, "{out}");
+        assert!(out.contains(expected), "{url}: {out}");
+        assert!(!out.contains('\x1b'), "{out}");
+        assert!(out.contains(r"\nFAIL defaults: forged"), "{out}");
+        assert!(out.contains(r"\u{1b}"), "{out}");
+        for leak in leaks {
+            assert!(!out.contains(leak), "{url} leaked {leak}: {out}");
+        }
 
-    let (code, json_out, err) = run_cli(&host, &["rules", "health", "--json"], "");
-    assert_eq!((code, err.as_str()), (EXIT_OK, ""));
-    assert!(!json_out.contains(secret), "{json_out}");
-    let v: Value = serde_json::from_str(&json_out).unwrap();
-    assert_health_v1(&v);
+        let (code, json_out, err) = run_cli(&host, &["rules", "health", "--json"], "");
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""), "{url}");
+        assert!(json_out.contains(expected), "{url}: {json_out}");
+        for leak in leaks {
+            let msg = format!("{url} leaked {leak}: {json_out}");
+            assert!(!json_out.contains(leak), "{msg}");
+        }
+        let v: Value = serde_json::from_str(&json_out).unwrap();
+        assert_health_v1(&v);
+    }
 }

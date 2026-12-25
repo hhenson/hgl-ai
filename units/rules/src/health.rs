@@ -3,6 +3,7 @@
 
 use crate::{validate, ways};
 use anyhow::Result;
+use async_nats::ServerAddr;
 use hgl_ai_kit::UtcClock;
 use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
 use hgl_ai_kit::hub::nats::NatsHub;
@@ -188,12 +189,18 @@ fn check_settings(ctx: &Ctx) -> (Check, Option<settings::HubSettings>) {
             return (Check::fail("settings", detail, fix), None);
         }
     };
-    if cfg.hub.url.trim().is_empty() || cfg.hub.url.chars().any(char::is_control) {
+    let addr = if cfg.hub.url.chars().any(char::is_control) {
+        None
+    } else {
+        cfg.hub.url.parse::<ServerAddr>().ok()
+    };
+    let Some(addr) = addr else {
         let detail = format!("[rules.hub] of {shown_host}: invalid `url`");
         let fix = "set [rules.hub] url in the host file";
         return (Check::fail("settings", detail, fix), None);
-    }
-    let shown_url = clean_detail(cfg.hub.url.trim());
+    };
+    let display_url = format!("{}://{}:{}", addr.scheme(), addr.host(), addr.port());
+    let shown_url = clean_detail(&display_url);
     let detail = format!("url={shown_url} ({shown_host})");
     (Check::ok("settings", detail), Some(cfg.hub))
 }
