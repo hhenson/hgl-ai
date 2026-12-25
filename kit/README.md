@@ -301,8 +301,10 @@ stop_for = "60s"   # the default; from 1s to 3600s
 - After `stop_for` a stop still waits for its readers (above). Keep the sum under
   `TimeoutStopSec`, 90 s by default: systemd kills what is left then.
 - What the program runs beside `join` goes on until `join` returns.
-- A program that stops its service by itself calls `stop` or `stop_unless`, which do not
-  listen. One that only awaits `Running::wait` is ended by the signal at once.
+- A program that listens for SIGTERM itself, since it also stops for another reason, calls
+  `stop_in_time` at the signal: the same stop, with `stop_for` (hgl-ai#5062). `stop` has no
+  limit, and `stop_unless` has the program's own. None of the three listens. One that only
+  awaits `Running::wait` is ended by the signal at once.
 - Where a former process still holds a message, as where it was killed, or the hub gave one
   to its last pull after its end, the check `messages` of health warns: `waits for a message
   that the former process holds, until TIME`. That is for what the service consumes, once a

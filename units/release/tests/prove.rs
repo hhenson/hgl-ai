@@ -2889,7 +2889,7 @@ async fn a_second_attempt_that_is_cut_off_anywhere_is_one_attempt() {
     }
 }
 
-/// Every check holds, and the unit does not publish yet: the operator is told with the way, the
+/// Every check held, and the unit does not publish yet: the operator is told with the way, the
 /// owner releases it by hand, and the run ends for the next one.
 #[tokio::test]
 async fn a_run_that_is_proven_names_the_way_to_its_release() {
@@ -2897,7 +2897,7 @@ async fn a_run_that_is_proven_names_the_way_to_its_release() {
     case.prepare().await;
     assert_eq!(states(&case.all_pass().await), DONE);
     let text = case.status().await;
-    let shown = "stop at rehearsal: Every check holds";
+    let shown = "stop at rehearsal: Every check held at ";
     let command = "    hgl-ai release withdraw hgraph\n";
     assert!(text.contains(shown) && text.contains(command), "{text}");
     case.unheard().await;
@@ -2912,6 +2912,64 @@ async fn a_run_that_is_proven_names_the_way_to_its_release() {
         (&next["version"], &next["commit"]),
         (&json!("0.9.43"), &json!(fix))
     );
+}
+
+/// After every check held, a blocker is opened, the tests of a proof are replaced, or somebody
+/// whom `status_by` does not name sets the commit status. The unit
+/// does not look at those again yet, so `status` and the alert say when they held and what to
+/// see to first, and not that they hold.
+#[tokio::test]
+async fn a_proven_run_does_not_call_old_checks_current() {
+    for since in ["label", "title", "tests", "status"] {
+        let case = Case::new().await;
+        case.prepare().await;
+        case.bench.clock.advance(Duration::minutes(2));
+        let run = case.all_pass().await;
+        assert_eq!(states(&run), DONE);
+        let held = utc_stamp(case.bench.now());
+        case.bench.clock.advance(Duration::minutes(1));
+        let opened = async |title: &str, label: &str| {
+            case.open(700, title, &[label]);
+            case.says(json!({
+                "kind": "issue-labelled", "number": 700, "title": title, "names": [label],
+            }))
+            .await;
+        };
+        match since {
+            "label" => opened("A key is lost", "release-blocker").await,
+            "title" => opened("[P1] A key is lost", "bug").await,
+            "tests" => {
+                let tests = row(&run, "linux-x86_64")["run"].as_str().unwrap();
+                let by = json!({ "by": "20261224-060000-0000ff", "override": "fresh" });
+                let replaced = |run: &mut Value| run["replaced"] = by;
+                case.fleet.change_run(tests, replaced).await;
+            }
+            _ => case.windows(&case.first, "success", "somebody"),
+        }
+        case.look().await;
+        case.unheard().await;
+        assert_eq!(case.bench.causes(), ["not_served rehearsal"]);
+        let alert = case.bench.alerts()[0].2["reason"].take();
+        let cut = &case.first[..12];
+        for said in [case.status().await, alert.as_str().unwrap().to_owned()] {
+            for part in [
+                &format!("Every check held at {held}, "),
+                "has not looked at the proofs and the blockers since",
+                "First see that they hold now",
+                "No open issue of hgraph has the label `release-blocker`, or the label `bug` and \
+                 a title that starts with `[P1]`, or with `P1` and no letter or digit right \
+                 after it.",
+                "No build or test run of the proofs was replaced",
+                &format!(
+                    "Each of these commit statuses of {cut} is `success`, set by a login that \
+                     `status_by` of [release.prepare] names: `windows`."
+                ),
+            ] {
+                assert!(said.contains(part), "{since}: {part}: {said}");
+            }
+            assert!(!said.contains("Every check holds"), "{said}");
+        }
+    }
 }
 
 /// Change a document of the unit as nothing in it would.
@@ -3015,7 +3073,7 @@ async fn a_landing_whose_row_cannot_be_read_does_not_pass() {
 }
 
 /// What a proven run waits for cannot be read: neither `status` nor an alert says that every
-/// check holds. Once it can be read, that is said again.
+/// check held. Once it can be read, that is said again.
 #[tokio::test]
 async fn a_proven_run_whose_waits_cannot_be_read_is_not_called_ready() {
     let case = Case::new().await;
@@ -3042,7 +3100,7 @@ async fn a_proven_run_whose_waits_cannot_be_read_is_not_called_ready() {
     let text = &shown.text;
     assert!(text.contains(&format!("    {command}\n")), "{text}");
     assert!(text.contains(key), "{text}");
-    assert!(!text.contains("Every check holds"), "{text}");
+    assert!(!text.contains("Every check held"), "{text}");
     let stops = shown.value["releases"][0]["stops"].as_array().unwrap();
     assert_eq!(stops.len(), 1, "{stops:?}");
     assert_eq!(stops[0]["step"], "waits");
@@ -3051,7 +3109,7 @@ async fn a_proven_run_whose_waits_cannot_be_read_is_not_called_ready() {
     unit.doc_update(key, good.value, old.revision)
         .await
         .unwrap();
-    assert!(case.status().await.contains("Every check holds"));
+    assert!(case.status().await.contains("Every check held"));
 }
 
 /// A run that is over leaves rows behind. The next one takes away what is out, and what never

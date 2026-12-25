@@ -1,0 +1,16 @@
+{
+  "args": [
+    "release",
+    "host-a=demo=12",
+    "--at",
+    "20261224T220800Z-host-a-impl-demo-12-1-1",
+    "--reason",
+    "the bridge's restart cut the turn and its claim stayed",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "error": "process 4711 runs in host-a=demo=12",
+    "code": "running"
+  }
+}

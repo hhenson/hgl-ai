@@ -307,7 +307,13 @@ async fn real_process_master_dials_lan_then_falls_back_to_tailscale() {
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path().canonicalize().unwrap();
     let program = state.join("ssh");
-    fs::copy("tests/support/master-ssh", &program).unwrap();
+    // A child copies it: a program that a fork of this process has open for writing does not
+    // start (ETXTBSY).
+    let copied = std::process::Command::new("cp")
+        .arg("tests/support/master-ssh")
+        .arg(&program)
+        .status();
+    assert!(copied.unwrap().success());
     let conn = Conn::scripted_master(program, &state);
     let ip = wired();
     let r = resolver(22, true);

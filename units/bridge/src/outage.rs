@@ -379,7 +379,7 @@ impl Hub for Link {
         self.hub.events_tail().await
     }
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
-        self.hub.stream_state(of).await
+        self.wait(of, |_| self.hub.stream_state(of)).await
     }
     async fn event_next(
         &self,

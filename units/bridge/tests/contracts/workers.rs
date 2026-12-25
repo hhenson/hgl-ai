@@ -1847,6 +1847,7 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
         .id("answer")
         .about(kit::About {
             ask: Some(sent.env.id.clone()),
+            head: Some(H1.into()),
             ..demo()
         });
     let place = tester
@@ -3328,6 +3329,7 @@ async fn writer_starts_and_ends_pair_as_the_coordinator_reads_them() {
     .unwrap();
     let about = kit::About {
         ask: Some("req-0104-7c1e".into()),
+        head: pass["body"]["head"].as_str().map(Into::into),
         ..demo()
     };
     let to = json!(worker("impl"));
@@ -4003,6 +4005,7 @@ async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
     .unwrap();
     let about = kit::About {
         ask: Some("req-0104-7c1e".into()),
+        head: pass["body"]["head"].as_str().map(Into::into),
         ..demo()
     };
     let to = json!(worker("impl"));

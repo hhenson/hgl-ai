@@ -558,7 +558,13 @@ pub async fn read(hub: &dyn Hub, cmd: &Cmd) -> Result<Done> {
                         && search.as_deref().is_none_or(|q| t.matches(q))
                 })
                 .collect();
-            let text: String = rows.iter().map(|t| store::line(t) + "\n").collect();
+            let mut text: String = rows.iter().map(|t| store::line(t) + "\n").collect();
+            if *open && rows.iter().any(|t| t.kind == ThreadKind::Question) {
+                text.push_str(&format!(
+                    "The operator ends a question that nothing will answer with {}\n",
+                    way::close("ID")
+                ));
+            }
             let value = json!({ "threads": rows, "unreadable": bad });
             if bad.is_empty() {
                 return Ok(Done::new(value, text));

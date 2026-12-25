@@ -117,6 +117,7 @@ const KEYS: [Key; 19] = [
     },
     Key {
         name: "text_kib",
+        // The least is `model::TEXT_MIN`.
         range: 1..=64,
         slot: |t| &mut t.text_kib,
     },
