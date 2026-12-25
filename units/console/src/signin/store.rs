@@ -18,6 +18,7 @@ use super::auth::{AuthError, random_hex};
 
 const PASSKEYS: &str = "passkeys.json";
 const SIGNED_OUT: &str = "signed-out.json";
+const COOKIE_KEY: &str = "cookie.key";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StoredPasskey {
@@ -299,7 +300,7 @@ impl Files {
         std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
         make.create(dir).map_err(|e| setup(dir, e))?;
         private(dir)?;
-        let key_path = dir.join("cookie.key");
+        let key_path = dir.join(COOKIE_KEY);
         let key = match read_secret(&key_path) {
             Ok(k) => hex::decode(k).map_err(|e| setup(&key_path, e))?,
             Err(_) if !key_path.exists() => {
@@ -433,6 +434,22 @@ fn made(dir: &Path) -> Result<Files, AuthError> {
         return Err(setup(dir, "no passkey was registered there"));
     }
     Files::open(dir)
+}
+
+/// How many passkeys `dir` holds, or why the service cannot use it. It writes nothing, and
+/// a file that the service has yet to make is no fault.
+pub(crate) fn look(dir: &Path) -> Result<usize, AuthError> {
+    private(dir)?;
+    let key = dir.join(COOKIE_KEY);
+    hex::decode(text_of(&key)?).map_err(|e| setup(&key, e))?;
+    let files = Files {
+        dir: dir.to_owned(),
+        key: Vec::new(),
+        kept: Mutex::default(),
+        signed_out: Mutex::default(),
+    };
+    files.readable()?;
+    Ok(files.known()?.len())
 }
 
 /// The passkeys in `dir`, each user's in the order in which they were added.

@@ -128,8 +128,10 @@ fn healthy_config_passes_for_both_health_and_coordinator_health() {
     assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
     let checks = parsed["checks"].as_array().unwrap();
     assert_eq!(checks.len(), 4);
-    let name = |c: &Value| c["name"].as_str().unwrap();
-    let names: Vec<&str> = checks.iter().map(name).collect();
+    let mut names = Vec::new();
+    for check in checks {
+        names.push(check["name"].as_str().unwrap());
+    }
     assert_eq!(names, ["settings", "credential", "landing", "tuning"]);
     assert!(checks.iter().all(|c| c["level"] == "ok"), "{parsed}");
 

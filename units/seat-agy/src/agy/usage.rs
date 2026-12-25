@@ -401,7 +401,7 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
         agy: &cfg.program,
         env: &cfg.env,
         dir: &dir,
-        timeout: cfg.usage_timeout,
+        timeout: cfg.usage_timeout(),
         cleanup: cfg.cleanup(),
     };
     probe(src).await?;

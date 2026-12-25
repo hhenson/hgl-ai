@@ -43,6 +43,7 @@
 pub mod admission;
 pub mod container;
 mod draining;
+pub mod dry_run;
 pub mod health;
 mod lines;
 pub use lines::SoftLimits;

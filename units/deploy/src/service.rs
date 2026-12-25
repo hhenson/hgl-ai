@@ -1,6 +1,11 @@
 use super::*;
 use end::EndState;
-use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
+use hgl_ai_kit::{
+    Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome,
+    command::{Done, Usage},
+    hub::is_id,
+    way::{SKIP, UNSKIP},
+};
 use limits::{Limits, Live};
 use nkeys::KeyPair;
 use proof::{Cancelled, Flight, Proof, Replaced, Roll, Spoilt, Unprovided};
@@ -1635,71 +1640,390 @@ impl Unit for Deploy {
     }
 }
 
+const OVERRIDE_WAYS: [&str; 4] = ["roll", "end", SKIP, UNSKIP];
+const MAX_REASON_CHARS: usize = 4096;
+
+const OVERRIDE_USAGE: &str = "\
+usage: hgl-ai deploy override WAY ITEM --reason TEXT [--thread ID] [--id ID]
+  roll UNIT@VERSION [--build BUILD ...]   roll a landed version past a missing or failed proof
+  end FLIGHT                              end a flight whose unit is broken or whose host is gone
+  skip MESSAGE                            set a stuck message aside
+  unskip MESSAGE                          give a set-aside message again";
+
+const COMMAND_USAGE: &str = "expected deploy status, deploy rollback UNIT, \
+    deploy override [roll UNIT@VERSION | end FLIGHT | skip MESSAGE | unskip MESSAGE], \
+    or restart HOST";
+
+/// `deploy override` (or bare `override`) alone lists the unit's override ways offline.
+pub fn override_ways(args: &[String]) -> Option<Done> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if matches!(words.as_slice(), ["deploy", "override"] | ["override"]) {
+        let text = format!("{OVERRIDE_USAGE}\n");
+        Some(Done::new(json!(OVERRIDE_WAYS), text))
+    } else {
+        None
+    }
+}
+
+fn override_usage(why: impl std::fmt::Display) -> anyhow::Error {
+    Usage(format!("{why}\n{OVERRIDE_USAGE}")).into()
+}
+
+fn skip_override_draft(way: &str, args: &[&str]) -> Result<Draft> {
+    let [message, options @ ..] = args else {
+        return Err(override_usage(format!("{way} needs a message")));
+    };
+    if !is_id(message) {
+        return Err(override_usage(format!("{message:?} is not a message id")));
+    }
+    let (mut reason, mut thread, mut id) = (None, None, None);
+    let mut rest = options;
+    while let [flag, tail @ ..] = rest {
+        let slot = match *flag {
+            "--reason" => &mut reason,
+            "--thread" => &mut thread,
+            "--id" => &mut id,
+            _ => return Err(override_usage(format!("unknown override option {flag:?}"))),
+        };
+        let [value, tail @ ..] = tail else {
+            return Err(override_usage(format!("{flag} needs a value")));
+        };
+        if value.starts_with("--") {
+            return Err(override_usage(format!("{flag} needs a value")));
+        }
+        if slot.replace(*value).is_some() {
+            return Err(override_usage(format!("{flag} is given twice")));
+        }
+        rest = tail;
+    }
+    let reason = reason
+        .filter(|r| !r.trim().is_empty())
+        .ok_or_else(|| override_usage("--reason required"))?;
+    if reason.chars().count() > MAX_REASON_CHARS {
+        let why = format!("--reason is over {MAX_REASON_CHARS} characters");
+        return Err(override_usage(why));
+    }
+    if let Some(id) = id.filter(|id| !is_id(id)) {
+        return Err(override_usage(format!("--id {id:?} is not a request id")));
+    }
+    let mut body = json!({ "way": way, "item": { "id": message }, "reason": reason });
+    if let Some(thread) = thread {
+        body["thread"] = json!(thread);
+    }
+    let ov: Override = serde_json::from_value(body.clone())?;
+    ov.check().map_err(override_usage)?;
+    if let Err(why) = Schemas::built()?.check("override.deploy.v1", &body) {
+        let detail = match thread {
+            Some(t) => format!("{why} (check --thread {t:?})"),
+            None => why.to_string(),
+        };
+        return Err(override_usage(detail));
+    }
+    let mut draft = Draft::new("req.deploy.override", body);
+    if let Some(id) = id {
+        draft = draft.id(id);
+    }
+    Ok(draft)
+}
+
+async fn rollback_command(h: &dyn Hub, unit: &str) -> Result<Value> {
+    let mut pair = None;
+    for key in h.doc_keys("doc.deploy.host.").await? {
+        let d = h.doc_get(&key).await?.context("missing report")?;
+        let r = &d.value["units"][unit];
+        // One that the host's settings no longer hold has no version to go back
+        // from, and gets no order (`Proof::host`).
+        let left = !r.is_null() && serde_json::from_value::<Record>(r.clone())?.left();
+        if !r.is_null() && !left {
+            let version = r["prior"].as_str().context("no previous version")?;
+            let installed = r["installed"].as_str();
+            let prior = installed.context("unknown installed version")?;
+            let body = json!({ "unit": unit, "version": version, "prior": prior });
+            ensure!(
+                pair.as_ref().is_none_or(|p| *p == body),
+                "hosts disagree on rollback, `hgl-ai deploy override roll {unit}@VERSION \
+                 --reason TEXT` names one version for all"
+            );
+            pair = Some(body);
+        }
+    }
+    let body = pair.context("unknown unit")?;
+    ask(h, ask_wait(h).await, Draft::new("req.deploy.roll", body)).await
+}
+
+async fn roll_override_command(h: &dyn Hub, target: &str, flags: &[&str]) -> Result<Value> {
+    let (pairs, rest) = flags.as_chunks::<2>();
+    ensure!(rest.is_empty(), "missing option value");
+    let body = json!({ "way": "roll", "item": { "id": target } });
+    let mut draft = Draft::new("req.deploy.override", body);
+    let mut builds = Map::new();
+    for &[flag, value] in pairs {
+        match flag {
+            "--build" => {
+                ensure!(build_id(value), "invalid build");
+                let key = format!("doc.builder.build.{value}");
+                let d = h.doc_get(&key).await?.context("unknown build")?;
+                let prev = builds.insert(proof::platform(&d.value), value);
+                ensure!(prev.is_none(), "duplicate platform");
+            }
+            "--reason" => draft.body["reason"] = json!(value),
+            "--thread" => draft.body["thread"] = json!(value),
+            "--id" => draft = draft.id(value),
+            _ => bail!("unknown override option"),
+        }
+    }
+    let reason = string(&draft.body["reason"]);
+    ensure!(!reason.trim().is_empty(), "--reason required");
+    if !builds.is_empty() {
+        draft.body["builds"] = json!(builds);
+    }
+    ask(h, ask_wait(h).await, draft).await
+}
+
+async fn end_override_command(h: &dyn Hub, flight: &str, flags: &[&str]) -> Result<Value> {
+    let (pairs, rest) = flags.as_chunks::<2>();
+    ensure!(rest.is_empty(), "missing option value");
+    let mut body = json!({ "way": "end", "item": { "id": flight } });
+    let mut id = hgl_ai_kit::hub::new_id();
+    for &[flag, value] in pairs {
+        match flag {
+            "--reason" => body["reason"] = json!(value),
+            "--thread" => body["thread"] = json!(value),
+            "--id" => id = value.into(),
+            _ => bail!("unknown override option"),
+        }
+    }
+    let reason = string(&body["reason"]);
+    ensure!(!reason.trim().is_empty(), "--reason required");
+    let draft = Draft::new("req.deploy.override", body).id(&id);
+    match ask(h, ask_wait(h).await, draft).await {
+        // It is taken, or will be. Asked again under this ID, it is not another.
+        Err(e) if e.is::<NoAnswer>() => Ok(json!({ "id": id, "state": "pending" })),
+        Ok(done) => Ok(json!({ "id": id, "state": "done", "result": done })),
+        Err(e) => Err(e),
+    }
+}
+
 pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(){
-        ["deploy","status",flags @ ..]=>{
-            let filter=status::StatusFilter::parse(flags)?;
-            status::query(h,&filter).await
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["deploy", "status", flags @ ..] => {
+            let filter = status::StatusFilter::parse(flags)?;
+            status::query(h, &filter).await
         }
-        ["deploy","rollback",unit]=>{
-            let mut pair=None;
-            for key in h.doc_keys("doc.deploy.host.").await?{
-                let d=h.doc_get(&key).await?.context("missing report")?;
-                let r=&d.value["units"][unit];
-                // One that the host's settings no longer hold has no version to go back
-                // from, and gets no order (`Proof::host`).
-                let left=!r.is_null() && serde_json::from_value::<Record>(r.clone())?.left();
-                if !r.is_null() && !left{
-                    let body=json!({"unit":unit,"version":r["prior"].as_str().context("no previous version")?,"prior":r["installed"].as_str().context("unknown installed version")?});
-                    ensure!(pair.as_ref().is_none_or(|p|*p==body),"hosts disagree on rollback, `hgl-ai deploy override roll {unit}@VERSION --reason TEXT` names one version for all");
-                    pair=Some(body);
-                }
-            }
-            ask(h,ask_wait(h).await,Draft::new("req.deploy.roll",pair.context("unknown unit")?)).await
+        ["deploy", "rollback", unit] => rollback_command(h, unit).await,
+        ["deploy", "override"] | ["override"] => Ok(json!(OVERRIDE_WAYS)),
+        ["deploy", "override", "roll", target, flags @ ..] => {
+            roll_override_command(h, target, flags).await
         }
-        ["deploy","override","roll",target,flags @ ..]=>{
-            ensure!(flags.len()%2==0,"missing option value");
-            let mut draft=Draft::new("req.deploy.override",json!({"way":"roll","item":{"id":target}}));
-            let mut builds=Map::new();
-            for pair in flags.as_chunks::<2>().0{
-                let value=pair[1];
-                match pair[0]{
-                    "--build"=>{
-                        ensure!(build_id(value),"invalid build");
-                        let d=h.doc_get(&format!("doc.builder.build.{value}")).await?.context("unknown build")?;
-                        ensure!(builds.insert(proof::platform(&d.value),value).is_none(),"duplicate platform");
-                    }
-                    "--reason"=>draft.body["reason"]=json!(value),
-                    "--thread"=>draft.body["thread"]=json!(value),
-                    "--id"=>draft=draft.id(value),
-                    _=>bail!("unknown override option"),
-                }
-            }
-            ensure!(!string(&draft.body["reason"]).trim().is_empty(),"--reason required");
-            if !builds.is_empty(){draft.body["builds"]=json!(builds);}
-            ask(h,ask_wait(h).await,draft).await
+        ["deploy", "override", "end", flight, flags @ ..] => {
+            end_override_command(h, flight, flags).await
         }
-        ["deploy","override","end",flight,flags @ ..]=>{
-            ensure!(flags.len()%2==0,"missing option value");
-            let mut body=json!({"way":"end","item":{"id":flight}});
-            let mut id=hgl_ai_kit::hub::new_id();
-            for pair in flags.as_chunks::<2>().0{
-                match pair[0]{
-                    "--reason"=>body["reason"]=json!(pair[1]),
-                    "--thread"=>body["thread"]=json!(pair[1]),
-                    "--id"=>id=pair[1].into(),
-                    _=>bail!("unknown override option"),
-                }
-            }
-            ensure!(!string(&body["reason"]).trim().is_empty(),"--reason required");
-            match ask(h,ask_wait(h).await,Draft::new("req.deploy.override",body).id(&id)).await{
-                // It is taken, or will be. Asked again under this ID, it is not another.
-                Err(e) if e.is::<NoAnswer>()=>Ok(json!({"id":id,"state":"pending"})),
-                Ok(done)=>Ok(json!({"id":id,"state":"done","result":done})),
-                Err(e)=>Err(e),
-            }
+        ["deploy", "override", way @ (SKIP | UNSKIP), rest @ ..]
+        | ["override", way @ (SKIP | UNSKIP), rest @ ..] => {
+            let draft = skip_override_draft(way, rest)?;
+            ask(h, ask_wait(h).await, draft).await
         }
-        ["restart",host]=>restart::request(h,host).await,
-        _=>Err(hgl_ai_kit::command::Usage("expected deploy status, deploy rollback UNIT, deploy override roll UNIT@VERSION, deploy override end FLIGHT, or restart HOST".into()).into())
+        ["restart", host] => restart::request(h, host).await,
+        _ => Err(Usage(COMMAND_USAGE.into()).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt as _;
+    use hgl_ai_kit::command::{Command, Ctx as CliCtx, EXIT_OK, run as run_cli};
+    use hgl_ai_kit::hub::memory::MemoryHub;
+
+    struct OfflineOnly;
+
+    impl Command for OfflineOnly {
+        fn unit(&self) -> &str {
+            "deploy"
+        }
+        fn version(&self) -> &str {
+            "0.1.0"
+        }
+        fn run(&self, ctx: &CliCtx) -> Result<Done> {
+            override_ways(&ctx.args).context("would connect to hub")
+        }
+    }
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    fn call_offline(args: &[String]) -> (i32, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut input = std::io::empty();
+        let code = run_cli(&OfflineOnly, args, &mut input, &mut out, &mut err);
+        let out = String::from_utf8(out).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        (code, out, err)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn override_ways_lists_all_ways_offline_as_text_and_json() {
+        let expected = json!(["roll", "end", "skip", "unskip"]);
+
+        let (code, plain, err) = call_offline(&words(&["deploy", "override"]));
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        assert!(plain.contains("usage: hgl-ai deploy override"), "{plain}");
+        for way in ["roll", "end", "skip", "unskip"] {
+            assert!(plain.contains(way), "{plain}");
+        }
+
+        let (code, bare, err) = call_offline(&words(&["override"]));
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(bare, plain);
+
+        for args in [
+            words(&["deploy", "override", "--json"]),
+            words(&["override", "--json"]),
+        ] {
+            let (code, out, err) = call_offline(&args);
+            assert_eq!(code, EXIT_OK);
+            assert!(err.is_empty(), "{err}");
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed, expected);
+        }
+
+        for other in [
+            words(&[]),
+            words(&["deploy"]),
+            words(&["deploy", "status"]),
+            words(&["deploy", "override", "skip", "m1", "--reason", "stuck"]),
+        ] {
+            assert!(override_ways(&other).is_none(), "{other:?}");
+        }
+
+        let (mem, _clock) = MemoryHub::scripted();
+        let hub = mem.connect("operator");
+        let deploy_ov = words(&["deploy", "override"]);
+        let bare_ov = words(&["override"]);
+        assert_eq!(command(&hub, &deploy_ov).await.unwrap(), expected);
+        assert_eq!(command(&hub, &bare_ov).await.unwrap(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skip_and_unskip_validate_arguments_before_sending() {
+        let (mem, _clock) = MemoryHub::scripted();
+        mem.only("req.deploy.override", &["operator"]);
+        let hub = mem.connect("operator");
+        for line in [
+            "deploy override skip",
+            "deploy override unskip",
+            "override skip",
+            "deploy override skip bad.id --reason stuck",
+            "deploy override skip msg-1",
+            "deploy override skip msg-1 --reason",
+            "deploy override skip msg-1 --reason a --thread",
+            "deploy override skip msg-1 --reason a --id",
+            "deploy override skip msg-1 --reason a --reason b",
+            "deploy override skip msg-1 --reason a --thread q-0123abcd --thread q-0123abcd",
+            "deploy override skip msg-1 --reason a --id r1 --id r2",
+            "deploy override skip msg-1 --build 20261218-021505-7f3a05 --reason a",
+            "deploy override skip msg-1 --reason a --id bad.id",
+            "deploy override skip msg-1 --reason a --thread not-a-thread",
+            "deploy override skip msg-1 --reason --id",
+            "deploy override unskip msg-1 --reason --thread",
+            "deploy override skip msg-1 --reason --id r1",
+            "deploy override skip msg-1 --thread --reason stuck",
+            "deploy override skip msg-1 --id --reason stuck",
+        ] {
+            let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            let err = command(&hub, &args).await.unwrap_err();
+            assert!(err.is::<Usage>(), "{line}: {err:#}");
+        }
+
+        let empty_id = words(&["deploy", "override", "unskip", "", "--reason", "stuck"]);
+        let blank_reason = words(&["deploy", "override", "unskip", "m", "--reason", "   "]);
+        let mut long_id = words(&["deploy", "override", "skip", "m", "--reason", "stuck"]);
+        long_id[3] = "x".repeat(161);
+        let mut long_reason = words(&["deploy", "override", "skip", "m", "--reason", "r"]);
+        long_reason[5] = "r".repeat(MAX_REASON_CHARS + 1);
+        for args in [empty_id, blank_reason, long_id, long_reason] {
+            let err = command(&hub, &args).await.unwrap_err();
+            assert!(err.is::<Usage>(), "{args:?}: {err:#}");
+        }
+
+        let max_reason = "r".repeat(MAX_REASON_CHARS);
+        let ok = skip_override_draft(SKIP, &["msg-1", "--reason", &max_reason]);
+        assert!(ok.is_ok(), "{ok:?}");
+
+        let bogus = words(&["deploy", "override", "bogus"]);
+        let err = command(&hub, &bogus).await.unwrap_err();
+        assert!(err.is::<Usage>(), "{err:#}");
+        let msg = err.to_string();
+        assert!(msg.contains("skip MESSAGE"), "{msg}");
+        assert!(msg.contains("unskip MESSAGE"), "{msg}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skip_and_unskip_send_validated_override_requests() {
+        let (mem, _clock) = MemoryHub::scripted();
+        mem.only("req.deploy.override", &["operator"]);
+        let operator = mem.connect("operator");
+        let deploy_hub = mem.connect("deploy");
+        let mut reqs = deploy_hub.requests("deploy").await.unwrap();
+        let schemas = Schemas::built().unwrap();
+
+        let msg = "01JFH7000000000000000000E1";
+        let skip_args = words(&["deploy", "override", "skip", msg, "--reason", "stuck"]);
+        let (res, seen) = tokio::join!(command(&operator, &skip_args), async {
+            let req = reqs.next().await.unwrap().unwrap();
+            let m = req.message.as_ref().unwrap().clone();
+            let reply = Reply::done().body(&m.env.id);
+            deploy_hub.answer(&m, reply).await.unwrap();
+            req.ack().await.unwrap();
+            m
+        });
+        assert_eq!(res.unwrap(), Value::Null);
+        assert_eq!(seen.env.kind, "req.deploy.override");
+        assert_eq!(seen.env.v, 1);
+        schemas.check("override.deploy.v1", &seen.body).unwrap();
+        let want = json!({ "way": "skip", "item": { "id": msg }, "reason": "stuck" });
+        assert_eq!(seen.body, want);
+
+        let mut unskip_args = words(&["deploy", "override", "unskip", msg, "--reason", "retry"]);
+        unskip_args.extend(words(&["--thread", "q-0123abcd", "--id", "req-unskip-1"]));
+        let (res, seen) = tokio::join!(command(&operator, &unskip_args), async {
+            let req = reqs.next().await.unwrap().unwrap();
+            let m = req.message.as_ref().unwrap().clone();
+            let reply = Reply::done().body(&m.env.id);
+            deploy_hub.answer(&m, reply).await.unwrap();
+            req.ack().await.unwrap();
+            m
+        });
+        assert_eq!(res.unwrap(), Value::Null);
+        assert_eq!(seen.env.kind, "req.deploy.override");
+        assert_eq!(seen.env.v, 1);
+        assert_eq!(seen.env.id, "req-unskip-1");
+        schemas.check("override.deploy.v1", &seen.body).unwrap();
+        let want = json!({
+            "way": "unskip",
+            "item": { "id": msg },
+            "reason": "retry",
+            "thread": "q-0123abcd",
+        });
+        assert_eq!(seen.body, want);
+
+        let mut bare_args = words(&["override", "skip", "msg-2", "--reason", "bare form"]);
+        bare_args.extend(words(&["--id", "req-bare-1"]));
+        let (res, seen) = tokio::join!(command(&operator, &bare_args), async {
+            let req = reqs.next().await.unwrap().unwrap();
+            let m = req.message.as_ref().unwrap().clone();
+            let reply = Reply::refused("not set aside");
+            let body = reply.body(&m.env.id);
+            deploy_hub.answer(&m, body).await.unwrap();
+            req.ack().await.unwrap();
+            m
+        });
+        assert_eq!(seen.env.id, "req-bare-1");
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("not set aside"), "{err}");
     }
 }

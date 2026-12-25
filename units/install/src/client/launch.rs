@@ -206,7 +206,11 @@ impl Bundle {
         let path = if host.home == host.base {
             let bin = arg(&host.commands().join("bin"))?;
             let local = arg(&host.home.join(".local/bin"))?;
-            let cargo = arg(&host.home.join(".cargo/bin"))?;
+            let mut cargo = arg(&host.home.join(".cargo/bin"))?;
+            // As `mac::single_path` has it. A seat's own home has no toolchain.
+            if host.role == Role::Single {
+                cargo = format!("{}:{cargo}", arg(&host.home.join("toolchain/bin"))?);
+            }
             format!(
                 r#"bin={bin}
 gitdir=
@@ -619,7 +623,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         cfg.insert(name.into(), table.into());
         self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
         self.program(exe.clone(), p)?;
-        let path = if host.role == Role::Build {
+        let path = if host.role.builds() {
             mac::environment(host)?
         } else {
             format!("export PATH={}", shell_quote(&service_path(&host.home)))
@@ -767,6 +771,18 @@ impl Ready {
     pub(super) fn launches(&self, host: &Host, app: &str) -> bool {
         let of = ["bin", "services/bin"].map(|dir| host.base.join(dir).join(app));
         self.pending.iter().any(|(path, _)| of.contains(path))
+    }
+
+    /// Whether this replaces a program or a launcher of the command `name`.
+    pub(super) fn replaces_command(&self, host: &Host, name: &str) -> bool {
+        let root = host.commands();
+        let unit = root.join("units").join(name).join("bin");
+        let of = [
+            host.base.join("bin").join(name),
+            root.join("bin").join(name),
+        ];
+        let mut moved = self.moved.keys().map(|key| host.home.join(key));
+        moved.any(|path| of.contains(&path) || path.starts_with(&unit))
     }
 
     /// The services of which this replaces the program or its launcher, and
