@@ -360,10 +360,110 @@ async fn a_second_create_that_is_refused_leaves_the_claim_to_the_first() {
         panic!("not stuck")
     };
     assert!(why.contains("HTTP 409"), "{why}");
+    // The first one can have been open at this tip.
+    let saved = service.hub.doc_get(&binding_key()).await.unwrap().unwrap();
+    assert_eq!(saved.value["tips"], json!([HEAD]));
     state.lock().unwrap().pulls.push(first);
     assert_eq!(apply(&service, &msg).await, Handled::Done);
     assert_eq!(state.lock().unwrap().posts, 2);
     assert_eq!(state.lock().unwrap().pulls.len(), 2);
+}
+
+/// The task's queue goes on after it, and a new Ready does not wait to send another.
+#[tokio::test(start_paused = true)]
+async fn a_second_create_that_is_rejected_for_good_refuses_the_ready_once() {
+    for status in [400, 403, 404, 422, 501] {
+        let (bus, clock) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            delay_commit: true,
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let hub = service.hub.as_ref();
+        let msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        {
+            let mut f = state.lock().unwrap();
+            f.delay_commit = false;
+            f.in_flight = None;
+            f.rejected = Some(Ok(Reply::new(status, "")));
+        }
+        clock.advance(settle());
+        for _ in 0..2 {
+            let outcome = ready::handle(&service, hub, &msg).await;
+            let reason = format!("HTTP {status}");
+            assert!(
+                matches!(&outcome, Handled::Refused(why) if why.contains(&reason)),
+                "{outcome:?}"
+            );
+        }
+        assert!(hub.doc_keys("doc.forge.retry.").await.unwrap().is_empty());
+        assert_eq!(super::refused::events(&bus).len(), 1);
+        assert_eq!(state.lock().unwrap().posts, 2);
+        assert_eq!(apply(&service, &ready_note(&service)).await, Handled::Done);
+        assert_eq!(state.lock().unwrap().posts, 3);
+    }
+}
+
+/// The first create arrives with the second one's rejection: the Ready waits for it.
+#[tokio::test(start_paused = true)]
+async fn a_rejected_second_create_refuses_nothing_if_the_first_has_arrived() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    {
+        let mut f = state.lock().unwrap();
+        f.delay_commit = false;
+        f.rejected = Some(Ok(Reply::new(422, "")));
+        // The look before the claim, the one before the create, and the one after it.
+        f.change = Some(("pulls/main/", 3, |f| {
+            let first = f.in_flight.take().unwrap();
+            f.pulls.push(first);
+        }));
+    }
+    clock.advance(settle());
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert!(state.lock().unwrap().change.is_none());
+    assert_eq!(apply(&service, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
+}
+
+/// The branch was at the tips before it when it had no pull request.
+#[tokio::test(start_paused = true)]
+async fn a_pull_request_of_the_second_create_has_no_move_from_before_it() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    // The second attempt saves the tip.
+    for _ in 0..2 {
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    }
+    {
+        let mut f = state.lock().unwrap();
+        f.in_flight = None;
+        f.delay_commit = false;
+        f.lose_reply = true;
+        f.head = NEXT;
+        f.opening = NEXT;
+        f.timeline = json!([push(81, NEXT)]);
+    }
+    clock.advance(settle());
+    let mut next = ready_note(&service);
+    next.env.about.as_mut().unwrap().head = Some(NEXT.into());
+    assert!(matches!(apply(&service, &next).await, Handled::Stuck(_)));
+    let saved = service.hub.doc_get(&binding_key()).await.unwrap().unwrap();
+    assert_eq!(saved.value["tips"], json!([HEAD, NEXT]));
+    assert_eq!(apply(&service, &next).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
 }
 
 /// A claim from before the time was saved waits from the first look at it.

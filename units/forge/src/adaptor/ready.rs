@@ -6,7 +6,7 @@ use crate::fact::{Binding, ForgeFact, digest, exact_commit};
 use axum::http::StatusCode;
 use hgl_ai_kit::{
     About, Doc, Handled, Hub, Message, Revision, Time,
-    hub::{Seat, is_host, is_id, is_repo, new_id},
+    hub::{EVENTS, Seat, is_host, is_id, is_repo, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 mod claims;
+mod life;
 mod provider;
 mod queue;
 mod refusals;
@@ -105,17 +106,35 @@ struct Intent {
     // Exact refs seen before an uncertain POST could be reconciled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tips: Vec<String>,
+    /// For each time that the create was sent again: how many of `tips` were seen
+    /// before. The pull request's marker says which create made it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    starts: Vec<usize>,
     /// When the create was sent last. None also in a claim from before this was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent: Option<Time>,
+    /// The task's life that it is of, as the bridge's record has it; 0 for the first.
+    #[serde(default, skip_serializing_if = "is_first")]
+    life: u64,
+    /// The pull requests of the lives before, oldest first. Each is closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    past: Vec<u64>,
+}
+
+fn is_first(life: &u64) -> bool {
+    *life == 0
 }
 
 impl Intent {
-    // A later delivery cannot reconstruct the proof of non-creation.
-    // Retry an interrupted reset only at the original claim revision.
     async fn restore(&mut self, hub: &dyn Hub, key: &str, claim: Revision) -> Result<()> {
         self.unsent = true;
         self.sent = None;
+        self.settle(hub, key, claim).await
+    }
+
+    // A later delivery cannot reconstruct the proof of non-creation.
+    // Retry an interrupted reset only at the original claim revision.
+    async fn settle(&self, hub: &dyn Hub, key: &str, claim: Revision) -> Result<()> {
         let reset = json!(self);
         loop {
             match hub.doc_update(key, reset.clone(), claim).await {
@@ -139,19 +158,40 @@ impl Intent {
         !self.unsent && self.pr.or(self.created).is_none()
     }
 
-    /// The landing closes the task's issue if the pull request still says so then.
+    /// The verified pull requests of the task, in all its lives.
+    fn prs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.past.iter().copied().chain(self.pr)
+    }
+
+    /// Of the create that is sent now. The landing closes the task's issue if the pull
+    /// request still says so then.
     fn body(&self) -> String {
-        self.text("Closes")
+        self.text("Closes", self.starts.len())
     }
 
-    fn text(&self, verb: &str) -> String {
+    fn text(&self, verb: &str, again: usize) -> String {
         let Self { issue, marker, .. } = self;
-        format!("{verb} #{issue}\n\n<!-- forge-task-{marker} -->")
+        let again = match again {
+            0 => String::new(),
+            n => format!("-{n}"),
+        };
+        format!("{verb} #{issue}\n\n<!-- forge-task-{marker}{again} -->")
     }
 
+    /// Which create wrote this: 0 for the first, then one for each of `starts`.
     /// Also as it was made before #3695.
-    fn wrote(&self, body: &serde_json::Value) -> bool {
-        *body == self.body() || *body == self.text("Refs")
+    fn create_of(&self, body: &serde_json::Value) -> Option<usize> {
+        if *body == self.text("Refs", 0) {
+            return Some(0);
+        }
+        (0..=self.starts.len()).find(|&n| *body == self.text("Closes", n))
+    }
+
+    /// The tips seen since that create was sent.
+    fn tips_since(&self, create: usize) -> &[String] {
+        let start = create.checked_sub(1).and_then(|n| self.starts.get(n));
+        let start = start.copied().unwrap_or(0);
+        self.tips.get(start..).unwrap_or_default()
     }
 
     async fn replay_tips(
@@ -170,7 +210,9 @@ impl Intent {
             self.empty_opening.as_deref(),
         )
         .await?;
-        for (index, head) in self.tips.iter().enumerate() {
+        // The branch was at the earlier ones before the pull request was there.
+        let create = self.create_of(&pull["body"]).unwrap_or(0);
+        for (index, head) in self.tips_since(create).iter().enumerate() {
             let observation = record::Observation::Claim { head, index };
             record::observe_cursor(hub, repo, pr, observation).await?;
         }
@@ -185,6 +227,11 @@ struct Ready<'a> {
     base: &'a str,
     /// Of [`Figures`].
     quoted: usize,
+    /// Of `[forge.write]`.
+    settle_s: u32,
+    /// The newest pull request of the task's ended lives, or 0. Up to there none is
+    /// looked at.
+    past: u64,
 }
 
 struct Tracking<'a> {
@@ -236,6 +283,13 @@ impl From<Stop> for Handled {
 /// The Ready waits and is tried again. `why` says for what.
 fn retry(why: impl std::fmt::Display) -> Stop {
     Stop::Stuck(format!("could not confirm the Ready: {why}"))
+}
+
+fn sent_again(reason: Stop) -> Stop {
+    retry(format_args!(
+        "the creation of the pull request was sent again: {}",
+        reason.why()
+    ))
 }
 
 fn hub_away() -> Stop {
@@ -384,6 +438,9 @@ struct Work {
     id: String,
     head: String,
     pr: Option<u64>,
+    /// Its place in EVT. One queued before this was saved has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    place: Option<u64>,
 }
 
 fn implementor() -> String {
@@ -534,6 +591,7 @@ async fn checked(
         id: msg.env.id.clone(),
         head: head.to_owned(),
         pr: about.pr,
+        place: (msg.place.stream == EVENTS).then_some(msg.place.seq),
     };
     work.assignment = assignment_id(ingress, &work, row.writer_id);
     Ok(work)
@@ -612,11 +670,14 @@ fn binding_key(repo: &str, issue: u64) -> String {
 }
 
 /// Every verified binding: the repository's full name, the pull request and its
-/// issue. Also one whose assignment has left the settings.
+/// issue. Also one of an ended life, or whose assignment has left the settings.
 pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<(String, u64, u64)>> {
     let claims = claims::saved(hub).await?;
-    let bound = |(_, intent): (_, Intent)| Some((intent.repository, intent.pr?, intent.issue));
-    Ok(claims.into_iter().filter_map(bound).collect())
+    let bound = claims.iter().flat_map(|(_, intent)| {
+        let row = move |pr| (intent.repository.clone(), pr, intent.issue);
+        intent.prs().map(row)
+    });
+    Ok(bound.collect())
 }
 
 /// Before the first event: the tasks in hand and their queued Readies.
@@ -637,7 +698,7 @@ pub(super) async fn is_bound(
         serde_json::from_value::<Intent>(doc.value).is_ok_and(|intent| {
             intent.repository == repo.full(&repo.repo)
                 && intent.issue == issue
-                && intent.pr == Some(pr)
+                && intent.prs().any(|own| own == pr)
         })
     }))
 }
@@ -654,19 +715,18 @@ async fn resume_unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Resul
         return Ok(false);
     };
     let intent: Intent = serde_json::from_value(saved.value).map_err(|_| hub_away())?;
-    let Some(pr) = intent.pr else {
-        return Ok(false);
-    };
     // The ordinary delivery can commit before the deferral write fails.
     // Either attempt may already have a receipt, including after startup.
-    let pending = record::key(repo, pr);
-    for attempt in [Attempt::Unskip, Attempt::Delivery] {
-        if ingress
-            .finish_request(hub, &pending, &attempt.request(&msg.env.id))
-            .await
-            .map_err(unfinished)?
-        {
-            return Ok(true);
+    for pr in intent.prs() {
+        let pending = record::key(repo, pr);
+        for attempt in [Attempt::Unskip, Attempt::Delivery] {
+            if ingress
+                .finish_request(hub, &pending, &attempt.request(&msg.env.id))
+                .await
+                .map_err(unfinished)?
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -727,18 +787,17 @@ async fn is_published(
         return Ok(false);
     };
     let intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
-    let Some(pr) = intent.pr else {
-        return Ok(false);
-    };
-    let pending = record::key(repo, pr);
-    let _guard = ingress.lock(&pending).await;
-    for attempt in [Attempt::Delivery, Attempt::Unskip] {
-        let request = attempt.request(id);
-        if record::completed(hub, &ingress.docs, &pending, &request)
-            .await
-            .map_err(unfinished)?
-        {
-            return Ok(true);
+    for pr in intent.prs() {
+        let pending = record::key(repo, pr);
+        let _guard = ingress.lock(&pending).await;
+        for attempt in [Attempt::Delivery, Attempt::Unskip] {
+            let request = attempt.request(id);
+            if record::completed(hub, &ingress.docs, &pending, &request)
+                .await
+                .map_err(unfinished)?
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -777,12 +836,14 @@ async fn publish(
             "the writer, the main branch or the forge in the settings changed after the Ready came: send a new Ready",
         ));
     }
-    let ready = Ready {
+    let mut ready = Ready {
         work,
         row: &row,
         repo,
         base: &ingress.main_branch,
         quoted: ingress.refusals.quoted(),
+        settle_s: ingress.writes.settle_s(),
+        past: 0,
     };
     let full = repo.full(name);
     let saved = match read_doc(hub, &key, attempt).await? {
@@ -794,8 +855,31 @@ async fn publish(
         }
         None => None,
     };
-    worker::check(hub, work, attempt).await?;
+    let life = worker::check(hub, work, attempt).await?;
+    // A new claim takes its branch when it is saved.
+    let mut fresh = saved.is_none();
+    let saved = match saved {
+        Some((intent, _)) if intent.life > life => {
+            return Err(refuse(
+                Cause::Unbound,
+                format!(
+                    "the Ready's worker is of an ended life of {}: the coordinator must start it again",
+                    work.task()
+                ),
+            ));
+        }
+        Some((intent, revision)) if intent.life < life && intent.repository == full => {
+            let claim = ready.reopened(hub, &key, intent, revision, life).await?;
+            fresh = claim.2;
+            Some((claim.0, claim.1))
+        }
+        saved => saved,
+    };
     let (mut intent, mut revision) = match saved {
+        Some((intent, revision)) if fresh => {
+            ingress.claims.is_free(&key, &intent)?;
+            (intent, Some(revision))
+        }
         Some((intent, revision)) => {
             if intent.refused.contains(&work.id) {
                 let unknown = || {
@@ -849,27 +933,12 @@ async fn publish(
             (intent, Some(revision))
         }
         None => {
-            let intent = Intent {
-                repository: full,
-                issue,
-                branch: work.branch.clone(),
-                base: ready.base.into(),
-                writer_id: row.writer_id,
-                marker: new_id(),
-                unsent: true,
-                refused: BTreeSet::new(),
-                reasons: BTreeMap::new(),
-                created: None,
-                pr: None,
-                confirmed_head: None,
-                empty_opening: None,
-                tips: Vec::new(),
-                sent: None,
-            };
+            let intent = ready.claim(life, Vec::new());
             ingress.claims.is_free(&key, &intent)?;
             (intent, None)
         }
     };
+    ready.past = intent.past.iter().copied().max().unwrap_or(0);
     let request = attempt.request(&work.id);
     // Save exact tips on the claim before PR discovery can fail.
     // They affect a PR only after ownership verification.
@@ -878,7 +947,7 @@ async fn publish(
     let mut again = false;
     let tracking = if !intent.unsent && intent.pr.is_none() {
         let tip = provider::tip(repo, &work.branch, Cause::Moved).await?;
-        if intent.tips.last() != Some(&tip) {
+        if intent.tips_since(intent.starts.len()).last() != Some(&tip) {
             intent.tips.push(tip);
             let prior = revision.ok_or_else(hub_away)?;
             revision = Some(
@@ -902,7 +971,7 @@ async fn publish(
             )));
         } else {
             let now = hub.clock().now();
-            let settle_s = ingress.writes.settle_s();
+            let settle_s = ready.settle_s;
             let settle = chrono::Duration::seconds(settle_s.into());
             if intent.sent.is_none() {
                 // A claim from before the time was saved. It counts from now.
@@ -1023,19 +1092,21 @@ async fn publish(
             if let Some(held) = held.as_deref_mut() {
                 held.writing().await?;
             }
+            if fresh {
+                ingress.claims.reserve(&key, &intent)?;
+            }
             let available = match prior {
                 Some(revision) => revision,
                 None => {
-                    ingress.claims.reserve(&key, &intent)?;
                     let created = hub.doc_create(&key, json!(intent)).await;
                     created.map_err(|_| hub_away())?
                 }
             };
             intent.unsent = false;
-            intent.sent = Some(hub.clock().now());
+            let last = intent.sent.replace(hub.clock().now());
             if again {
-                // The branch had no pull request while it was at these.
-                intent.tips.clear();
+                // The first one can still have made a pull request, so its tips stay.
+                intent.starts.push(intent.tips.len());
             }
             let claim = hub
                 .doc_update(&key, json!(intent), available)
@@ -1050,13 +1121,31 @@ async fn publish(
                 }
                 // The first one can still have come between. The claim stays spent, so
                 // the next attempt looks for it before it sends anything.
-                Err(provider::OpenFailure::NotCreated(reason)) if again => {
-                    return Err(retry(format_args!(
-                        "the creation of the pull request was sent again: {}",
-                        reason.why()
-                    )));
+                Err(provider::OpenFailure::Exists(reason)) if again => {
+                    intent.starts.pop();
+                    intent.settle(hub, &key, claim).await?;
+                    return Err(sent_again(reason));
                 }
-                Err(provider::OpenFailure::NotCreated(reason)) => {
+                Err(provider::OpenFailure::NotCreated(reason)) if again => {
+                    intent.starts.pop();
+                    // A refusal is for good, unless the first one is there by now.
+                    if let Stop::Refused(why) = &reason
+                        && matches!(ready.branch_pr(None).await, Ok(None))
+                    {
+                        intent.refused.insert(work.id.clone());
+                        intent.reasons.insert(work.id.clone(), why.clone());
+                        // This one made nothing, so a new Ready does not wait for it.
+                        intent.sent = last;
+                        intent.settle(hub, &key, claim).await?;
+                        return Err(reason);
+                    }
+                    intent.settle(hub, &key, claim).await?;
+                    return Err(sent_again(reason));
+                }
+                Err(
+                    provider::OpenFailure::NotCreated(reason)
+                    | provider::OpenFailure::Exists(reason),
+                ) => {
                     if let Stop::Refused(why) = &reason {
                         intent.refused.insert(work.id.clone());
                         intent.reasons.insert(work.id.clone(), why.clone());
@@ -1148,6 +1237,7 @@ async fn publish(
     if intent.pr.is_none() {
         intent.pr = Some(number);
         intent.tips.clear();
+        intent.starts.clear();
         hub.doc_update(&key, json!(intent), revision)
             .await
             .map_err(|_| hub_away())?;

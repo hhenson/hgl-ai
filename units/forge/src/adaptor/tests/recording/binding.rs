@@ -341,6 +341,15 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         ];
         let path = own.iter().find_map(|own| path.strip_prefix(own)).unwrap();
         let task = f.task;
+        // The pull request of a life before.
+        let number = path.strip_prefix("pulls/").and_then(|n| n.parse().ok());
+        if let Some(number) = number.filter(|n: &u64| *n < task.pr) {
+            let found = f.pulls.iter().find(|p| p["number"] == number);
+            return Ok(found.map_or_else(
+                || Reply::new(404, ""),
+                |pull| Reply::new(200, pull.to_string()),
+            ));
+        }
         let path = task.path(path);
         let path = path.as_str();
         if req.method == Method::Post && path == "issues/40/labels" {
@@ -594,7 +603,8 @@ fn table(rows: Vec<Value>) -> ready::Rows {
 async fn bind(bus: &MemoryHub, repo: &str, issue: u64, host: &str) {
     let seat = worker(repo, issue);
     let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
-    let doc = json!({"seat":seat,"bindings":[{"number":1,"host":host}]});
+    let doc = json!({"seat":seat,"repo":repo,"issue":issue,
+        "bindings":[{"number":1,"host":host}]});
     bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
     let made = bus.connect("bridge.host-a").doc_create(&key, doc).await;
     assert!(matches!(
@@ -947,6 +957,7 @@ mod claim;
 mod feed;
 mod follows;
 mod landed;
+mod life;
 mod reads;
 mod receipt_text;
 mod recovery;

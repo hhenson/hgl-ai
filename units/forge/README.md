@@ -125,8 +125,10 @@ A file that is not valid leaves the last good ones in force, and the health chec
 **The worker.** A Ready names its task's worker in `seat_parts`: `impl` from the
 role `implementor`, `pin` from the role `pin-updater`. All else is the same for both.
 The adaptor reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if
-the worker is not cleared and a binding that is not void names the host whose bridge
-sent it. An earlier binding counts once a finished turn has proven it: a Ready can
+the worker is not cleared and a binding of the task's present life that is not void
+names the host whose bridge sent it. The record keeps the bindings of the lives before
+the task was opened again: they count no more, and a Ready from before that is refused
+on any host (#5275). An earlier binding counts once a finished turn has proven it: a Ready can
 wait while its task moves to another host, and the check of the live head decides
 whether it is current. The bridge voids an unproven one at a move, and its Ready is
 refused. A repeat of a published Ready is done and never refused, whatever has changed
@@ -140,7 +142,8 @@ another task has claimed are refused.
 `ready`, which shows the newest ones, one for each task. A task's refusal goes once a
 Ready of it is taken, and at a restart. A Ready for a repository with no row is
 refused too. If the hub or the record cannot be read, nothing is refused: the Ready
-waits.
+waits. A record without its `repo`, `issue` or `bindings`, or of another task, counts
+as one that cannot be read.
 
 Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from
 the direct path and from the queue. `to` is `worker` for the causes `outside` and
@@ -157,6 +160,12 @@ and in health only:
   first refusal, each unskip gets the same answer, and only a new Ready helps. An
   unskip asks the hub for it if the adaptor has not saved that it is there. Until
   then an unskip is checked afresh.
+
+**A task that was opened again** starts its claim anew at the first create of the later
+life, on a new branch or the same one, with a new marker. The claim keeps the numbers of
+the pull requests before in `past`. They stay the task's, and are not looked at for a new
+one. If the last one is still open, the later life goes on with it, and a Ready on
+another branch is refused until it is closed.
 
 A task is in hand from its saved claim (`doc.forge.binding.*`) on, also after its
 row has left the settings: scans, webhooks and the start follow its branch and its
@@ -186,15 +195,19 @@ Uncertain outcomes keep the claim spent, including malformed success
 replies and server or gateway failures that may follow creation. If the
 forge then shows no pull request of the branch for `settle_s` of
 `[forge.write]`, counted from the last try, the next attempt sends the
-creation again with the same marker (#4307). If the first one arrives after
-all, the forge refuses the second, and the next attempt finds the first.
+creation again (#4307), with the same marker and the number of the try. If the first
+one arrives after all, the forge refuses the second with HTTP 409, and the next attempt
+finds the first. Any other permanent rejection refuses the Ready, unless the forge shows
+the first one by then. The claim stays spent, and a new Ready sends the creation again.
+The claim keeps the branch tips of all tries. The number in the marker says which of them
+the pull request can have been at (#5275).
 The adaptor saves any returned number before the next read. After a lost
 reply or restart, it reconciles by branch, writer, marker, any saved
 number and current PR fields. The start finds one that closed meanwhile the
 same way, and publishes its closure. No answer can rule out an in-flight
 write, so only time does. The same holds after a crash before sending or
 before recording a rejection. Keep the marker until
-the binding is confirmed. Never reuse a task branch. A push updates
+the binding is confirmed. Never reuse a branch within one life of the task. A push updates
 the PR on the forge. Each subsequent Ready rechecks the association
 and comparison. A stamped PR must agree.
 

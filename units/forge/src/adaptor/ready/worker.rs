@@ -7,11 +7,13 @@ use std::collections::BTreeSet;
 
 const SEATS: &str = "doc.bridge.seat.";
 
-/// What is read of `doc.bridge.seat.v2`.
+/// What is read of a worker's `doc.bridge.seat.v2`. What the contract requires has
+/// no default: a record without it is not readable.
 #[derive(Deserialize)]
 struct Record {
     seat: Seat,
-    #[serde(default)]
+    repo: String,
+    issue: u64,
     bindings: Vec<Binding>,
     #[serde(default)]
     voided: Vec<u64>,
@@ -25,11 +27,35 @@ struct Binding {
     host: String,
     #[serde(default)]
     void: bool,
+    /// The task's life: the place in EVT where its issue was opened again. None: the
+    /// first, or a bind from before the coordinator sent it.
+    life: Option<u64>,
+    /// It took a cleared worker into a new life.
+    #[serde(default)]
+    again: bool,
 }
 
-/// An earlier binding counts too: a Ready can wait while its task moves to
-/// another host. Whether it is current is for the check of the live head.
-pub(super) async fn check(hub: &dyn Hub, work: &Work, attempt: Attempt) -> Result<()> {
+impl Record {
+    fn is_of(&self, worker: &Seat, work: &Work) -> bool {
+        self.seat == *worker && self.repo == work.repo && self.issue == work.issue
+    }
+
+    /// The task's life now, 0 for the first, and the number of its first binding.
+    /// The bindings of the lives before stay in the record.
+    fn life(&self) -> (u64, u64) {
+        let life = self.bindings.iter().filter_map(|b| b.life).max();
+        let named = self.bindings.iter().filter(|b| b.life == life);
+        let named = life.and_then(|_| named.map(|b| b.number).min());
+        let again = self.bindings.iter().filter(|b| b.again);
+        let again = again.map(|b| b.number).max();
+        (life.unwrap_or(0), named.max(again).unwrap_or(0))
+    }
+}
+
+/// The task's life now, if the worker of it sent the Ready. An earlier binding of
+/// that life counts too: a Ready can wait while its task moves to another host.
+/// Whether it is current is for the check of the live head.
+pub(super) async fn check(hub: &dyn Hub, work: &Work, attempt: Attempt) -> Result<u64> {
     let worker = Seat::Worker {
         role: work.worker.clone(),
         repo: work.repo.clone(),
@@ -47,7 +73,7 @@ pub(super) async fn check(hub: &dyn Hub, work: &Work, attempt: Attempt) -> Resul
         ));
     };
     let record = serde_json::from_value::<Record>(doc.value).ok();
-    let Some(record) = record.filter(|record| record.seat == worker) else {
+    let Some(record) = record.filter(|record| record.is_of(&worker, work)) else {
         // Nothing is known, so nothing is refused.
         return Err(Stop::Stuck(format!(
             "the bridge's record of {name} is not readable"
@@ -59,19 +85,33 @@ pub(super) async fn check(hub: &dyn Hub, work: &Work, attempt: Attempt) -> Resul
             format!("{name} was cleared with its task: the coordinator must start the task again"),
         ));
     }
+    let (life, first) = record.life();
+    // Also from a host that has the task again.
+    if work.place.is_some_and(|place| place < life) {
+        return Err(refuse(
+            Cause::Unbound,
+            format!(
+                "the Ready is from before {} was opened again: send a new Ready",
+                work.task()
+            ),
+        ));
+    }
     let void = |b: &Binding| b.void || record.voided.contains(&b.number);
     let host = work.host.as_str();
-    if record.bindings.iter().any(|b| b.host == host && !void(b)) {
-        return Ok(());
+    let current = || record.bindings.iter().filter(move |b| b.number >= first);
+    if current().any(|b| b.host == host && !void(b)) {
+        return Ok(life);
     }
-    let hosts = record.bindings.iter().filter(|b| !void(b));
+    let hosts = current().filter(|b| !void(b));
     let hosts = hosts.map(|b| b.host.as_str()).collect::<BTreeSet<_>>();
     let hosts = match hosts.into_iter().collect::<Vec<_>>() {
         none if none.is_empty() => "no host".to_owned(),
         some => some.join(", "),
     };
-    let own = if record.bindings.iter().any(|b| b.host == host) {
+    let own = if current().any(|b| b.host == host) {
         "has only a void binding on"
+    } else if record.bindings.iter().any(|b| b.host == host) {
+        "has only a binding of an ended life of the task on"
     } else {
         "was never bound on"
     };

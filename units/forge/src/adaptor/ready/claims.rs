@@ -103,10 +103,15 @@ impl Claim {
             .transpose()
     }
 
-    /// The PR of this claim, verified or only reported.
-    pub(in crate::adaptor) async fn bound(&self, hub: &dyn Hub) -> Result<Option<u64>> {
-        let intent = self.read(hub).await?;
-        Ok(intent.and_then(|intent| intent.pr.or(intent.created)))
+    /// The PR of this claim, verified or only reported, after those of the task's
+    /// ended lives.
+    pub(in crate::adaptor) async fn bound(&self, hub: &dyn Hub) -> Result<Vec<u64>> {
+        let Some(intent) = self.read(hub).await? else {
+            return Ok(Vec::new());
+        };
+        let mut prs = intent.past;
+        prs.extend(intent.pr.or(intent.created));
+        Ok(prs)
     }
 
     /// The PR of a create whose answer was lost, among `pulls`. It can have closed

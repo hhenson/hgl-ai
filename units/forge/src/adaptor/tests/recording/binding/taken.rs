@@ -477,7 +477,8 @@ fn seat_of(role: &str) -> Seat {
 async fn bind_pin(bus: &MemoryHub) {
     let seat = seat_of("pin");
     let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
-    let doc = json!({"seat":seat,"bindings":[{"number":1,"host":"host-a"}]});
+    let doc = json!({"seat":seat,"repo":"demo","issue":12,
+        "bindings":[{"number":1,"host":"host-a"}]});
     let bridge = bus.connect("bridge.host-a");
     bridge.doc_create(&key, doc).await.unwrap();
 }

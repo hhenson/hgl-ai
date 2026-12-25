@@ -326,7 +326,7 @@ impl Ingress {
         let mut pulls = None;
         for claim in self.claims.of(repo) {
             let unreadable = || invalid("could not read a forge binding");
-            let mut pr = claim.bound(hub).await.map_err(|_| unreadable())?;
+            let mut prs = claim.bound(hub).await.map_err(|_| unreadable())?;
             if claim.is_lost(hub).await.map_err(|_| unreadable())? {
                 if pulls.is_none() {
                     let path = format!("{}/pulls?state=all", repo.repo_api(&repo.repo)?);
@@ -338,14 +338,13 @@ impl Ingress {
                     }));
                 }
                 let pulls = pulls.as_deref().unwrap_or_default();
-                pr = claim.lost(hub, pulls).await.map_err(|_| unreadable())?;
+                prs.extend(claim.lost(hub, pulls).await.map_err(|_| unreadable())?);
             }
-            if let Some(pr) = pr
-                && !record::closed(hub, &repo.repo, pr)
-                    .await
-                    .map_err(|_| unreadable())?
-            {
-                found.push(pr);
+            for pr in prs {
+                let closed = record::closed(hub, &repo.repo, pr).await;
+                if !closed.map_err(|_| unreadable())? {
+                    found.push(pr);
+                }
             }
         }
         Ok(found)
