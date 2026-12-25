@@ -640,7 +640,10 @@ pub(crate) async fn started_on(
     let mut events: BTreeMap<&str, &Message> = BTreeMap::new();
     for m in originals.iter().copied() {
         if !is_service(&m.env.sender, "builder")
-            || !matches!(m.env.kind.as_str(), "evt.builder.built" | "evt.builder.not_run")
+            || !matches!(
+                m.env.kind.as_str(),
+                "evt.builder.built" | "evt.builder.not_run"
+            )
             || m.body["repo"] != ask.repo
             || m.body["head"] != ask.head
             || m.body["unit"] != unit
