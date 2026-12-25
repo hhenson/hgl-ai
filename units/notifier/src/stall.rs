@@ -5,16 +5,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_kit::{
-    About, Check, Hub, HubError, Message, Revision, Time,
+    About, Check, Hub, HubError, Message, Place, Revision, Time,
     adaptor::stamp::sha256_hex,
     clock::compact,
-    hub::{self, key_token, nats::MAX_MESSAGE_BYTES},
+    hub::{self, EVENTS, key_token, nats::MAX_MESSAGE_BYTES},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 
 use crate::{
-    item::{Row, canonical_field_value, short, shown},
+    item::{Row, StallRef, canonical_token, short, shown},
     settings::Tuning,
     wake::Hold,
 };
@@ -27,7 +27,6 @@ pub const RECORD: &str = "doc.notifier.stalls";
 
 const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
-const MAX_FIELD_NAME: usize = 64;
 const MAX_FIELDS_BYTES: usize = 1024;
 const MAX_MATCHED_ROWS: usize = 8;
 const MAX_IDS: usize = 64;
@@ -95,6 +94,10 @@ pub enum StateTarget {
 impl StateTarget {
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
+    }
+
+    pub fn is_gate(&self) -> bool {
+        matches!(self, Self::PrGate { .. })
     }
 
     fn doc_key(&self) -> Option<&str> {
@@ -180,6 +183,9 @@ pub struct Ledger {
     /// Count of active stalls evicted when `doc.notifier.stalls` reached the hub size cap.
     #[serde(default)]
     pub dropped: u64,
+    /// Keys of stalls evicted under size pressure (distinguishing eviction from resolution).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evicted: Vec<String>,
 }
 
 /// What the notifier should do when an `evt.watcher.stall` arrives.
@@ -223,8 +229,14 @@ fn add_wait(at: Time, wait: chrono::Duration) -> Time {
 }
 
 impl Ledger {
+    /// Whether `key` was evicted from `active` under size pressure rather than cleared.
+    pub fn was_evicted(&self, key: &str) -> bool {
+        self.evicted.iter().any(|k| k == key) || (self.dropped as usize) > self.evicted.len()
+    }
+
     /// Keep the ledger within `most` bytes while preserving active deduplication state and
-    /// never evicting `keep_key`. Any eviction is counted in `dropped` so health warns.
+    /// never evicting `keep_key`. Any eviction is counted in `dropped` and recorded in
+    /// `evicted` so health warns and restart distinguishes eviction from resolution.
     fn fit(&mut self, most: usize, keep_key: Option<&str>) {
         if bytes(self) <= most {
             return;
@@ -250,6 +262,7 @@ impl Ledger {
                 break;
             };
             self.active.remove(&oldest);
+            push_capped(&mut self.evicted, oldest, KEPT);
             evicted += 1;
         }
         if evicted > 0 {
@@ -350,9 +363,15 @@ pub(crate) async fn decide(
     }
 }
 
-/// Record a handled `evt.watcher.stall` in `doc.notifier.stalls`. Returns `Some(key)` when
-/// a fresh non-urgent report cleared a previously-active stall for the same key.
-pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<Option<String>> {
+/// Bounded one-line detail text for `msg`, matching what `ActiveStall.detail` stores.
+pub fn summary_for(msg: &Message, title_chars: usize) -> String {
+    let clean_about = about(msg);
+    let on = crate::item::about(clean_about.as_ref());
+    shown(&detail(&on, &msg.body), title_chars)
+}
+
+/// Record a handled `evt.watcher.stall` in `doc.notifier.stalls`.
+pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let msg = input.msg;
     let k = key(&msg.body);
     let target = state_target(&msg.body);
@@ -368,17 +387,14 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<Option
     let rule_every = rule_every_secs(input.rules, &kind);
     let ids = gate_ids(&msg.body);
     let base = input.hold.map_or(input.at, |h| h.until.max(input.at));
-    let mut cleared = None;
     change(hub, Some(&k), |ledger| {
-        cleared = None;
         if ledger.seen_events.contains(&msg.env.id) {
             return false;
         }
         push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
+        ledger.evicted.retain(|x| x != &k);
         if !input.urgent {
-            if ledger.active.remove(&k).is_some() {
-                cleared = Some(k.clone());
-            }
+            ledger.active.remove(&k);
             return true;
         }
         match ledger.active.get_mut(&k) {
@@ -412,6 +428,8 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<Option
                 } else if !matches!(entry.target, StateTarget::PrGate { .. }) {
                     // Refresh live readings (e.g. current disk free_gb) even inside backoff,
                     // while leaving gate subsets untouched so saved provenance/detail stay intact.
+                    entry.event_id = msg.env.id.clone();
+                    entry.event_seq = Some(msg.place.seq);
                     entry.fields = fields.clone();
                     entry.fields_complete = fields_complete;
                     entry.matched_rows = matched_rows.clone();
@@ -448,29 +466,114 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<Option
         }
         true
     })
-    .await?;
-    Ok(cleared)
+    .await
+    .map(drop)
 }
 
-/// Whether a tracked stall still matches any `urgent` rule row, overlaying live measured
-/// fields from `doc.state.*` (such as updated `free_gb`) over the stored projection.
-pub fn is_still_urgent(
-    entry: &ActiveStall,
+fn matches_projected(
+    fields: &BTreeMap<String, String>,
+    fields_complete: bool,
+    matched_rows: &[String],
     rows: &[Row],
     live_fields: &BTreeMap<String, String>,
 ) -> bool {
-    let mut merged = entry.fields.clone();
+    let mut merged = fields.clone();
     for (k, v) in live_fields {
-        merged.insert(k.clone(), canonical_field_value(v));
+        merged.insert(canonical_token(k), canonical_token(v));
     }
     rows.iter().any(|r| {
         if r.matches_fields(KIND, &merged) {
             return true;
         }
-        !entry.fields_complete
-            && entry.matched_rows.contains(&r.digest())
+        !fields_complete
+            && matched_rows.contains(&r.digest())
             && live_fields.iter().all(|(k, v)| r.allows_field(k, v))
     })
+}
+
+async fn matches_from_stream(
+    hub: &dyn Hub,
+    event_id: &str,
+    event_seq: Option<u64>,
+    rows: &[Row],
+    live_fields: &BTreeMap<String, String>,
+) -> hub::Result<Option<bool>> {
+    let Some(seq) = event_seq else {
+        return Ok(None);
+    };
+    let Some(msg) = hub.read_at(&Place::new(EVENTS, seq)).await? else {
+        return Ok(None);
+    };
+    if msg.env.id != event_id {
+        return Ok(None);
+    }
+    let Some(mut map) = msg.body.as_object().cloned() else {
+        return Ok(None);
+    };
+    for (k, v) in live_fields {
+        map.insert(k.clone(), Value::String(v.clone()));
+    }
+    let body = Value::Object(map);
+    Ok(Some(rows.iter().any(|r| r.matches(KIND, &body))))
+}
+
+/// Whether a tracked stall still matches any `urgent` rule row, overlaying live measured
+/// fields from `doc.state.*` (such as updated `free_gb`). When the per-stall field budget
+/// overflowed (`!entry.fields_complete`), re-evaluates the full event from `EVENTS` so
+/// matching stays exact across arbitrarily many rows.
+pub async fn is_still_urgent(
+    hub: &dyn Hub,
+    entry: &ActiveStall,
+    rows: &[Row],
+    live_fields: &BTreeMap<String, String>,
+) -> hub::Result<bool> {
+    if !entry.fields_complete
+        && let Some(matched) =
+            matches_from_stream(hub, &entry.event_id, entry.event_seq, rows, live_fields).await?
+    {
+        return Ok(matched);
+    }
+    Ok(matches_projected(
+        &entry.fields,
+        entry.fields_complete,
+        &entry.matched_rows,
+        rows,
+        live_fields,
+    ))
+}
+
+/// Whether a queued reminder still matches any `urgent` rule row using its own `StallRef`
+/// evidence (independent of `doc.notifier.stalls`, falling back to `EVENTS` if its field
+/// projection overflowed or was omitted on a legacy item).
+pub async fn is_ref_still_urgent(
+    hub: &dyn Hub,
+    stall_ref: &StallRef,
+    rows: &[Row],
+    live_fields: &BTreeMap<String, String>,
+) -> hub::Result<bool> {
+    let need_stream = !stall_ref.fields_complete || stall_ref.fields.is_empty();
+    if need_stream
+        && let Some(matched) = matches_from_stream(
+            hub,
+            &stall_ref.event_id,
+            stall_ref.event_seq,
+            rows,
+            live_fields,
+        )
+        .await?
+    {
+        return Ok(matched);
+    }
+    if stall_ref.fields.is_empty() && stall_ref.matched_rows.is_empty() {
+        return Ok(rows.iter().any(|r| r.event == KIND));
+    }
+    Ok(matches_projected(
+        &stall_ref.fields,
+        stall_ref.fields_complete,
+        &stall_ref.matched_rows,
+        rows,
+        live_fields,
+    ))
 }
 
 /// Check current `doc.state.*` evidence for an active stall.
@@ -598,14 +701,14 @@ pub async fn check_target(
         }
         StateTarget::SeatHandover { to, .. } => {
             // `evt.coordinator.decision` replaces `binding` with `{ number, host, model, account }`
-            // while retaining the old `bound`/`busy`/`idle` state (`units/state/src/fleet.rs:363-384`).
-            // Only `evt.bridge.seat` `bound` adds confirmation fields (`level` or `kept`).
-            let state = v["state"].as_str();
-            let cleared = matches!(state, Some("cleared" | "released"));
-            let active_state = matches!(state, Some("bound" | "busy" | "idle"));
+            // while retaining the old state (`units/state/src/fleet.rs:363-384`). Only
+            // `evt.bridge.seat` `bound` adds confirmation fields (`level` or `kept`), which
+            // `fleet.rs` preserves across subsequent states (`busy`, `idle`, `waiting`, `held`,
+            // `limited`, `stopped`, `off`). Clearing or releasing also ends an open handover.
+            let cleared = matches!(v["state"].as_str(), Some("cleared" | "released"));
             let reached = v["binding"]["number"].as_u64().is_some_and(|n| n >= *to);
             let confirmed = v["binding"]["level"].is_string() || v["binding"]["kept"].is_boolean();
-            if cleared || (active_state && reached && confirmed) {
+            if cleared || (reached && confirmed) {
                 StateCheck::Resolved
             } else {
                 active_plain()
@@ -792,11 +895,14 @@ fn raw_scalar(v: &Value) -> Option<String> {
 }
 
 /// Extract canonical scalar fields for `urgent` rule matching within a strict per-stall
-/// byte budget (`MAX_FIELDS_BYTES`). Arbitrarily long scalar values (e.g. a 321-byte
-/// `reference`) are canonically hashed (`sha256:`) so exact matching is preserved. When
-/// matching rows reference more fields than fit in budget, `fields_complete` is `false`
-/// and compact matching-row digests are retained in `matched_rows`.
-fn extract_fields(body: &Value, rows: &[Row]) -> (BTreeMap<String, String>, bool, Vec<String>) {
+/// byte budget (`MAX_FIELDS_BYTES`). Arbitrarily long field names and scalar values are
+/// canonically hashed (`sha256:`) so exact matching is preserved. When matching rows
+/// reference more fields than fit in budget, `fields_complete` is `false` so live checks
+/// re-evaluate the full event from `EVENTS` (falling back to `matched_rows` if expired).
+pub(crate) fn extract_fields(
+    body: &Value,
+    rows: &[Row],
+) -> (BTreeMap<String, String>, bool, Vec<String>) {
     let Some(map) = body.as_object() else {
         return (BTreeMap::new(), true, Vec::new());
     };
@@ -810,20 +916,17 @@ fn extract_fields(body: &Value, rows: &[Row]) -> (BTreeMap<String, String>, bool
             matched_rows.push(digest);
         }
         for name in row.when_fields() {
-            if out.contains_key(name) {
-                continue;
-            }
-            if name.len() > MAX_FIELD_NAME {
-                complete = false;
+            let key = canonical_token(name);
+            if out.contains_key(&key) {
                 continue;
             }
             let Some(val) = map.get(name).and_then(raw_scalar) else {
                 continue;
             };
-            let canon = canonical_field_value(&val);
-            let cost = name.len() + canon.len();
+            let canon = canonical_token(&val);
+            let cost = key.len() + canon.len();
             if used + cost <= MAX_FIELDS_BYTES {
-                out.insert(name.to_owned(), canon);
+                out.insert(key, canon);
                 used += cost;
             } else {
                 complete = false;
@@ -831,16 +934,17 @@ fn extract_fields(body: &Value, rows: &[Row]) -> (BTreeMap<String, String>, bool
         }
     }
     for name in CORE_FIELDS {
-        if out.contains_key(name) {
+        let key = canonical_token(name);
+        if out.contains_key(&key) {
             continue;
         }
         let Some(val) = map.get(name).and_then(raw_scalar) else {
             continue;
         };
-        let canon = canonical_field_value(&val);
-        let cost = name.len() + canon.len();
+        let canon = canonical_token(&val);
+        let cost = key.len() + canon.len();
         if used + cost <= MAX_FIELDS_BYTES {
-            out.insert(name.to_owned(), canon);
+            out.insert(key, canon);
             used += cost;
         }
     }
@@ -1531,7 +1635,7 @@ mod tests {
         let (fields, complete, matched_rows) = extract_fields(&body, &rows);
         assert!(complete);
         assert!(!fields.contains_key("a00"));
-        assert_eq!(fields["reference"], canonical_field_value(&"r".repeat(321)));
+        assert_eq!(fields["reference"], canonical_token(&"r".repeat(321)));
         assert!(rows[0].matches_fields(KIND, &fields));
         assert_eq!(matched_rows.len(), 1);
 
@@ -1555,28 +1659,13 @@ mod tests {
         let total: usize = big_fields.iter().map(|(k, v)| k.len() + v.len()).sum();
         assert!(total <= MAX_FIELDS_BYTES);
         assert_eq!(big_matched.len(), 1);
-        let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
-        let entry = ActiveStall {
-            event_id: "e-big".into(),
-            event_seq: Some(1),
-            kind: "disk".into(),
-            fields: big_fields,
-            fields_complete: big_complete,
-            matched_rows: big_matched,
-            detail: "disk".into(),
-            about: None,
-            target: StateTarget::None,
-            state_backed: false,
-            named_ids: Vec::new(),
-            last_item: "e-big".into(),
-            first_seen: start,
-            last_seen: start,
-            seen_in_cycle: true,
-            pushed: 1,
-            last_pushed: start,
-            next_push: start,
-        };
-        assert!(is_still_urgent(&entry, &big_rows, &BTreeMap::new()));
+        assert!(matches_projected(
+            &big_fields,
+            big_complete,
+            &big_matched,
+            &big_rows,
+            &BTreeMap::new(),
+        ));
     }
 
     #[test]

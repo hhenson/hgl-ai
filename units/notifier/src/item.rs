@@ -75,8 +75,17 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 /// For a stall reminder: which active stall it belongs to, which event it came from, and
-/// the state target needed to reconcile or drop it independently of `doc.notifier.stalls`.
+/// the state target + matching snapshot needed to reconcile or drop it independently of
+/// `doc.notifier.stalls`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StallRef {
     pub key: String,
@@ -89,6 +98,12 @@ pub struct StallRef {
     pub named_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub state_backed: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub fields_complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_rows: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -130,7 +145,7 @@ impl Item {
     /// not delivered until a channel took it (PROTO-26, rule 12). A release that is out is
     /// news and no alarm; every other event here is one that a row makes urgent.
     pub fn new(msg: &Message, settings: &Settings, now: Time) -> Self {
-        Self::build(msg, false, false, settings, now)
+        Self::build(msg, false, false, &[], settings, now)
     }
 
     /// The item of a stall event; `repeat` marks a re-notification after its repeat wait.
@@ -138,16 +153,18 @@ impl Item {
         msg: &Message,
         repeat: bool,
         state_backed: bool,
+        rows: &[Row],
         settings: &Settings,
         now: Time,
     ) -> Self {
-        Self::build(msg, repeat, state_backed, settings, now)
+        Self::build(msg, repeat, state_backed, rows, settings, now)
     }
 
     fn build(
         msg: &Message,
         repeat: bool,
         state_backed: bool,
+        rows: &[Row],
         settings: &Settings,
         now: Time,
     ) -> Self {
@@ -168,13 +185,19 @@ impl Item {
             let link = settings.link(msg.env.about.as_ref());
             (title, Priority::Urgent, link)
         };
-        let stall = (msg.env.kind == stall::KIND && repeat).then(|| StallRef {
-            key: stall::key(&msg.body),
-            event_id: msg.env.id.clone(),
-            event_seq: Some(msg.place.seq),
-            target: stall::state_target(&msg.body),
-            named_ids: stall::gate_ids(&msg.body),
-            state_backed,
+        let stall = (msg.env.kind == stall::KIND && repeat).then(|| {
+            let (fields, fields_complete, matched_rows) = stall::extract_fields(&msg.body, rows);
+            StallRef {
+                key: stall::key(&msg.body),
+                event_id: msg.env.id.clone(),
+                event_seq: Some(msg.place.seq),
+                target: stall::state_target(&msg.body),
+                named_ids: stall::gate_ids(&msg.body),
+                state_backed,
+                fields,
+                fields_complete,
+                matched_rows,
+            }
         });
         Self {
             id: msg.env.id.clone(),
@@ -231,6 +254,9 @@ impl Item {
                 target: entry.target.clone(),
                 named_ids: entry.named_ids.clone(),
                 state_backed: entry.state_backed,
+                fields: entry.fields.clone(),
+                fields_complete: entry.fields_complete,
+                matched_rows: entry.matched_rows.clone(),
             }),
             state: ItemState::Unsent,
             channel: None,
@@ -312,10 +338,10 @@ pub struct Row {
 /// The longest text, or row as JSON, that the record of wakes keeps as it is, in bytes.
 const LONG: usize = 1024;
 
-/// Canonical representation of a scalar field value for bounded stall matching: short
-/// values (`<= 64` bytes, not starting with `sha256:`) stay verbatim; longer values are
-/// stored as `sha256:<hex>` so arbitrarily long rule values match exactly within budget.
-pub fn canonical_field_value(raw: &str) -> String {
+/// Canonical representation of a field name or scalar value for bounded stall matching:
+/// tokens up to 64 bytes (not starting with `sha256:`) stay verbatim; longer tokens are
+/// stored as `sha256:<hex>` so arbitrarily long names and values match exactly within budget.
+pub fn canonical_token(raw: &str) -> String {
     if raw.len() <= 64 && !raw.starts_with("sha256:") {
         raw.to_owned()
     } else {
@@ -372,10 +398,9 @@ impl Row {
     pub fn matches_fields(&self, kind: &str, fields: &BTreeMap<String, String>) -> bool {
         self.event == kind
             && self.when.iter().all(|(field, values)| {
-                fields.get(field).is_some_and(|stored| {
-                    values
-                        .iter()
-                        .any(|want| canonical_field_value(want) == *stored)
+                let key = canonical_token(field);
+                fields.get(&key).is_some_and(|stored| {
+                    values.iter().any(|want| canonical_token(want) == *stored)
                 })
             })
     }
@@ -392,10 +417,8 @@ impl Row {
         let Some(values) = self.when.get(field) else {
             return true;
         };
-        let canon = canonical_field_value(value);
-        values
-            .iter()
-            .any(|want| canonical_field_value(want) == canon)
+        let canon = canonical_token(value);
+        values.iter().any(|want| canonical_token(want) == canon)
     }
 
     /// The body field names this row filters on under `when`.
