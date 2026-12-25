@@ -866,11 +866,88 @@ fn no_way_takes_a_tree_from_its_user() {
     ];
     for (args, ask) in asks {
         f.err(args, ask.clone(), "user-unknown");
-        stalled(&f, args, ask, "move user.json out of that tree on the host");
+        let way = format!("`hgl-ai tree override release {KEY} --at unreadable --reason TEXT`");
+        stalled(&f, args, ask, &way);
     }
     assert!(user.is_file() && tree.join("src/README").is_file());
-    fs::rename(&user, f.root.join("user.json")).unwrap();
+    fs::remove_file(&user).unwrap();
     assert_eq!(f.ok(&["make"], make())["reused"], true);
+}
+
+const WHY: &str = "the bridge lost the turn";
+fn release<'a>(key: &'a str, at: &'a str) -> [&'a str; 7] {
+    ["override", "release", key, "--at", at, "--reason", WHY]
+}
+
+#[test]
+fn a_release_names_its_claim_and_its_reason() {
+    let f = Fixture::new();
+    let tree = dir(&f.ok(&["make"], make()));
+    let id = turn("impl")["turn"].as_str().unwrap().to_owned();
+    let asks: [&[&str]; 5] = [
+        &["override", "release", KEY, "--reason", WHY],
+        &["override", "release", KEY, "--at", &id],
+        &["override", "release", KEY, "--at", &id, "--reason", " "],
+        &["override", "release", KEY, "--at", "impl", "--reason", WHY],
+        &[
+            "override",
+            "release",
+            "host-b=demo=12",
+            "--at",
+            &id,
+            "--reason",
+            WHY,
+        ],
+    ];
+    for ask in asks {
+        f.err(ask, Value::Null, "bad-request");
+    }
+    assert!(tree.join("user.json").is_file());
+}
+
+/// A process that waits for its input until it is let go.
+struct Waits(std::process::Child);
+impl Waits {
+    fn start(cwd: &Path, out: Stdio) -> Self {
+        let mut cmd = Command::new("cat");
+        let cmd = cmd.current_dir(cwd).stdin(Stdio::piped()).stdout(out);
+        Self(cmd.spawn().unwrap())
+    }
+    fn end(mut self) {
+        drop(self.0.stdin.take());
+        assert!(self.0.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn a_tree_in_which_a_process_runs_keeps_its_claim() {
+    let f = Fixture::new();
+    let tree = dir(&f.ok(&["make"], make()));
+    let id = turn("impl")["turn"].as_str().unwrap().to_owned();
+    let log = tree.join("tmp/log");
+    for writes in [false, true] {
+        let process = if writes {
+            Waits::start(&f.root, fs::File::create(&log).unwrap().into())
+        } else {
+            Waits::start(&tree.join("src"), Stdio::null())
+        };
+        let (code, v) = f.call(&release(KEY, &id), Value::Null);
+        assert_eq!((code, &v["code"]), (1, &json!("running")), "{v}");
+        process.end();
+    }
+    assert!(tree.join("user.json").is_file());
+    assert!(!tree.with_file_name("released").exists());
+    // One beside the tree is not in it. A sandbox can hide others of the account from this
+    // test, and then the claim stays: `src/release.rs` has the cases of a release that is done.
+    let beside = Waits::start(tree.parent().unwrap(), Stdio::null());
+    let (code, v) = f.call(&release(KEY, &id), Value::Null);
+    beside.end();
+    let stays = tree.join("user.json").is_file();
+    if code == 0 {
+        assert!(v["user"] == turn("impl") && !stays, "{v}");
+    } else {
+        assert!(v["code"] == "not-known" && stays, "{v}");
+    }
 }
 
 /// Without the forge nothing is known of the work yet, and the place stays.

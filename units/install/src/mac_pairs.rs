@@ -52,6 +52,8 @@ pub struct Plan {
     verify_seconds: u32,
     /// The reviewed `hgl-ai-deploy-mac`, which the seat login can read.
     helper: Policy,
+    /// The same for `hgl-ai-reboot-mac`.
+    reboot: Policy,
 }
 
 /// What the staged home says.
@@ -127,7 +129,24 @@ fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<String>
     Ok(lock.into())
 }
 
-/// The same for the settings of the agent in the seat home of `host`.
+/// Where the script puts the helper of a planned restart.
+fn reboot_helper(units: &str) -> String {
+    format!("{units}/{DEPLOY}/hgl-ai-reboot")
+}
+
+/// The staged agent calls that helper and no other one: sudo refuses it any other path.
+fn calls_reboot(settings: &toml::Table, units: &str) -> Result<()> {
+    let agent = settings.get(DEPLOY).and_then(|d| d.get("agent"));
+    let named = agent.and_then(|a| a.get("reboot")).and_then(|v| v.as_str());
+    let wanted = reboot_helper(units);
+    ensure!(
+        named == Some(wanted.as_str()),
+        "agent.reboot of the staged agent must be {wanted}"
+    );
+    Ok(())
+}
+
+/// The lock in the settings of the agent in the seat home of `host`.
 pub fn lock(host: &Host, settings: &toml::Table) -> Result<String> {
     let units = mac::units(&host.home)?;
     agent_lock(settings, text(&host.home)?, text(&units)?)
@@ -155,6 +174,7 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
     let file = host.base.join("services").join(format!("{DEPLOY}.toml"));
     let file = host.managed.read(&file)?.context("missing service file")?;
     let table = toml::from_str(&file).map_err(|_| anyhow::anyhow!("invalid service file"))?;
+    calls_reboot(&table, units)?;
     ensure!(
         !settings.user.is_empty()
             && settings
@@ -212,7 +232,7 @@ fn plist(facts: &Facts, label: &str, args: &[&str], more: &[(&str, &str)], exit:
     )
 }
 
-/// The words of the helper that the agent uses. Each line is one whole command.
+/// The words of the helpers that the agent uses. Each line is one whole command.
 fn rules(facts: &Facts) -> String {
     let all = [
         "--supervised status",
@@ -233,6 +253,13 @@ fn rules(facts: &Facts) -> String {
             .unwrap();
         }
     }
+    writeln!(
+        out,
+        "#{} ALL=(root) NOPASSWD: NOSETENV: {} reboot",
+        facts.uid,
+        reboot_helper(&facts.units)
+    )
+    .unwrap();
     out
 }
 
@@ -256,12 +283,15 @@ impl Plan {
             (1..=99999).contains(&self.manager_seconds),
             "manager_seconds must be 1 to 99999"
         );
-        let sha = &self.helper.sha256;
-        ensure!(
-            sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-            "helper.sha256 must be 64 lowercase hex digits"
-        );
+        for (name, file) in [("helper", &self.helper), ("reboot", &self.reboot)] {
+            let sha = &file.sha256;
+            ensure!(
+                sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{name}.sha256 must be 64 lowercase hex digits"
+            );
+        }
         let helper = text(&self.helper.path)?;
+        let reboot = text(&self.reboot.path)?;
         let git = plain(&self.git_dir)?;
         let Facts {
             user, home, units, ..
@@ -317,10 +347,9 @@ impl Plan {
             ("guard", &agent),
             ("rules", &rules(facts)),
         ] {
-            writeln!(
-                texts,
-                "    {name}) cat <<'HGL_TEXT'\n{text}HGL_TEXT\n        ;;"
-            )?;
+            // No here-document: the shell of a Mac writes each to a shared temporary directory.
+            ensure!(!text.contains('\''), "{name} has a quote");
+            writeln!(texts, "    {name}) printf %s '{text}'\n        ;;")?;
         }
         Ok(include_str!("mac-pairs.sh")
             .replace("@USER@", user)
@@ -328,7 +357,9 @@ impl Plan {
             .replace("@HOME@", home)
             .replace("@UNITS@", units)
             .replace("@HELPER@", helper)
-            .replace("@HELPER_SHA@", sha)
+            .replace("@HELPER_SHA@", &self.helper.sha256)
+            .replace("@REBOOT@", reboot)
+            .replace("@REBOOT_SHA@", &self.reboot.sha256)
             .replace("@SETTINGS_SHA@", &facts.settings)
             .replace("@BRIDGE_SHA@", &facts.bridge)
             .replace("@BRIDGE_RELEASE@", &self.bridge)
@@ -346,8 +377,10 @@ mod tests {
     const ONE: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
 
     pub(super) fn plan(helper: &str, sha256: &str) -> Plan {
+        let reboot = digest(b"reboot 1");
         toml::from_str(&format!(
-            "git_dir='/opt/git/bin'\nbridge='{ONE}'\ndeploy='{ONE}'\n[helper]\npath='{helper}'\nsha256='{sha256}'\n"
+            "git_dir='/opt/git/bin'\nbridge='{ONE}'\ndeploy='{ONE}'\n[helper]\npath='{helper}'\nsha256='{sha256}'\n\
+             [reboot]\npath='/srv/reviewed/reboot'\nsha256='{reboot}'\n"
         ))
         .unwrap()
     }
@@ -376,9 +409,10 @@ mod tests {
         let sha = digest(b"helper");
         let script = plan("/srv/reviewed/helper", &sha).render(&facts).unwrap();
         assert!(!script.contains("=@") && !script.contains(" @"), "{script}");
+        assert!(!script.contains("<<"), "{script}");
         let text = |name: &str| {
-            let from = format!("    {name}) cat <<'HGL_TEXT'\n");
-            between(&script, &from, "HGL_TEXT\n").to_owned()
+            let from = format!("    {name}) printf %s '");
+            between(&script, &from, "'\n        ;;\n").to_owned()
         };
         let profile = "deploy_user _seat\nbinary /srv/v3/units/bridge/bin/bridge\n\
                        stage /srv/v3/units/bridge/stage\nmanager launchd-pair\nhands_over yes\n";
@@ -432,7 +466,13 @@ mod tests {
         assert!(text("guard").contains(&format!("{file}services/deploy.toml<")));
 
         let rules = text("rules");
-        let grants: Vec<_> = rules.lines().filter(|l| !l.starts_with("# ")).collect();
+        let (restart, grants): (Vec<_>, Vec<_>) = rules
+            .lines()
+            .filter(|l| !l.starts_with("# "))
+            .partition(|l| l.contains("reboot"));
+        // The agent calls `/usr/bin/sudo -n -- PATH reboot`.
+        let line = "#471 ALL=(root) NOPASSWD: NOSETENV: /srv/v3/units/deploy/hgl-ai-reboot reboot";
+        assert_eq!(restart, [line]);
         assert_eq!(grants.len(), 9 + 4);
         for line in grants {
             let command = line
@@ -448,11 +488,13 @@ mod tests {
         let facts = facts("/srv/v3", "", "");
         let sha = digest(b"helper");
         type Change = fn(&mut Plan);
-        let cases: [(Change, &str); 7] = [
+        let cases: [(Change, &str); 9] = [
             (|p| p.bridge = "1.2".into(), "COMMIT.BUILD"),
             (|p| p.git_dir = "/opt/$(id)".into(), "absolute path"),
             (|p| p.helper.path = "/srv/../x".into(), "absolute path"),
             (|p| p.helper.sha256 = "0".into(), "helper.sha256"),
+            (|p| p.reboot.path = "reboot".into(), "absolute path"),
+            (|p| p.reboot.sha256 = "0".into(), "reboot.sha256"),
             (|p| p.bridge_exit_seconds = 0, "bridge_exit_seconds"),
             (|p| p.verify_seconds = 0, "verify_seconds"),
             (|p| p.manager_seconds = 100_000, "manager_seconds"),
@@ -505,6 +547,16 @@ mod tests {
         ] {
             let e = lock(&text).unwrap_err();
             assert!(e.contains(why), "{why}: {e}");
+        }
+        let reboot = |line: &str| {
+            let settings = toml::from_str(&format!("[deploy.agent]\n{line}")).unwrap();
+            calls_reboot(&settings, "/srv/v3/units").map_err(|e| e.to_string())
+        };
+        let wanted = "/srv/v3/units/deploy/hgl-ai-reboot";
+        reboot(&format!("reboot='{wanted}'")).unwrap();
+        for line in ["", "reboot='/srv/v3/units/deploy/other'"] {
+            let e = reboot(line).unwrap_err();
+            assert!(e.contains(&format!("must be {wanted}")), "{e}");
         }
     }
 }
@@ -598,6 +650,7 @@ for name in id stat ls sudo shasum visudo chown lockf sync launchctl sleep; do
     ln -s double "bin/$name"
 done
 printf %s "$3" > helper
+printf 'reboot 1' > reboot
 printf 'bridge 1' > seat/services/bin/bridge
 printf 'deploy 1' > seat/services/bin/deploy
 printf lock > seat/services/deploy.toml
@@ -643,6 +696,7 @@ old deploy ''
                     format!("rules={at}/sudoers.d"),
                 ),
                 ("helper=/srv/reviewed/helper", format!("helper={at}/helper")),
+                ("reboot=/srv/reviewed/reboot", format!("reboot={at}/reboot")),
                 (
                     "while [ -n \"$above\" ]",
                     format!("while [ \"$above\" != \"{at}\" ]"),
@@ -715,9 +769,17 @@ old deploy ''
             ("units/bridge/private/live/phase", "complete\n".into()),
             ("units/bridge/private/slot", "a\n".into()),
             ("units/deploy/bin/deploy", "deploy 1".into()),
+            ("units/deploy/hgl-ai-reboot", "reboot 1".into()),
         ] {
             assert_eq!(mac.read(path), text, "{path}");
         }
+        let rules = mac.read("sudoers.d/hgl-v3-mac-units");
+        let reboot = mac.root.join("units/deploy/hgl-ai-reboot");
+        let line = format!(
+            "#471 ALL=(root) NOPASSWD: NOSETENV: {} reboot",
+            reboot.display()
+        );
+        assert!(rules.lines().any(|l| l == line), "{rules}");
         assert!(!mac.there("units/deploy/private/slot"));
         let boot = "Library/LaunchDaemons/org.hgl-ai.v3.bridge-a.pair.plist";
         assert_eq!(mac.read(boot), mac.read("units/bridge/a.plist"));
@@ -760,6 +822,16 @@ old deploy ''
         fs::write(&groups, "staff\n").unwrap();
         assert_eq!(mac.calls(), Vec::<String>::new());
         assert!(mac.there("seat/queue-bridge/ready") && !mac.there("units/bridge"));
+
+        // Another reboot helper than the reviewed one: no copy and no grant. The next run goes on.
+        let reboot = mac.root.join("reboot");
+        fs::write(&reboot, "other").unwrap();
+        let e = mac.run().unwrap_err().to_string();
+        assert!(e.contains("is not the reviewed file"), "{e}");
+        assert!(mac.there("units/deploy") && !mac.there("units/deploy/hgl-ai-reboot"));
+        assert!(!mac.there("sudoers.d/hgl-v3-mac-units"));
+        assert_eq!(mac.calls(), Vec::<String>::new());
+        fs::write(&reboot, "reboot 1").unwrap();
 
         // launchd does not take the pair. The old job is gone, and the next run ends it.
         let refuse = mac.root.join("state/refuse.org.hgl-ai.v3.bridge-a");
@@ -809,6 +881,7 @@ old deploy ''
 
         let boot = "Library/LaunchDaemons/org.hgl-ai.v3.bridge-a.pair.plist";
         let helper = "units/deploy/hgl-ai-deploy";
+        let reboot = "units/deploy/hgl-ai-reboot";
         let (slot, files) = ("units/bridge/private/slot", "units/bridge/profile");
         let foreign = |job: &str, from: &str, to: &str| {
             let name = format!("state/loaded.org.hgl-ai.v3.{job}");
@@ -823,7 +896,7 @@ old deploy ''
         fs::remove_file(at("state/loaded.org.hgl-ai.v3.deploy-agent")).unwrap();
         let settings = "seat/services/deploy.toml";
         let (stage, ending) = ("units/bridge/stage", "units/bridge/private/ending");
-        let cases: [Case; 19] = [
+        let cases: [Case; 21] = [
             (
                 &|| fs::write(at(settings), "other lock").unwrap(),
                 "is not the reviewed file",
@@ -858,6 +931,11 @@ old deploy ''
                 "bridge-b is still loaded",
             ),
             (&|| mode(helper, 0o775), "is no file of root alone"),
+            (&|| mode(reboot, 0o775), "is no file of root alone"),
+            (
+                &|| fs::write(at(reboot), "other").unwrap(),
+                "is another helper",
+            ),
             (
                 &|| {
                     fs::rename(at(helper), at("elsewhere")).unwrap();
@@ -905,7 +983,7 @@ old deploy ''
             ),
         ];
         let job = "state/loaded.org.hgl-ai.v3.bridge";
-        let kept = [helper, files, slot, job, settings, "state/owner"];
+        let kept = [helper, reboot, files, slot, job, settings, "state/owner"];
         for (change, why) in cases {
             let made = Command::new("/bin/sh")
                 .args([

@@ -24,7 +24,7 @@ use crate::{
 const TEXT: &str = "usage: hgl-ai release <serve|status [--wait 10s]|plan REPO\
      |prepare REPO [VERSION] [--wait 15m]|sync REPO [--wait 15m]|again REPO [--wait 15m]\
      |withdraw REPO [--reason REASON] [--wait 15m]\
-     |abandon REPO VERSION [--reason REASON] [--wait 15m]|override [WAY MESSAGE ...]\
+     |abandon REPO VERSION [--reason REASON] [--wait 15m]|override [WAY ITEM ...]\
      |github-proof SCRATCH_REPO>";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
