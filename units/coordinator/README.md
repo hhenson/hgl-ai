@@ -1653,3 +1653,19 @@ sources at `564092aba6cbcb1e934fbae7079941e4eb86914e`. Differences: one task in
 place of a repository or an ID, EVT in place of the routing stream, no
 `--exceptions`, and no publishing. V2's sidecar test stays behind with the
 sidecar.
+
+## Health check
+
+`hgl-ai coordinator health [--json]` (and `hgl-ai-coordinator health [--json]`)
+checks what `serve` needs offline without connecting to the hub (#5532):
+
+- `settings`: `[coordinator]` of the host file loads cleanly and `bind_seconds > 0`;
+- `credential`: `[coordinator.hub]` credential file exists and is readable;
+- `landing`: `coordinator.landing` exists and parses as `LandingSettings`;
+- `tuning`: `[coordinator.tuning]` validated via `Tuning::of_command`, warning
+  when invalid or unknown keys fall back to defaults.
+
+With `--json` it prints `health.v1`; without `--json` it prints
+`coordinator <version>` and one line per check. It exits `0` when no check fails
+(`ok` or `warn`), `1` when any check fails, and `2` on extra arguments,
+`--request`, or duplicate global flags (`--json`, `--host-file`).

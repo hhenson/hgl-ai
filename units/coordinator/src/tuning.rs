@@ -348,6 +348,17 @@ impl Tuning {
             .collect::<Vec<_>>()
             .join(", ")
     }
+
+    /// The `tuning` health check for the values in force and any rejected keys.
+    pub(crate) fn check(self, bad: &[String]) -> Check {
+        let shown = self.shown();
+        if bad.is_empty() {
+            Check::ok("tuning", shown)
+        } else {
+            let bad = bad.join("; ");
+            Check::warn("tuning", format!("{bad}; in force: {shown}"), FIX)
+        }
+    }
 }
 
 /// The values in force. Without a file, the defaults.
@@ -398,13 +409,7 @@ impl Live {
     pub fn check(&self) -> Check {
         self.refresh();
         let state = self.state();
-        let shown = state.tuning.shown();
-        if state.bad.is_empty() {
-            Check::ok("tuning", shown)
-        } else {
-            let bad = state.bad.join("; ");
-            Check::warn("tuning", format!("{bad}; in force: {shown}"), FIX)
-        }
+        state.tuning.check(&state.bad)
     }
 }
 
