@@ -3903,6 +3903,8 @@ fn cap_health_detects_outer_seccomp_and_nonblocking_bus_and_nonexec_systemd_run(
 
 #[test]
 fn cap_dry_run_prints_plan_and_never_executes_command() {
+    use std::os::unix::ffi::OsStrExt as _;
+
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let work = root.join("work");
@@ -3916,8 +3918,59 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
     let src_s = src.to_str().unwrap();
     let sock_s = sock.to_str().unwrap();
     let marker_s = marker.to_str().unwrap();
+    let confined_macos =
+        cfg!(target_os = "macos") && hgl_ai_cap::seatbelt::probe::is_confined().unwrap();
 
-    // Human-readable --dry-run prints resolved plan and never runs CMD.
+    // Unsandboxed --dry-run --json works everywhere and never runs CMD.
+    let plain = cap(&[
+        "1G",
+        "--dry-run",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        r#"touch "$1""#,
+        "sh",
+        marker_s,
+    ])
+    .output()
+    .unwrap();
+    assert!(plain.status.success(), "{}", err(&plain));
+    assert!(plain.stderr.is_empty(), "{}", err(&plain));
+    assert!(!marker.exists(), "dry-run must never execute CMD");
+    let plain_val: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert!(plain_val["sandbox"].is_null());
+    let plain_method = plain_val["method"].as_str().unwrap();
+    assert!(matches!(plain_method, "scope" | "rlimit"));
+    assert_eq!(plain_val["limits"]["rlimit_address_limit"], true);
+    assert_eq!(
+        plain_val["limits"]["address_limit"],
+        plain_method == "rlimit"
+    );
+
+    // Non-UTF-8 argv bytes stay distinct from literal U+FFFD in both JSON and human output.
+    let raw_arg = std::ffi::OsStr::from_bytes(b"a\xffb");
+    let rep_arg = "a\u{FFFD}b";
+    let non_utf8_json = cap(&["1G", "--dry-run", "--json", "--", "/bin/echo"])
+        .arg(raw_arg)
+        .arg(rep_arg)
+        .output()
+        .unwrap();
+    assert!(non_utf8_json.status.success(), "{}", err(&non_utf8_json));
+    let nu_val: Value = serde_json::from_slice(&non_utf8_json.stdout).unwrap();
+    assert_eq!(nu_val["command"]["argv"][1]["bytes_hex"], "61ff62");
+    assert_eq!(nu_val["command"]["argv"][2], rep_arg);
+    let non_utf8_human = cap(&["1G", "--dry-run", "--", "/bin/echo"])
+        .arg(raw_arg)
+        .arg(rep_arg)
+        .output()
+        .unwrap();
+    assert!(non_utf8_human.status.success(), "{}", err(&non_utf8_human));
+    let nu_text = String::from_utf8(non_utf8_human.stdout).unwrap();
+    assert!(nu_text.contains(r#"b"a\xffb""#), "{nu_text}");
+    assert!(nu_text.contains("\"a\u{FFFD}b\""), "{nu_text}");
+
+    // Human-readable and JSON sandboxed --dry-run (or nested Seatbelt refusal on confined macOS).
     let mut human_args = vec![
         "2G",
         "--time",
@@ -3943,15 +3996,22 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
     }
     human_args.extend(["--", "sh", "-c", r#"touch "$1""#, "sh", marker_s]);
     let human_out = cap(&human_args).output().unwrap();
+    assert!(!marker.exists(), "dry-run must never execute CMD");
+    if confined_macos {
+        assert_eq!(human_out.status.code(), Some(1));
+        assert!(human_out.stdout.is_empty());
+        assert!(
+            err(&human_out).contains("cannot apply a nested Seatbelt profile"),
+            "{}",
+            err(&human_out)
+        );
+        return;
+    }
     assert!(human_out.status.success(), "{}", err(&human_out));
     assert!(human_out.stderr.is_empty(), "{}", err(&human_out));
-    assert!(!marker.exists(), "dry-run must never execute CMD");
     let human = String::from_utf8(human_out.stdout).unwrap();
     assert!(human.contains("dry-run: hgl-ai cap"), "{human}");
-    assert!(
-        human.contains("memory: 2G (2147483648 bytes, address-limit: off)"),
-        "{human}"
-    );
+    assert!(human.contains("memory: 2G (2147483648 bytes,"), "{human}");
     assert!(human.contains("time: 2m (kill-after: 15s)"), "{human}");
     assert!(human.contains("soft: memory=1G, time=30s"), "{human}");
     assert!(
@@ -3979,6 +4039,7 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
     assert_eq!(val["limits"]["time_secs"], 120);
     assert_eq!(val["limits"]["kill_after_secs"], 15);
     assert_eq!(val["limits"]["address_limit"], false);
+    assert_eq!(val["limits"]["rlimit_address_limit"], false);
     assert_eq!(val["limits"]["soft"]["memory_bytes"], 1u64 << 30);
     assert_eq!(val["limits"]["soft"]["memory"], "1G");
     assert_eq!(val["limits"]["soft"]["time_secs"], 30);
@@ -3988,6 +4049,7 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
     assert_eq!(val["sandbox"]["role"], "builder-step");
     assert_eq!(val["sandbox"]["writable"], json!([work_s]));
     assert_eq!(val["sandbox"]["readable"], json!([src_s]));
+    assert_eq!(val["sandbox"]["terminal_flag"], true);
     assert_eq!(val["sandbox"]["terminal"], true);
     if cfg!(target_os = "linux") {
         assert_eq!(val["sandbox"]["sockets"], sock_s);
@@ -3997,15 +4059,6 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
     let want_argv = json!(["sh", "-c", r#"touch "$1""#, "sh", marker_s]);
     assert_eq!(val["command"]["argv"], want_argv);
 
-    // Unsandboxed --dry-run --json leaves sandbox null.
-    let plain = cap(&["1G", "--dry-run", "--json", "--", "true"])
-        .output()
-        .unwrap();
-    assert!(plain.status.success(), "{}", err(&plain));
-    let plain_val: Value = serde_json::from_slice(&plain.stdout).unwrap();
-    assert!(plain_val["sandbox"].is_null());
-    assert_eq!(plain_val["limits"]["address_limit"], true);
-
     // --terminal alone selects the seat sandbox profile.
     let term = cap(&["1G", "--dry-run", "--json", "--terminal", "--", "true"])
         .output()
@@ -4013,6 +4066,7 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
     assert!(term.status.success(), "{}", err(&term));
     let term_val: Value = serde_json::from_slice(&term.stdout).unwrap();
     assert_eq!(term_val["sandbox"]["profile"], "seat");
+    assert_eq!(term_val["sandbox"]["terminal_flag"], true);
     assert_eq!(term_val["sandbox"]["terminal"], true);
 }
 
@@ -4032,6 +4086,8 @@ fn cap_dry_run_rejects_invalid_flags_and_refused_sandbox_combinations() {
     let inside_s = inside.to_str().unwrap();
     let outside_s = outside.to_str().unwrap();
     let link_s = link.to_str().unwrap();
+    let confined_macos =
+        cfg!(target_os = "macos") && hgl_ai_cap::seatbelt::probe::is_confined().unwrap();
 
     let assert_refused = |args: &[&str], expected: &str| {
         let out = cap(args).output().unwrap();
@@ -4050,6 +4106,16 @@ fn cap_dry_run_rejects_invalid_flags_and_refused_sandbox_combinations() {
         "source profile has no sockets"
     } else {
         "Linux only"
+    };
+    let overlap_read_err = if confined_macos {
+        "cannot apply a nested Seatbelt profile"
+    } else {
+        "readable directory is inside a writable one"
+    };
+    let overlap_fetch_err = if confined_macos {
+        "cannot apply a nested Seatbelt profile"
+    } else {
+        "fetch writes overlap the checkout"
     };
 
     // Refused sandbox profile/path combinations exit 1 with an error on stderr.
@@ -4088,7 +4154,7 @@ fn cap_dry_run_rejects_invalid_flags_and_refused_sandbox_combinations() {
             "--",
             "true",
         ],
-        "readable directory is inside a writable one",
+        overlap_read_err,
     );
     assert_refused(
         &[
@@ -4103,7 +4169,7 @@ fn cap_dry_run_rejects_invalid_flags_and_refused_sandbox_combinations() {
             "--",
             "true",
         ],
-        "fetch writes overlap the checkout",
+        overlap_fetch_err,
     );
     assert_refused(
         &[
@@ -4137,6 +4203,29 @@ fn cap_dry_run_rejects_invalid_flags_and_refused_sandbox_combinations() {
         &["1G", "--dry-run", "--writable", link_s, "--", "true"],
         "expected a real Seatbelt grant directory",
     );
+
+    // Fetch refuses TMPDIR set inside a readable checkout without creating any directory.
+    let tmp_overlap = cap(&[
+        "1G",
+        "--dry-run",
+        "--profile",
+        "fetch",
+        "--readable",
+        work_s,
+        "--",
+        "true",
+    ])
+    .env("TMPDIR", &inside)
+    .output()
+    .unwrap();
+    assert_eq!(tmp_overlap.status.code(), Some(1), "{}", err(&tmp_overlap));
+    assert!(tmp_overlap.stdout.is_empty());
+    assert!(
+        err(&tmp_overlap).contains(overlap_fetch_err),
+        "{}",
+        err(&tmp_overlap)
+    );
+    assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 0);
 
     // Usage errors exit 2, including --json without --dry-run.
     let assert_usage = |args: &[&str]| {

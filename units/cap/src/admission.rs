@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 mod settings;
 pub use settings::host_settings;
+pub(crate) use settings::inspect_settings;
 
 use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
 
@@ -64,7 +65,7 @@ pub struct Settings {
 
 impl Settings {
     /// What caps of `bytes` together count against [`Settings::total`].
-    fn counted(&self, bytes: u64) -> u64 {
+    pub(crate) fn counted(&self, bytes: u64) -> u64 {
         let part = (u128::from(bytes) * u128::from(self.count_percent)).div_ceil(100);
         u64::try_from(part).unwrap_or(u64::MAX)
     }
@@ -78,7 +79,7 @@ impl Settings {
     }
 
     /// What must be available for a cap of this size to start.
-    fn needs(&self, bytes: u64) -> u64 {
+    pub(crate) fn needs(&self, bytes: u64) -> u64 {
         let start = (u128::from(bytes) * u128::from(self.start_percent)).div_ceil(100);
         self.reserve
             .saturating_add(u64::try_from(start).unwrap_or(u64::MAX))

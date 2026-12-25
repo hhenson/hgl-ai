@@ -16,10 +16,14 @@ hgl-ai cap health [--json] [--host-file PATH]
 
 With `--dry-run`, `hgl-ai cap` validates all flags, limits, command lookup, and
 sandbox profile/path combinations (including `--sockets`, `--terminal`,
-`--writable`, and `--readable`) using the same rules as a real run, resolves the
-effective cap method, limits, non-destructive admission mode, sandbox plan, and
-command argv without acquiring admission locks or spawning any child process,
-and prints a readable summary on stdout (or a JSON object with `--json`),
+`--writable`, `--readable`, prospective scratch overlap, and macOS nested
+Seatbelt/fetch-path preflight checks) using the same rules as a real run,
+resolves the effective cap method, limits (noting when `RLIMIT_AS` applies vs
+serves only as the `rlimit` fallback under `scope`), non-destructive admission
+mode, sandbox plan (reporting both `--terminal` and effective terminal access),
+and lossless command argv/paths without acquiring admission locks or spawning
+any child process, and prints a readable summary on stdout (or a JSON object
+with `--json`, encoding any non-UTF-8 bytes as `{"utf8_lossy", "bytes_hex"}`),
 exiting `0` on a valid plan and non-zero on invalid flags, a missing command, or
 refused sandbox combinations.
 
