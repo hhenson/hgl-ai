@@ -140,7 +140,7 @@ pub async fn say(
     };
     match told(heard, &WORDS) {
         Ok(value) => {
-            tracing::info!(message = said.id, by = by.handle, "a message is recorded");
+            tracing::info!(id = said.id, by = by.handle, "a message is recorded");
             let thread = value["id"].as_str().or(said.thread.as_deref());
             Json(json!({ "thread": thread })).into_response()
         }
