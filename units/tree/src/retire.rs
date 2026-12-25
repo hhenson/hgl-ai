@@ -373,25 +373,17 @@ impl Trees {
                     return Ok(Some(Recorded::Done(receipt.clone())));
                 }
             }
-            if let Some(record) = read_optional_json(&p.receipt_path())? {
-                if !record.is_object() {
-                    return Err(invalid("invalid main removal record"));
-                }
+            if let Some(record) = self.read_main_receipt(p)? {
                 if let Some(receipt) = record_matches_id(&record, &p.key, id) {
                     return Ok(Some(Recorded::Done(receipt)));
                 }
-                match record.get("earlier") {
-                    None | Some(Value::Null) => {}
-                    Some(Value::Array(earlier)) => {
-                        if let Some(receipt) = earlier
-                            .iter()
-                            .rev()
-                            .find(|r| r["key"] == p.key && r["id"].as_str() == Some(id))
-                        {
-                            return Ok(Some(Recorded::Done(receipt.clone())));
-                        }
-                    }
-                    Some(_) => return Err(invalid("invalid main removal history")),
+                if let Some(earlier) = record["earlier"].as_array()
+                    && let Some(receipt) = earlier
+                        .iter()
+                        .rev()
+                        .find(|r| r["key"] == p.key && r["id"].as_str() == Some(id))
+                {
+                    return Ok(Some(Recorded::Done(receipt.clone())));
                 }
             }
             return Ok(None);
@@ -532,40 +524,67 @@ impl Trees {
         Ok(receipt)
     }
 
-    /// Previous `--id` receipts of a main tree, kept in `.main/.gone-<repo>` across recreations.
-    /// Fails closed if the record exists on disk and cannot be read.
-    pub(crate) fn earlier_main(&self, p: &Place) -> Result<Vec<Value>> {
+    /// Read and validate `.main/.gone-<repo>`. `Ok(None)` only when the file is absent;
+    /// any unreadable, malformed or incomplete record is an error so it is never treated as
+    /// empty history or overwritten.
+    fn read_main_receipt(&self, p: &Place) -> Result<Option<Value>> {
         let Some(record) = read_optional_json(&p.receipt_path())? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        if !record.is_object() {
+        let valid_receipt = |r: &Value, need_id: bool| {
+            r.is_object()
+                && r["key"] == p.key
+                && r.get("salvage").is_some()
+                && match r.get("id") {
+                    None | Some(Value::Null) => !need_id,
+                    Some(Value::String(id)) => removal_id(id),
+                    Some(_) => false,
+                }
+        };
+        if !record.is_object() || !valid_receipt(&record["result"], false) {
             return Err(invalid("invalid main removal record"));
         }
-        let mut earlier = match record.get("earlier") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(list)) => list.clone(),
-            Some(_) => return Err(invalid("invalid main removal history")),
+        let valid_ids = match record.get("ids") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(list)) => list.iter().all(|v| v.as_str().is_some_and(removal_id)),
+            Some(_) => false,
         };
+        let valid_earlier = match record.get("earlier") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(list)) => list.iter().all(|r| valid_receipt(r, true)),
+            Some(_) => false,
+        };
+        if !valid_ids || !valid_earlier {
+            return Err(invalid("invalid main removal history"));
+        }
+        Ok(Some(record))
+    }
+
+    /// Previous `--id` receipts of a main tree, kept in `.main/.gone-<repo>` across recreations.
+    /// Fails closed if the record exists on disk and is unreadable or invalid.
+    pub(crate) fn earlier_main(&self, p: &Place) -> Result<Vec<Value>> {
+        let Some(record) = self.read_main_receipt(p)? else {
+            return Ok(Vec::new());
+        };
+        let mut earlier = record["earlier"].as_array().cloned().unwrap_or_default();
         let last = told(record["result"].clone());
-        if last["key"] == p.key {
-            let mut ids: Vec<String> = record["ids"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            if let Some(id) = last["id"].as_str() {
-                ids.push(id.to_owned());
-            }
-            for id in ids {
-                if !earlier
-                    .iter()
-                    .any(|r| r["id"].as_str() == Some(id.as_str()))
-                {
-                    let mut copy = last.clone();
-                    copy["id"] = id.into();
-                    earlier.push(copy);
-                }
+        let mut ids: Vec<String> = record["ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if let Some(id) = last["id"].as_str() {
+            ids.push(id.to_owned());
+        }
+        for id in ids {
+            if !earlier
+                .iter()
+                .any(|r| r["id"].as_str() == Some(id.as_str()))
+            {
+                let mut copy = last.clone();
+                copy["id"] = id.into();
+                earlier.push(copy);
             }
         }
         Ok(earlier)

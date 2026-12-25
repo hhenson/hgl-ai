@@ -547,17 +547,25 @@ fn an_unreadable_main_receipt_fails_closed() {
     let gone = f.root.join("work/.main/.gone-demo");
     let saved = fs::read(&gone).unwrap();
 
-    // Corrupted JSON and a directory in place of `.gone-demo` both refuse removal.
-    fs::write(&gone, "{").unwrap();
-    for args in [
-        &["remove", MAIN][..],
-        &["remove", MAIN, "--id", "main-a"][..],
-        &["remove", MAIN, "--id", "main-b"][..],
-        &["remove", MAIN, "--salvage", "--id", "main-b"][..],
+    // Corrupted JSON, incomplete objects, bad history and a directory all refuse removal.
+    for bad in [
+        "{",
+        "{}",
+        r#"{"result":{"key":"host-a=other","salvage":null}}"#,
+        r#"{"result":{"key":"host-a=demo","salvage":null},"earlier":[{}]}"#,
+        r#"{"result":{"key":"host-a=demo","salvage":null},"ids":["bad id"]}"#,
     ] {
-        f.err(args, Value::Null, "bad-request");
-        assert!(main.join("src/README").is_file(), "{args:?}");
-        assert_eq!(fs::read_to_string(&gone).unwrap(), "{", "{args:?}");
+        fs::write(&gone, bad).unwrap();
+        for args in [
+            &["remove", MAIN][..],
+            &["remove", MAIN, "--id", "main-a"][..],
+            &["remove", MAIN, "--id", "main-b"][..],
+            &["remove", MAIN, "--salvage", "--id", "main-b"][..],
+        ] {
+            f.err(args, Value::Null, "bad-request");
+            assert!(main.join("src/README").is_file(), "{bad} {args:?}");
+            assert_eq!(fs::read_to_string(&gone).unwrap(), bad, "{bad} {args:?}");
+        }
     }
     fs::remove_file(&gone).unwrap();
     fs::create_dir(&gone).unwrap();
