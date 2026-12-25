@@ -1,0 +1,38 @@
+{
+  "id": "c-50340001",
+  "kind": "conversation",
+  "title": "The next release",
+  "state": "open",
+  "seat": "deputy",
+  "created_at": "20261225T090000Z",
+  "updated_at": "20261225T090500Z",
+  "seq": 131,
+  "messages": [
+    {
+      "id": "req-5034-0001",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "at": "20261225T090000Z",
+      "body": "What is in it?",
+      "via": "page",
+      "asked_model": "quick"
+    },
+    {
+      "id": "evt-5034-0002",
+      "sender": "deputy",
+      "at": "20261225T090100Z",
+      "body": "Two fixes of the builder.",
+      "model": "vendor/model-1"
+    },
+    {
+      "id": "req-5034-0003",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "at": "20261225T090500Z",
+      "body": "Which of them can wait? Take the larger model from now on.",
+      "via": "page",
+      "asked_model": "deep"
+    }
+  ],
+  "model": "deep"
+}

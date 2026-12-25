@@ -1,0 +1,22 @@
+{
+  "id": "c-50340001",
+  "kind": "conversation",
+  "title": "The next release",
+  "state": "open",
+  "seat": "deputy",
+  "created_at": "20261225T090000Z",
+  "updated_at": "20261225T090500Z",
+  "seq": 131,
+  "messages": [
+    {
+      "id": "req-5034-0001",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "at": "20261225T090000Z",
+      "body": "What is in it?",
+      "via": "page",
+      "asked_model": 3
+    }
+  ],
+  "model": "quick"
+}
