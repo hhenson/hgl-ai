@@ -905,14 +905,19 @@ async fn skipped(events: Vec<(&str, Value)>) -> (Rig, Running, Arc<Stall>) {
     skipped_with(events, true).await
 }
 
-/// `post`: the forge can hold a comment. Else it can hold the read of them.
-async fn skipped_with(events: Vec<(&str, Value)>, post: bool) -> (Rig, Running, Arc<Stall>) {
+/// No worker runs. `post`: the forge can hold a comment. Else it can hold the read of them.
+async fn stalling(post: bool) -> (Rig, Running, Arc<Stall>) {
     let mut rig = Rig::new();
     rig.stop();
     rig.ingress = start(&rig.bus, &rig.state);
     let stall = Stall::over(&mut rig.ingress, "/comments", post);
     rig.bus.only("req.forge.*", &["operator"]);
-    let mut running = serve(&rig.ingress).await;
+    let running = serve(&rig.ingress).await;
+    (rig, running, stall)
+}
+
+async fn skipped_with(events: Vec<(&str, Value)>, post: bool) -> (Rig, Running, Arc<Stall>) {
+    let (mut rig, mut running, stall) = stalling(post).await;
     let owner = rig.bus.connect("owner");
     let count = events.len();
     for (event, body) in events {
@@ -1252,5 +1257,65 @@ async fn a_read_that_began_too_early_does_not_show_that_a_comment_is_missing() {
     // A read that begins now shows it.
     assert_eq!(ask(&rig.bus, "unskip").await, "done");
     assert_eq!(rig.at(12).len(), 1);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_correction_with_fixed_issues_goes_where_an_unskip_put_an_earlier_one() {
+    let (mut rig, mut running, _) = skipped(vec![("blocked", decision("dec-1"))]).await;
+    rig.go();
+    rig.idle().await;
+    rig.forge(|f| f.answers = [Some(503)].into());
+    let given = json!({"what":"corrected","issue":"demo#13"});
+    let given = with(decision("dec-1"), given);
+    publish(&rig, &mut running, "given", given).await;
+    has(&rig.owed().unwrap(), &["event given"]);
+    // The unskip comes before the next try. Its first answer is lost.
+    rig.stop();
+    let settle = WriteFigures::default().settle_s.into();
+    rig.clock.advance(chrono::Duration::seconds(settle));
+    rig.rule(30).await;
+    rig.forge(|f| f.answers = [None].into());
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    assert_eq!((rig.at(30).len(), rig.all()), (1, 1));
+    rig.go();
+    rig.idle().await;
+    assert_eq!((rig.at(30).len(), rig.at(13).len()), (2, 1));
+    assert_eq!(rig.owed(), None);
+    has(
+        &rig.at(30)[1],
+        &["Correction", "It was recorded on demo#30."],
+    );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_try_that_a_skip_overtakes_leaves_no_trace_of_a_comment() {
+    let (mut rig, mut running, stall) = stalling(false).await;
+    rig.forge(|f| f.gone = 31);
+    rig.go();
+    let first = with(decision("dec-1"), json!({"issue":"demo#31"}));
+    publish(&rig, &mut running, "blocked", first).await;
+    has(&rig.owed().unwrap(), &["event blocked"]);
+    // The skip comes while the next try reads the comments.
+    rig.forge(|f| f.gone = 0);
+    stall.on.store(true, Ordering::SeqCst);
+    let wait = DecidedFigures::default().retry_s.into();
+    rig.clock.advance(chrono::Duration::seconds(wait));
+    stall.reached.notified().await;
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    stall.on.store(false, Ordering::SeqCst);
+    stall.release.notify_waiters();
+    rig.idle().await;
+    rig.later().await;
+    assert_eq!((rig.all(), rig.owed()), (0, None));
+    // Nothing was sent there, so that issue holds no correction.
+    rig.forge(|f| f.gone = 31);
+    let given = json!({"what":"corrected","issue":"demo#13"});
+    let given = with(decision("dec-1"), given);
+    publish(&rig, &mut running, "given", given).await;
+    assert_eq!((rig.at(13).len(), rig.all()), (1, 1));
+    assert_eq!(rig.owed(), None);
     running.stop().await.unwrap();
 }

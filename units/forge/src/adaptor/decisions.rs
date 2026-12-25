@@ -848,11 +848,16 @@ async fn record(
         None => None,
     };
     let fixed = !item.to.is_empty();
+    let placed = words.as_ref().and_then(|words| words.known.placed.as_ref());
+    // An unskip can write one after a later one of its decision.
+    let before = placed.filter(|placed| placed.at <= at).map(|p| &p.on);
     if !fixed {
-        let placed = words.as_ref().and_then(|words| words.known.placed.as_ref());
-        // An unskip can write one after a later one of its decision.
-        let before = placed.filter(|placed| placed.at <= at);
-        item.to = targets(entry, rule.as_ref(), before.map(|p| &p.on))?;
+        item.to = targets(entry, rule.as_ref(), before)?;
+    } else if let Some(on) = before
+        && !item.to.contains(on)
+    {
+        // An unskip wrote an earlier one there after the issues of this one were fixed.
+        item.to.push(on.clone());
     }
     // An earlier one can be on an issue that nothing names, as its answer was lost. An
     // unskip can have sent it after the issues of this one were fixed.
@@ -941,11 +946,16 @@ async fn record(
     let mut noted = later.is_some();
     for (issue, lacks) in free {
         if let Some(lacks) = lacks {
-            if !noted && let Some(words) = &mut words {
-                let begun = words.begin(&entry.id, &at, issue).await;
-                begun.map_err(away)?;
-            }
-            match post(&lacks, &text, held.as_deref_mut()).await {
+            let words = words.as_mut().filter(|_| !noted);
+            match post(
+                &lacks,
+                &text,
+                held.as_deref_mut(),
+                words,
+                (entry.id.as_str(), &at),
+            )
+            .await
+            {
                 Ok(()) => (),
                 Err(Failed::Forge(why)) => {
                     owed.get_or_insert(why);
@@ -1048,23 +1058,33 @@ enum Failed {
     Hub(String),
 }
 
+/// `words`: where the comment of this event is recorded before it is sent.
 async fn post(
     lacks: &Lacks<'_>,
     text: &str,
-    held: Option<&mut ready::Held<'_>>,
+    mut held: Option<&mut ready::Held<'_>>,
+    words: Option<&mut Words<'_>>,
+    (event, at): (&str, &At),
 ) -> Result<(), Failed> {
     let Lacks { issue, repo, path } = lacks;
     let body = json!({"body":text});
     let what = format!("the comment on {issue}");
-    let write = landings::write(repo, Method::Post, path, &body, &what);
-    let Some(held) = held else {
-        return write.await.map_err(Failed::Forge);
-    };
     let away = |stop: ready::Stop| Failed::Hub(stop.why());
-    // From here a skip waits. An error means that a skip came first.
-    held.writing().await.map_err(away)?;
+    if let Some(held) = &mut held {
+        // From here a skip waits. An error means that a skip came first: then nothing is
+        // sent, and nothing may say that it was.
+        held.writing().await.map_err(away)?;
+    }
+    if let Some(words) = words {
+        let begun = words.begin(event, at, issue).await;
+        begun.map_err(|_| Failed::Hub(HUB.into()))?;
+    }
+    let write = landings::write(repo, Method::Post, path, &body, &what);
     write.await.map_err(Failed::Forge)?;
-    held.written().await.map_err(away)
+    match held {
+        Some(held) => held.written().await.map_err(away),
+        None => Ok(()),
+    }
 }
 
 fn forge<'a>(ingress: &'a Ingress, issue: &Issue) -> Result<(&'a ForgejoForge, u64), String> {
