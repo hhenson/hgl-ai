@@ -737,6 +737,45 @@ async fn a_cut_that_names_nothing_stops_at_once() {
 
 // --- Going on ----------------------------------------------------------------------------
 
+/// Another HGRAPH_TAG alone does not help: the cut is where the version landed. The stops say
+/// that a new version has to land, and that one is cut with the mend.
+#[tokio::test]
+async fn a_need_that_never_comes_is_mended_by_a_new_version() {
+    for (named, unmet) in [("0.9.42\n", true), ("main\n", false)] {
+        let bench = Bench::new();
+        compiler(&bench);
+        let land = |subject: &str, value: &str| {
+            let world = &bench.world;
+            world.land("hgl-compiler", subject, &[("HGRAPH_TAG", value)]);
+        };
+        land("Name one that never comes", named);
+        land_compiler(&bench, "2026.12.4");
+        let run = bench.prepare("hgl-compiler", "ask-1").await;
+        let operator = bench.bus.connect("operator");
+        let shown = status::status(&operator, &bench.list, &Ok(Vec::new())).await;
+        let text = shown.unwrap().text;
+        let says = "a landing that sets a new version in Cargo.toml";
+        assert!(text.contains(says), "{text}");
+        assert_eq!(run["stop"].is_null(), unmet, "{run}");
+
+        land("Name one that is there", "0.9.41\n");
+        let again = async |ask: &str| {
+            let end = |run: &mut Value| {
+                withdrawn(&bench, run);
+                run.as_object_mut().unwrap().remove("stop");
+            };
+            bench.change("hgl-compiler", end).await;
+            bench.prepare("hgl-compiler", ask).await
+        };
+        let same = again("ask-2").await;
+        assert_eq!(same["commit"], run["commit"]);
+        let new = land_compiler(&bench, "2026.12.5");
+        let next = again("ask-3").await;
+        assert_eq!(next["commit"], json!(new));
+        assert_eq!(step(&next, "needs")["state"], "done", "{next}");
+    }
+}
+
 /// The run of hgl-compiler from its start to what it needs, with the hub going away at each
 /// of its writes in turn, and a new start of the unit after that.
 #[tokio::test]
@@ -1055,9 +1094,14 @@ async fn the_service_starts_runs_and_takes_them_on() {
     );
     assert_eq!(bench.run("hgraph").await["id"], "tick-b");
 
-    // What this version does not do is refused by its name.
-    for (action, why) in [("withdraw", "hgl-ai#4357"), ("again", "hgl-ai#4357")] {
-        let body = json!({ "action": action, "repo": "hgraph" });
+    // What the run is not in the state for is refused by its reason.
+    for (action, version, why) in [
+        ("abandon", "0.9.1", "is for 0.9.42"),
+        ("withdraw", "0.9.1", "is for 0.9.42"),
+        ("again", "0.9.1", "is for 0.9.42"),
+        ("again", "0.9.42", "has not stopped"),
+    ] {
+        let body = json!({ "action": action, "repo": "hgraph", "version": version });
         let asked = Draft::new("req.release.run", body);
         let answer = operator.request(asked, bench.now() + wait).await.unwrap();
         let Answer::Reply(m) = answer else {

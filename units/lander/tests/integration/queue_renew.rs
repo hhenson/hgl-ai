@@ -170,7 +170,9 @@ async fn one_bad_ask_among_three_is_refused_and_the_others_land() -> Result<()> 
         .await?;
     let landed = stated(hub, LANDED);
     let prs = landed.iter().map(|m| m.env.about.as_ref().unwrap().pr);
-    assert!(prs.eq([Some(34), Some(36)]));
+    // They are independent, so either can be first.
+    let prs: std::collections::BTreeSet<_> = prs.collect();
+    assert!(prs.into_iter().eq([Some(34), Some(36)]));
     assert_eq!(refused(hub), ["land-35"]);
     run.running.stop().await?;
     Ok(())

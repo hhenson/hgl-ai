@@ -33,6 +33,9 @@ pub(crate) fn number(s: &str) -> Result<u64> {
 pub(crate) fn build_id(s: &str) -> bool {
     pattern(s, "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 }
+pub(crate) fn turn_id(s: &str) -> bool {
+    pattern(s, "^[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9_-]{1,143}$")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -93,7 +96,7 @@ impl User {
                                 .all(|k| v["seat"].get(k).is_none())
                     }
                 };
-                right_seat && pattern(turn, "^[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9_-]{1,143}$")
+                right_seat && turn_id(turn)
             }
         };
         let known = json!(user);

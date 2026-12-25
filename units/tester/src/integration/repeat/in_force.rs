@@ -1,5 +1,5 @@
 //! Replaced work gives no verdict, wherever the run stands when it is replaced (hgl-ai#2694).
-use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, until};
+use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, start_gated, until};
 use super::*;
 
 const REUSING: &str = "20261219-090501-ab12cd";
@@ -131,7 +131,7 @@ async fn work_replaced_while_its_tests_run_gives_no_verdict() {
         let other = reusing(&p, &built).await;
         let target = if maker { &built } else { &other };
         let h = p.connect("tester");
-        let (w, mut service) = start(&p, &e, dir.path()).await;
+        let (w, mut service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
         deliver_build(&mut p, &mut service, &other).await;
         let run = run_of(h.as_ref(), &other["body"]["id"]).await;
         let mut run = h.doc_watch(&run).await.unwrap();
@@ -168,7 +168,7 @@ async fn a_replaced_build_under_test_gives_its_asker_no_result() {
         let built = carrier(&p, &tested).await;
         let under_test = tested["body"]["id"].as_str().unwrap();
         let h = p.connect("tester");
-        let (w, mut service) = start(&p, &e, dir.path()).await;
+        let (w, mut service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
         if !running {
             replace(&p, under_test).await;
         }
@@ -443,9 +443,9 @@ async fn a_pass_that_fresh_replaces_as_it_is_told_gives_no_verdict() {
     let mut gate = Gate::new();
     let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
     let (built, server) = pack_with(&p, own).await;
-    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let (w, mut service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
     deliver_build(&mut p, &mut service, &built).await;
-    gate.reached().await;
+    gate.reached(w.drained()).await;
     // The build is read as the pass is saved, and again before the verdict.
     let read = hold_run(&p, &built);
     gate.open();

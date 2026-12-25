@@ -35,9 +35,11 @@ async fn an_unpublished_progress_event_does_not_end_a_passing_run() {
     let path = std::ffi::CString::new(gate.to_str().unwrap()).unwrap();
     // SAFETY: a valid path that ends in NUL.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    // It opens both ends first, so its open does not wait, also when a test that failed
+    // has closed its own. It keeps the reading end alone: its read ends with the test.
     let program = format!(
-        "#!/bin/sh\nread line <'{}'\necho 'test unit ... ok'\n",
-        gate.display()
+        "#!/bin/sh\nexec 3<>'{gate}' 4<'{gate}' 3>&-\nread line <&4\necho 'test unit ... ok'\n",
+        gate = gate.display()
     );
     let mut undisturbed = 0;
     // None, one that its retry replaces, and every one.
@@ -50,7 +52,12 @@ async fn an_unpublished_progress_event_does_not_end_a_passing_run() {
             p.hub.cut(PROGRESS, 0);
         }
         let hub = cut::Cut::new(p.connect("tester"));
-        let (w, mut service) = start_on(hub.clone(), &e, dir.path()).await;
+        let mut lane = lane(dir.path());
+        // The step may open the gate, also under the real cap.
+        lane.launcher.marks.push(gates.path().into());
+        let w = Worker::new(lane);
+        w.start(hub.clone()).await.unwrap();
+        let mut service = serve(hub.clone(), &e, &w).await;
         // Open at both ends, so the line waits for the program and this test
         // waits for neither, also when the program never starts.
         let mut both = std::fs::OpenOptions::new();
@@ -99,13 +106,14 @@ async fn an_end_still_stops_a_run_whose_progress_is_not_published() {
         (end, other, at)
     };
     // The program has `held` open for as long as it runs. No line comes on `never`,
-    // and a test that fails closes it, which ends a program that is left.
+    // and a test that fails closes it, which ends a program that is left. The program
+    // has both ends of each open for a moment, so that no open waits for the test.
     let (mut held, held_here, held_at) = pipe("held");
     let (_never, _never_here, never_at) = pipe("never");
     let wait = format!(
-        "#!/bin/sh\nexec 3>'{}' 4<'{}'\necho >&3\nread line <&4\n",
-        held_at.display(),
-        never_at.display()
+        "#!/bin/sh\nexec 5<>'{held}' 3>'{held}' 5>&- 6<>'{never}' 4<'{never}' 6>&-\necho >&3\nread line <&4\n",
+        held = held_at.display(),
+        never = never_at.display()
     );
     let own = BTreeMap::from([(CHECK.to_owned(), wait.into_bytes())]);
     let (built, server) = pack_with(&p, own).await;
