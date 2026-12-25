@@ -45,8 +45,10 @@ pub async fn send_in_turn(
     Ok(Done::new(json!({"id":id}), text))
 }
 
-/// The flags that take no value.
+/// The flags of a reply that take no value.
 const SWITCHES: [&str; 4] = ["--outcome", "--unknown", "--asks-back", "--thread-only"];
+/// Those of `hgl-ai act` ([`crate::act`]).
+const ACT_SWITCHES: [&str; 2] = ["--off", "--remove"];
 
 /// The value of each flag, and the text of the one that may come from a file.
 pub struct Flags<'a, 'i> {
@@ -73,11 +75,10 @@ impl<'a, 'i> Flags<'a, 'i> {
                 many.contains(&name) || pairs.iter().all(|(n, _)| *n != name),
                 "{name} is given twice"
             );
-            let value = match (name, value) {
-                (switch, None) if SWITCHES.contains(&switch) => String::new(),
-                (switch, Some(_)) if SWITCHES.contains(&switch) => {
-                    bail!("{switch} takes no value")
-                }
+            let switch = SWITCHES.contains(&name) || ACT_SWITCHES.contains(&name);
+            let value = match (switch, value) {
+                (true, None) => String::new(),
+                (true, Some(_)) => bail!("{name} takes no value"),
                 (_, Some(value)) => value,
                 _ => it
                     .next()
@@ -89,7 +90,7 @@ impl<'a, 'i> Flags<'a, 'i> {
         Ok(Self { pairs, input })
     }
 
-    fn all(&self, name: &str) -> impl Iterator<Item = &str> {
+    pub fn all(&self, name: &str) -> impl Iterator<Item = &str> {
         self.pairs
             .iter()
             .filter(move |(n, _)| *n == name)
@@ -296,7 +297,7 @@ fn check_ask(body: &Value) -> Result<()> {
 }
 
 /// Every text of `body`, masked.
-fn masked(body: &mut Value) {
+pub fn masked(body: &mut Value) {
     match body {
         Value::String(s) => *s = redact(s),
         Value::Array(a) => a.iter_mut().for_each(masked),
@@ -306,7 +307,7 @@ fn masked(body: &mut Value) {
 }
 
 /// The bridge refuses an event that is over the limit with its envelope.
-fn check_size(message: &Value) -> Result<()> {
+pub fn check_size(message: &Value) -> Result<()> {
     const MOST: usize = MAX_REQUEST_BYTES - ENVELOPE;
     let bytes = message.to_string().len();
     ensure!(

@@ -517,6 +517,11 @@ pub fn deputy(j: &Job, read: &Read, limits: &Limits, relay: bool) -> String {
         b.model,
         include_str!("../skills/deputy.md")
     );
+    let _ = write!(
+        s,
+        "Propose what the owner wants done\n{}",
+        include_str!("../skills/deputy-acts.md")
+    );
     if relay {
         let _ = write!(
             s,

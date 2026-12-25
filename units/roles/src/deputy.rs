@@ -1,9 +1,9 @@
 //! The deputy's turn for the owner's words in a thread (hgl-ai#3961; design/v3/9-chat.md,
 //! "The deputy"). No session is kept: each turn starts from the base layers, the thread's
 //! record and what was done since the seat's last turn. It has no tree, no round end and no
-//! handoff, and it can only answer, in that thread.
+//! handoff. It can only answer in that thread, and propose an act there ([`crate::act`]).
 use crate::{
-    Env,
+    Env, act,
     ask::{self, KIND},
     bare::{Bare, stopped},
     base,
@@ -109,8 +109,8 @@ pub fn refusal(j: &Job, thread: Option<&str>, body: &Value) -> Option<String> {
         ));
     }
     if body.get("outcome").is_some() {
-        let why = "the deputy changes nothing, so it has no outcome to state. Say what you \
-                   would propose, without --outcome";
+        let why = "the deputy changes nothing, so it has no outcome to state. Propose the \
+                   act with `hgl-ai act`, and say so without --outcome";
         return Some(why.into());
     }
     let mark = mark(own, "");
@@ -338,6 +338,9 @@ pub struct Read {
 const NO_ANSWER: &str = "I have no answer: my run ended without one. Please ask again.";
 const ENDED: &str = "I have no answer: my run was ended before I gave one. Please ask again if \
      you still want it.";
+/// In place of both where the run proposed something: who asks again gets it twice.
+const PROPOSED: &str = "My run ended without an answer in words, but it proposed something \
+     in this thread. Please look at that before you ask again.";
 
 /// Say in the thread that no answer comes, where nothing else does. A run that died is not
 /// this turn's to state: its note runs once more, and then the bridge says that it is over.
@@ -347,6 +350,7 @@ fn tell(j: &Job, result: &mut Value) {
     if ask::replied(sent, thread, false) {
         return;
     }
+    let proposed = sent.iter().any(act::is_proposal);
     let text = if result["outcome"] == "clean" {
         result["why"] = json!("the run ended without an answer in the thread");
         NO_ANSWER
@@ -355,6 +359,7 @@ fn tell(j: &Job, result: &mut Value) {
     } else {
         return;
     };
+    let text = if proposed { PROPOSED } else { text };
     let mut body = json!({"type":"message","text":text,"unknown":true});
     // Each later message still has a run of its own.
     link(j, own(j).as_slice(), &mut body);

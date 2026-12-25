@@ -23,7 +23,8 @@ pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = MAX_NOTE_BYTES * 7 + 64 * 1024;
 const MAX_REPLY: usize = MAX_NOTE_BYTES * 7 + 128 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
-/// For a command that waits while Git merges, or looks up a link of the deputy on the forge.
+/// For a command that waits while Git merges, or looks up a link of the deputy on the forge,
+/// or for the rules that an act of the deputy would change.
 /// Once it is gone, no merge begins for it and no message is sent.
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -33,11 +34,13 @@ struct Request {
     #[serde(flatten)]
     asked: Map<String, Value>,
 }
-/// `draft` is `note send`'s, `ask` is `ask`'s and `merge_again` is `roles merge-again`'s.
+/// `draft` is `note send`'s, `ask` is `ask`'s, `act` is `act`'s and `merge_again` is
+/// `roles merge-again`'s.
 /// The others are the bridge's.
-const OPERATIONS: [&str; 10] = [
+const OPERATIONS: [&str; 11] = [
     "draft",
     "ask",
+    "act",
     "merge_again",
     "read",
     "list",
@@ -177,6 +180,7 @@ impl Endpoint {
         let sent = match name.as_str() {
             "draft" => handler.send(given::<Draft>(value)?)?,
             "ask" => handler.ask(given::<Words>(value)?, gone).await?,
+            "act" => handler.act(value, bridge, gone).await?,
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
             "read" | "list" | "send" => {
                 let line = relay::pass(bridge, handler.job, &name, &value).await?;
@@ -233,7 +237,7 @@ pub async fn submit(
         }
     };
     let longest = match name {
-        "merge_again" | "ask" => GIT_TIMEOUT,
+        "merge_again" | "ask" | "act" => GIT_TIMEOUT,
         _ => EXCHANGE_TIMEOUT,
     };
     timeout(longest, exchange).await?

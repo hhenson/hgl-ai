@@ -607,3 +607,100 @@ fn a_link_into_a_repository_needs_only_its_target() {
     let links = r["messages"][0]["body"]["links"].as_array().unwrap();
     assert_eq!(links.len(), 5, "{r}");
 }
+
+const PROPOSED: &str = "evt.roles.proposed";
+
+/// The bodies of the turn's proposals, each as its contract has it once the bridge has
+/// stamped it.
+fn proposals(r: &Value) -> Vec<Value> {
+    let sent = r["messages"].as_array().unwrap().iter();
+    let ours = sent.filter(|m| m["kind"] == PROPOSED);
+    let (_dir, mut contracts) = schemas();
+    ours.map(|m| {
+        assert_eq!(m["about"], json!({"ask":THREAD}));
+        let errors = contracts.check_value("evt.roles.proposed.v1", &m["body"]);
+        assert!(errors.is_empty(), "{errors:?}");
+        m["body"].clone()
+    })
+    .collect()
+}
+
+#[test]
+fn acts_are_proposed_from_the_turn_and_a_wrong_one_says_why() {
+    let f = Fixture::deputy();
+    let act = |rest: &str| format!("act {rest} --thread {THREAD} --sentence 'What it is.'");
+    let task = act("task --repo demo --title 'A log' --body 'It is gone.' --json");
+    let land = act("land --pr demo#16 --head 1f0d3c4");
+    let first = act("priority --issue demo#12");
+    f.agent(&format!(
+        "hgl-ai {task} >task\nhgl-ai {first} >first\n{}{REPLY}",
+        refused(&land, "land")
+    ));
+    let r = f.turn(&request());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(kinds(&r), [PROPOSED, PROPOSED, QUESTION, USAGE]);
+    let all = proposals(&r);
+    assert_eq!(
+        (&all[0]["act"], &all[1]["act"]),
+        (&json!("task"), &json!("priority"))
+    );
+
+    let result: Value = serde_json::from_str(&f.text("task")).unwrap();
+    assert_eq!(
+        result,
+        json!({"id":all[0]["id"],"act":"task","state":"proposed",
+            "shows":{"title":"A log","text":"It is gone."}})
+    );
+    let args = ["task", "--thread", THREAD, "--json"];
+    let record = json!({"args":args,"exit":0,"result":result});
+    let errors = check("cmd.roles.act.v1", &record);
+    assert!(errors.is_empty(), "{errors:?}");
+    let said = f.text("first");
+    assert!(said.starts_with(all[1]["id"].as_str().unwrap()), "{said}");
+    assert!(said.contains("nothing is done yet"), "{said}");
+    assert!(f.text("land").contains("no whole commit ID"));
+}
+
+#[test]
+fn a_rule_is_compared_with_the_rules_of_now() {
+    let f = Fixture::deputy();
+    let asked = |value: Value| {
+        json!({"act":{"thread":THREAD,"sentence":"Eight at once, until now six.",
+            "replaces":null,"what":{"rule":{"key":"tasks_in_hand","value":value,
+            "reason":"More at once."}}}})
+    };
+    let r = f.while_held_with(&request(), &ARGS, not_yet, |held| {
+        let answered = |value: Value| {
+            let sent = held.ask(asked(value));
+            let taken = held.taken();
+            assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
+            taken.answer(&json!({"ok":{"revision":41,"value":{"tasks_in_hand":6}}}).to_string());
+            sent
+        };
+        let why = error(answered(json!("eight")));
+        assert!(
+            why.contains("tasks_in_hand") && why.contains("not of type"),
+            "{why}"
+        );
+        let reply: Value = serde_json::from_str(&answer(answered(json!(8)))).unwrap();
+        let shows = json!({"key":"tasks_in_hand","now":6,"then":8});
+        assert_eq!(reply["ok"]["shows"], shows, "{reply}");
+        say(&held);
+    });
+    let all = proposals(&r);
+    assert_eq!(all.len(), 1, "{r}");
+    assert_eq!(all[0]["request"]["body"]["value"], 8);
+}
+
+#[test]
+fn the_turn_of_another_role_proposes_no_act() {
+    let f = Fixture::new();
+    let act = "act priority --issue demo#12 --thread c-39470001 --sentence First. --json";
+    f.agent(&refused(act, "act"));
+    let r = f.turn(&assign());
+    assert!(!kinds(&r).contains(&PROPOSED), "{r}");
+    // The reason for a person comes before it.
+    let said = f.text("act");
+    let result: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
+    assert_eq!(result["code"], "not-the-deputy", "{result}");
+}
