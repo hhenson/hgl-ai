@@ -3,6 +3,7 @@
 //! What a run reads and requests through its relay goes to the bridge at once ([`relay`]).
 use crate::{
     ask::Words,
+    debug,
     merge_again::Again,
     note_send::{Draft, TurnHandler},
     open::Wanted,
@@ -39,14 +40,15 @@ struct Request {
     asked: Map<String, Value>,
 }
 /// `draft` is `note send`'s, `ask` is `ask`'s, `act` is `act`'s, `merge_again` is
-/// `roles merge-again`'s, `run_tests` is `roles run-tests`'s and `record` is `record`'s.
-/// The others are the bridge's.
-const OPERATIONS: [&str; 13] = [
+/// `roles merge-again`'s, `run_tests` is `roles run-tests`'s, `run_build` is
+/// `roles run-build`'s and `record` is `record`'s. The others are the bridge's.
+const OPERATIONS: [&str; 14] = [
     "draft",
     "ask",
     "act",
     "merge_again",
     "run_tests",
+    "run_build",
     "record",
     "read",
     "list",
@@ -197,6 +199,7 @@ impl Endpoint {
             "act" => handler.act(value, bridge, gone).await?,
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
             "run_tests" => handler.run_tests(given::<test_writer::Wanted>(value)?)?,
+            "run_build" => handler.run_build(given::<debug::Wanted>(value)?)?,
             "record" => handler.record(given::<Wanted>(value)?, gone).await?,
             "read" | "list" | "send" => {
                 let line = relay::pass(bridge, handler.job, &name, &value).await?;

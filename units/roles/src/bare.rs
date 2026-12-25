@@ -125,6 +125,7 @@ pub async fn run_apart(
         dir: cwd,
         scope: None,
         tests: None,
+        debug: None,
         kept: &kept,
         out: Default::default(),
     };
