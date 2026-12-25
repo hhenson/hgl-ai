@@ -337,6 +337,93 @@ impl Limits {
         }
         text
     }
+
+    /// Concise single-line summary of active `[roles]` settings without raw `clone_url` values.
+    pub(crate) fn summary(&self) -> String {
+        let clone_url = if self.forge().is_some() {
+            "set"
+        } else {
+            "unset"
+        };
+        let mut parts = vec![
+            format!("turn_gib={}", self.count(&TURN_GIB)),
+            format!("merge_main={}", self.off(&MERGE_MAIN).is_none()),
+            format!("forge_answer={}s", self.get(&FORGE_ANSWER).as_secs()),
+            format!("clone_url={clone_url}"),
+        ];
+        const CORE: [&str; 4] = ["turn_gib", "merge_main", "forge_answer", "clone_url"];
+        let mut overrides = Vec::new();
+        for (key, value) in &self.set {
+            if CORE.contains(&key.as_str()) {
+                continue;
+            }
+            if key == RECORD_REPOS {
+                let repos: Vec<&str> = self.record_repos().collect();
+                if repos.is_empty() {
+                    overrides.push("record_repos=none".to_owned());
+                } else {
+                    overrides.push(format!("record_repos={}", repos.join(",")));
+                }
+            } else if ALL.iter().any(|w| w.name == key)
+                && let Some(secs) = value.as_u64()
+            {
+                overrides.push(format!("{key}={secs}s"));
+            } else if let Some(n) = value.as_u64() {
+                overrides.push(format!("{key}={n}"));
+            }
+        }
+        if self.set.is_empty() {
+            parts.push("defaults".to_owned());
+        } else {
+            parts.extend(overrides);
+        }
+        parts.join(" ")
+    }
+}
+
+/// Result of read-only inspection of `[roles]` in a host configuration file.
+#[derive(Debug)]
+pub(crate) enum SettingsInspect {
+    /// File existed and `[roles]` validated cleanly.
+    Loaded(Limits),
+    /// File did not exist; defaults apply.
+    Absent(Limits),
+    /// File could not be read, is not a regular file, or `[roles]` failed validation.
+    Invalid(String),
+}
+
+/// Read and validate `[roles]` from `path` without touching kept state or blocking on FIFOs.
+pub(crate) fn inspect_file(path: &Path) -> SettingsInspect {
+    let text = match read_file(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return SettingsInspect::Absent(Limits::default());
+        }
+        Err(source) => {
+            let err = ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            }
+            .to_string();
+            let first = err.lines().next().unwrap_or_default().to_owned();
+            return SettingsInspect::Invalid(first);
+        }
+    };
+    let table: BTreeMap<String, Value> = match settings::parse_at(&text, path, "roles") {
+        Ok(table) => table,
+        Err(e) => {
+            let err = e.to_string();
+            let first = err.lines().next().unwrap_or_default().to_owned();
+            return SettingsInspect::Invalid(first);
+        }
+    };
+    match of(&table) {
+        Ok(set) => SettingsInspect::Loaded(Limits { set, refused: None }),
+        Err(why) => {
+            let msg = format!("[roles] of {}: {why}", path.display());
+            SettingsInspect::Invalid(msg)
+        }
+    }
 }
 
 impl Count {

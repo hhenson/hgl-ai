@@ -1164,6 +1164,21 @@ The run may read and look up only, a controller's too: no rule, hold or retry. A
 task opened this way starts with the line `<!-- hgl-ai:layer-change -->`. The
 prompt and the task say whether the session has the layer's current text.
 
+## Health
+
+`hgl-ai roles health [--json] [--host-file FILE]` (or `hgl-ai-roles health`) checks local host
+readiness for turn execution without contacting a hub or spawning turns, returning a `health.v1`
+payload:
+
+| Check | What it verifies |
+| --- | --- |
+| `git` | `git --version` runs and reports its version (bounded output) |
+| `settings` | `[roles]` in the host file (or defaults when no default host file exists) parses cleanly and reports active tuning values |
+| `tools` | sibling `tree` and `cap` binaries and `HGL_AI_ROOT` / `PATH` layout resolve |
+
+It exits `0` when no check fails, `1` when any check fails, and `2` on usage errors (unexpected
+arguments or `--request`).
+
 ## Source
 
 Moved from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543` for #2487.
