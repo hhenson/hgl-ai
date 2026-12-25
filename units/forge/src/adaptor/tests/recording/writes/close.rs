@@ -56,6 +56,7 @@ async fn an_issue_gets_the_reason_and_is_closed_once_for_the_key() {
     let mut body = close("k");
     body["comment"] = json!("It has password: abcdef0123456789");
     assert!(rig.closed("a", &body));
+    assert_eq!(rig.ingress.find.take_heard(), [("demo".to_owned(), 12)]);
     assert_eq!(
         (rig.writes(), rig.state()),
         (BOTH.map(String::from).into(), json!("closed"))
