@@ -604,8 +604,8 @@ printf '\tpid = 5\n' > state/loaded.org.hgl-ai.v3.bridge
                 ),
                 ("helper=/srv/reviewed/helper", format!("helper={at}/helper")),
                 (
-                    "while [ -n \"$dir\" ]",
-                    format!("while [ \"$dir\" != \"{at}\" ]"),
+                    "while [ -n \"$above\" ]",
+                    format!("while [ \"$above\" != \"{at}\" ]"),
                 ),
             ] {
                 assert_eq!(script.matches(from).count(), 1, "{from}");

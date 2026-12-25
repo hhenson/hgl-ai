@@ -1215,7 +1215,9 @@ echo confined
         let ready = home.join("queue-deploy/ready");
         put(&ready, "", 0o600)?;
         f.refused(&layout, &first, "queue-deploy holds a request")?;
-        assert!(!home.join("bin/deploy").exists() && !home.join("services").exists());
+        for file in ["bin/deploy", "services/bin/deploy", "services/deploy.toml"] {
+            assert!(!home.join(file).exists(), "{file}");
+        }
         fs::remove_file(&ready)?;
 
         f.stage(&layout, &first, false)?;

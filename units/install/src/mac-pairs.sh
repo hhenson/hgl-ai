@@ -33,15 +33,15 @@ fail() {
 }
 
 protected_dir() {
-    dir=$1
-    while [ -n "$dir" ]; do
-        [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -f %u "$dir")" = 0 ] ||
-            fail "$dir is no directory of root"
-        bits=$(stat -f %Lp "$dir")
-        [ "$((0$bits & 022))" = 0 ] || fail "others can write to $dir"
-        listing=$(ls -lde "$dir")
-        [ "$(printf '%s\n' "$listing" | wc -l)" -eq 1 ] || fail "$dir has an ACL"
-        dir=${dir%/*}
+    above=$1
+    while [ -n "$above" ]; do
+        [ -d "$above" ] && [ ! -L "$above" ] && [ "$(stat -f %u "$above")" = 0 ] ||
+            fail "$above is no directory of root"
+        bits=$(stat -f %Lp "$above")
+        [ "$((0$bits & 022))" = 0 ] || fail "others can write to $above"
+        listing=$(ls -lde "$above")
+        [ "$(printf '%s\n' "$listing" | wc -l)" -eq 1 ] || fail "$above has an ACL"
+        above=${above%/*}
     done
 }
 
