@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 
 #[path = "unit/accounts.rs"]
 mod accounts;
+#[path = "unit/accounts_cli.rs"]
+mod accounts_cli;
 #[path = "unit/cause.rs"]
 mod cause;
 #[path = "unit/review_failover.rs"]
