@@ -764,14 +764,24 @@ impl Worker {
         &self,
         h: &dyn Hub,
         d: &mut Doc,
+        waiting: Value,
+        claim: Option<&str>,
+    ) -> Result<anyhow::Error> {
+        ensure!(
+            self.free_owned(field(&d.value, "id")?).await?,
+            "an earlier command may still run in the checkout"
+        );
+        self.put_back(h, d, waiting, claim).await
+    }
+    /// [`Self::queue_again`] for a build that has no checkout any more. It asks tree nothing.
+    async fn put_back(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
         mut waiting: Value,
         claim: Option<&str>,
     ) -> Result<anyhow::Error> {
         let id = field(&d.value, "id")?;
-        ensure!(
-            self.free_owned(id).await?,
-            "an earlier command may still run in the checkout"
-        );
         // Before the record: a follower reads the claim again once the record changes.
         if let Some(name) = claim {
             while let Some(led) = h.doc_get(name).await?
@@ -973,14 +983,15 @@ impl Worker {
                     };
                     let Some(both) = both else {
                         // No place is given here any more. The next start takes it from the
-                        // queue. What closed the places can be a hub that is away.
+                        // queue. What closed the places can be a hub that is away. The
+                        // checkout went with the place, so a fault of tree must not end it.
                         let again = self.insist(h.as_ref(), id, || async {
                             if get(h.as_ref(), id).await?.value["status"] == "queued" {
                                 // An earlier try took effect, and its answer was lost.
                                 return anyhow::Ok(QueuedAgain.into());
                             }
                             let (mut d, claim) = (d.clone(), Some(name.as_str()));
-                            self.queue_again(h.as_ref(), &mut d, waiting.clone(), claim)
+                            self.put_back(h.as_ref(), &mut d, waiting.clone(), claim)
                                 .await
                         });
                         return Err(again.await?);

@@ -185,7 +185,8 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
 #[tokio::test(start_paused = true)]
 async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    fs::write(site.fixture.root.join("list.json"), "[]").unwrap();
+    let list = site.fixture.root.join("list.json");
+    fs::write(&list, "[]").unwrap();
     site.submit(FIRST).await;
     let old = site.ended(FIRST).await;
     assert_eq!(old["status"], "pass", "{old}");
@@ -213,6 +214,10 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
     leader["published"] = true.into();
     h.doc_update(&key(THIRD), leader, revision).await.unwrap();
     slots.asked().await;
+    // Its checkout is free by now. A list of tree that fails must not cost it its place in
+    // the queue.
+    fs::remove_file(&list).unwrap();
+    assert!(site.worker.lane.free_owned(SECOND).is_err());
 
     let other = crate::live::Live::new(&site.worker.lane.cfg.root);
     other.begin().unwrap();
@@ -225,6 +230,7 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
     assert!(row["taking_tree"].is_null(), "{row}");
     assert!(h.doc_get(inputs).await.unwrap().is_none());
 
+    fs::write(&list, "[]").unwrap();
     let next = Worker::new(Lane::new(site.fixture.lane.cfg.clone()).await.unwrap());
     next.reconcile_runs(site.h.clone()).await.unwrap();
     next.drained().await;

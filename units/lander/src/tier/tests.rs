@@ -36,6 +36,30 @@ fn repository_global_paths_extend_the_defaults_for_review_carry() {
 }
 
 #[test]
+fn read_paths_are_prefixes_and_none_is_empty() {
+    let mut file = json!({"landing":{"overriders":[]},"github":{"gate":{"demo":{}}}});
+    assert!(read_paths(&file, "demo").unwrap().is_empty());
+    let mut set = |listed: Value| {
+        file["github"]["gate"]["demo"]["read_paths"] = listed;
+        read_paths(&file, "demo")
+    };
+    assert!(set(json!([])).unwrap().is_empty());
+    let listed = set(json!(["context/roles/", "context/core.md"])).unwrap();
+    for (path, touched) in [
+        ("context/roles/a.md", true),
+        ("context/core.md", true),
+        ("context/core.md.old", true),
+        ("context/Core.md", false),
+        ("docs/context/core.md", false),
+    ] {
+        assert_eq!(touches(&paths(["a", path]), &listed), touched, "{path}");
+    }
+    for bad in [json!([""]), json!(["context/", ""]), json!("context/")] {
+        assert!(set(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn shared_landing_examples_and_invalid_settings() {
     macro_rules! example {
         ($name:literal) => {
@@ -873,9 +897,8 @@ mod visits {
         let originals = crate::evidence::complete_originals(&events, &[]).unwrap();
         let seen = facts::from_originals(t, &originals).unwrap();
         let present = crate::contract_read::Present::of(&seen, asked);
-        let read =
-            crate::contract_read::check(t, &originals, present, Some("designer"), |_, _| false);
-        match read {
+        let designer = Some("designer");
+        match crate::contract_read::check(t, &originals, present, designer, true, |_, _| false) {
             Ok(_) => true,
             Err(e) => {
                 let e = e.to_string();

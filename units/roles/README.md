@@ -25,18 +25,21 @@ If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
+An Agy run gets cap's `--terminal`, since Agy opens a pseudo-terminal for
+each command of its agent. It then reaches every terminal of its account
+(units/cap/README.md), so nobody works by hand in that account's own login.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes`, `turn_gib` and `clone_url`.
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos` and `record_bytes`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
 | `run_grace` | `15s` | 11 s to 5 min | between TERM and KILL for a run that outlived its role (cap needs up to 10 s) |
 | `run_kill_wait` | `5s` | 1 s to 60 s | for that run to be gone after KILL |
-| `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge |
+| `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge, but for those of `hgl-ai record` |
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
@@ -52,7 +55,10 @@ the message of what a wait ended names the value. All are durations but
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
-| `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers from; it holds no credential |
+| `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
+| `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
+| `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
+| `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -429,6 +435,35 @@ The implementor's prompt names this, `hgl-ai issues find`, `hgl-ai build log` an
 `hgl-ai test log` where the run has a relay. A reviewer names follow-ups in the
 receipt, and its prompt has none of them.
 
+## Opening a record
+
+Inside a turn of any role that runs a model, also a read-only one (#5150):
+
+```
+hgl-ai record REPO PATH [--find TEXT] [--json]
+```
+
+It prints the file PATH of REPO as its `main` has it, with the commit in the first
+line. `--find` prints only the list items, paragraphs and table rows that hold TEXT,
+each whole, and a heading that holds it with its section. A number in TEXT is a whole
+one: `WRK-1` does not find `WRK-11`.
+
+The role reads it from `clone_url` with its own Git login, as it reads the context
+layers. The bridge has no part in it, so it needs no relay. That login may see private
+repositories: a turn reads its own repository and those of `record_repos`, and any
+other is refused by name. The own one is the task's, or that of the layer whose lines
+the turn is for. The deputy and the owner's words without a task have none: with an
+empty `record_repos` their prompt says that no record can be opened, and why.
+
+Each line is set in and has no control characters, so that no text of the file passes
+for the command's. What is over `record_bytes` is left out, and the last line says how
+much. Of a file over 16 MiB only the start is printed, `--find` is refused, and that
+line says so. `record_answer` holds for the whole read, and `forge_answer` not for its
+Git commands. The end of that time, or of the command, stops the Git command that runs,
+also one that prints the file. Where the forge gives no file in that time, or refuses,
+the command exits 1 with the reason and the turn goes on. The prompt names the command
+and the repositories.
+
 ## Instructions
 
 The implementor's prompt says how to ask for a Ready build, how the answers
@@ -535,6 +570,7 @@ place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
 | A review gives no receipt | `hgl-ai coordinator override step REPO#N review --pr PR --head HEAD` |
 | A sign-off or a contract read gives no answer | `hgl-ai land override merge REPO#PR HEAD`: no step asks for one again |
 | The diff of a review, a sign-off or a read is over 16 MiB | A smaller change, or `hgl-ai land override merge REPO#PR HEAD`. Asked again, it fails again |
+| `hgl-ai record` is refused, or gets no answer | `record_repos`, `clone_url` or `record_answer` of `[roles]`; the turn goes on without the record |
 | `hgl-ai issue new` is refused, or gets no answer | The worker puts right what the reason names, or sends the same command again |
 | A pin's turn fails, as where the pin moved since its note | None is needed: the coordinator gives the update to an implementor |
 | A triage pass fails | None is needed: the schedule or enough new issues start another. Where the reason is that the host has no clone of the repository, the next worker's turn there for a task of it makes one and frees its tree: `hgl-ai coordinator override step REPO#N assign` for a task whose worker is on that host |
@@ -797,13 +833,14 @@ without a turn. Where it is lost, the next turn gives each layer whole.
 
 ## Lines for a layer
 
-An architect's turn takes one `note.distil.v1` from a bridge (#3433): the lines
-that a worker's handoff held for a context layer. The note names no task, so the
-turn has no topic, tree, round end or handoff, and its usage and record name no
-task. It runs as an escalation does, in an empty directory and the `seat`
-profile, always in a new session. The seat adaptor needs a number to keep the
-session under: it is the note's `seq`, so each note has a directory of its own
-and a run finds nothing of another's. The bridge does not have it forgotten yet.
+An architect's turn takes 1 to 50 `note.distil.v1` notes from bridges (#3433,
+#5110): the lines that workers' handoffs held for context layers. Any other note
+kind among them is refused. The notes name no task, so the turn has no topic,
+tree, round end or handoff, and its usage and record name no task. It runs as an
+escalation does, in an empty directory and the `seat` profile, always in a new
+session. The seat adaptor needs a number to keep the session under: it is the
+first note's `seq`, so each batch has a directory of its own and a run finds
+nothing of another's. The bridge does not have it forgotten yet.
 
 | Layer | Its repository |
 | --- | --- |
@@ -811,19 +848,34 @@ and a run finds nothing of another's. The bridge does not have it forgotten yet.
 | role | `context.layers.ROLE` in `doc.rules`, read through the relay before the run |
 | core | `context.core` there |
 
-Without that row, or without a bridge, the turn is `prep-failed` with the
-reason, and no model runs.
+A layer without a place in `doc.rules` (or when `doc.rules` cannot be read,
+beside a project note) does not end the turn: the prompt names it with the
+reason, and the other layers go on. Only where no layer can be used, or without
+a bridge, is the turn `prep-failed` with no model run.
 
-The prompt has `skills/lines.md` and the note. The run proposes a change with
-`hgl-ai issue new`, or none. The endpoint passes a new issue in the layer's
-repository, without a label, and puts above the text its origin and the mark of a
-change to a layer, so that the last turn on that task proposes nothing more. It refuses every
-other write. `note send` and `ask` are refused. The turn changes no file: the
-change is made under the task that it opened.
+Before the run, the role searches open issues in each usable layer's repository
+(`req.forge.find` with `state: "open"`, following `next` pages) for its title
+prefix and `Layer:` line, confirms the standalone `Layer:` line in
+`doc.state.thread`, and picks the lowest matching issue number if several are
+open. Where the search or check gives no answer, the prompt says so and the turn
+goes on.
 
-The prompt starts with the [context layers](#context-layers). The project's is
-that of the project that the lines are for, or else of the worker that sent
-them. Then come the layer that the lines are for and the seat's open `topics`.
+The prompt starts with the core and architect [context layers](#context-layers),
+then each usable layer named by the notes once (unreferenced layers are not
+loaded, also for one note), then the seat's open `topics`, `skills/lines.md`,
+and the notes grouped and sorted by layer.
+
+The run proposes at most one change per layer with `hgl-ai issue new --layer
+LAYER` (`core`, `project:REPO`, or `role:ROLE`; optional when only one layer is
+in the turn; `--unit` is refused). The endpoint takes the repository from the
+layer, refuses layers not named by the turn's notes, and holds at most one write
+per layer (identical retries send the same write; a second different proposal is
+refused). Where an open task was found for that layer before the run, the
+endpoint sends `post_comment` on it and returns `commented`; otherwise it sends
+`create_issue` with the layer title prefix, `<!-- hgl-ai:layer-change -->`, the
+standalone `Layer:` line, and the origin naming that layer's notes. Every other
+write, `note send`, and `ask` are refused. The turn changes no file: the change
+is made under the task for the layer.
 
 ## Triage pass
 

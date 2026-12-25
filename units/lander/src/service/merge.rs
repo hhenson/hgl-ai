@@ -5,10 +5,6 @@ use crate::journal::{Ended, Over};
 use hgl_ai_kit::clock::utc_stamp;
 use tokio::sync::oneshot::{self, error::TryRecvError};
 
-/// How often one override is judged and pushed. `main` can move between the two, as
-/// can the staged ref, and nothing else is worth another try: the operator reads why.
-const TRIES: usize = 3;
-
 /// The workspace of each repository whose override is not settled yet, for the kit's
 /// next repeat.
 type Held = BTreeMap<String, Remotes>;
@@ -303,17 +299,35 @@ impl Lander {
             // A try that fails is final, so none rests on what an earlier one left.
             lane.remotes = Some(self.own_remotes(repo, &s, None).await?);
         }
+        let mut active = s;
         let mut why = String::new();
-        for _ in 0..TRIES {
+        let mut tries = 0;
+        loop {
             // They can have changed since the last try.
-            let (file, _) = permitted(&self.settings.current(), req, ov)?;
-            let tried = match self.plan(&mut lane, &s, &file, &named).await {
-                Ok(plan) => self.push(&s, &lane, &named, plan).await,
+            let current = self.settings.current();
+            if tries >= current.figures.override_merge_tries {
+                break;
+            }
+            tries += 1;
+            let (file, _) = permitted(&current, req, ov)?;
+            let target_changed = current.forge != active.forge || current.mirror != active.mirror;
+            if target_changed || current.figures.git_seconds != active.figures.git_seconds {
+                lane.remotes = Some(
+                    self.own_remotes(repo, &current, lane.remotes.take())
+                        .await?,
+                );
+                if target_changed {
+                    lane.visits = None;
+                }
+            }
+            active = current;
+            let tried = match self.plan(&mut lane, &active, &file, &named).await {
+                Ok(plan) => self.push(&active, &lane, &named, plan).await,
                 Err(e) => Err(e),
             };
             match tried {
                 Ok(()) => {}
-                Err(e) if lease_lost(&e) => {
+                Err(e) if lease_lost(&e) || e.is::<Remade>() => {
                     self.note(repo, Some(format!("override {}: {e:#}", req.env.id)));
                     keep(held, lane, &None);
                     return Ok(None);
@@ -323,7 +337,7 @@ impl Lander {
                 Err(e) if e.is::<Unmet>() || e.is::<Stuck>() => return Err(e),
                 Err(e) => why = format!("{e:#}"),
             }
-            if let Some(settled) = self.settled(&s, &lane, &named).await? {
+            if let Some(settled) = self.settled(&active, &lane, &named).await? {
                 keep(held, lane, &settled);
                 return Ok(settled);
             }
@@ -402,12 +416,21 @@ impl Lander {
         let staged = remotes.stage(pr, &main, head, self.now()).await?;
         let merge = staged.merge.as_str();
         let units = follow::touched(&remotes.ws, file, repo, (main.as_str(), merge)).await?;
-        // Evidence that cannot be read holds up no override.
-        let task = self.history.lock().await.task_of(repo, pr).await;
-        let task = task.unwrap_or_else(|e| {
-            tracing::warn!(repo, pr, why = %redact(&format!("{e:#}")), "task not known");
-            None
-        });
+        // Evidence that cannot be read holds up no override. A hub that is away does.
+        let task = match self.task_now(repo, pr).await {
+            // Nor does one of an EVT that is gone: the next start takes it up.
+            Err(e) if passes(&e) || e.is::<Remade>() => return Err(e),
+            Err(e) => {
+                tracing::warn!(repo, pr, why = %redact(&format!("{e:#}")), "task not known");
+                None
+            }
+            Ok(task) => task,
+        };
+        // Else the open ask for this head names it.
+        let task = match task {
+            None => self.asked_task(repo, pr, head).await,
+            task => task,
+        };
         let id = &named.request.env.id;
         let ask = LandAsk {
             repo: repo.into(),
@@ -477,6 +500,15 @@ impl Lander {
             receiver: answer.receiver,
             visit: source.visit,
         })
+    }
+
+    /// The task of the open ask for this head.
+    async fn asked_task(&self, repo: &str, pr: u64, head: &str) -> Option<u64> {
+        let r = self.repo(repo);
+        let slot = r.slot.lock().await;
+        let mut asks = slot.journal.as_ref()?.queue().asks().iter();
+        let ask = asks.find(|a| a.pr == pr && a.head == head)?;
+        Some(ask.task())
     }
 
     /// Ahead of each ask that waits, and after a landing that is under way.

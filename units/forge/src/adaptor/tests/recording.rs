@@ -30,7 +30,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         receipts: receipts::Receipts::new(ReceiptFigures::default(), None),
         find,
         later: Default::default(),
-        writes: write::Writes::new(WriteFigures::default(), None),
+        writes: write::Writes::new(WriteFigures::default(), crate::http::TIMEOUT_S, None),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
         turns: Default::default(),
@@ -179,10 +179,10 @@ async fn contracts_for_signed_facts_and_read() {
         std::fs::remove_file(dir.path().join(file)).unwrap();
     }
     let copy = dir.path().join("copy");
-    let bound = "bridge/doc.bridge.seat.v2.examples/ok/worker-running.json";
+    let bound = "bridge/doc.bridge.seat.v3.examples/ok/worker-running.json";
     let bound = std::fs::read(dir.path().join(bound)).unwrap();
     let bound = serde_json::from_slice(&bound).unwrap();
-    let docs = Fixtures::new().doc("doc.bridge.seat.v2", "worker.impl.demo.12", bound);
+    let docs = Fixtures::new().doc("doc.bridge.seat.v3", "worker.impl.demo.12", bound);
     let docs = docs.key("doc.rules.v2", "rules");
     let roots = [dir.path().to_owned()];
     let prepare = |p: &mut hgl_ai_kit::testing::player::Player| p.fixtures = docs;

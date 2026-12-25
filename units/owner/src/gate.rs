@@ -39,6 +39,7 @@ use crate::{
     ask::{self, Asked, Heard},
     event::{Body, CUT_OFF, Event, Refused, Sender, passed_text, refuse},
     index::{Index, Noted},
+    links::Links,
     model::{
         Act, Change, ChangeKind, Decision, DecisionRef, Fate, Leave, Limits, OPERATOR, OWNER,
         Proposal, ProposalState, Thread, ThreadState, check_id, decision_id, decision_line,
@@ -92,6 +93,9 @@ pub(crate) struct Proposed {
     /// The thread's page on the console.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     page: Option<String>,
+    /// The forge's address then, for the links in the note of a `pass`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forge: Option<String>,
     /// The request of the owner's tap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap: Option<String>,
@@ -542,12 +546,13 @@ fn from_deputy(rules: &Value, msg: &Message) -> std::result::Result<String, Refu
 }
 
 /// Record an `evt.roles.proposed`, whose body its contract accepts, and do it where the table
-/// lets it. `console` is the console's address.
+/// lets it. `console` is the console's address, and `forge` the forge's.
 pub async fn proposed(
     hub: &dyn Hub,
     msg: &Message,
     limits: &Limits,
     console: Option<&str>,
+    forge: Option<&str>,
 ) -> Result<()> {
     let about = msg.env.about.as_ref();
     let thread = about
@@ -578,7 +583,8 @@ pub async fn proposed(
                 deputy,
                 button: false,
             };
-            let s = weigh(hub, came, &t, &rules, console, limits).await?;
+            let mut s = weigh(hub, came, &t, &rules, console, limits).await?;
+            s.forge = forge.map(str::to_owned);
             new(hub, &name, s).await?
         }
     };
@@ -654,6 +660,7 @@ async fn weigh(
         asked: asked || came.button,
         at_once: false,
         page: console.map(|url| format!("{url}/t/{}", t.id)),
+        forge: None,
         tap: None,
         spent: Vec::new(),
         tries: 0,
@@ -937,11 +944,16 @@ async fn pass(hub: &dyn Hub, t: &Thread, s: &Proposed, rules: &Value) -> Result<
         None => return Err(refuse(format!("no message {message} in {}", t.id)).into()),
     };
     let text = passed_text(t, &m, &p.sentence);
-    let mut body = json!({ "text": text, "thread": t.id, "message": message });
+    let linked = Links::of(s.forge.as_deref(), t).text(&text);
+    let mut body = json!({ "text": linked, "thread": t.id, "message": message });
     if let Some(by) = &m.handle {
         body["by"] = json!(by);
     }
-    fits_the_hub(&body)?;
+    // The links alone never make it too long.
+    if fits_the_hub(&body).is_err() {
+        body["text"] = json!(text);
+        fits_the_hub(&body)?;
+    }
     let how = store::opened(hub, &t.id).await?;
     if how.as_ref().is_some_and(|how| how.release.is_some()) {
         return Err(refuse("no seat can answer in the question of a release").into());
@@ -1199,6 +1211,7 @@ async fn tell(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing, limits: &Lim
                 answer: false,
                 model: None,
                 proposal: Some(id.to_owned()),
+                after: None,
             };
             create(hub, &format!("{NOTE}{}", doing.id), &carried).await?;
             let mut draft = Draft::new("note.said", note.body.clone()).id(&doing.id);

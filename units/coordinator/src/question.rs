@@ -13,8 +13,8 @@
 //! the watcher publishes one decision for each hold of a task with a worker. The
 //! coordinator then offers the room.
 use crate::{
-    Task, Worker,
-    dispatch::{Reading, Text},
+    Live, Task, Tuning, Worker,
+    dispatch::{Kept, Reading, Text},
     wake,
 };
 use anyhow::Result;
@@ -36,8 +36,6 @@ const RULE: &str = "owner-question";
 pub(crate) const OVER: &str = "owner-question-over";
 /// The rule of the decision that a question holds a task with a worker.
 pub(crate) const ASKED: &str = "owner-question-asked";
-/// Documents asked for at once.
-pub(crate) const AHEAD: usize = 64;
 
 /// An open question of a task.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -108,12 +106,13 @@ pub(crate) async fn text(hub: &dyn Hub, task: &Task) -> Result<Text> {
     })
 }
 
-/// Every open question to the owner, as its thread.
-pub(crate) async fn all(hub: &dyn Hub) -> Result<Vec<Value>> {
+/// Every open question to the owner, as its thread, from this many reads at
+/// once.
+pub(crate) async fn all(hub: &dyn Hub, reads: usize) -> Result<Vec<Value>> {
     let keys = hub.doc_keys(THREADS).await?;
     let mut docs = futures::stream::iter(keys)
         .map(|key| async move { hub.doc_get(&key).await })
-        .buffered(AHEAD);
+        .buffered(reads);
     let mut open = Vec::new();
     while let Some(doc) = docs.next().await {
         open.extend(doc?.map(|d| d.value).filter(is_open));
@@ -378,21 +377,27 @@ async fn stands(hub: &dyn Hub, q: &Question, edit: Option<&str>) -> Result<Strin
 /// room then. A text that was edited since the list was written can have let the
 /// task go meanwhile, so what it names now is a new hold. `told` spares a look at what this watcher has said of the holds
 /// that stand, and a restart finds it on the hub.
-async fn tell_asked(hub: &dyn Hub, list: &List, told: &mut BTreeSet<String>) -> Result<()> {
-    let open = all(hub).await?;
+async fn tell_asked(
+    hub: &dyn Hub,
+    list: &List,
+    told: &mut BTreeSet<String>,
+    tuning: Tuning,
+) -> Result<()> {
+    let open = all(hub, tuning.document_reads).await?;
     let mut now = BTreeSet::new();
     let tasks = if open.is_empty() {
         BTreeSet::new()
     } else {
         with_worker(hub).await?
     };
-    let holding = Box::pin(crate::dispatch::holding(hub, &open, tasks));
+    let holding = Box::pin(crate::dispatch::holding(hub, &open, tasks, tuning));
     for (task, questions) in holding.await? {
         let scope = crate::review::scope(&task);
         // An entry of before #4570 does not say when its hold began.
         let held = list.held.iter().find(|h| h.task == task);
         let held = held.and_then(|h| Some((h, h.since?)));
-        let edit = edit_of(hub, &Reading::default(), &task, &questions).await?;
+        let reading = Reading::new(&Kept::default(), tuning);
+        let edit = edit_of(hub, &reading, &task, &questions).await?;
         let mut due = Vec::new();
         for q in &questions {
             let listed = held.is_some_and(|(h, _)| {
@@ -434,7 +439,7 @@ async fn tell_asked(hub: &dyn Hub, list: &List, told: &mut BTreeSet<String>) -> 
 pub(crate) async fn wakes(hub: &dyn Hub) -> Result<()> {
     let (list, _) = List::read(hub).await?;
     look(hub, &list).await?;
-    tell_asked(hub, &list, &mut BTreeSet::new()).await
+    tell_asked(hub, &list, &mut BTreeSet::new(), Tuning::default()).await
 }
 
 /// The questions that a text names.
@@ -470,7 +475,7 @@ impl Texts {
 /// a text that names a question, or did, needs a look. A watch gives the
 /// current text first, and a restart resumes from the list. A pull request that
 /// becomes the task's is an event of the coordinator, which lists the hold.
-pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
+pub(crate) async fn watch(hub: Arc<dyn Hub>, tuning: Live) -> Result<()> {
     let mut lists = hub.doc_watch(HELD).await?;
     let mut threads = hub.doc_watch_all(THREADS).await?;
     let mut texts = hub.doc_watch_all(TEXTS).await?;
@@ -488,7 +493,8 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
             thread?;
         }
         look(hub.as_ref(), &list).await?;
-        tell_asked(hub.as_ref(), &list, &mut told).await?;
+        tuning.refresh();
+        tell_asked(hub.as_ref(), &list, &mut told, tuning.get()).await?;
         let mut news = false;
         while !news {
             news = tokio::select! {

@@ -9,6 +9,8 @@ use hgl_ai_kit::clock::parse_stamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::links::Links;
+
 pub const OWNER: &str = "owner";
 pub const OPERATOR: &str = "operator";
 
@@ -386,6 +388,10 @@ pub struct Message {
     /// A seat's: the model that said it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The owner's: the row of the deputy's menu that they asked for with it. Read and kept,
+    /// and not set yet: the contract gets the field first (hgl-ai#5034).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_model: Option<String>,
     /// Pasted text was left out of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_out: bool,
@@ -575,7 +581,8 @@ pub struct Thread {
     /// The repositories that the thread is about, sorted ([`Thread::find_projects`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub projects: BTreeSet<String>,
-    /// The owner's choice of a model for the thread, a row of the deputy's menu.
+    /// The owner's choice of a model for the thread, a row of the deputy's menu: the start's,
+    /// or that of the newest message whose choice stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The day whose words of the terminal this conversation holds.
@@ -650,7 +657,8 @@ pub struct Left {
     pub proposals: Vec<Proposal>,
 }
 
-const SHORTENED: &str = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
+pub(crate) const SHORTENED: &str =
+    "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
 /// The marker of text a note or a log line shortens.
 pub const CLIPPED: &str = " [... shortened; `hgl-ai thread show` reads it whole]";
 
@@ -981,7 +989,18 @@ impl Thread {
 
     /// The whole thread as text, for `thread show`.
     pub fn render(&self) -> String {
-        let mut s = format!(
+        self.parts().concat()
+    }
+
+    /// [`Thread::render`], with a link for each `repo#n` where the forge's address is known.
+    pub fn render_linked(&self, forge: Option<&str>) -> String {
+        let links = Links::of(forge, self);
+        // One by one: code that one text leaves open does not reach into the next.
+        self.parts().iter().map(|part| links.text(part)).collect()
+    }
+
+    fn parts(&self) -> Vec<String> {
+        let mut s = vec![format!(
             "{} {} ({}{}), {} {}\n",
             self.kind,
             self.id,
@@ -989,13 +1008,13 @@ impl Thread {
             self.priority.map(|p| format!(", {p}")).unwrap_or_default(),
             self.issue.as_deref().unwrap_or("no issue"),
             self.title
-        );
-        s.push_str(&format!("seat {}, opened {}\n", self.seat, self.created_at));
+        )];
+        s.push(format!("seat {}, opened {}\n", self.seat, self.created_at));
         if !self.context.is_empty() {
-            s.push_str(&format!("\nContext:\n{}\n", self.context.trim_end()));
+            s.push(format!("\nContext:\n{}\n", self.context.trim_end()));
         }
         if !self.question.is_empty() {
-            s.push_str(&format!("\nQuestion: {}\n", self.question.trim_end()));
+            s.push(format!("\nQuestion: {}\n", self.question.trim_end()));
         }
         for o in &self.options {
             let mark = if self.suggested.as_deref() == Some(o.label.as_str()) {
@@ -1003,43 +1022,43 @@ impl Thread {
             } else {
                 ""
             };
-            s.push_str(&format!("  {}: {}{mark}\n", o.label, o.line));
+            s.push(format!("  {}: {}{mark}\n", o.label, o.line));
             if !o.consequence.is_empty() {
-                s.push_str(&format!("     Then: {}\n", o.consequence.trim_end()));
+                s.push(format!("     Then: {}\n", o.consequence.trim_end()));
             }
         }
         if !self.reason.is_empty() {
-            s.push_str(&format!("Why: {}\n", self.reason.trim_end()));
+            s.push(format!("Why: {}\n", self.reason.trim_end()));
         }
         if !self.example.is_empty() {
-            s.push_str(&format!("Example: {}\n", self.example.trim_end()));
+            s.push(format!("Example: {}\n", self.example.trim_end()));
         }
         if let Some(a) = &self.answer {
-            s.push_str(&format!("\nAnswer: {}\n", self.answer_text(a, usize::MAX)));
+            s.push(format!("\nAnswer: {}\n", self.answer_text(a, usize::MAX)));
         }
         for m in &self.messages {
-            s.push_str(&format!("\n{}", m.shown()));
+            s.push(format!("\n{}", m.shown()));
         }
         if !self.decisions.is_empty() {
-            s.push_str("\nDecisions:\n");
+            s.push("\nDecisions:\n".into());
         }
         for d in &self.decisions {
-            s.push_str(&format!("  {}\n", d.shown()));
+            s.push(format!("  {}\n", d.shown()));
         }
         if !self.changes.is_empty() {
-            s.push_str("\nChanges:\n");
+            s.push("\nChanges:\n".into());
         }
         for c in &self.changes {
-            s.push_str(&format!("  {}\n", c.shown()));
+            s.push(format!("  {}\n", c.shown()));
         }
         if !self.proposals.is_empty() {
-            s.push_str("\nProposals:\n");
+            s.push("\nProposals:\n".into());
         }
         for p in &self.proposals {
-            s.push_str(&format!("  {}\n", p.shown()));
+            s.push(format!("  {}\n", p.shown()));
         }
         if self.partial() {
-            s.push_str(&format!(
+            s.push(format!(
                 "\nNot all of it: {} older messages are left out, long texts are shortened, and \
                  older decisions, changes and proposals can be missing.\n",
                 self.older

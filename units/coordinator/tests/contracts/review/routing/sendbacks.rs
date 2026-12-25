@@ -725,9 +725,7 @@ async fn a_refused_takeover_is_tried_again_or_told() {
         assert_ne!(binds[0].env.id, binds[1].env.id);
         assert_eq!(binds[1].body["step"], json!(decision.env.id));
         assert!(answering.findings().is_empty());
-        let mut found = p.check_published(&unit);
-        found.retain(|f| !f.contains("note.escalate"));
-        assert_eq!(found, Vec::<String>::new());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 }
 

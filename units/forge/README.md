@@ -32,6 +32,10 @@ v3 URL and credential for identity `forge`. In `[forge]` set the webhook
 `review_bot`. Use a separate v3 hook, private signing key and private API
 token. By default no Ready can write to the forge.
 
+Only `serve`, or no words at all, starts the adaptor, and it takes no `--json`.
+`--host-file FILE` and `--json` can stand before `forge`, `issues` or `help`. Any other flag
+there, also the front's `--config`, is a usage error.
+
 ## Ways out
 
 ```
@@ -39,9 +43,18 @@ hgl-ai forge override read REPO N --reason TEXT [--thread ID] [--id ID]
 hgl-ai forge override skip|unskip MESSAGE --reason TEXT [--thread ID] [--id ID]
 ```
 
-The operator's own `[hub]` sends it. `override` alone lists the ways. Without an answer the
+The operator's own `[hub]` sends it. `override` alone lists the ways. Without an answer in
+`answer_wait_s` of `[forge.override]` (default `300`, read on the caller's own host) the
 outcome is not known: ask again with the `--id` that the command prints. In the table a
 command without its group is one of these.
+
+```toml
+[forge.http]
+timeout_s = 30        # how long one HTTP request to the forge may take (read at start only)
+
+[forge.override]
+answer_wait_s = 300   # how long `hgl-ai forge override` waits for the answer
+```
 
 | What stalls | The way past it |
 | --- | --- |
@@ -477,6 +490,8 @@ the task waits for a new Ready.
   the forge's, so their clocks must agree. A document from before #3716 has no time of the
   landing: the time of its last write counts. The override `read` states the issue in any
   case.
+- An issue that is gone from the forge ends the landing as a closed one does, and is not
+  read again. A pull request that is named as the task's issue is not closed.
 - The log names an issue that the landing did not close, and the health check `landed`
   shows it until the forge shows it closed. That alone is no warning: the pull request
   may have asked for it. After a restart the check can also show one that was closed
@@ -496,11 +511,12 @@ While something could not be done, the health check `landed` names the pull requ
 the reason and the landing's ID, and it is tried again. Other events do not wait.
 `hgl-ai forge override skip` for that ID ends it, once a try has failed and the hub has
 settled the delivery: what is open stays open, and the issue is read again. `unskip`
-closes it then and there.
+closes it then and there, with the task's issue also where only the binding names it.
 
 ```toml
 [forge.landed]
 retry_s = 30   # the wait after a comment or closure that could not be made
+shown = 5      # so many open issues the health check `landed` names
 ```
 
 It works like `[forge.risk]` below. The health check `landed` shows it.
@@ -526,13 +542,16 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
   paths are masked first (the kit's `redact`), then a long text is cut at
   `quoted` characters, with a link to the whole.
 - The event is saved in `doc.forge.recorded.*` first, and one worker does the rest. A
-  repeat finds the comment by its marker and the author. The issues are fixed right
+  repeat finds the comment by the author and its marker, which is the last line: the same
+  account also posts the texts of others, and they can quote one. The issues are fixed right
   before the first comment, so a change of the rules in between makes no second one.
   Until the issue of the rules can be written, nothing of the event is.
 - For each issue the comments are in the hub's order. An event that has several issues is
   written on each that can be, and stays owed for the others. It holds only the later ones
   of those issues and of its decision. So the correction of a decision whose own issue can
-  never be written waits until that decision is skipped.
+  never be written waits until that decision is skipped. While the hub does not say where
+  the last comment of its decision is, an event holds every later one, until it is skipped.
+  An `unskip` and a try of the same event or decision wait for each other.
 - At the start it reads the events that EVT got since the last one that it saved or the
   last start (`doc.forge.decisions`, `doc.forge.answers`), as for a landing. The first
   start reads all of EVT, so it also writes the answers of the last days that a seat has
@@ -542,14 +561,25 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
 What is not written yet is owed: without an issue and the rule, without a row, or while
 the forge or the hub is away. The health check `decided` names the first with the event's
 ID and the reason, and it is tried again. `hgl-ai forge override skip` for that ID ends it, once a
-try has failed and the hub has settled the delivery. `unskip` writes it then and there.
+try has failed and the hub has settled the delivery. `unskip` writes it then and there,
+after a try of the same decision that runs just then.
 If a later event of the same decision is written already, the comment says that that one
-holds, and where it is.
+holds, and where it is. The answer to a comment can be lost, so `doc.forge.decided.*` names
+each one before it is sent, with its issue, and a skip does not take it out. Only a refusal of
+the forge (HTTP 4xx, not 408) does. Before an older
+event is written, the forge is asked for those, and before the issues of a correction are fixed,
+for the earlier ones on other issues: where one is found, the correction goes too. While the
+forge does not answer, or for `settle_s` of `[forge.write]` after one was sent that it does not
+show, the event is not written and `unskip` is refused: ask again later. So it is while a
+later event is on another of its issues and still to be written on its own: that one is written
+or skipped first.
 
 ```toml
 [forge.decided]
-retry_s = 30    # the wait after a comment that could not be written
-quoted = 4000   # the most characters of one text; at most 20000
+retry_s = 30        # the wait after a comment that could not be written
+quoted = 4000       # the most characters of one text; at most most_quoted
+most_quoted = 20000 # upper ceiling on quoted
+short = 400         # the most characters of a title, an option line or a sanitized name
 console_url = "https://console.example"  # no default; the link is <console_url>/t/<thread>
 ```
 
@@ -572,8 +602,8 @@ with v2 of it) once the write was read back, or `refused`. There is no `accepted
   set or taken off.
 - What lowers a risk names the owner's `thread`: to add `risk:low`, or to take off
   `risk:sensitive`, `risk-high` or a `tier-N`. A new issue and a renaming have no field for
-  a thread, so there it is refused. The adaptor checks that a thread is named, and does
-  not read it.
+  a thread, so there it is refused. The adaptor checks that a thread is named, and not by
+  blanks alone. It does not read it.
 
 **Where.** The repository needs a `[[forge.ready]]` row, whose `writer_id` must be the
 account of the token. Without a row, or in a repository that v3 only follows, only a new
@@ -593,7 +623,7 @@ that the forge named in its answer to the other key is passed over. Both are
 found again by that last line and the account, a new issue among those updated since its
 `first_attempt`. A change of a label or a dependency is found by the state of the issue
 and, if somebody changed it back since, by the account's own row in the timeline. So a
-repeat does not undo what came later. Only the rows from ten minutes before the write on are
+repeat does not undo what came later. Only the rows from `skew_s` before the write on are
 read, in one answer (`page=0&since=`), so an old and long timeline holds no write back.
 Where that answer is too large, as long after a lost write, the time is read in parts
 (`before=`). A dependency's answer always has the state of now.
@@ -606,7 +636,8 @@ there.
 
 **A close** is two writes under one key: the reason as a comment, and once that was read back
 the close. An issue that was closed before the first attempt is `done` with `closed: false`
-and gets no comment. The number of a pull request is refused. If somebody opens the issue
+and gets no comment. So is one that somebody closes before the comment is there. The
+number of a pull request is refused. If somebody opens the issue
 again it is not closed again: a new close takes a new key. If the forge refuses the close
 after the comment, as with HTTP 412 for an issue that waits on an open one, the answer says
 so, and the same key goes on from there.
@@ -633,8 +664,9 @@ take that one.
 ```toml
 [forge.write]
 retry_s = 5     # the wait before the forge is looked at again
-settle_s = 120  # so long a write with no answer can still arrive; at least 60
+settle_s = 120  # so long a write with no answer can still arrive; more than [forge.http] timeout_s
 limit_s = 300   # the time of a request that names no `until`
+skew_s = 600    # clock-skew lookback subtracted from `?since=` when reading back a write
 ```
 
 It works like `[forge.risk]` below. The health check `write` shows it.
@@ -1058,7 +1090,7 @@ own and answers from that. The words are compared as unit **owner** compares the
 phrase; case, accents and line breaks do not count. The newest change stands first.
 
 ```
-hgl-ai issues find WORDS... [--repo R] [--open] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
+hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
 hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
 hgl-ai issues show REPO#N [--after NEXT] [--json]
 ```
@@ -1076,7 +1108,11 @@ Version 2 of the request (hgl-ai#4550) has two more forms, and gives the labels:
 
 The command sets each line of others' text in and prints nothing of it that steers a terminal.
 It connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.
-The bridge must let the role send `req.forge.find` for that.
+The bridge must let the role send `req.forge.find` for that, and gives the version. Where that
+is 1, which does not filter by labels, `find` with `--label` or `--without` is an error as soon
+as the answer has a row. An answer with none stands: with the filter there is none either.
+Outside a turn an unknown key of `[forge]` in the host file, or a wrong `[forge.find]` or
+`[forge.write]`, is an error too.
 
 - **The copy** is one file for each item, private to the adaptor's user. The folded text is
   also held in memory; a hit's sentence is read from the file. Delete the directory, and it is
@@ -1085,10 +1121,12 @@ The bridge must let the role send `req.forge.find` for that.
   that was cut short goes on where it was. It runs at each start and every `every_s`.
 - **Between full reads** each signed webhook that names an item has it read again, before the
   full read goes on, also one that gives no event.
-  What no webhook told, also an edited or deleted comment, is found by the next full read.
+  So has each item that the adaptor wrote on, once the forge shows the write, and the one that
+  `hgl-ai forge override read` names: neither waits for a webhook.
+  What nothing told, also an edited or deleted comment, is found by the next full read.
 - **It gives way:** one request at a time, `pace_ms` apart, and only while no other request of
   the adaptor is under way.
-- **`as_of`** is now, or the time of the first webhook whose item is still to be read. After a
+- **`as_of`** is now, or the time when the first item that is still to be read was heard of. After a
   start it is the last full read, until the first one of this start has ended. It cannot know of
   a webhook that the forge never sent.
 - **A copy from before version 2** has no labels, so the first start with it fills the copy
@@ -1096,12 +1134,17 @@ The bridge must let the role send `req.forge.find` for that.
 - **While the copy is filled the first time** the answer has `filling: true`, and `as_of` is
   1970, since the copy is complete to no time yet.
 - **Private repositories:** no rule says yet which role may read which repository. So the text
-  of one that is private, internal or not known to be public goes to `operator` only. A bridge's
+  of one that is private, internal or not known to be public goes to `operator` only. So does
+  that of one whose owner, an organisation or an account, is not `public`: the forge calls such
+  a repository neither private nor internal, and hides it all the same. A bridge's
   search leaves it out and names it in `withheld`, or is refused where it asks for it or where
   nothing else is left. The forge is asked for this at a start, before any full read, and every
-  `visibility_s`. A failed answer counts as not known, and a good one holds for three of these
-  at most. A webhook that says "private" counts at once.
-- **Bounds:** a hit has at most 1000 characters.
+  `visibility_s`. A failed answer counts as not known, and a good one holds for
+  `visibility_looks` of these at most; after that the health check warns. A webhook that says
+  so counts at once.
+- **Bounds:** a hit has at most `hit_chars` characters, and one encoded answer holds at most
+  `answer_bytes` bytes (leaving at least 16 KiB of a hub message); a page that cannot fit its
+  minimum content is refused.
 - **Not searched:** the text of reviews and their inline comments.
 
 `filling` and `withheld` are in `forge-find-result.v2`. Version 1 gets them too, and its
@@ -1110,15 +1153,20 @@ readers ignore them.
 ```toml
 [forge.find]
 # dir = "/an/absolute/path"  # else hgl-ai/forge/issues in $XDG_STATE_HOME, or in .local/state at home
-pace_ms = 1000      # between two requests of the copy
-every_s = 21600     # from one full read to the next
-visibility_s = 60   # from one question whether a repository is public to the next
-retry_s = 60        # the wait after a failure
-rows = 20           # the issues of one answer, at most
-hits = 5            # the places shown of one issue
-side_chars = 200    # of the sentence, on each side of a hit
-slow_ms = 500       # the health check warns of a slower search
-answer_wait_s = 30  # how long the command waits, on its own host
+pace_ms = 1000         # between two requests of the copy
+every_s = 21600        # from one full read to the next
+visibility_s = 60      # from one question whether a repository is public to the next
+visibility_looks = 3   # how many of visibility_s a public check holds
+retry_s = 60           # the wait after a failure
+skew_s = 3600          # clock-skew lookback when listing edited comments
+comment_tries = 3      # total attempts for a comment list that changes while read
+rows = 20              # the issues of one answer, at most
+hits = 5               # the places shown of one issue
+hit_chars = 1000       # the longest hit in characters
+side_chars = 200       # of the sentence, on each side of a hit
+answer_bytes = 262144  # the most encoded bytes of one answer page
+slow_ms = 500          # the health check warns of a slower search
+answer_wait_s = 30     # how long the command waits, on its own host
 ```
 
 It is read again each time, but `dir` only at a start. The health check `issues` shows how far

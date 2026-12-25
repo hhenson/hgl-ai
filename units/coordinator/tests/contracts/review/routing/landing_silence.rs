@@ -40,7 +40,10 @@ async fn unheard(p: &Player, ctx: &Ctx, m: &Message) {
 }
 /// Run the coordinator's watch until it has published this many wakes.
 async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     p.hub.until(|_| again(p).len() >= n).await;
     watch.abort();
     again(p)
