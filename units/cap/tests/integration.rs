@@ -1363,7 +1363,7 @@ fn reviewer_reads_linked_worktree_git_history_without_store_writes() {
     let other_s = other_src.to_str().unwrap();
     let src_s = src.to_str().unwrap();
     git(&root, &["clone", "--quiet", "--bare", seed_s, common_s]);
-    let o_args = ["worktree", "add", "--quiet", "--detach", other_s, &rev_a];
+    let o_args = ["worktree", "add", "--quiet", "-b", "café", other_s, &rev_a];
     let s_args = ["worktree", "add", "--quiet", "--detach", src_s, &rev_b];
     git(&common, &o_args);
     git(&common, &s_args);
@@ -1477,6 +1477,8 @@ printf '%s' "$head_log"
 export HOME="$SESSION"
 test "$(git -C "$SRC" log -1 --format=%H)" = "$REV_B"
 test "$(git -C "$OTHER_SRC" log -1 --format=%H)" = "$REV_A"
+test "$(git -C "$OTHER_SRC" symbolic-ref HEAD)" = "refs/heads/café"
+git -C "$OTHER_SRC" diff "$REV_A" "$REV_B" | grep -q -- '+second'
 test "$(git -C "$STANDALONE" log -1 --format=%H)" = "$STANDALONE_REV"
 if git -C "$SESSION" log -1 >/dev/null 2>&1; then exit 20; fi
 echo both

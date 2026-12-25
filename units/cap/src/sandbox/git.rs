@@ -434,14 +434,17 @@ fn is_hex_oid(s: &str) -> bool {
 }
 
 fn is_valid_refname(name: &str) -> bool {
-    let ok = |b: u8| b.is_ascii_graphic() && !b"~^:?*[\\".contains(&b);
+    let ok = |c: char| !c.is_control() && !c.is_whitespace() && !"~^:?*[\\".contains(c);
     name.starts_with("refs/")
         && name.len() <= 1024
         && !name.ends_with('/')
+        && !name.ends_with('.')
         && !name.contains("..")
-        && !name.contains("//")
         && !name.contains("@{")
-        && name.bytes().all(ok)
+        && name.chars().all(ok)
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 fn read_head_at(dir: &File, name: &str) -> Option<String> {
@@ -1312,6 +1315,40 @@ mod tests {
         assert!(wt.join("FETCH_HEAD").symlink_metadata().is_err());
         let objects = cm.join("objects");
         assert!(objects.symlink_metadata().unwrap().is_symlink());
+
+        // Symbolic worktree HEAD with non-ASCII UTF-8 branch names (e.g. `café`)
+        // is accepted and materialized as a regular file; malformed ref names fail closed.
+        let sym_head = "ref: refs/heads/café\n";
+        fs::write(f.other_gitdir.join("HEAD"), sym_head).unwrap();
+        let sym_grant = resolve(&Root::open(&f.other_src).unwrap())
+            .unwrap()
+            .grant
+            .unwrap();
+        assert_eq!(sym_grant.worktree_head, sym_head);
+        let sym_view = f.root.join("sym-view");
+        fs::create_dir(&sym_view).unwrap();
+        materialize_all(
+            &sym_view,
+            &[&sym_grant],
+            Path::new("/bin/true"),
+            Some(&custom_git),
+            None,
+        )
+        .unwrap();
+        let sym_file = sym_view.join("repos/0/worktree/HEAD");
+        assert!(sym_file.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read_to_string(&sym_file).unwrap(), sym_head);
+        for bad_head in [
+            "ref: refs/heads/bad name\n",
+            "ref: refs/heads/a..b\n",
+            "ref: refs/heads/.hidden\n",
+            "ref: refs/heads/branch.lock\n",
+            "ref: ../outside\n",
+        ] {
+            fs::write(f.other_gitdir.join("HEAD"), bad_head).unwrap();
+            let resolved = resolve(&Root::open(&f.other_src).unwrap()).unwrap();
+            assert!(resolved.grant.is_none(), "{bad_head:?}");
+        }
     }
 
     #[test]
