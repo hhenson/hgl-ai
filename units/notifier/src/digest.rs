@@ -5,7 +5,7 @@
 //! `doc.state.unit.*` holds set aside, writes one `doc.notifier.item.<tick id>`, and advances
 //! [`RECORD`] only once a channel has taken that item.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use hgl_ai_kit::{
     Check, EventStep, Hub, HubError, Message, Place, Revision, Time,
@@ -24,8 +24,9 @@ use crate::{
     redact::bound,
     release, schema,
     sender::Queue,
+    service::RULES,
     settings::Settings,
-    wake::Hold,
+    wake::{self, Hold, Waker},
 };
 
 /// Durable cursor of the scheduled digest. Private to this unit.
@@ -237,8 +238,10 @@ pub(crate) enum DigestSend {
 
 /// Result of preparing a `digest` schedule tick in the event handler.
 pub(crate) enum TickPlan {
-    /// Already handled (stale, deferred, empty, or already has an item).
+    /// Already handled (stale, empty, or already has an item).
     Done { has_item: bool },
+    /// Recorded in `deferred`; wake and hold are applied when it materializes on settlement.
+    Deferred,
     /// Ready to create a fresh digest item for `(after, msg.place.seq]`.
     Create { after: u64, summary: Summary },
 }
@@ -451,6 +454,7 @@ async fn clear_missing_pending(hub: &dyn Hub, item_id: &str) -> hub::Result<Curs
 
 /// Advance the cursor after a digest item settles as `sent` (or `dropped`), then materialize
 /// any deferred tick that arrived while it was pending.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn settle(
     hub: &dyn Hub,
     item_id: &str,
@@ -459,9 +463,10 @@ pub(crate) async fn settle(
     from: Time,
     settings: &Settings,
     queue: &Queue,
+    waker: &Waker,
 ) -> hub::Result<()> {
     settle_pending(hub, item_id, after, through).await?;
-    drain_deferred(hub, from, settings, queue).await
+    drain_deferred(hub, from, settings, queue, waker).await
 }
 
 /// Reconcile any pending digest cursor against its item document at startup or before a tick,
@@ -471,6 +476,7 @@ pub(crate) async fn reconcile(
     from: Time,
     settings: &Settings,
     queue: &Queue,
+    waker: &Waker,
 ) -> hub::Result<Cursor> {
     let (cursor, _) = load(hub).await?;
     let cursor = if let Some(pending) = cursor.pending.clone() {
@@ -498,7 +504,7 @@ pub(crate) async fn reconcile(
         cursor
     };
     if cursor.pending.is_none() && cursor.deferred.is_some() {
-        drain_deferred(hub, from, settings, queue).await?;
+        drain_deferred(hub, from, settings, queue, waker).await?;
         return load(hub).await.map(|(c, _)| c);
     }
     Ok(cursor)
@@ -525,6 +531,7 @@ async fn drain_deferred(
     from: Time,
     settings: &Settings,
     queue: &Queue,
+    waker: &Waker,
 ) -> hub::Result<()> {
     loop {
         let (cursor, _) = load(hub).await?;
@@ -547,7 +554,7 @@ async fn drain_deferred(
             from,
             settings,
             queue,
-            None,
+            waker,
         )
         .await?;
         let (after, _) = load(hub).await?;
@@ -588,9 +595,10 @@ pub(crate) async fn prepare_tick(
     from: Time,
     settings: &Settings,
     queue: &Queue,
+    waker: &Waker,
 ) -> hub::Result<TickPlan> {
     loop {
-        let cursor = reconcile(hub, from, settings, queue).await?;
+        let cursor = reconcile(hub, from, settings, queue, waker).await?;
         let now = hub.clock().now();
         let not_after = msg.body["not_after"].as_str().and_then(parse_stamp);
         let stale = not_after.is_some_and(|until| now > until);
@@ -607,7 +615,8 @@ pub(crate) async fn prepare_tick(
             }
             if !stale && msg.place.seq > pending.through {
                 match record_deferred(hub, &msg.env.id, msg.place.seq).await? {
-                    DeferResult::Recorded | DeferResult::AlreadySettled => {
+                    DeferResult::Recorded => return Ok(TickPlan::Deferred),
+                    DeferResult::AlreadySettled => {
                         return Ok(TickPlan::Done { has_item: false });
                     }
                     DeferResult::NoPending => continue,
@@ -638,7 +647,7 @@ pub(crate) async fn prepare_tick(
                 },
                 ItemState::Sent | ItemState::Dropped => {
                     let id = &msg.env.id;
-                    settle(hub, id, after, seq, from, settings, queue).await?;
+                    settle(hub, id, after, seq, from, settings, queue, waker).await?;
                     return Ok(TickPlan::Done { has_item: true });
                 }
                 ItemState::Pending => return Ok(TickPlan::Done { has_item: true }),
@@ -697,19 +706,49 @@ async fn materialize(
     from: Time,
     settings: &Settings,
     queue: &Queue,
-    hold: Option<&Hold>,
+    waker: &Waker,
 ) -> hub::Result<bool> {
     let item_name = format!("{PREFIX}{tick_id}");
+    let rules = hub.doc_get(RULES).await?.map(|d| d.value);
+    let tick_msg = hub
+        .read_at(&Place::new(EVENTS, through_seq))
+        .await?
+        .filter(|m| m.env.id == tick_id);
     let mut summary = assemble(hub, after_seq, through_seq, from).await?;
     if summary.is_empty() {
         if advance_empty(hub, after_seq, through_seq).await? {
             drop_unsent_item(hub, &item_name).await?;
+            if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
+                let _ = waker.take(rules, msg, false, false).await;
+            }
         }
         return Ok(false);
     }
     let chars = settings.tuning.title_chars as usize;
     summary.compact(chars, SUMMARY_BYTES);
-    create_item(
+    let waits = match (rules.as_ref(), tick_msg.as_ref()) {
+        (Some(r), Some(m)) => wake::may_wait(r, m),
+        _ => false,
+    };
+    if waits {
+        let rules = rules.as_ref().expect("waits needs rules");
+        let msg = tick_msg.as_ref().expect("waits needs tick");
+        let hold = waker.take(rules, msg, true, true).await.ok().flatten();
+        let created = create_item(
+            hub,
+            tick_id,
+            after_seq,
+            through_seq,
+            summary,
+            settings,
+            queue,
+            hold.as_ref(),
+        )
+        .await?;
+        waker.stir.notify_one();
+        return Ok(created);
+    }
+    let created = create_item(
         hub,
         tick_id,
         after_seq,
@@ -717,9 +756,13 @@ async fn materialize(
         summary,
         settings,
         queue,
-        hold,
+        None,
     )
-    .await
+    .await?;
+    if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
+        let _ = waker.take(rules, msg, created, false).await;
+    }
+    Ok(created)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -792,13 +835,16 @@ pub(crate) async fn prepare_send(
         return Ok(DigestSend::Send);
     }
     let mut updated = meta.summary.clone();
-    let qs = &mut updated.questions;
-    prune_questions(hub, qs, meta.through).await?;
-    if updated.questions.is_empty() && updated.extra_questions > 0 {
+    if updated.extra_questions > 0 {
+        // IDs were truncated to stay under `SUMMARY_BYTES`: re-scan the window so answered
+        // omitted questions never stay counted when retained questions remain open.
         updated.questions = assemble_questions(hub, meta.after, meta.through, from).await?;
         updated.extra_questions = 0;
         let chars = settings.tuning.title_chars as usize;
         updated.compact(chars, SUMMARY_BYTES);
+    } else {
+        let qs = &mut updated.questions;
+        prune_questions(hub, qs, meta.through).await?;
     }
     if updated.is_empty() {
         return Ok(DigestSend::Drop);
@@ -827,6 +873,7 @@ pub(crate) async fn prune_pending(
     from: Time,
     settings: &Settings,
     queue: &Queue,
+    waker: &Waker,
 ) -> hub::Result<()> {
     loop {
         let (cursor, _) = load(hub).await?;
@@ -844,8 +891,8 @@ pub(crate) async fn prune_pending(
             let id = &item.id;
             let after = item.digest.as_ref().map_or(cursor.through, |d| d.after);
             let seq = pending.through;
-            settle(hub, id, after, seq, from, settings, queue).await?;
-            queue.remove(&name);
+            settle(hub, id, after, seq, from, settings, queue, waker).await?;
+            queue.drop_entry(&name);
             return Ok(());
         }
         if item.state != ItemState::Unsent {
@@ -862,8 +909,8 @@ pub(crate) async fn prune_pending(
                 match hub.doc_update(&name, value, doc.revision).await {
                     Ok(_) => {
                         let id = &item.id;
-                        settle(hub, id, after, seq, from, settings, queue).await?;
-                        queue.remove(&name);
+                        settle(hub, id, after, seq, from, settings, queue, waker).await?;
+                        queue.drop_entry(&name);
                         return Ok(());
                     }
                     Err(HubError::Conflict { .. }) => continue,
@@ -1055,6 +1102,7 @@ async fn has_item(hub: &dyn Hub, event_id: &str) -> hub::Result<bool> {
 
 #[derive(Default)]
 struct Scan {
+    seen: HashSet<String>,
     p2_order: Vec<String>,
     p2_map: BTreeMap<String, (String, String, String)>,
     landings: Vec<(String, String)>,
@@ -1069,7 +1117,9 @@ impl Scan {
         }
         match kind {
             QUESTION => {
-                if !schema::accepts("evt.roles.question.v1", &m.body) {
+                if !schema::accepts("evt.roles.question.v1", &m.body)
+                    || !self.seen.insert(m.env.id.clone())
+                {
                     return;
                 }
                 match m.body["type"].as_str() {
@@ -1097,7 +1147,10 @@ impl Scan {
                 }
             }
             ANSWER => {
-                if m.env.sender != "owner" || !schema::accepts("evt.owner.answer.v1", &m.body) {
+                if m.env.sender != "owner"
+                    || !schema::accepts("evt.owner.answer.v1", &m.body)
+                    || !self.seen.insert(m.env.id.clone())
+                {
                     return;
                 }
                 if let Some(id) = m.body["id"].as_str() {
@@ -1105,13 +1158,18 @@ impl Scan {
                 }
             }
             LANDED => {
-                if !schema::accepts("evt.lander.landed.v1", &m.body) || has_zero_head(m) {
+                if !schema::accepts("evt.lander.landed.v1", &m.body)
+                    || has_zero_head(m)
+                    || !self.seen.insert(m.env.id.clone())
+                {
                     return;
                 }
                 self.landings.push((m.env.id.clone(), landing_line(m)));
             }
             kind if kind.starts_with("evt.") && kind.ends_with(".override") => {
-                if !schema::accepts("override-record.v1", &m.body) {
+                if !schema::accepts("override-record.v1", &m.body)
+                    || !self.seen.insert(m.env.id.clone())
+                {
                     return;
                 }
                 let unit = kind.split('.').nth(1).unwrap_or_default().to_owned();
@@ -1576,5 +1634,73 @@ mod tests {
         assert_eq!(priority, Priority::High);
         assert!(title.starts_with("Digest: 1500 p2 questions, 25 landed\n"));
         assert!(title.len() + link.len() <= release::MOST_BYTES);
+    }
+
+    #[tokio::test]
+    async fn prepare_send_rescans_when_extra_questions_were_omitted_by_compaction() {
+        use hgl_ai_kit::{About, Clock as _, Draft, hub::memory::MemoryHub};
+        use serde_json::json;
+
+        let (bus, clock) = MemoryHub::scripted();
+        bus.unit("bridge", "bridge", true);
+        bus.grant("bridge", "evt.roles.>");
+        let bridge = bus.connect("bridge.host-a");
+        let owner = bus.connect("owner");
+        let hub = bus.connect("notifier");
+
+        let mut last_seq = 0;
+        for (i, id) in [(1, "q-00000001"), (2, "q-00000002"), (3, "q-00000003")] {
+            let body = json!({
+                "type": "ask",
+                "title": format!("Question {i}"),
+                "priority": "p2",
+                "question": "Which?",
+            });
+            let about = About {
+                ask: Some(id.into()),
+                ..About::default()
+            };
+            let draft = Draft::new(QUESTION, body)
+                .id(&format!("ask-{i}"))
+                .about(about)
+                .from_seat("seat-a", "implementor");
+            last_seq = bridge.publish(draft).await.unwrap().place.seq;
+        }
+
+        // Force ID truncation (`extra_questions > 0`) with a tight byte budget.
+        let mut summary = assemble(&hub, 0, last_seq, clock.now()).await.unwrap();
+        summary.compact(200, 120);
+        assert!(summary.extra_questions > 0, "{summary:?}");
+        assert!(!summary.questions.is_empty(), "{summary:?}");
+
+        let s = settings();
+        let (title, priority, link) = render(&summary, &s);
+        let meta = DigestItem {
+            after: 0,
+            through: last_seq,
+            summary,
+        };
+        let mut item = Item::digest_at("tick-1", meta, title, priority, link, clock.now());
+
+        // Answer every omitted question while keeping the retained first question open.
+        for (i, id) in [(2, "q-00000002"), (3, "q-00000003")] {
+            let body = json!({
+                "id": id,
+                "type": "answer",
+                "user": "github:owner",
+                "choice": "accept",
+            });
+            let draft = Draft::new(ANSWER, body).id(&format!("ans-{i}"));
+            owner.publish(draft).await.unwrap();
+        }
+
+        let now = clock.now();
+        let res = prepare_send(&hub, &mut item, now, &s).await.unwrap();
+        assert!(matches!(res, DigestSend::Updated));
+        let meta = item.digest.as_ref().unwrap();
+        assert_eq!(meta.summary.extra_questions, 0);
+        assert_eq!(meta.summary.questions.len(), 1);
+        assert_eq!(item.title, "p2 question: Question 1");
+        assert_eq!(item.link, "https://console.example/#thread/q-00000001");
     }
 }

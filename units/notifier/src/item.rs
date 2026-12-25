@@ -318,17 +318,32 @@ pub fn rows(rules: &Value) -> Result<Vec<Row>, String> {
     }
 }
 
-/// Whose question an item is that an earlier version wrote without it. It is read by its
-/// place: a `fetch` looks among the notes too, which this unit may not read. `None`: the
-/// event has expired or was not an `ask`.
-pub(crate) async fn asked_at(hub: &dyn Hub, source: &Source) -> hub::Result<Option<Asked>> {
-    let Some(seq) = source.seq else {
-        return Ok(None);
-    };
-    let msg = hub.read_at(&Place::new(EVENTS, seq)).await?;
-    Ok(msg
-        .filter(|m| m.env.id == source.id && m.body["type"] == "ask")
-        .and_then(|m| Asked::of(&m)))
+/// Whether `title` has the shape written by [`title`] for an `evt.roles.question` of type `ask`
+/// (distinguishes expired pre-upgrade `message` / `withdraw` items that also populated `asked`).
+fn is_ask_title(title: &str) -> bool {
+    ["p1 question:", "p2 question:", "p3 question:"]
+        .iter()
+        .any(|prefix| title.starts_with(prefix))
+}
+
+/// Whose `ask` question `item` is, distinguishing pre-upgrade `message`/`withdraw` items that
+/// also populated `asked`. Reads the event by place while it is still on the hub (a `fetch`
+/// looks among notes too, which this unit may not read), and falls back to `item.asked` plus
+/// the ask title shape once the event has expired.
+pub(crate) async fn item_asked(
+    hub: &dyn Hub,
+    item: &Item,
+    source: &Source,
+) -> hub::Result<Option<Asked>> {
+    if let Some(seq) = source.seq
+        && let Some(m) = hub.read_at(&Place::new(EVENTS, seq)).await?
+        && m.env.id == source.id
+    {
+        return Ok((m.body["type"] == "ask")
+            .then(|| item.asked.clone().or_else(|| Asked::of(&m)))
+            .flatten());
+    }
+    Ok(item.asked.clone().filter(|_| is_ask_title(&item.title)))
 }
 
 /// Whether `doc.owner.thread.<ask>` exists and is no longer open (answered, withdrawn or

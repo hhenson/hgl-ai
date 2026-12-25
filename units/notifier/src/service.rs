@@ -18,7 +18,7 @@ use serde_json::{Value, json, to_value};
 use crate::{
     digest,
     gate_speed::{self, Speed},
-    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, asked_at},
+    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, item_asked},
     release, report, schema,
     sender::{Channels, Queue, Sender},
     settings::{Live, Settings, Tuning},
@@ -49,7 +49,7 @@ const READ: [&str; 11] = [
     OVERRIDES,
 ];
 
-const RULES: &str = "doc.rules.rules";
+pub(crate) const RULES: &str = "doc.rules.rules";
 /// Since when this hub has a notifier: `{ "from": STAMP }`, written once.
 const BEGUN: &str = "doc.notifier.begun";
 
@@ -93,12 +93,12 @@ pub async fn start(
     let settings = live.refresh();
     let from = begun(hub.as_ref(), &settings.tuning).await?;
     report::begin(hub.as_ref()).await?;
-    restore(hub.as_ref(), &queue, from, &settings).await?;
     let waker = Arc::new(Waker {
         hub: hub.clone(),
         live: live.clone(),
         stir: Arc::default(),
     });
+    restore(hub.as_ref(), &queue, from, &settings, &waker).await?;
     let unit = Notify {
         live: live.clone(),
         queue: queue.clone(),
@@ -144,10 +144,16 @@ async fn begun(hub: &dyn Hub, tuning: &Tuning) -> hub::Result<Time> {
 
 /// Take back what is not delivered, before any event is read (v2's `restore` and
 /// `restore_disk`), and delete the records of items that are long over.
-async fn restore(hub: &dyn Hub, queue: &Queue, from: Time, settings: &Settings) -> hub::Result<()> {
+async fn restore(
+    hub: &dyn Hub,
+    queue: &Queue,
+    from: Time,
+    settings: &Settings,
+    waker: &Waker,
+) -> hub::Result<()> {
     let now = hub.clock().now();
     let old = now - Duration::days(settings.tuning.keep_days.into());
-    digest::reconcile(hub, from, settings, queue).await?;
+    digest::reconcile(hub, from, settings, queue, waker).await?;
     let holds = wake::holds(hub).await?;
     for name in hub.doc_keys(PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
@@ -299,10 +305,7 @@ impl Notify {
                 let (ItemState::Unsent, Some(source)) = (item.state, of) else {
                     break;
                 };
-                let asked = match item.asked.clone() {
-                    Some(asked) => Some(asked),
-                    None => asked_at(hub, source).await?,
-                };
+                let asked = item_asked(hub, &item, source).await?;
                 if !asked.as_ref().is_some_and(&drop_it) {
                     break;
                 }
@@ -311,7 +314,7 @@ impl Notify {
                 let value = to_value(&item).expect("an item is JSON");
                 match hub.doc_update(&name, value, doc.revision).await {
                     Ok(_) => {
-                        self.queue.remove(&name);
+                        self.queue.drop_entry(&name);
                         break;
                     }
                     Err(HubError::Conflict { .. }) => {}
@@ -328,12 +331,13 @@ impl Notify {
             Err(e) => return Handled::Stuck(e.to_string()),
         };
         let s = self.live.refresh();
-        let q = &self.queue;
-        let plan = match digest::prepare_tick(hub, msg, self.from, &s, q).await {
+        let (q, w) = (&self.queue, self.waker.as_ref());
+        let plan = match digest::prepare_tick(hub, msg, self.from, &s, q, w).await {
             Ok(plan) => plan,
             Err(e) => return Handled::Stuck(e.to_string()),
         };
         match plan {
+            digest::TickPlan::Deferred => Handled::Done,
             digest::TickPlan::Done { has_item } => {
                 let Some(rules) = rules else {
                     return Handled::Done;
@@ -430,8 +434,8 @@ impl Unit for Notify {
             if let Err(e) = self.drop_questions(hub, |asked| asked == &by).await {
                 return Handled::Stuck(e.to_string());
             }
-            let s = self.live.refresh();
-            if let Err(e) = digest::prune_pending(hub, self.from, &s, &self.queue).await {
+            let (s, q, w) = (self.live.refresh(), &self.queue, self.waker.as_ref());
+            if let Err(e) = digest::prune_pending(hub, self.from, &s, q, w).await {
                 return Handled::Stuck(e.to_string());
             }
         }
@@ -441,8 +445,8 @@ impl Unit for Notify {
             if let Err(e) = self.drop_questions(hub, |asked| asked.ask == thread).await {
                 return Handled::Stuck(e.to_string());
             }
-            let s = self.live.refresh();
-            if let Err(e) = digest::prune_pending(hub, self.from, &s, &self.queue).await {
+            let (s, q, w) = (self.live.refresh(), &self.queue, self.waker.as_ref());
+            if let Err(e) = digest::prune_pending(hub, self.from, &s, q, w).await {
                 return Handled::Stuck(e.to_string());
             }
         }

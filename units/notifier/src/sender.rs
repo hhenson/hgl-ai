@@ -15,7 +15,7 @@ use serde_json::to_value;
 use crate::{
     digest::{self, DigestSend},
     gate_speed::Speed,
-    item::{Failed, Item, ItemState, QUESTION, Said, asked_at, question_resolved},
+    item::{Failed, Item, ItemState, QUESTION, Said, item_asked, question_resolved},
     notify::{self, Notification, Notifier, Priority},
     settings::{Live, Settings},
     wake::{Hold, Waker},
@@ -84,6 +84,26 @@ impl Queue {
 
     pub fn remove(&self, name: &str) {
         self.entries().remove(name);
+    }
+
+    /// Remove a queued item only if no channel has already taken it in this process.
+    /// Preserves an in-flight `Took` entry so a hub error writing `sent` still retries.
+    pub fn drop_entry(&self, name: &str) {
+        let mut entries = self.entries();
+        if entries.get(name).is_some_and(|e| e.took.is_none()) {
+            entries.remove(name);
+        }
+    }
+
+    /// Record that a channel took `name`, re-inserting the entry if a concurrent `drop_entry`
+    /// removed it while `channels.send` was in flight so a failed `sent` write still retries.
+    fn record_took(&self, name: &str, entry: &Entry, took: Took) {
+        let mut entries = self.entries();
+        let e = entries
+            .entry(name.to_owned())
+            .or_insert_with(|| entry.clone());
+        e.took = Some(took);
+        e.held = None;
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -243,7 +263,8 @@ impl Sender {
         if let Some(meta) = item.digest.as_ref() {
             let (hub, id, q) = (self.hub.as_ref(), &item.id, &self.queue);
             let (after, seq, from) = (meta.after, meta.through, self.from);
-            digest::settle(hub, id, after, seq, from, settings, q).await?;
+            let w = &self.waker;
+            digest::settle(hub, id, after, seq, from, settings, q, w).await?;
         }
         Ok(())
     }
@@ -280,10 +301,7 @@ impl Sender {
                     return Ok(());
                 }
                 if let Some(source) = item.source.as_ref().filter(|s| s.kind == QUESTION) {
-                    let asked = match item.asked.clone() {
-                        Some(asked) => Some(asked),
-                        None => asked_at(self.hub.as_ref(), source).await?,
-                    };
+                    let asked = item_asked(self.hub.as_ref(), &item, source).await?;
                     if let Some(asked) = asked
                         && question_resolved(self.hub.as_ref(), &asked, source.seq).await?
                     {
@@ -304,7 +322,15 @@ impl Sender {
                     let hub = self.hub.as_ref();
                     let prep = digest::prepare_send(hub, &mut item, self.from, settings).await?;
                     match prep {
-                        DigestSend::Send => {}
+                        DigestSend::Send => {
+                            let Some(now_doc) = self.hub.doc_get(name).await? else {
+                                self.queue.remove(name);
+                                return Ok(());
+                            };
+                            if now_doc.revision != doc.revision {
+                                continue;
+                            }
+                        }
                         DigestSend::Updated => {
                             let value = to_value(&item).expect("an item is JSON");
                             match self.hub.doc_update(name, value, doc.revision).await {
@@ -337,16 +363,18 @@ impl Sender {
                 match sent {
                     Ok(kind) => {
                         tracing::info!(channel = kind, item = name, "notified");
-                        took = Some(Took {
+                        let accepted = Took {
                             channel: kind,
                             at: now,
                             title: item.title.clone(),
                             priority: item.priority,
                             link: item.link.clone(),
                             said: item.said.clone(),
-                        });
-                        // Kept: where the write below fails, it is not sent once more.
-                        self.queue.change(name, |e| e.took = took.clone());
+                        };
+                        // Kept: where the write below fails, it is not sent once more, even
+                        // if a concurrent drop removed the entry while `send` was in flight.
+                        self.queue.record_took(name, &entry, accepted.clone());
+                        took = Some(accepted);
                     }
                     Err(e) => {
                         tracing::warn!(item = name, "notifying the owner failed: {e}");
