@@ -1053,17 +1053,40 @@ impl Thread {
 
     /// The whole thread as text, for `thread show`.
     pub fn render(&self) -> String {
-        self.parts().concat()
+        self.parts(0).concat()
     }
 
     /// [`Thread::render`], with a link for each `repo#n` where the forge's address is known.
     pub fn render_linked(&self, forge: Option<&str>) -> String {
-        let links = Links::of(forge, self);
-        // One by one: code that one text leaves open does not reach into the next.
-        self.parts().iter().map(|part| links.text(part)).collect()
+        self.render_tail(0, forge)
     }
 
-    fn parts(&self) -> Vec<String> {
+    /// [`Thread::render_linked`] without the first `left_out` messages, and how many those are.
+    pub fn render_tail(&self, left_out: usize, forge: Option<&str>) -> String {
+        self.linked(&self.parts(left_out), forge)
+    }
+
+    /// The decisions alone, a line for each, or that there are none.
+    pub fn render_decisions(&self, forge: Option<&str>) -> String {
+        let lines = self.decisions.iter().map(|d| d.shown() + "\n");
+        let mut parts: Vec<_> = lines.collect();
+        if parts.is_empty() {
+            parts.push(format!("{} has no recorded decisions\n", self.id));
+        }
+        if self.partial() {
+            parts.push("Not all of it: older decisions can be missing.\n".into());
+        }
+        self.linked(&parts, forge)
+    }
+
+    fn linked(&self, parts: &[String], forge: Option<&str>) -> String {
+        let links = Links::of(forge, self);
+        // One by one: code that one text leaves open does not reach into the next.
+        parts.iter().map(|part| links.text(part)).collect()
+    }
+
+    /// The texts of the thread, without its first `left_out` messages.
+    fn parts(&self, left_out: usize) -> Vec<String> {
         let mut s = vec![format!(
             "{} {} ({}{}), {} {}\n",
             self.kind,
@@ -1100,7 +1123,12 @@ impl Thread {
         if let Some(a) = &self.answer {
             s.push(format!("\nAnswer: {}\n", self.answer_text(a, usize::MAX)));
         }
-        for m in &self.messages {
+        match left_out {
+            0 => {}
+            1 => s.push("\n(1 earlier message is not shown)\n".into()),
+            n => s.push(format!("\n({n} earlier messages are not shown)\n")),
+        }
+        for m in self.messages.iter().skip(left_out) {
             s.push(format!("\n{}", m.shown()));
         }
         if !self.decisions.is_empty() {
