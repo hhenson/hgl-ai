@@ -76,8 +76,12 @@ seat's.
   is written: a wait that came between takes the turn back before its note ends. What of a
   desk's document cannot be read holds no worker.
 - A bind that starts a worker's next life waits until the clearing of the last is stated.
-- The listing of the trees also names a turn that the other bridge runs. Its claim is not
-  freed while its role runs, as the claim lock of roles shows (`claims.rs`).
+- The listing of the trees also names a turn that the other bridge runs. To free a claim
+  takes the lock that a role needs, so the tree of a task has a lock between the bridges,
+  `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until its command
+  ends, and a claim is freed only under it (`claims.rs`). A turn that finds it taken is
+  not begun, and its note waits. A topic's close does not take it: one that ends busy runs
+  again.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
   `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
 - Both write the drain record. The one whose write came second reads it again and decides

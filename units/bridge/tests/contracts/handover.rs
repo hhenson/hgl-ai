@@ -364,3 +364,52 @@ async fn a_void_number_leaves_a_turn_that_starts_at_the_other_bridge() {
     running.stop().await.unwrap();
     w.check();
 }
+
+/// The lock of the task's tree, by the name that roles gives its claim.
+fn tree_lock() -> String {
+    format!("{PLAYED_HOST}=demo=12")
+}
+
+/// To free a claim the other bridge takes the lock that a role needs, so a turn would end
+/// busy, and its note with it (hgl-ai#5032).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_note_waits_while_the_other_bridge_frees_a_claim_on_its_tree() {
+    let mut w = W::new().await;
+    let mut running = w.start().await;
+    w.bind("impl", 1).await;
+    let freeing = has_seat(&w.h, &tree_lock());
+    let place = w.assign("waits").await;
+    w.taken("waits").await;
+    // A beat tries again, and comes before the request that follows it.
+    w.beats(1).await;
+    w.h.check_loop(&mut running).await;
+    assert!(w.h.doc(DOC).await.get("turn").is_none());
+    assert!(w.roles.runs().is_empty());
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let note = bridge.doc_get("doc.bridge.note.waits").await.unwrap();
+    assert!(note.is_none_or(|note| note.value.get("end").is_none()));
+    drop(freeing);
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.ack(&place).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The other bridge frees no claim there meanwhile.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_turn_has_the_lock_of_its_tree_until_its_command_ends() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    let (place, doc) = running_turn(&w).await;
+    let file = format!("seats/{}.lock", tree_lock());
+    let lock = std::fs::File::open(w.h.opts.data_dir.join(file)).unwrap();
+    assert!(lock.try_lock().is_err());
+    w.end_turn(&doc["turn"]["id"]).await;
+    w.h.ack(&place).await;
+    lock.try_lock().unwrap();
+    running.stop().await.unwrap();
+    w.check();
+}

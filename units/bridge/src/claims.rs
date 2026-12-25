@@ -8,7 +8,9 @@
 //! the round end of the turn runs under another id.
 //!
 //! A run can outlive its role, and goes on writing. A claim is freed only once the locks
-//! of roles show that nothing of the turn is left ([`ended`]).
+//! of roles show that nothing of the turn is left ([`ended`]). That takes the lock that a
+//! role needs, so it is done only while no bridge of this host has a turn in the tree, nor
+//! admits one ([`lock::alone`]).
 use super::*;
 use accounts::Adaptor;
 use std::{
@@ -73,6 +75,8 @@ pub(super) struct Claims {
     tree: Option<Arc<dyn Adaptor>>,
     /// Where roles keeps its locks.
     locks: Option<PathBuf>,
+    /// Has the locks of the trees.
+    data: PathBuf,
     tuning: tuning::Shown,
     shown: Shown,
     listed: Option<oneshot::Receiver<Vec<Value>>>,
@@ -92,6 +96,7 @@ impl Claims {
         Self {
             tree: Some(ways::tree(opts)),
             locks: locks(),
+            data: opts.data_dir.clone(),
             tuning: tuning.clone(),
             listed: Some(listed),
             ..Default::default()
@@ -119,14 +124,15 @@ impl Claims {
         let Some(tree) = self.tree.clone() else {
             return;
         };
-        let (bus, locks) = (bus.clone(), self.locks.clone());
+        let bus = bus.clone();
+        let dirs = (self.locks.clone(), self.data.clone());
         let limit = self.tuning.tuning().tree_limit_s;
         self.frees.spawn(async move {
             let clock = bus.hub.clock();
             let until = clock.now() + chrono::Duration::seconds(limit.into());
             let freed = tokio::select! {
                 biased;
-                freed = free(&bus, &*tree, locks, &claim) => {
+                freed = free(&bus, &*tree, dirs, &claim) => {
                     freed.unwrap_or_else(|error| Freed::Later(format!("{error:#}")))
                 }
                 () = clock.until(until) => Freed::Later(format!("no result in {limit} s")),
@@ -204,14 +210,18 @@ fn locks() -> Option<PathBuf> {
         .map(|state| state.join("hgl-ai/roles"))
 }
 
+/// The task's own tree, whose name its locks have also for its test or debug tree.
+fn task(key: &str) -> String {
+    key.split('=').take(3).collect::<Vec<_>>().join("=")
+}
+
 /// Whether nothing of a turn in the tree `key` is left, by the locks that roles keeps in
 /// `dir`: the role's claim lock, and the run's, which every process of a run inherits.
 /// The claim lock comes back held: no role begins there, nor takes this process for a
 /// run, until it is dropped. A lock that is not there was never taken. The error says
 /// what is left. The groups that roles recorded of a run it could not end count too.
 fn ended(dir: &Path, key: &str) -> Result<std::result::Result<Option<File>, &'static str>> {
-    // Roles names the task's locks alone, also for a test or debug tree.
-    let task = key.split('=').take(3).collect::<Vec<_>>().join("=");
+    let task = task(key);
     let open = |name: String| match File::options().read(true).write(true).open(dir.join(name)) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -328,14 +338,22 @@ fn other(bus: &Bus, key: &str, why: &str, asked: &Value) -> Option<Value> {
 async fn free(
     bus: &Bus,
     tree: &dyn Adaptor,
-    locks: Option<PathBuf>,
+    (locks, data): (Option<PathBuf>, PathBuf),
     claim: &Claim,
 ) -> Result<Freed> {
     let locks = locks.context("no state directory of roles")?;
     let key = claim.key.clone();
-    let proof = tokio::task::spawn_blocking(move || ended(&locks, &key)).await??;
-    let _claim = match proof {
-        Ok(claim) => claim,
+    let look = move || -> Result<_> {
+        let Some(tree) = lock::alone(&data, &task(&key)).context("the lock of the tree")? else {
+            return Ok(Err(
+                "a turn of the task runs, or another claim is being freed",
+            ));
+        };
+        // The lock of roles goes first, before a turn can be admitted.
+        Ok(ended(&locks, &key)?.map(|claim| (claim, tree)))
+    };
+    let _locks = match tokio::task::spawn_blocking(look).await?? {
+        Ok(locks) => locks,
         Err(left) => return Ok(Freed::Later(left.into())),
     };
     let key = &claim.key;
@@ -597,6 +615,7 @@ mod tests {
             let claims = Claims {
                 tree: Some(ways::played(tree)),
                 locks: Some(dir.path().into()),
+                data: dir.path().into(),
                 ..Default::default()
             };
             Self {
@@ -756,6 +775,33 @@ mod tests {
         t.step().await;
         assert_eq!(t.state(), (3, 0));
         assert!(t.claims.shown().check().line().starts_with("ok"));
+    }
+
+    /// Else the role of a turn that the other bridge starts meanwhile ends busy.
+    #[tokio::test]
+    async fn a_claim_is_freed_only_while_no_bridge_has_a_turn_in_the_tree() {
+        let mut t = T::new(vec![]);
+        // Each registry stands for a bridge.
+        let theirs = lock::SeatLocks::default();
+        let data = t.dir.path().to_owned();
+        let running = theirs.share(&data, KEY).unwrap().expect("free");
+        let role = File::create(data.join(format!("{KEY}.lock"))).unwrap();
+        let asked = data.clone();
+        t.claims.tree = Some(ways::played(Arc::new(move |_| {
+            let admits = lock::SeatLocks::default().share(&asked, KEY).unwrap();
+            assert!(admits.is_none(), "a turn is admitted meanwhile");
+            freed(false)
+        })));
+        t.claims.end(&t.bus, claim(&[CUT]));
+        t.step().await;
+        assert_eq!(t.claims.held().count(), 1);
+        role.try_lock().expect("the role's lock is not touched");
+        role.unlock().unwrap();
+        drop(running);
+        t.claims.again(&t.bus);
+        t.step().await;
+        assert_eq!(t.claims.held().count(), 0);
+        assert!(theirs.share(&data, KEY).unwrap().is_some());
     }
 
     #[tokio::test]

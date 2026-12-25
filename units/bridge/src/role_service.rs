@@ -22,6 +22,8 @@ pub(super) struct Job {
     /// What the answer is about, where the note asks a designer's topic for a contract
     /// read ([`work::contract_read`]).
     pub read: Option<kit::About>,
+    /// The lock of the task's tree, for as long as the command runs.
+    pub tree: Option<Arc<SeatLock>>,
 }
 
 pub(super) struct TurnOut {

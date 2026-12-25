@@ -80,7 +80,9 @@ impl Drop for Serving {
 
 /// The seat locks of this process, `DATA/seats/NAME.lock`. Two bridges of one host have
 /// one data directory, and only the one that has a seat's lock acts for the seat
-/// (hgl-ai#4953). A topic goes by the lock of its control seat.
+/// (hgl-ai#4953). A topic goes by the lock of its control seat. A task's tree has a lock
+/// too, by its key `HOST=REPO=ISSUE`, which is no seat's name: the turns there share it,
+/// and what frees a claim has it alone ([`alone`], hgl-ai#5032).
 #[derive(Default)]
 pub struct SeatLocks(Mutex<BTreeMap<String, Weak<SeatLock>>>);
 
@@ -120,6 +122,11 @@ impl SeatLocks {
         }
         Ok(!FileLock::is_free(&file(data, name))?)
     }
+}
+
+/// The lock `name` for this one holder. None: another has it, here or not.
+pub fn alone(data: &Path, name: &str) -> std::io::Result<Option<FileLock>> {
+    FileLock::try_exclusive(&file(data, name))
 }
 
 fn file(data: &Path, name: &str) -> PathBuf {
@@ -211,6 +218,7 @@ mod tests {
         assert!(!one.elsewhere(d.path(), "desk").unwrap());
         assert!(two.share(d.path(), "desk").unwrap().is_none());
         assert!(two.elsewhere(d.path(), "desk").unwrap());
+        assert!(alone(d.path(), "desk").unwrap().is_none());
         // What shares it keeps it from the other process, and not from this one.
         drop(serving);
         assert!(two.serve(d.path(), "desk").unwrap().is_none());

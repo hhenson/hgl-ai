@@ -460,6 +460,7 @@ impl Order<'_> {
             read: self
                 .note
                 .and_then(|(msg, _)| contract_read(msg, &cfg.role, &seat)),
+            tree: None,
         };
         let given_up = match self.note {
             Some((msg, _)) => replies::given_up(bus, value, msg).await,
@@ -723,7 +724,7 @@ pub(super) fn run(
     opts: &Options,
     cfg: SeatConfig,
     doc: Document,
-    (turn, job): (String, Job),
+    (turn, mut job): (String, Job),
     name: String,
     turns: &mut Turns,
 ) -> RunningTurn {
@@ -748,7 +749,11 @@ pub(super) fn run(
         ending: false,
     };
     let program = opts.roles.clone();
-    turns.spawn(async move { (name, role_service::turn(program, job, handler, rx).await) });
+    let tree = job.tree.take();
+    turns.spawn(async move {
+        let _tree = tree;
+        (name, role_service::turn(program, job, handler, rx).await)
+    });
     running
 }
 
@@ -2410,6 +2415,7 @@ mod tests {
             delivered: false,
             ready: false,
             read: None,
+            tree: None,
             id: "20261218T000000Z-one-impl-1".into(),
             turn: json!({"id":"20261218T000000Z-one-impl-1","binding":1,"started_at":"20261218T000000Z",
                 "notes":[],"end_id":"t1-end","task":{"repo":"demo","issue":12},
