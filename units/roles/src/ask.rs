@@ -21,6 +21,8 @@ const TITLE_MAX: usize = 200;
 /// Options of a question, at least and at most (hgl-ai#5351).
 const OPTIONS_MIN: usize = 2;
 const OPTIONS_MAX: usize = 4;
+/// Bare `#N` tokens named in one refusal before `", ..."`.
+const BARE_REF_SHOW: usize = 5;
 /// Bytes for what the bridge puts around the message: its ids, time, sender and seat. The
 /// longest of each come to less than half of it.
 const ENVELOPE: usize = 4 << 10;
@@ -284,10 +286,28 @@ fn word_count(texts: &[&str]) -> usize {
     texts.iter().map(|s| s.split_whitespace().count()).sum()
 }
 
+/// Strip up to 3 leading ASCII spaces (CommonMark indentation for fences, headings and
+/// list markers).
+fn strip_indent(line: &str) -> Option<&str> {
+    let spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
+    (spaces <= 3).then(|| &line[spaces..])
+}
+
+/// Strip leading CommonMark blockquote markers (`>` with up to 3 leading spaces and one
+/// optional space after `>`), returning `(quote_depth, inner_line)`.
+fn strip_quote(mut line: &str) -> (usize, &str) {
+    let mut depth = 0;
+    while let Some(rest) = strip_indent(line).and_then(|s| s.strip_prefix('>')) {
+        depth += 1;
+        line = rest.strip_prefix(' ').unwrap_or(rest);
+    }
+    (depth, line)
+}
+
 /// A Markdown code fence marker at the start of a line: its character (`` ` `` or `~`)
 /// and run length (at least 3).
 fn fence_start(line: &str) -> Option<(u8, usize)> {
-    let trimmed = line.trim_start_matches([' ', '\t']);
+    let trimmed = strip_indent(line)?;
     let bytes = trimmed.as_bytes();
     let ch = *bytes.first()?;
     if ch != b'`' && ch != b'~' {
@@ -306,7 +326,9 @@ fn fence_start(line: &str) -> Option<(u8, usize)> {
 }
 
 fn fence_end(line: &str, ch: u8, open_len: usize) -> bool {
-    let trimmed = line.trim_start_matches([' ', '\t']);
+    let Some(trimmed) = strip_indent(line) else {
+        return false;
+    };
     let bytes = trimmed.as_bytes();
     let len = bytes.iter().take_while(|&&b| b == ch).count();
     len >= open_len && trimmed[len..].trim_matches([' ', '\t']).is_empty()
@@ -314,14 +336,68 @@ fn fence_end(line: &str, ch: u8, open_len: usize) -> bool {
 
 /// CommonMark ATX heading: up to 3 leading spaces, 1 to 6 `#`, then space, tab or EOL.
 fn is_heading(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let spaces = bytes.iter().take_while(|&&b| b == b' ').count();
-    if spaces > 3 {
+    let Some(rest) = strip_indent(line) else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+    (1..=6).contains(&hashes) && matches!(bytes.get(hashes), None | Some(b' ' | b'\t'))
+}
+
+/// CommonMark Setext heading underline: up to 3 leading spaces, one or more `=` or `-`,
+/// then optional trailing spaces or tabs.
+fn is_setext_underline(line: &str) -> bool {
+    let Some(trimmed) = strip_indent(line) else {
+        return false;
+    };
+    let bytes = trimmed.as_bytes();
+    let Some(&ch) = bytes.first() else {
+        return false;
+    };
+    if ch != b'=' && ch != b'-' {
         return false;
     }
-    let rest = &bytes[spaces..];
-    let hashes = rest.iter().take_while(|&&b| b == b'#').count();
-    (1..=6).contains(&hashes) && matches!(rest.get(hashes), None | Some(b' ' | b'\t'))
+    let len = bytes.iter().take_while(|&&b| b == ch).count();
+    trimmed[len..].trim_matches([' ', '\t']).is_empty()
+}
+
+/// CommonMark list marker, which cannot be turned into a Setext heading by a later `---`.
+fn is_list_item(line: &str) -> bool {
+    let Some(rest) = strip_indent(line) else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    if matches!(bytes.first(), Some(b'-' | b'*' | b'+'))
+        && matches!(bytes.get(1), None | Some(b' ' | b'\t'))
+    {
+        return true;
+    }
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    (1..=9).contains(&digits)
+        && matches!(bytes.get(digits), Some(b'.' | b')'))
+        && matches!(bytes.get(digits + 1), None | Some(b' ' | b'\t'))
+}
+
+fn is_repo_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+/// Whether `bytes[..hash]` ends with a repository token (`lines::REPO`), including trailing
+/// hyphens or underscores, while leaving punctuation (`_#42_`, `-#42`) and ranges
+/// (`#10-#12`) as bare references.
+fn qualified_repo(bytes: &[u8], hash: usize) -> bool {
+    let mut start = hash;
+    while start > 0 && is_repo_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let token = &bytes[start..hash];
+    if token.is_empty() || token.len() > 100 || token[0] == b'.' {
+        return false;
+    }
+    if !token.iter().any(u8::is_ascii_alphanumeric) {
+        return false;
+    }
+    start == 0 || bytes[start - 1] != b'#'
 }
 
 /// If `line[start..]` begins with `http://` or `https://` (not glued to an ASCII
@@ -339,11 +415,16 @@ fn url_end(line: &str, start: usize) -> Option<usize> {
     } else {
         return None;
     };
+    let single_quoted = start > 0 && bytes[start - 1] == b'\'';
     let mut end = start + scheme;
     let mut parens = 0usize;
+    let mut brackets = 0usize;
     while end < bytes.len() {
         let b = bytes[end];
-        if b.is_ascii_whitespace() || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`' | b']') {
+        if b.is_ascii_whitespace()
+            || matches!(b, b'<' | b'>' | b'"' | b'`')
+            || (single_quoted && b == b'\'')
+        {
             break;
         }
         if !b.is_ascii() && line[end..].chars().next().is_some_and(char::is_whitespace) {
@@ -356,6 +437,13 @@ fn url_end(line: &str, start: usize) -> Option<usize> {
                 break;
             }
             parens -= 1;
+        } else if b == b'[' {
+            brackets += 1;
+        } else if b == b']' {
+            if brackets == 0 {
+                break;
+            }
+            brackets -= 1;
         }
         if b.is_ascii() {
             end += 1;
@@ -369,16 +457,15 @@ fn url_end(line: &str, start: usize) -> Option<usize> {
 fn scan_line_bare_refs(line: &str, found: &mut Vec<String>) {
     let bytes = line.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
+    while i < bytes.len() && found.len() <= BARE_REF_SHOW {
         if let Some(end) = url_end(line, i) {
             i = end;
             continue;
         }
         if bytes[i] == b'#' {
-            let qualified = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
             let next = i + 1;
             let starts = bytes.get(next).is_some_and(|b| matches!(b, b'1'..=b'9'));
-            if !qualified && starts {
+            if starts && !qualified_repo(bytes, i) {
                 let mut end = next;
                 while end < bytes.len() && bytes[end].is_ascii_digit() {
                     end += 1;
@@ -401,24 +488,62 @@ fn scan_line_bare_refs(line: &str, found: &mut Vec<String>) {
     }
 }
 
-fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
-    let mut fence: Option<(u8, usize)> = None;
-    for line in text.lines() {
-        if let Some((ch, len)) = fence {
-            if fence_end(line, ch, len) {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some(open) = fence_start(line) {
-            fence = Some(open);
-            continue;
-        }
-        if is_heading(line) {
-            continue;
+fn flush_para(para: &mut Vec<&str>, found: &mut Vec<String>) {
+    for line in para.drain(..) {
+        if found.len() > BARE_REF_SHOW {
+            break;
         }
         scan_line_bare_refs(line, found);
     }
+}
+
+fn collect_bare_refs(text: &str, found: &mut Vec<String>) {
+    let mut fence: Option<(usize, u8, usize)> = None;
+    let mut para: Vec<&str> = Vec::new();
+    let mut para_depth = 0usize;
+    for line in text.lines() {
+        if found.len() > BARE_REF_SHOW {
+            return;
+        }
+        let (depth, inner) = strip_quote(line);
+        if let Some((fdepth, ch, len)) = fence {
+            if depth >= fdepth {
+                if depth == fdepth && fence_end(inner, ch, len) {
+                    fence = None;
+                }
+                continue;
+            }
+            fence = None;
+        }
+        if depth != para_depth {
+            flush_para(&mut para, found);
+        }
+        if inner.trim().is_empty() {
+            flush_para(&mut para, found);
+            continue;
+        }
+        if !para.is_empty() && is_setext_underline(inner) {
+            para.clear();
+            continue;
+        }
+        if let Some((ch, len)) = fence_start(inner) {
+            flush_para(&mut para, found);
+            fence = Some((depth, ch, len));
+            continue;
+        }
+        if is_heading(inner) {
+            flush_para(&mut para, found);
+            continue;
+        }
+        if is_list_item(inner) || (para.is_empty() && strip_indent(inner).is_none()) {
+            flush_para(&mut para, found);
+            scan_line_bare_refs(inner, found);
+            continue;
+        }
+        para_depth = depth;
+        para.push(inner);
+    }
+    flush_para(&mut para, found);
 }
 
 /// Refuse bare `#N` references in owner-facing text (hgl-ai#5351).
@@ -426,17 +551,19 @@ fn check_bare_refs(texts: &[&str]) -> Result<()> {
     let mut found = Vec::new();
     for text in texts {
         collect_bare_refs(text, &mut found);
+        if found.len() > BARE_REF_SHOW {
+            break;
+        }
     }
     if found.is_empty() {
         return Ok(());
     }
-    const SHOW: usize = 5;
     if found.len() == 1 {
         let one = &found[0];
         bail!("bare issue reference {one}: qualify it as repo{one}");
     }
-    let shown = found[..found.len().min(SHOW)].join(", ");
-    let more = if found.len() > SHOW { ", ..." } else { "" };
+    let shown = found[..found.len().min(BARE_REF_SHOW)].join(", ");
+    let more = if found.len() > BARE_REF_SHOW { ", ..." } else { "" };
     bail!("bare issue references {shown}{more}: qualify each as repo#N");
 }
 
@@ -1076,6 +1203,29 @@ mod tests {
             "links":[{"to":"demo#12","text":"Fixes #88"}]});
         let why = check_reply(&link_reply).unwrap_err().to_string();
         assert!(why.contains("#88"), "{why}");
+
+        // Ranges after a qualified ref, four-space non-fences, non-Setext breaks, and
+        // single-quoted URLs followed by bare refs are still refused.
+        for (text, token) in [
+            ("See demo#10-#12.", "#12"),
+            ("    ```\nSee #42", "#42"),
+            ("See #42\n\n---", "#42"),
+            ("- See #42\n---", "#42"),
+            ("> See #42\n====", "#42"),
+            ("See 'https://forge.invalid/page'#42", "#42"),
+            ("> ```rust\n> #51\nSee #62", "#62"),
+        ] {
+            let reply = json!({"type":"message","text":text});
+            let why = check_reply(&reply).unwrap_err().to_string();
+            assert!(why.contains(token), "{text:?}: {why}");
+        }
+
+        // Many distinct bare references stop after BARE_REF_SHOW + 1 rather than scanning O(N^2).
+        let many: String = (1..=20_000).map(|n| format!("#{n} ")).collect();
+        let why = check_reply(&json!({"type":"message","text":many}))
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("#1, #2, #3, #4, #5, ..."), "{why}");
     }
 
     #[test]
@@ -1086,15 +1236,33 @@ mod tests {
    ### Step #30
 ###### #40
 
-Qualified: demo#12, hgl-ai#5351, hgl_spec#7, team/demo#99, v3#1.
+Plan for #41
+====
+
+Second plan for #42
+----
+
+> Quoted plan for #43
+> ====
+
+Qualified: demo#12, demo-#42, demo_#42, team/demo-#9, team/demo_#8, hgl-ai#5351, hgl_spec#7, v3#1.
 Colors and zero: #0, #000, #123abc, #ff00aa.
 URLs: https://forge.invalid/demo/issues/12#42 and http://forge.invalid/page#7
-and [link](https://forge.invalid/demo/issues/12#88) and <https://forge.invalid/a(b)#99>.
+and [link](https://forge.invalid/demo/issues/12#88) and <https://forge.invalid/a(b)#99>
+and https://[::1]/issues/7#42 and https://forge.invalid/o'neil#42.
 
 ```rust
 // Inside a backtick fence: #51
 let x = \"#52\";
 ```
+
+   ```
+   // Indented 3 spaces: #55
+   ```
+
+> ```rust
+> // Inside a blockquoted fence: #56
+> ```
 
 ````markdown
 ```
@@ -1112,13 +1280,20 @@ Still inside a 4-backtick fence: #53
         assert!(reply(context).is_ok());
 
         // A bare ref after a URL on the same line, or after a closed fence, is still caught.
-        let after_url = "https://forge.invalid/demo/issues/12#42 and #99";
+        let after_url = "https://[::1]/issues/7#42 and https://forge.invalid/o'neil#43 and #99";
         let why = reply(after_url).unwrap_err().to_string();
-        assert!(why.contains("#99") && !why.contains("#42"), "{why}");
+        assert!(
+            why.contains("#99") && !why.contains("#42") && !why.contains("#43"),
+            "{why}"
+        );
 
         let after_fence = "```\n#51\n```\nNow #62.";
         let why = reply(after_fence).unwrap_err().to_string();
         assert!(why.contains("#62") && !why.contains("#51"), "{why}");
+
+        let after_quoted = "> ```\n> #51\n> ```\nNow #63.";
+        let why = reply(after_quoted).unwrap_err().to_string();
+        assert!(why.contains("#63") && !why.contains("#51"), "{why}");
     }
 
     #[tokio::test]
