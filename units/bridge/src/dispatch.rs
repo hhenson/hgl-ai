@@ -734,6 +734,8 @@ impl SeatRt {
                 // The deputy's, for what follows its turn.
                 turn.remove("spoke");
                 turn.remove("again");
+                // Private to the bridge, for evt.roles.run (hgl-ai#5247).
+                turn.remove(accounts::TURN_ACCOUNT);
             }
             "busy"
         } else if self.retiring {
@@ -820,21 +822,23 @@ impl SeatRt {
         let mut stays = BTreeMap::new();
         // A note of the deputy waits, and those after it with it.
         let mut behind = false;
-        let (key, old, mut note, found) = loop {
+        let (key, old, mut note, found, account) = loop {
             let Some(d) = self.pending.get(i) else {
                 return Ok(());
             };
             let msg = d.message.as_ref().unwrap();
             let topic = self.topic_of(msg)?;
             let offer = self.desk.offer(&msg.env.id);
-            let kept = if deputy {
-                behind || !offer.free
+            let (kept, admitted) = if deputy {
+                (behind || !offer.free, offer.account)
+            } else if topic.is_some() {
+                (state.holding(&self.cfg, &task(msg)).is_some(), None)
             } else {
-                state.holding(&self.cfg, &task(msg)).is_some()
-                    || (topic.is_none()
-                        && state
-                            .barred(&self.cfg, &task(msg), bus.hub.clock().now())
-                            .is_some())
+                let held = state.holding(&self.cfg, &task(msg)).is_some();
+                match state.admit(&self.cfg, &task(msg), bus.hub.clock().now()) {
+                    Ok(account) => (held, account),
+                    Err(_) => (true, state.logins.account(&self.cfg)),
+                }
             };
             if (deputy && offer.cfg.is_none())
                 || self.owed.holds(msg, bus.hub.clock().now())
@@ -930,7 +934,7 @@ impl SeatRt {
                     json!({"seat":self.cfg.seat(),"note":msg.env.id,"seq":msg.place.seq}),
                 ),
             };
-            break (key, at, note, found);
+            break (key, at, note, found, admitted);
         };
         let d = self.pending.remove(i).unwrap();
         let msg = d.message.as_ref().unwrap();
@@ -943,6 +947,7 @@ impl SeatRt {
         let topics = if deputy { &none } else { &before["topics"] };
         let now = bus.hub.clock().now();
         let mut job = Job::new(&cfg, topics, state.revision, msg, d.delivered, now);
+        job.with_account(account.as_deref());
         let thread = deputy::thread_of(msg).map(str::to_owned);
         // No session goes on here: roles starts one for each turn with no topic.
         let ways = &state.rules["ways"];
