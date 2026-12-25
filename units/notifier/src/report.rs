@@ -565,7 +565,7 @@ pub async fn list(hub: &dyn Hub, cmd: &Cmd) -> anyhow::Result<Done> {
                 None => Vec::new(),
             };
             hours.reverse();
-            let text = match hours.is_empty() {
+            let text: String = match hours.is_empty() {
                 true => "no gate-speed report yet\n".into(),
                 false => hours.iter().map(|h| h.body.clone() + "\n").collect(),
             };

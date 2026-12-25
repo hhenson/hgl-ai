@@ -218,7 +218,7 @@ async fn records(
     let mut found = Vec::new();
     for name in hub.doc_keys(prefix).await? {
         let id = name.strip_prefix(prefix).unwrap_or_default();
-        if !asked_at(id).is_some_and(|at| from < at && at <= to) {
+        if asked_at(id).is_none_or(|at| at <= from || at > to) {
             continue;
         }
         let Some(doc) = hub.doc_get(&name).await? else {
@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(linux.current.count, 2);
         assert_eq!(linux.current.median_ms, Some(780_000.0));
         assert_eq!(linux.current.p90_ms, Some(960_000));
-        let hosts = BTreeSet::from(["worker-0".into(), "worker-1".into()]);
+        let hosts: BTreeSet<String> = BTreeSet::from(["worker-0".into(), "worker-1".into()]);
         assert_eq!(linux.current.hosts, hosts);
         assert_eq!(linux.previous.count, 1);
         assert_eq!(linux.previous.median_ms, Some(1_200_000.0));
