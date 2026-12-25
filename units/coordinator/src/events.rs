@@ -232,7 +232,8 @@ fn seat(v: &Value) -> bool {
     }
 }
 
-fn turn(b: &Value) -> Result<()> {
+fn turn(b: &Value, v: u32) -> Result<()> {
+    let schema = format!("evt.bridge.turn.v{v}");
     let id = b["id"].as_str().context("missing turn id")?;
     let (stamp, suffix) = id.split_once('-').context("turn id")?;
     ensure!(
@@ -248,7 +249,7 @@ fn turn(b: &Value) -> Result<()> {
     // A round end names no role. Any other name must be the contract's.
     ensure!(
         b.get("role").is_none_or(|role| crate::schema::accepts_at(
-            "evt.bridge.turn.v2",
+            &schema,
             "#/properties/role",
             role
         )),
@@ -260,7 +261,7 @@ fn turn(b: &Value) -> Result<()> {
                 && b["outcome"] == "clean"
                 && b["seat"]["kind"] == "worker"
                 && b["notes"].as_array().is_some_and(|n| !n.is_empty())
-                && crate::schema::accepts_at("evt.bridge.turn.v2", "#/properties/idle", idle),
+                && crate::schema::accepts_at(&schema, "#/properties/idle", idle),
             "invalid idle"
         );
     }
@@ -301,7 +302,11 @@ fn turn(b: &Value) -> Result<()> {
         Some("ended") => ensure!(b["duration_ms"].is_u64(), "missing duration"),
         Some("failed") => ensure!(
             b["ending"]["kind"].is_string()
-                && (b["ending"]["kind"] != "limit" || b["ending"].get("limit").is_some()),
+                && (b["ending"]["kind"] != "limit" || b["ending"].get("limit").is_some())
+                && (b["ending"]["kind"] != "refused"
+                    || b["ending"]["why"]
+                        .as_str()
+                        .is_some_and(|why| !why.is_empty())),
             "missing ending"
         ),
         _ => bail!("unknown phase"),
@@ -604,9 +609,9 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 _ => bail!("invalid issue event"),
             }
         }
-        ("evt.bridge.turn", 2) => {
+        ("evt.bridge.turn", v @ (2 | 3)) => {
             ensure!(bridge, "invalid turn sender");
-            turn(b)?;
+            turn(b, v)?;
             // The deputy answers the owner. Its turn can name the task that
             // the thread is about, yet is no work on it. One that claims to
             // write goes on, so that the task's writers refuse it.
