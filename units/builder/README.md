@@ -271,13 +271,14 @@ After a restart with a bad set in the rules, the last good set is in force
 again: what it `set` goes over the host file's figures as they are now, if this
 host can have it (#3319).
 
-`builder resources [HOST]` shows `doc.builder.resources.<host>`: the figures
-in force, since when and from which revision of the rules, what those `set`, the
-pool's bytes, what was refused and why, the `rules_retry` in force, and the
-`owner` epoch of the start that wrote it. A start writes the row once it has taken
-over, and a former builder writes it no more. The builder logs
-each change with the old and the new value. A row that the hub does not take
-is written again later, and the figures change all the same.
+`builder resources [HOST]` prints a summary table of each host's limits in force,
+rules revision, and refusals or unknown keys; with `--json` it shows the full
+`doc.builder.resources.<host>` document, including all figures in force, `since`,
+`rules_revision`, what the rules `set`, `pool_bytes`, `refused`, `unknown`, the
+`retry` wait in force, and the `owner` epoch of the start that wrote it. A start
+writes the row once it has taken over, and a former builder writes it no more. The
+builder logs each change with the old and the new value. A row that the hub does not
+take is written again later, and the figures change all the same.
 
 A start reads the peaks from the hub's records of this host's builds. The builder
 processes of a lane share those of their steps in `ledger/.peaks`, so a handover

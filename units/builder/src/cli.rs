@@ -1,8 +1,9 @@
 //! Command front end. A run returns its accepted id. Results arrive on
 //! the hub, including the note that starts the next turn.
 use crate::{
-    build::{BuildStatus, Platform, Summary, check_build_id, new_build_id},
+    build::{BuildStatus, Platform, Summary, check_build_id, check_repo, new_build_id},
     lane::{Lane, Settings},
+    recipe::unit_ok,
     render::{self, SpeedRow},
     service::{
         Builder, CLAIMS, Worker, check_identity, claim_doc, follow_waits, records,
@@ -706,6 +707,9 @@ impl SpeedFilter {
                 if arg.is_empty() {
                     return Err(Usage(format!("UNIT needs a value; {SPEED}")));
                 }
+                if !unit_ok(arg) {
+                    return Err(Usage(format!("UNIT {arg}: expected a unit name")));
+                }
                 once(&mut filter.unit, "UNIT", arg.clone())?;
                 continue;
             }
@@ -726,8 +730,18 @@ impl SpeedFilter {
             .ok_or_else(|| Usage(format!("{flag} needs a value; {SPEED}")))?;
             let bad = |want: &str| Usage(format!("{flag} {value}: expected {want}"));
             match flag {
-                "--repo" => once(&mut filter.repo, flag, value.to_owned())?,
-                "--unit" => once(&mut filter.unit, flag, value.to_owned())?,
+                "--repo" => {
+                    if value.starts_with('-') || check_repo(value).is_err() {
+                        return Err(bad("a repository name"));
+                    }
+                    once(&mut filter.repo, flag, value.to_owned())?;
+                }
+                "--unit" => {
+                    if !unit_ok(value) {
+                        return Err(bad("a unit name"));
+                    }
+                    once(&mut filter.unit, flag, value.to_owned())?;
+                }
                 "--platform" => {
                     let platform = PlatformFilter::parse(value)
                         .ok_or_else(|| bad("linux, macos, windows or <os>-<arch>"))?;
@@ -1555,8 +1569,17 @@ mod tests {
             (&["--repo", "--unit", "kit"], "--repo needs a value"),
             (&["--repo", ""], "--repo needs a value"),
             (&["--repo="], "--repo needs a value"),
+            (&["--repo", "-n"], "--repo -n: expected"),
+            (&["--repo=--bogus"], "--repo --bogus: expected"),
+            (&["--repo", "bad/name"], "--repo bad/name: expected"),
+            (&["--repo=bad/name"], "--repo bad/name: expected"),
+            (&["--repo", ".dot"], "--repo .dot: expected"),
             (&["--unit", ""], "--unit needs a value"),
             (&["--unit="], "--unit needs a value"),
+            (&["--unit", "-n"], "--unit -n: expected"),
+            (&["--unit=--bogus"], "--unit --bogus: expected"),
+            (&["--unit", "bad/name"], "--unit bad/name: expected"),
+            (&["bad/name"], "UNIT bad/name: expected"),
             (&[""], "UNIT needs a value"),
             (&["--platform", "amiga"], "--platform amiga: expected"),
             (
