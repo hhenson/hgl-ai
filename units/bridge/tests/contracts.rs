@@ -25,6 +25,8 @@ mod outage;
 #[path = "contracts/replies.rs"]
 mod replies;
 mod scope;
+#[path = "contracts/standby.rs"]
+mod standby;
 #[path = "contracts/triage.rs"]
 mod triage;
 #[path = "contracts/workers.rs"]

@@ -282,6 +282,21 @@ impl Rig {
         assert_eq!(bound["state"], "done", "{bound}");
     }
 
+    /// The health of the program that came up as `id`: another can answer, and one that
+    /// ends can take a request with it.
+    async fn health(&self, id: &Value) -> Value {
+        loop {
+            let until = UtcClock.now() + chrono::Duration::seconds(3);
+            let ask = Draft::new("req.bridge.health", json!({}));
+            let Answer::Reply(m) = self.operator.request(ask, until).await.unwrap() else {
+                continue;
+            };
+            if m.body["value"]["id"] == *id {
+                return m.body["value"].clone();
+            }
+        }
+    }
+
     /// The events of `kind` that the hub holds now.
     async fn published(&self, kind: &str) -> Vec<Message> {
         let through = self.operator.events_tail().await.unwrap();
@@ -460,6 +475,11 @@ fn worker() -> Seat {
     }
 }
 
+fn is_standby(health: &Value) -> bool {
+    let checks = health["checks"].as_array().unwrap();
+    checks.iter().any(|c| c["name"] == "standby")
+}
+
 /// The next event that `wanted` takes.
 async fn next(events: &mut Deliveries, wanted: impl Fn(&Value) -> bool) -> Message {
     loop {
@@ -543,12 +563,6 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
             "task":{"repo":"demo","issue":12},"size_bytes":912,"build_bytes":null}]});
     assert_eq!(room.body, expected);
 
-    // One data directory has one bridge, and it does not wait for the place.
-    let second = rig.command().output().unwrap();
-    assert_eq!(second.status.code(), Some(1));
-    let why = String::from_utf8(second.stderr).unwrap();
-    assert!(why.contains("another bridge"), "{why}");
-
     rig.bind().await;
     rig.note("first", "note.assign").await;
     let ended = next(&mut turns, |b| b["phase"] == "ended").await;
@@ -587,6 +601,46 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     let doc = bridge.doc_get(DOC).await.unwrap().unwrap();
     assert_eq!(doc.value["cleared"], true);
     assert!(running.stop().success());
+}
+
+/// A roll of the built program (hgl-ai#4952). A standby that is killed costs the first
+/// one nothing, not even its running turn, and the next serves once the first has ended.
+#[tokio::test]
+async fn a_second_program_stands_by_until_the_first_one_ends() {
+    let rig = Rig::new().await;
+    let gate = rig.gate();
+    let at_gate = rig.at_gate();
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let first = Program::start(&rig);
+    let own = next(&mut ups, |_| true).await.body["id"].clone();
+    rig.bind().await;
+    rig.note("gated", "note.assign").await;
+    at_gate.await.unwrap();
+
+    let killed = Program::start(&rig);
+    let up = next(&mut ups, |_| true).await;
+    assert!(is_standby(&rig.health(&up.body["id"]).await));
+    assert!(!is_standby(&rig.health(&own).await));
+    drop(killed);
+    fs::write(&gate, "go\n").unwrap();
+    assert_eq!(turns_of(&mut turns, 1).await, ["gated"]);
+    assert_eq!(rig.runs("gated"), 1);
+
+    let second = Program::start(&rig);
+    let up = next(&mut ups, |_| true).await;
+    assert!(is_standby(&rig.health(&up.body["id"]).await));
+    rig.note("beside", "note.assign").await;
+    assert_eq!(turns_of(&mut turns, 1).await, ["beside"]);
+    rig.bind().await;
+    assert!(first.stop().success());
+    let served = next(&mut ups, |_| true).await;
+    assert_eq!(served.body["pid"], up.body["pid"]);
+    assert!(!is_standby(&rig.health(&served.body["id"]).await));
+    rig.note("after", "note.assign").await;
+    assert_eq!(turns_of(&mut turns, 1).await, ["after"]);
+    rig.bind().await;
+    assert!(second.stop().success());
 }
 
 /// The listing walks every tree of the host, and the seat loop does not wait for it.

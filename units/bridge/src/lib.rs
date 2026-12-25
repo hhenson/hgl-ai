@@ -30,6 +30,7 @@ mod role_service;
 mod routing;
 mod seat;
 mod service;
+mod standby;
 mod status;
 mod topics;
 mod tuning;
@@ -469,7 +470,8 @@ impl Bridge {
         Ok(service::start(hub, opts, boot).await?.0)
     }
 
-    /// Serve until `stop`, or until the seat loop or the request service ends,
+    /// Take `bridge.lock` of the data directory, as a standby while another bridge has
+    /// it. Then serve until `stop`, or until the seat loop or the request service ends,
     /// which is an error: nothing here starts them again. A stop cuts running
     /// turns short, as a crash does, and the next start recovers them.
     pub async fn serve(
@@ -478,6 +480,23 @@ impl Bridge {
         boot: Time,
         stop: impl Future<Output = ()>,
     ) -> Result<()> {
+        Self::serve_with(&mut None, hub, opts, boot, stop).await
+    }
+
+    /// The same, with the lock left in `lock`: what is cut short here ends only with the
+    /// caller's runtime, and the next bridge must not recover it before.
+    async fn serve_with(
+        lock: &mut Option<FileLock>,
+        hub: Arc<dyn Hub>,
+        opts: Options,
+        boot: Time,
+        stop: impl Future<Output = ()>,
+    ) -> Result<()> {
+        tokio::pin!(stop);
+        *lock = standby::lock(&hub, &opts, boot, &mut stop).await?;
+        if lock.is_none() {
+            return Ok(());
+        }
         service::serve(hub, opts, boot, stop).await
     }
 

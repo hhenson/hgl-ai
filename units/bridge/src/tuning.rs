@@ -47,7 +47,7 @@ pub struct Tuning {
     /// that a bridge starts with a host file that sets it.
     pub held_notes: serde::de::IgnoredAny,
     /// A note returned at a stop comes again after this, by when the stopping
-    /// process no longer pulls it. At most the hub's wait for an acknowledgement:
+    /// process no longer pulls it. So does a request that a standby gives back. At most the hub's wait for an acknowledgement:
     /// the next start keeps the notes' order for that long.
     pub return_after_s: u32,
     /// The load of this machine is read and written this often.

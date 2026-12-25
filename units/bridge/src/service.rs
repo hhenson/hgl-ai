@@ -156,6 +156,22 @@ pub(super) async fn serve(
     }
 }
 
+pub(super) fn check_identity(hub: &dyn Hub, host: &str) -> kit::hub::Result<()> {
+    if hub.identity() != format!("bridge.{host}") || !kit::hub::is_seat(host) || host.contains('_')
+    {
+        return Err(kit::HubError::Invalid("wrong host identity".into()));
+    }
+    Ok(())
+}
+
+/// The kit's service of a bridge that starts now.
+pub(super) fn of_kit(hub: Arc<dyn Hub>, boot: Time, host: &str) -> Service {
+    let now = hub.clock().now();
+    Service::new("bridge", env!("CARGO_PKG_VERSION"), hub)
+        .boot(boot, Some(host))
+        .started(now)
+}
+
 /// The service, and the link that tells when and why its seat loop ended.
 pub(super) async fn start(
     hub: Arc<dyn Hub>,
@@ -167,10 +183,7 @@ pub(super) async fn start(
     mpsc::Sender<oneshot::Sender<()>>,
 )> {
     let host = opts.host.clone();
-    if hub.identity() != format!("bridge.{host}") || !kit::hub::is_seat(&host) || host.contains('_')
-    {
-        return Err(kit::HubError::Invalid("wrong host identity".into()));
-    }
+    check_identity(&*hub, &host)?;
     let (contracts, senders) = match &opts.tree {
         Some(dir) => (
             Contracts::open(std::slice::from_ref(dir)),
@@ -241,10 +254,8 @@ pub(super) async fn start(
         }
     });
     // The service ends with the seat loop, in its error: joining it joins both.
-    let running = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.beside()))
+    let running = of_kit(Arc::new(link.beside()), boot, &host)
         .ways(&ways::WAYS)
-        .boot(boot, Some(&host))
-        .started(bus.hub.clock().now())
         .start(Inbox {
             requests,
             task,

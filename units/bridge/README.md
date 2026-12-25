@@ -25,11 +25,17 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
-One bridge serves from a data directory: it holds `bridge.lock` there, and a
-second one ends at once. The boot that it states is the machine's, so a restart
+One bridge serves from a data directory: it holds `bridge.lock` there. One that
+starts while another has the lock is a standby (`src/standby.rs`, hgl-ai#4952): it
+sends its `up`, tells the service manager that it is ready and answers `health`, whose
+`standby` check says so. It takes no seat, note or bind, writes no report and no drain
+record, and gives any other request back, which comes again after `return_after_s`.
+Once the other has ended, however it ended, the standby takes the lock and starts as
+any bridge does, with an `up` of its own again. A signal ends a standby at once with
+exit 0, and a start that then fails ends it with the error. The boot that it states is the machine's, so a restart
 of the program is not a new boot, and a stopped drain stays stopped.
 
-SIGTERM or SIGINT ends it with exit 0. Running turns are cut short, as by a
+SIGTERM or SIGINT ends a bridge with exit 0. Running turns are cut short, as by a
 crash, and the next start recovers them. It ends with an error, for its service
 manager to start it again, when the seat loop or the request service stops or
 the hub cannot be reached (exit 10).
