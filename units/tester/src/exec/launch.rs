@@ -984,7 +984,9 @@ fn stop_diagnostic(r: &StepRun, spec: &CapSpec) -> Option<String> {
         None => return None,
     };
     let mut details = Vec::new();
-    if r.limit == Some("memory") && let Some(peak) = r.peak {
+    if r.limit == Some("memory")
+        && let Some(peak) = r.peak
+    {
         details.push(format!("peak {}", crate::cap::format_size(peak)));
     }
     if let Some(exit) = r.exit {
