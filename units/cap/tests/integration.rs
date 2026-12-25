@@ -1517,7 +1517,9 @@ echo both
         assert_eq!(out.stdout, b"both\n");
     }
 
-    // Direct `git` invocation as the capped command also uses the scoped shim.
+    // Direct `git` invocation preserves the caller's chosen executable: both bare
+    // `git` and an explicit `./custom/git` (with system `git` first on `PATH`, and
+    // with no `git` on `PATH` at all) run the requested binary with the Git view.
     let direct_args = [
         "1G",
         "--profile",
@@ -1545,6 +1547,50 @@ echo both
         .unwrap();
     if checked_sandbox_run(&direct_args, &out) {
         assert_eq!(out.stdout, format!("{rev_b}\n").as_bytes());
+    }
+    let real_git = hgl_ai_cap::sandbox::executable(std::ffi::OsStr::new("git")).unwrap();
+    let custom_dir = root.join("custom");
+    fs::create_dir(&custom_dir).unwrap();
+    let custom_git = custom_dir.join("git");
+    let wrapper = format!(
+        "#!/bin/sh\nprintf 'custom:'\nexec '{}' \"$@\"\n",
+        real_git.display()
+    );
+    fs::write(&custom_git, wrapper).unwrap();
+    fs::set_permissions(&custom_git, fs::Permissions::from_mode(0o700)).unwrap();
+    let custom_args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        session.to_str().unwrap(),
+        "--readable",
+        src.to_str().unwrap(),
+        "--",
+        custom_git.to_str().unwrap(),
+        "-C",
+        src.to_str().unwrap(),
+        "log",
+        "-1",
+        "--format=%H",
+    ];
+    let empty_path = root.join("empty-path");
+    fs::create_dir(&empty_path).unwrap();
+    for path_override in [None, Some(empty_path.as_os_str())] {
+        let mut cmd = cap(&custom_args);
+        cmd.current_dir(&root)
+            .env("HOME", &session)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("HGL_AI_HOST_FILE")
+            .env_remove("XDG_CONFIG_HOME");
+        if let Some(p) = path_override {
+            cmd.env("PATH", p);
+        }
+        let out = cmd.output().unwrap();
+        if checked_sandbox_run(&custom_args, &out) {
+            assert_eq!(out.stdout, format!("custom:{rev_b}\n").as_bytes());
+        }
     }
     for path in [
         common.join("objects/forbidden"),

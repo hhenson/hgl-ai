@@ -411,7 +411,7 @@ pub struct Launch {
     #[cfg(target_os = "macos")]
     tree: crate::procs::macos::StepTree,
     #[cfg(target_os = "macos")]
-    git_shim: Option<PathBuf>,
+    direct_git: Option<(PathBuf, PathBuf)>,
     #[cfg(target_os = "macos")]
     _control: tempfile::TempDir,
 }
@@ -448,7 +448,7 @@ impl Launch {
         }
         #[cfg(target_os = "linux")]
         let launch = Self {
-            rules: linux::Rules::new(&opts)?,
+            rules: linux::Rules::new(&opts, program)?,
         };
         #[cfg(target_os = "macos")]
         let launch = Self::seat(&opts, program)?;
@@ -456,23 +456,18 @@ impl Launch {
     }
 
     pub fn command(&self, program: &Path) -> io::Result<Command> {
-        let is_git = program.file_name() == Some(OsStr::new("git"));
         #[cfg(target_os = "linux")]
         {
-            let target = if is_git {
-                self.rules.git_shim().unwrap_or(program)
-            } else {
-                program
-            };
+            let target = self.rules.direct_git_shim(program).unwrap_or(program);
             Ok(Command::new(target))
         }
         #[cfg(target_os = "macos")]
         {
-            let target = if is_git {
-                self.git_shim.as_deref().unwrap_or(program)
-            } else {
-                program
-            };
+            let target = self
+                .direct_git
+                .as_ref()
+                .filter(|(selected, _)| selected == program)
+                .map_or(program, |(_, shim)| shim.as_path());
             self.launch.command(target)
         }
     }
@@ -582,30 +577,41 @@ impl Launch {
             run.deny_resolved_tree(&resolved.boundary.locks)?;
         }
         let grants: Vec<_> = opts.git.iter().filter_map(|g| g.grant.as_ref()).collect();
-        let mut git_shim = None;
-        if !grants.is_empty()
-            && let Ok(real_git) = executable(OsStr::new("git"))
-        {
-            let exe = std::env::current_exe()?;
-            let view_dir = root.join("git");
-            std::fs::create_dir(&view_dir)?;
-            let view = git::materialize_all(&view_dir, &grants, &exe, &real_git)?;
-            run.grant_readable(&view.root)?;
-            run.grant(&exe, false)?;
-            run.grant(&view.real_git, false)?;
-            for grant in &grants {
-                for dir in &grant.dirs {
-                    run.grant_readable(&dir.path)?;
+        let mut direct_git_shim = None;
+        if !grants.is_empty() {
+            let (direct_git, path_git) = git::resolve_git_executables(program)?;
+            if direct_git.is_some() || path_git.is_some() {
+                let exe = std::env::current_exe()?;
+                let view_dir = root.join("git");
+                std::fs::create_dir(&view_dir)?;
+                let view = git::materialize_all(
+                    &view_dir,
+                    &grants,
+                    &exe,
+                    direct_git.as_deref(),
+                    path_git.as_deref(),
+                )?;
+                run.grant_readable(&view.root)?;
+                run.grant(&exe, false)?;
+                if let Some(path_git) = &path_git {
+                    run.grant(path_git, false)?;
                 }
-                for dir in &grant.absent_dirs {
-                    run.grant_readable(dir)?;
+                for grant in &grants {
+                    for dir in &grant.dirs {
+                        run.grant_readable(&dir.path)?;
+                    }
+                    for dir in &grant.absent_dirs {
+                        run.grant_readable(dir)?;
+                    }
+                    for file in &grant.files {
+                        run.grant_resolved_file(file)?;
+                    }
                 }
-                for file in &grant.files {
-                    run.grant_resolved_file(file)?;
+                if let Some(bin_dir) = &view.bin_dir {
+                    run.set_env("PATH", git::prepend_path(bin_dir)?);
                 }
+                direct_git_shim = direct_git.zip(view.direct_shim);
             }
-            run.set_env("PATH", git::prepend_path(&view.bin_dir)?);
-            git_shim = Some(view.shim);
         }
         if fetch {
             for root in &opts.readable {
@@ -617,7 +623,7 @@ impl Launch {
         Ok(Self {
             launch: run,
             tree,
-            git_shim,
+            direct_git: direct_git_shim,
             _control: control,
         })
     }
@@ -747,6 +753,31 @@ fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credential
     ] {
         assert!(key_for(&forbidden).is_empty(), "{forbidden:?}");
     }
+
+    // A direct explicit `/custom/git` uses a shim targeting that exact binary,
+    // not whichever `git` stands first on `PATH`.
+    let custom_dir = root.join("custom");
+    std::fs::create_dir(&custom_dir).unwrap();
+    let custom_git = custom_dir.join("git");
+    std::fs::write(&custom_git, "#!/bin/sh\n").unwrap();
+    let direct_opts = LaunchOptions::with_home(
+        Profile::Reviewer,
+        std::slice::from_ref(&mine),
+        &custom_git,
+        &[],
+        Some(root.clone()),
+    )
+    .unwrap()
+    .readable(std::slice::from_ref(&src))
+    .unwrap();
+    let direct_launch = Launch::seat(&direct_opts, &custom_git).unwrap();
+    let direct_view = direct_launch._control.path().canonicalize().unwrap();
+    let direct_shim = direct_view.join("git/direct-git");
+    let direct_cmd = direct_launch.command(&custom_git).unwrap();
+    assert_eq!(direct_cmd.get_args().last(), Some(direct_shim.as_os_str()));
+    let shim_text = std::fs::read_to_string(&direct_shim).unwrap();
+    let custom_str = custom_git.to_str().unwrap();
+    assert!(shim_text.contains(custom_str), "{shim_text}");
 }
 
 #[cfg(test)]

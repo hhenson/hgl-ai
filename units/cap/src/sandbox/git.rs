@@ -126,26 +126,26 @@ impl GitGrant {
 }
 
 /// A materialized read-only Git view holding per-checkout projected views, the
-/// NUL-delimited checkout map, and the `bin/git` shim.
+/// NUL-delimited checkout map, and the scoped `git` shims.
 pub(super) struct MaterializedView {
     pub root: PathBuf,
-    pub bin_dir: PathBuf,
-    pub shim: PathBuf,
-    pub real_git: PathBuf,
+    pub bin_dir: Option<PathBuf>,
+    pub direct_shim: Option<PathBuf>,
 }
 
 /// Populate an empty private `dir` (mode 0700) with projected views for all
-/// `grants`, a `map` file, and a read-only `bin/git` shim invoking `cap-git`.
+/// `grants`, a `map` file, a `direct-git` shim for `direct_git` (when the
+/// capped command itself is `git`), and a `bin/git` shim for `path_git` (when
+/// `git` is available on `PATH`).
 pub(super) fn materialize_all(
     dir: &Path,
     grants: &[&GitGrant],
     exe: &Path,
-    real_git: &Path,
+    direct_git: Option<&Path>,
+    path_git: Option<&Path>,
 ) -> io::Result<MaterializedView> {
     let repos_dir = dir.join("repos");
-    let bin_dir = dir.join("bin");
     fs::create_dir(&repos_dir)?;
-    fs::create_dir(&bin_dir)?;
     let mut entries = Vec::with_capacity(grants.len());
     for (index, grant) in grants.iter().enumerate() {
         let slot = repos_dir.join(index.to_string());
@@ -169,14 +169,43 @@ pub(super) fn materialize_all(
     }
     let map_path = dir.join("map");
     write_map(&map_path, &entries)?;
-    let shim = bin_dir.join("git");
-    write_shim(&shim, exe, &map_path, real_git)?;
+    let direct_shim = if let Some(direct) = direct_git {
+        let shim = dir.join("direct-git");
+        write_shim(&shim, exe, &map_path, direct)?;
+        Some(shim)
+    } else {
+        None
+    };
+    let bin_dir = if let Some(path_git) = path_git {
+        let bin = dir.join("bin");
+        fs::create_dir(&bin)?;
+        write_shim(&bin.join("git"), exe, &map_path, path_git)?;
+        Some(bin)
+    } else {
+        None
+    };
     Ok(MaterializedView {
         root: dir.to_path_buf(),
         bin_dir,
-        shim,
-        real_git: real_git.to_path_buf(),
+        direct_shim,
     })
+}
+
+/// Resolve the `git` executable(s) to wrap for reviewer Git views:
+/// `(direct_git, path_git)`. Uses `program` directly when its basename is `git`
+/// and handles `PATH` lookup failures explicitly (`NotFound` yields `None`;
+/// other errors fail unless a direct `git` executable was explicitly selected).
+pub(super) fn resolve_git_executables(
+    program: &Path,
+) -> io::Result<(Option<PathBuf>, Option<PathBuf>)> {
+    let is_git = program.file_name() == Some(OsStr::new("git"));
+    let direct_git = is_git.then(|| program.to_owned());
+    let path_git = match super::executable(OsStr::new("git")) {
+        Ok(path) => Some(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || direct_git.is_some() => None,
+        Err(e) => return Err(e),
+    };
+    Ok((direct_git, path_git))
 }
 
 /// Prepend `bin_dir` to the current `PATH`.
@@ -1147,6 +1176,26 @@ mod tests {
         assert_eq!(pick(&f.src, &["log", "-1"], true), None);
         // `-C` after the subcommand does not alter discovery.
         assert_eq!(pick(&f.session, &["log", "-C", src_s], false), None);
+
+        // Materializing a direct custom `git` without a `PATH` `git` creates
+        // only `direct-git` targeting that exact binary and omits `bin/git`.
+        let grant = resolve(&f.open_src()).unwrap().grant.unwrap();
+        let view_dir = f.root.join("direct-only-view");
+        fs::create_dir(&view_dir).unwrap();
+        let custom_git = f.root.join("tools/git");
+        let view = materialize_all(
+            &view_dir,
+            &[&grant],
+            Path::new("/bin/true"),
+            Some(&custom_git),
+            None,
+        )
+        .unwrap();
+        assert!(view.bin_dir.is_none());
+        let direct_shim = view.direct_shim.unwrap();
+        let shim_text = fs::read_to_string(&direct_shim).unwrap();
+        let custom_str = custom_git.to_str().unwrap();
+        assert!(shim_text.contains(custom_str), "{shim_text}");
     }
 
     #[test]
