@@ -2100,7 +2100,11 @@ mod tests {
         assert!(seat_names(&waiting_topic, "one").is_empty());
         assert!(note_ids(&waiting_topic).is_empty());
         assert!(waiting_topic.text.contains("one: its bridge runs"));
-        assert!(waiting_topic.text.contains("a-10"), "{}", waiting_topic.text);
+        assert!(
+            waiting_topic.text.contains("a-10"),
+            "{}",
+            waiting_topic.text
+        );
 
         let idle_topic = rig
             .look_args(&["--seat=topic.desk.demo.24", "--waiting"])
@@ -2115,6 +2119,10 @@ mod tests {
         let fleet_waiting = rig.look_args(&["--waiting"]).await;
         assert_eq!(host_names(&fleet_waiting), ["one"]);
         assert_eq!(seat_names(&fleet_waiting, "one"), ["desk"]);
-        assert!(fleet_waiting.text.contains("a-10"), "{}", fleet_waiting.text);
+        assert!(
+            fleet_waiting.text.contains("a-10"),
+            "{}",
+            fleet_waiting.text
+        );
     }
 }
