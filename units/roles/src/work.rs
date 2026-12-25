@@ -2317,46 +2317,71 @@ impl Trees {
     /// The marker lines in the conflicted files, as the merge of `base` left them in `tree`:
     /// Git's own form of the file, whatever encoding the checkout has it in.
     fn written_markers(&self, src: &Path, tree: &str, base: &str) -> Result<BTreeSet<String>> {
-        let out = self.git.run_bytes_env(
-            src,
-            args(&["diff", "--name-only", "--diff-filter=U", "-z"]),
-            &[],
-        )?;
-        let paths: Vec<_> = crate::nul_paths(&out).collect();
-        if paths.is_empty() {
+        // The regular files of a list of Git's, each with its object, the word `at` of the line.
+        let files = |out: &[u8], at: usize| -> Vec<(Vec<u8>, String)> {
+            crate::nul_paths(out)
+                .filter_map(|entry| {
+                    let tab = entry.iter().position(|b| *b == b'\t')?;
+                    let words = std::str::from_utf8(&entry[..tab]).ok()?;
+                    let object = words.split(' ').nth(at)?;
+                    words
+                        .starts_with("100")
+                        .then(|| (entry[tab + 1..].to_vec(), object.to_owned()))
+                })
+                .collect()
+        };
+        let list = args(&["ls-files", "--unmerged", "-z"]);
+        let mut stages: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
+        for (path, object) in files(&self.git.run_bytes_env(src, list, &[])?, 1) {
+            stages.entry(path).or_default().push(object);
+        }
+        if stages.is_empty() {
             return Ok(BTreeSet::new());
         }
         // Git's name for what the two sides come from.
-        let from = self
-            .git
-            .run(src, args(&["merge-base", "--all", "HEAD", base]))?;
+        let from = args(&["merge-base", "--all", "HEAD", base]);
+        let from = self.git.run(src, from)?;
         let from: Vec<_> = from.lines().collect();
         let ancestor = match from[..] {
             [one] => self.git.run(src, args(&["rev-parse", "--short", one]))?,
             _ => "merged common ancestors".into(),
         };
-        // A renamed file has its names in the sides, and one in a moved directory in `tree`.
-        let is_path = |path: &str| {
-            let mut trees = [tree, "HEAD", base].into_iter().chain(from.iter().copied());
-            trees.any(|at| {
-                let name = format!("{at}:{path}");
-                let found = args(&["rev-parse", "--verify", "--quiet", &name]);
-                let found = self.git.output(src, found);
-                found.map_or(true, |out| out.code == Some(0))
-            })
+        // Two renames of one file leave stages that Git merged already, with its markers. Such
+        // a file is compared with every version of a conflicted file that a commit has.
+        let mut committed = BTreeSet::new();
+        let mut versions = BTreeSet::new();
+        for commit in ["HEAD", base].into_iter().chain(from.iter().copied()) {
+            let list = args(&["ls-tree", "-r", "-z", "--full-tree", commit]);
+            for (path, object) in files(&self.git.run_bytes_env(src, list, &[])?, 2) {
+                if stages.contains_key(&path) {
+                    versions.insert(object.clone());
+                }
+                committed.insert(object);
+            }
+        }
+        let staged = stages.values().flatten();
+        versions.extend(staged.filter(|o| committed.contains(*o)).cloned());
+        let versions = Vec::from_iter(versions);
+        let read = |object: std::ffi::OsString| -> Result<String> {
+            let show: [std::ffi::OsString; 3] = ["cat-file".into(), "blob".into(), object];
+            let text = self.git.run_bytes_env(src, show, &[])?;
+            Ok(String::from_utf8_lossy(&text).into_owned())
         };
         let mut lines = BTreeSet::new();
-        for path in paths {
+        for (path, own) in &stages {
             let file = src.join(os_path(path));
             if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
                 continue;
             }
             let mut blob = std::ffi::OsString::from(format!("{tree}:"));
             blob.push(os_path(path));
-            let show: [std::ffi::OsString; 3] = ["cat-file".into(), "blob".into(), blob];
-            let text = self.git.run_bytes_env(src, show, &[])?;
-            let text = String::from_utf8_lossy(&text);
-            lines.extend(conflict_markers(&text, base, ancestor.trim(), is_path));
+            let whole = own.iter().all(|object| committed.contains(object));
+            let from = if whole { own } else { &versions };
+            let from: Vec<_> = from
+                .iter()
+                .map(|object| read(object.into()))
+                .collect::<Result<_>>()?;
+            lines.extend(conflict_markers(&read(blob)?, &from, base, ancestor.trim()));
         }
         Ok(lines)
     }
@@ -3479,57 +3504,35 @@ fn is_marker(text: &str, size: usize) -> bool {
     })
 }
 
-/// The lines `<<< HEAD`, `||| ancestor` and `>>> base` of the conflicts in `text` that a merge
-/// of `base` wrote. A conflict goes from its `<<< HEAD` over `===` to `>>> base`, all in one
-/// size, and what looks like a marker outside of one is the file's own text. Git adds the path
-/// where the sides have the file under different names, and `is_path` knows those names.
+/// The lines `<<< HEAD`, `||| ancestor` and `>>> base` that a merge of `base` wrote in `text`:
+/// those that it has more often than all of `versions`, the files it was merged from. Any other
+/// line that looks like one is the files' own, wherever it stands. Git adds the path where the
+/// sides have the file under different names.
 fn conflict_markers(
     text: &str,
+    versions: &[String],
     base: &str,
     ancestor: &str,
-    is_path: impl Fn(&str) -> bool,
 ) -> BTreeSet<String> {
-    let run = |line: &str, c: char| line.chars().take_while(|x| *x == c).count();
-    // By size: whether `===` was seen since the first `<<< HEAD`, and the lines that no
-    // `>>> base` has confirmed yet. An end can be quoted too, so none closes for good.
-    let mut open: BTreeMap<usize, (bool, Vec<&str>)> = BTreeMap::new();
-    let mut found = BTreeSet::new();
-    for line in text.lines() {
-        let Some(c) = line.chars().next().filter(|c| "<|=>".contains(*c)) else {
-            continue;
-        };
-        let size = run(line, c);
-        if c == '=' {
-            if size == line.len()
-                && let Some((half, _)) = open.get_mut(&size)
-            {
-                *half = true;
-            }
-            continue;
-        }
-        let name = match c {
-            '<' => "HEAD",
-            '|' => ancestor,
-            _ => base,
-        };
-        let label = line[size..].strip_prefix(' ');
-        let after = label.and_then(|label| label.strip_prefix(name));
-        let wrote = |rest: &str| rest.is_empty() || rest.strip_prefix(':').is_some_and(&is_path);
-        if !after.is_some_and(wrote) {
-            continue;
-        }
-        if c == '<' {
-            open.entry(size).or_default();
-        }
-        let Some((half, lines)) = open.get_mut(&size) else {
-            continue;
-        };
-        lines.push(line);
-        if c == '>' && *half {
-            found.extend(lines.drain(..).map(str::to_owned));
-        }
-    }
-    found
+    let named = |line: &&str| {
+        [('<', "HEAD"), ('|', ancestor), ('>', base)]
+            .iter()
+            .any(|(c, name)| {
+                let rest = line
+                    .strip_prefix(*c)
+                    .map(|rest| rest.trim_start_matches(*c));
+                let label = rest.and_then(|rest| rest.strip_prefix(' '));
+                let after = label.and_then(|label| label.strip_prefix(name));
+                after.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+            })
+    };
+    let count = |text: &str, line: &str| text.lines().filter(|l| *l == line).count();
+    let lines: BTreeSet<_> = text.lines().filter(named).collect();
+    lines
+        .into_iter()
+        .filter(|line| count(text, line) > versions.iter().map(|v| count(v, line)).sum::<usize>())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The pathspecs of everything but `paths`, for the end of a command; nothing where there

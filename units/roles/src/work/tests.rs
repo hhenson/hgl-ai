@@ -986,54 +986,82 @@ fn conflict_markers_that_a_plain_text_diff_does_not_show_are_refused() {
 }
 
 #[test]
-fn the_markers_of_a_conflict_are_those_of_its_whole_set() {
+fn the_markers_of_a_conflict_are_the_lines_that_no_version_has() {
     let base = "a".repeat(40);
-    let conflict = |n: usize, path: &str| {
+    let markers = |n: usize, path: &str| {
         let of = |c: &str| c.repeat(n);
-        format!(
-            "{} HEAD{path}\nours\n{}\ntheirs\n{} {base}{path}\n",
-            of("<"),
-            of("="),
-            of(">")
-        )
-    };
-    let ends = |n: usize, path: &str| {
-        let (ours, theirs) = ("<".repeat(n), ">".repeat(n));
         [
-            format!("{ours} HEAD{path}"),
-            format!("{theirs} {base}{path}"),
+            format!("{} HEAD{path}", of("<")),
+            format!("{} 0a1b2c3{path}", of("|")),
+            format!("{} {base}{path}", of(">")),
         ]
     };
-    let quote = format!("> {base}\n< HEAD\n> {base}\n");
-    let whole = format!("{quote}{}", conflict(7, ""));
-    // Only the ancestor's own name in the conflict is Git's. A table has cells like it.
-    let cells = "| cafe: menu\n| 0a1b2c3: menu\n";
-    let three = format!("| 0a1b2c3\nbase\n{cells}=\n");
-    let three = conflict(1, "").replace("=\n", &three);
-    let three = format!("{cells}| 0a1b2c3:a.txt\n{three}{cells}| 0a1b2c3:a.txt\n");
-    let two = format!("{}{}", conflict(8, ":a.txt"), conflict(10, ""));
-    let mut with_base = ends(1, "").to_vec();
-    with_base.push("| 0a1b2c3".into());
-    // Ours quotes a whole conflict before the real one goes on.
-    let nested = format!("{}||||||| 0a1b2c3:a.txt\n=======\n", conflict(7, ""));
-    let nested = conflict(7, ":a.txt").replacen("=======\n", &nested, 1);
-    let mut around = [ends(7, ""), ends(7, ":a.txt")].concat();
-    around.push("||||||| 0a1b2c3:a.txt".into());
-    for (text, lines) in [
-        (String::new(), vec![]),
-        (quote, vec![]),
-        (whole, ends(7, "").to_vec()),
-        (conflict(1, ""), ends(1, "").to_vec()),
-        (conflict(7, "").replace('\n', "\r\n"), ends(7, "").to_vec()),
-        (three, with_base),
-        (nested, around),
-        (conflict(7, ": a.txt"), vec![]),
-        (two, [ends(8, ":a.txt"), ends(10, "")].concat()),
+    let conflict = |n: usize, path: &str| {
+        let ([ours, from, theirs], mid) = (markers(n, path), "=".repeat(n));
+        format!("{ours}\nours\n{from}\nbase\n{mid}\ntheirs\n{theirs}\n")
+    };
+    // Text of each version, before, between and after the conflicts.
+    let cells = format!("| cafe: menu\n| 0a1b2c3: menu\n| 0a1b2c3:a.txt\n> {base}:a.txt\n");
+    let one = conflict(1, "");
+    let between = format!("{cells}{one}{cells}{one}{cells}");
+    let common = cells.repeat(3);
+    // Ours quotes a whole conflict in the real one.
+    let quote = conflict(7, "");
+    let nested = conflict(7, "").replacen("ours\n", &quote, 1);
+    let both = format!("{}{}", conflict(8, ":a.txt"), conflict(10, ""));
+    for (text, versions, lines) in [
+        (String::new(), ["", "", ""], vec![]),
+        (cells.clone(), [&*cells, &cells, &cells], vec![]),
+        (
+            between,
+            [&*common, &common, &common],
+            markers(1, "").to_vec(),
+        ),
+        (
+            nested,
+            ["base\n", &quote, "theirs\n"],
+            markers(7, "").to_vec(),
+        ),
+        (
+            quote.replace('\n', "\r\n"),
+            [""; 3],
+            markers(7, "").to_vec(),
+        ),
+        (
+            both,
+            [""; 3],
+            [markers(8, ":a.txt"), markers(10, "")].concat(),
+        ),
     ] {
-        let lines = BTreeSet::from_iter(lines);
-        let found = conflict_markers(&text, &base, "0a1b2c3", |path| path == "a.txt");
-        assert_eq!(found, lines, "{text}");
+        let versions = versions.map(str::to_owned);
+        let found = conflict_markers(&text, &versions, &base, "0a1b2c3");
+        assert_eq!(found, BTreeSet::from_iter(lines), "{text}");
     }
+}
+
+/// Git merges a file that both sides renamed before it stages it, with its markers.
+#[cfg(feature = "integration")]
+#[test]
+fn the_markers_in_a_file_that_both_sides_renamed_are_known() {
+    let e = env();
+    let text = |last: &str| format!("{}{last}\n", "x\n".repeat(20));
+    commit(&e.git, &e.seed, "old.txt", &text("base"), "a file");
+    let from = e.land(&[]);
+    e.shown(&from);
+    e.turn_end().unwrap();
+    assert_eq!(e.rev(&e.src(), "HEAD^2"), from);
+    std::fs::remove_file(e.src().join("old.txt")).unwrap();
+    e.write("ours.txt", &text("ours"));
+    e.turn_end().unwrap();
+    commit(&e.git, &e.seed, "theirs.txt", &text("theirs"), "a new name");
+    let base = e.land(&["rm", "--quiet", "old.txt"]);
+    e.shown(&base);
+    let markers = Vec::from_iter(e.record().merging.unwrap().markers);
+    assert_eq!(markers.len(), 3, "{markers:?}");
+    assert!(markers[0].ends_with("< HEAD:ours.txt"), "{markers:?}");
+    let theirs = format!("> {base}:theirs.txt");
+    assert!(markers[1].ends_with(&theirs), "{markers:?}");
+    assert!(markers[2].ends_with(":old.txt"), "{markers:?}");
 }
 
 /// hgl-ai#4879: another Git does not take the work lock. It cannot move the branch in the
