@@ -960,12 +960,17 @@ impl SeatRt {
         if let Some(found) = &found {
             replies::claim(&mut next["turn"], &msg.env.id, old, found);
         }
+        if bus.stopping() {
+            self.pending.insert(i, d);
+            return Ok(());
+        }
         doc.save(bus, next.clone()).await?;
         note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
         ways::settle(&mut note, "done");
-        // A rule or the reply's work changed during admission. Process it in
-        // watch order.
+        // A rule, the login's allowance or the reply's work changed during admission.
+        // Process it in watch order.
         let changed = !current(bus, state.revision).await?
+            || accounts::unheard(bus, &cfg.binding["account"]).await?
             || match &found {
                 Some(found) => {
                     !replies::stands(bus, (&doc.name, &doc.value), None, msg, found).await?
@@ -1015,6 +1020,7 @@ impl SeatRt {
             delivery: Some(d),
             topic: None,
             claims: None,
+            login: cfg.binding["account"].clone(),
             decision,
             warning,
             ending: false,
@@ -1024,6 +1030,9 @@ impl SeatRt {
         }
         let name = self.cfg.name.clone();
         let program = opts.roles.clone();
+        if let Some(link) = &bus.link {
+            link.runs(true);
+        }
         turns.spawn(async move { (name, role_service::turn(program, job, relay, rx).await) });
         Ok(())
     }
