@@ -170,46 +170,92 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
     }
 }
 
-/// The plan of the first unit `watcher`, by the rules that a build holds it to.
+/// The plan of each first unit as it is here: each step runs on each of its platforms, and
+/// the unit's files that a step names are in the plan.
 #[test]
-fn the_plan_of_the_watcher_holds_what_its_steps_name() {
+fn the_plan_of_each_first_unit_leaves_out_no_step_and_holds_what_its_steps_name() {
     macro_rules! plan {
-        ($file:literal) => {
-            include_str!(concat!("../../../plans/hgl-ai/watcher/", $file))
+        ($unit:literal, $programs:expr) => {
+            (
+                $unit,
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/recipe.toml")),
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/tests.toml")),
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/unit.toml")),
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/pack.sh")),
+                $programs,
+            )
         };
     }
-    let manifest: Value = toml::from_str(plan!("unit.toml")).unwrap();
-    assert_eq!(manifest["name"], "watcher");
-    assert_eq!(
-        manifest["platforms"],
-        json!(["linux-x86_64", "linux-arm64"])
-    );
-    assert!(plan!("pack.sh").starts_with("#!/bin/sh\n"));
-    let held = files(&["pack.sh", "recipe.toml", "tests.toml", "unit.toml"]);
-    let mut own = held.clone();
-    own.extend(files(&["Cargo.toml", "Cargo.lock", "build.rs"]));
-    own.extend(files(&["src/lib.rs", "src/main.rs"]));
-    own.extend(files(&["tests/unit.rs", "tests/contracts.rs"]));
-    own.extend(files(&["tests/integration.rs"]));
-    for (text, names) in [
-        (plan!("recipe.toml"), &["fmt", "clippy", "compile"][..]),
-        (
-            plan!("tests.toml"),
-            &["library", "unit", "contracts", "integration"][..],
+    let plan = files(&["pack.sh", "recipe.toml", "tests.toml", "unit.toml"]);
+    let own = files(&[
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "build.rs",
+        "pack.sh",
+        "recipe.toml",
+        "src/lib.rs",
+        "src/main.rs",
+        "tests.toml",
+        "tests/contracts.rs",
+        "tests/integration.rs",
+        "tests/unit.rs",
+        "unit.toml",
+    ]);
+    for (unit, recipe, tests, manifest, pack, expected) in [
+        plan!(
+            "scheduler",
+            &[
+                "tests/hgl_ai_scheduler",
+                "tests/contracts",
+                "tests/integration",
+            ][..]
+        ),
+        plan!(
+            "slack",
+            &["tests/hgl_ai_slack", "tests/contracts", "tests/integration"][..]
+        ),
+        plan!(
+            "watcher",
+            &[
+                "tests/hgl_ai_watcher",
+                "tests/unit",
+                "tests/contracts",
+                "tests/integration",
+            ][..]
         ),
     ] {
-        let recipe = Recipe::parse(text).unwrap();
-        assert_eq!(
-            (recipe.repo.as_str(), recipe.unit.as_deref()),
-            ("hgl-ai", Some("watcher"))
-        );
-        assert!(recipe.left_out.is_empty() && recipe.release.is_none());
-        let steps: Vec<_> = recipe.steps.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(steps, names);
-        for step in &recipe.steps {
-            assert!(step.on.is_none() && step.paths.is_none());
-            assert!(step.platforms.is_none() && step.arch.is_none());
+        assert!(pack.starts_with("#!/bin/sh\n"), "{unit}");
+        let manifest: toml::Value = toml::from_str(manifest).unwrap();
+        assert_eq!(manifest["name"].as_str(), Some(unit));
+        assert!(!manifest["platforms"].as_array().unwrap().is_empty());
+        let [recipe, tests] = [recipe, tests].map(|text| Recipe::parse(text).unwrap());
+        for file in [&recipe, &tests] {
+            assert_eq!(
+                (file.repo.as_str(), file.unit.as_deref()),
+                ("hgl-ai", Some(unit))
+            );
+            assert!(file.left_out.is_empty() && file.release.is_none());
+            for step in &file.steps {
+                assert!(
+                    step.on.is_none() && step.paths.is_none(),
+                    "{unit}: {}",
+                    step.name
+                );
+                assert!(
+                    step.platforms.is_none() && step.arch.is_none(),
+                    "{unit}: {}",
+                    step.name
+                );
+            }
+            assert_eq!(unreviewed(&file.steps, &own, &plan), None, "{unit}");
         }
-        assert_eq!(unreviewed(&recipe.steps, &own, &held), None);
+        let named = unreviewed(&recipe.steps, &own, &files(&[]));
+        assert_eq!(named, Some(("compile".into(), "pack.sh")), "{unit}");
+        let programs = tests.steps.iter().map(|step| match &step.run {
+            Run::One(run) => run.as_str(),
+            Run::PerPlatform(_) => panic!("{unit}: {} differs by platform", step.name),
+        });
+        assert_eq!(programs.collect::<Vec<_>>(), expected, "{unit}");
     }
 }

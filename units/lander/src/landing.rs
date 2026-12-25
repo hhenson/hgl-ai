@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     attempt::{Answer, Attempt, Land, question},
-    git::{CommitIdentity, GitEndpoint, GitWorkspace, Pushed, full_head},
+    git::{CommitIdentity, GitEndpoint, GitWorkspace, MOST_LIST, Pushed, full_head},
     standing::gone,
 };
 
@@ -159,7 +159,10 @@ impl Remotes {
         ensure!(full_head(main) && full_head(head), "not a full commit");
         let range = format!("{main}..{head}");
         let args = ["rev-list", "--topo-order", &range];
-        let own = self.ws.run_checked(&args, None, None).await?;
+        let own = self
+            .ws
+            .run_checked_limited(&args, "the change's commit list", MOST_LIST)
+            .await?;
         let newest = own.lines().find(|commit| known.contains(commit));
         Ok(newest.map(str::to_owned))
     }

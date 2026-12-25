@@ -592,11 +592,12 @@ plan is a change of this unit, and is in force once it has landed.
   of the kit, and its test program `contracts`. A `recipe.toml` in either
   directory counts for nothing.
 - A first unit, one that main does not have, needs a plan of its name. It also
-  holds `unit.toml`, each file that a step names, and the unit's `scripts/`,
-  `rehearsal/` and `rehearsal.toml` if there are any. The candidate must have each
-  of these files with the same mode and content, and no other of the packed ones.
-  This platform must be in its `platforms`. Once the unit is on main its own recipe applies, and the plan can
-  go. A unit on main whose recipe is missing or broken is no first unit.
+  holds `unit.toml`, each file of the unit that a step names, such as `pack.sh`, and
+  the unit's `scripts/`, `rehearsal/` and `rehearsal.toml` if there are any. The
+  candidate must have each of these files with the same mode and content, and no
+  other of the packed ones. This platform must be in its `platforms`. Once the unit
+  is on main its own recipe applies, and the plan can go. A unit on main whose recipe
+  is missing or broken is no first unit.
 
 A plan leaves out nothing: `left_out`, `[release]`, `on` and `paths` are refused,
 as are links, a file without a step for this platform, and a name of another unit
@@ -608,12 +609,12 @@ The work key has the recipe, as ever, and the tree id of the plan's directory: a
 change to `tests.toml` or a script alone is other work. The key of a Ready pass
 has the main that it was built against.
 
-Registered for a first unit:
-
-- `watcher` (#2399). Its `pack.sh` is in the plan, as the step `compile` names it. The
-  unit has the test programs `unit`, `contracts` and `integration` beside its library's.
-  Its `unit.toml` lists the documents that a stall comes from, with
-  `doc.scheduler.heartbeat` for `scheduler_stale`.
+Three plans for a first unit are registered: `scheduler` (hgl-ai#5242), `slack`
+(hgl-ai#5317) and `watcher` (hgl-ai#5243, for #2399). Each unit's author copies its
+four files unchanged. The test programs that `tests.toml` names are each library's
+(`hgl_ai_scheduler`, `hgl_ai_slack`, `hgl_ai_watcher`), `contracts` and `integration`,
+with `unit` beside them for `watcher`. `watcher`'s `unit.toml` lists the documents
+that a stall comes from, with `doc.scheduler.heartbeat` for `scheduler_stale`.
 
 The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
 prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main
@@ -827,6 +828,11 @@ cleanup. The task's logs and artifacts remain available across restarts.
 Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
+
+Tree refuses a removed place to a build of the life that ended. After the issue
+is opened again, the asker names the new life in `life` of `req.builder.run`,
+and the builder gives it to each `tree make` and `tree copy` for the task.
+Without it the builder names none (#5192).
 
 The operator retires and resumes a builder by an override
 ([Past a stall](#past-a-stall)). With no builder up to do that, and until #2411

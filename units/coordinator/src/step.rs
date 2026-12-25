@@ -2,7 +2,7 @@
 //! of an operator's step (override.coordinator.v2), as v2's and the other units'
 //! override commands send theirs. The service decides it (dispatch/step.rs).
 //! `override skip|unskip MESSAGE` is every service's, and the kit decides it.
-use crate::{redact::single_line, why::named};
+use crate::{Tuning, redact::single_line, why::named};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, State,
@@ -12,21 +12,22 @@ use serde_json::json;
 
 pub const USAGE: &str = "usage: hgl-ai coordinator override step REPO#N assign --reason TEXT \
     [--account ACCOUNT [--model MODEL] [--over]] [--thread ID] [--id ID] \
-    [--wait SECONDS (default 300)] \
+    [--wait SECONDS] \
     | hgl-ai coordinator override step REPO#N land --reason TEXT [--thread ID] [--id ID] \
-    [--wait SECONDS (default 300)] \
+    [--wait SECONDS] \
     | hgl-ai coordinator override step REPO#N closed --reason TEXT [--thread ID] [--id ID] \
-    [--wait SECONDS (default 300)] \
+    [--wait SECONDS] \
     | hgl-ai coordinator override step REPO#N review --pr N --head HEAD --reason TEXT \
-    [--thread ID] [--id ID] [--wait SECONDS (default 300)] \
+    [--thread ID] [--id ID] [--wait SECONDS] \
     | hgl-ai coordinator override skip|unskip MESSAGE --reason TEXT [--thread ID] [--id ID] \
-    [--wait SECONDS (default 300)]";
-const WAIT: u32 = 300;
+    [--wait SECONDS]; without --wait it is override_request_seconds of [coordinator.tuning], \
+    300 by default";
 
-/// A step to ask for, and the seconds to wait for its answer.
+/// A step to ask for, and the seconds to wait for its answer, if `--wait` gave
+/// them.
 pub struct Asked {
     request: Draft,
-    wait: u32,
+    wait: Option<u32>,
     /// The document of the task whose change is to land.
     change: Option<String>,
 }
@@ -149,7 +150,7 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
             Some(id) => request.id(id),
             None => request,
         },
-        wait: wait.unwrap_or(WAIT),
+        wait,
         change,
     }))
 }
@@ -198,14 +199,14 @@ fn on_message(way: &str, message: &str, options: &[&str]) -> Result<Asked, Strin
             Some(id) => request.id(id),
             None => request,
         },
-        wait: wait.unwrap_or(WAIT),
+        wait,
         change: None,
     })
 }
 
 /// Send the step and wait for its answer. The hub takes it from the
 /// operator's identity alone.
-pub async fn send(hub: &dyn Hub, mut asked: Asked) -> Result<Done> {
+pub async fn send(hub: &dyn Hub, mut asked: Asked, tuning: &Tuning) -> Result<Done> {
     if let Some(task) = &asked.change {
         // The step is for the head that the operator reads now. The service
         // refuses it if the change has moved since.
@@ -223,7 +224,10 @@ pub async fn send(hub: &dyn Hub, mut asked: Asked) -> Result<Done> {
             "the task's pull request in state is not valid"
         );
     }
-    let until = hub.clock().now() + chrono::Duration::seconds(asked.wait.into());
+    let wait = asked
+        .wait
+        .map_or(tuning.override_request_seconds as i64, i64::from);
+    let until = hub.clock().now() + chrono::Duration::seconds(wait);
     let mut reply = match hub.request(asked.request, until).await? {
         Answer::Reply(m) => m.body,
         // It may still be taken. Only the same ID asks about the same step.
