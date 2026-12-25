@@ -613,13 +613,40 @@ fn refused(by: &Senders, ask: &Value, msg: &Message) -> bool {
     by.host("coordinator", &msg.env.sender).is_some() && no_helper(ask, msg)
 }
 
-/// A word on `ask` itself, in which no helper speaks.
+/// A word on `ask` itself, in which no helper speaks. It need not state the work.
 fn no_helper(ask: &Value, msg: &Message) -> bool {
     let env = &msg.env;
     env.role.is_none()
         && env.from_seat().is_none()
         && msg.body["of"] == ask["kind"]
         && msg.body["ask"] == ask["id"]
+        && of_its_work(ask, &msg.body)
+}
+
+/// The kind of work that a helper ask is of. A test writer's is always a build.
+/// None: an older row does not say.
+fn work_kind(ask: &Value) -> Option<&str> {
+    match ask["kind"].as_str() {
+        Some("tests") => Some("build"),
+        _ => ask["ref_kind"].as_str(),
+    }
+}
+
+/// What work `body` states, if any, is the one that was asked about, as far as the
+/// row says: roles fails the turn of any other. An older row does not say all of
+/// it, and [`helped`] reads the event that asked.
+fn of_its_work(ask: &Value, body: &Value) -> bool {
+    let is = |field: &str| {
+        body.get(field).is_none_or(|work| {
+            work_kind(ask).is_none_or(|kind| kind == field)
+                && (ask["ref"].is_null() || *work == ask["ref"])
+        })
+    };
+    is("build") && is("run") && !(names(body, "build") && names(body, "run"))
+}
+
+fn names(body: &Value, field: &str) -> bool {
+    body.get(field).is_some()
 }
 
 fn from_bridge(sender: &str) -> bool {
@@ -688,14 +715,9 @@ fn helper(ask: &Value, msg: &Message) -> bool {
     let env = &msg.env;
     let host = from_bridge(&env.sender);
     let body = &msg.body;
-    // A test writer's work is always a build.
-    let of = match ask["kind"].as_str() {
-        Some("tests") => Some("build"),
-        _ => ask["ref_kind"].as_str(),
-    };
     // The report states the one work that was asked about, and no other. An
     // older row names none: `prove` reads the event that asked.
-    let reference = match (ask["ref"].as_str(), of) {
+    let reference = match (ask["ref"].as_str(), work_kind(ask)) {
         (Some(work), Some("build")) => body["build"] == work && body.get("run").is_none(),
         (Some(work), Some("run")) => body["run"] == work && body.get("build").is_none(),
         _ => true,
@@ -792,28 +814,30 @@ fn same_task(env: &kit::hub::Envelope, ask: &Value) -> bool {
             .is_some_and(|about| json!({"repo":about.repo,"issue":about.issue}) == ask["task"])
 }
 
-/// The helper's report against the event that asked for it. An older row has
-/// its reference there only, and one that names no task has that there too.
+/// The helper's report, or the word that none comes, against the event that asked for
+/// it. An older row has its reference there only, and one that names no task has that
+/// there too.
 async fn helped(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
-    // These say nothing of the work, so the row that they end needs no proof.
-    let word = match msg.env.v {
-        2 => Some("note.report.v2"),
-        3 => Some("note.report.v3"),
-        _ => None,
+    let (contract, word) = match msg.env.v {
+        1 => ("note.report.v1", false),
+        2 => ("note.report.v2", true),
+        3 => ("note.report.v3", true),
+        _ => return Ok(None),
     };
-    if let Some(contract) = word {
-        let taken = bus.check(contract, &msg.body).is_ok();
-        return Ok(taken.then(|| ask.clone()));
-    }
-    if msg.env.v != 1 || bus.check("note.report.v1", &msg.body).is_err() {
+    if bus.check(contract, &msg.body).is_err() {
         return Ok(None);
+    }
+    // A word that states no work needs no proof of it.
+    if word && !names(&msg.body, "build") && !names(&msg.body, "run") {
+        return Ok(Some(ask.clone()));
     }
     let mut row = ask.clone();
     if row["kind"] == "tests" && row["ref"].is_string() {
         row["ref_kind"] = json!("build");
     }
     let tasked = dispatch::ask_task(value, ask).is_object();
-    if row["ref"].is_null() || row["ref_kind"].is_null() || !tasked {
+    // A word is of the ask by its id, so a row without a task is no reason to look.
+    if row["ref"].is_null() || row["ref_kind"].is_null() || (!tasked && !word) {
         let id = ask["id"].as_str().context("missing ask id")?;
         let Some(asked) = bus.hub.fetch(id).await? else {
             return Ok(None);
@@ -832,7 +856,14 @@ async fn helped(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         }
         if !tasked {
             let about = asked.env.about.clone().unwrap_or_default();
-            row["task"] = json!({"repo":about.repo,"issue":about.issue});
+            let task = json!({"repo":about.repo,"issue":about.issue});
+            if elsewhere(&task, msg) {
+                return Ok(None);
+            }
+            // A word may leave its task out.
+            if !word {
+                row["task"] = task;
+            }
         }
         let known = row.get("ref").cloned();
         plan(
@@ -2045,6 +2076,84 @@ mod tests {
         }
         let body = json!({"of":"debug","ask":"ask-a","text":"None starts."});
         assert!(!takes("build", &env, body));
+    }
+
+    /// The word that no report comes ends the wait only where the work that it states,
+    /// if any, is the one that was asked about. An older row has that in its event.
+    #[tokio::test(start_paused = true)]
+    async fn a_word_on_other_work_ends_no_wait() {
+        const WORK: &str = "20261218-170500-9c2e41";
+        const OTHER: &str = "20261218-170500-aa0000";
+        let rig = Rig::new();
+        let about = || serde_json::from_value(json!({"repo":"demo","issue":12})).unwrap();
+        for (id, body) in [
+            (
+                "ask-build",
+                json!({"ask":"debug","build":WORK,"text":"Look"}),
+            ),
+            ("ask-run", json!({"ask":"debug","run":WORK,"text":"Look"})),
+            (
+                "ask-tests",
+                json!({"ask":"tests","build":WORK,"text":"Write"}),
+            ),
+        ] {
+            let event = Draft::new("evt.roles.asked", body)
+                .id(id)
+                .from_seat("desk", "designer")
+                .about(about());
+            rig.bus.hub.publish(event).await.unwrap();
+        }
+        // Whether the word ends the wait, and the work of the match.
+        let ends = async |v: u32, ask: &Value, work: Value| {
+            let sender = if v == 2 { "bridge.two" } else { "coordinator" };
+            let mut body = json!({"of":ask["kind"],"ask":ask["id"],"text":"None comes."});
+            if v == 2 {
+                body["waited_s"] = json!(3600);
+            }
+            let stated = work.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(stated);
+            let env = json!({"id":"n-1","kind":"note.report","v":v,
+                "time":"20261218T000000Z","sender":sender,"to":"desk",
+                "about":{"repo":"demo","issue":12,"ask":ask["id"]}});
+            let bytes = serde_json::to_vec(&json!({"env":env,"body":body})).unwrap();
+            let msg = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
+            let value = changed(&desk(), |d| d["asks"] = json!([ask]));
+            let found = admit(&rig.bus, (OF, &value), None, &msg).await.unwrap();
+            // What ends no wait is held, and starts no turn.
+            found.map(|found| found.expect("a match").ask)
+        };
+        for v in [2, 3] {
+            for (id, kind, field, wrong) in [
+                ("ask-build", "debug", "build", "run"),
+                ("ask-run", "debug", "run", "build"),
+                ("ask-tests", "tests", "build", "run"),
+            ] {
+                let old = json!({"id":id,"kind":kind});
+                let mut untyped = old.clone();
+                untyped["ref"] = json!(WORK);
+                let mut whole = untyped.clone();
+                whole["ref_kind"] = json!(field);
+                for ask in [&old, &untyped, &whole] {
+                    let case = format!("v{v} {ask}");
+                    let found = ends(v, ask, json!({field:WORK})).await.expect(&case);
+                    assert_eq!(found["ref"], WORK, "{case}");
+                    assert_eq!(found["ref_kind"], field, "{case}");
+                    assert!(ends(v, ask, json!({})).await.is_some(), "{case}");
+                    for bad in [
+                        json!({field:OTHER}),
+                        json!({wrong:WORK}),
+                        json!({field:WORK,wrong:WORK}),
+                    ] {
+                        let found = ends(v, ask, bad.clone()).await;
+                        assert!(found.is_none(), "{case} {bad}");
+                    }
+                }
+            }
+            // The hub has no event of this one: only a word that states no work ends it.
+            let lost = json!({"id":"ask-lost","kind":"debug"});
+            assert!(ends(v, &lost, json!({"build":WORK})).await.is_none());
+            assert!(ends(v, &lost, json!({})).await.is_some());
+        }
     }
 
     /// A dot in a configured identity is not the one before a host.

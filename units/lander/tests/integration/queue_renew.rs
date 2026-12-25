@@ -1194,6 +1194,92 @@ async fn a_landing_ends_the_refusal_that_is_owed_of_its_ask() -> Result<()> {
     Ok(())
 }
 
+/// The refusal of 35 is owed by a document that names the change of 34, whose push landed. Its
+/// request says better what it was for: 35 is told, and does not land. Either the lander settles
+/// the push of 34, or a renewal finds that landing.
+#[tokio::test]
+async fn a_landing_does_not_end_the_refusal_that_is_owed_of_another_change() -> Result<()> {
+    for (queued, renewed) in [(true, false), (false, false), (false, true)] {
+        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        left_open(&fleet, &hub, true).await?;
+        let main = fleet.on(MAIN).await?;
+        let target = json!({"pr":34,"head":fleet.rig.staged.head,"issue":12});
+        let own = fleet.hub("lander");
+        own.doc_create("doc.lander.owed.demo.land-35", target)
+            .await?;
+        let (at, _) = edit(&fleet, |value| {
+            refusing_35(value);
+            value["refusal"] = Value::Null;
+            if !queued {
+                value["asks"].as_array_mut().unwrap().pop();
+            }
+            if renewed {
+                value["attempt"]["nonce"] = json!(7);
+            }
+        })
+        .await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        if renewed {
+            done(renewal(&fleet, at).await?);
+        }
+        let told = |hub: &MemoryHub| landed(hub) && !refused(hub).is_empty();
+        retried(&fleet, &lander, &hub, &idle, told).await;
+        assert_eq!(refused(&hub), ["land-35"], "{queued} {renewed}");
+        let about = stated(&hub, REFUSED).remove(0).env.about.unwrap();
+        assert_eq!((about.pr, about.issue), (Some(35), Some(13)));
+        assert_eq!(stated(&hub, LANDED).len(), 1);
+        assert_eq!(fleet.on(MAIN).await?, main);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// Only the mark says that 34 was refused, and not that this was told. The renewal owes it.
+#[tokio::test]
+async fn a_renewal_owes_the_refusal_of_which_only_the_mark_is_left() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Silent).await?;
+    left_queued(&fleet).await?;
+    let own = fleet.hub("lander");
+    own.doc_create(LOST, json!({"request":"land-34"})).await?;
+    let (at, _) = edit(&fleet, |value| value["fences"] = json!(7)).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at).await?);
+    assert_eq!(fleet.asks().await?, json!([]));
+    let told = |hub: &MemoryHub| !refused(hub).is_empty();
+    retried(&fleet, &lander, &hub, &idle, told).await;
+    assert_eq!(refused(&hub), ["land-34"]);
+    assert_refusal_of_34(&fleet, &hub);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The document of an override's own drop does not read. The override waits, and has its answer
+/// once that is mended.
+#[tokio::test]
+async fn an_override_whose_saved_drop_cannot_be_read_is_not_refused() -> Result<()> {
+    const DROPPED: &str = "doc.lander.dropped.demo.drop-34";
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    left_queued(&fleet).await?;
+    let ask = last_of(&hub, KEY)["asks"][0].clone();
+    let own = fleet.hub("lander");
+    let bad = own.doc_create(DROPPED, json!({"by":7})).await?;
+    let (_lander, mut running) = fleet.start(fleet.site()).await?;
+    let item = json!({"repo":"demo","pr":34,"head":ask["head"],
+        "at":ask["revision"],"id":"land-34"});
+    let body = json!({"way":"drop","item":item,"reason":"stuck"});
+    let request = Draft::new("req.lander.override", body).id("drop-34");
+    let reply = fleet.ask("operator", request);
+    tokio::pin!(reply);
+    put_off(reply.as_mut(), &mut running, 1).await;
+    let mended = json!({"by":"drop-34","ask":ask});
+    own.doc_update(DROPPED, mended, bad).await?;
+    fleet.clock.advance(seconds(RETRY));
+    done(reply.await?);
+    assert_eq!(record(&hub, "drop-34")["outcome"], "done");
+    running.stop().await?;
+    Ok(())
+}
+
 /// The document that owes the refusal of 34 has lost the head, or names another pull request,
 /// also under a spare name whose first one is gone. The request in the damaged queue still says
 /// what it was for.

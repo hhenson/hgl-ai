@@ -8,8 +8,9 @@ use hgl_ai_kit::{
 
 pub(super) const SPARE: &str = "doc.lander.owed.demo.land-34.1";
 
-/// The memory hub holds JSON only, so this one gives the error of the real one for [OWED].
-struct Garbled(Arc<dyn Hub>);
+/// The memory hub holds JSON only, so this one gives the error of the real one for the document
+/// of this name.
+struct Garbled(Arc<dyn Hub>, &'static str);
 
 #[async_trait]
 impl Hub for Garbled {
@@ -73,7 +74,7 @@ impl Hub for Garbled {
         self.0.settled(identity, durable, place).await
     }
     async fn doc_get(&self, name: &str) -> hub::Result<Option<Doc>> {
-        if name == OWED {
+        if name == self.1 {
             return Err(HubError::Invalid(format!("{name} is not JSON")));
         }
         self.0.doc_get(name).await
@@ -105,11 +106,11 @@ impl Hub for Garbled {
 }
 
 /// From now on the document is there and cannot be read.
-async fn garble(fleet: &mut Fleet) -> Result<()> {
-    fleet.hub("lander").doc_create(OWED, json!("text")).await?;
+async fn garble(fleet: &mut Fleet, name: &'static str) -> Result<()> {
+    fleet.hub("lander").doc_create(name, json!("text")).await?;
     let none: Connect = Box::new(|who: &str| -> Arc<dyn Hub> { unreachable!("{who}") });
     let plain = std::mem::replace(&mut fleet.connect, none);
-    fleet.connect = Box::new(move |who| Arc::new(Garbled(plain(who))));
+    fleet.connect = Box::new(move |who| Arc::new(Garbled(plain(who), name)));
     Ok(())
 }
 
@@ -127,7 +128,7 @@ async fn a_miss_is_told_past_an_owed_document_that_is_no_json() -> Result<()> {
     for taken in [false, true] {
         let (mut fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
         left_open(&fleet, &hub, false).await?;
-        garble(&mut fleet).await?;
+        garble(&mut fleet, OWED).await?;
         let (at, _) = edit(&fleet, |value| value["dropping"] = json!(7)).await?;
         let (lander, running) = fleet.start(fleet.site()).await?;
         done(renewal(&fleet, at).await?);
@@ -154,7 +155,7 @@ async fn a_miss_is_told_past_an_owed_document_that_is_no_json() -> Result<()> {
 async fn a_renewal_owes_past_an_owed_document_that_is_no_json() -> Result<()> {
     let (mut fleet, hub) = Fleet::on_memory(Work::Silent).await?;
     left_queued(&fleet).await?;
-    garble(&mut fleet).await?;
+    garble(&mut fleet, OWED).await?;
     take_refused_id(&fleet, "land-34").await?;
     let (at, _) = edit(&fleet, |value| value["accepted"]["land-34"] = json!(7)).await?;
     let (_lander, running) = fleet.start(fleet.site()).await?;
@@ -172,7 +173,7 @@ async fn a_renewal_owes_past_an_owed_document_that_is_no_json() -> Result<()> {
 async fn a_told_refusal_is_not_owed_again_beside_a_document_that_is_no_json() -> Result<()> {
     let (mut fleet, hub) = Fleet::on_memory(Work::Silent).await?;
     left_queued(&fleet).await?;
-    garble(&mut fleet).await?;
+    garble(&mut fleet, OWED).await?;
     let (at, _) = edit(&fleet, |value| value["accepted"]["land-34"] = json!(7)).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     let ask = renewal(&fleet, at);
@@ -199,7 +200,7 @@ async fn an_owed_ask_does_not_land_beside_a_refusal_that_cannot_be_stated() -> R
     let (mut fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
     left_queued(&fleet).await?;
     let main = fleet.on(MAIN).await?;
-    garble(&mut fleet).await?;
+    garble(&mut fleet, OWED).await?;
     edit(&fleet, refusing_35).await?;
     take_refused_id(&fleet, "land-35").await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
@@ -212,6 +213,57 @@ async fn an_owed_ask_does_not_land_beside_a_refusal_that_cannot_be_stated() -> R
     assert_eq!(asks[0]["request"], "land-35");
     assert!(stated(&hub, LANDED).is_empty());
     assert_eq!(fleet.on(MAIN).await?, main);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The mark of 34 is no JSON. Its refusal is owed, and is told once all the same.
+#[tokio::test]
+async fn a_mark_that_is_no_json_stops_no_refusal() -> Result<()> {
+    let (mut fleet, hub, idle) = Fleet::watched(Work::Silent).await?;
+    left_queued(&fleet).await?;
+    let target = json!({"pr":34,"head":fleet.rig.staged.head,"issue":12});
+    fleet.hub("lander").doc_create(OWED, target).await?;
+    garble(&mut fleet, LOST).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let told = |hub: &MemoryHub| emptied(hub) && !refused(hub).is_empty();
+    retried(&fleet, &lander, &hub, &idle, told).await;
+    assert_eq!(refused(&hub), ["land-34"]);
+    assert_refusal_of_34(&fleet, &hub);
+    let mark = last_of(&hub, &format!("{LOST}.1"));
+    assert_eq!(mark, json!({"request":"land-34","told":true}));
+    assert!(!is_owed(&fleet).await?);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The push of 34 landed while its refusal was owed under a spare name. A later renewal finds
+/// the document that is no JSON, and refuses nothing.
+#[tokio::test]
+async fn a_landing_ends_what_is_owed_beside_a_document_that_is_no_json() -> Result<()> {
+    let (mut fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    left_open(&fleet, &hub, true).await?;
+    garble(&mut fleet, OWED).await?;
+    let own = fleet.hub("lander");
+    let target = json!({"pr":34,"head":fleet.rig.staged.head,"issue":12});
+    own.doc_create(SPARE, target).await?;
+    own.doc_create(LOST, json!({"request":"land-34"})).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let finished = |hub: &MemoryHub| attempt_of(hub)["state"] == "Finished";
+    retried(&fleet, &lander, &hub, &idle, finished).await;
+    assert!(own.doc_get(SPARE).await?.is_none());
+    let mark = json!({"request":"land-34","told":true});
+    assert_eq!(last_of(&hub, LOST), mark);
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+
+    let (at, _) = edit(&fleet, |value| value["asks"] = json!(7)).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at).await?);
+    assert!(refused(&hub).is_empty());
+    assert!(own.doc_get(SPARE).await?.is_none());
+    assert_eq!(stated(&hub, LANDED).len(), 1);
     running.stop().await?;
     Ok(())
 }

@@ -295,10 +295,10 @@ pub(crate) fn spent_key(repo: &str, id: &str) -> Result<String> {
     Ok(format!("doc.lander.spent.{}.{id}", token(repo)?))
 }
 
-/// Says that a `queue-renew` refused this ask, whose request no other document has to know.
-pub(crate) fn lost_key(repo: &str, id: &str) -> Result<String> {
-    ensure!(hub::is_id(id), "invalid Land id");
-    Ok(format!("doc.lander.lost.{}.{id}", token(repo)?))
+/// The documents that say that a `queue-renew` refused an ask, whose request no other document
+/// has to know.
+pub(crate) fn lost_under(repo: &str) -> Result<String> {
+    Ok(format!("doc.lander.lost.{}.", token(repo)?))
 }
 
 /// The documents of the lost asks whose refusal is still to be stated.
@@ -306,22 +306,21 @@ pub(crate) fn owed_under(repo: &str) -> Result<String> {
     Ok(format!("doc.lander.owed.{}.", token(repo)?))
 }
 
-/// How many names one request can have ([owed_key]).
+/// How many names one request can have ([spare_key]).
 pub(crate) const SPARES: u32 = 100;
 
 /// `spare`: counts from 1 the names that are used where those before cannot be read. An ID has
 /// no dot.
-pub(crate) fn owed_key(repo: &str, id: &str, spare: u32) -> Result<String> {
+pub(crate) fn spare_key(under: &str, id: &str, spare: u32) -> Result<String> {
     ensure!(hub::is_id(id), "invalid Land id");
-    let key = format!("{}{id}", owed_under(repo)?);
     Ok(match spare {
-        0 => key,
-        n => format!("{key}.{n}"),
+        0 => format!("{under}{id}"),
+        n => format!("{under}{id}.{n}"),
     })
 }
 
-/// The request that a name under `under` is for, if [owed_key] makes that name.
-pub(crate) fn owed_id<'a>(under: &str, key: &'a str) -> Option<&'a str> {
+/// The request that a name under `under` is for, if [spare_key] makes that name.
+pub(crate) fn spare_id<'a>(under: &str, key: &'a str) -> Option<&'a str> {
     let name = key.strip_prefix(under)?;
     let id = match name.split_once('.') {
         Some((id, spare)) => {
@@ -569,6 +568,11 @@ impl Queue {
 
     pub fn asks(&self) -> &[LandAsk] {
         &self.asks
+    }
+
+    /// What this request asked for, while the queue still has it, also after its entry left.
+    pub(crate) fn asked(&self, id: &str) -> Option<LandAsk> {
+        self.accepted.get(id)?.asked(&self.repo, id)
     }
 
     pub fn restore(repo: &str, value: &Value) -> Result<Self> {

@@ -627,7 +627,7 @@ impl Journal {
         let set_aside = kept.renewed.get(r.by).cloned();
         let set_aside = set_aside.context("the plan has no answer")?;
         self.while_held(r.holds()).await?;
-        self.while_held(sorter.carry_out(&plan)).await?;
+        self.while_held(sorter.carry_out(&plan, &raw)).await?;
         self.while_held(r.holds()).await?;
         self.lease.refresh().await?;
         self.save_if(kept, r.allowed).await?;
@@ -715,7 +715,7 @@ impl Sorter<'_> {
     /// State what landed and what is lost, and end the fences of the landing. A repeat finds
     /// what is done. A refusal that cannot be stated, as where its event's ID is taken, stays
     /// owed, and the landing loop tries it again.
-    async fn carry_out(&self, plan: &Plan) -> Result<()> {
+    async fn carry_out(&self, plan: &Plan, raw: &Value) -> Result<()> {
         let hub = self.hub.as_ref();
         if let Some(landed) = &plan.landed
             && let Some(body) = &landed.event
@@ -734,7 +734,9 @@ impl Sorter<'_> {
         if let Some(Settled { ask, .. }) = &plan.landed {
             // No ask for this head is among the lost ones.
             let (landed, request) = ((ask.pr, ask.head.as_str()), [ask.request.clone()]);
-            end_owed(hub, self.repo, landed, &request).await?;
+            let read = Readable::of(self.repo, raw);
+            let asked = |id: &str| read.accepted.get(id)?.asked(self.repo, id);
+            end_owed(hub, self.repo, landed, &request, asked).await?;
         }
         for ask in read_pages::<LandAsk>(hub, &plan.lost).await? {
             let id = ask.request.as_str();
@@ -1078,7 +1080,8 @@ impl Sorter<'_> {
             let sent = sent.and_then(|sent| sent.asked(repo, id));
             let sure = sent.is_some();
             match sent.as_ref().or(k.ask.as_ref()) {
-                Some(ask) if !told && !owed.docs.is_empty() => owe(hub, repo, ask, sure).await?,
+                // Also where only the mark is left: else nobody would tell its asker.
+                Some(ask) if !told => owe(hub, repo, ask, sure).await?,
                 _ => mark_lost(hub, repo, id, told).await?,
             }
         }

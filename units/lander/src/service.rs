@@ -12,8 +12,8 @@ use crate::{
     history::{History, Remade, View, is_fact, is_news},
     hygiene,
     journal::{
-        Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, Stuck, Unread, Works,
-        left,
+        Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, Stuck, Unread,
+        UnreadDrop, Works, left,
     },
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
@@ -447,9 +447,10 @@ fn lease_lost(e: &anyhow::Error) -> bool {
 
 /// Whether it is not known what the journal holds: an override can be saved there. No answer
 /// is given then, as the kit records it for good. A document that cannot be read has an
-/// operator's way past it, and the kit asks again until then (hgl-ai#5258).
+/// operator's way past it, and the kit asks again until then (hgl-ai#5258). So too where the
+/// document of the override's own drop cannot be read.
 fn unknown(e: &anyhow::Error) -> bool {
-    lease_lost(e) || e.is::<Unread>()
+    lease_lost(e) || e.is::<Unread>() || e.is::<UnreadDrop>()
 }
 
 /// The refusal `no` of an override of which nothing is found. Not yet where the saved queue
@@ -1110,6 +1111,10 @@ impl Lander {
                 Ok(Some(dropped(&ask, after)))
             }
             Err(e) if lease_lost(&e) => Ok(None),
+            Err(e) if e.is::<UnreadDrop>() => {
+                self.drop_later(repo, id, &e);
+                Ok(None)
+            }
             _ => refused_unless(unread, no),
         }
     }
