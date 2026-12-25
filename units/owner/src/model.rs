@@ -871,29 +871,32 @@ impl Thread {
         cut |= !left.decisions.is_empty() || !left.changes.is_empty() || !left.proposals.is_empty();
         self.cut |= cut;
         if release {
-            self.fit_context(limits.record, limits.text);
+            self.fit_context(limits.record);
         }
         left
     }
 
-    /// Shorten `self.context` to fit the encoded record in `limit` bytes, never below `floor`
-    /// raw bytes.
-    fn fit_context(&mut self, limit: usize, floor: usize) {
-        if self.encoded_len() <= limit || self.context.len() <= floor {
+    /// Shorten `self.context` to fit the encoded record in `limit` bytes.
+    fn fit_context(&mut self, limit: usize) {
+        let old_len = self.encoded_len();
+        if old_len <= limit || self.context.is_empty() {
             return;
         }
-        self.cut = true;
         let json_len = |s: &str| serde_json::to_vec(s).map_or(usize::MAX, |v| v.len());
-        let fixed = self.encoded_len().saturating_sub(json_len(&self.context));
+        let was_cut = self.cut;
+        self.cut = true;
+        let with_cut = self.encoded_len();
+        let fixed = with_cut.saturating_sub(json_len(&self.context));
         let marker = json_len(SHORTENED).saturating_sub(2);
         let overhead = fixed.saturating_add(2).saturating_add(marker);
+        if overhead >= old_len {
+            self.cut = was_cut;
+            return;
+        }
         let budget = limit.saturating_sub(overhead);
         let head = self.context.strip_suffix(SHORTENED);
         let mut hi = head.map_or(self.context.len(), str::len);
-        let mut lo = floor.saturating_sub(SHORTENED.len());
-        while !self.context.is_char_boundary(lo) {
-            lo -= 1;
-        }
+        let mut lo = 0;
         let inner = |end: usize| json_len(&self.context[..end]).saturating_sub(2);
         while lo + 1 < hi {
             let mid = lo.midpoint(hi);
@@ -1371,21 +1374,21 @@ mod tests {
         assert!(over.context.ends_with(SHORTENED));
         assert_eq!(over.context.matches("[... shortened").count(), 1);
 
-        // Even when `record_kib == text_kib`, context is never shortened below `limits.text`.
+        // When `record_kib == text_kib`, context can fall below `limits.text` so the encoded
+        // record still fits within `limits.record` (both above and at `limits.text`).
         let tight = crate::settings::Tuning {
             text_kib: 64,
             record_kib: 64,
             ..Default::default()
         }
         .limits();
-        let mut crowded = question(RELEASE, "c".repeat(80 << 10));
-        crowded.messages.push(Message {
+        let message = |body: String| Message {
             id: Some("m-1".into()),
             sender: OPERATOR.into(),
             user: None,
             handle: None,
             at: "20261225T010000Z".into(),
-            body: "m".repeat(64 << 10),
+            body,
             relayed: false,
             outcome: false,
             fate: Fate::default(),
@@ -1397,10 +1400,23 @@ mod tests {
             model: None,
             asked_model: None,
             left_out: false,
-        });
-        crowded.bound(&tight);
-        assert!(crowded.cut);
-        assert_eq!(crowded.context.len(), tight.text);
-        assert!(crowded.context.ends_with(SHORTENED));
+        };
+        for size in [80 << 10, 64 << 10] {
+            let mut fit = question(RELEASE, "c".repeat(size));
+            fit.messages.push(message("closed by operator".into()));
+            fit.bound(&tight);
+            let len = fit.encoded_len();
+            assert!(fit.cut);
+            assert!(len <= tight.record, "{size}: {len}");
+            assert!(fit.context.len() < tight.text);
+            assert!(fit.context.ends_with(SHORTENED));
+        }
+
+        // A context shorter than the marker is not replaced with the longer marker.
+        let mut tiny = question(RELEASE, "short".into());
+        tiny.messages.push(message("m".repeat(64 << 10)));
+        tiny.bound(&tight);
+        assert!(!tiny.cut);
+        assert_eq!(tiny.context, "short");
     }
 }
