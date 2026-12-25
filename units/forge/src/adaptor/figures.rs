@@ -6,10 +6,12 @@ use hgl_ai_kit::settings;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+type Pick<T> = Box<dyn Fn(&Settings) -> crate::Result<T> + Send + Sync>;
+
 /// The figures in force, and why the file's are not.
 pub(super) struct Source<T> {
     file: Option<PathBuf>,
-    pick: Box<dyn Fn(&Settings) -> crate::Result<T> + Send + Sync>,
+    pick: Pick<T>,
     last: Mutex<(T, Option<String>)>,
 }
 

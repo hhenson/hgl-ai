@@ -914,7 +914,7 @@ fn find_figures_reject_zero_and_oversized_answers() {
             ..Default::default()
         },
     ] {
-        assert!(bad.valid().is_err(), "{bad:?}");
+        assert!(bad.clone().valid().is_err(), "{bad:?}");
     }
 }
 
