@@ -948,9 +948,18 @@ fn conflict_markers_that_a_plain_text_diff_does_not_show_are_refused() {
         e.turn_end().unwrap();
         let before = e.head();
         e.shown(&base);
-        let markers = e.record().merging.unwrap().markers;
-        let wrote = ["<<<<<<< HEAD".to_owned(), format!(">>>>>>> {base}")];
-        assert_eq!(markers, BTreeSet::from(wrote), "{attributes}");
+        let markers = Vec::from_iter(e.record().merging.unwrap().markers);
+        let [ours, theirs, ancestor] = &markers[..] else {
+            panic!("not one of each marker: {attributes}");
+        };
+        assert_eq!(
+            (ours.as_str(), theirs),
+            ("<<<<<<< HEAD", &format!(">>>>>>> {base}"))
+        );
+        // Git shortens the commit that both sides come from.
+        let from = e.git.run(&e.src(), ["merge-base", "HEAD", &base]).unwrap();
+        let short = ancestor.strip_prefix("||||||| ").unwrap();
+        assert!(from.starts_with(short), "{ancestor}");
         let pushed = e.pushes();
         // The markers alone take more than the limit of `rules`.
         let mut rules = rules();
