@@ -80,7 +80,7 @@ async fn seeded_hub() -> (MemoryHub, Arc<dyn Hub>) {
     doc["waiver"] = json!("waiver-1");
     coord.doc_create(&key, doc).await.unwrap();
 
-    // Create then update hgl-ai#2 so its revision is 2 and it tests numeric issue sorting (< 10).
+    // Create then update hgl-ai#2 (bucket revs 3 -> 4) to test updated revisions and numeric sort.
     let key = blocked_key("hgl-ai", 2);
     let initial = waits_doc("hgl-ai", 2, "hgl-ai#1");
     let rev = coord.doc_create(&key, initial).await.unwrap();
@@ -206,21 +206,23 @@ async fn multiple_repos_deterministic_order_repo_filtering_and_revisions() {
         })
         .collect();
     assert_eq!(ids, ["alpha.repo_1#5", "beta#1", "hgl-ai#2", "hgl-ai#10"]);
-    assert_eq!(list[2]["revision"], 2);
+    assert_eq!(list[0]["revision"], 5);
+    assert_eq!(list[1]["revision"], 1);
+    assert_eq!(list[2]["revision"], 4);
     assert_eq!(list[2]["host"], "build-2");
     assert_eq!(list[2]["assignment"]["seat"], "impl-1");
-    assert_eq!(list[3]["revision"], 1);
+    assert_eq!(list[3]["revision"], 2);
     assert_eq!(list[3]["waiver"], "waiver-1");
     assert_eq!(list[0]["reasons"].as_array().unwrap().len(), 2);
 
     let text = &all.text;
     for part in [
-        "alpha.repo_1#5 (rev 1) item 5\n",
+        "alpha.repo_1#5 (rev 5) item 5\n",
         "  waits_on_change alpha.repo_1#4 since 20261218T170000Z: waiting on prerequisite change; clears when: the change lands\n",
         "  owner_question q-12 since 20261218T180000Z: awaiting owner decision; clears when: owner answers q-12\n",
         "beta#1 (rev 1) item 1\n",
-        "hgl-ai#2 (rev 2) item 2, host build-2, seat impl-1\n",
-        "hgl-ai#10 (rev 1) item 10, host build-1, seat impl-2, waiver waiver-1\n",
+        "hgl-ai#2 (rev 4) item 2, host build-2, seat impl-1\n",
+        "hgl-ai#10 (rev 2) item 10, host build-1, seat impl-2, waiver waiver-1\n",
     ] {
         assert!(text.contains(part), "missing {part:?} in:\n{text}");
     }
@@ -507,7 +509,7 @@ fn command_path_selects_text_or_json_and_rejects_raw_duplicates_and_request() {
     let args = ["coordinator", "blocked"];
     let (code, out, err) = run_cmd(&cmd, &args, &mut io::empty());
     assert_eq!((code, err.as_str()), (0, ""));
-    assert!(out.contains("hgl-ai#2 (rev 2)"), "{out}");
+    assert!(out.contains("hgl-ai#2 (rev 4)"), "{out}");
     assert!(out.contains("beta#1 (rev 1)"), "{out}");
     assert!(serde_json::from_str::<Value>(&out).is_err());
 
@@ -519,9 +521,9 @@ fn command_path_selects_text_or_json_and_rejects_raw_duplicates_and_request() {
     let list = parsed["blocked"].as_array().unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0]["task"], json!({ "repo": "hgl-ai", "issue": 2 }));
-    assert_eq!(list[0]["revision"], 2);
+    assert_eq!(list[0]["revision"], 4);
     assert_eq!(list[1]["task"], json!({ "repo": "hgl-ai", "issue": 10 }));
-    assert_eq!(list[1]["revision"], 1);
+    assert_eq!(list[1]["revision"], 2);
     assert_eq!(parsed["errors"], json!([]));
 
     // Raw duplicate global flags and --request fail with EXIT_USAGE before touching hub or stdin.
