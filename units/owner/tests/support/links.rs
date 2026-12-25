@@ -83,12 +83,16 @@ async fn the_commands_link_issues() {
 async fn a_question_with_a_bare_number_is_refused() {
     let fleet = Fleet::new().await;
     let mut up = fleet.start().await;
-    for (n, field) in ["title", "context", "question", "reason", "example"]
+    for (n, field) in ["title", "issue", "context", "question", "reason", "example"]
         .into_iter()
         .enumerate()
     {
         let mut asked = ask();
-        asked[field] = json!("As in #980?");
+        asked[field] = json!(if field == "issue" {
+            "#980"
+        } else {
+            "As in #980?"
+        });
         let id = format!("bare-{n}");
         fleet.seat_says(worker(), Q, &id, asked).await;
         let Handled::Refused(why) = handled(&mut up, &id).await else {
@@ -117,6 +121,11 @@ fn a_command_refuses_a_bare_number_in_its_lines() {
         &["decide", c, "--line", "Land #980 first"][..],
         &["correct", c, "d-1", "--line", "Land #980 first"],
         &["start", "--title", "On #980", "--body", "Go on."],
+        &[
+            "start", "--title", "On it", "--body", "Go on.", "--issue", "#980",
+        ],
+        &["decide", c, "--line", "Land it first", "--issue", "#980"],
+        &["correct", c, "d-1", "--issue", "#980"],
     ] {
         let why = command::parse(args).unwrap_err().to_string();
         assert!(why.contains("#980 names no repository"), "{why}");
@@ -124,6 +133,19 @@ fn a_command_refuses_a_bare_number_in_its_lines() {
     for args in [
         &["decide", c, "--line", "Land demo#980 first"][..],
         &["say", c, "--body", "Land #980 first"],
+        &[
+            "start", "--title", "On it", "--body", "Go on.", "--issue", "demo#980",
+        ],
+        // A thread can be about something else than an issue.
+        &[
+            "start",
+            "--title",
+            "On it",
+            "--body",
+            "Go on.",
+            "--issue",
+            "the release",
+        ],
     ] {
         assert!(command::parse(args).is_ok(), "{args:?}");
     }

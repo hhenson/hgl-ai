@@ -271,8 +271,8 @@ fn relay(verb: &str, args: &[&str]) -> Result<Cmd> {
     let known = [&["--user", "--handle", "--id"], own].concat();
     let flags = Flags::read(args, &known)?;
     let text = flags.body()?;
-    // The lines that the operator writes for the owner to read. The owner's own words go as they are.
-    for flag in ["--title", "--line"] {
+    // What the operator writes for the owner to read. The owner's own words go as they are.
+    for flag in ["--title", "--line", "--issue"] {
         if let Some(line) = flags.get(flag) {
             links::check(line).map_err(|why| usage(format!("{flag}: {why}")))?;
         }

@@ -943,17 +943,17 @@ async fn pass(hub: &dyn Hub, t: &Thread, s: &Proposed, rules: &Value) -> Result<
         Some(_) => return Err(refuse(format!("message {message} is not the owner's")).into()),
         None => return Err(refuse(format!("no message {message} in {}", t.id)).into()),
     };
-    let mut text = passed_text(t, &m, &p.sentence);
+    let text = passed_text(t, &m, &p.sentence);
     let linked = Links::of(s.forge.as_deref(), t).text(&text);
-    // The links alone never make it too long.
-    if store::note_size(&linked) <= MAX_MESSAGE_BYTES {
-        text = linked;
-    }
-    let mut body = json!({ "text": text, "thread": t.id, "message": message });
+    let mut body = json!({ "text": linked, "thread": t.id, "message": message });
     if let Some(by) = &m.handle {
         body["by"] = json!(by);
     }
-    fits_the_hub(&body)?;
+    // The links alone never make it too long.
+    if fits_the_hub(&body).is_err() {
+        body["text"] = json!(text);
+        fits_the_hub(&body)?;
+    }
     let how = store::opened(hub, &t.id).await?;
     if how.as_ref().is_some_and(|how| how.release.is_some()) {
         return Err(refuse("no seat can answer in the question of a release").into());

@@ -143,6 +143,7 @@ fn number(text: &str, at: usize) -> Option<usize> {
 fn references(text: &str) -> Vec<Reference> {
     let b = text.as_bytes();
     let (mut out, mut i, mut heading) = (Vec::new(), 0, false);
+    let mut block = text;
     while i < b.len() {
         if i == 0 || b[i - 1] == b'\n' {
             if let Some(end) = fenced(text, i) {
@@ -150,11 +151,16 @@ fn references(text: &str) -> Vec<Reference> {
                 continue;
             }
             heading = is_heading(text, i);
+            // A heading is one line, and nothing that begins in it goes on in the next.
+            block = match heading {
+                true => &text[..line_end(text, i)],
+                false => text,
+            };
         }
         match b[i] {
             b'\\' if b.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 2,
-            b'`' => i = code(text, i).unwrap_or_else(|| i + run(&text[i..], b'`')),
-            b'[' => i = link(text, i).unwrap_or(i + 1),
+            b'`' => i = code(block, i).unwrap_or_else(|| i + run(&text[i..], b'`')),
+            b'[' => i = link(block, i).unwrap_or(i + 1),
             c if is_word(c) || c == b'#' => {
                 let start = i;
                 while i < b.len() && is_word(b[i]) {
@@ -336,6 +342,8 @@ mod tests {
             "demo#3, then #12.",
             "a\n- #12",
             "see:#12",
+            "# A `b\nc` #12",
+            "# A [b\nc](https://forge.example) #12",
         ] {
             let why = check(text).unwrap_err();
             assert!(why.starts_with("#12 names no repository"), "{text}: {why}");
@@ -344,6 +352,7 @@ mod tests {
             "demo#12",
             "# 12 options",
             "## After #12",
+            "# A `b` [c](https://forge.example) #12\nd",
             "`#12`",
             "```\n#12\n```",
             "https://forge.example/demo/issues/7#12",
