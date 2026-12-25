@@ -11,15 +11,16 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write as _,
+    io::{BufRead as _, Write as _},
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
-    process::{Child, Command},
-    sync::Arc,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::unix::pipe,
+    sync::mpsc,
 };
 #[path = "support/examples.rs"]
 mod examples;
@@ -27,11 +28,27 @@ mod examples;
 const BUILDS: [&str; 2] = ["20261219-090500-ab12cd", "20261219-090501-ab12cd"];
 const STEP: &str = "hold";
 
-struct Daemon(Child);
+/// What a builder says once it waits for the lock, and once its service has stopped.
+const STANDBY: &str = "standby: another builder has builder.lock";
+const STOPPED: &str = "no request is taken any more";
+
+/// The program, and each line of its log as it comes.
+struct Daemon(Child, mpsc::UnboundedReceiver<String>);
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+impl Daemon {
+    /// Once it says `what`.
+    async fn says(&mut self, what: &str) {
+        while let Some(line) = self.1.recv().await {
+            if line.contains(what) {
+                return;
+            }
+        }
+        panic!("it ended and did not say {what:?}");
     }
 }
 
@@ -80,7 +97,7 @@ fn is_standby(health: &Value) -> bool {
 /// One host whose builds have a step that says when it runs and waits for a word.
 struct Site {
     _live: LaidOut,
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     root: PathBuf,
     head: String,
     /// Both ends of each, held open: the step reads a line of the one before it ends, and
@@ -90,6 +107,8 @@ struct Site {
     operator: NatsHub,
     results: Deliveries,
     ups: Deliveries,
+    /// What all of the programs said.
+    log: Arc<Mutex<String>>,
 }
 
 impl Site {
@@ -175,7 +194,7 @@ impl Site {
         let ups = read("ups", &["evt.builder.up"]).await;
         Self {
             _live: live,
-            dir,
+            _dir: dir,
             root,
             head,
             gate,
@@ -183,31 +202,41 @@ impl Site {
             operator,
             results,
             ups,
+            log: Default::default(),
         }
     }
 
     /// Start the program and wait until it is up. Its `id` tells it from others.
     async fn start(&mut self) -> (Daemon, Value) {
-        let mut log = fs::OpenOptions::new();
-        let log = log.create(true).append(true).open(self.root.join("log"));
         let cap = Path::new("tests/support/scope-cap").canonicalize().unwrap();
         let program = Command::new(program())
             .args(["builder", "serve"])
             .env("HGL_AI_HOST_FILE", self.root.join("settings.toml"))
             .env("HGL_AI_CAP", cap)
-            .env_remove("HGL_AI_LOG")
+            .env("HGL_AI_LOG", "info")
             // A turn has them, and the program is to go to this test's hub (hgl-ai#4334).
             .env_remove("HGL_AI_RELAY")
             .env_remove("HGL_AI_NOTE_TOKEN")
-            .stderr(log.unwrap())
+            .stderr(Stdio::piped())
             .spawn();
-        let daemon = Daemon(program.unwrap());
+        let mut program = program.unwrap();
+        let said = std::io::BufReader::new(program.stderr.take().unwrap());
+        let (tell, lines) = mpsc::unbounded_channel();
+        let log = self.log.clone();
+        // It ends with the program.
+        std::thread::spawn(move || {
+            for line in said.lines().map_while(Result::ok) {
+                *log.lock().unwrap() += &format!("{line}\n");
+                let _ = tell.send(line);
+            }
+        });
+        let daemon = Daemon(program, lines);
         let up = next(&mut self.ups).await;
         assert_eq!(up["pid"], daemon.0.id(), "{}", self.log());
         (daemon, up["id"].clone())
     }
 
-    /// The answer to a request, asked again while one that stops takes it with it.
+    /// The answer to a request.
     async fn ask(&self, kind: &str, v: u32, body: Value) -> Reply {
         let until = chrono::Utc::now() + chrono::Duration::minutes(5);
         let asked = Draft::new(kind, body).v(v);
@@ -243,15 +272,12 @@ impl Site {
         self.gate.write_all(b"go\n").unwrap();
     }
 
-    /// The health of the process that came up as `id`: another can answer.
+    /// The health of the process that came up as `id`, while no other takes requests.
     async fn health(&self, id: &Value) -> Value {
-        loop {
-            let reply = self.ask("req.builder.health", 1, json!({})).await;
-            let value = reply.value.unwrap();
-            if value["id"] == *id {
-                return value;
-            }
-        }
+        let reply = self.ask("req.builder.health", 1, json!({})).await;
+        let value = reply.value.unwrap();
+        assert_eq!(value["id"], *id, "{value}");
+        value
     }
 
     async fn passed(&mut self, id: &str) {
@@ -261,7 +287,7 @@ impl Site {
     }
 
     fn log(&self) -> String {
-        fs::read_to_string(self.dir.path().join("log")).unwrap()
+        self.log.lock().unwrap().clone()
     }
 
     async fn ended(&self, mut daemon: Daemon) {
@@ -275,23 +301,24 @@ impl Site {
 #[tokio::test]
 async fn a_sigterm_lets_the_running_build_finish_and_the_standby_runs_the_queued_one() {
     let mut site = Site::new().await;
-    let (old, id) = site.start().await;
+    let (mut old, id) = site.start().await;
     assert!(!is_standby(&site.health(&id).await));
     site.build(BUILDS[0]).await;
     site.running(BUILDS[0]).await;
 
     // A roll that is taken back ends the standby and leaves the old one alone.
-    let (undone, id) = site.start().await;
-    assert!(is_standby(&site.health(&id).await));
+    let (mut undone, _) = site.start().await;
+    undone.says(STANDBY).await;
     sigterm(&undone);
     site.ended(undone).await;
 
-    let (new, id) = site.start().await;
-    assert!(is_standby(&site.health(&id).await));
+    let (mut new, id) = site.start().await;
+    new.says(STANDBY).await;
     // The old one still takes builds, and answers what the standby gives back.
     site.build(BUILDS[1]).await;
     sigterm(&old);
-    // Only the standby answers once the old one has stopped its service.
+    old.says(STOPPED).await;
+    // Now only the standby answers.
     assert!(is_standby(&site.health(&id).await));
     let row = site.row(BUILDS[1]).await;
     assert_eq!(row["status"], "queued", "{row}");
@@ -319,8 +346,8 @@ async fn a_sigterm_lets_the_running_build_finish_and_the_standby_runs_the_queued
 async fn a_start_after_a_kill_ends_the_command_that_was_left_before_the_next_build() {
     let mut site = Site::new().await;
     let (old, _) = site.start().await;
-    let (mut new, id) = site.start().await;
-    assert!(is_standby(&site.health(&id).await));
+    let (mut new, _) = site.start().await;
+    new.says(STANDBY).await;
     sigterm(&old);
     site.ended(old).await;
     site.build(BUILDS[0]).await;

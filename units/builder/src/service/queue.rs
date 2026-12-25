@@ -449,16 +449,19 @@ impl Worker {
                 continue;
             }
             self.settle(h, &mut row).await?;
+            // The hub's answers above can have taken long enough for a stop to come.
+            if self.closing.is_cancelled() {
+                return Ok(None);
+            }
             waits_no_more(&mut row.doc.value);
             row.doc.value["status"] = "running".into();
             self.save(h, row.doc).await?;
-            if h.doc_get(&control)
-                .await?
-                .is_none_or(|v| v.value["state"] == "active")
-            {
+            let control = h.doc_get(&control).await?;
+            let active = control.is_none_or(|v| v.value["state"] == "active");
+            if active && !self.closing.is_cancelled() {
                 return Ok(Some((tree, slot)));
             }
-            // Drain may have arrived while the claim was in flight.
+            // A drain or a stop may have arrived while the claim was in flight.
             // No tree or execution has started. Restore the queued job.
             row.doc.value["status"] = "queued".into();
             self.save(h, row.doc).await?;

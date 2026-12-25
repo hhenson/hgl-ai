@@ -4,8 +4,8 @@ use crate::{
     build::{Summary, check_build_id, new_build_id},
     lane::{Lane, Settings},
     service::{
-        Builder, CLAIMS, Worker, check_identity, claim_doc, records, resources::IN_FORCE,
-        saved_host, stand_in, standby, waits_doc,
+        Builder, CLAIMS, Worker, check_identity, claim_doc, follow_waits, records,
+        resources::IN_FORCE, saved_host, stand_in, standby, waits_doc,
     },
     waits::Live,
 };
@@ -227,13 +227,13 @@ pub(crate) async fn serve(
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("builder.lock");
     let lock = crate::lock::FileLock::try_lock(&path)?;
-    let host = cfg.host.clone();
+    let (host, waits) = (cfg.host.clone(), cfg.waits.clone());
     let (hub, open) = if lock.is_some() {
         (h.clone(), None)
     } else {
         check_identity(h.as_ref(), &cfg)?;
         tracing::info!("standby: another builder has builder.lock");
-        let (hub, open) = standby::hub(h.clone(), cfg.waits.clone());
+        let (hub, open) = standby::hub(h.clone(), waits.clone());
         (hub, Some(open))
     };
     let unit = standby::Late::default();
@@ -269,6 +269,9 @@ pub(crate) async fn serve(
         tokio::select! {
             begun = begin => begun.map(Some),
             () = ended => Ok(None),
+            () = follow_waits(h.as_ref(), &host, &waits), if open.is_some() => {
+                unreachable!("the waits are followed for ever")
+            }
             Some(()) = stops.next() => Ok(None),
         }
     };
@@ -288,7 +291,9 @@ pub(crate) async fn serve(
     let worker = Worker::new(lane);
     // From here on a start can run builds, so a stop waits for it and for them.
     let obeying = tokio::spawn(obey(worker.clone(), stops));
-    let started = async {
+    let (mut resources, mut owning) = (None, None);
+    // A start that fails can have builds that run too, so it ends as any other failure.
+    let served: Result<()> = async {
         // Only the successor holding the service lock consumes a handover.
         if let Some(d) = h.doc_get(&key).await?
             && d.value["state"] == "handover"
@@ -298,30 +303,18 @@ pub(crate) async fn serve(
         }
         // First, so that no recovered build starts under the host file's figures alone. To
         // the end of the process, so that a change reaches the steps of a handover too.
-        let resources = worker.follow_resources(h.clone()).await;
-        anyhow::Ok((resources, worker.start(h.clone()).await?))
-    }
-    .await;
-    let (resources, mut ownership) = match started {
-        Ok(started) => started,
-        Err(error) => {
-            if let Some(service) = running {
-                let _ = service.stop().await;
+        resources = Some(worker.follow_resources(h.clone()).await);
+        let ownership = owning.insert(worker.start(h.clone()).await?);
+        unit.begin(Builder::new(contracts, worker.clone()));
+        if !worker.is_closing() {
+            match &open {
+                Some(open) => {
+                    open.send_replace(true);
+                }
+                None => running = Some(start().await?),
             }
-            return Err(error);
+            worker.admit();
         }
-    };
-    unit.begin(Builder::new(contracts, worker.clone()));
-    if !worker.is_closing() {
-        match &open {
-            Some(open) => {
-                open.send_replace(true);
-            }
-            None => running = Some(start().await?),
-        }
-        worker.admit();
-    }
-    let served: Result<()> = async {
         let mut control = h.doc_watch(&key).await?;
         let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
         tokio::pin!(requests);
@@ -330,7 +323,7 @@ pub(crate) async fn serve(
                 // A stop first: with no service yet, `requests` would start one.
                 biased;
                 () = worker.closed() => break,
-                result = &mut ownership => { result??; break }
+                result = &mut *ownership => { result??; break }
                 update = control.next() => {
                     let d = update.context("control stream ended")??;
                     if d.value["state"] == "handover" || d.value["state"] == "retired" {
@@ -343,7 +336,10 @@ pub(crate) async fn serve(
         Ok(())
     }
     .await;
-    if let Err(error) = worker.withdraw(h.as_ref()).await {
+    // Without a finished start this builder has given no sign of life.
+    if owning.is_some()
+        && let Err(error) = worker.withdraw(h.as_ref()).await
+    {
         tracing::warn!(%error, "the last sign of life stays until it is too old");
     }
     let stopped: Result<()> = match running {
@@ -358,11 +354,16 @@ pub(crate) async fn serve(
     if let Some(error) = served.as_ref().err().or(stopped.as_ref().err()) {
         tracing::error!(%error, "the service failed; exiting after the running builds");
     }
+    tracing::info!("no request is taken any more: exiting after the running builds");
     worker.quiesce();
     worker.drained().await;
     worker.share_peaks(h.as_ref()).await;
-    ownership.abort();
-    resources.abort();
+    if let Some(ownership) = owning {
+        ownership.abort();
+    }
+    if let Some(resources) = resources {
+        resources.abort();
+    }
     obeying.abort();
     worker.shutdown_remote().await;
     // Why the request service ended says more than that it did.

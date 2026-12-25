@@ -230,6 +230,9 @@ struct Judged {
     gating: bool,
     /// The builder or the tester has work of it now.
     running: bool,
+    /// Its gate stands on asks ahead, or waits for one of them. A gate that cannot be
+    /// planned does neither.
+    on_top: bool,
     change: Option<Changes>,
     /// The staged merge that its gate is to stand on, with the requests under it.
     base: Option<(String, Vec<String>)>,
@@ -324,6 +327,7 @@ impl Judged {
     fn unplanned(&mut self) {
         self.gating = false;
         self.running = false;
+        self.on_top = false;
         self.open.clear();
         self.held = None;
     }
@@ -348,9 +352,6 @@ impl Judged {
 struct Ahead {
     /// How many more asks can have one.
     left: u32,
-    /// The pull request of the first ask whose gate is under way. It lands before each
-    /// ask after it.
-    first: Option<u64>,
     /// The requests to send once every ask was looked at.
     open: Vec<Asking>,
 }
@@ -1249,7 +1250,7 @@ impl Lander {
 
     /// Look at every ask once. `true`: look again now. An ask that waits for
     /// evidence holds up no other. One whose gate is under way lands before those after
-    /// it. Those that lack their gate alone get one, in the order of landing
+    /// it that are not independent of it ([Stack::held_up]). Those that lack their gate alone get one, in the order of landing
     /// ([Ahead], [stack::order]).
     async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
         let s = self.settings.current();
@@ -1442,7 +1443,6 @@ impl Lander {
         lane.stack = Stack::new(s.figures.stack_ahead);
         let mut ahead = Ahead {
             left: s.figures.gates_ahead,
-            first: None,
             open: Vec::new(),
         };
         for (ask, place) in &asks {
@@ -1896,7 +1896,6 @@ impl Lander {
         ahead: &mut Ahead,
     ) -> Result<Next> {
         self.same_evt().await?;
-        lane.stack.busy = ahead.first.is_some();
         let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
         if let Some(why) = self.unsure(lane, ask, &judged).await? {
             judged = Judged {
@@ -1911,22 +1910,31 @@ impl Lander {
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);
-        let lacks_gate = waits && judged.gating && judged.standing.only_gate_open();
+        let only_gate = waits && judged.standing.only_gate_open();
+        let lacks_gate = only_gate && judged.gating;
         let gates = lacks_gate && ahead.left > 0;
         ahead.left -= u32::from(gates);
-        if let Some(change) = judged.change.take() {
+        let change = judged.change.take();
+        if let Some(change) = &change {
             let refused = judged.gating && !judged.running && lane.untaken.contains(&ask.request);
             let ready = judged.standing.holds() || judged.standing.only_gate_open();
             if end.is_none() && ready && judged.stands && !refused {
-                lane.stack.add(&ask.request, ask.pr, &ask.head, &change);
+                lane.stack.add(&ask.request, ask.pr, &ask.head, change);
             }
-            lane.changes.insert(ask.request.clone(), change);
+            lane.changes.insert(ask.request.clone(), change.clone());
         }
         // One that runs keeps its place, whatever the figure is now or the last reply was.
         // Without a builder that takes it, a gate can stay out for long.
-        let next = gates && !lane.untaken.contains(&ask.request);
-        if lacks_gate && judged.running || next {
-            ahead.first.get_or_insert(ask.pr);
+        let taken = !lane.untaken.contains(&ask.request);
+        let next = gates && taken;
+        // Behind another that waits, one that lacks a place, or waits for those under it, keeps
+        // its order too. One whose gate cannot be planned gives up its turn here as well.
+        let kept = lacks_gate || only_gate && judged.on_top;
+        let behind = kept && taken && lane.stack.has_waiters();
+        if lacks_gate && judged.running || next || behind {
+            // A landing ends the round before its requests leave, so a new one goes first.
+            let unsent = next && !judged.running && !judged.open.is_empty();
+            lane.stack.wait(ask.pr, change.clone().filter(|_| !unsent));
         }
         // Judging took a while. A drop or a newer ask can have come since.
         if (!waits || news) && !self.still(r, s, ask).await? {
@@ -1960,9 +1968,10 @@ impl Lander {
             return Ok(Next::Waits);
         }
         if end.is_none()
-            && let Some(first) = ahead.first
+            && let Some(why) = lane.stack.held_up(change.as_ref())
         {
-            let why = format!("#{first} is ahead in the queue, and its gate is under way");
+            // Its pass is not to be voided either.
+            lane.stack.wait(ask.pr, change);
             let body = judged.unproven(ask, place, &why)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;
@@ -2352,6 +2361,7 @@ impl Lander {
         own: &[AskedOn],
         j: &mut Judged,
     ) -> Result<()> {
+        j.on_top = true;
         let planned = match above {
             Above::On(planned) => planned,
             Above::Waits { why, stands } => {
@@ -2466,10 +2476,11 @@ impl Lander {
                         works.insert((unit.to_owned(), platform.clone()), work);
                     }
                 }
-                // Such a pass lets it land now. While one before it is under way it cannot,
+                // Such a pass lets it land now. While one before it holds it up it cannot,
                 // and that one can void the pass: it is gated on top meanwhile, if it can be.
+                let free = lane.stack.held_up(j.change.as_ref()).is_none();
                 let stands = match above {
-                    Above::On(_) => (!lane.stack.busy).then_some(true),
+                    Above::On(_) => free.then_some(true),
                     Above::Waits { stands, .. } => Some(*stands),
                 };
                 if works.len() == target.platforms.len()

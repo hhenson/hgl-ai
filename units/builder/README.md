@@ -79,12 +79,14 @@ whose `standby` check says so, and touches nothing of the lane. It gives any oth
 request back, for the other builder or for itself later, and takes no event. Once the
 other has ended, however it ended, the standby takes the lock and starts as any `serve`
 does: it ends the commands that were left, and then runs the builds that are still
-queued (#3229). A signal ends a standby at once.
+queued (#3229). A signal ends a standby at once. A standby reads its waits again as any
+builder does, with the last good ones for a bad table, but shows none on the hub.
 
 The first SIGTERM or SIGINT does what `handover` does, but writes no control record: no
 queued build starts, those that run finish, and then `serve` ends with exit 0. A
 second signal ends the builds that run as not run (`ended`), also after a handover.
-Queued builds stay queued through both. A signal during a start waits for that start.
+Queued builds stay queued through both. A signal during a start waits for that start. A
+start that fails keeps the lock until the builds that it began have ended.
 The service manager must signal the builder alone and give it that time: with systemd
 `KillMode=mixed` and a long `TimeoutStopSec`. Else systemd also signals each cap, which
 ends its step, and kills what is left after 90 seconds.
@@ -108,6 +110,8 @@ records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
 `remote.checks` and `remote.cap` to paths on the executor. The lane checks
 all three commands there before taking ownership. Tree owns the checkout
 and its removal. The proxy stages requested inputs in remote scratch.
+A stop and a step's time limit also end the setup of the step, such as the copy of
+the helper to the executor.
 A checkout stays with its build until every remote command that may write
 there is proven gone. The build answers at once, and the builder tries to
 free the checkout again every `waits.kept_retry` and at its next start.
@@ -195,6 +199,9 @@ purpose on this host, passed or failed. A step that was stopped does not count.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.
+
+An SDK installation reserves 32 GiB. Once its installer runs it is charged as a running
+step is: what it holds, and a share of the growth still expected.
 
 The build's record has both for each step, `reserved_bytes` and `peak_bytes`, and `build
 status` shows them as `reserved` and `peak`, the latter with the limit. `peak_bytes` is the

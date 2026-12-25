@@ -4,7 +4,7 @@ use crate::{
     build::{check_build_id, new_build_id},
     lane::{Lane, Settings},
     lock::FileLock,
-    service::{Tester, Worker, records, way_out},
+    service::{Tester, Worker, records, resources::IN_FORCE, way_out},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -33,6 +33,7 @@ again RUN                                   run it again
 run --repo REPO --build BUILD [--steps A,B] [--times N] [--keep-going]
                                             run the tests of a build
 override                                    the ways past a stall
+resources [HOST]                            the step figures in force, and what was refused
 recipe FILE                                 read a tests.toml
 health                                      check the settings of this host
 serve                                       be this host's tester
@@ -136,19 +137,28 @@ fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
     cfg: Settings,
+    stops: impl Stream<Item = ()> + Unpin,
+) -> Result<Done> {
+    serve_lane(h, cfg, stops, Lane::new).await
+}
+/// `serve`, with the lane that `lane` makes of the settings once `tester.lock` was tried.
+pub(crate) async fn serve_lane(
+    h: Arc<dyn Hub>,
+    cfg: Settings,
     mut stops: impl Stream<Item = ()> + Unpin,
+    lane: impl FnOnce(Settings) -> Result<Lane>,
 ) -> Result<Done> {
     let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("tester.lock");
     let mut lock = FileLock::try_lock(&path)?;
     let host = cfg.host.clone();
-    let worker = Worker::new(Lane::new(cfg)?);
+    let worker = Worker::new(lane(cfg)?);
     let served: Result<()> = async {
         let (hub, open) = if lock.is_some() {
             // A start waits for a cap that an earlier process left.
             tokio::select! {
-                started = worker.start(h.clone()) => started?,
+                started = begin(&worker, &h) => started?,
                 Some(()) = stops.next() => return Ok(()),
             }
             (h.clone(), None)
@@ -167,13 +177,13 @@ pub(crate) async fn serve(
             .start(Tester::new(contracts, worker.clone()))
             .await?;
         if let Some(open) = open {
-            let begin = async {
+            let take = async {
                 lock = Some(FileLock::wait(path).await?);
                 tracing::info!("the other tester has ended: taking work");
-                worker.start(h.clone()).await
+                begin(&worker, &h).await
             };
             let begun = tokio::select! {
-                begun = begin => begun,
+                begun = take => begun,
                 _ = running.wait(|_| false) => return Ok(running.join().await?),
                 Some(()) = stops.next() => return Ok(running.stop().await?),
             };
@@ -197,6 +207,14 @@ pub(crate) async fn serve(
     drop(lock);
     served?;
     display(json!({"stopped":true}))
+}
+/// Take work, with `tester.lock` held. The step figures come first, however long the hub
+/// takes to give them, so that no queued run starts under those of the host file alone.
+pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+    // Before the host's row is written, which may be another host's.
+    worker.check_identity(h.as_ref())?;
+    worker.follow_figures(h.clone()).await;
+    worker.start(h.clone()).await
 }
 /// Take no more messages and begin no more runs, and wait for those that run.
 async fn finish(
@@ -326,6 +344,20 @@ pub(crate) async fn client(
             }
             if cmd == "flakes" {
                 return display(crate::flakes::rates(rows, h.clock().now())?);
+            }
+            display(rows.into())
+        }
+        // By host: each tester writes its own.
+        "resources" => {
+            let names = match args {
+                [] => h.doc_keys(IN_FORCE).await?,
+                [host] if hgl_ai_kit::hub::is_host(host) => vec![format!("{IN_FORCE}{host}")],
+                _ => bail!("resources [HOST]"),
+            };
+            let mut rows = Vec::new();
+            for name in names {
+                let doc = h.doc_get(&name).await?;
+                rows.push(doc.with_context(|| format!("no {name}"))?.value);
             }
             display(rows.into())
         }

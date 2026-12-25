@@ -1,6 +1,6 @@
 //! Fence the v2 remote owner before reclaiming interrupted work.
 use super::*;
-use crate::waits::Shown;
+use crate::waits::{Live, Shown};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -107,6 +107,32 @@ struct Posted {
     owner: i64,
     #[serde(flatten)]
     shown: Shown,
+}
+
+/// With a bad table: the last good waits, which the hub still has from the builder before.
+async fn restore_waits(h: &dyn Hub, host: &str, waits: &Live) -> Result<()> {
+    let last = h.doc_get(&waits_doc(host)).await?;
+    if let Some(last) = last.and_then(|d| serde_json::from_value::<Posted>(d.value).ok()) {
+        waits.restore(last.shown.in_force);
+    }
+    Ok(())
+}
+
+/// Keep the waits of a standby as the host file has them. It shows none: the document is
+/// the other builder's until this one takes over. Never returns.
+pub(crate) async fn follow_waits(h: &dyn Hub, host: &str, waits: &Live) {
+    let clock = h.clock();
+    let mut restored = false;
+    loop {
+        if !restored {
+            match restore_waits(h, host, waits).await {
+                Ok(()) => restored = true,
+                Err(error) => tracing::warn!(%error, "cannot read the last waits yet"),
+            }
+        }
+        waits.pause(clock.as_ref(), |w| w.reread).await;
+        waits.reread();
+    }
 }
 
 /// Show the waits in force, unless a later start has shown its own.
@@ -374,17 +400,6 @@ impl Worker {
         waits.pause(h.clock().as_ref(), |w| w.look_retry).await;
     }
 
-    /// The waits in force before the first command. With a bad table these are the last
-    /// good ones, which the hub still has from before the restart.
-    async fn restore_waits(&self, h: &dyn Hub) -> Result<()> {
-        let cfg = &self.lane.cfg;
-        let last = h.doc_get(&waits_doc(&cfg.host)).await?;
-        if let Some(last) = last.and_then(|d| serde_json::from_value::<Posted>(d.value).ok()) {
-            cfg.waits.restore(last.shown.in_force);
-        }
-        Ok(())
-    }
-
     /// Read the waits again when it is time, and show a change. `shown` is what the hub
     /// has, `None` after a write that failed.
     async fn next_waits(&self, h: &dyn Hub, owner: i64, shown: &mut Option<Shown>) {
@@ -429,7 +444,9 @@ impl Worker {
         let (epoch, generation) = claim(h.as_ref(), &owner, known).await?;
         self.generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
-        self.restore_waits(h.as_ref()).await?;
+        // Before the first command.
+        let cfg = &self.lane.cfg;
+        restore_waits(h.as_ref(), &cfg.host, &cfg.waits).await?;
         let lane = self.lane.clone();
         tokio::task::spawn_blocking(move || {
             lane.exec
@@ -503,10 +520,7 @@ impl Worker {
                         look.checkouts =
                             worker.looked("checkouts", worker.free_left(h.as_ref()).await);
                     }
-                    if let Err(error) = worker.resume_landings(h.as_ref()).await {
-                        tracing::warn!(%error, "listing the landings needs retry");
-                        worker.retry_landing.notify_one();
-                    }
+                    worker.look_at_landings(h.as_ref()).await;
                 }
             };
             let kept = async {
@@ -573,6 +587,39 @@ mod tests {
         clock.set(clock.now() - chrono::Duration::hours(2));
         let (fourth, _) = claim(&h, OWNER).await.unwrap();
         assert!(Some(fourth) > marker.timestamp_nanos_opt());
+    }
+
+    #[tokio::test]
+    async fn a_standby_has_the_last_good_waits_and_takes_up_a_change() {
+        let (memory, clock) = MemoryHub::scripted();
+        let h = memory.connect("builder");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let set = |wait: &str| {
+            let table = format!("[builder.waits]\nstandby_return = '{wait}'\n");
+            std::fs::write(&file, table).unwrap();
+        };
+        let mut last = Shown::default();
+        last.in_force.standby_return = std::time::Duration::from_secs(9);
+        post_waits(&h, "host-a", 1, &last).await.unwrap();
+        let posted = h.doc_get(&waits_doc("host-a")).await.unwrap().unwrap();
+
+        set("0s");
+        let live = Live::of(file.clone());
+        let mut changes = live.changes();
+        let mut following = std::pin::pin!(follow_waits(&h, "host-a", &live));
+        for secs in [9, 7] {
+            tokio::select! {
+                biased;
+                () = &mut following => unreachable!("the waits are followed for ever"),
+                changed = changes.changed() => changed.unwrap(),
+            }
+            assert_eq!(live.get().standby_return.as_secs(), secs);
+            set("7s");
+            clock.advance(chrono::Duration::seconds(30));
+        }
+        let now = h.doc_get(&waits_doc("host-a")).await.unwrap().unwrap();
+        assert_eq!(now.revision, posted.revision);
     }
 
     #[tokio::test]
