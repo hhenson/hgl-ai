@@ -922,7 +922,7 @@ impl StepContext<'_> {
             parsed,
             unreachable: false,
             host_oom,
-            child_ranges: Vec::from([0..child_end as u64]),
+            child_ranges: std::iter::once(0..child_end as u64).collect(),
         }
     }
 }
