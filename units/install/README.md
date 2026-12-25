@@ -336,7 +336,7 @@ Everything is in `.hgl-v3-single-user` in your home, 0700, and that directory is
 `HOME` of every service and CLI. Of your own files only the definitions
 `Library/LaunchAgents/org.hgl-ai.v3.single.<service>.plist` are written.
 
-**`apply` refuses, and writes and starts nothing, until cap has the single-user rules (#5423).**
+**`apply` refuses, and writes and starts nothing, until the staged cap has the single-user rules (#5423).**
 
 All processes have your UID, so Seatbelt is the only boundary. `apply` therefore first asks
 cap, in each profile that the services use, whether a run is kept from the service's key,
@@ -359,7 +359,8 @@ bridge's turns look there, and in `toolchain/bin`. The workers have `cargo/bin` 
 `.cargo/bin`.
 
 The services' output is in `logs/<service>.log` of the stack. Each start opens it anew and
-runs nothing where it or its directory is a link or not private, or it has a second name.
+runs nothing where it or its directory is a link or not private, where it has a second name,
+or where the stack has lost its empty directory `single-user`, by which cap knows it.
 A cut-off command is run again.
 
 From v2 at `crates/install/src/client/single_user.rs`: the session check, `env -i`, the order

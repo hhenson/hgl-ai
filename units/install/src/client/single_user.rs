@@ -53,14 +53,15 @@ echo confined"#;
 
 /// launchd opens an output path itself and follows what is there, at each login anew. So
 /// the job opens its log: only a private file of its own with one name gets the output.
-/// It is opened from inside `logs`, after the stack and `logs` are seen to be private
-/// directories and no links. Each is compared once it is entered or open, so a swap in
+/// It is opened from inside `logs`, after the stack, [`MARK`] and `logs` are seen to be
+/// private directories and no links. Without [`MARK`], as after a restore that left out
+/// empty directories, cap would hold the runs by the rules of a Mac with accounts. Each is compared once it is entered or open, so a swap in
 /// between is seen. A refusal ends with 0, after which launchd does not try again.
 /// A directory's link count is left out: it changes with what others write there.
 pub(super) const LOGGED: &str = r#"umask 077
 me=$(/usr/bin/id -u)
 form='%d %i %u %Sp'
-for dir in "$1" ./logs; do
+for dir in "$1" ./single-user ../logs; do
 at=$(/usr/bin/stat -f "$form" "$dir")
 cd -P "$dir" || exit 0
 [ "$at" = "$(/usr/bin/stat -f "$form" .)" ] || exit 0
@@ -1329,6 +1330,7 @@ pub(super) mod tests {
         let text = fs::read_to_string(stack.login.file("bridge"))?;
         assert!(!text.contains("StandardOutPath") && !text.contains("StandardErrorPath"));
         assert!(text.contains(&xml(LOGGED)));
+        assert!(LOGGED.contains(&format!(" ./{MARK} ")));
         Ok(())
     }
 

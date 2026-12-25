@@ -13,8 +13,8 @@
 //! the watcher publishes one decision for each hold of a task with a worker. The
 //! coordinator then offers the room.
 use crate::{
-    Live, Task, Tuning, Worker,
-    dispatch::{Kept, Reading, Text},
+    Live, Task, Tuning,
+    dispatch::{Kept, Questions, Reading, Text},
     wake,
 };
 use anyhow::Result;
@@ -106,31 +106,17 @@ pub(crate) async fn text(hub: &dyn Hub, task: &Task) -> Result<Text> {
     })
 }
 
-/// Every open question to the owner, as its thread, from this many reads at
-/// once.
-pub(crate) async fn all(hub: &dyn Hub, reads: usize) -> Result<Vec<Value>> {
-    let keys = hub.doc_keys(THREADS).await?;
-    let mut docs = futures::stream::iter(keys)
-        .map(|key| async move { hub.doc_get(&key).await })
-        .buffered(reads);
-    let mut open = Vec::new();
-    while let Some(doc) = docs.next().await {
-        open.extend(doc?.map(|d| d.value).filter(is_open));
-    }
-    Ok(open)
-}
-
 /// Those of these open questions that are this task's, whose pull requests
 /// these are.
 pub(crate) async fn of(
     hub: &dyn Hub,
     reading: &Reading,
-    open: &[Value],
+    open: &Questions,
     task: &Task,
     pulls: &[u64],
 ) -> Result<Vec<Question>> {
     let (mut found, mut others) = (Vec::new(), Vec::new());
-    for thread in open {
+    for thread in open.threads() {
         let Some(id) = thread["id"].as_str().filter(|id| is_id(id)) else {
             continue;
         };
@@ -283,13 +269,12 @@ pub(crate) async fn set(
 }
 
 /// Whether one of the questions that hold this task does so no longer.
-async fn moved(hub: &dyn Hub, held: &Held) -> Result<bool> {
+async fn moved(hub: &dyn Hub, reading: &Reading, open: &Questions, held: &Held) -> Result<bool> {
     for q in &held.questions {
-        let thread = hub.doc_get(&format!("{THREADS}{}", q.id)).await?;
-        if !thread.is_some_and(|d| is_open(&d.value)) {
+        if open.revision(&q.id).is_none() {
             return Ok(true);
         }
-        if q.text && !mentions(&text(hub, &held.task).await?.body, &q.id) {
+        if q.text && !mentions(&reading.text(hub, &held.task).await?.body, &q.id) {
             return Ok(true);
         }
     }
@@ -297,9 +282,13 @@ async fn moved(hub: &dyn Hub, held: &Held) -> Result<bool> {
 }
 
 /// Wake each listed task of which a question is over.
-async fn look(hub: &dyn Hub, list: &List) -> Result<()> {
+async fn look(hub: &dyn Hub, reading: &Reading, list: &List) -> Result<()> {
+    if list.held.is_empty() {
+        return Ok(());
+    }
+    let open = reading.questions(hub).await?;
     for held in &list.held {
-        if moved(hub, held).await? {
+        if moved(hub, reading, &open, held).await? {
             let (task, at) = (&held.task, held.trigger);
             let id = format!("{OVER}-{at}-{}", crate::review::scope(task));
             let why = "a question to the owner that held the task is over".into();
@@ -319,21 +308,6 @@ pub(crate) fn asked(m: &Message) -> Option<Task> {
         repo: about.repo.clone()?,
         issue: about.issue?,
     })
-}
-
-/// The tasks that the bridges show with a worker.
-async fn with_worker(hub: &dyn Hub) -> Result<BTreeSet<Task>> {
-    let mut tasks = BTreeSet::new();
-    for key in hub.doc_keys("doc.bridge.seat.").await? {
-        let doc = hub.doc_get(&key).await?;
-        if let Some(doc) = doc.filter(|d| d.value["cleared"] != true)
-            && doc.value["seat"]["kind"] == "worker"
-            && let Ok(worker) = Worker::deserialize(&doc.value["seat"])
-        {
-            tasks.insert(worker.task);
-        }
-    }
-    Ok(tasks)
 }
 
 /// The edit that this issue's text stands at. Each edit gives its revision, and
@@ -362,13 +336,12 @@ async fn edit_of(
 }
 
 /// The documents that say why this question holds the task, for an event's ID.
-async fn stands(hub: &dyn Hub, q: &Question, edit: Option<&str>) -> Result<String> {
-    let thread = hub.doc_get(&format!("{THREADS}{}", q.id)).await?;
-    let at = thread.map_or(0, |d| d.revision.0);
-    Ok(match edit.filter(|_| q.text) {
+fn stands(open: &Questions, q: &Question, edit: Option<&str>) -> String {
+    let at = open.revision(&q.id).map_or(0, |r| r.0);
+    match edit.filter(|_| q.text) {
         Some(edit) => format!("{at}-{edit}"),
         None => at.to_string(),
-    })
+    }
 }
 
 /// Say of each hold of a task with a worker that it is there. The coordinator
@@ -379,25 +352,24 @@ async fn stands(hub: &dyn Hub, q: &Question, edit: Option<&str>) -> Result<Strin
 /// that stand, and a restart finds it on the hub.
 async fn tell_asked(
     hub: &dyn Hub,
+    reading: &Reading,
     list: &List,
     told: &mut BTreeSet<String>,
-    tuning: Tuning,
 ) -> Result<()> {
-    let open = all(hub, tuning.document_reads).await?;
+    let open = reading.questions(hub).await?;
     let mut now = BTreeSet::new();
     let tasks = if open.is_empty() {
         BTreeSet::new()
     } else {
-        with_worker(hub).await?
+        reading.with_worker(hub).await?
     };
-    let holding = Box::pin(crate::dispatch::holding(hub, &open, tasks, tuning));
+    let holding = Box::pin(crate::dispatch::holding(hub, reading, &open, tasks));
     for (task, questions) in holding.await? {
         let scope = crate::review::scope(&task);
         // An entry of before #4570 does not say when its hold began.
         let held = list.held.iter().find(|h| h.task == task);
         let held = held.and_then(|h| Some((h, h.since?)));
-        let reading = Reading::new(&Kept::default(), tuning);
-        let edit = edit_of(hub, &reading, &task, &questions).await?;
+        let edit = edit_of(hub, reading, &task, &questions).await?;
         let mut due = Vec::new();
         for q in &questions {
             let listed = held.is_some_and(|(h, _)| {
@@ -405,7 +377,7 @@ async fn tell_asked(
                 known && (!q.text || h.edit == edit)
             });
             if !listed {
-                let at = stands(hub, q, edit.as_deref()).await?;
+                let at = stands(&open, q, edit.as_deref());
                 let why = format!("the question {} to the owner holds the task", q.id);
                 due.push((format!("{ASKED}-{}-{at}-{scope}", q.id), 0, why));
             }
@@ -438,8 +410,9 @@ async fn tell_asked(
 /// Look once at what is listed now, and at the questions that are open.
 pub(crate) async fn wakes(hub: &dyn Hub) -> Result<()> {
     let (list, _) = List::read(hub).await?;
-    look(hub, &list).await?;
-    tell_asked(hub, &list, &mut BTreeSet::new(), Tuning::default()).await
+    let reading = Reading::new(&Kept::default(), Tuning::default());
+    look(hub, &reading, &list).await?;
+    tell_asked(hub, &reading, &list, &mut BTreeSet::new()).await
 }
 
 /// The questions that a text names.
@@ -475,7 +448,7 @@ impl Texts {
 /// a text that names a question, or did, needs a look. A watch gives the
 /// current text first, and a restart resumes from the list. A pull request that
 /// becomes the task's is an event of the coordinator, which lists the hold.
-pub(crate) async fn watch(hub: Arc<dyn Hub>, tuning: Live) -> Result<()> {
+pub(crate) async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Result<()> {
     let mut lists = hub.doc_watch(HELD).await?;
     let mut threads = hub.doc_watch_all(THREADS).await?;
     let mut texts = hub.doc_watch_all(TEXTS).await?;
@@ -492,9 +465,10 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>, tuning: Live) -> Result<()> {
             let Some(thread) = thread else { return Ok(()) };
             thread?;
         }
-        look(hub.as_ref(), &list).await?;
         tuning.refresh();
-        tell_asked(hub.as_ref(), &list, &mut told, tuning.get()).await?;
+        let reading = Reading::new(&kept, tuning.get());
+        look(hub.as_ref(), &reading, &list).await?;
+        tell_asked(hub.as_ref(), &reading, &list, &mut told).await?;
         let mut news = false;
         while !news {
             news = tokio::select! {

@@ -1308,7 +1308,9 @@ echo confined
         let script = if cfg!(target_os = "macos") {
             single_user::LOGGED.to_owned()
         } else {
-            let look = "look() { stat -c \"${1%Sp}A\" \"${2:--}\"; }\n";
+            // There %h is the number of links, and %A the mode in letters.
+            let look = "look() {\nform=$(echo \"$1\" | sed 's/%l/%h/; s/%Sp/%A/')\n\
+                        stat -c \"$form\" \"${2:--}\"\n}\n";
             look.to_owned() + &single_user::LOGGED.replace("/usr/bin/stat -f", "look")
         };
         let dir = Home::new(SINGLE_DIRS)?;
@@ -1364,6 +1366,11 @@ echo confined
         fs::set_permissions(&logs, fs::Permissions::from_mode(0o755))?;
         run()?;
         fs::set_permissions(&logs, fs::Permissions::from_mode(0o700))?;
+        // A restore can leave out the empty directory that cap knows the stack by.
+        let mark = dir.path.join(single_user::MARK);
+        fs::remove_dir(&mark)?;
+        run()?;
+        files::directory(&mark, true)?;
         let moved = dir.path.with_extension("moved");
         fs::rename(&dir.path, &moved)?;
         std::os::unix::fs::symlink(&moved, &dir.path)?;
