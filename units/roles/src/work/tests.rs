@@ -921,29 +921,52 @@ fn conflict_markers_of_a_configured_size_are_refused() {
     assert!(!is_marker("<<<<<<<< x", 7) && !is_marker("<<<<<<<x", 7) && !is_marker("<<", 3));
 }
 
-/// hgl-ai#4997: the labels tell a merge's markers at any size.
+/// hgl-ai#4997: the merge's own result tells its markers, whatever their size.
 #[test]
-fn the_markers_of_a_merge_are_known_by_their_labels_at_any_size() {
+fn the_markers_of_a_merge_are_known_by_their_labels_and_the_sizes_it_used() {
     let (main, base) = ("a1".repeat(20), "b2".repeat(20));
-    let labels = Labels {
-        heads: vec![main.clone()],
-        bases: vec![base.clone()],
-    };
-    for n in [3, 7, 8, 10] {
-        let mark = |c: &str, label: &str| labels.mark(&format!("{} {label}", c.repeat(n)));
+    let short = &base[..7];
+    for n in [1, 3, 7, 8, 10] {
+        let mut labels = Labels {
+            heads: vec![main.clone()],
+            bases: vec![base.clone()],
+            ..Default::default()
+        };
+        let line = |c: &str, label: &str| format!("{} {label}", c.repeat(n));
+        assert!(!labels.mark(&line("<", "HEAD")), "nothing was written");
+        let hunk = format!(
+            "{}\na\n{}\nb\n{}\nc\n{}\n",
+            line("<", "HEAD"),
+            line("|", short),
+            "=".repeat(n),
+            line(">", &main)
+        );
+        labels.read(b"old".to_vec(), &hunk);
+        let mark = |c: &str, label: &str| labels.mark(&line(c, label));
         assert!(mark("<", "HEAD") && mark("<", "HEAD:old name") && mark("<", "HEAD\r"));
         assert!(mark(">", &main) && mark(">", &format!("{main}:new")));
-        assert!(mark("|", &base[..7]) && mark("|", &format!("{}:old", &base[..7])));
+        assert!(mark("|", short) && mark("|", &format!("{short}:old")));
         assert!(mark("|", "merged common ancestors") && mark("|", "empty tree"));
         assert!(!mark("<", "HEADER") && !mark(">", "HEAD") && !mark(">", &base));
         assert!(!mark("|", "cell") && !mark("|", &main[..7]) && !mark("|", ""));
+        assert!(!labels.mark("") && !labels.mark("HEAD") && !labels.mark("<<<HEAD"));
+        // Text of another size is a quote, or a shell's redirection.
+        assert!(!labels.mark(&format!("{} {main}", ">".repeat(n + 1))));
+        assert!(!labels.mark(&format!("{} HEAD", "<".repeat(n + 1))));
+
+        let (own, longer) = ("=".repeat(n), "=".repeat(n + 1));
+        assert!(labels.separator(b"old", &own) && !labels.separator(b"old", &longer));
+        assert!(!labels.separator(b"new", &own), "a heading's line");
+        labels.gone.insert(b"old".to_vec());
+        assert!(labels.separator(b"new", &own) && !labels.separator(b"new", &longer));
+        // The file has such a line of its own too: it is not told from the marker.
+        let mut labels = Labels {
+            heads: vec![main.clone()],
+            ..Default::default()
+        };
+        labels.read(b"old".to_vec(), &format!("Title\n{own}\n{hunk}"));
+        assert!(!labels.separator(b"old", &own) && labels.mark(&line("<", "HEAD")));
     }
-    assert!(!labels.mark("") && !labels.mark("HEAD") && !labels.mark("<<<HEAD"));
-    let none = Labels {
-        heads: vec![],
-        bases: vec![],
-    };
-    assert!(!none.mark("<<<<<<< HEAD") && !none.mark("||||||| empty tree"));
 }
 
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.

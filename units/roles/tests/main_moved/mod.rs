@@ -283,6 +283,49 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
     }
 }
 
+/// hgl-ai#4997: the line between the two sides has no label.
+#[test]
+fn a_separator_left_alone_is_refused_at_any_size_and_path() {
+    for (attributes, keeps) in [
+        ("both -diff conflict-marker-size=10\nmoved -diff\n", "moved"),
+        ("both conflict-marker-size=10\n", "moved"),
+        ("both -diff conflict-marker-size=10\n", "both"),
+        ("", "both"),
+    ] {
+        let f = Fixture::new();
+        f.shared(&[(".gitattributes", attributes), ("both", "base\n")]);
+        f.commit_files(&[("both", "task\n")]);
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        f.land(&[("both", "main\n")]);
+        let before = f.head();
+        f.model(&format!(
+            "grep '^==*$' both >left; rm both; mv left {keeps}; echo settled >>{keeps}; {READY}"
+        ));
+        let r = f.turn(&findings());
+        let refusal = r["round_end"]["refusal"].as_str().unwrap();
+        let why = format!("unresolved conflict: {keeps}:1");
+        assert!(refusal.contains(&why), "{refusal}");
+        assert!(find(&r, "req.builder.run").is_none(), "{r}");
+        assert_eq!((f.head(), f.merges()), (before, 0));
+    }
+}
+
+/// hgl-ai#4997: a quote, a redirection and a heading's line are no markers.
+#[test]
+fn text_like_a_marker_of_another_size_goes_with_the_merge() {
+    let f = Fixture::new();
+    let main = f.conflicting();
+    let notes = format!("> {main}\n< HEAD\nHeading\n=======\n");
+    f.model(&format!(
+        "printf '> {main}\\n< HEAD\\nHeading\\n=======\\n' >notes; echo settled >both; rm gone"
+    ));
+    let r = f.turn(&findings());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+    assert_eq!(f.at(&["show", "HEAD:notes"]), notes);
+}
+
 #[test]
 fn a_failed_run_leaves_no_half_merge() {
     let f = Fixture::new();
