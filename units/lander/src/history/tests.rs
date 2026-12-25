@@ -591,7 +591,7 @@ async fn a_lost_page_does_not_hide_that_evt_was_made_again() {
     let (hub, _) = MemoryHub::scripted();
     let mut h = load(&hub).await;
     let m = event(&hub, "evt.forge.pr", 1).await;
-    h.take(&m, 1).await.unwrap();
+    h.take(&m, &page(1)).await.unwrap();
     let first = format!("{PAGES}{}", h.head.pages[0]);
     put_away_all(&hub, &mut h).await;
     let own = hub.connect("lander");
