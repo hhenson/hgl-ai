@@ -11,7 +11,7 @@ const TOLD_BYTES: usize = 64 << 10;
 
 /// The receipt as an answer has it: of a long `kept` only the directory. The removal's record
 /// on the disk has the whole list.
-fn told(mut receipt: Value) -> Value {
+pub(crate) fn told(mut receipt: Value) -> Value {
     if let Some(copies) = receipt.get_mut("kept").and_then(Value::as_object_mut)
         && json!(copies).to_string().len() > TOLD_BYTES
     {
@@ -132,6 +132,16 @@ fn read_json(path: &Path) -> Option<Value> {
         .and_then(|text| serde_json::from_str(&text).ok())
 }
 
+fn read_optional_json(path: &Path) -> Result<Option<Value>> {
+    match read_record(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|_| invalid("invalid removal record")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(TreeError::io(path, e)),
+    }
+}
+
 fn record_matches_id(record: &Value, key: &str, id: &str) -> Option<Value> {
     let receipt = &record["result"];
     if receipt["key"] != key {
@@ -243,7 +253,7 @@ impl Trees {
                             self.finish_plain(p)?;
                         }
                         self.advance_mark(p, req_life)?;
-                        return Err(self.gone(p, ask.salvage));
+                        return Err(self.gone(p, ask.salvage, ask.life));
                     }
                     None => {
                         return Err(TreeError::Refused("gone", format!("{key} is gone")));
@@ -299,7 +309,7 @@ impl Trees {
             {
                 self.advance_mark(p, req_life)?;
             }
-            return Err(self.gone(p, ask.salvage));
+            return Err(self.gone(p, ask.salvage, ask.life));
         }
         if let Some(req_life) = ask.life {
             let place_life = p.life()?;
@@ -363,17 +373,25 @@ impl Trees {
                     return Ok(Some(Recorded::Done(receipt.clone())));
                 }
             }
-            if let Some(record) = read_json(&p.receipt_path()) {
+            if let Some(record) = read_optional_json(&p.receipt_path())? {
+                if !record.is_object() {
+                    return Err(invalid("invalid main removal record"));
+                }
                 if let Some(receipt) = record_matches_id(&record, &p.key, id) {
                     return Ok(Some(Recorded::Done(receipt)));
                 }
-                if let Some(earlier) = record["earlier"].as_array()
-                    && let Some(receipt) = earlier
-                        .iter()
-                        .rev()
-                        .find(|r| r["key"] == p.key && r["id"].as_str() == Some(id))
-                {
-                    return Ok(Some(Recorded::Done(receipt.clone())));
+                match record.get("earlier") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Array(earlier)) => {
+                        if let Some(receipt) = earlier
+                            .iter()
+                            .rev()
+                            .find(|r| r["key"] == p.key && r["id"].as_str() == Some(id))
+                        {
+                            return Ok(Some(Recorded::Done(receipt.clone())));
+                        }
+                    }
+                    Some(_) => return Err(invalid("invalid main removal history")),
                 }
             }
             return Ok(None);
@@ -493,7 +511,7 @@ impl Trees {
             return Ok(receipt);
         }
         let path = p.receipt_path();
-        if let Some(mut record) = read_json(&path)
+        if let Some(mut record) = read_optional_json(&path)?
             && record["result"]["key"] == p.key
         {
             if let Some(prev) = record["result"]["id"].as_str().map(str::to_owned)
@@ -515,16 +533,21 @@ impl Trees {
     }
 
     /// Previous `--id` receipts of a main tree, kept in `.main/.gone-<repo>` across recreations.
-    pub(crate) fn earlier_main(&self, p: &Place) -> Vec<Value> {
-        let Some(record) = read_json(&p.receipt_path()) else {
-            return Vec::new();
+    /// Fails closed if the record exists on disk and cannot be read.
+    pub(crate) fn earlier_main(&self, p: &Place) -> Result<Vec<Value>> {
+        let Some(record) = read_optional_json(&p.receipt_path())? else {
+            return Ok(Vec::new());
         };
-        let mut earlier = record["earlier"].as_array().cloned().unwrap_or_default();
-        let mut last = record["result"].clone();
+        if !record.is_object() {
+            return Err(invalid("invalid main removal record"));
+        }
+        let mut earlier = match record.get("earlier") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(list)) => list.clone(),
+            Some(_) => return Err(invalid("invalid main removal history")),
+        };
+        let last = told(record["result"].clone());
         if last["key"] == p.key {
-            if let Some(copies) = last.get_mut("kept").and_then(Value::as_object_mut) {
-                copies.retain(|name, _| name == "dir");
-            }
             let mut ids: Vec<String> = record["ids"]
                 .as_array()
                 .into_iter()
@@ -545,13 +568,13 @@ impl Trees {
                 }
             }
         }
-        earlier
+        Ok(earlier)
     }
 
     /// Why there is nothing to remove. A plain request comes at a task's end, where it is
     /// enough that no place is there. The operator's can be one whose first answer was lost:
     /// it hears what that removal did, or that none is known.
-    fn gone(&self, p: &Place, salvage: bool) -> TreeError {
+    fn gone(&self, p: &Place, salvage: bool, life: Option<u64>) -> TreeError {
         let key = &p.key;
         let gone = || TreeError::Refused("gone", format!("{key} is gone"));
         if !salvage {
@@ -580,7 +603,7 @@ impl Trees {
             return TreeError::Gone(why, Box::new(told(receipt.clone())));
         }
         // A removal of a place that was never made marks the task too, with no receipt.
-        if receipt.is_object() || p.life().map_or(true, |life| life.unknown) {
+        if life.is_some() || receipt.is_object() || p.life().map_or(true, |life| life.unknown) {
             return gone();
         }
         TreeError::Refused(
@@ -658,7 +681,7 @@ impl Trees {
             Default::default()
         };
         let ended_life = if p.task.is_some() {
-            ask.life.unwrap_or(life.life)
+            ask.life.map_or(life.life, |req| req.max(life.life))
         } else {
             life.life
         };
@@ -822,7 +845,7 @@ impl Trees {
             "opened":life.opened,"disposal":"delete",
             "saved":saved.iter().collect::<Vec<_>>(),"files":files});
         if p.task.is_none() {
-            let earlier = self.earlier_main(p);
+            let earlier = self.earlier_main(p)?;
             if !earlier.is_empty() {
                 journal["earlier"] = json!(earlier);
             }

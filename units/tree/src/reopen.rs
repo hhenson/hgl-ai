@@ -153,26 +153,20 @@ impl Place {
     /// last word counts: an older one would let a late request of an ended life in.
     pub fn life_left(&self) -> Life {
         let retired = self.retired();
-        let path = if there(&retired) {
-            let life = retired.join(LIFE);
-            if there(&life) {
-                life
-            } else {
-                self.journal_path(&retired)
-            }
+        if there(&retired) {
+            return self.retired_life_left(&retired);
+        }
+        let life = self.root.join(LIFE);
+        let first = !there(&self.mark()) && !there(&self.numbered());
+        if !there(&life) && there(&self.root) && first {
+            // Its first life, which no record names.
+            return Life::default();
+        }
+        // Of a place that stands, a mark is only that of the life before.
+        let path = if there(&life) || there(&self.root) {
+            life
         } else {
-            let life = self.root.join(LIFE);
-            let first = !there(&self.mark()) && !there(&self.numbered());
-            if !there(&life) && there(&self.root) && first {
-                // Its first life, which no record names.
-                return Life::default();
-            }
-            // Of a place that stands, a mark is only that of the life before.
-            if there(&life) || there(&self.root) {
-                life
-            } else {
-                self.mark()
-            }
+            self.mark()
         };
         let mut text = read(&path).ok().flatten().unwrap_or_default();
         if text["result"]["key"]
@@ -194,6 +188,72 @@ impl Place {
         life
     }
 
+    /// [`Place::life_left`] of a retired place. The removal's journal may end a later life
+    /// than the checkout's own `life.json`; preserve the recorded end even when missing
+    /// salvage files keep the journal from being whole.
+    fn retired_life_left(&self, retired: &Path) -> Life {
+        let own_path = retired.join(LIFE);
+        let journal_path = self.journal_path(retired);
+        let mark_path = self.mark();
+        let own_record = |path: &Path| -> Option<Value> {
+            let v = read(path).ok().flatten()?;
+            if v["superseded"] == true {
+                return None;
+            }
+            if v["result"]["key"]
+                .as_str()
+                .is_some_and(|key| key != self.place_key())
+            {
+                return None;
+            }
+            Some(v)
+        };
+        let journal = own_record(&journal_path).or_else(|| own_record(&mark_path));
+        let own = read(&own_path).ok().flatten();
+        let base = journal.as_ref().or(own.as_ref());
+        let mut life = base
+            .and_then(|v| place::parse::<Life>(v).ok())
+            .unwrap_or_default();
+        if life.branch.is_none() {
+            life.branch = [journal.as_ref(), own.as_ref()]
+                .into_iter()
+                .flatten()
+                .find_map(|v| {
+                    v["result"]["branch"]
+                        .as_str()
+                        .or(v["branch"].as_str())
+                        .map(str::to_owned)
+                });
+        }
+        if life.opened.is_empty()
+            && let Some(opened) = own.as_ref().and_then(|v| v["opened"].as_array()).cloned()
+        {
+            life.opened = opened;
+        }
+        let journal_num = journal.as_ref().and_then(|v| v["life"].as_u64());
+        let journal_unknown = journal
+            .as_ref()
+            .is_none_or(|v| v["unknown"] == true || journal_num.is_none());
+        let own_num = own.as_ref().and_then(|v| v["life"].as_u64());
+        let own_unknown = there(&own_path) && own_num.is_none();
+        let numbered = read(&self.numbered())
+            .ok()
+            .flatten()
+            .and_then(|v| v["life"].as_u64());
+        life.life = [journal_num, own_num, numbered]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(0);
+        life.unknown |= journal_unknown || own_unknown;
+        if let (Some(n), Some(j)) = (numbered, journal_num)
+            && n > j
+        {
+            life.unknown = true;
+        }
+        life
+    }
+
     fn keep_life(&self, life: &Life) -> Result<()> {
         mkdir(&self.root)?;
         publish(&self.root.join(LIFE), life)?;
@@ -209,12 +269,9 @@ impl Place {
         let mut now = self.life()?;
         let mark = read(&self.mark())?.unwrap_or_default();
         // As the mark has them: each alone can name what is left, and a reopening completes
-        // a record without `saved`, as from an earlier version.
-        let mut result = mark["result"].clone();
-        if let Some(copies) = result.get_mut("kept").and_then(Value::as_object_mut) {
-            // The directory shows its files. The list can be long, and each life adds one.
-            copies.retain(|name, _| name == "dir");
-        }
+        // a record without `saved`, as from an earlier version. A long `kept` is trimmed to
+        // its directory (as the answer had it), while a short one stays whole for `--id` replay.
+        let result = crate::retire::told(mark["result"].clone());
         let mut after = json!({"life":now.life,"result":result,"old":mark["old"],
             "saved":mark["saved"],"files":mark["files"],"kept":mark["kept"]});
         if let Some(ids) = mark.get("ids") {

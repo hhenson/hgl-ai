@@ -140,7 +140,7 @@ impl Trees {
         let kept = self.kept_dir(&p.root)?;
         let life = p.life_left();
         let ended_life = if p.task.is_some() && !life.unknown {
-            ask.life.unwrap_or(life.life)
+            ask.life.map_or(life.life, |req| req.max(life.life))
         } else {
             life.life
         };
@@ -170,7 +170,7 @@ impl Trees {
             "unknown":life.unknown,"opened":life.opened,"disposal":"keep",
             "kept":kept.path(),"saved":[kept.path()],"files":files,"why":reason(why)});
         if p.task.is_none() {
-            let earlier = self.earlier_main(p);
+            let earlier = self.earlier_main(p)?;
             if !earlier.is_empty() {
                 journal["earlier"] = json!(earlier);
             }
@@ -281,7 +281,7 @@ impl Trees {
             None => {
                 let life = p.life_left();
                 let ended_life = if p.task.is_some() && !life.unknown {
-                    ask.life.unwrap_or(life.life)
+                    ask.life.map_or(life.life, |req| req.max(life.life))
                 } else {
                     life.life
                 };
@@ -324,7 +324,7 @@ impl Trees {
                     journal["result"]["kept"] = copies;
                 }
                 if p.task.is_none() {
-                    let earlier = self.earlier_main(p);
+                    let earlier = self.earlier_main(p)?;
                     if !earlier.is_empty() {
                         journal["earlier"] = json!(earlier);
                     }

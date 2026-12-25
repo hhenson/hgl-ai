@@ -481,3 +481,162 @@ fn make_and_copy_report_earlier_salvages_while_they_remain() {
     fs::rename(&kept_dir, f.root.join("dealt-with")).unwrap();
     assert!(f.ok(&["make"], of(73)).get("saved").is_none());
 }
+
+/// Review of #5335: moving a salvage patch away after a cut-short removal of a later life
+/// must not let recovery drop the mark back to the checkout's own earlier life.
+#[test]
+fn recovery_after_a_lost_patch_preserves_the_recorded_ended_life() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], of(70)));
+    fs::write(worker.join("src/draft"), "draft").unwrap();
+    f.free(KEY, turn("impl"));
+    let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
+    let blocked = reference.with_extension("lock");
+    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    fs::write(&blocked, "held").unwrap();
+    f.err(
+        &["remove", KEY, "--salvage", "--life", "80", "--id", "req-80"],
+        Value::Null,
+        "tree",
+    );
+    assert!(retired.is_dir());
+
+    // Move the patch away so `is_whole` fails, then clear the ref lock.
+    let mark_path = f.root.join("work/.tasks/.removed-demo#12");
+    let mark: Value = serde_json::from_slice(&fs::read(&mark_path).unwrap()).unwrap();
+    let patch = PathBuf::from(mark["result"]["salvage"].as_str().unwrap());
+    fs::rename(&patch, f.root.join("moved.patch")).unwrap();
+    fs::remove_file(&blocked).unwrap();
+
+    // A late removal of life 70 must not take over or lower the ended life to 70.
+    f.err(
+        &["remove", KEY, "--salvage", "--life", "70"],
+        Value::Null,
+        "gone",
+    );
+    assert!(retired.is_dir());
+
+    // Retrying the original removal finishes recovery and keeps life 80 ended.
+    let kept = f.ok(
+        &["remove", KEY, "--salvage", "--life", "80", "--id", "req-80"],
+        Value::Null,
+    );
+    assert_eq!(kept["life"], 80);
+    assert_eq!(kept["id"], "req-80");
+    assert_eq!(kept["repeated"], true);
+    assert!(!retired.exists());
+    f.err(&["make"], of(80), "removed");
+    assert_eq!(f.ok(&["make"], of(81))["reused"], false);
+}
+
+/// Review of #5335: an unreadable `.main/.gone-<repo>` fails closed instead of counting as
+/// empty history and allowing a duplicate removal or overwriting earlier ids.
+#[test]
+fn an_unreadable_main_receipt_fails_closed() {
+    const MAIN: &str = "host-a=demo";
+    let f = Fixture::new();
+    let ask = json!({"kind":"main","repo":"demo","user":build()});
+    let main = dir(&f.ok(&["make"], ask.clone()));
+    f.free(MAIN, build());
+    let first = f.ok(&["remove", MAIN, "--id", "main-a"], Value::Null);
+    let mut expected = first.clone();
+    expected["repeated"] = true.into();
+
+    f.ok(&["make"], ask);
+    f.free(MAIN, build());
+    let gone = f.root.join("work/.main/.gone-demo");
+    let saved = fs::read(&gone).unwrap();
+
+    // Corrupted JSON and a directory in place of `.gone-demo` both refuse removal.
+    fs::write(&gone, "{").unwrap();
+    for args in [
+        &["remove", MAIN][..],
+        &["remove", MAIN, "--id", "main-a"][..],
+        &["remove", MAIN, "--id", "main-b"][..],
+        &["remove", MAIN, "--salvage", "--id", "main-b"][..],
+    ] {
+        f.err(args, Value::Null, "bad-request");
+        assert!(main.join("src/README").is_file(), "{args:?}");
+        assert_eq!(fs::read_to_string(&gone).unwrap(), "{", "{args:?}");
+    }
+    fs::remove_file(&gone).unwrap();
+    fs::create_dir(&gone).unwrap();
+    for args in [
+        &["remove", MAIN][..],
+        &["remove", MAIN, "--id", "main-a"][..],
+        &["remove", MAIN, "--id", "main-b"][..],
+        &["remove", MAIN, "--salvage", "--id", "main-b"][..],
+    ] {
+        f.err(args, Value::Null, "tree");
+        assert!(main.join("src/README").is_file(), "{args:?}");
+        assert!(gone.is_dir(), "{args:?}");
+    }
+
+    // Restoring `.gone-demo` restores replay of `main-a` and preserves it across `main-b`.
+    fs::remove_dir(&gone).unwrap();
+    fs::write(&gone, saved).unwrap();
+    assert_eq!(
+        f.ok(&["remove", MAIN, "--id", "main-a"], Value::Null),
+        expected
+    );
+    assert!(main.join("src/README").is_file());
+    let second = f.ok(&["remove", MAIN, "--id", "main-b"], Value::Null);
+    assert_eq!(second["id"], "main-b");
+    assert_eq!(
+        f.ok(&["remove", MAIN, "--id", "main-a"], Value::Null),
+        expected
+    );
+}
+
+/// Review of #5335: on a never-made task, `remove --salvage --life N` marks life N and
+/// answers `gone`, while `remove --salvage` without `--life` keeps `no-place`.
+#[test]
+fn salvage_remove_of_never_made_task_answers_gone_with_life_and_no_place_without() {
+    let f = Fixture::new();
+    f.err(&["remove", KEY, "--salvage"], Value::Null, "no-place");
+
+    let f = Fixture::new();
+    f.err(
+        &["remove", KEY, "--salvage", "--life", "70"],
+        Value::Null,
+        "gone",
+    );
+    f.err(&["make"], of(70), "removed");
+    assert_eq!(f.ok(&["make"], of(71))["reused"], false);
+}
+
+/// Review of #5335: replaying an `--id` after a later life opened and removed the place
+/// keeps a small `kept.files` list intact (below the 64 KiB answer limit).
+#[test]
+fn replaying_id_across_later_lives_keeps_small_kept_files() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    fs::write(worker.join("measured.txt"), "42 ms").unwrap();
+    f.free(KEY, turn("impl"));
+
+    let first = f.ok(
+        &["remove", KEY, "--life", "0", "--id", "req-kept"],
+        Value::Null,
+    );
+    assert_eq!(first["kept"]["files"], json!(["demo#12/measured.txt"]));
+    assert_eq!(first["kept"]["left"], json!([]));
+    let immediate = f.ok(
+        &["remove", KEY, "--life", "0", "--id", "req-kept"],
+        Value::Null,
+    );
+    assert_eq!(immediate["repeated"], true);
+    assert_eq!(immediate["kept"], first["kept"]);
+
+    f.ok(&["make"], of(70));
+    f.free(KEY, turn("impl"));
+    f.ok(
+        &["remove", KEY, "--life", "70", "--id", "req-70"],
+        Value::Null,
+    );
+
+    let later = f.ok(
+        &["remove", KEY, "--life", "0", "--id", "req-kept"],
+        Value::Null,
+    );
+    assert_eq!(later, immediate);
+}
