@@ -301,6 +301,16 @@ pub(crate) fn lost_key(repo: &str, id: &str) -> Result<String> {
     Ok(format!("doc.lander.lost.{}.{id}", token(repo)?))
 }
 
+/// The documents of the lost asks whose refusal is still to be stated.
+pub(crate) fn owed_under(repo: &str) -> Result<String> {
+    Ok(format!("doc.lander.owed.{}.", token(repo)?))
+}
+
+pub(crate) fn owed_key(repo: &str, id: &str) -> Result<String> {
+    ensure!(hub::is_id(id), "invalid Land id");
+    Ok(format!("{}{id}", owed_under(repo)?))
+}
+
 pub(crate) fn place_key(repo: &str, seq: u64) -> Result<String> {
     Ok(format!("doc.lander.place.{}.{seq}", token(repo)?))
 }

@@ -11,6 +11,9 @@ use std::pin::Pin;
 
 const COPY: &str = "doc.lander.renewal.demo.renew-1";
 const PLAN: &str = "doc.lander.renewal.demo.renew-1.plan";
+/// Of the ask of 34: that it was refused, and that this is still to be stated.
+const LOST: &str = "doc.lander.lost.demo.land-34";
+const OWED: &str = "doc.lander.owed.demo.land-34";
 
 fn receiver(fleet: &Fleet) -> Result<String> {
     let id = fleet.rig.primary.path().join("hooks/id");
@@ -1122,6 +1125,57 @@ async fn take_refused_id(fleet: &Fleet, request: &str) -> Result<()> {
     Ok(())
 }
 
+async fn is_owed(fleet: &Fleet) -> Result<bool> {
+    Ok(fleet.hub("lander").doc_get(OWED).await?.is_some())
+}
+
+/// The refusal of 34 is owed, by a document of which one part is damaged, and the queue has
+/// the ask as open. It is told and does not land.
+#[tokio::test]
+async fn an_ask_whose_refusal_is_owed_is_told_and_does_not_land() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    left_queued(&fleet).await?;
+    let main = fleet.on(MAIN).await?;
+    let target = json!({"pr":34,"head":fleet.rig.staged.head,"issue":0});
+    fleet.hub("lander").doc_create(OWED, target).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let told = |hub: &MemoryHub| emptied(hub) && !refused(hub).is_empty();
+    retried(&fleet, &lander, &hub, &idle, told).await;
+    assert_eq!(refused(&hub), ["land-34"]);
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, main);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The attempt of 34 missed, and its refusal is owed. Then the queue is damaged and renewed
+/// again, and knows nothing of the ask. It stays owed, and is not taken when it comes again.
+#[tokio::test]
+async fn an_owed_refusal_outlives_another_renewal() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    left_open(&fleet, &hub, false).await?;
+    let (at, _) = edit(&fleet, |value| value["dropping"] = json!(7)).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at).await?);
+    take_refused_id(&fleet, "land-34").await?;
+    let missed = |hub: &MemoryHub| attempt_of(hub)["state"] == "Missed";
+    retried(&fleet, &lander, &hub, &idle, missed).await;
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+
+    let (at, _) = edit(&fleet, |value| value["accepted"]["land-34"] = json!(7)).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal_by(&fleet, "renew-2", at, &receiver(&fleet)?).await?);
+    assert!(is_owed(&fleet).await?);
+    assert_eq!(last_of(&hub, LOST), json!({"request":"land-34"}));
+    let why = refusal(fleet.ask("coordinator", fleet.landing()).await?);
+    assert!(why.contains("refused before"), "{why}");
+    assert_eq!(fleet.asks().await?, json!([]));
+    running.stop().await?;
+    Ok(())
+}
+
 /// The attempt of 34 missed, and its own refusal cannot be stated. The miss is saved, the
 /// refusal stays owed, and 35 lands.
 #[tokio::test]
@@ -1134,7 +1188,7 @@ async fn a_miss_whose_refusal_cannot_be_stated_holds_up_no_other_ask() -> Result
     take_refused_id(&fleet, "land-34").await?;
     let missed = |hub: &MemoryHub| attempt_of(hub)["state"] == "Missed";
     retried(&fleet, &lander, &hub, &idle, missed).await;
-    assert_eq!(last_of(&hub, KEY)["owed"][0]["request"], "land-34");
+    assert!(is_owed(&fleet).await?);
 
     let (head, facts) = second_change(&fleet).await?;
     let turn = |m: &Message| m.env.kind == "evt.bridge.turn";
@@ -1148,7 +1202,7 @@ async fn a_miss_whose_refusal_cannot_be_stated_holds_up_no_other_ask() -> Result
     let landed = stated(&hub, LANDED).pop().unwrap();
     assert_eq!(landed.env.about.unwrap().pr, Some(35));
     assert!(refused(&hub).is_empty());
-    assert_eq!(last_of(&hub, KEY)["owed"][0]["request"], "land-34");
+    assert!(is_owed(&fleet).await?);
     running.stop().await?;
     Ok(())
 }
@@ -1157,7 +1211,6 @@ async fn a_miss_whose_refusal_cannot_be_stated_holds_up_no_other_ask() -> Result
 /// lost is marked, also over a mark that names another, and its refusal is owed.
 #[tokio::test]
 async fn an_event_that_only_has_the_id_of_a_refusal_is_none() -> Result<()> {
-    const MARK_34: &str = "doc.lander.lost.demo.land-34";
     for lost in [false, true] {
         let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
         left_queued(&fleet).await?;
@@ -1169,20 +1222,19 @@ async fn an_event_that_only_has_the_id_of_a_refusal_is_none() -> Result<()> {
         .await?;
         if lost {
             let other = json!({"request":"another-id"});
-            fleet.hub("lander").doc_create(MARK_34, other).await?;
+            fleet.hub("lander").doc_create(LOST, other).await?;
         }
         let (_lander, running) = fleet.start(fleet.site()).await?;
         done(renewal(&fleet, at).await?);
         assert!(refused(&hub).is_empty());
-        let (asks, saved) = (fleet.asks().await?, last_of(&hub, KEY));
+        let asks = fleet.asks().await?;
+        assert_eq!(is_owed(&fleet).await?, lost);
         if lost {
             assert_eq!(asks, json!([]));
-            assert_eq!(saved["owed"][0]["request"], "land-34");
-            assert_eq!(last_of(&hub, MARK_34), json!({"request":"land-34"}));
+            assert_eq!(last_of(&hub, LOST), json!({"request":"land-34"}));
         } else {
             assert_eq!(asks[0]["request"], "land-34");
-            assert!(saved.get("owed").is_none());
-            assert_eq!(last_of(&hub, MARK_34), Value::Null);
+            assert_eq!(last_of(&hub, LOST), Value::Null);
         }
         running.stop().await?;
     }

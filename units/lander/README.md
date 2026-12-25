@@ -96,8 +96,9 @@ it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ
 `doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
 head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`, and what an override dropped or set
 aside to `doc.lander.dropped.<repo>.<override id>`. `doc.lander.lost.<repo>.<id>` says for good
-that a `queue-renew` refused the ask or found it refused. Each write moves at most 32 of
-each, so the document of an earlier lander gets smaller step by step (#3776).
+that a `queue-renew` refused the ask or found it refused, and `doc.lander.owed.<repo>.<id>`
+that this is still to be stated. Each write moves at most 32 of each, so the document of an
+earlier lander gets smaller step by step (#3776).
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. No fact is
@@ -439,8 +440,9 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   refused at the head that Forge last named, and `set_aside` says so: a coordinator that still
   waits does so at that head, and after a push it asks anew. If none of it is known, nobody is
   told. Then push anew, or use `merge`.
-  Where the refusal cannot be stated, as another event has its ID, the dispatch document keeps
-  the ask in `owed`. Each round tries again, the health check says why, and no other ask waits.
+  Where the refusal cannot be stated, as another event has its ID, `doc.lander.owed.<repo>.<id>`
+  stays with the pull request, head and issue. Each round tries again, the health check says why,
+  and no other ask waits. An entry of such an ask in the queue leaves it first.
   One that only the public queue, an accepted request or the attempt names is passed over where
   its asker has heard: its landing is stated in a later second than the ask, it was dropped, or a newer ask took its place.
 - **The rest** is kept row by row. A gate whose base is no commit ID is dropped and asked for
