@@ -1196,8 +1196,9 @@ mod tests {
         assert!(kept_out(&io::ErrorKind::PermissionDenied.into(), || Ok(())));
     }
 
-    /// The test starts itself in a profile that hides the locks, as cap's does.
-    #[cfg(target_os = "macos")]
+    /// The test starts itself in a profile that hides the locks, as cap's does. A
+    /// builder's own sandbox allows no second one: there it checks nothing.
+    #[cfg(all(target_os = "macos", feature = "integration"))]
     #[test]
     fn seatbelt_keeps_a_turn_from_the_lock_beside() {
         const LOGIN: &str = "SEAT_AGY_TEST_KEPT_OUT";
@@ -1208,6 +1209,10 @@ mod tests {
         .unwrap();
         if let Some(login) = std::env::var_os(LOGIN) {
             assert!(lock_beside(Path::new(&login), &b).unwrap().is_none());
+            return;
+        }
+        if crate::agy::command::seatbelt() {
+            eprintln!("skipped: already in a sandbox");
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -1229,7 +1234,11 @@ mod tests {
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&ran.stdout);
-        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        let why = String::from_utf8_lossy(&ran.stderr);
+        assert!(
+            ran.status.success() && said.contains("1 passed"),
+            "{said}{why}"
+        );
     }
 
     /// The directories of the kept transcripts, by name.
