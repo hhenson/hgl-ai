@@ -21,7 +21,7 @@ fn seat(name: &str) -> Seat {
     Seat::Control { name: name.into() }
 }
 
-fn override_of(way: &str, item: Value) -> Value {
+pub(super) fn override_of(way: &str, item: Value) -> Value {
     json!({"way":way,"item":item,"reason":"it stands still"})
 }
 
@@ -31,9 +31,10 @@ fn at(id: &str, at: impl Into<Value>) -> Value {
 
 /// Ask for a way as the request `id`. Its reply, once there is one.
 fn ask(h: &H, id: &str, body: Value) -> JoinHandle<Value> {
+    let v = if body["way"] == "seat-renew" { 2 } else { 1 };
     let hub = h.p.connect("operator");
     let until = h.p.clock.now() + chrono::Duration::hours(1);
-    let draft = Draft::new("req.bridge.override", body).id(id);
+    let draft = Draft::new("req.bridge.override", body).v(v).id(id);
     tokio::spawn(async move {
         match hub.request(draft, until).await.unwrap() {
             Answer::Reply(m) => m.body,
@@ -62,13 +63,13 @@ async fn answer(h: &H, mut asked: JoinHandle<Value>) -> Value {
 }
 
 /// Ask for a way that is done. Its record.
-async fn done(h: &H, id: &str, body: Value) -> Value {
+pub(super) async fn done(h: &H, id: &str, body: Value) -> Value {
     let reply = answer(h, ask(h, id, body)).await;
     assert_eq!(reply["state"], "done", "{reply}");
     record(h, id).await
 }
 
-async fn refused(h: &H, id: &str, body: Value) -> String {
+pub(super) async fn refused(h: &H, id: &str, body: Value) -> String {
     let reply = answer(h, ask(h, id, body)).await;
     assert_eq!(reply["state"], "refused", "{reply}");
     reply["reason"].as_str().unwrap().to_owned()

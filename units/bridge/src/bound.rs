@@ -393,6 +393,11 @@ impl Bound {
                     || bindings::unstated(&self.seen, host)))
     }
 
+    /// Whether the command of its turn has not ended.
+    pub fn runs(&self) -> bool {
+        self.running.is_some() && self.done.is_none()
+    }
+
     fn worker(&self) -> bool {
         matches!(self.seat, Seat::Worker { .. })
     }

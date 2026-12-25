@@ -200,8 +200,8 @@ pub(super) async fn start(
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
-    let ways = ways::Ways::new(&bus, &opts, &shown);
     let waiting = passed::Waiting::default();
+    let ways = ways::Ways::new(&bus, &opts, &shown, &waiting);
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
     let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
     // Before the rules are read: they may name only a login that is reported.
@@ -242,6 +242,7 @@ pub(super) async fn start(
     // The service ends with the seat loop, in its error: joining it joins both.
     let mut service = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.beside()))
         .ways(&ways::WAYS)
+        .override_versions(&[1, 2])
         .boot(boot.at, Some(&host))
         .started(bus.hub.clock().now());
     // The kit reads no id itself where it is given the boot.

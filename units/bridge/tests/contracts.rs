@@ -236,7 +236,37 @@ async fn seed_ways(hub: &dyn kit::Hub, sender: &dyn kit::Hub) -> kit::hub::Resul
             hub.doc_create(&name, json!({"note":id,"seat":to})).await?;
         }
     }
+    // Each is by the contract, and the bridge's own reader refuses its event.
+    for (_, seat) in unread_seats() {
+        let parts: kit::hub::Seat = serde_json::from_value(seat.clone()).unwrap();
+        let mut doc = json!({"seat":seat,"events":[{}]});
+        if seat["kind"] != "control" {
+            doc["repo"] = seat["repo"].clone();
+            doc["issue"] = seat["issue"].clone();
+            doc["bindings"] = json!([]);
+        }
+        let name = format!("doc.bridge.seat.{}", parts.key().unwrap());
+        hub.doc_create(&name, doc).await?;
+    }
     Ok(())
+}
+
+/// The seats that the ok examples of `seat-renew` name, by their files.
+fn unread_seats() -> Vec<(PathBuf, Value)> {
+    let dir = contracts().join("bridge/override.bridge.v2.examples/ok");
+    let files = ["control", "long-key", "topic", "worker"];
+    files
+        .map(|name| {
+            let file = dir.join(format!("seat-renew-{name}.json"));
+            let asked: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let item = &asked["body"]["item"];
+            let seat = match item["id"].as_str() {
+                Some(key) => json!(kit::hub::Seat::from_key(key).unwrap()),
+                None => item["seat"].clone(),
+            };
+            (file, seat)
+        })
+        .into()
 }
 
 /// The accounts and the mix that the ok binds name.
@@ -263,7 +293,8 @@ fn example_rules() -> Value {
 }
 
 /// The contracts, at `to`, with the ok overrides of a tree about one of the played host:
-/// a bridge refuses a tree of another host.
+/// a bridge refuses a tree of another host. The second version's have the ways that it adds,
+/// on this host and at the revisions of [`seed_ways`]: the first's are played already.
 fn with_trees_here(to: PathBuf) -> PathBuf {
     scope::copy(&std::fs::canonicalize(contracts()).unwrap(), &to);
     let of = "bridge/override.bridge.v1.examples";
@@ -274,6 +305,18 @@ fn with_trees_here(to: PathBuf) -> PathBuf {
         let mut asked: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         asked["body"]["item"] = json!({"id":format!("{PLAYED_HOST}=demo=12"),"host":PLAYED_HOST});
         std::fs::write(&file, asked.to_string()).unwrap();
+    }
+    let of = "bridge/override.bridge.v2.examples";
+    std::fs::remove_file(to.join(of)).unwrap();
+    copy_fixtures(&contracts().join(of), &to.join(of));
+    let ok = to.join(of).join("ok");
+    std::fs::remove_dir_all(&ok).unwrap();
+    std::fs::create_dir(&ok).unwrap();
+    for (n, (file, _)) in unread_seats().into_iter().enumerate() {
+        let mut asked: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        asked["body"]["item"]["host"] = json!(PLAYED_HOST);
+        asked["body"]["item"]["at"] = json!(4 + n);
+        std::fs::write(ok.join(file.file_name().unwrap()), asked.to_string()).unwrap();
     }
     to
 }
@@ -294,7 +337,7 @@ async fn service() {
         std::sync::Arc::new(|words| (0, json!({"tree":words[1]})));
     opts.played_tree = Some(tree);
     let sender = std::sync::OnceLock::new();
-    let report = contract::service_with(
+    let mut report = contract::service_with(
         &[with_trees_here(dir.path().join("contracts"))],
         Path::new("unit.toml"),
         |p| {
@@ -313,8 +356,13 @@ async fn service() {
         },
     )
     .await;
+    // The bridge reads these by their places, as `seat-renew` needs them, and follows none.
+    let by_place = "bridge consumes evt.coordinator.decision.v2 but reads no subject of it";
+    report.findings.retain(|found| found != by_place);
     report.assert_clean();
-    assert!(report.played.iter().any(|f| f.ends_with("end-wait.json")));
+    for file in ["end-wait.json", "seat-renew-long-key.json"] {
+        assert!(report.played.iter().any(|f| f.ends_with(file)), "{file}");
+    }
 }
 
 fn demo() -> kit::About {

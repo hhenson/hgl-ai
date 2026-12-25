@@ -261,6 +261,7 @@ hgl-ai bridge override deliver NOTE --at REVISION|none --reason TEXT [--thread I
 hgl-ai bridge override drop NOTE --at REVISION|none --reason TEXT ...
 hgl-ai bridge override move NOTE SEAT --at REVISION|none --reason TEXT ...
 hgl-ai bridge override ready REPO#N HEAD [--pr N] --reason TEXT ...
+hgl-ai bridge override seat renew SEAT --at REVISION --host HOST --reason TEXT ...
 hgl-ai bridge override tree remove TREE --reason TEXT ...
 hgl-ai bridge override tree set-branch TREE BRANCH --reason TEXT ...
 hgl-ai bridge override turns REPO#N --reason TEXT ...
@@ -315,7 +316,7 @@ without its group is one of these.
 | A Ready that a faulty release test keeps back | the task's status | `ready` |
 | A tree outlived its task, or stands at the wrong branch | `hgl-ai tree list` | `tree remove` (its work is saved first), `tree set-branch`. Neither goes under a turn |
 | A reader's chain of a task's turns has a gap | the lander's status | `turns` |
-| A seat's document cannot be read | `seat-documents`, with its revision and the command | `seat renew`, which no bridge serves yet (hgl-ai#4397) |
+| A seat's document cannot be read | `seat-documents`, with its revision and the command | `seat renew` |
 | The drain record cannot be read | the check `drains` | None is needed: the start writes it again |
 | A message cannot be taken | the kit's check `messages` | `skip`, then `unskip` |
 | The hub cannot be reached | exit 10, `health` | None here: each way needs the hub |
@@ -351,6 +352,23 @@ without its group is one of these.
   takes a task's tree alone: a main tree stands at `main`, a test, debug or gate tree at a
   commit.
 - `turns` leaves out what is no end of the document's own seat and task: `left_out` in the record.
+- `seat renew` (`src/ways/renew.rs`, `override.bridge.v2`; the other ways go as v1) rewrites a
+  seat's document that this bridge cannot read. Health's `seat-documents` states the command.
+  The raw document is kept first in `doc.bridge.before.<request>`, the record's `before`; one
+  too large for the record is only there, and the record says so. Then each part that the
+  contract and `seat::check` take alone stays as it was, and the document's `renewed` names
+  the others, as do the record's `set_aside` and the command. Where the result still cannot be
+  read, or is too large, only the seat, its binding numbers and `renewed` are written.
+  - `voided` gets each number that no kept binding has. The highest is read from
+    `evt.coordinator.decision` and `evt.bridge.turn` where the raw document does not have
+    every number up to its highest.
+  - Without all of `bindings`, `voided`, `ended`, `closing` and `cleared` each kept binding is
+    void, and the coordinator binds the worker again. A turn of such a binding gets its end
+    too, as no bridge would end it and a bind waits for it.
+  - A turn that cannot be read gets its end from its published start, `failed` by `restart`. A
+    writer's then owes its round end on its host, as after a restart.
+  - It is refused where a turn of the seat runs here, as the seat loop last looked, and for a
+    control seat that another host may have written within the lease's two minutes.
 
 ## Notes that wait
 

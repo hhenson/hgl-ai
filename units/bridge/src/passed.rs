@@ -334,13 +334,32 @@ pub(super) fn held_back(
 }
 
 /// For health: the notes that are kept back here, as last looked at, and the seats
-/// that their documents hold.
+/// that their documents hold. For the way past those: the turns that run here.
 #[derive(Clone, Default)]
-pub(super) struct Waiting(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<seat::Unread>>>);
+pub(super) struct Waiting(
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<seat::Unread>>>,
+    Arc<Mutex<Runs>>,
+);
+
+/// The seats whose turns run: a topic by its record, any other by its name.
+#[derive(Default)]
+struct Runs {
+    names: BTreeSet<String>,
+    topics: Vec<Document>,
+}
 
 impl Waiting {
     pub fn set(&self, rows: Vec<String>) {
         *self.0.lock().unwrap() = rows;
+    }
+
+    /// Whether a turn of the seat `name` ran as the seat loop last looked. A turn starts
+    /// from a document that can be read, so none starts after one that cannot.
+    pub fn runs(&self, bus: &Bus, name: &str) -> bool {
+        let runs = self.2.lock().unwrap();
+        let doc = bus.bound.open(name);
+        runs.names.contains(name) || runs.topics.iter().any(|run| Arc::ptr_eq(run, &doc))
     }
 
     pub fn check_seats(&self, host: &str) -> Check {
@@ -401,5 +420,24 @@ impl Bridge {
             rows.extend(bound.unread.as_ref().map(|u| (name, u)));
         }
         *self.waiting.1.lock().unwrap() = rows.into_values().cloned().collect();
+        self.list_runs();
+    }
+
+    fn list_runs(&self) {
+        let mut runs = Runs::default();
+        for (name, seat) in self.seats.iter().filter(|(_, seat)| seat.done.is_none()) {
+            let Some(run) = &seat.running else {
+                continue;
+            };
+            match &run.topic {
+                Some(topic) => runs.topics.push(topic.clone()),
+                None => {
+                    runs.names.insert(name.clone());
+                }
+            }
+        }
+        let bound = self.bound.iter().filter(|(_, bound)| bound.runs());
+        runs.names.extend(bound.map(|(name, _)| name.clone()));
+        *self.waiting.2.lock().unwrap() = runs;
     }
 }
