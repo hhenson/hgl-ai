@@ -2009,169 +2009,294 @@ impl SingleVal {
     }
 }
 
+type VarKey = (usize, String);
+type WorldMap = BTreeMap<VarKey, SingleVal>;
+
+/// One connected component of correlated variables (`<= MAX_PATH_CANDIDATES` joint worlds).
+/// Independent variables stay in separate groups so sequential branches on unrelated locals
+/// never cross-multiply, while variables mutated in the same branch or combined in one call
+/// share a group and stay correlated.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct World {
-    scopes: Vec<BTreeMap<String, SingleVal>>,
+struct Group {
+    keys: BTreeSet<VarKey>,
+    worlds: CandidateSet<WorldMap>,
 }
 
-impl World {
-    fn new() -> Self {
+impl Group {
+    fn singleton(key: VarKey, val: SingleVal) -> Self {
+        let mut keys = BTreeSet::new();
+        keys.insert(key.clone());
+        let mut map = BTreeMap::new();
+        map.insert(key, val);
         Self {
-            scopes: vec![BTreeMap::new()],
+            keys,
+            worlds: CandidateSet::singleton(map),
         }
-    }
-
-    fn push_scope(&mut self) {
-        self.scopes.push(BTreeMap::new());
-    }
-
-    fn define(&mut self, name: &str, val: SingleVal) -> Option<SingleVal> {
-        self.scopes
-            .last_mut()
-            .and_then(|frame| frame.insert(name.to_owned(), val))
-    }
-
-    fn assign(&mut self, name: &str, val: SingleVal) {
-        for frame in self.scopes.iter_mut().rev() {
-            if let Some(slot) = frame.get_mut(name) {
-                *slot = val;
-                return;
-            }
-        }
-        if let Some(frame) = self.scopes.first_mut() {
-            frame.insert(name.to_owned(), val);
-        }
-    }
-
-    fn get(&self, name: &str) -> Option<&SingleVal> {
-        for frame in self.scopes.iter().rev() {
-            if let Some(val) = frame.get(name) {
-                return Some(val);
-            }
-        }
-        None
-    }
-
-    fn get_mut(&mut self, name: &str) -> Option<&mut SingleVal> {
-        for frame in self.scopes.iter_mut().rev() {
-            if let Some(val) = frame.get_mut(name) {
-                return Some(val);
-            }
-        }
-        None
     }
 }
 
-/// Set of reachable correlated variable worlds (`<= MAX_PATH_CANDIDATES`) plus the set of
-/// variable names that differed when world deduplication hit the candidate cap.
+fn insert_world_into(group: &mut Group, world: WorldMap, overflowed: &mut BTreeSet<VarKey>) {
+    if group.worlds.items.contains(&world) {
+        return;
+    }
+    if group.worlds.items.len() < MAX_PATH_CANDIDATES {
+        group.worlds.items.insert(world);
+        return;
+    }
+    group.worlds.overflow = true;
+    if let Some(first) = group.worlds.items.first() {
+        for k in &group.keys {
+            if first.get(k) != world.get(k) {
+                overflowed.insert(k.clone());
+            }
+        }
+    }
+}
+
+fn product_groups(a: Group, b: Group, overflowed: &mut BTreeSet<VarKey>) -> Group {
+    let mut keys = a.keys;
+    keys.extend(b.keys);
+    let mut out = Group {
+        keys,
+        worlds: CandidateSet {
+            items: BTreeSet::new(),
+            overflow: a.worlds.overflow || b.worlds.overflow,
+        },
+    };
+    for wa in &a.worlds.items {
+        for wb in &b.worlds.items {
+            let mut combined = wa.clone();
+            combined.extend(wb.iter().map(|(k, v)| (k.clone(), v.clone())));
+            insert_world_into(&mut out, combined, overflowed);
+        }
+    }
+    out
+}
+
+/// Factored relational state: lexical scope `depth`, independent correlated variable
+/// `groups`, and the exact `(depth, name)` bindings that hit `MAX_PATH_CANDIDATES`.
 #[derive(Clone, PartialEq, Eq)]
 struct FlowState {
-    worlds: CandidateSet<World>,
-    overflowed: BTreeSet<String>,
+    depth: usize,
+    groups: Vec<Group>,
+    overflowed: BTreeSet<VarKey>,
 }
 
 impl FlowState {
     fn new() -> Self {
         Self {
-            worlds: CandidateSet::singleton(World::new()),
+            depth: 0,
+            groups: Vec::new(),
             overflowed: BTreeSet::new(),
         }
     }
 
-    fn empty() -> Self {
-        Self {
-            worlds: CandidateSet::default(),
-            overflowed: BTreeSet::new(),
+    fn push_scope(&mut self) {
+        self.depth += 1;
+    }
+
+    fn find_key(&self, name: &str) -> Option<VarKey> {
+        let mut best: Option<usize> = None;
+        for g in &self.groups {
+            for (d, n) in &g.keys {
+                if n == name && *d <= self.depth && best.is_none_or(|b| *d > b) {
+                    best = Some(*d);
+                }
+            }
+        }
+        best.map(|d| (d, name.to_owned()))
+    }
+
+    fn target_key(&self, name: &str, is_define: bool) -> VarKey {
+        if is_define {
+            (self.depth, name.to_owned())
+        } else {
+            self.find_key(name).unwrap_or_else(|| (0, name.to_owned()))
         }
     }
 
-    fn insert_world(&mut self, world: World) {
-        if self.worlds.items.contains(&world) {
-            return;
+    fn group_of(&self, key: &VarKey) -> Option<usize> {
+        self.groups.iter().position(|g| g.keys.contains(key))
+    }
+
+    fn ensure_same_group(&mut self, k1: &VarKey, k2: &VarKey) -> Option<usize> {
+        let i1 = self.group_of(k1)?;
+        let i2 = self.group_of(k2)?;
+        if i1 == i2 {
+            return Some(i1);
         }
-        if self.worlds.items.len() < MAX_PATH_CANDIDATES {
-            self.worlds.items.insert(world);
-            return;
+        let (hi, lo) = if i1 > i2 { (i1, i2) } else { (i2, i1) };
+        let g_hi = self.groups.remove(hi);
+        let g_lo = self.groups.remove(lo);
+        let merged = product_groups(g_lo, g_hi, &mut self.overflowed);
+        self.groups.push(merged);
+        Some(self.groups.len() - 1)
+    }
+
+    fn detach_key(&mut self, key: &VarKey) -> Vec<SingleVal> {
+        let Some(idx) = self.group_of(key) else {
+            return Vec::new();
+        };
+        let mut g = self.groups.remove(idx);
+        g.keys.remove(key);
+        let mut removed = Vec::new();
+        if g.keys.is_empty() {
+            for mut w in g.worlds.items {
+                if let Some(val) = w.remove(key) {
+                    removed.push(val);
+                }
+            }
+            return removed;
         }
-        self.worlds.overflow = true;
-        if let Some(first) = self.worlds.items.first() {
-            for (f1, f2) in first.scopes.iter().zip(world.scopes.iter()) {
-                for k in f1.keys().chain(f2.keys()) {
-                    if f1.get(k) != f2.get(k) {
-                        self.overflowed.insert(k.clone());
+        let mut projected = Group {
+            keys: g.keys,
+            worlds: CandidateSet {
+                items: BTreeSet::new(),
+                overflow: g.worlds.overflow,
+            },
+        };
+        for mut w in g.worlds.items {
+            if let Some(val) = w.remove(key) {
+                removed.push(val);
+            }
+            insert_world_into(&mut projected, w, &mut self.overflowed);
+        }
+        self.groups.push(projected);
+        self.groups.sort();
+        removed
+    }
+
+    fn drop_top_scope(&mut self) {
+        let d = self.depth;
+        let to_drop: Vec<VarKey> = self
+            .groups
+            .iter()
+            .flat_map(|g| g.keys.iter().filter(|(kd, _)| *kd == d).cloned())
+            .collect();
+        for key in to_drop {
+            self.detach_key(&key);
+            self.overflowed.remove(&key);
+        }
+        self.depth = self.depth.saturating_sub(1);
+        self.groups.sort();
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        *self = Self::merge(vec![self.clone(), other.clone()]);
+    }
+
+    fn merge(branches: Vec<Self>) -> Self {
+        if branches.is_empty() {
+            return Self::new();
+        }
+        if branches.len() == 1 {
+            return branches.into_iter().next().unwrap();
+        }
+        let depth = branches[0].depth;
+        let mut overflowed = BTreeSet::new();
+        for b in &branches {
+            overflowed.extend(b.overflowed.iter().cloned());
+        }
+        let mut result_groups = Vec::new();
+        let mut unchanged_keys = BTreeSet::new();
+        for g in &branches[0].groups {
+            if branches[1..].iter().all(|b| b.groups.contains(g)) {
+                unchanged_keys.extend(g.keys.iter().cloned());
+                result_groups.push(g.clone());
+            }
+        }
+        let mut changed_keys = BTreeSet::new();
+        for b in &branches {
+            for g in &b.groups {
+                for k in &g.keys {
+                    if !unchanged_keys.contains(k) {
+                        changed_keys.insert(k.clone());
                     }
                 }
             }
         }
-    }
-
-    fn merge_from(&mut self, other: &Self) {
-        self.worlds.overflow |= other.worlds.overflow;
-        self.overflowed.extend(other.overflowed.iter().cloned());
-        for w in &other.worlds.items {
-            self.insert_world(w.clone());
+        if !changed_keys.is_empty() {
+            let mut merged_changed = Group {
+                keys: changed_keys.clone(),
+                worlds: CandidateSet::default(),
+            };
+            for b in branches {
+                let mut acc: Option<Group> = None;
+                for g in b.groups {
+                    if g.keys.iter().all(|k| unchanged_keys.contains(k)) {
+                        continue;
+                    }
+                    acc = Some(match acc {
+                        None => g,
+                        Some(prev) => product_groups(prev, g, &mut overflowed),
+                    });
+                }
+                let bg = acc.unwrap_or_else(|| Group {
+                    keys: BTreeSet::new(),
+                    worlds: CandidateSet::singleton(BTreeMap::new()),
+                });
+                merged_changed.worlds.overflow |= bg.worlds.overflow;
+                for mut w in bg.worlds.items {
+                    for k in &changed_keys {
+                        w.entry(k.clone()).or_insert(SingleVal::Uninit);
+                    }
+                    insert_world_into(&mut merged_changed, w, &mut overflowed);
+                }
+            }
+            result_groups.push(merged_changed);
         }
-    }
-
-    fn merge(branches: Vec<Self>) -> Self {
-        let mut iter = branches.into_iter();
-        let Some(mut merged) = iter.next() else {
-            return Self::new();
-        };
-        for branch in iter {
-            merged.merge_from(&branch);
+        result_groups.sort();
+        Self {
+            depth,
+            groups: result_groups,
+            overflowed,
         }
-        merged
-    }
-
-    fn push_scope(&mut self) {
-        let mut next = CandidateSet {
-            items: BTreeSet::new(),
-            overflow: self.worlds.overflow,
-        };
-        for w in &self.worlds.items {
-            let mut nw = w.clone();
-            nw.push_scope();
-            next.insert(nw);
-        }
-        self.worlds = next;
-    }
-
-    fn drop_top_scope(&mut self) {
-        let mut next = FlowState::empty();
-        next.worlds.overflow = self.worlds.overflow;
-        next.overflowed = self.overflowed.clone();
-        for w in &self.worlds.items {
-            let mut nw = w.clone();
-            nw.scopes.pop();
-            next.insert_world(nw);
-        }
-        *self = next;
     }
 
     fn has_var(&self, name: &str) -> bool {
-        self.worlds.items.iter().any(|w| w.get(name).is_some())
+        self.find_key(name).is_some()
     }
 
     fn has_path_like(&self, name: &str) -> bool {
-        self.worlds
+        let Some(key) = self.find_key(name) else {
+            return false;
+        };
+        let Some(idx) = self.group_of(&key) else {
+            return false;
+        };
+        self.groups[idx]
+            .worlds
             .items
             .iter()
-            .any(|w| w.get(name).is_some_and(SingleVal::is_path_like))
+            .any(|w| w.get(&key).is_some_and(SingleVal::is_path_like))
     }
 
     fn has_open_options(&self, name: &str) -> bool {
-        self.worlds
+        let Some(key) = self.find_key(name) else {
+            return false;
+        };
+        let Some(idx) = self.group_of(&key) else {
+            return false;
+        };
+        self.groups[idx]
+            .worlds
             .items
             .iter()
-            .any(|w| matches!(w.get(name), Some(SingleVal::OpenOptions)))
+            .any(|w| matches!(w.get(&key), Some(SingleVal::OpenOptions)))
     }
 
     fn has_command(&self, name: &str) -> bool {
-        self.worlds
+        let Some(key) = self.find_key(name) else {
+            return false;
+        };
+        let Some(idx) = self.group_of(&key) else {
+            return false;
+        };
+        self.groups[idx]
+            .worlds
             .items
             .iter()
-            .any(|w| matches!(w.get(name), Some(SingleVal::Command { .. })))
+            .any(|w| matches!(w.get(&key), Some(SingleVal::Command { .. })))
     }
 }
 
@@ -2582,7 +2707,7 @@ fn is_cmd_builder_method(name: &str) -> bool {
     )
 }
 
-type PathEval<'a> = (Option<(PathVal, bool)>, bool, Option<&'a str>);
+type ClassifiedPath = (Option<(PathVal, bool)>, bool, Option<(VarKey, usize)>);
 
 /// Forward lexical-scope and control-flow scanner for unit-anchored path expressions,
 /// `fs::*`/`File::open`, `OpenOptions`, and `Command` builders.
@@ -2595,7 +2720,7 @@ struct FlowScanner<'a, 'b, 'c> {
     hits: &'b mut ReadHits<'c>,
 }
 
-impl<'a> FlowScanner<'a, '_, '_> {
+impl FlowScanner<'_, '_, '_> {
     fn unit_vec(&self) -> Vec<String> {
         self.env.unit_dir.iter().map(|&s| s.to_owned()).collect()
     }
@@ -2671,25 +2796,29 @@ impl<'a> FlowScanner<'a, '_, '_> {
     }
 
     fn pop_scope(&mut self, state: &mut FlowState) {
-        let mut next = FlowState::empty();
-        next.worlds.overflow = state.worlds.overflow;
-        next.overflowed = state.overflowed.clone();
-        for w in &state.worlds.items {
-            let mut nw = w.clone();
-            if let Some(frame) = nw.scopes.pop() {
-                for val in frame.into_values() {
-                    self.flush_cmd_val(val);
-                }
+        let d = state.depth;
+        let to_drop: Vec<VarKey> = state
+            .groups
+            .iter()
+            .flat_map(|g| g.keys.iter().filter(|(kd, _)| *kd == d).cloned())
+            .collect();
+        for key in to_drop {
+            for val in state.detach_key(&key) {
+                self.flush_cmd_val(val);
             }
-            next.insert_world(nw);
+            state.overflowed.remove(&key);
         }
-        *state = next;
+        state.depth = state.depth.saturating_sub(1);
+        state.groups.sort();
     }
 
     fn pop_all(&mut self, state: &mut FlowState) {
-        let depth = state.worlds.items.first().map_or(0, |w| w.scopes.len());
-        for _ in 0..depth {
+        loop {
+            let d = state.depth;
             self.pop_scope(state);
+            if d == 0 {
+                break;
+            }
         }
     }
 
@@ -2702,16 +2831,87 @@ impl<'a> FlowScanner<'a, '_, '_> {
         }
     }
 
-    /// Evaluate a pure path expression `env.code[start..end]` in one `World`.
-    /// Returns `Some((resolved_val, is_derived, source_var))` when the entire slice is a pure
-    /// path expression, or `None` if it contains non-path syntax (such as nested reads).
-    fn eval_path_in_world(
+    fn set_singleton(
+        &mut self,
+        name: &str,
+        is_define: bool,
+        val: SingleVal,
+        state: &mut FlowState,
+    ) {
+        let key = state.target_key(name, is_define);
+        let removed = state.detach_key(&key);
+        if is_define {
+            for prev in removed {
+                self.flush_cmd_val(prev);
+            }
+        }
+        state.overflowed.remove(&key);
+        state.groups.push(Group::singleton(key, val));
+        state.groups.sort();
+    }
+
+    fn move_key_to(
+        &mut self,
+        src_name: &str,
+        target: &str,
+        is_define: bool,
+        state: &mut FlowState,
+    ) {
+        let Some(src_key) = state.find_key(src_name) else {
+            self.set_singleton(target, is_define, SingleVal::Unknown, state);
+            return;
+        };
+        let target_key = state.target_key(target, is_define);
+        if src_key == target_key {
+            return;
+        }
+        let removed = state.detach_key(&target_key);
+        if is_define {
+            for prev in removed {
+                self.flush_cmd_val(prev);
+            }
+        }
+        let src_ov = state.overflowed.remove(&src_key);
+        if src_ov {
+            state.overflowed.insert(target_key.clone());
+        } else {
+            state.overflowed.remove(&target_key);
+        }
+        let Some(idx) = state.group_of(&src_key) else {
+            self.set_singleton(target, is_define, SingleVal::Unknown, state);
+            return;
+        };
+        let mut g = state.groups.remove(idx);
+        g.keys.remove(&src_key);
+        g.keys.insert(target_key.clone());
+        let mut rebuilt = Group {
+            keys: g.keys,
+            worlds: CandidateSet {
+                items: BTreeSet::new(),
+                overflow: g.worlds.overflow,
+            },
+        };
+        for mut w in g.worlds.items {
+            if let Some(val) = w.remove(&src_key) {
+                w.insert(target_key.clone(), val);
+            }
+            insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+        }
+        state.groups.push(rebuilt);
+        state.groups.sort();
+    }
+
+    /// Evaluate a constant (literal or path root) or variable-backed pure path expression
+    /// `env.code[start..end]`. For a constant expression, returns `Some((resolved, true, None))`.
+    /// For a variable-backed expression, returns `Some((None, derived, Some((var_key, after))))`
+    /// after verifying the chain reaches `end`. Returns `None` for non-path expressions.
+    fn classify_path_expr(
         &self,
-        world: &World,
+        state: &FlowState,
         start: usize,
         end: usize,
         allow_literal: bool,
-    ) -> Option<PathEval<'a>> {
+    ) -> Option<ClassifiedPath> {
         let pos = strip_ref_prefix(self.env.code, self.env.no_comments, start, end);
         if pos >= end {
             return None;
@@ -2738,8 +2938,14 @@ impl<'a> FlowScanner<'a, '_, '_> {
             return None;
         }
         let ident = ident_at(self.env.code, pos, end)?;
-        let var = world.get(ident)?;
-        if !var.is_path_like() {
+        let key = state.find_key(ident)?;
+        let idx = state.group_of(&key)?;
+        let all_path_like = state.groups[idx]
+            .worlds
+            .items
+            .iter()
+            .all(|w| w.get(&key).is_some_and(SingleVal::is_path_like));
+        if !all_path_like {
             return None;
         }
         let after = pos + ident.len();
@@ -2752,32 +2958,24 @@ impl<'a> FlowScanner<'a, '_, '_> {
         if dummy_end > end || !self.env.code[dummy_end..end].trim().is_empty() {
             return None;
         }
-        match var {
-            SingleVal::Path(val, dir_ok) => {
-                let (chain_end, resolved) = walk_join_chain(self.env, after, val.clone(), *dir_ok);
-                if chain_end > end || !self.env.code[chain_end..end].trim().is_empty() {
-                    return None;
-                }
-                Some((resolved, derived, Some(ident)))
-            }
-            SingleVal::Uninit | SingleVal::Unknown => Some((None, derived, Some(ident))),
-            SingleVal::OpenOptions | SingleVal::Command { .. } => None,
-        }
+        Some((None, derived, Some((key, after))))
     }
 
-    fn is_pure_path_across(
+    fn eval_var_in_world(
         &self,
-        state: &FlowState,
-        start: usize,
+        world: &WorldMap,
+        key: &VarKey,
+        after: usize,
         end: usize,
-        allow_lit: bool,
-    ) -> bool {
-        !state.worlds.items.is_empty()
-            && state
-                .worlds
-                .items
-                .iter()
-                .all(|w| self.eval_path_in_world(w, start, end, allow_lit).is_some())
+    ) -> Option<(PathVal, bool)> {
+        let SingleVal::Path(val, dir_ok) = world.get(key)? else {
+            return None;
+        };
+        let (chain_end, resolved) = walk_join_chain(self.env, after, val.clone(), *dir_ok);
+        if chain_end > end || !self.env.code[chain_end..end].trim().is_empty() {
+            return None;
+        }
+        resolved
     }
 
     fn check_path_arg(
@@ -2787,26 +2985,29 @@ impl<'a> FlowScanner<'a, '_, '_> {
         (start, end): (usize, usize),
         state: &mut FlowState,
     ) {
-        if self.is_pure_path_across(state, start, end, true) {
-            let mut saw_overflow = false;
-            for w in &state.worlds.items {
-                if let Some((resolved, _, src_var)) = self.eval_path_in_world(w, start, end, true) {
-                    if let Some((val, dir_ok)) = resolved
+        let Some((const_val, _, var_info)) = self.classify_path_expr(state, start, end, true) else {
+            self.scan_expr(start, end, state);
+            return;
+        };
+        if let Some((key, after)) = var_info {
+            if let Some(idx) = state.group_of(&key) {
+                for w in &state.groups[idx].worlds.items {
+                    if let Some((val, dir_ok)) = self.eval_var_in_world(w, &key, after, end)
                         && let Some(parts) = val.resolve(base)
                     {
                         let raw = parts.join("/");
                         self.record_parts(off, &parts, &raw, dir_ok);
                     }
-                    if src_var.is_some_and(|v| state.overflowed.contains(v)) {
-                        saw_overflow = true;
-                    }
                 }
             }
-            if saw_overflow {
+            if state.overflowed.contains(&key) {
                 self.record_overflow(off, "path expression");
             }
-        } else {
-            self.scan_expr(start, end, state);
+        } else if let Some((val, dir_ok)) = const_val
+            && let Some(parts) = val.resolve(base)
+        {
+            let raw = parts.join("/");
+            self.record_parts(off, &parts, &raw, dir_ok);
         }
     }
 
@@ -2816,41 +3017,85 @@ impl<'a> FlowScanner<'a, '_, '_> {
         (a_start, a_end): (usize, usize),
         state: &mut FlowState,
     ) {
-        if self.is_pure_path_across(state, a_start, a_end, true) {
-            let mut next = FlowState::empty();
-            next.worlds.overflow = state.worlds.overflow;
-            next.overflowed = state.overflowed.clone();
-            for w in &state.worlds.items {
-                let mut nw = w.clone();
-                if let Some((resolved, _, src_var)) =
-                    self.eval_path_in_world(w, a_start, a_end, true)
-                {
+        let Some(cmd_key) = state.find_key(cmd_var) else {
+            self.scan_expr(a_start, a_end, state);
+            return;
+        };
+        match self.classify_path_expr(state, a_start, a_end, true) {
+            Some((_, _, Some((src_key, after)))) => {
+                let Some(idx) = state.ensure_same_group(&cmd_key, &src_key) else {
+                    return;
+                };
+                let src_ov = state.overflowed.contains(&src_key);
+                if src_ov {
+                    state.overflowed.insert(cmd_key.clone());
+                }
+                let g = state.groups.remove(idx);
+                let mut rebuilt = Group {
+                    keys: g.keys,
+                    worlds: CandidateSet {
+                        items: BTreeSet::new(),
+                        overflow: g.worlds.overflow,
+                    },
+                };
+                for mut w in g.worlds.items {
+                    let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
                     let new_cwd = resolved.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
-                    if let Some(SingleVal::Command { cwd, dirty, .. }) = nw.get_mut(cmd_var) {
+                    if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
                         *cwd = new_cwd;
                         *dirty = true;
                     }
-                    if src_var.is_some_and(|v| state.overflowed.contains(v)) {
-                        next.overflowed.insert(cmd_var.to_owned());
+                    insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                }
+                state.groups.push(rebuilt);
+                state.groups.sort();
+            }
+            Some((const_val, _, None)) => {
+                let new_cwd = const_val.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
+                let Some(idx) = state.group_of(&cmd_key) else {
+                    return;
+                };
+                let g = state.groups.remove(idx);
+                let mut rebuilt = Group {
+                    keys: g.keys,
+                    worlds: CandidateSet {
+                        items: BTreeSet::new(),
+                        overflow: g.worlds.overflow,
+                    },
+                };
+                for mut w in g.worlds.items {
+                    if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
+                        *cwd = new_cwd.clone();
+                        *dirty = true;
                     }
+                    insert_world_into(&mut rebuilt, w, &mut state.overflowed);
                 }
-                next.insert_world(nw);
+                state.groups.push(rebuilt);
+                state.groups.sort();
             }
-            *state = next;
-        } else {
-            self.scan_expr(a_start, a_end, state);
-            let mut next = FlowState::empty();
-            next.worlds.overflow = state.worlds.overflow;
-            next.overflowed = state.overflowed.clone();
-            for w in &state.worlds.items {
-                let mut nw = w.clone();
-                if let Some(SingleVal::Command { cwd, dirty, .. }) = nw.get_mut(cmd_var) {
-                    *cwd = None;
-                    *dirty = true;
+            None => {
+                self.scan_expr(a_start, a_end, state);
+                let Some(idx) = state.group_of(&cmd_key) else {
+                    return;
+                };
+                let g = state.groups.remove(idx);
+                let mut rebuilt = Group {
+                    keys: g.keys,
+                    worlds: CandidateSet {
+                        items: BTreeSet::new(),
+                        overflow: g.worlds.overflow,
+                    },
+                };
+                for mut w in g.worlds.items {
+                    if let Some(SingleVal::Command { cwd, dirty, .. }) = w.get_mut(&cmd_key) {
+                        *cwd = None;
+                        *dirty = true;
+                    }
+                    insert_world_into(&mut rebuilt, w, &mut state.overflowed);
                 }
-                next.insert_world(nw);
+                state.groups.push(rebuilt);
+                state.groups.sort();
             }
-            *state = next;
         }
     }
 
@@ -2860,48 +3105,96 @@ impl<'a> FlowScanner<'a, '_, '_> {
         (a_start, a_end): (usize, usize),
         state: &mut FlowState,
     ) {
-        if self.is_pure_path_across(state, a_start, a_end, true) {
-            let mut next = FlowState::empty();
-            next.worlds.overflow = state.worlds.overflow;
-            next.overflowed = state.overflowed.clone();
-            for w in &state.worlds.items {
-                let mut nw = w.clone();
-                if let Some((resolved, _, src_var)) =
-                    self.eval_path_in_world(w, a_start, a_end, true)
-                    && let Some(SingleVal::Command { args, dirty, .. }) = nw.get_mut(cmd_var)
-                {
-                    if let Some(pair) = resolved {
-                        args.insert(pair);
-                        *dirty = true;
-                    }
-                    if src_var.is_some_and(|v| state.overflowed.contains(v)) {
-                        args.overflow = true;
-                        *dirty = true;
-                    }
-                }
-                next.insert_world(nw);
-            }
-            *state = next;
-        } else {
+        let Some(cmd_key) = state.find_key(cmd_var) else {
             self.scan_expr(a_start, a_end, state);
+            return;
+        };
+        match self.classify_path_expr(state, a_start, a_end, true) {
+            Some((_, _, Some((src_key, after)))) => {
+                let Some(idx) = state.ensure_same_group(&cmd_key, &src_key) else {
+                    return;
+                };
+                let src_ov = state.overflowed.contains(&src_key);
+                let g = state.groups.remove(idx);
+                let mut rebuilt = Group {
+                    keys: g.keys,
+                    worlds: CandidateSet {
+                        items: BTreeSet::new(),
+                        overflow: g.worlds.overflow,
+                    },
+                };
+                for mut w in g.worlds.items {
+                    let resolved = self.eval_var_in_world(&w, &src_key, after, a_end);
+                    if let Some(SingleVal::Command { args, dirty, .. }) = w.get_mut(&cmd_key) {
+                        if let Some(pair) = resolved {
+                            args.insert(pair);
+                            *dirty = true;
+                        }
+                        if src_ov {
+                            args.overflow = true;
+                            *dirty = true;
+                        }
+                    }
+                    insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                }
+                state.groups.push(rebuilt);
+                state.groups.sort();
+            }
+            Some((const_val, _, None)) => {
+                let Some(pair) = const_val else {
+                    return;
+                };
+                let Some(idx) = state.group_of(&cmd_key) else {
+                    return;
+                };
+                let g = state.groups.remove(idx);
+                let mut rebuilt = Group {
+                    keys: g.keys,
+                    worlds: CandidateSet {
+                        items: BTreeSet::new(),
+                        overflow: g.worlds.overflow,
+                    },
+                };
+                for mut w in g.worlds.items {
+                    if let Some(SingleVal::Command { args, dirty, .. }) = w.get_mut(&cmd_key) {
+                        args.insert(pair.clone());
+                        *dirty = true;
+                    }
+                    insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                }
+                state.groups.push(rebuilt);
+                state.groups.sort();
+            }
+            None => self.scan_expr(a_start, a_end, state),
         }
     }
 
     fn exec_cmd_var(&mut self, cmd_var: &str, off: usize, state: &mut FlowState) {
-        let mut next = FlowState::empty();
-        next.worlds.overflow = state.worlds.overflow;
-        next.overflowed = state.overflowed.clone();
-        for w in &state.worlds.items {
-            let mut nw = w.clone();
-            if let Some(val) = nw.get_mut(cmd_var) {
+        let Some(cmd_key) = state.find_key(cmd_var) else {
+            return;
+        };
+        let Some(idx) = state.group_of(&cmd_key) else {
+            return;
+        };
+        let g = state.groups.remove(idx);
+        let mut rebuilt = Group {
+            keys: g.keys,
+            worlds: CandidateSet {
+                items: BTreeSet::new(),
+                overflow: g.worlds.overflow,
+            },
+        };
+        for mut w in g.worlds.items {
+            if let Some(val) = w.get_mut(&cmd_key) {
                 self.check_command_val(val, off, false);
             }
-            next.insert_world(nw);
+            insert_world_into(&mut rebuilt, w, &mut state.overflowed);
         }
-        if state.overflowed.contains(cmd_var) {
+        if state.overflowed.contains(&cmd_key) {
             self.record_overflow(off, "Command state");
         }
-        *state = next;
+        state.groups.push(rebuilt);
+        state.groups.sort();
     }
 
     fn handle_fs_call(
@@ -2937,33 +3230,6 @@ impl<'a> FlowScanner<'a, '_, '_> {
         }
     }
 
-    fn bind_in_state(
-        &mut self,
-        name: &str,
-        is_define: bool,
-        vals: Vec<(World, SingleVal)>,
-        overflow: bool,
-        overflowed: BTreeSet<String>,
-        state: &mut FlowState,
-    ) {
-        let mut next = FlowState::empty();
-        next.worlds.overflow = overflow;
-        next.overflowed = overflowed;
-        for (mut w, val) in vals {
-            if is_define {
-                if let Some(prev) = w.define(name, val) {
-                    self.flush_cmd_val(prev);
-                }
-            } else {
-                w.assign(name, val);
-            }
-            next.insert_world(w);
-        }
-        *state = next;
-    }
-
-    /// Evaluate `rhs = env.code[start..end]` and bind or assign it to `target` (or return the
-    /// per-world values for a condition `let` binding when `is_define` is `None`).
     fn eval_and_bind(
         &mut self,
         target: &str,
@@ -2974,16 +3240,7 @@ impl<'a> FlowScanner<'a, '_, '_> {
     ) {
         let pos = rust_source::skip_space(self.env.code, start);
         if pos >= end {
-            let vals: Vec<_> = state
-                .worlds
-                .items
-                .iter()
-                .cloned()
-                .map(|w| (w, SingleVal::Unknown))
-                .collect();
-            let mut ov = state.overflowed.clone();
-            ov.remove(target);
-            self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
+            self.set_singleton(target, is_define, SingleVal::Unknown, state);
             return;
         }
         let oo_re = re!(r"^(?:(?:(?:::)?std::)?fs::)?OpenOptions::new\s*\(\s*\)");
@@ -3014,16 +3271,7 @@ impl<'a> FlowScanner<'a, '_, '_> {
             } else {
                 SingleVal::Unknown
             };
-            let vals: Vec<_> = state
-                .worlds
-                .items
-                .iter()
-                .cloned()
-                .map(|w| (w, val.clone()))
-                .collect();
-            let mut ov = state.overflowed.clone();
-            ov.remove(target);
-            self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
+            self.set_singleton(target, is_define, val, state);
             return;
         }
         let cmd_re = re!(r"^(?:(?:(?:::)?std::)?process::)?Command::new\s*\(");
@@ -3034,16 +3282,8 @@ impl<'a> FlowScanner<'a, '_, '_> {
             {
                 self.scan_expr(open + 1, close, state);
                 let tmp = "$cmd_tmp";
-                let unit = self.unit_vec();
-                let mut tmp_state = FlowState::empty();
-                tmp_state.worlds.overflow = state.worlds.overflow;
-                tmp_state.overflowed = state.overflowed.clone();
-                for w in &state.worlds.items {
-                    let mut nw = w.clone();
-                    nw.push_scope();
-                    nw.define(tmp, SingleVal::new_command(pos, unit.clone()));
-                    tmp_state.insert_world(nw);
-                }
+                state.push_scope();
+                self.set_singleton(tmp, true, SingleVal::new_command(pos, self.unit_vec()), state);
                 let calls = method_chain(self.env.code, close + 1);
                 let mut ran = false;
                 let mut chain_end = close + 1;
@@ -3053,54 +3293,67 @@ impl<'a> FlowScanner<'a, '_, '_> {
                     }
                     chain_end = a_end + 1;
                     if name == "current_dir" {
-                        self.apply_cmd_cwd_span(tmp, (a_start, a_end), &mut tmp_state);
+                        self.apply_cmd_cwd_span(tmp, (a_start, a_end), state);
                     } else if name == "arg" {
-                        self.apply_cmd_arg_span(tmp, (a_start, a_end), &mut tmp_state);
+                        self.apply_cmd_arg_span(tmp, (a_start, a_end), state);
                     } else if matches!(name, "status" | "output" | "spawn") {
-                        self.exec_cmd_var(tmp, off, &mut tmp_state);
+                        self.exec_cmd_var(tmp, off, state);
                         ran = true;
                     } else {
-                        self.scan_expr(a_start, a_end, &mut tmp_state);
+                        self.scan_expr(a_start, a_end, state);
                     }
                 }
                 let trailing_empty = self.env.code[chain_end..end]
                     .trim_matches(|c: char| c.is_whitespace() || c == '?')
                     .is_empty();
                 if !trailing_empty {
-                    self.scan_expr(chain_end, end, &mut tmp_state);
+                    self.scan_expr(chain_end, end, state);
                 }
-                let tmp_ov = tmp_state.overflowed.remove(tmp);
-                let mut ov = tmp_state.overflowed.clone();
-                if tmp_ov && !ran && trailing_empty {
-                    ov.insert(target.to_owned());
-                } else {
-                    ov.remove(target);
-                }
-                let mut vals = Vec::new();
-                for w in &tmp_state.worlds.items {
-                    let mut nw = w.clone();
-                    let cmd_val = nw
-                        .scopes
-                        .pop()
-                        .and_then(|mut f| f.remove(tmp))
-                        .unwrap_or(SingleVal::Unknown);
-                    if !ran && trailing_empty {
-                        vals.push((nw, cmd_val));
+                if !ran && trailing_empty {
+                    let outer_depth = state.depth - 1;
+                    let target_key = if is_define {
+                        (outer_depth, target.to_owned())
                     } else {
-                        if !ran {
-                            self.flush_cmd_val(cmd_val);
+                        state.find_key(target).unwrap_or_else(|| (0, target.to_owned()))
+                    };
+                    if let Some(tmp_key) = state.find_key(tmp) {
+                        let removed = state.detach_key(&target_key);
+                        if is_define {
+                            for prev in removed {
+                                self.flush_cmd_val(prev);
+                            }
                         }
-                        vals.push((nw, SingleVal::Unknown));
+                        if state.overflowed.remove(&tmp_key) {
+                            state.overflowed.insert(target_key.clone());
+                        } else {
+                            state.overflowed.remove(&target_key);
+                        }
+                        if let Some(idx) = state.group_of(&tmp_key) {
+                            let mut g = state.groups.remove(idx);
+                            g.keys.remove(&tmp_key);
+                            g.keys.insert(target_key.clone());
+                            let mut rebuilt = Group {
+                                keys: g.keys,
+                                worlds: CandidateSet {
+                                    items: BTreeSet::new(),
+                                    overflow: g.worlds.overflow,
+                                },
+                            };
+                            for mut w in g.worlds.items {
+                                if let Some(val) = w.remove(&tmp_key) {
+                                    w.insert(target_key.clone(), val);
+                                }
+                                insert_world_into(&mut rebuilt, w, &mut state.overflowed);
+                            }
+                            state.groups.push(rebuilt);
+                            state.groups.sort();
+                        }
                     }
+                    state.drop_top_scope();
+                } else {
+                    self.pop_scope(state);
+                    self.set_singleton(target, is_define, SingleVal::Unknown, state);
                 }
-                self.bind_in_state(
-                    target,
-                    is_define,
-                    vals,
-                    tmp_state.worlds.overflow,
-                    ov,
-                    state,
-                );
                 return;
             }
         }
@@ -3141,30 +3394,11 @@ impl<'a> FlowScanner<'a, '_, '_> {
                 if !trailing_empty {
                     self.scan_expr(chain_end, end, state);
                 }
-                let src_ov = state.overflowed.contains(src);
-                let mut ov = state.overflowed.clone();
-                if pure_builder && src_ov {
-                    ov.insert(target.to_owned());
+                if pure_builder {
+                    self.move_key_to(src, target, is_define, state);
                 } else {
-                    ov.remove(target);
+                    self.set_singleton(target, is_define, SingleVal::Unknown, state);
                 }
-                let mut vals = Vec::new();
-                for w in &state.worlds.items {
-                    let mut nw = w.clone();
-                    let new_val = if pure_builder {
-                        let cloned = nw.get(src).cloned().unwrap_or(SingleVal::Unknown);
-                        if src == target
-                            && let Some(SingleVal::Command { dirty, .. }) = nw.get_mut(src)
-                        {
-                            *dirty = false;
-                        }
-                        cloned
-                    } else {
-                        SingleVal::Unknown
-                    };
-                    vals.push((nw, new_val));
-                }
-                self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
                 return;
             }
             if state.has_open_options(src) {
@@ -3188,70 +3422,79 @@ impl<'a> FlowScanner<'a, '_, '_> {
                 } else {
                     SingleVal::Unknown
                 };
-                let vals: Vec<_> = state
-                    .worlds
-                    .items
-                    .iter()
-                    .cloned()
-                    .map(|w| (w, val.clone()))
-                    .collect();
-                let mut ov = state.overflowed.clone();
-                ov.remove(target);
-                self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
+                self.set_singleton(target, is_define, val, state);
                 return;
             }
         }
-        if self.is_pure_path_across(state, pos, end, false) {
-            let mut vals = Vec::new();
-            let mut src_overflowed = false;
-            let mut derived_overflow = false;
-            for w in &state.worlds.items {
-                if let Some((resolved, derived, src_var)) =
-                    self.eval_path_in_world(w, pos, end, false)
-                {
-                    let ov = src_var.is_some_and(|v| state.overflowed.contains(v));
-                    src_overflowed |= ov;
-                    if derived {
-                        if let Some((val, dir_ok)) = &resolved
+        if let Some((const_val, derived, var_info)) =
+            self.classify_path_expr(state, pos, end, false)
+        {
+            if let Some((src_key, after)) = var_info {
+                let target_key = state.target_key(target, is_define);
+                let src_ov = state.overflowed.contains(&src_key);
+                if target_key != src_key {
+                    let removed = state.detach_key(&target_key);
+                    if is_define {
+                        for prev in removed {
+                            self.flush_cmd_val(prev);
+                        }
+                    }
+                }
+                if let Some(idx) = state.group_of(&src_key) {
+                    let mut g = state.groups.remove(idx);
+                    g.keys.insert(target_key.clone());
+                    let mut rebuilt = Group {
+                        keys: g.keys,
+                        worlds: CandidateSet {
+                            items: BTreeSet::new(),
+                            overflow: g.worlds.overflow,
+                        },
+                    };
+                    for mut w in g.worlds.items {
+                        let resolved = self.eval_var_in_world(&w, &src_key, after, end);
+                        if derived
+                            && let Some((val, dir_ok)) = &resolved
                             && let Some(parts) = val.resolve(&self.env.unit_dir)
                         {
                             let raw = parts.join("/");
                             self.record_parts(pos, &parts, &raw, *dir_ok);
                         }
-                        if ov {
-                            derived_overflow = true;
-                        }
+                        let sv = match resolved {
+                            Some((v, d)) => SingleVal::Path(v, d),
+                            None => SingleVal::Unknown,
+                        };
+                        w.insert(target_key.clone(), sv);
+                        insert_world_into(&mut rebuilt, w, &mut state.overflowed);
                     }
-                    let sv = match resolved {
-                        Some((v, d)) => SingleVal::Path(v, d),
-                        None => SingleVal::Unknown,
-                    };
-                    vals.push((w.clone(), sv));
+                    state.groups.push(rebuilt);
+                    state.groups.sort();
                 }
-            }
-            if derived_overflow {
-                self.record_overflow(pos, "path expression");
-            }
-            let mut ov = state.overflowed.clone();
-            if src_overflowed {
-                ov.insert(target.to_owned());
+                if derived && src_ov {
+                    self.record_overflow(pos, "path expression");
+                }
+                if src_ov {
+                    state.overflowed.insert(target_key);
+                } else {
+                    state.overflowed.remove(&target_key);
+                }
             } else {
-                ov.remove(target);
+                if derived
+                    && let Some((val, dir_ok)) = &const_val
+                    && let Some(parts) = val.resolve(&self.env.unit_dir)
+                {
+                    let raw = parts.join("/");
+                    self.record_parts(pos, &parts, &raw, *dir_ok);
+                }
+                let sv = match const_val {
+                    Some((v, d)) => SingleVal::Path(v, d),
+                    None => SingleVal::Unknown,
+                };
+                self.set_singleton(target, is_define, sv, state);
             }
-            self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
             return;
         }
         self.scan_expr(pos, end, state);
-        let vals: Vec<_> = state
-            .worlds
-            .items
-            .iter()
-            .cloned()
-            .map(|w| (w, SingleVal::Unknown))
-            .collect();
-        let mut ov = state.overflowed.clone();
-        ov.remove(target);
-        self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
+        self.set_singleton(target, is_define, SingleVal::Unknown, state);
     }
 
     /// Evaluate a boolean / `let`-chain condition `env.code[start..end]` with exact `&&` and
@@ -3826,23 +4069,7 @@ impl<'a> FlowScanner<'a, '_, '_> {
                                         self.eval_and_bind(ident, true, eq + 1, semi, state);
                                     }
                                 } else if ident != "_" {
-                                    let vals: Vec<_> = state
-                                        .worlds
-                                        .items
-                                        .iter()
-                                        .cloned()
-                                        .map(|w| (w, SingleVal::Uninit))
-                                        .collect();
-                                    let mut ov = state.overflowed.clone();
-                                    ov.remove(ident);
-                                    self.bind_in_state(
-                                        ident,
-                                        true,
-                                        vals,
-                                        state.worlds.overflow,
-                                        ov,
-                                        state,
-                                    );
+                                    self.set_singleton(ident, true, SingleVal::Uninit, state);
                                 }
                                 pos = (semi + 1).min(end);
                                 continue;
@@ -3988,16 +4215,13 @@ impl<'a> FlowScanner<'a, '_, '_> {
                     {
                         self.scan_expr(open + 1, close, state);
                         let tmp = "$cmd_tmp";
-                        let unit = self.unit_vec();
-                        let mut tmp_state = FlowState::empty();
-                        tmp_state.worlds.overflow = state.worlds.overflow;
-                        tmp_state.overflowed = state.overflowed.clone();
-                        for w in &state.worlds.items {
-                            let mut nw = w.clone();
-                            nw.push_scope();
-                            nw.define(tmp, SingleVal::new_command(pos, unit.clone()));
-                            tmp_state.insert_world(nw);
-                        }
+                        state.push_scope();
+                        self.set_singleton(
+                            tmp,
+                            true,
+                            SingleVal::new_command(pos, self.unit_vec()),
+                            state,
+                        );
                         let calls = method_chain(self.env.code, close + 1);
                         let mut chain_end = close + 1;
                         for (name, a_start, a_end, off) in calls {
@@ -4006,18 +4230,16 @@ impl<'a> FlowScanner<'a, '_, '_> {
                             }
                             chain_end = a_end + 1;
                             if name == "current_dir" {
-                                self.apply_cmd_cwd_span(tmp, (a_start, a_end), &mut tmp_state);
+                                self.apply_cmd_cwd_span(tmp, (a_start, a_end), state);
                             } else if name == "arg" {
-                                self.apply_cmd_arg_span(tmp, (a_start, a_end), &mut tmp_state);
+                                self.apply_cmd_arg_span(tmp, (a_start, a_end), state);
                             } else if matches!(name, "status" | "output" | "spawn") {
-                                self.exec_cmd_var(tmp, off, &mut tmp_state);
+                                self.exec_cmd_var(tmp, off, state);
                             } else {
-                                self.scan_expr(a_start, a_end, &mut tmp_state);
+                                self.scan_expr(a_start, a_end, state);
                             }
                         }
-                        self.pop_scope(&mut tmp_state);
-                        tmp_state.overflowed.remove(tmp);
-                        *state = tmp_state;
+                        self.pop_scope(state);
                         pos = chain_end;
                         continue;
                     }
@@ -4148,26 +4370,36 @@ impl<'a> FlowScanner<'a, '_, '_> {
                             });
                             if has_join {
                                 let mut chain_end = word_end;
-                                for w in &state.worlds.items {
-                                    if let Some(SingleVal::Path(val, dir_ok)) = w.get(word) {
-                                        let (ce, resolved) = walk_join_chain(
-                                            self.env,
-                                            word_end,
-                                            val.clone(),
-                                            *dir_ok,
-                                        );
-                                        chain_end = chain_end.max(ce.min(end));
-                                        if let Some((final_val, final_dir_ok)) = resolved
-                                            && let Some(parts) =
-                                                final_val.resolve(&self.env.unit_dir)
-                                        {
-                                            let raw = parts.join("/");
-                                            self.record_parts(pos, &parts, &raw, final_dir_ok);
+                                if let Some(key) = state.find_key(word) {
+                                    if let Some(idx) = state.group_of(&key) {
+                                        for w in &state.groups[idx].worlds.items {
+                                            if let Some(SingleVal::Path(val, dir_ok)) = w.get(&key)
+                                            {
+                                                let (ce, resolved) = walk_join_chain(
+                                                    self.env,
+                                                    word_end,
+                                                    val.clone(),
+                                                    *dir_ok,
+                                                );
+                                                chain_end = chain_end.max(ce.min(end));
+                                                if let Some((final_val, final_dir_ok)) = resolved
+                                                    && let Some(parts) =
+                                                        final_val.resolve(&self.env.unit_dir)
+                                                {
+                                                    let raw = parts.join("/");
+                                                    self.record_parts(
+                                                        pos,
+                                                        &parts,
+                                                        &raw,
+                                                        final_dir_ok,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
-                                }
-                                if state.overflowed.contains(word) {
-                                    self.record_overflow(pos, "path expression");
+                                    if state.overflowed.contains(&key) {
+                                        self.record_overflow(pos, "path expression");
+                                    }
                                 }
                                 // Only advance over literal `.join(...)`/`.canonicalize()`
                                 // segments consumed by `walk_join_chain`, so any following
