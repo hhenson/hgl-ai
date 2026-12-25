@@ -416,6 +416,7 @@ mod tests {
             monitor: 18003,
             memory_mib: 128,
             file_mib: 256,
+            stream_consumers: crate::stream_consumers(),
             reload_seconds: 30,
             reply_age_seconds: None,
             reload_check_ms: 100,

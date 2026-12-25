@@ -157,7 +157,13 @@ fn platform_and_release_list_checks_in_a_git_checkout() {
     // Syntax-check-only `sh -n pack.sh`, `sh Cargo.toml`, and `cargo build --help` do not
     // count as building, while `exec sh pack.sh` does.
     repo.write("units/tree/pack.sh", "#!/bin/sh\n");
-    for bad_run in ["sh -n pack.sh", "sh Cargo.toml", "cargo build --help"] {
+    for bad_run in [
+        "sh -n pack.sh",
+        "sh Cargo.toml",
+        "./pack.sh",
+        "cargo build --help",
+        "cargo build -vh",
+    ] {
         let recipe = format!(
             "repo = \"demo\"\nunit = \"tree\"\n\
              [[step]]\nname = \"compile\"\nrun = \"{bad_run}\"\n"

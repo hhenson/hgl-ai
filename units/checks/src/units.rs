@@ -383,6 +383,10 @@ fn is_always_false(raw: &[&str]) -> bool {
     command_head(raw) == Some("false")
 }
 
+fn is_always_true(raw: &[&str]) -> bool {
+    raw.len() == 1 && matches!(unquote_word(raw[0]), Some("true" | ":"))
+}
+
 fn is_non_noop_command(raw: &[&str]) -> bool {
     let Some(words): Option<Vec<&str>> = raw.iter().copied().map(unquote_word).collect() else {
         return false;
@@ -415,14 +419,29 @@ fn tracked_unit_script(unit: &str, script: &str, ext: &str, files: &BTreeSet<&st
     files.contains(format!("units/{unit}/{rel}").as_str())
 }
 
-/// Whether `raw` invokes `cargo build`/`cargo rustc` (not `--help`/`--version`) or directly
-/// runs a tracked `.sh`/`.ps1` script under `units/<unit>/` without shell flags.
-fn is_build_or_pack_command(
-    raw: &[&str],
-    unit: &str,
-    tracked: &BTreeSet<&str>,
-    executable: &BTreeSet<&str>,
-) -> bool {
+fn is_cargo_help_or_version(arg: &str) -> bool {
+    if matches!(arg, "--help" | "--version") {
+        return true;
+    }
+    let Some(short) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if short.is_empty() || short.starts_with('-') {
+        return false;
+    }
+    for b in short.bytes() {
+        match b {
+            b'h' | b'V' => return true,
+            b'v' | b'q' | b'r' => {}
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Whether `raw` invokes `cargo build`/`cargo rustc` (not help/version) or runs a tracked
+/// `.sh`/`.ps1` script under `units/<unit>/` via an explicit interpreter without shell flags.
+fn is_build_or_pack_command(raw: &[&str], unit: &str, tracked: &BTreeSet<&str>) -> bool {
     let Some(words): Option<Vec<&str>> = raw.iter().copied().map(unquote_word).collect() else {
         return false;
     };
@@ -435,17 +454,8 @@ fn is_build_or_pack_command(
         return false;
     };
     if prog == "cargo" {
-        if !matches!(cmd.get(1).copied(), Some("build" | "rustc")) {
-            return false;
-        }
-        let args = &cmd[2..];
-        let args = match args.iter().position(|&w| w == "--") {
-            Some(i) => &args[..i],
-            None => args,
-        };
-        return !args
-            .iter()
-            .any(|&a| matches!(a, "-h" | "--help" | "-V" | "--version"));
+        return matches!(cmd.get(1).copied(), Some("build" | "rustc"))
+            && !cmd[2..].iter().copied().any(is_cargo_help_or_version);
     }
     if matches!(prog, "sh" | "bash") {
         let ok = |s: &str| tracked_unit_script(unit, s, ".sh", tracked);
@@ -459,7 +469,7 @@ fn is_build_or_pack_command(
         let ok = |s: &str| tracked_unit_script(unit, s, ".ps1", tracked);
         return script.is_some_and(ok);
     }
-    prog.starts_with("./") && tracked_unit_script(unit, prog, ".sh", executable)
+    false
 }
 
 fn unit_needs_build(unit: &str, tracked: &BTreeSet<&str>) -> bool {
@@ -476,10 +486,9 @@ fn builds_platform(
     os: Platform,
     arch: Arch,
     tracked: &BTreeSet<&str>,
-    executable: &BTreeSet<&str>,
 ) -> bool {
     let needs_build = unit_needs_build(unit, tracked);
-    let ok = |cmd: &[&str]| is_build_or_pack_command(cmd, unit, tracked, executable);
+    let ok = |cmd: &[&str]| is_build_or_pack_command(cmd, unit, tracked);
     recipe.steps.iter().any(|s| {
         runs_on_trigger(s, StepTrigger::PullRequest)
             && (!needs_build || s.cwd == ".")
@@ -501,9 +510,8 @@ fn builds_package(
     arch: Arch,
     pkg: &str,
     tracked: &BTreeSet<&str>,
-    executable: &BTreeSet<&str>,
 ) -> bool {
-    let ok = |cmd: &[&str]| is_build_or_pack_command(cmd, "release", tracked, executable);
+    let ok = |cmd: &[&str]| is_build_or_pack_command(cmd, "release", tracked);
     RELEASE_TRIGGERS.iter().all(|&trigger| {
         recipe.steps.iter().any(|s| {
             runs_on_trigger(s, trigger)
@@ -870,8 +878,12 @@ fn run_executes(run: &str, pred: impl Fn(&[&str]) -> bool, only_cargo_before: bo
                 prior_ok &= is_plain_cargo(&list[0]);
             }
         } else {
-            if list.iter().any(|cmd| split_exec(cmd).is_some()) {
-                return false;
+            let mut always_reaches = prior_ok;
+            for cmd in list {
+                if let Some((prefix, rest)) = split_exec(cmd) {
+                    return always_reaches && exec_ok(prefix, rest);
+                }
+                always_reaches &= is_always_true(cmd);
             }
             if only_cargo_before {
                 prior_ok &= list.iter().all(|cmd| is_plain_cargo(cmd));
@@ -1031,15 +1043,6 @@ pub fn check(input: &Input) -> Result<Report> {
     let paths = head.paths()?;
     let mut out = Report::new("units");
     let tracked: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
-    let mut executable: BTreeSet<&str> = BTreeSet::new();
-    for path in &paths {
-        if path.starts_with("units/")
-            && path.ends_with(".sh")
-            && head.read(path)?.is_some_and(|t| t.starts_with("#!"))
-        {
-            executable.insert(path.as_str());
-        }
-    }
     let units: BTreeSet<&str> = paths
         .iter()
         .filter_map(|p| p.strip_prefix("units/")?.split_once('/').map(|(u, _)| u))
@@ -1171,7 +1174,7 @@ pub fn check(input: &Input) -> Result<Report> {
             .iter()
             .filter(|&(_, &(os, arch))| {
                 !platform_left_out(recipe, os, arch)
-                    && !builds_platform(recipe, unit, os, arch, &tracked, &executable)
+                    && !builds_platform(recipe, unit, os, arch, &tracked)
             })
             .map(|(&name, _)| name)
             .collect();
@@ -1251,7 +1254,7 @@ pub fn check(input: &Input) -> Result<Report> {
     {
         for pkg in &release.packages {
             if !package_left_out(recipe, pkg.os, pkg.arch, &pkg.name)
-                && !builds_package(recipe, pkg.os, pkg.arch, &pkg.name, &tracked, &executable)
+                && !builds_package(recipe, pkg.os, pkg.arch, &pkg.name, &tracked)
             {
                 out.push(Finding::new(
                     "recipe",
@@ -1752,10 +1755,14 @@ mod tests {
             "[[step]]\nname = \"compile\"\nrun = \"sh -n pack.sh\"\n",
             "[[step]]\nname = \"compile\"\nrun = \"sh Cargo.toml\"\n",
             "[[step]]\nname = \"compile\"\nrun = \"./Cargo.toml\"\n",
+            "[[step]]\nname = \"compile\"\nrun = \"./pack.sh\"\n",
             "[[step]]\nname = \"compile\"\nrun = \"cargo clean\"\n",
             "[[step]]\nname = \"compile\"\nrun = \"cargo build --help\"\n",
+            "[[step]]\nname = \"compile\"\nrun = \"cargo build -vh\"\n",
             "[[step]]\nname = \"compile\"\nrun = \"cargo rustc --help\"\n",
             "[[step]]\nname = \"compile\"\nrun = \"exec true\\nsh pack.sh\"\n",
+            "[[step]]\nname = \"compile\"\nrun = \"true && exec true\\nsh pack.sh\"\n",
+            "[[step]]\nname = \"compile\"\nrun = \"cargo fmt --check && exec sh pack.sh\\ntrue\"\n",
             "[[step]]\nname = \"compile\"\nrun = \"sh missing.sh\"\n",
         ] {
             let mut mem = with_src.clone();
@@ -1770,7 +1777,7 @@ mod tests {
         for ok_compile in [
             "[[step]]\nname = \"compile\"\nrun = \"sh pack.sh\"\n",
             "[[step]]\nname = \"compile\"\nrun = \"exec sh pack.sh\"\n",
-            "[[step]]\nname = \"compile\"\nrun = \"./pack.sh\"\n",
+            "[[step]]\nname = \"compile\"\nrun = \"true && exec sh pack.sh\\necho done\"\n",
         ] {
             let mut mem = with_src.clone();
             let recipe = format!("{fmt_and_clippy}{ok_compile}");
@@ -2060,6 +2067,8 @@ mod tests {
              package = \"tap\"\nrun = \"./Cargo.toml\"\n",
             "[[step]]\nname = \"pack-tap\"\nplatforms = [\"macos\"]\narch = [\"aarch64\"]\n\
              package = \"tap\"\nrun = \"cargo build --help\"\n",
+            "[[step]]\nname = \"pack-tap\"\nplatforms = [\"macos\"]\narch = [\"aarch64\"]\n\
+             package = \"tap\"\nrun = \"cargo build -vh\"\n",
             "[[step]]\nname = \"pack-tap\"\nplatforms = [\"macos\"]\narch = [\"aarch64\"]\n\
              package = \"tap\"\nrun = \"cargo clean\"\n",
             "[[step]]\nname = \"pack-tap\"\nplatforms = [\"macos\"]\narch = [\"aarch64\"]\n\
