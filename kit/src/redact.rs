@@ -381,6 +381,28 @@ impl Line {
         }
     }
 
+    /// The quotes at `at`, right after a word, that open a fragment of the word whatever its
+    /// text starts with, as in `hunter" two"`: one that is not `around` the field and is
+    /// closed by another than those, or one of another kind right after an escaped quote.
+    fn suffixes(&self, s: &str, at: usize, around: impl Fn(Quote) -> bool) -> [Option<Step>; 2] {
+        let kind = |quote: usize| self.quotes[quote].quote;
+        let opens = |open: usize| {
+            let quote = kind(open);
+            if around(quote) {
+                return None;
+            }
+            let (close, _) = self.closed(open, quote, self.is_literal(s, open))?;
+            (!around(kind(close))).then_some(Step::Opens {
+                open,
+                after: open,
+                unclosed: Unclosed::Outside,
+            })
+        };
+        let second = self.joined(at);
+        let second = second.filter(|second| kind(*second).slashes < kind(at).slashes);
+        [opens(at), second.and_then(opens)]
+    }
+
     /// Whether the quote is a shell's `$'`, in which a backslash escapes.
     fn is_literal(&self, s: &str, quote: usize) -> bool {
         s[..self.quotes[quote].at].ends_with('$')
@@ -535,9 +557,17 @@ impl Open {
     }
 }
 
-/// The quotes that a name is in: how many quotes of the line stand before it, and the one
-/// right before it. Whether a later quote is around the field depends on them.
-type Context = (usize, Option<Quote>);
+/// What the reading of a value depends on besides its steps. Whether a later quote is around
+/// the field follows from the first two.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Context {
+    /// How many quotes of the line stand before the name.
+    passed: usize,
+    /// The quote right before the name.
+    before: Option<Quote>,
+    /// Whether the name has a `Digest` header, whose quotes are its parameters'.
+    digest: bool,
+}
 
 /// Where a text ends after each step, and the context in which that was read. In another one
 /// the text can go on for longer.
@@ -674,7 +704,11 @@ fn fields(s: &str) -> Vec<Range<usize>> {
             open,
             passed,
         } = &mut shared;
-        let context = (*passed, before_quote);
+        let context = Context {
+            passed: *passed,
+            before: before_quote,
+            digest,
+        };
         // However the line is read. The quote before the name is the one that a text around
         // the field is in.
         let is_open = |quote| open.iter().all(|open| open.places.contains_key(&quote));
@@ -737,7 +771,8 @@ fn fields(s: &str) -> Vec<Range<usize>> {
             if let Some((value, read_in)) = value.as_ref().filter(|(value, _)| value.start == from)
             {
                 longest = longest.max(value.end);
-                if *read_in == context {
+                // A name in the same quotes is part of the field that has this value.
+                if (read_in.passed, read_in.digest) == (context.passed, digest) {
                     continue;
                 }
             }
@@ -864,7 +899,14 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                             Step::Nested { open, quoted }
                         });
                     }
-                    Step::Stops(quote) => steps.push(line.next(s, quote, None, around)),
+                    Step::Stops(quote) => {
+                        let next = line.next(s, quote, None, around);
+                        steps.push(next);
+                        if let (Step::Ends(_), false) = (next, digest) {
+                            let more = line.suffixes(s, quote, around);
+                            steps.extend(more.into_iter().flatten());
+                        }
+                    }
                     Step::Word(at) => {
                         if !plain.contains(&at) {
                             let stop = |c: char| c.is_whitespace() || ",;\"'".contains(c);
@@ -878,14 +920,21 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                         }
                         let stop = plain.end;
                         let ended = Step::Ends(if word_end > at { word_end } else { stop });
-                        steps.push(match line.quote_at(stop) {
+                        match line.quote_at(stop) {
                             Some(quote)
                                 if line.next(s, quote, None, around) != Step::Ends(stop) =>
                             {
-                                Step::Stops(quote)
+                                steps.push(Step::Stops(quote));
                             }
-                            _ => ended,
-                        });
+                            Some(quote) => {
+                                steps.push(ended);
+                                if !digest {
+                                    let more = line.suffixes(s, quote, around);
+                                    steps.extend(more.into_iter().flatten());
+                                }
+                            }
+                            None => steps.push(ended),
+                        }
                     }
                 }
             }
@@ -1218,6 +1267,8 @@ mod tests {
             ("token='\\''\\'\\''", "x"),
             ("\"token=$'a\\\\'", "x"),
             ("token=$'\\n", "x"),
+            ("token=a\" b ", "x"),
+            ("token=a\\'\" b ", "x"),
             ("token=", &format!("{slashes}\"")),
             ("token=", &format!("{slashes}\"x")),
             ("token=", &format!("'a'{slashes}''b'")),
@@ -1248,6 +1299,7 @@ mod tests {
             ),
             ("value, open", quoted.clone()),
             ("word, open", rising("token=a", "'b ")),
+            ("suffix, open", rising("token=a", "' b ")),
             (
                 "value, quoted quotes",
                 quoted.clone() + "\"" + &"'\"'".repeat(3_000),
