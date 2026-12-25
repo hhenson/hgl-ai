@@ -4,6 +4,7 @@ use hgl_ai_kit::redact;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+mod act;
 mod ask;
 mod bare;
 mod base;
@@ -260,6 +261,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             "cmd.roles.ask.v1" => vec!["ask".into()],
             "cmd.roles.ask-reply.v1" => vec!["ask".into(), "reply".into()],
             "cmd.roles.ask-withdraw.v1" => vec!["ask".into(), "withdraw".into()],
+            "cmd.roles.act.v1" => vec!["act".into()],
             "cmd.roles.issue.v1" => vec!["issue".into(), "new".into()],
             _ => vec![],
         }
@@ -346,6 +348,8 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             rt.block_on(note_send::send_in_turn(env, &args[2..], input))
         } else if args.first().is_some_and(|word| word == "ask") {
             rt.block_on(ask::send_in_turn(env, &args[1..], input))
+        } else if args.first().is_some_and(|word| word == "act") {
+            rt.block_on(act::send_in_turn(env, &args[1..], input))
         } else if args.starts_with(&["issue".into(), "new".into()]) {
             rt.block_on(issue::send_in_turn(env, &args[2..], input))
         } else if args.first().is_some_and(|word| word == "record") {
@@ -360,8 +364,8 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             rt.block_on(test_writer::send_in_turn(env, &args[at + 1..]))
         } else {
             anyhow::bail!(
-                "expected roles turn, roles merge-again, roles run-tests, note send, ask, issue \
-                 new or record"
+                "expected roles turn, roles merge-again, roles run-tests, note send, ask, act, \
+                 issue new or record"
             )
         }
     }
