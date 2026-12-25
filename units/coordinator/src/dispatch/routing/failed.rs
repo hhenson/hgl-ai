@@ -102,8 +102,10 @@ fn settled(b: &Value) -> bool {
 /// What a failed turn states as the cause of its failure, if anything.
 /// A bare crash or bridge restart with no stated reason returns `None`.
 fn reason(b: &Value) -> Option<String> {
+    fn text(v: &Value) -> Option<&str> {
+        v.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
     let ending = &b["ending"];
-    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty());
     if ending["kind"] == "limit"
         && let Some(limit) = text(&ending["limit"])
     {
