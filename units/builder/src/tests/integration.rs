@@ -39,7 +39,8 @@ pub(crate) fn mkfifo(path: &Path) {
 }
 
 /// Do `work`, whose command writes a line to the new pipe `path` and then waits: `then`
-/// gets the line and must let it end, and checks nothing before that. The line, and what `work` gave.
+/// gets the line and must let it end, and checks nothing before that. The line, and what
+/// `work` gave.
 pub(crate) fn during<T: std::fmt::Debug + Send>(
     path: &Path,
     work: impl FnOnce() -> T + Send,
@@ -2115,6 +2116,7 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
             mem_bytes: 4 << 30,
             time: std::time::Duration::from_secs(300),
             address_limit: false,
+            pooled: false,
             macos_debug: false,
         };
         let log = logs.join("compile.log");

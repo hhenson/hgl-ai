@@ -270,6 +270,47 @@ impl Shown {
         bar.err().map(|bar| bar.of(name))
     }
 
+    /// When the last of the windows that keep the login of `binding` from its model is
+    /// over: the spent ones, and those at a stop of the rules. None: there is none, or one
+    /// of them states no end.
+    pub fn resets(&self, login: &str, binding: &Value, rules: &Value, now: Time) -> Option<Time> {
+        let seen = self.0.lock().unwrap();
+        let found = seen.get(login)?.found.as_ref()?;
+        let left = Left { found, now };
+        let model = &binding["model"];
+        let guards = rules["usage_dispatch"]["guards"].as_object();
+        let limits: Vec<_> = guards
+            .into_iter()
+            .flat_map(|all| all.values())
+            .filter(|g| g["profile"] == login && g["runtime"] == binding["runtime"])
+            .filter(|g| g["model"] == *model)
+            .flat_map(|g| bindings::list(g, "limits"))
+            .collect();
+        let ours = |row: &Value| row["scope"] == "all" || row["scope"] == *model;
+        let of_bucket = |b: &Value| {
+            let named = |l: &&&Value| l["scope"] == b["scope"] && l["window"] == b["window"];
+            let mut stops = limits.iter().filter(named).peekable();
+            let counts = ours(b) || stops.peek().is_some();
+            let stop = stops
+                .filter_map(|l| l["stop_at_pct"].as_f64())
+                .fold(100.0, f64::min);
+            counts && b["used_pct"].as_f64().unwrap_or(100.0) >= stop
+        };
+        let of_scope = |e: &Value| ours(e) || limits.iter().any(|l| l["scope"] == e["scope"]);
+        let buckets = bindings::list(found, "buckets").iter();
+        let spent = bindings::list(found, "exhaustion").iter();
+        let mut last: Option<Time> = None;
+        for row in buckets
+            .filter(|b| of_bucket(b))
+            .chain(spent.filter(|e| of_scope(e)))
+        {
+            if !left.over(row) {
+                last = last.max(Some(row["resets_at"].as_str().and_then(parse_stamp)?));
+            }
+        }
+        last
+    }
+
     pub fn checks(&self) -> Vec<Check> {
         let seen = self.0.lock().unwrap();
         seen.iter().map(|(name, seen)| seen.check(name)).collect()

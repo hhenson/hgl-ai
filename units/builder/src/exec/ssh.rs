@@ -1883,7 +1883,7 @@ impl ShellExecutor {
     /// owners. Until then nobody but that owner may use the remote.
     fn taken_over(&self, owner: OwnerMarker) -> Result<(), HostError> {
         let cmd = remote_owner::list_records(self.dialect, &self.work_dir, owner);
-        let out = self.exec_guarded(&cmd.map_err(HostError::Failed)?, SHORT)?;
+        let out = self.exec_guarded(&cmd.map_err(HostError::Failed)?, SHORT, Until::default())?;
         let mut lines = listed_records(&out)?;
         let former = |line: &str| {
             let (marker, file) = line.strip_prefix("FILE ")?.trim().split_once(' ')?;
@@ -4423,7 +4423,7 @@ mod tests {
         let (tell, told) = std::sync::mpsc::channel();
         starts.lock().waits = Some(tell.clone());
         let cancel = Cancel::default();
-        let command = || ssh.exec_until("git", &[], "exit 0", GIT_TIMEOUT, &cancel);
+        let command = || ssh.exec_until("git", &[], None, "exit 0", GIT_TIMEOUT, &cancel);
         let (waited, out) = std::thread::scope(|s| {
             let command = s.spawn(move || {
                 let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(command));
@@ -4458,7 +4458,7 @@ mod tests {
         let cancel = Cancel::default();
         let (started, out) = crate::integration::during(
             &tmp.path().join("started"),
-            || ssh.exec_until("git", &[], "exit 0", GIT_TIMEOUT, &cancel),
+            || ssh.exec_until("git", &[], None, "exit 0", GIT_TIMEOUT, &cancel),
             |_| cancel.cancel(),
         );
         assert!(started.starts_with("powershell-hangs "), "{started}");

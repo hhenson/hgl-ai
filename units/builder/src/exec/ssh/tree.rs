@@ -350,6 +350,7 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
         time: Duration::from_secs(60),
         mem_bytes: 1 << 30,
         address_limit: false,
+        pooled: false,
         macos_debug: false,
         cargo: None,
         track_profile: false,

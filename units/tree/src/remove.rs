@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
-use crate::redact::single_line;
+use hgl_ai_kit::redact::single_line;
 
 use crate::{Layout, Result, TreeError};
 

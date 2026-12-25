@@ -1,0 +1,105 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261223T160000Z-host-a-deputy-1-1",
+    "seat": {
+      "kind": "control",
+      "name": "deputy"
+    },
+    "role": "deputy",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "model-b",
+      "host": "host-a",
+      "account": "claude-b"
+    },
+    "target": {
+      "kind": "inbox"
+    },
+    "notes": [
+      {
+        "seq": 115990,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-3953-0001",
+            "kind": "note.said",
+            "v": 1,
+            "time": "20261223T160000Z",
+            "sender": "owner",
+            "to": "deputy",
+            "about": {
+              "ask": "c-39470001"
+            }
+          },
+          "body": {
+            "text": "[owner] Did the last release break anything?\n",
+            "by": "HPH",
+            "thread": "c-39470001",
+            "message": "req-3953-0001",
+            "model": "deep"
+          }
+        }
+      }
+    ],
+    "owner_thread": {
+      "revision": 7,
+      "record": {
+        "id": "c-39470001",
+        "kind": "conversation",
+        "title": "The release cadence",
+        "state": "open",
+        "seat": "deputy",
+        "created_at": "20261222T090000Z",
+        "updated_at": "20261223T160000Z",
+        "seq": 91,
+        "projects": [
+          "demo"
+        ],
+        "model": "deep",
+        "messages": [
+          {
+            "id": "req-3953-0001",
+            "sender": "owner",
+            "user": "github:owner-login",
+            "at": "20261223T160000Z",
+            "body": "Did the last release break anything?",
+            "via": "page"
+          }
+        ]
+      }
+    },
+    "since": "20261223T154500Z"
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [
+      {
+        "kind": "evt.roles.question",
+        "about": {
+          "ask": "c-39470001"
+        },
+        "body": {
+          "type": "message",
+          "text": "Nothing broke: no build has failed since.",
+          "links": [
+            {
+              "to": "demo#12",
+              "text": "The release plan"
+            },
+            {
+              "to": "doc.state.task.demo.12"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
