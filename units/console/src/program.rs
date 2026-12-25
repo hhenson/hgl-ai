@@ -286,7 +286,10 @@ mod tests {
         let said = refused(&["sessions", "revoke", &id], request);
         assert_eq!(said, "sessions takes no --request");
         refused(&["console", "sessions", "revoke", ""], None);
-        refused(&["sessions", "revoke", "--all", "--user", "owner@example.com"], None);
+        refused(
+            &["sessions", "revoke", "--all", "--user", "owner@example.com"],
+            None,
+        );
         refused(&["console", "sessions", "revoke", "--user", ""], None);
         let usage = refused(&["unknown"], None);
         assert!(usage.contains("sessions revoke <ID | --user USER | --all>"));

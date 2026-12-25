@@ -399,7 +399,13 @@ mod tests {
             &["revoke", "--all", "--user", "owner@example.com"],
             &["revoke", "--user", "owner@example.com", "--all"],
             &["revoke", "--all", "--all"],
-            &["revoke", "--user", "a@example.com", "--user", "b@example.com"],
+            &[
+                "revoke",
+                "--user",
+                "a@example.com",
+                "--user",
+                "b@example.com",
+            ],
             &["revoke", "--user=a@example.com", "--user=b@example.com"],
             &["revoke", "--user", "a@example.com", "--user=b@example.com"],
             &["revoke", "--user"],
@@ -580,7 +586,12 @@ mod tests {
         assert!(Ask::RevokeAll.run(&hub, &broken).await.is_err());
         assert!(!missing.exists());
         assert!(hub.doc_get(&session_key(&old.id)).await.unwrap().is_some());
-        assert!(hub.doc_get(&session_key(&active.id)).await.unwrap().is_some());
+        assert!(
+            hub.doc_get(&session_key(&active.id))
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         let done = Ask::RevokeAll.run(&hub, &no_dir).await.unwrap();
         assert_eq!(done.value["revoked"], 2);
@@ -640,7 +651,9 @@ mod tests {
         let update = async {
             upd_gate.reached().await;
             let value = upd_doc.value.clone();
-            peer.doc_update(&upd_key, value, upd_doc.revision).await.unwrap();
+            peer.doc_update(&upd_key, value, upd_doc.revision)
+                .await
+                .unwrap();
             upd_gate.open();
         };
         let (done, (), ()) = tokio::join!(Ask::RevokeAll.run(&hub, &live), delete, update);
