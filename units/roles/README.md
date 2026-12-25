@@ -5,7 +5,8 @@ architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
 escalation, or the triage seat's for one pass over a repository's issues, or the
 turn of any of the first three control seats for the owner's words, or its last
-turn on a task, or the deputy's, which answers the owner in a thread. The bridge supplies the binding, deliveries and task context. It
+turn on a task, or the deputy's, which answers the owner in a thread, or a
+debugger's for one failed build or test run. The bridge supplies the binding, deliveries and task context. It
 publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
@@ -468,8 +469,8 @@ and the repositories.
 
 The implementor's prompt says how to ask for a Ready build, how the answers
 come, and what is not available. `note send --kind debug` and `--kind
-write-tests` are refused in the turn with the reason (#4206): no part of the
-farm starts a debugger or a test writer yet, so such an ask would wait for
+write-tests` are refused in the turn with the reason (#4206): the coordinator
+routes no ask to a debugger or a test writer yet, so such an ask would wait for
 nobody. The text is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
@@ -671,6 +672,38 @@ the note's ID in `about` of both. The coordinator and the lander match the
 answer by them. It leaves only after a successful run and a final checkout
 check. It is no receipt and no sign-off, and ends no helper's ask. The bridge
 passes `about` on as it is and does not check the step yet (#2691).
+
+## A debugger's turn
+
+A worker with the role `debugger` takes one `note.debug.v1` from the coordinator
+(#5371, workflow 10). It names one build or one test run, the ask and the seat that
+asked, which is a control seat, or a worker or topic of the same task. The turn's
+target is the task's debug tree, `HOST=REPO=N=debug`. Any other note, sender, task or
+tree is refused.
+
+The note has no commit. The role reads it through its bridge from
+`doc.builder.build.<id>`, for a test run by the `build` of `doc.tester.run.<id>`, so
+the turn needs `--prepared-v1`. `tree copy` then puts the tree at that commit, or for a
+gate's build at the merge of the two commits that its record names. Without a record,
+or with one of another task or of a build that has not ended, the turn is `prep-failed`.
+
+Cap runs it in the profile `debugger`, with the checkout and the session writable. The
+author can have a turn in the task's own tree meanwhile: the locks are of the debug tree.
+
+The run may send one `note send --kind report [--ask ID]`. The role adds the asker, the
+ask and the work, and after a run that ended well the `evt.roles.done` with `for` and
+`ask`. Every other kind and `ask` are refused. Without a report the turn fails, and a
+turn that fails sends neither.
+
+Nothing is committed or pushed, so the result has no `round_end` and no `handoff`, and
+`prepared` says `writes: false`. The edits are a trial: before `tree free` the role puts
+the checkout back to its commit and empties each submodule's directory, which `tree copy`
+fills again. A proposed change is a diff in the report. `HOST=REPO=N=debug.json` in the
+role's state directory says what a killed turn left. The next turn, or a round end that is
+owed alone, takes that out first and states it as `owed_end`.
+
+Not here yet: builds and tests of the debugger's own edits, and the probe branch that
+they need (workflow 10).
 
 ## Escalation
 
@@ -1040,7 +1073,8 @@ For #2676 the platform names come from `Target::from_str` and
 `RunArgs.platform` in `crates/hgl-ai/src/cmd/build.rs` at the same commit.
 `auto` is left out: that is what no flag means here. The instructions
 replace the build, reply and turn-end parts of `skill/SKILL.md`. v2 does not
-choose a platform after the turn, and has no test or debug skill.
+choose a platform after the turn, and has no test or debug skill. So a debugger's
+turn (#5371) has no v2 source either.
 
 For #2690 the platform rule of #2676 is used as it is. The target of a change
 comes from the builder, so `changed_from` and the owner tests of

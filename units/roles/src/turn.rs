@@ -605,6 +605,9 @@ async fn execute(
     if j.has_lines() {
         return crate::lines::turn(env, j, out, control).await;
     }
+    if j.debugs() {
+        return crate::debug::turn(env, j, out, control).await;
+    }
     if j.apart() {
         return crate::escalate::turn(env, j, out, control).await;
     }

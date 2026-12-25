@@ -67,6 +67,9 @@ pub struct Job {
     pub role: String,
     #[serde(skip)]
     pub review: Option<crate::review::Review>,
+    /// The one ask of a debugger's turn.
+    #[serde(skip)]
+    pub debug: Option<crate::debug::Asked>,
     /// Each `note.pin` of a pin updater's turn, in delivery order.
     #[serde(skip)]
     pub pins: Vec<crate::pin::Pin>,
@@ -169,6 +172,7 @@ impl Job {
         let control =
             triage || deputy || matches!(j.role.as_str(), "architect" | "designer" | "controller");
         let pins = j.role == "pin-updater";
+        let debugs = j.debugs();
         let lines = crate::lines::is(v);
         if triage {
             j.triage = Some(crate::triage::Pass::parse(&j, v)?);
@@ -191,6 +195,7 @@ impl Job {
             control
                 || ((j.role == "implementor" && worker == "impl")
                     || (pins && worker == "pin")
+                    || (debugs && worker == "debug")
                     || (reviewer && matches(worker, r"^review(-[a-z][a-z0-9-]{0,30})?$")))
                     && j.seat["kind"] == "worker"
                     && j.seat.get("name").is_none()
@@ -198,7 +203,11 @@ impl Job {
                     && j.target
                         .get("review")
                         .is_none_or(|r| r == false || (reviewer && r == true))
-                    && j.target.get("tree").is_none()
+                    && if debugs {
+                        j.target["tree"] == crate::debug::tree(&j)
+                    } else {
+                        j.target.get("tree").is_none()
+                    }
                     && j.target["repo"] == j.seat["repo"]
                     && j.target["issue"] == j.seat["issue"]
                     && matches(j.repo(), r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")
@@ -288,6 +297,10 @@ impl Job {
         }
         if deputy {
             crate::deputy::check(&j)?;
+            return Ok(j);
+        }
+        if debugs {
+            j.debug = crate::debug::parse(&j)?;
             return Ok(j);
         }
         if reviewer || control {
@@ -482,7 +495,16 @@ impl Job {
     }
     /// Whether the run may write the task's tree.
     pub fn writes(&self) -> bool {
-        self.review.is_none() && !self.apart()
+        self.review.is_none() && !self.apart() && !self.debugs()
+    }
+    /// Whether the run may write the checkout that it starts in: the task's tree, or a
+    /// debugger's own copy.
+    pub fn edits(&self) -> bool {
+        self.writes() || self.debugs()
+    }
+    /// Whether a debugger runs the turn, in the task's debug tree (hgl-ai#5371).
+    pub fn debugs(&self) -> bool {
+        self.role == crate::debug::ROLE
     }
     /// Who answers for a verdict: a worker, or the control seat of a topic.
     pub fn reviewer(&self) -> Value {

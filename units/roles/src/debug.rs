@@ -1,0 +1,710 @@
+//! The debugger's turn for one `note.debug` (hgl-ai#5371, workflow 10). Its run may edit the
+//! task's debug tree, which tree puts at the commit of the build that failed, and nothing
+//! else. It commits and pushes nothing: what it found goes to the seat that asked, as a
+//! `note.report`, and the role adds the `evt.roles.done` that ends the ask. The edits are a
+//! trial. The role takes them out again before it frees the tree, since tree moves or
+//! removes no copy that has some.
+use crate::{
+    Env, Git, Trees, base, check_head,
+    close::addressed,
+    distil::document,
+    job::{Job, build_id, id, matches},
+    launch::{self, Run},
+    limits::Limits,
+    note_send::TurnHandler,
+    pin, prepared,
+    prepared::Bridge,
+    prompt, record,
+    redact::single_line,
+    run_lock::{Idle, RunLock},
+    soft_limit::Control,
+    turn::{claim_lock, fail, session, state_dir},
+    way,
+    work::WorkRecord,
+};
+use anyhow::{Context as _, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+pub const ROLE: &str = "debugger";
+pub const REPORT_ALONE: &str = "a debugger's turn sends one report and nothing else: \
+     `hgl-ai note send --kind report --body-file -`. What you could not find goes in it too";
+
+/// What the turn was asked.
+#[derive(Debug, PartialEq)]
+pub struct Asked {
+    /// The field that names the work: `build` or `run`.
+    pub field: &'static str,
+    /// Its ID.
+    pub work: String,
+    pub ask: String,
+    /// The seat that asked, by its parts. The report goes to it.
+    pub asker: Value,
+}
+
+/// The key of the task's debug tree.
+pub fn tree(j: &Job) -> String {
+    format!("{}=debug", j.key())
+}
+
+/// The one ask of the turn, or none where it only settles what a dead turn left.
+/// [`Job::parse`] has checked the seat, its tree and the binding.
+pub fn parse(j: &Job) -> Result<Option<Asked>> {
+    ensure!(j.create.is_none(), "a debugger's tree is a copy");
+    let item = match j.notes.as_deref() {
+        None => {
+            ensure!(j.owed.is_some(), "no ask and no owed round end");
+            return Ok(None);
+        }
+        Some([item]) => item,
+        Some(_) => bail!("expected one ask for a debug"),
+    };
+    let (env, body) = (&item.note["env"], &item.note["body"]);
+    let about = &env["about"];
+    ensure!(
+        item.delivery > 0
+            && env["id"].as_str().is_some_and(id)
+            && env["kind"] == "note.debug"
+            && env["v"] == 1
+            && env["sender"] == "coordinator"
+            && addressed(env, &j.seat)
+            && about["repo"] == j.repo()
+            && about["issue"] == j.issue()
+            && about["ask"] == body["ask"],
+        "a debugger takes the coordinator's ask for a debug of its own task alone"
+    );
+    let text = body["text"].as_str().unwrap_or_default();
+    ensure!(!text.trim().is_empty(), "an ask without a text");
+    let (field, work) = match (body.get("build"), body.get("run")) {
+        (Some(build), None) => ("build", build),
+        (None, Some(run)) => ("run", run),
+        _ => bail!("a debug is of one build or of one test run"),
+    };
+    let work = work.as_str().filter(|s| build_id(s));
+    let ask = body["ask"].as_str().filter(|s| id(s));
+    ensure!(asks(&body["asker"], j), "the asker is no seat of this task");
+    Ok(Some(Asked {
+        field,
+        work: work.with_context(|| format!("invalid {field}"))?.into(),
+        ask: ask.context("invalid ask")?.into(),
+        asker: body["asker"].clone(),
+    }))
+}
+
+/// Whether `seat` is a control seat, or a worker or a topic of this task.
+fn asks(seat: &Value, j: &Job) -> bool {
+    let text = |key: &str, pattern: &str| seat[key].as_str().is_some_and(|s| matches(s, pattern));
+    let has = |key: &str| seat.get(key).is_some();
+    let named = text("name", r"^[a-z0-9][a-z0-9_-]{0,31}$") && !has("role");
+    let of_task = seat["repo"] == j.repo() && seat["issue"] == j.issue();
+    match seat["kind"].as_str() {
+        Some("worker") => {
+            of_task && !has("name") && text("role", r"^(impl|review(-[a-z][a-z0-9-]{0,30})?|test)$")
+        }
+        Some("topic") => of_task && named,
+        Some("control") => named && !has("repo") && !has("issue"),
+        _ => false,
+    }
+}
+
+/// The part of `tree copy`'s request that says where the tree is put: at the commit of the
+/// build, or at the merge that a gate's build made of the two that its record names.
+fn placed(j: &Job, build: &str, record: &Value) -> Result<Value> {
+    let named = &record["asked"]["request"]["env"]["about"]["issue"];
+    ensure!(
+        record["repo"] == j.repo() && (named.is_null() || *named == j.issue()),
+        "build {build} is not of this task"
+    );
+    ensure!(
+        matches!(
+            record["status"].as_str(),
+            Some("pass" | "fail" | "not-run" | "stopped")
+        ),
+        "build {build} has not ended"
+    );
+    let commit = |key: &str| {
+        let commit = record[key].as_str().filter(|s| check_head(s).is_ok());
+        commit.with_context(|| format!("the record of build {build} has no {key}"))
+    };
+    let head = commit("head")?;
+    Ok(if record["purpose"] == "gate" {
+        json!({"from_build":build,"merge":{"head":head,"base":commit("base_sha")?}})
+    } else {
+        json!({"from_build":build,"at":head})
+    })
+}
+
+/// Read where the tree goes from the records of the work that was asked about.
+async fn place(bridge: &Bridge, j: &Job, asked: &Asked) -> Result<Value> {
+    let mut build = asked.work.clone();
+    if asked.field == "run" {
+        let run = document(bridge, &format!("doc.tester.run.{}", asked.work)).await?;
+        ensure!(!run.is_null(), "there is no record of run {}", asked.work);
+        let tested = run["build"].as_str().filter(|s| build_id(s));
+        build = tested
+            .with_context(|| format!("run {} names no build", asked.work))?
+            .into();
+    }
+    let record = document(bridge, &format!("doc.builder.build.{build}")).await?;
+    ensure!(!record.is_null(), "there is no record of build {build}");
+    placed(j, &build, &record)
+}
+
+/// What the role keeps of its use of the tree, so that a later turn can end what a killed
+/// one left.
+#[derive(Default, Serialize, Deserialize)]
+struct Use {
+    /// The tree's user.
+    user: Value,
+    /// The checkout, once tree has made it, and where its Git directory was then.
+    src: Option<PathBuf>,
+    git: Option<PathBuf>,
+    /// Whether the tree can still have edits or the user.
+    open: bool,
+}
+
+/// The tree of one turn, with that record.
+struct Tree {
+    key: String,
+    file: PathBuf,
+    now: Use,
+}
+
+impl Tree {
+    fn read(env: &Env, key: String) -> Result<Self> {
+        let file = state_dir(env)?.join(format!("{key}.json"));
+        let now = match std::fs::read(&file) {
+            Ok(text) => serde_json::from_slice(&text)
+                .with_context(|| format!("the record of {key} cannot be read"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Use::default(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { key, file, now })
+    }
+
+    fn keep(&mut self, now: Use) -> Result<()> {
+        let dir = self.file.parent().context("no state directory")?;
+        let mut new = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut new, &now)?;
+        new.as_file().sync_all()?;
+        new.persist(&self.file)?;
+        self.now = now;
+        Ok(())
+    }
+
+    /// The checkout, where there is one still. The place can be removed meanwhile.
+    fn trees(&self) -> Option<Trees> {
+        let src = self.now.src.as_ref().filter(|src| src.is_dir())?;
+        Some(Trees::new(src.clone(), Git::default()))
+    }
+
+    /// Take the edits out and give the tree back. No process of a run may be left.
+    async fn end(&mut self, env: &Env, control: &mut Control<'_>) -> Result<()> {
+        if !self.now.open {
+            return Ok(());
+        }
+        if let Some(trees) = self.trees() {
+            trees.discard(self.now.git.as_deref())?;
+        }
+        let free = json!({"key":self.key,"user":self.now.user});
+        let stop = control.stop.clone();
+        let asked = launch::request(env, "hgl-ai", &["tree", "free"], &free, &stop);
+        if let Err(e) = control.step(asked).await {
+            // Then this user does not have it: nothing is left to free.
+            let refused = e.is::<launch::Refusal>() || e.to_string() == "in-use";
+            ensure!(refused, "tree free failed: {e}");
+        }
+        let now = std::mem::take(&mut self.now);
+        self.keep(Use { open: false, ..now })
+    }
+}
+
+impl Trees {
+    /// Put the checkout back to its commit. `git` is where its Git directory was before the
+    /// run, which can write the pointer to it: Git must not follow another one.
+    fn discard(&self, git: Option<&Path>) -> Result<()> {
+        let src = &self.checkout;
+        let same = crate::git_dir(src).as_deref() == git;
+        ensure!(
+            same,
+            "the debug tree points to another Git directory than before its run"
+        );
+        self.git.run(src, ["reset", "--quiet", "--hard", "HEAD"])?;
+        self.git.run(src, ["clean", "--quiet", "-ffdx"])?;
+        // Git leaves a submodule's files alone, and in there the run could have set up any
+        // repository, so none is asked. An empty directory is a submodule that tree fills.
+        let listed = self.git.run(src, ["ls-tree", "-r", "-z", "HEAD"])?;
+        for path in pin::submodules(&listed).into_keys() {
+            let dir = src.join(&path);
+            let parent = dir.parent().context("a submodule without a parent")?;
+            let real = src.canonicalize()?.join(&path);
+            if !parent.exists() {
+                continue;
+            }
+            let inside = parent.canonicalize()?;
+            let inside = Some(inside.as_path()) == real.parent();
+            ensure!(
+                inside,
+                "the directory of the submodule {path} leads out of the debug tree"
+            );
+            match dir.symlink_metadata() {
+                Ok(m) if m.is_dir() => std::fs::remove_dir_all(&dir)?,
+                Ok(_) => std::fs::remove_file(&dir)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            std::fs::create_dir(&dir)?;
+        }
+        Ok(())
+    }
+}
+
+pub async fn turn(
+    env: &Env,
+    j: &Job,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> Result<Value> {
+    let key = tree(j);
+    // Of this tree alone: the author can have a turn in the task's own meanwhile.
+    let _claim = claim_lock(env, &key)?;
+    let runs = RunLock::new(env, &key)?;
+    let idle = runs.settle().await?;
+    let mut tree = Tree::read(env, key)?;
+    tree.end(env, control).await?;
+
+    let draft = record::Draft::new(j);
+    let mut result = json!({"outcome":"clean","messages":[]});
+    if let Some(owed) = &j.owed {
+        // Nothing of a debugger is pushed, so the debt is only what its run left in the
+        // tree. That is gone now, and the forge has the commit at which the tree stands.
+        if let Some(trees) = tree.trees() {
+            result["owed_end"] =
+                json!({"turn":owed.turn,"head":trees.head()?,"commits":[],"pushed":true});
+        } else {
+            ensure!(
+                j.debug.is_some(),
+                way::with(
+                    "nothing is known of the debug tree whose round end is owed",
+                    &way::renew(&j.key())
+                )
+            );
+        }
+    }
+    let Some(asked) = &j.debug else {
+        result["record"] = draft.finish(j, &result, "", &tree.file, None);
+        return Ok(result);
+    };
+
+    let mut run = Run::default();
+    let mut start = String::new();
+    let ran = run_in(
+        (env, j, asked),
+        &mut tree,
+        &mut start,
+        idle,
+        out,
+        control,
+        &mut run,
+    )
+    .await;
+    let mut base = None;
+    match ran {
+        Ok((read, messages)) => {
+            base = Some(read);
+            result["messages"] = json!(messages);
+            if let Some(why) = &run.error {
+                fail(j, &mut result, why, run.ending.take());
+            } else if run.quota {
+                result["outcome"] = json!("quota");
+                result["why"] = json!("allowance spent");
+            } else if messages.is_empty() {
+                fail(j, &mut result, "the debugger gave no report", None);
+            }
+        }
+        Err(e) => {
+            let why = e.to_string();
+            if let Some((why, ending)) = control.ended() {
+                fail(j, &mut result, &why, Some(ending));
+            } else {
+                let busy = why == "in-use";
+                result["outcome"] = json!(if busy { "busy" } else { "prep-failed" });
+                result["why"] = json!(single_line(&why, 512));
+            }
+        }
+    }
+    // Only a turn that ended well answers: the ask of another one is still open.
+    if result["outcome"] != "clean" {
+        result["messages"] = json!([]);
+    }
+    if let Some(proof) = run.proof.take() {
+        result["run"] = proof;
+    }
+    if run.launched
+        && let Some(messages) = result["messages"].as_array_mut()
+    {
+        messages.push(record::usage(j, &run));
+    }
+    // The report stands whatever becomes of the tree. The next turn tries this again, and
+    // until then tree refuses to remove the place.
+    let ended = match runs.settle().await {
+        Ok(_idle) => tree.end(env, control).await,
+        Err(_) => Err(anyhow::anyhow!("a process of this turn is still running")),
+    };
+    if let Err(e) = ended {
+        tracing::warn!("the debug tree is not given back: {e:#}");
+        if result["outcome"] == "clean" {
+            let why = format!("the debug tree is not given back: {e:#}");
+            result["why"] = json!(single_line(&why, 512));
+        }
+    }
+    if let Some(base) = base {
+        base.state(env, j, &mut result, &run);
+    }
+    let ran = run.launched.then_some(&run);
+    result["record"] = draft.finish(j, &result, &start, &tree.file, ran);
+    Ok(result)
+}
+
+/// Take the tree, run the model in it, and give what the turn has to say: the report and the
+/// done, or nothing. `start` is the commit of the tree. An error is of the time before the
+/// run, and says that none was started.
+async fn run_in(
+    (env, j, asked): (&Env, &Job, &Asked),
+    tree: &mut Tree,
+    start: &mut String,
+    idle: Idle,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+    run: &mut Run,
+) -> Result<(base::Base, Vec<Value>)> {
+    let bridge = control.bridge.clone();
+    let bridge = bridge.context("a debugger's turn needs its bridge, which has the build")?;
+    let at = control.step(place(&bridge, j, asked)).await?;
+    ensure!(control.ended().is_none(), "ended before the run");
+
+    let user = json!({"kind":"turn","seat":j.seat,"turn":j.turn_id});
+    let mut ask = json!({"task":j.task(),"purpose":"debug","user":user});
+    for (key, value) in at.as_object().into_iter().flatten() {
+        ask[key] = value.clone();
+    }
+    if let Some(life) = j.life {
+        ask["life"] = json!(life);
+    }
+    // Before tree can have it: a turn that is killed here leaves its claim.
+    tree.keep(Use {
+        user,
+        open: true,
+        ..Use::default()
+    })?;
+    let stop = control.stop.clone();
+    let copy = launch::request(env, "hgl-ai", &["tree", "copy"], &ask, &stop);
+    let made = match control.step(copy).await {
+        Ok(made) => made,
+        Err(e) => {
+            let code = e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str());
+            if code == Some("removed") {
+                let way = format!(
+                    "If the task goes on: `hgl-ai tree reopen {} --reason TEXT`",
+                    j.key()
+                );
+                bail!(way::with(&e.to_string(), &way));
+            }
+            return Err(e);
+        }
+    };
+    let file = &made["file"];
+    ensure!(
+        made["key"] == tree.key && file["repo"] == j.repo() && file["issue"] == j.issue(),
+        "wrong tree"
+    );
+    let root = launch::task_dir(&made)?.canonicalize()?;
+    let src = if root.join(".git").exists() {
+        root.clone()
+    } else {
+        root.join("src")
+    };
+    ensure!(
+        src.symlink_metadata()?.is_dir(),
+        "invalid checkout directory"
+    );
+    let now = std::mem::take(&mut tree.now);
+    tree.keep(Use {
+        git: crate::git_dir(&src),
+        src: Some(src.clone()),
+        ..now
+    })?;
+    ensure!(control.ended().is_none(), "ended before the run");
+
+    let mut trees = Trees::new(src, Git::default());
+    trees.git.under(control.stop.clone());
+    *start = trees.head()?;
+    ensure!(
+        at["at"].is_null() || at["at"] == start.as_str(),
+        "the debug tree is not at the commit of the build"
+    );
+    let base = base::start(env, j, control).await;
+    ensure!(control.ended().is_none(), "ended before the run");
+    // The bridge gives a debugger no leave to write: that is for the task's branch.
+    let prepared = prepared::request(
+        (&j.turn_id, j.binding.number),
+        false,
+        Some(start.as_str()),
+        session(j),
+    );
+    if let Some(why) = control.prepare(&prepared).await.denied() {
+        bail!(why);
+    }
+    ensure!(control.ended().is_none(), "ended before the run");
+
+    let kept = WorkRecord::default();
+    let handler = TurnHandler {
+        env,
+        job: j,
+        trees: &trees,
+        dir: &root,
+        scope: None,
+        kept: &kept,
+        out: Default::default(),
+    };
+    let build = Some(root.join("build")).filter(|dir| dir.is_dir());
+    let prompt = prompt::start(&base)
+        + &prompt::debug(j, asked, start, build.as_deref(), &Limits::read(env));
+    let launched = launch::launch(env, &handler, &root, prompt, idle, out, control, run);
+    if let Err(e) = launched.await {
+        run.failed(e);
+    }
+    let mut messages = handler.out.into_inner().messages;
+    if !messages.is_empty() {
+        messages.push(done(j, asked));
+    }
+    Ok((base, messages))
+}
+
+/// The end of the ask, for the coordinator. The report goes to the asker alone.
+fn done(j: &Job, asked: &Asked) -> Value {
+    let mut about = j.task();
+    about["ask"] = json!(asked.ask);
+    let text = format!(
+        "[{}] Done: debug of {} {}; the report is sent.\n",
+        j.binding.runtime, asked.field, asked.work
+    );
+    json!({"kind":"evt.roles.done","about":about,
+        "body":{"text":text,"for":"debug","ask":asked.ask}})
+}
+
+/// The report with the debugger's `text`, for the seat that asked.
+pub fn report(j: &Job, asked: &Asked, text: &str) -> Value {
+    let mut about = j.task();
+    about["ask"] = json!(asked.ask);
+    let mut body = json!({"of":"debug","ask":asked.ask,"text":text});
+    body[asked.field] = json!(asked.work);
+    json!({"kind":"note.report","to":asked.asker,"about":about,"body":body})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::{contract, example};
+
+    const RUN: &str = "20261218-170500-9c2e41";
+    const BUILD: &str = "20261218-164657-83181b";
+
+    fn of_build() -> Value {
+        let mut v = example("debug-first-turn");
+        let body = v["notes"][0]["note"]["body"].as_object_mut().unwrap();
+        body.remove("run");
+        body.insert("build".into(), json!(BUILD));
+        v
+    }
+
+    fn refused(v: &Value, path: &str, value: Value) {
+        let mut bad = v.clone();
+        let (parent, key) = path.rsplit_once('/').unwrap();
+        bad.pointer_mut(parent).unwrap()[key] = value.clone();
+        assert!(Job::parse(&bad).is_err(), "{path} {value}");
+    }
+
+    #[test]
+    fn a_debugger_takes_an_ask_of_one_build_or_one_run() {
+        for (v, field, work) in [
+            (example("debug-first-turn"), "run", RUN),
+            (of_build(), "build", BUILD),
+        ] {
+            let j = Job::parse(&v).unwrap();
+            let asked = j.debug.as_ref().unwrap();
+            assert_eq!((asked.field, asked.work.as_str()), (field, work));
+            assert_eq!(asked.ask, "evt-0034-7c1e");
+            assert_eq!(asked.asker, v["notes"][0]["note"]["body"]["asker"]);
+            assert_eq!(tree(&j), "host-b=demo=12=debug");
+            // It edits its own tree, and is no writer of the task's.
+            assert!(j.edits() && !j.writes() && !j.apart() && j.review.is_none());
+        }
+        // A new address form, and a control seat or its topic that asked.
+        let mut v = of_build();
+        let seat = v["seat"].clone();
+        let env = v["notes"][0]["note"]["env"].as_object_mut().unwrap();
+        env.remove("to");
+        env.insert("to_parts".into(), seat);
+        for asker in [
+            json!({"kind":"control","name":"designer"}),
+            json!({"kind":"topic","name":"architect","repo":"demo","issue":12}),
+            json!({"kind":"worker","role":"review-final","repo":"demo","issue":12}),
+        ] {
+            v["notes"][0]["note"]["body"]["asker"] = asker.clone();
+            assert_eq!(Job::parse(&v).unwrap().debug.unwrap().asker, asker);
+        }
+        // What a dead turn left is settled without an ask.
+        v.as_object_mut().unwrap().remove("notes");
+        assert!(Job::parse(&v).is_err());
+        v["owed"] = json!({"turn":"evt-1"});
+        assert!(Job::parse(&v).unwrap().debug.is_none());
+    }
+
+    #[test]
+    fn a_malformed_or_foreign_ask_is_refused() {
+        let v = example("debug-first-turn");
+        let impl_seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        for (path, value) in [
+            ("/role", json!("implementor")),
+            ("/role", json!("reviewer")),
+            ("/role", json!("test-writer")),
+            ("/seat/role", json!("impl")),
+            ("/target/tree", Value::Null),
+            ("/target/tree", json!("host-b=demo=12")),
+            ("/target/tree", json!("host-b=demo=12=test")),
+            ("/target/tree", json!("host-a=demo=12=debug")),
+            ("/target/issue", json!(13)),
+            ("/create", example("assign")["create"].clone()),
+            ("/notes", json!([])),
+            (
+                "/notes",
+                json!([v["notes"][0].clone(), v["notes"][0].clone()]),
+            ),
+            ("/notes/0/delivery", json!(0)),
+            ("/notes/0/note/env/kind", json!("note.assign")),
+            ("/notes/0/note/env/kind", json!("note.write-tests")),
+            ("/notes/0/note/env/v", json!(2)),
+            ("/notes/0/note/env/sender", json!("bridge.host-a")),
+            ("/notes/0/note/env/to_parts", v["seat"].clone()),
+            ("/notes/0/note/env/about/repo", json!("other")),
+            ("/notes/0/note/env/about/issue", json!(13)),
+            ("/notes/0/note/env/about/ask", json!("evt-other")),
+            ("/notes/0/note/body/ask", json!("two words")),
+            ("/notes/0/note/body/text", json!(" ")),
+            ("/notes/0/note/body/build", json!(BUILD)),
+            ("/notes/0/note/body/run", json!("last")),
+            ("/notes/0/note/body/asker", json!("seat-a")),
+            ("/notes/0/note/body/asker/issue", json!(13)),
+            ("/notes/0/note/body/asker/role", json!("debug")),
+            ("/notes/0/note/body/asker/name", json!("designer")),
+        ] {
+            refused(&v, path, value);
+        }
+        let mut other = v.clone();
+        let env = other["notes"][0]["note"]["env"].as_object_mut().unwrap();
+        env.remove("to");
+        env.insert("to_parts".into(), impl_seat);
+        assert!(Job::parse(&other).is_err());
+        let dir = "roles/note.debug.v1.examples/bad/";
+        let bad = crate::inputs::CONTRACTS.iter();
+        let mut seen = 0;
+        for (name, _) in bad.filter(|(name, _)| name.starts_with(dir)) {
+            let mut v = v.clone();
+            v["notes"][0]["note"]["body"] = contract(name)["body"].take();
+            assert!(Job::parse(&v).is_err(), "{name}");
+            seen += 1;
+        }
+        assert!(seen > 0);
+        // No other worker takes one.
+        let mut author = example("assign");
+        author["notes"][0]["note"] = v["notes"][0]["note"].clone();
+        assert!(Job::parse(&author).is_err());
+    }
+
+    #[test]
+    fn the_tree_goes_where_the_build_was() {
+        let j = Job::parse(&of_build()).unwrap();
+        let (head, base) = ("a".repeat(40), "b".repeat(40));
+        let record = json!({"repo":"demo","status":"fail","purpose":"ready","head":head,
+            "base_sha":base,"asked":{"request":{"env":{"about":{"repo":"demo","issue":12}}}}});
+        let at = placed(&j, BUILD, &record).unwrap();
+        assert_eq!(at, json!({"from_build":BUILD,"at":head}));
+        let mut gate = record.clone();
+        gate["purpose"] = json!("gate");
+        let at = placed(&j, BUILD, &gate).unwrap();
+        let merge = json!({"head":head,"base":base});
+        assert_eq!(at, json!({"from_build":BUILD,"merge":merge}));
+        gate.as_object_mut().unwrap().remove("base_sha");
+        assert!(placed(&j, BUILD, &gate).is_err());
+        for (path, value) in [
+            ("/repo", json!("other")),
+            ("/status", json!("running")),
+            ("/head", json!("main")),
+            ("/asked/request/env/about/issue", json!(13)),
+        ] {
+            let mut bad = record.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(placed(&j, BUILD, &bad).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_report_and_the_done_name_the_ask() {
+        let messages = |v: &Value| {
+            let j = Job::parse(v).unwrap();
+            let asked = j.debug.as_ref().unwrap();
+            (report(&j, asked, "Cause: a race."), done(&j, asked))
+        };
+        for (v, field, other) in [
+            (example("debug-first-turn"), "run", "build"),
+            (of_build(), "build", "run"),
+        ] {
+            let (report, done) = messages(&v);
+            let body = &v["notes"][0]["note"]["body"];
+            assert_eq!(report["to"], body["asker"]);
+            assert_eq!(report["body"][field], body[field]);
+            assert!(report["body"].get(other).is_none());
+            assert_eq!(report["body"]["of"], "debug");
+            assert_eq!(done["body"]["for"], "debug");
+            for message in [&report, &done] {
+                assert_eq!(message["body"]["ask"], body["ask"]);
+                let about = json!({"repo":"demo","issue":12,"ask":body["ask"]});
+                assert_eq!(message["about"], about);
+            }
+        }
+    }
+
+    #[test]
+    fn the_prompt_has_the_work_the_log_and_the_one_answer() {
+        let told = |v: &Value| {
+            let j = Job::parse(v).unwrap();
+            let asked = j.debug.as_ref().unwrap();
+            prompt::debug(&j, asked, "abc", None, &Limits::default())
+        };
+        let run = told(&example("debug-first-turn"));
+        for part in [
+            "debug-demo#12",
+            "(debugger)",
+            &format!("hgl-ai test log {RUN}"),
+            "--kind report",
+            "evt-0034-7c1e",
+            "hgl-ai issues find",
+            "note-0019-7c1e",
+        ] {
+            assert!(run.contains(part), "{part}: {run}");
+        }
+        let build = told(&of_build());
+        assert!(build.contains(&format!("hgl-ai build log {BUILD}")));
+        for s in [run, build] {
+            for kind in ["ready", "receipt", "blocked", "debug", "write-tests"] {
+                assert!(!s.contains(&format!("--kind {kind}")), "{kind}: {s}");
+            }
+            assert!(!s.contains("hgl-ai ask"), "{s}");
+        }
+    }
+}

@@ -144,7 +144,7 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
         "--profile",
         profile,
     ]);
-    if j.writes() {
+    if j.edits() {
         cmd.arg("--writable").arg(cwd);
     }
     cmd.arg("--writable").arg(session);
@@ -498,7 +498,7 @@ pub async fn launch(
     let mut session = path(&where_?)?;
     let binding = file(&copy)?;
     let cwd = &handler.trees.checkout;
-    if !j.writes() {
+    if !j.edits() {
         session = session
             .canonicalize()
             .context("missing binding directory")?;
@@ -630,7 +630,7 @@ pub async fn launch(
     // Only result_ok=true can prove a task-only binding.
     run.proof = run.session.as_ref().map(|id| {
         // The adaptor tags its vendor id under this binding's session name.
-        let session = if j.writes() {
+        let session = if j.edits() {
             id.clone()
         } else {
             j.session_name()

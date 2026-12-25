@@ -26,6 +26,8 @@ pub struct Draft {
     build: Option<String>,
     run: Option<String>,
     times: Option<u64>,
+    /// The ask that a debugger's report answers.
+    ask: Option<String>,
     unit: Option<String>,
     platform: Option<String>,
 }
@@ -96,7 +98,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
             // A task turn always drops these claims.
             "--repo" | "--issue" | "--head" | "--from" => continue,
             "--kind" | "--to" | "--body" | "--body-file" | "--priority" | "--build" | "--run"
-            | "--times" | "--unit" | "--platform" | "--headline" => {}
+            | "--times" | "--ask" | "--unit" | "--platform" | "--headline" => {}
             _ => bail!("unsupported note option"),
         }
         ensure!(
@@ -123,6 +125,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
         build: opts.remove("--build"),
         run: opts.remove("--run"),
         times: opts.remove("--times").map(|s| s.parse()).transpose()?,
+        ask: opts.remove("--ask"),
         unit: opts.remove("--unit"),
         platform: opts.remove("--platform"),
     })
@@ -147,7 +150,8 @@ fn headline(given: Option<&str>) -> Result<String> {
     Ok(masked)
 }
 
-fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()> {
+/// What holds for a message of any kind.
+fn check_draft(d: &Draft) -> Result<()> {
     ensure!(
         d.priority.as_deref().is_none_or(|p| p == "normal"),
         "a worker cannot prioritize"
@@ -164,6 +168,29 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
         d.kind == "ready" || d.headline.is_none(),
         "--headline is for a Ready alone"
     );
+    Ok(())
+}
+
+/// What a debugger may send: its one report, to the seat that asked, on the work that it was
+/// asked about. The role fills both in.
+fn check_report(d: &Draft, asked: &crate::debug::Asked) -> Result<()> {
+    ensure!(d.kind == "report", crate::debug::REPORT_ALONE);
+    check_draft(d)?;
+    ensure!(
+        d.to.is_none() && d.build.is_none() && d.run.is_none() && d.times.is_none(),
+        "a report goes to the seat that asked, on what it asked about: give the text alone"
+    );
+    ensure!(
+        d.ask.as_ref().is_none_or(|ask| *ask == asked.ask),
+        "this turn answers the ask {}",
+        asked.ask
+    );
+    Ok(())
+}
+
+fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()> {
+    check_draft(d)?;
+    ensure!(d.ask.is_none(), "--ask is for a debugger's report alone");
     if let Some(review) = review {
         let (kinds, expected): (&[&str], _) = match review.kind {
             Kind::Signoff => (
@@ -215,9 +242,8 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
     Ok(())
 }
 
-/// Why an ask for a helper is refused (hgl-ai#4206). The coordinator routes no such ask yet
-/// and this program runs no helper's turn (`Job::parse`), so one that went out would wait for
-/// nobody. The change that starts helpers sends `evt.roles.asked` here instead.
+/// Why an ask for a helper is refused (hgl-ai#4206). The coordinator routes no such ask yet,
+/// so one that went out would wait for nobody. The change that starts helpers sends `evt.roles.asked` here instead.
 fn no_helper(kind: &str) -> String {
     let helper = if kind == "debug" {
         "debugger"
@@ -283,6 +309,28 @@ impl TurnHandler<'_> {
         )
     }
 
+    /// The report of a debugger's turn (hgl-ai#5371).
+    fn report(&self, d: &Draft, asked: &crate::debug::Asked) -> Result<Value> {
+        let (j, b) = (self.job, &self.job.binding);
+        check_report(d, asked)?;
+        let mut out = self.out.borrow_mut();
+        ensure!(out.messages.is_empty(), "this turn has given its report");
+        let message = crate::debug::report(j, asked, &redact(&d.body));
+        let to = &asked.asker;
+        let named = to["name"].as_str().or(to["role"].as_str());
+        let env = json!({"id":new_id("note"),"kind":message["kind"],"v":1,
+            "about":message["about"],"time":utc_now_stamp(),
+            "sender":format!("bridge.{}",b.host),"to":named,"seat":"debug","worker":j.seat,
+            "role":j.role});
+        let note = json!({"env":env,"body":message["body"]});
+        out.messages.push(message);
+        Ok(
+            json!({"seq":0,"duplicate":false,"note":note,"repo":j.repo(),"issue":j.issue(),
+            "head":null,"main":null,"family":b.family,"model":b.model,"runtime":b.runtime,
+            "comment_head":null,"deferred":false}),
+        )
+    }
+
     pub fn send(&self, d: Draft) -> Result<Value, String> {
         self.publish_for_task(d).map_err(|e| e.to_string())
     }
@@ -301,6 +349,9 @@ impl TurnHandler<'_> {
         ensure!(!j.owners_words(), no_note);
         if j.triage.is_some() {
             return self.count(d);
+        }
+        if let Some(asked) = &j.debug {
+            return self.report(&d, asked);
         }
         check_target(&d, j.review.as_ref())?;
         let b = &j.binding;
@@ -505,6 +556,9 @@ mod tests {
             "--kind blocked --platform linux",
             "--kind done --unit demo",
             "--kind done --headline Faster.",
+            "--kind done --ask evt-0034-7c1e",
+            "--kind report",
+            "--kind report --ask evt-0034-7c1e",
         ] {
             let args = format!("{draft} --body x")
                 .split_whitespace()
@@ -514,6 +568,40 @@ mod tests {
                 check_target(&parse(&args, &mut std::io::empty()).unwrap(), None).is_err(),
                 "{draft}"
             );
+        }
+    }
+    #[test]
+    fn a_debugger_sends_its_report_alone() {
+        let asked = crate::debug::Asked {
+            field: "run",
+            work: "20261218-170500-9c2e41".into(),
+            ask: "evt-0034-7c1e".into(),
+            asker: json!({"kind":"control","name":"designer"}),
+        };
+        let checked = |text: &str| {
+            let args = format!("{text} --body x")
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            check_report(&parse(&args, &mut std::io::empty()).unwrap(), &asked)
+        };
+        for good in ["--kind report", "--kind report --ask evt-0034-7c1e"] {
+            checked(good).unwrap();
+        }
+        for kind in ["ready", "receipt", "signoff", "blocked", "done", "debug"] {
+            let why = checked(&format!("--kind {kind}")).unwrap_err().to_string();
+            assert!(why.contains("one report and nothing else"), "{kind}: {why}");
+        }
+        for bad in [
+            "--ask evt-other",
+            "--to seat-a",
+            "--priority high",
+            "--run 20261218-170500-9c2e41",
+            "--times 2",
+            "--unit demo",
+            "--headline Faster.",
+        ] {
+            assert!(checked(&format!("--kind report {bad}")).is_err(), "{bad}");
         }
     }
     #[test]

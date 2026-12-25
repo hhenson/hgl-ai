@@ -9,6 +9,7 @@ mod bare;
 mod base;
 mod child;
 mod close;
+mod debug;
 mod deputy;
 mod distil;
 mod endpoint;
