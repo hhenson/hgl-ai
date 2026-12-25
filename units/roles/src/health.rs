@@ -24,6 +24,7 @@ use std::sync::LazyLock;
 pub const USAGE: &str = "usage: hgl-ai roles health [--json] [--host-file FILE]";
 const DETAIL_MAX_BYTES: usize = 1024;
 const GIT_OUTPUT_LIMIT: u64 = 4096;
+const MAX_MANIFEST_BYTES: usize = 1 << 20;
 const SIBLING_UNITS: [&str; 2] = ["tree", "cap"];
 
 /// Check raw CLI arguments for `health` usage errors (extra arguments or `--request`)
@@ -282,7 +283,7 @@ pub(crate) fn check_settings_from(
             }
             SettingsInspect::Absent(limits) => {
                 let summary = limits.summary();
-                let detail = format!("host file not found at {shown}; defaults active: {summary}");
+                let detail = format!("defaults active: {summary} (host file not found at {shown})");
                 let fix = "create the host file or check --host-file";
                 Check::warn("settings", detail, fix)
             }
@@ -300,7 +301,7 @@ pub(crate) fn check_settings_from(
                 }
                 SettingsInspect::Absent(limits) => {
                     let summary = limits.summary();
-                    let detail = format!("defaults (no host file at {shown}); {summary}");
+                    let detail = format!("defaults: {summary} (no host file at {shown})");
                     Check::ok("settings", detail)
                 }
                 SettingsInspect::Invalid(why) => Check::fail("settings", why, invalid_fix),
@@ -396,9 +397,15 @@ fn read_manifest(path: &Path) -> std::io::Result<String> {
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    let mut text = String::new();
-    f.take(1 << 20).read_to_string(&mut text)?;
-    Ok(text)
+    let mut buf = Vec::new();
+    let limit = MAX_MANIFEST_BYTES as u64 + 1;
+    f.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > MAX_MANIFEST_BYTES {
+        let msg = format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes");
+        return Err(std::io::Error::other(msg));
+    }
+    let err = |_| std::io::Error::other("manifest is not UTF-8");
+    String::from_utf8(buf).map_err(err)
 }
 
 fn inspect_install_root(root: &Path) -> std::result::Result<(), String> {
@@ -1000,6 +1007,25 @@ mod tests {
         }
         assert!(!d.contains("secret-host.invalid"), "raw clone_url: {d}");
 
+        // Large record_repos list reports whole names, omitted count, and total without
+        // truncating other tuning values or cutting mid-name.
+        let many_repos: Vec<String> = (0..20)
+            .map(|i| format!("repo-{i:02}-{}", "a".repeat(42)))
+            .collect();
+        let listed: Vec<String> = many_repos.iter().map(|r| format!("{r:?}")).collect();
+        let body = format!("[roles]\nrecord_repos = [{}]\n", listed.join(", "));
+        std::fs::write(&file, body).unwrap();
+        let wide = sanitize_check(check_settings_from(Some(&file), |_| None));
+        assert_eq!(wide.level, Level::Ok);
+        let d = &wide.detail;
+        assert!(d.contains("run_grace=15s"), "{d}");
+        assert!(d.contains("turn_gib=16"), "{d}");
+        assert!(d.contains("merge_main=true"), "{d}");
+        assert!(d.contains("clone_url=unset"), "{d}");
+        assert!(d.contains(&many_repos[0]), "{d}");
+        assert!(d.contains("(+17 more, 20 total)"), "{d}");
+        assert!(!d.ends_with('…'), "should not truncate mid-detail: {d}");
+
         // Invalid `[roles]` settings fail without leaking secret-like values.
         for bad in [
             "[roles]\nrun_grace = \"s3cret-val\"\n",
@@ -1081,6 +1107,23 @@ mod tests {
         let inferred_no_manifest = check_tools_from(env_one("PATH", &no_m_bin));
         assert_eq!(inferred_no_manifest.level, Level::Warn);
         assert!(inferred_no_manifest.detail.contains("cap"));
+
+        // Oversized (>1 MiB) unit.toml is rejected explicitly instead of parsing a prefix.
+        let (big_root, big_bin) = make_named_install_root(dir.path(), "big-manifest");
+        let cap_toml = big_root.join("units/cap/unit.toml");
+        let mut padded = std::fs::read_to_string(&cap_toml).unwrap();
+        let pad_line = format!("# {}\n", "p".repeat(1000));
+        let reps = MAX_MANIFEST_BYTES / pad_line.len() + 1;
+        padded.push_str(&pad_line.repeat(reps));
+        padded.push_str("not valid toml = [\n");
+        std::fs::write(&cap_toml, padded).unwrap();
+        let env = env_two("HGL_AI_ROOT", &big_root, "PATH", &big_bin);
+        let big_check = check_tools_from(env);
+        assert_eq!(big_check.level, Level::Fail, "{big_check:?}");
+        assert!(big_check.detail.contains("exceeds"), "{}", big_check.detail);
+        let big_inferred = check_tools_from(env_one("PATH", &big_bin));
+        assert_eq!(big_inferred.level, Level::Warn, "{big_inferred:?}");
+        assert!(big_inferred.detail.contains("exceeds"));
 
         // Conflicting group registration (two units claiming `cap`) fails.
         let (dup_root, dup_bin) = make_named_install_root(dir.path(), "dup-group");

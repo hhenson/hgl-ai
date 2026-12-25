@@ -355,12 +355,40 @@ impl Limits {
         };
         parts.push(format!("clone_url={clone_url}"));
         let repos: Vec<&str> = self.record_repos().collect();
-        if repos.is_empty() {
-            parts.push("record_repos=none".to_owned());
-        } else {
-            parts.push(format!("record_repos={}", repos.join(",")));
-        }
+        parts.push(format_record_repos(&repos));
         parts.join(" ")
+    }
+}
+
+const RECORD_REPOS_MAX_BYTES: usize = 160;
+
+fn format_record_repos(repos: &[&str]) -> String {
+    if repos.is_empty() {
+        return "record_repos=none".to_owned();
+    }
+    let joined = repos.join(",");
+    if joined.len() <= RECORD_REPOS_MAX_BYTES {
+        return format!("record_repos={joined}");
+    }
+    let total = repos.len();
+    let mut shown = String::new();
+    let mut count = 0usize;
+    for repo in repos {
+        let sep = usize::from(!shown.is_empty());
+        if count > 0 && shown.len() + sep + repo.len() > RECORD_REPOS_MAX_BYTES {
+            break;
+        }
+        if !shown.is_empty() {
+            shown.push(',');
+        }
+        shown.push_str(repo);
+        count += 1;
+    }
+    let omitted = total - count;
+    if omitted == 0 {
+        format!("record_repos={shown}")
+    } else {
+        format!("record_repos={shown} (+{omitted} more, {total} total)")
     }
 }
 
