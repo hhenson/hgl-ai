@@ -507,7 +507,8 @@ async fn fresh_wide_batch_trimmed_synchronously_after_save_gates() -> Result<()>
                     .rfind(|w| w.name == KEY)
                     .is_some_and(|w| w.value["gates"].is_array());
                 if saved_demo {
-                    run.fleet.wide(&format!("at_once={target}\nhours='01:00-07:00'"))?;
+                    run.fleet
+                        .wide(&format!("at_once={target}\nhours='01:00-07:00'"))?;
                     wrote.open();
                     break;
                 }
