@@ -1286,7 +1286,11 @@ async fn three_run_overflow_reconciles_retained_and_displaced_pr_links() {
         assert_eq!(p40["turns"][0]["input_tokens"], u64::MAX, "{order:?}");
         assert_eq!(p40["turns"][0]["output_tokens"], 1, "{order:?}");
         assert_eq!(p40["folded"]["id"], "ovf3-r3", "{order:?}");
-        assert_eq!(p41["task"], json!({"repo": "demo", "issue": 12}), "{order:?}");
+        assert_eq!(
+            p41["task"],
+            json!({"repo": "demo", "issue": 12}),
+            "{order:?}"
+        );
         if let Some(first) = &expected_case1 {
             assert_eq!((&p40, &p41), (&first.0, &first.1), "{order:?}");
         } else {

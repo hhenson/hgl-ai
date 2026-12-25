@@ -1649,7 +1649,9 @@ async fn reconcile_run_pr_link(
         let (doc, mut state) = load::<PrState>(hub, &name).await?;
         state.repo = repo.to_owned();
         state.pr = pr;
-        state.run_explicit_tasks.insert(event_id.to_owned(), (issue, place));
+        state
+            .run_explicit_tasks
+            .insert(event_id.to_owned(), (issue, place));
         let inactive = state.inactive_inferred_tasks();
         let perm = !state.explicit_tasks.is_empty();
         let heads = state.heads.clone();
