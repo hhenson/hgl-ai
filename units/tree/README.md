@@ -115,8 +115,7 @@ Git cleanup and leaves a mark for the task.
 Asked again after that, `remove KEY` answers `gone`. With `--salvage` the error also has
 the receipt of the removal that took the place, `salvage` included, for a service that
 lost the first answer (hgl-ai#4950). A task's mark keeps it, and `.main/.gone-<repo>`
-that of a main tree. Told again, `kept` has `dir` alone where its lists take more than
-64 KiB, since the bridge reads no answer over 1 MiB. Where no removal is on record, `--salvage` answers `no-place`. A
+that of a main tree. Where no removal is on record, `--salvage` answers `no-place`. A
 plain remove says `gone` there too: at a task's end no place is what the caller wants.
 Either form still marks a task whose place was never made.
 
@@ -127,7 +126,9 @@ the task's tree stands at and its local branch as merged commits. Without an ans
 has the directory `dir`, the copied `files`, and those `left`: a file over
 10 MiB or past 50 MiB for the place, a link, or one that cannot be read. Names of
 more than 4 MiB stop the removal, and `--salvage` keeps the place whole. `kept`
-is absent if there was no such file or the work landed. Everything else outside
+is absent if there was no such file or the work landed. Where it takes more than
+64 KiB each answer has its `dir` alone, since the bridge reads no answer over
+1 MiB; the task's mark has the lists. Everything else outside
 Git is lost with the place: files that are `left`, `tmp`, `build`, other
 directories and the gate tree. The removal of a legacy tree copies none.
 
