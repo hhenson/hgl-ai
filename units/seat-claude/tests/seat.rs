@@ -786,6 +786,29 @@ fn where_and_forget_name_a_missing_login() {
     }
 }
 
+/// #4801: a control seat without a topic (a triage pass) has a binding of its own.
+#[test]
+fn where_and_forget_take_a_control_seat_without_a_topic() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let binding = json!({"seat": {"kind": "control", "name": "triage"}, "number": 1});
+    let req = json!({"account": "claude-a", "binding": binding});
+    let out = h.request("where", req.clone());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let dir = Path::new(out.result()["dir"].as_str().unwrap());
+    assert!(dir.ends_with("sessions/control.triage.1"), "{dir:?}");
+    assert!(dir.is_dir(), "{dir:?}");
+    let forgot = h.request("forget", req);
+    assert_eq!(
+        (forgot.code, forgot.result()),
+        (0, &json!({"forgotten": true})),
+        "{}{}",
+        forgot.stdout,
+        forgot.stderr
+    );
+    assert!(!dir.exists(), "{dir:?}");
+}
+
 #[test]
 fn usage_is_the_logins_record_or_why_there_is_none() {
     let h = Host::new();

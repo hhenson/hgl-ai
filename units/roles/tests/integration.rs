@@ -17,8 +17,12 @@ mod ask;
 mod busy;
 mod close;
 mod conflict;
+mod deputy;
+mod distil;
 mod ended;
 mod escalate;
+mod layers;
+mod lines;
 mod main_moved;
 mod overridden;
 mod pin;
@@ -26,6 +30,8 @@ mod platform;
 mod prepared;
 mod relay;
 mod review;
+mod said;
+mod stalled;
 mod triage;
 
 #[path = "support/inputs.rs"]
@@ -85,6 +91,8 @@ struct Fixture {
     cap: CommandPlayer,
     location: CommandPlayer,
     run: CommandPlayer,
+    /// The role that [`Fixture::asked`] waits for, to kill it from another thread.
+    asking: prepared::Shared,
 }
 
 impl Fixture {
@@ -119,7 +127,7 @@ impl Fixture {
         let free = player("free", "cmd.tree.free.v1", "gate-builder.json");
         let remove = player("remove", "cmd.tree.remove.v2", "removed.json");
         let location = player("location", "cmd.seat.where.v1", "where.json");
-        let cap = player("cap", "cmd.cap.run.v1", "passed.json");
+        let cap = player("cap", "cmd.cap.run.v2", "passed.json");
         let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
         fs::create_dir(root.join("bin")).unwrap();
         std::os::unix::fs::symlink(program(), root.join("bin/roles")).unwrap();
@@ -141,6 +149,9 @@ tree)
     elif [ "$2" = free ]; then
         free/program "$@" >released || { cat released; exit 1; }
         sed 's/=gate"/"/' released
+    elif [ -f make-answer ]; then
+        # A refusal that tree's examples do not have.
+        cat make-answer; exit 1
     elif [ -f task-main ]; then
         tree/program "$@" >made || { cat made; exit 1; }
         if [ -f detached ]; then
@@ -202,8 +213,11 @@ esac"#
             cap,
             location,
             run,
+            asking: prepared::Shared::default(),
         };
         f.adaptor("exec run/program \"$@\"");
+        // Never the settings of the user who runs these tests, which name a real forge.
+        f.host_file("[roles]\n");
         f
     }
 
@@ -343,6 +357,15 @@ impl Fixture {
         j["handoff"] = json!({"revision":1,"record":handoff});
         j["handoff"]["record"]["role"]["asked"] = json!([OTHER_ASK, "evt-ready"]);
         j
+    }
+}
+
+/// The turn failed for `reason`, and its text gives the operator each of `ways`.
+fn names(result: &Value, reason: &str, ways: &[&str]) {
+    let why = result["failure"]["why"].as_str().or(result["why"].as_str());
+    let why = why.unwrap_or_else(|| panic!("no reason: {result}"));
+    for part in std::iter::once(&reason).chain(ways) {
+        assert!(why.contains(*part), "{part}: {why}");
     }
 }
 
@@ -1273,7 +1296,7 @@ fn hard_limits_win_over_truncated_stdout() {
 fn cap_and_pre_spawn_failures_name_the_start_error() {
     let f = Fixture::new();
     f.cap.answer("not-found.json").unwrap();
-    let why = contract("cap/cmd.cap.run.v1.examples/ok/not-found.json")["error"].clone();
+    let why = contract("cap/cmd.cap.run.v2.examples/ok/not-found.json")["error"].clone();
     fs::write(f.root.join("cap-error"), why.as_str().unwrap()).unwrap();
     let r = f.turn(&assign());
     assert_eq!(
@@ -1426,6 +1449,23 @@ fn assert_cap_crash_keeps_writer(marker: &str, why: &str) {
     assert_writer(&r, &j, &start);
     assert!(find(&r, "evt.roles.run").is_none());
     assert!(r.get("run").is_none());
+}
+
+#[test]
+fn a_cap_the_host_did_not_admit_is_a_start_failure() {
+    let f = Fixture::new();
+    f.cap.answer("not-admitted.json").unwrap();
+    let why = contract("cap/cmd.cap.run.v2.examples/ok/not-admitted.json")["error"].clone();
+    fs::write(f.root.join("cap-error"), why.as_str().unwrap()).unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"start-failed","why":why}),
+        "{r}"
+    );
+    assert_no_provider(&r);
+    f.pushed(&r);
+    assert!(f.run.runs().is_empty());
 }
 
 fn cap_without_start(code: i32, time_limit: bool) -> String {

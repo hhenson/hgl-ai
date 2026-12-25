@@ -8,6 +8,7 @@
 pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
+mod memory;
 pub use local::ccache::CxxStore;
 pub mod record;
 pub use crate::cap::remote_helper;
@@ -38,6 +39,8 @@ struct CancelState {
     cancelled: bool,
     next: u64,
     hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
+    #[cfg(all(test, feature = "integration"))]
+    refused: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// Removes its hook when dropped.
@@ -72,6 +75,14 @@ impl Cancel {
                 h();
             }
         }
+    }
+
+    /// Told each time that a [`ResourceWait`] with this request finds its resource taken.
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) fn refusals(&self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.0.lock().unwrap().refused = Some(tx);
+        rx
     }
 
     /// The same request (a clone of it).
@@ -219,6 +230,10 @@ impl ResourceWait {
             if let Some(guard) = take().map_err(|e| format!("{} lock: {e}", self.what))? {
                 return Ok(guard);
             }
+            #[cfg(all(test, feature = "integration"))]
+            if let Some(refused) = &self.cancel.0.lock().unwrap().refused {
+                let _ = refused.send(());
+            }
             self.again()?;
         }
     }
@@ -311,6 +326,8 @@ pub struct StepSpec {
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
     pub address_limit: bool,
+    /// The pool admitted this step, so its cap takes no share of the host.
+    pub pooled: bool,
     /// Allow debugging within the same sandbox for a profiled macOS step.
     pub macos_debug: bool,
 }
@@ -333,6 +350,8 @@ pub struct StepRun {
     pub wall: Duration,
     pub cpu: Option<Duration>,
     pub peak: Option<u64>,
+    /// The most it was sampled to hold that the kernel cannot take back (`memory`).
+    pub held: Option<u64>,
     pub cap: Option<u64>,
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
@@ -434,6 +453,24 @@ impl From<HostError> for Prep {
 pub struct Spent {
     pub files: usize,
     pub bytes: u64,
+    /// Each file has the whole limit of bytes for itself.
+    pub each: bool,
+}
+
+impl Spent {
+    /// For files that no step declared: the bytes of one count for no other.
+    pub fn each() -> Self {
+        Self {
+            each: true,
+            ..Self::default()
+        }
+    }
+    fn add(&mut self, bytes: u64) {
+        self.files += 1;
+        if !self.each {
+            self.bytes += bytes;
+        }
+    }
 }
 
 /// Keep the source versions across attempts, while saving each attempt's
@@ -657,7 +694,8 @@ pub trait Executor: Send + Sync {
     fn hgraph_inventory(&self) -> Option<std::collections::BTreeMap<String, String>> {
         self.hgraph_sdks().map(|sdk| sdk.commits)
     }
-    /// Return the selected (tag, commit) for revalidation before each use.
+    /// Return the selected (tag, commit) for revalidation before each use. `waiting` gets
+    /// what an installation waits for at the step pool, and `None` when that ends.
     fn provision_hgraph_sdk(
         &self,
         _ws: &Workspace,
@@ -665,6 +703,7 @@ pub trait Executor: Send + Sync {
         _opts: &crate::driver::Options,
         _compiler: Option<&str>,
         _cancel: &Cancel,
+        _waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
         Ok(None)
     }
@@ -812,9 +851,17 @@ pub trait Executor: Send + Sync {
     fn settle_outside(&self, _others: &[String]) -> Result<(), HostError> {
         Ok(())
     }
+    /// The same for every command of tree, which may still take a checkout.
+    fn settle_tree(&self) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Whether some command is not proven gone, before another try to end it.
     fn unsettled(&self) -> bool {
         false
+    }
+    /// Its `changed` returns when `unsettled` may have changed, where that is told.
+    fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
     }
     /// Whether this executor keeps the record `nonce` of a former command that is not
     /// proven gone. An error: a process of it still runs.
@@ -830,6 +877,11 @@ pub trait Executor: Send + Sync {
     /// not use remote owner markers.
     fn set_owner(&self, _locks: i128, _generation: u64) -> Result<(), HostError> {
         Ok(())
+    }
+    /// The `locks` of the highest owner marker on a remote, which a rebuilt hub no longer
+    /// knows. `None` without one.
+    fn last_owner(&self) -> Result<Option<u128>, HostError> {
+        Ok(None)
     }
     /// Whether the remote has refused a command of this owner for a higher one.
     fn superseded(&self) -> bool {

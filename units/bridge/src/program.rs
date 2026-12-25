@@ -1,5 +1,6 @@
 //! The installed program. With no words, or `serve`, it serves this host's
-//! seats until a stop signal; `health` checks what a start needs.
+//! seats until a stop signal; `health` checks what a start needs. The others are the
+//! operator's commands, which need no bridge on their host.
 use super::*;
 use kit::{Check, UtcClock, command, hub::nats::NatsHub};
 use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::Path};
@@ -59,8 +60,16 @@ impl command::Command for Program {
             [] | ["serve"] => {}
             ["override"] => return Ok(super::command::list()),
             ["override", rest @ ..] if ctx.request.is_none() => return way_out(ctx, rest),
+            ["end", rest @ ..] if ctx.request.is_none() => return end(ctx, rest),
+            ["status"] if ctx.request.is_none() => {
+                let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+                return on_hub(ctx, async |hub: &Arc<dyn Hub>| {
+                    status::look(hub, contracts).await
+                });
+            }
             _ => {
-                let usage = "bridge [serve] | bridge health | bridge override [WAY ITEM ...]";
+                let usage = "bridge [serve] | bridge health | bridge status [--json] | \
+                             bridge override [WAY ITEM ...] | bridge end turn|wait ...";
                 return Err(command::Usage(usage.into()).into());
             }
         }
@@ -68,8 +77,10 @@ impl command::Command for Program {
         let (url, credential) = credential(&opts)?;
         // Kept across restarts of this process: a stopped drain is of a boot.
         let boot = kit::way::boot().context("cannot read when this host last started")?;
-        let _lock = FileLock::try_exclusive(&opts.data_dir.join("bridge.lock"))?
-            .context("another bridge serves from this data directory")?;
+        let boot_id = kit::way::boot_id();
+        let boot = service::Boot::new(boot, boot_id);
+        // Dropped after the runtime, which ends the turns that a stop cut short.
+        let mut lock = None;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -87,25 +98,43 @@ impl command::Command for Program {
                     hub = NatsHub::connect(&url, &credential, Arc::new(UtcClock)) => hub?,
                     () = &mut stop => return Ok(()),
                 };
-                Bridge::serve(Arc::new(hub), opts, boot, stop).await
+                Bridge::serve_with(&mut lock, Arc::new(hub), opts, boot, stop).await
             })?;
         Ok(command::Done::new(Value::Null, ""))
     }
 }
 
-/// The hub takes an override from the operator alone, so it goes with the
-/// caller's own `[hub]`, never with the bridge's.
+fn end(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
+    let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+    let end = ending::parse(words, &mut contracts)?;
+    let tuning = Tuning::for_command(ctx.host_file());
+    on_hub(ctx, async |hub: &Arc<dyn Hub>| {
+        end.send(&**hub, &tuning).await
+    })
+}
+
 fn way_out(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let order = super::command::parse(words, &mut contracts)?;
     let tuning = Tuning::for_command(ctx.host_file());
+    on_hub(ctx, async |hub: &Arc<dyn Hub>| {
+        order.send(&**hub, &tuning).await
+    })
+}
+
+/// The hub takes an override and an end from the operator, so a command goes with the
+/// caller's own `[hub]`, never with the bridge's.
+fn on_hub(
+    ctx: &command::Ctx,
+    ask: impl AsyncFnOnce(&Arc<dyn Hub>) -> Result<command::Done>,
+) -> Result<command::Done> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let settings = || Ok(kit::settings::load_from(&ctx.host_file()?, "hub")?);
             let hub = command::hub(ctx, settings).await?;
-            order.send(&*hub, &tuning).await
+            ask(&hub).await
         })
 }
 

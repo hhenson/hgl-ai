@@ -16,6 +16,7 @@
 //! memcap_gb = 64                            # default 32; no cap on a Windows remote
 //! address_limit = false                     # sanitizer builds: no per-process address limit
 //! sockets = true                            # named Unix sockets below TMPDIR (Linux); default none
+//! terminal = true                           # may open a pseudo-terminal (Linux); default none
 //! macos_debug = true                        # allow debugging within the same macOS step sandbox
 //! time = "40m"                              # default 60m
 //! parser = "cargo"                          # default lines
@@ -427,6 +428,10 @@ pub struct Step {
     /// `hgl-ai cap --sockets`). Without it a step has none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sockets: bool,
+    /// The step may open a pseudo-terminal (`hgl-ai cap --terminal`). On Linux it then
+    /// reaches every terminal of the tester's account, and without it has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
     /// Allow a debugger to access processes in the same macOS builder-step sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_debug: Option<bool>,
@@ -1069,6 +1074,14 @@ time = "40m"
             (
                 "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\nartifacts = [\"a;b\"]\n",
                 "artifact",
+            ),
+            (
+                "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\nterminal = \"true\"\n",
+                "expected a boolean",
+            ),
+            (
+                "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\nterminal = 1\n",
+                "expected a boolean",
             ),
             (
                 "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\n[[step]]\nname = \"a\"\nrun = \"y\"\n",

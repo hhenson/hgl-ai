@@ -3,13 +3,16 @@
 Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350) and R5
 (hgl-ai#4352) of the design on hgl-ai#4341: the release list, `status`, `plan`, `prepare`,
 which takes a release through its proofs, reviews and blockers, the request for a review
-(hgl-ai#4639), the client of GitHub, and the sync. The service publishes and tags nothing yet,
-and asks the owner nothing. What it writes is its own documents, issues, and `main` by the sync.
+(hgl-ai#4639), the client of GitHub, the sync, and the ways past a stop (hgl-ai#4783,
+hgl-ai#4985). The
+service publishes and tags nothing yet, and asks the owner nothing. What it writes is its own documents, issues, and `main` by the sync.
 
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
   kit's `health` with the checks `list`, `landing` (the revoked bridges), `prepare`, `public`
-  and `sync` (the settings in force), `start-REPO` (why no run could be started) and `sync-REPO` (how its sync stands),
-  `evt.release.stopped.v1` (hgl-ai#4564), and `override` with `skip` and `unskip`.
+  and `sync` (the settings in force), `start-REPO` (why no run could be started), `run-REPO` (an
+  open run that `serves` does not name, or one there that cannot be read) and `sync-REPO` (how
+  its sync stands), `evt.release.stopped.v1` (hgl-ai#4564), and `override` v3 with
+  `base`, `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
   `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
@@ -19,11 +22,14 @@ and asks the owner nothing. What it writes is its own documents, issues, and `ma
   `req.builder.run.v2` and `req.coordinator.review.v1`; reads `landing.revoked` of
   `file.lander.landing.v1`.
 - Commands: `hgl-ai release serve`, `status`, `plan REPO`, `prepare REPO [VERSION]`,
-  `sync REPO`, `github-proof SCRATCH_REPO`.
+  `sync REPO`, `again REPO`, `withdraw REPO`, `abandon REPO VERSION`, `override`,
+  `github-proof SCRATCH_REPO`.
 
-**Requests.** `req.release.run.v1` is served in part: `prepare` and `sync`. It refuses
-`again`, `withdraw` and `abandon` (hgl-ai#4357) by name. So it is not in `provides` yet: a
-unit's contract test plays every example of what stands there.
+**Requests.** `req.release.run.v1` is served whole. `override.release.v3` is served in part:
+`publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
+test plays every example of what stands there, on a hub with no run and with no forge.
+`skip` and `unskip` are read by `override.release.v2` too: one that the version before left half
+done is finished under its own number.
 
 ## The list
 
@@ -60,7 +66,7 @@ has one run at a time.
 
 | Step | What is done |
 | --- | --- |
-| New | The landings after the last tag on GitHub, by first parent. A tag on a commit that only GitHub has, as v2 made them, stands for the landing with its tree: the one that is a parent of that commit, or the only one. If several have the tree, no run starts. Nothing new: no run |
+| New | The landings after the last tag on GitHub, by first parent. A tag on a commit that only GitHub has, as v2 made them, stands for the landing with its tree: the one that is a parent of that commit, or the only one. If none has it, or several do, no run starts until the operator says which it is (`override base`, below). Nothing new: no run |
 | Version | The next number after every tag there and on the forge, every abandoned one, and the one on `main`. One that is on `main` and not released is the one to release |
 | Cut, `next = "tag"` | `main` as it is |
 | Cut, `version-landing` | The first landing at which each version file has the number and the note is there |
@@ -75,6 +81,58 @@ The document is written before and after each act, by its revision, and every st
 service goes on from it. A read that fails is tried again every `retry_every` for `retry_for`;
 then the run stops with `hgl-ai release again REPO`. What trying again does not mend, such as a
 cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
+
+### Past a stop
+
+| Command | On | What it does |
+| --- | --- | --- |
+| `again REPO` | A run that has stopped | It goes on at that step, with a new limit |
+| `withdraw REPO` | An open run that cannot have its tag yet | The run is over. The next `prepare` begins anew, at a new cut. The issues that it filed stay open |
+| `abandon REPO VERSION` | An open run for that version | The run is over, and no run takes the number again. No tag is moved |
+
+- **Each names the run** that was there when the command was given and its version, and is
+  refused where the run or its version is another by then. Without a run nothing is asked for.
+  A run whose id cannot be read is named `unread-REVISION`, by its document, and so is one whose
+  id begins with `unread-`: such a name is never an id. A request that names none is refused
+  there.
+- **A request that comes twice acts once,** also with others between: what it is for is in
+  `doc.release.acted.ID` before it acts, and then what came of it, a refusal too, at the latest
+  before another run begins. That stays, as the kit's own claim of each request does.
+- **A run that cannot be read** starts nothing and goes nowhere. The operator is told, also
+  where `serves` does not name the repository, and `withdraw` ends it, or `abandon` where its
+  tag may be there. Each part that the contract takes is kept, and each abandoned number that
+  can be read, whatever else its row or the run lost.
+- **What a run waits for that cannot be read** stops the run with `withdraw`; where every check
+  held, it is a stop of its own, `waits`. The next run takes that document away when it starts.
+- **A need that never comes** is mended by another cut. With a version file that takes a new
+  version too, since the cut is where the version landed: the same one gives the same cut.
+- **No way yet:** a row of a landing (`doc.release.landing.REPO.ROW`) that cannot be read is
+  refused whole: the landing does not pass, in this run or a later one. The run tries until its
+  limit and stops with `again`, and its reason names the row (hgl-ai#5029). A landing that no
+  receipt can name waits for `override publish` (hgl-ai#4357).
+
+#### Which landing a tag stands for
+
+`hgl-ai release override base REPO COMMIT TAG --reason REASON` (hgl-ai#4985), where GitHub's last
+tag does not say it: neither its commit nor its tree is a landing's, or several landings have its
+tree and its second parent is none of them. The operator reads which landing was released and
+names it. In doubt an earlier one is safe: what counts as released is never reviewed.
+
+- **It is refused** where COMMIT is no landing of the forge's `main`, TAG is not GitHub's last tag
+  by then, the tag says itself what it stands for, or the repository has an open run, which is
+  ended first.
+- **It counts for that tag alone,** and only while the tag is on the same commit. A later word
+  takes its place for good. It moves no tag and stands for no proof, no review and no yes.
+- **A run counts from one landing to its end,** whatever lands or is said later. It fixes it
+  before its first step. It stops with `withdraw` where that is not the one that it was started
+  from by then, `main` has it no more, or the tag was moved.
+- **It is kept** in `doc.release.base.REPO`: the word in force, what the open run counts from, and
+  what came of each request that the kit has not recorded yet, a refusal too. A run, a word and a
+  second delivery of a request compete for its revision, so also two processes in a roll do not
+  both have their way. If it cannot be read, no word counts, and the same command says it anew.
+- **The record,** `evt.release.override`, has the repository, the commit and the tag in `item`.
+- **`status`** shows the command from the first look that met the stall, by `prepare` or a tick, until
+  one finds the landing. A restart forgets it until the next such look.
 
 ### Proofs, reviews and blockers
 
@@ -254,6 +312,8 @@ No look, tick or restart repeats it. The notifier's part is not here.
 | `no_receipt` | The landed commit | Once its issue is there | It is overridden, or out of the range |
 | `need` | Repository and version or commit | After `stop_wait` | It is there |
 | `setting`, `unread` | The setting, label or read | After `stop_wait` | A look finds it there |
+| `unread` | `run`, `waits` | At once | The run is ended, or it can be read |
+| `not_served` | `rehearsal`; the reason says when every check held, and what to see to before a release by hand | After `stop_wait` | The run is ended, or a later version goes on |
 | `foreign_commit`, `other_tree`, `no_main`, `pin`, `submodule`, `limit`, `wrong` | The commit, the repository, the path, or what was done and the status | When the sync stops | A sync passes, or comes past the check that stopped it |
 
 - **A stop that comes back is new** once the unit has found it gone, also if it looks the same.
@@ -265,7 +325,8 @@ No look, tick or restart repeats it. The notifier's part is not here.
   cannot be read. The run's own `stop` is told of then too.
 - **None is sent** for what has an issue, since that asks for the work; for a need that another
   run or the sync brings, since that tells of its own stop; for what else a run waits for once
-  it has stopped; and for why no run could be started, which is `start-REPO` in `health`.
+  it has stopped; and for why no run could be started, or a run waits for `serves`, which `health`
+  and `status` say.
 - **The id** of a run's stop is `stop.id` of `doc.release.run.REPO`, written with the stop. The
   stops that have not ended are in `doc.release.stops.run.REPO` and `doc.release.stops.sync.REPO`,
   each with its id and its event, written before the event goes out and after it. So one that was
@@ -371,19 +432,31 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
 | --- | --- |
 | What the run recorded as `stop` | Its own; or that a person has to put something right first |
 | The issue for the version is open | `hgl-ai release withdraw REPO` |
-| A needed release is not out | `hgl-ai release prepare` for that repository |
-| A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository |
+| A needed release is not out | `hgl-ai release prepare` for that repository; `withdraw` where it never will be, once another is named and, with a version file, a new version has landed |
+| What the run waits for cannot be read | `hgl-ai release withdraw REPO` |
+| A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository; `withdraw` where the list does not send it there |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |
 | A proof failed or its commit status is missing, a landing has no review, a blocker is open; each with its issue | `hgl-ai release override publish REPO COMMIT` |
+| Every check held, which is as far as this version goes. The proofs and the blockers are not looked at again before hgl-ai#4354, so it says when that was and what to see to first | The owner's own release command (hgl-ai#4340), then `hgl-ai release withdraw REPO` |
+| The run cannot be read | `hgl-ai release withdraw REPO`, or `abandon REPO VERSION` |
+| No run could be started | `hgl-ai release prepare REPO`, once the reason is mended |
+| It is not known which landing GitHub's last tag stands for | `hgl-ai release override base REPO COMMIT TAG` |
+| `serves` does not name a repository with an open run | The setting, or `hgl-ai release withdraw REPO`; `abandon REPO VERSION` where its tag may be there. One that cannot be read either is one stop, with both reasons |
 | A setting, a label or the file of the landing rules is missing | None: the reason names it |
 | The sync | `hgl-ai release sync REPO`, of the repository that has to go first |
 
-But for `prepare` and `sync`, the commands themselves come with the later pieces. A run that cannot be read is named, the
-others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
+`override publish` comes with a later piece (hgl-ai#4357), and `status` says so. A run that
+cannot be read is named, the others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
 `reason` and `command`, `run` is the document, and `sync` has `level` and `detail`.
 
-How the sync stands is asked of the service, by `req.release.health`: for `--wait` at most
-(10s). Where it does not answer, or the caller may not ask it, the runs are shown and the last
+A message that the service cannot get past holds every later one, of all repositories. It is
+named once, after them, with its id, the reason and
+`hgl-ai release override skip MESSAGE --reason REASON`; with `--json` that is `stuck`, with
+`message`, `reason` and `command`. An id can be one of the options that every command takes,
+such as `--json`, so one that begins with `--` is written `--message=ID`; `unskip` takes that too.
+
+How the sync stands, why no run could be started, and which message is stuck, is asked of the
+service, by `req.release.health`: for `--wait` at most (10s). Where it does not answer, or the caller may not ask it, the runs are shown and the last
 line says why the sync is not known.
 
 It reads the hub with the caller's `[hub]`, or in a turn with the turn's relay. The service
@@ -417,7 +490,7 @@ Not here: rewriting versions (the issue asks an author), and the rest of the tab
 hgl-ai#2401. `version_only` is not carried, nor are v2's token files and signer socket.
 
 From units: the commands and environment of `git.rs` from lander, `schema.rs`, `build.rs` and
-`pack.sh` from usage, `redact.rs` with its cases from rules.
+`pack.sh` from usage. The masking rule is `kit/src/redact.rs`; `src/redact.rs` lays out a line.
 
 Run `sh ci/v3-gate.sh --hub release` on Linux, and with `--integration` for the real program
 on a live hub.

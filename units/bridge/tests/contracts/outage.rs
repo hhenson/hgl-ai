@@ -11,7 +11,7 @@ type At = Box<dyn FnMut(&str, &Value) -> bool + Send>;
 
 /// The bridge's connection, which goes away at a call and comes back when told.
 #[derive(Clone)]
-struct Away {
+pub(super) struct Away {
     hub: Arc<dyn Hub>,
     down: Arc<Mutex<Option<At>>>,
     /// Whether the hub does what the first call asks, and only its answer is lost.
@@ -19,20 +19,54 @@ struct Away {
     is_down: Arc<Mutex<bool>>,
     /// How many calls the hub did not answer.
     failed: Arc<watch::Sender<usize>>,
+    /// The lists of the build records that were begun, and how many of them may end.
+    lists: Arc<watch::Sender<(usize, usize)>>,
+    /// How many of them have ended.
+    listed: Arc<watch::Sender<usize>>,
+    /// The reads of a build record.
+    reads: Arc<Mutex<usize>>,
 }
 
 impl Away {
-    fn new(h: &H, done: bool) -> Self {
+    pub(super) fn new(h: &H, done: bool) -> Self {
+        Self::over(h.p.connect(&h.p.identity("bridge")), done)
+    }
+    pub(super) fn over(hub: Arc<dyn Hub>, done: bool) -> Self {
         Self {
-            hub: h.p.connect(&h.p.identity("bridge")),
+            hub,
             down: Default::default(),
             done,
             is_down: Default::default(),
             failed: Arc::new(watch::Sender::new(0)),
+            lists: Arc::new(watch::Sender::new((0, usize::MAX))),
+            listed: Arc::new(watch::Sender::new(0)),
+            reads: Default::default(),
         }
     }
+    /// How often a build record was read since this was last asked.
+    pub(super) fn reads(&self) -> usize {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+    /// Each later list of the build records takes until it is let go.
+    pub(super) fn lists_slowly(&self) {
+        self.lists.send_replace((0, 0));
+        self.listed.send_replace(0);
+    }
+    /// Wait until `n` of those lists have ended, and the bridge has what they gave.
+    pub(super) async fn listed(&self, n: usize) {
+        let mut listed = self.listed.subscribe();
+        listed.wait_for(|ended| *ended >= n).await.unwrap();
+    }
+    /// Wait until `n` of those lists were begun.
+    pub(super) async fn lists(&self, n: usize) {
+        let mut lists = self.lists.subscribe();
+        lists.wait_for(|(begun, _)| *begun >= n).await.unwrap();
+    }
+    pub(super) fn let_go(&self, n: usize) {
+        self.lists.send_modify(|(_, ends)| *ends = n);
+    }
     /// Go away at the first call for which `at` holds.
-    fn at(&self, at: impl FnMut(&str, &Value) -> bool + Send + 'static) {
+    pub(super) fn at(&self, at: impl FnMut(&str, &Value) -> bool + Send + 'static) {
         *self.down.lock().unwrap() = Some(Box::new(at));
     }
     /// Go away at no later call.
@@ -170,10 +204,33 @@ impl Hub for Away {
     async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
         self.call(id, &Value::Null, self.hub.fetch(id)).await
     }
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> hub::Result<hub::NoteInbox> {
+        self.hub.note_inbox(durable, seat).await
+    }
+    async fn read_at(&self, place: &Place) -> hub::Result<Option<Message>> {
+        self.hub.read_at(place).await
+    }
+    async fn events_tail(&self) -> hub::Result<Place> {
+        self.hub.events_tail().await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> hub::Result<hub::EventStep> {
+        self.hub.event_next(filters, after, through).await
+    }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> hub::Result<()> {
+        self.hub.doc_delete(name, revision).await
+    }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get(&self, name: &str) -> hub::Result<Option<Doc>> {
+        if name.starts_with("doc.builder.build.") {
+            *self.reads.lock().unwrap() += 1;
+        }
         self.call(name, &Value::Null, self.hub.doc_get(name)).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> hub::Result<Option<Doc>> {
@@ -190,17 +247,39 @@ impl Hub for Away {
     async fn doc_watch(&self, name: &str) -> hub::Result<Revisions> {
         self.hub.doc_watch(name).await
     }
+    async fn stream_state(&self, of: &str) -> hub::Result<hub::StreamState> {
+        self.hub.stream_state(of).await
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> hub::Result<Revisions> {
+        self.hub.doc_watch_all(prefix).await
+    }
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
-        self.call(prefix, &Value::Null, self.hub.doc_keys(prefix))
-            .await
+        let builds = prefix == "doc.builder.build.";
+        if builds {
+            self.lists.send_modify(|(begun, _)| *begun += 1);
+            let mut lists = self.lists.subscribe();
+            let n = lists.borrow().0;
+            lists.wait_for(|(_, ends)| *ends >= n).await.unwrap();
+        }
+        let names = self.call(prefix, &Value::Null, self.hub.doc_keys(prefix));
+        let names = names.await;
+        if builds {
+            self.listed.send_modify(|ended| *ended += 1);
+        }
+        names
     }
 }
 
 impl H {
     async fn start_on(&self, hub: &Away) -> Running {
-        Bridge::start(Arc::new(hub.clone()), self.opts.clone(), self.p.clock.now())
-            .await
-            .unwrap()
+        Bridge::start(
+            Arc::new(hub.clone()),
+            self.opts.clone(),
+            self.p.clock.now(),
+            None,
+        )
+        .await
+        .unwrap()
     }
     /// The hub is back, and the next try finds it.
     fn again(&self, hub: &Away) {
@@ -301,6 +380,7 @@ async fn an_outage_longer_than_the_lease_ends_a_served_bridge() {
         Arc::new(hub.clone()),
         h.opts.clone(),
         h.p.clock.now(),
+        None,
         async { stopped.await.unwrap() },
     ));
     h.state("held", Some(0)).await;
@@ -327,6 +407,7 @@ async fn the_reason_of_an_outage_is_the_seats_own_call() {
         Arc::new(hub.clone()),
         h.opts.clone(),
         h.p.clock.now(),
+        None,
         async { stopped.await.unwrap() },
     ));
     h.state("held", Some(0)).await;
@@ -357,6 +438,7 @@ async fn a_stop_in_an_outage_ends_a_served_bridge() {
         Arc::new(hub.clone()),
         h.opts.clone(),
         h.p.clock.now(),
+        None,
         async { stopped.await.unwrap() },
     ));
     h.state("held", Some(0)).await;

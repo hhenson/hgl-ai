@@ -1,0 +1,26 @@
+{
+  "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+  "repo": "demo",
+  "issue": 7,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "worker-a",
+      "model": "vendor/model-1",
+      "session": "vendor/model-1-[impl-demo#7]"
+    }
+  ],
+  "asks": [
+    {
+      "id": "ask-ready-worker",
+      "kind": "build",
+      "ref": "20261220-020100-ab0000",
+      "turn": "20261220T015000Z-host-a-impl-demo-7-1-2",
+      "head": "4f1c0b9a",
+      "purpose": "ready",
+      "platform": "linux",
+      "arch": "x86_64"
+    }
+  ]
+}

@@ -16,6 +16,7 @@ use crate::{
     change::Change,
     hub::{self, Keys, Missing},
     managed::Managed,
+    rights::{self, Left, Record},
 };
 
 pub const HUB: &str = "nats";
@@ -293,6 +294,100 @@ impl Retirement {
 // only after a new bucket is verified, so an interrupted run can go on.
 pub const BUCKETS: &str = "buckets";
 
+/// The record of a deploy agent that loses its key, before its host's name. It stays until
+/// the hub refuses the key.
+const REVOKING: &str = "revoking-";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revocation {
+    issuer: String,
+    host: String,
+    key: String,
+}
+
+impl Revocation {
+    fn record(root: &Path, host: &str) -> PathBuf {
+        root.join(format!("{REVOKING}{host}"))
+    }
+
+    fn file(root: &Path, host: &str) -> PathBuf {
+        let name = format!("{}.cred", hub::agent_on(host));
+        root.join("credentials").join(name)
+    }
+
+    /// The key of the agent on `host` as `issuer` gave it out. None once it is removed.
+    fn issued(paths: &Paths, issuer: &str, host: &str) -> Result<Option<Credential>> {
+        let file = Self::file(&paths.root, host);
+        if !present(file.parent().unwrap())? {
+            return Ok(None);
+        }
+        let Some(text) = paths.managed.read(&file)? else {
+            return Ok(None);
+        };
+        let key =
+            Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid deploy agent key"))?;
+        let origin = format!("# issued by {issuer} for {}\n", hub::agent_on(host));
+        ensure!(
+            key.identity == hub::DEPLOY && text == format!("{origin}{}", key.render()),
+            "foreign deploy agent key"
+        );
+        Ok(Some(key))
+    }
+
+    /// The end of the agent on `host`, with whether its record is still to be written. None
+    /// if there is nothing left to end.
+    fn begin(paths: &Paths, issuer: &str, host: &str) -> Result<Option<(Self, bool)>> {
+        let issued = Self::issued(paths, issuer, host)?.map(|key| key.public_key());
+        if let Some(text) = paths.managed.read(&Self::record(&paths.root, host))? {
+            let found: Self =
+                toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid revocation record"))?;
+            ensure!(
+                found.host == host && found.issuer == issuer,
+                "foreign revocation record"
+            );
+            ensure!(
+                issued.is_none_or(|key| key == found.key),
+                "the key of a deploy agent changed during its revocation"
+            );
+            return Ok(Some((found, false)));
+        }
+        Ok(issued.map(|key| {
+            let (issuer, host) = (issuer.to_owned(), host.to_owned());
+            (Self { issuer, host, key }, true)
+        }))
+    }
+}
+
+/// The other hosts whose deploy agent `conf` admits, by the key files here. The hub's own
+/// file cannot name them, as all have one identity.
+pub fn agents(managed: &Managed, root: &Path, conf: &str) -> Result<Vec<String>> {
+    let creds = root.join("credentials");
+    if !present(&creds)? {
+        return Ok(vec![]);
+    }
+    managed.dir(&creds)?;
+    let admitted = hub::keys(conf);
+    let mut out = vec![];
+    for entry in fs::read_dir(&creds)? {
+        let name = entry?.file_name();
+        let Some(host) = name.to_str().and_then(|name| {
+            let name = name.strip_prefix(hub::AGENT)?.strip_prefix('.')?;
+            name.strip_suffix(".cred")
+        }) else {
+            continue;
+        };
+        let text = managed.read(&creds.join(&name))?;
+        let key = Credential::parse(&text.context("a deploy agent key disappeared")?)
+            .map_err(|_| anyhow::anyhow!("invalid deploy agent key"))?;
+        if admitted.contains(&(key.identity.as_str(), key.public_key().as_str())) {
+            out.push(host.to_owned());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 type Names = std::collections::BTreeSet<String>;
 
 fn with_buckets(layout: &Layout) -> impl Iterator<Item = &String> {
@@ -326,6 +421,7 @@ struct Plan {
     recorded: bool,
     adding: Names,
     retiring: Vec<Retirement>,
+    revoking: Vec<Revocation>,
     keys: Keys,
     conf: String,
     files: Vec<(PathBuf, String)>,
@@ -336,6 +432,8 @@ struct Plan {
     change: Change,
     old: Option<String>,
     journal: Option<String>,
+    /// The record of rights here, and the one that goes with `conf`.
+    rights: Option<(Option<String>, String)>,
 }
 
 /// What an instance is bound to for good, in the order of its record. Another address,
@@ -472,12 +570,25 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
             .filter(|h| h != host)
             .collect(),
         remove_hosts: vec![],
+        deploy_agents: agents(&managed, &root, &text)?,
+        remove_deploy_agents: vec![],
     };
     Ok((hub::checked_name(&text)?, profile))
 }
 
 impl Plan {
     fn build(p: &Profile, paths: &Paths, server: &Path, layout: &Layout) -> Result<Self> {
+        Self::build_for(p, paths, server, layout, false)
+    }
+
+    /// With `takes`, a right that goes is a reload too ([`hub::next`]).
+    fn build_for(
+        p: &Profile,
+        paths: &Paths,
+        server: &Path,
+        layout: &Layout,
+        takes: bool,
+    ) -> Result<Self> {
         let root = &paths.root;
         let managed = &paths.managed;
         for dest in [
@@ -635,6 +746,12 @@ impl Plan {
                     "complete pending host removal first"
                 );
             }
+            if let Some(h) = entry.file_name().to_string_lossy().strip_prefix(REVOKING) {
+                ensure!(
+                    p.remove_deploy_agents.iter().any(|v| v == h),
+                    "complete the pending removal of the deploy agent of {h} first: name it in remove_deploy_agents"
+                );
+            }
         }
         for h in &p.remove_hosts {
             let path = root.join(format!("retiring-{h}"));
@@ -671,8 +788,24 @@ impl Plan {
             retiring.push(intent);
         }
         let (mut users, mut apart) = (Vec::new(), Vec::new());
-        let principals = hub::principals(layout, &p.hosts())?;
+        let mut revoking = Vec::new();
+        for h in &p.remove_deploy_agents {
+            if let Some((intent, new)) = Revocation::begin(paths, &admin.public_key(), h)? {
+                if new {
+                    files.push((Revocation::record(root, h), toml::to_string(&intent)?));
+                }
+                revoking.push(intent);
+            }
+        }
+        let mut principals = hub::principals(layout, &p.hosts())?;
+        principals.extend(hub::remote_agents(layout, &p.deploy_agents)?);
         if let Some(old) = &old {
+            for h in agents(managed, root, old)? {
+                ensure!(
+                    p.deploy_agents.contains(&h) || p.remove_deploy_agents.contains(&h),
+                    "the deploy agent of {h} has a key. Keep it in deploy_agents, or end it by remove_deploy_agents"
+                );
+            }
             for identity in old
                 .lines()
                 .filter_map(|l| l.split_once("  # ").map(|(_, id)| id))
@@ -696,6 +829,8 @@ impl Plan {
             }
             let origin = format!("# issued by {} for {principal}\n", admin.public_key());
             let file = creds.join(format!("{principal}.cred"));
+            // Its identity has other keys, so the lines of that say nothing of this one.
+            let remote = principal.starts_with(&hub::agent_on(""));
             let label = format!("  # {id}");
             let prior: Vec<_> = old
                 .as_deref()
@@ -715,7 +850,7 @@ impl Plan {
                     key.identity == id && text == format!("{origin}{}", key.render()),
                     "foreign identity file"
                 );
-                if !prior.is_empty() {
+                if !prior.is_empty() && !remote {
                     ensure!(
                         prior.iter().any(|line|line.contains(&format!(r#"nkey: "{}","#, key.public_key()))),
                         "identity key mismatch"
@@ -725,8 +860,11 @@ impl Plan {
             } else {
                 // Root took it away again (hgl-ai#4193). Such a key asks nothing.
                 let back = hub::APART.contains(&&*principal);
-                ensure!(prior.is_empty() || back, "missing issued key, restore it");
-                if !prior.is_empty() {
+                ensure!(
+                    prior.is_empty() || back || remote,
+                    "missing issued key, restore it"
+                );
+                if !prior.is_empty() && back {
                     report!(
                         "{principal} has no key here, and root keeps none for this hub: it gets \
                          a new one of this login. The earlier key ends"
@@ -746,6 +884,16 @@ impl Plan {
             users,
             apart,
         };
+        let ended: Vec<_> = revoking.iter().map(|intent| intent.key.clone()).collect();
+        if let Some(old) = &old {
+            let users = keys.users.iter().map(Credential::public_key);
+            let known: Names = users.chain(ended.iter().cloned()).collect();
+            let lost = |(id, key): &(&str, &str)| *id == hub::DEPLOY && !known.contains(*key);
+            ensure!(
+                !hub::keys(old).iter().any(lost),
+                "missing issued key of a deploy agent, restore it"
+            );
+        }
         let conf = keys.render(layout, p, root)?;
         let (conf, change) = match &old {
             Some(old) => {
@@ -753,7 +901,7 @@ impl Plan {
                 // it is still the one in force.
                 let names: Vec<_> = journal.iter().flat_map(|names| names.lines()).collect();
                 let earlier = names.split_last().map(|(_, earlier)| earlier);
-                let next = hub::next(old, &conf, earlier.unwrap_or_default())?;
+                let next = hub::next(old, &conf, earlier.unwrap_or_default(), takes, &ended)?;
                 (next.conf, next.change)
             }
             None => (conf, Change::default()),
@@ -841,6 +989,7 @@ impl Plan {
             recorded,
             adding: new,
             retiring,
+            revoking,
             keys,
             conf,
             files,
@@ -849,7 +998,38 @@ impl Plan {
             change,
             old,
             journal,
+            rights: None,
         })
+    }
+
+    fn rights_changed(&self) -> bool {
+        let rights = self.rights.as_ref();
+        rights.is_some_and(|(old, new)| old.as_ref() != Some(new))
+    }
+
+    /// Refuse, before anything is written, what `install rights` leaves to a person.
+    fn check_only_rights(&self, running: Option<&str>, name: &str) -> Result<()> {
+        // A key that root keeps joins or changes with no file of its own here.
+        let old = self.old.as_deref().map(hub::keys);
+        let running = running.context("the hub does not run, so it takes no rights")?;
+        ensure!(
+            !self.initializing
+                && self.files.is_empty()
+                && self.dirs.is_empty()
+                && self.adding.is_empty()
+                && self.retiring.is_empty()
+                && self.revoking.is_empty()
+                && self.change.settings.is_empty()
+                && !self.change.ends
+                && old == Some(hub::keys(&self.conf)),
+            "more than rights would change on the hub, and that is a person's step: run install \
+             apply first"
+        );
+        ensure!(
+            running == name,
+            "an earlier change still waits for a restart of the hub: run install apply"
+        );
+        Ok(())
     }
 
     /// Whether the server that runs as `running` still has to read its
@@ -875,7 +1055,12 @@ impl Plan {
         why.extend(hosts.map(|host| format!("the host {host} is removed")));
         let creds = paths.root.join("credentials");
         let joins = |path: &Path| {
-            path.parent() == Some(&creds) || services().any(|role| *path == paths.unit(role))
+            let revokes = self.revoking.iter();
+            path.parent() == Some(&creds)
+                || revokes
+                    .map(|intent| Revocation::record(&paths.root, &intent.host))
+                    .any(|record| *path == record)
+                || services().any(|role| *path == paths.unit(role))
         };
         let files = self.files.iter().map(|(path, _)| path);
         let missing = files.filter(|path| !joins(path)).chain(&self.dirs);
@@ -954,6 +1139,12 @@ impl Plan {
             let record = bucket_record(&self.keys.admin.public_key(), &self.given);
             managed.write(&root.join(BUCKETS), &record, None)?;
         }
+        // Before the configuration, so that a right in that is never unknown here.
+        if self.rights_changed()
+            && let Some((old, new)) = &self.rights
+        {
+            managed.write(&root.join(rights::FILE), new, old.as_deref())?;
+        }
         if self.config_changed {
             let intent = self.intent(running)?;
             managed.write(&root.join("generation"), &intent, self.journal.as_deref())?;
@@ -1007,13 +1198,78 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     run_with(p, host, mode, hub::contracts()?).await
 }
 
+/// Give the units of the hub that runs here the rights of the versions in use, without a
+/// restart. What it returns was left out.
+pub async fn give_rights(
+    p: &Profile,
+    host: &impl Manager,
+    request: rights::Request,
+) -> Result<Vec<Left>> {
+    let contracts = hub::contracts()?;
+    let paths = Paths::open(p)?;
+    let lock = lock(&paths)?;
+    let (old, mut record) = match Record::read(&paths.managed, &paths.root)? {
+        Some((text, record)) => (Some(text), record),
+        None => {
+            // Only of a hub with the rights of this installer is it known what it gives.
+            let now = Plan::build(p, &paths, host.server(), &contracts)?;
+            ensure!(
+                now.old.is_some() && !now.config_changed,
+                "the hub has other rights than this installer: run install apply first"
+            );
+            let issuer = now.keys.admin.public_key();
+            (None, Record::new(issuer, &contracts))
+        }
+    };
+    let left = record.give(request)?;
+    for line in rights::lines(&left) {
+        report!("left out for {line}");
+    }
+    let (layout, rights) = (record.layout(), Some((old, record)));
+    carry_out(p, host, Mode::Rights, layout, (&paths, lock), rights).await?;
+    Ok(left)
+}
+
 async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) -> Result<()> {
     let paths = Paths::open(p)?;
-    let lock = paths.managed.dir(&paths.root)?;
-    let lock =
-        crate::files::DirectoryLock::acquire(lock).context("another installer owns the hub")?;
-    let plan = Plan::build(p, &paths, host.server(), &layout)?;
-    let pid = host.inspect(&paths, false)?;
+    let lock = lock(&paths)?;
+    let Some((old, mut record)) = Record::read(&paths.managed, &paths.root)? else {
+        return carry_out(p, host, mode, layout, (&paths, lock), None).await;
+    };
+    let layout = if matches!(mode, Mode::Prepare | Mode::Apply) {
+        for line in rights::lines(&record.apply(&layout)?) {
+            report!("not given by install rights for {line}");
+        }
+        record.layout()
+    } else {
+        // What only apply gives is no drift of the hub.
+        record.expected(&layout)
+    };
+    let rights = Some((Some(old), record));
+    carry_out(p, host, mode, layout, (&paths, lock), rights).await
+}
+
+fn lock(paths: &Paths) -> Result<crate::files::DirectoryLock> {
+    let root = paths.managed.dir(&paths.root)?;
+    crate::files::DirectoryLock::acquire(root).context("another installer owns the hub")
+}
+
+/// `rights` is the record of rights that `layout` comes from, after the text of the one here.
+async fn carry_out(
+    p: &Profile,
+    host: &impl Manager,
+    mode: Mode,
+    layout: Layout,
+    (paths, lock): (&Paths, crate::files::DirectoryLock),
+    rights: Option<(Option<String>, Record)>,
+) -> Result<()> {
+    let takes = mode == Mode::Rights;
+    let mut plan = Plan::build_for(p, paths, host.server(), &layout, takes)?;
+    if let Some((old, record)) = rights {
+        record.check_issuer(&plan.keys.admin.public_key())?;
+        plan.rights = Some((old, record.text()?));
+    }
+    let pid = host.inspect(paths, false)?;
     let name = hub::checked_name(&plan.conf)?;
     // Only authenticated JetStream usage counts toward the ceiling. When
     // stopped, require space for the entire budget even on an existing store.
@@ -1048,7 +1304,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
     let reload = plan.reloads(before.as_deref(), &name);
     let current = before.as_ref() == Some(&name) && !reload;
     if matches!(mode, Mode::Prepare | Mode::Apply) {
-        host.capacity(&paths, memory, storage)?;
+        host.capacity(paths, memory, storage)?;
     }
     report!(
         "preflight passed, {} new directories, {} new files, config change {}, activation needed {}",
@@ -1062,8 +1318,24 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
             "new identity {unit}: gets its own key and an empty bucket, existing keys and data stay"
         );
     }
+    for intent in &plan.revoking {
+        report!(
+            "the deploy agent of {} loses its key, every other key stays",
+            intent.host
+        );
+    }
     let busy = host.busy();
-    if busy.is_empty() {
+    if mode == Mode::Rights {
+        plan.check_only_rights(before.as_deref(), &name)?;
+        ensure!(
+            host.control(&["is-enabled", SERVICE])
+                .is_ok_and(|s| s == "enabled"),
+            "the hub's service is not enabled, and that is a person's step: run install apply first"
+        );
+        for lost in &plan.change.lost {
+            report!("no version in use has it any more: {lost}");
+        }
+    } else if busy.is_empty() {
         report!(
             "applications stopped (including bridge, builder and tester), pending configuration"
         );
@@ -1078,7 +1350,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
             && !plan.config_changed
             && current
             && plan.adding.is_empty();
-        let why = plan.needs_a_stop(&paths, before.as_deref(), &name);
+        let why = plan.needs_a_stop(paths, before.as_deref(), &name);
         ensure!(
             why.is_empty(),
             "the hub's settings must change while these v3 services run or are enabled: {}. Stop and disable them first, since {}",
@@ -1101,22 +1373,27 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
     report!("#2479 pending: all units can read all events, notes and identified buckets");
     match mode {
         Mode::Prepare => return Ok(()),
-        Mode::Apply
+        Mode::Apply | Mode::Rights
             if plan.files.is_empty()
                 && plan.dirs.is_empty()
                 && !plan.config_changed
+                && !plan.rights_changed()
                 && current
                 && host
                     .control(&["is-enabled", SERVICE])
                     .is_ok_and(|s| s == "enabled") => {}
-        Mode::Apply => {
-            plan.install(&paths, host.server(), before.as_deref())?;
-            host.control(&["daemon-reload"])?;
+        Mode::Apply | Mode::Rights => {
+            plan.install(paths, host.server(), before.as_deref())?;
+            if mode == Mode::Apply {
+                host.control(&["daemon-reload"])?;
+            }
             ensure!(
-                host.inspect(&paths, true)? == pid,
+                host.inspect(paths, true)? == pid,
                 "service changed during apply"
             );
-            host.control(&["enable", SERVICE])?;
+            if mode == Mode::Apply {
+                host.control(&["enable", SERVICE])?;
+            }
             if !current {
                 if let Some(before) = &before {
                     let (running, js) = plan.keys.admin(&host.url()).await?;
@@ -1124,7 +1401,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                     ensure!(&running == before, "running generation changed");
                 }
                 ensure!(
-                    host.inspect(&paths, true)? == pid,
+                    host.inspect(paths, true)? == pid,
                     "service changed before activation"
                 );
                 if reload {
@@ -1159,15 +1436,19 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                 ensure!(!plan.retiring.is_empty(), "no matching pending removal");
             } else {
                 ensure!(plan.retiring.is_empty(), "pending host removal");
+                ensure!(
+                    plan.revoking.is_empty(),
+                    "pending removal of a deploy agent: run install apply"
+                );
             }
         }
     }
     ensure!(
         host.control(&["is-enabled", SERVICE])? == "enabled"
-            && host.inspect(&paths, true)?.is_some(),
+            && host.inspect(paths, true)?.is_some(),
         "hub inactive"
     );
-    host.health(&paths)?;
+    host.health(paths)?;
     let (running, js) = plan.keys.admin(&host.url()).await?;
     ensure!(running == name, "wrong server generation");
     ensure!(
@@ -1181,7 +1462,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         .context("lost generation record")?;
     if recorded != name {
         ensure!(
-            matches!(mode, Mode::Apply | Mode::RecoverRemoval),
+            matches!(mode, Mode::Apply | Mode::Rights | Mode::RecoverRemoval),
             "pending activation"
         );
         let expected = if plan.config_changed {
@@ -1227,6 +1508,29 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         lock.sync_all()?;
     }
     plan.keys.access(&host.url(), &layout).await?;
+    if mode == Mode::Apply {
+        for intent in &plan.revoking {
+            let record = Revocation::record(&paths.root, &intent.host);
+            ensure!(
+                paths.managed.read(&record)? == Some(toml::to_string(intent)?),
+                "changed revocation record"
+            );
+            // The key goes only once the hub refuses it, so an interruption can be retried.
+            if let Some(key) = Revocation::issued(paths, &intent.issuer, &intent.host)? {
+                ensure!(key.public_key() == intent.key, "changed deploy agent key");
+                hub::refused(&host.url(), &key).await?;
+                let file = Revocation::file(&paths.root, &intent.host);
+                paths.managed.remove_temp(&file)?;
+                paths.managed.dir(file.parent().unwrap())?.sync_all()?;
+            }
+            paths.managed.remove_temp(&record)?;
+            lock.sync_all()?;
+            report!(
+                "the hub refuses the key of the deploy agent of {}",
+                intent.host
+            );
+        }
+    }
     let req = js.get_stream("REQ").await?;
     if matches!(mode, Mode::Apply | Mode::RecoverRemoval) {
         for intent in &plan.retiring {
@@ -1236,13 +1540,13 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                 paths.managed.read(&record)? == Some(toml::to_string(intent)?),
                 "changed removal record"
             );
-            intent.validate(&paths, None)?;
+            intent.validate(paths, None)?;
             // Revoke first, including any running generation. Keep the key
             // until the purge succeeds so interruption can be retried.
             let n = crate::requests::forget(&req, removed, mode == Mode::RecoverRemoval).await?;
             report!("removed {n} addressed requests for {removed}");
             for (id, key) in &intent.keys {
-                if let Some(found) = intent.read_key(&paths, id)? {
+                if let Some(found) = intent.read_key(paths, id)? {
                     ensure!(&found == key, "changed retiring key");
                     paths
                         .managed

@@ -8,10 +8,12 @@ use hgl_ai_kit::hub::is_head;
 
 use crate::{
     figures::Figures,
-    list::{Cut, Entry, How, List, Names, Scheme, Source},
+    list::{Cut, Entry, How, List, Names, Next, Scheme, Source},
+    prepare::Stands,
     redact::line,
     run::{Change, Need, Run, Since},
     sources::{Forge, Github, Landing, Pin, Seen, Tagged, wrong, wrong_by},
+    way::BASE,
 };
 
 /// The last release: the highest tag on GitHub that was not abandoned.
@@ -41,6 +43,59 @@ pub fn scheme(r: &Entry) -> Result<Scheme> {
         .ok_or_else(|| wrong("its versions are a script's, which the unit does not count"))
 }
 
+/// It is not known which landing GitHub's tag stands for: the context of that error.
+#[derive(Debug)]
+pub struct Unknown {
+    repo: String,
+    tag: String,
+    why: String,
+}
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl Unknown {
+    /// The operator's way past it. COMMIT is for a person to find.
+    pub fn command(&self) -> String {
+        let Self { repo, tag, .. } = self;
+        format!("hgl-ai release override {BASE} {repo} COMMIT {tag} --reason REASON")
+    }
+
+    fn error(self) -> anyhow::Error {
+        let (repo, command) = (&self.repo, self.command());
+        let way = format!("`{command}` says it, while {repo} has no open run");
+        wrong(way).context(self)
+    }
+}
+
+/// How it is known which landing the last tag stands for.
+#[derive(Clone, Copy, Debug)]
+pub enum From<'a> {
+    /// By the tag itself, and only where that does not say it by the operator's word.
+    Tag(Option<&'a Stands>),
+    /// By the open run, which has it fixed.
+    Fixed(&'a Stands),
+}
+
+/// The two sides as they were read.
+struct Sides {
+    /// The names of GitHub's tags.
+    public: Vec<String>,
+    seen: Seen,
+    line: Vec<Landing>,
+    last: Option<Tag>,
+}
+
+/// A release's tag on GitHub.
+struct Tag {
+    version: String,
+    tag: String,
+    on: Tagged,
+}
+
 /// Read the repository. `since` is the tag that a run started from; without one the last
 /// tag is looked for, past the `abandoned` numbers: those were never released.
 pub async fn view(
@@ -49,7 +104,108 @@ pub async fn view(
     r: &Entry,
     since: Option<&str>,
     abandoned: &[String],
+    from: From<'_>,
 ) -> Result<View> {
+    let sides = read(forge, github, r, since, abandoned).await?;
+    let Sides {
+        public,
+        seen,
+        line,
+        last,
+    } = sides;
+    let last = match last {
+        None => None,
+        Some(Tag { version, tag, on }) => {
+            let place = |commit: &str| line.iter().position(|l| l.commit == commit);
+            let base = match from {
+                From::Fixed(own) if own.on != on.commit => {
+                    return Err(wrong(format!(
+                        "GitHub's tag {tag} was on {} when the run started, and is on {} now",
+                        own.on, on.commit
+                    )));
+                }
+                From::Fixed(own) => place(&own.commit).ok_or_else(|| {
+                    wrong(format!(
+                        "the forge's main has no landing {} any more, which the run counts from",
+                        own.commit
+                    ))
+                })?,
+                From::Tag(said) => match base(&line, &tag, &on) {
+                    Ok(at) => at,
+                    Err(why) => {
+                        let said = said.filter(|s| s.tag == tag && s.on == on.commit);
+                        let at = said.and_then(|s| place(&s.commit));
+                        at.ok_or_else(|| {
+                            let (repo, tag) = (r.repo.clone(), tag.clone());
+                            Unknown { repo, tag, why }.error()
+                        })?
+                    }
+                },
+            };
+            Some(Last {
+                version,
+                since: Since {
+                    tag,
+                    commit: on.commit,
+                },
+                at: on.at,
+                base,
+            })
+        }
+    };
+    let tagged = public.iter().chain(&seen.tags);
+    let tagged = tagged.filter_map(|tag| r.how.version_of(tag).map(str::to_owned));
+    let tagged = tagged.collect();
+    Ok(View {
+        seen,
+        line,
+        last,
+        tagged,
+    })
+}
+
+/// Whether the operator can say that GitHub's last tag, `tag`, stands for `commit`: the commit
+/// that the tag is on, or why not.
+pub async fn on(
+    forge: &dyn Forge,
+    github: &dyn Github,
+    r: &Entry,
+    abandoned: &[String],
+    tag: &str,
+    commit: &str,
+) -> Result<Result<String, String>> {
+    let repo = &r.repo;
+    let Sides { line, last, .. } = read(forge, github, r, None, abandoned).await?;
+    let Some(last) = last else {
+        return Ok(Err(format!("GitHub has no release tag of {repo}")));
+    };
+    if last.tag != tag {
+        let last = last.tag;
+        return Ok(Err(format!(
+            "GitHub's last tag of {repo} is {last}, not {tag}"
+        )));
+    }
+    if let Ok(at) = base(&line, tag, &last.on) {
+        let own = &line[at].commit;
+        return Ok(Err(format!(
+            "GitHub's tag {tag} itself says that it stands for the landing {own}"
+        )));
+    }
+    if !line.iter().any(|l| l.commit == commit) {
+        return Ok(Err(format!(
+            "{commit} is no landing of the forge's main of {repo}"
+        )));
+    }
+    Ok(Ok(last.on.commit))
+}
+
+async fn read(
+    forge: &dyn Forge,
+    github: &dyn Github,
+    r: &Entry,
+    since: Option<&str>,
+    abandoned: &[String],
+) -> Result<Sides> {
     let scheme = scheme(r)?;
     let public = github
         .tags(&r.repo)
@@ -77,33 +233,23 @@ pub async fn view(
                 .tagged(&r.repo, &tag)
                 .await
                 .with_context(|| format!("GitHub's tag {tag} cannot be read"))?;
-            let base = base(&line, &tag, &on)?;
-            Some(Last {
-                version,
-                since: Since {
-                    tag,
-                    commit: on.commit,
-                },
-                at: on.at,
-                base,
-            })
+            Some(Tag { version, tag, on })
         }
     };
-    let tagged = public.iter().chain(&seen.tags);
-    let tagged = tagged.filter_map(|tag| version_of(tag)).collect();
-    Ok(View {
+    Ok(Sides {
+        public,
         seen,
         line,
         last,
-        tagged,
     })
 }
 
 /// The landing that a tag of GitHub stands for: its commit, or the second parent of a sync
 /// commit, which is the forge's side and has its tree. The first is what GitHub had before,
 /// and says nothing. A tree alone can be of several landings, as after a revert. None of
-/// those is guessed: what is taken for released is never reviewed.
-fn base(line: &[Landing], tag: &str, on: &Tagged) -> Result<usize> {
+/// those is guessed: what is taken for released is never reviewed. An error says why it is not
+/// known.
+fn base(line: &[Landing], tag: &str, on: &Tagged) -> Result<usize, String> {
     if let Some(at) = line.iter().position(|l| l.commit == on.commit) {
         return Ok(at);
     }
@@ -113,15 +259,16 @@ fn base(line: &[Landing], tag: &str, on: &Tagged) -> Result<usize> {
     let parent = like.iter().find(|(_, l)| Some(&l.commit) == parent);
     match (parent, &like[..]) {
         (Some((at, _)), _) | (None, [(at, _)]) => Ok(*at),
-        (None, []) => Err(wrong(format!(
-            "GitHub's tag {tag} is at a commit that the forge's main never had"
-        ))),
+        (None, []) => Err(format!(
+            "GitHub's tag {tag} is at a commit that the forge's main never had, and no landing has \
+             its tree: which one was released is not known"
+        )),
         (None, several) => {
             let (n, first) = (several.len(), &several[0].1.commit);
-            Err(wrong(format!(
+            Err(format!(
                 "GitHub's tag {tag} is at a commit of its own, and {n} landings of the forge's \
                  main have its tree, the first {first}: which one was released is not known"
-            )))
+            ))
         }
     }
 }
@@ -134,6 +281,21 @@ impl View {
     /// The first landing after the last release.
     fn from(&self) -> usize {
         self.last.as_ref().map_or(0, |l| l.base + 1)
+    }
+
+    /// What the last tag stands for.
+    pub fn stands(&self) -> Option<Stands> {
+        let last = self.last.as_ref()?;
+        Some(Stands {
+            tag: last.since.tag.clone(),
+            on: last.since.commit.clone(),
+            commit: self.line[last.base].commit.clone(),
+        })
+    }
+
+    /// The first landing after the last release, where there is one.
+    pub fn next(&self) -> Option<&Landing> {
+        self.line.get(self.from())
     }
 
     /// The landings after the last release, up to `cut` and with it.
@@ -454,6 +616,24 @@ pub async fn met(forge: &dyn Forge, github: &dyn Github, list: &List, need: &Nee
             Ok(seen.tags.contains(&needed.how.tag_of(&need.value)))
         }
     }
+}
+
+/// What has to land after a mend so that a new cut has it, in the words of a stop. `None`: the
+/// next cut is `main` as it is. By a version file it is where the version landed, so the same
+/// version gives the same cut again.
+pub fn moves(r: &Entry) -> Option<String> {
+    let files = r.how.files();
+    let file = files.first().filter(|_| r.how.next() == Next::File)?;
+    Some(match r.cut {
+        Cut::BeforeVersionLanding => format!(
+            ", and after it a landing that sets the next version in {file}, since the cut is just \
+             before that"
+        ),
+        Cut::Main | Cut::VersionLanding => format!(
+            ", with or before a landing that sets a new version in {file}, since the cut is where \
+             the version landed"
+        ),
+    })
 }
 
 /// The issue that asks an author for the version: title and body. Both are from the run and

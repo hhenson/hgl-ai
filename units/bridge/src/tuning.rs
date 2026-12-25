@@ -43,12 +43,13 @@ pub struct Tuning {
     /// No model starts under a login that was last read longer ago than this,
     /// or than a guard of the rules takes.
     pub usage_age_s: u32,
-    /// How many waiting notes of one worker's inbox stay whole in memory,
-    /// replies apart. A later one is read again when a turn takes it.
-    pub held_notes: u32,
+    /// Without effect: every waiting note stays whole. It is still taken, so
+    /// that a bridge starts with a host file that sets it.
+    pub held_notes: serde::de::IgnoredAny,
     /// A note returned at a stop comes again after this, by when the stopping
-    /// process no longer pulls it. At most the hub's wait for an acknowledgement:
-    /// the next start keeps the notes' order for that long.
+    /// process no longer pulls it. So does a request that a standby gives back.
+    /// At most the hub's wait for an acknowledgement: the next start keeps the
+    /// notes' order for that long.
     pub return_after_s: u32,
     /// The load of this machine is read and written this often.
     pub load_every_s: u32,
@@ -75,9 +76,14 @@ pub struct Tuning {
     /// How long `hgl-ai bridge override` waits for the answer. The command reads it
     /// from its own host's file, each time that it runs.
     pub override_wait_s: u32,
+    /// How many receipts of ended waits a seat's document keeps, the newest. A
+    /// repeat of a request whose receipt is gone is refused.
+    pub wait_receipts: u32,
 }
 
 const HOUR_S: u32 = 3600;
+/// The receipts share the seat's document, and its limit, with all else in it.
+const MOST_RECEIPTS: u32 = 64;
 
 impl Default for Tuning {
     fn default() -> Self {
@@ -92,7 +98,7 @@ impl Default for Tuning {
             usage_min_s: 60,
             usage_limit_s: 300,
             usage_age_s: HOUR_S,
-            held_notes: 64,
+            held_notes: serde::de::IgnoredAny,
             return_after_s: 1,
             load_every_s: 30,
             load_history_every_s: 600,
@@ -104,6 +110,7 @@ impl Default for Tuning {
             helper_report_s: HOUR_S,
             tree_limit_s: 600,
             override_wait_s: 300,
+            wait_receipts: 32,
         }
     }
 }
@@ -121,7 +128,6 @@ impl Tuning {
             ("usage_min_s", self.usage_min_s),
             ("usage_limit_s", self.usage_limit_s),
             ("usage_age_s", self.usage_age_s),
-            ("held_notes", self.held_notes),
             ("return_after_s", self.return_after_s),
             ("load_every_s", self.load_every_s),
             ("load_history_every_s", self.load_history_every_s),
@@ -133,6 +139,7 @@ impl Tuning {
             ("helper_report_s", self.helper_report_s),
             ("tree_limit_s", self.tree_limit_s),
             ("override_wait_s", self.override_wait_s),
+            ("wait_receipts", self.wait_receipts),
         ]
     }
 
@@ -155,6 +162,8 @@ impl Tuning {
                 "load_history_s is over {} times load_history_every_s, the most rows",
                 load::MOST_ROWS
             )
+        } else if self.wait_receipts > MOST_RECEIPTS {
+            format!("wait_receipts is over {MOST_RECEIPTS}")
         } else {
             return Ok(self);
         };
@@ -279,6 +288,108 @@ impl Bridge {
 mod tests {
     use super::*;
 
+    thread_local! {
+        static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Writes to its thread's [`LOG`]: a test here runs on one thread.
+    struct ThreadLog;
+
+    impl std::io::Write for ThreadLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            LOG.with(|log| log.borrow_mut().extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retune_error_shows_no_text_of_the_host_file() {
+        use kit::testing::player::{PLAYED_HOST, Player};
+        const MARKER: &str = "marker-0b1e";
+        // For the whole process: a scoped one can miss the lines of a call that
+        // another test's thread made first. No other test here sets one.
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(|| ThreadLog)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let write = |tuning: &str, rest: &str| {
+            let text = format!(
+                "[bridge]\nhost='{PLAYED_HOST}'\nroles='roles'\ndata_dir='d'\n\
+                 [bridge.tuning]\n{tuning}\n{rest}\n"
+            );
+            std::fs::write(&file, text).unwrap();
+        };
+        write("quiet_beats=3", "");
+        let opts = Options::load_from(&file).unwrap();
+        let p = Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let mut bridge = Bridge {
+            shown: Default::default(),
+            waiting: Default::default(),
+            accounts: Default::default(),
+            drain: service::Drain::load(
+                &bus,
+                PLAYED_HOST,
+                &service::Boot::new(bus.hub.clock().now(), None),
+            )
+            .await
+            .unwrap(),
+            opts,
+            boot: service::Boot::new(bus.hub.clock().now(), None),
+            seats: BTreeMap::new(),
+            state: Default::default(),
+            bound: BTreeMap::new(),
+            astray: Default::default(),
+            binds: Vec::new(),
+            chores: Default::default(),
+            turns: Turns::new(),
+            bus,
+        };
+        bridge.retune();
+        let line = bridge.shown.check().line();
+        assert!(line.starts_with("ok"), "{line}");
+
+        for (tuning, rest) in [
+            // Not TOML, in the bridge's own table and in another unit's.
+            (format!("quiet_beats={MARKER}"), String::new()),
+            (format!("quiet_beats='{MARKER}"), String::new()),
+            (
+                "quiet_beats=5".into(),
+                format!("[other]\ntoken='{MARKER}' {MARKER}"),
+            ),
+            // TOML, with a value that the bridge does not take.
+            (format!("quiet_beats='{MARKER}'"), String::new()),
+        ] {
+            write(&tuning, &rest);
+            LOG.with(|log| log.borrow_mut().clear());
+            bridge.retune();
+            let log = LOG.with(|log| String::from_utf8(log.borrow().clone()).unwrap());
+            assert!(log.contains("the settings stay as they were"), "{log}");
+            assert!(!log.contains(MARKER), "{log}");
+            let check = bridge.shown.check();
+            let line = check.line();
+            assert!(line.starts_with("warn"), "{line}");
+            assert!(line.contains("quiet_beats 3,"), "{line}");
+            assert!(!format!("{check:?}").contains(MARKER), "{line}");
+            assert_eq!(bridge.state.tuning.quiet_beats, 3);
+        }
+    }
+
     #[test]
     fn the_health_check_shows_the_figures_in_force() {
         let shown = Shown::default();
@@ -346,6 +457,11 @@ mod tests {
         assert_eq!(set.load_history_s, 288 * 60);
         let set = read("[bridge.tuning]\nreturn_after_s=300\n").unwrap();
         assert_eq!(set.return_after_s, 300);
+        let set = read("[bridge.tuning]\nwait_receipts=64\n").unwrap();
+        assert_eq!(set.wait_receipts, 64);
+        // An older host file can set this one, which has no effect any more.
+        let set = read("[bridge.tuning]\nheld_notes=1\n").unwrap();
+        assert_eq!(set, Tuning::default());
         for bad in [
             "quiet_beats=0",
             "quiet_beats=-1",
@@ -366,6 +482,8 @@ mod tests {
             "helper_report_s=0",
             "tree_limit_s=0",
             "override_wait_s=0",
+            "wait_receipts=0",
+            "wait_receipts=65",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }

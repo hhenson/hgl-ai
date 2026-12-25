@@ -1,7 +1,9 @@
 //! The task portions of v2 prompt::build.
 use crate::{
+    base::{Base, Read},
+    deputy::{self, News, waiting},
     job::Job,
-    limits::{COMMENT_BYTES, Limits},
+    limits::{COMMENT_BYTES, Limits, SINCE_BYTES},
     redact::{escape, redact, single_line},
     review::{Delta, Review, Scope},
     target::Ask,
@@ -35,8 +37,8 @@ pub enum Merge {
     Waits(String, Vec<Conflict>, Vec<String>),
     /// Not the one that a conflict sent back needs (hgl-ai#2991).
     Failed(String, String),
-    /// Not the one that brings the branch up to date (hgl-ai#3793): why, and the conflicts.
-    Without(String, Vec<Conflict>),
+    /// Not the one that brings the branch up to date (hgl-ai#3793), and why.
+    Without(String),
 }
 
 // v2 task_class. An assignment sets the class, a sendback only raises
@@ -130,8 +132,10 @@ pub fn build(c: Context<'_>) -> String {
 /// What a worker can ask of the builder, the tester and the helpers. It comes with the
 /// role, so nothing is read from a home and v2's skill is not needed.
 fn skills(s: &mut String, ready: &Ask, relay: bool) {
-    let issues = if relay {
+    let hub = if relay {
         concat!(
+            "Read the log of a build or a test run\n",
+            include_str!("../skills/logs.md"),
             "Look up and propose issues\n",
             include_str!("../skills/issues.md")
         )
@@ -140,7 +144,7 @@ fn skills(s: &mut String, ready: &Ask, relay: bool) {
     };
     let _ = write!(
         s,
-        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}{issues}Replies\n{}",
+        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}{hub}Replies\n{}",
         ready.text(),
         include_str!("../skills/build.md"),
         include_str!("../skills/test.md"),
@@ -157,14 +161,10 @@ pub fn conflict_line(c: &Conflict) -> String {
 }
 
 fn merging(s: &mut String, merge: &Merge) {
-    const MAX: usize = 200;
     let (base, conflicts, both) = match merge {
         Merge::Waits(base, conflicts, both) => (base, conflicts, both),
-        Merge::Without(why, conflicts) => {
+        Merge::Without(why) => {
             let _ = writeln!(s, "This branch goes on without the newest main: {why}.");
-            for c in conflicts {
-                let _ = writeln!(s, "- {}: {}", c.path, c.kind);
-            }
             return;
         }
         Merge::Failed(base, why) => {
@@ -191,12 +191,10 @@ fn merging(s: &mut String, merge: &Merge) {
         }
         return;
     }
-    s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A file without markers is committed as it is: edit, keep or delete it.\n");
-    for c in conflicts.iter().take(MAX) {
+    s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A `===` line that ends in main's commit is a marker too. A file without markers is committed as it is: edit, keep or delete it.\n");
+    // All of them: the author has no Git to find one that is left out.
+    for c in conflicts {
         let _ = writeln!(s, "{}", conflict_line(c));
-    }
-    if conflicts.len() > MAX {
-        let _ = writeln!(s, "- and {} more", conflicts.len() - MAX);
     }
 }
 
@@ -365,12 +363,20 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool)
         s,
         "Send exactly one answer. To sign off, send this JSON with `hgl-ai note send --kind signoff --body-file -` on stdin, with what you checked as evidence and any limitations. To withhold it, send `hgl-ai note send --kind blocked --body-file -` with each objection, its file and line. The bridge publishes the answer.\n{receipt}"
     );
+    s.push_str(BESIDE_AN_ANSWER);
+    s.push_str(ASK);
     if relay {
         s.push_str(&crate::relay::commands(&j.role, limits));
     }
     context(j, limits, &mut s);
     s
 }
+
+/// How a control seat asks the owner (hgl-ai#3867).
+const ASK: &str = concat!("Ask the owner\n", include_str!("../skills/ask-control.md"));
+
+/// A question in a turn that owes the coordinator an answer.
+const BESIDE_AN_ANSWER: &str = "A question to the owner is not that answer. If yours rests on one, send the question and then the blocked note, which names its ID. The turn that brings the owner's answer takes no sign-off and no agreement.\n";
 
 /// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
 pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
@@ -391,6 +397,14 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
     } else {
         s.push_str("No command reaches the hub from this turn.\n");
     }
+    s.push_str(ASK);
+    text_rules(j, &mut s);
+    context(j, limits, &mut s);
+    s
+}
+
+/// The controller's rules. No other role has any.
+fn text_rules(j: &Job, s: &mut String) {
     match &j.rules {
         Some(r) if !r.text.trim().is_empty() => {
             let _ = writeln!(
@@ -402,6 +416,310 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
         }
         _ => s.push_str("There are no text rules for your role.\n"),
     }
+}
+
+/// A control seat's turn for the owner's answer or message (hgl-ai#3867).
+pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nThe note below has the owner's words to you.",
+        j.serves(),
+        j.role,
+        b.host,
+        b.runtime,
+        b.family,
+        b.model
+    );
+    if j.inbox() {
+        s.push_str(" It names no task, and this is a new session: of the thread you have what the note says and nothing earlier. If you need more, ask the owner back in your reply.");
+    } else {
+        let _ = write!(s, " It is about task {}#{}.", j.repo(), j.issue());
+    }
+    s.push_str(" This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n");
+    let _ = match crate::said::thread(j) {
+        Some(id) if crate::said::answers(j) => writeln!(
+            s,
+            "It answers your question {id}. Act on it as far as this turn can. Then say what changed, or that nothing did, with `hgl-ai ask reply {id} --outcome --body-file -`, the body on stdin. Without that outcome the turn counts as failed."
+        ),
+        Some(id) => writeln!(
+            s,
+            "Reply in its thread with `hgl-ai ask reply {id} --body-file -`, the body on stdin. Without a reply there the turn counts as failed."
+        ),
+        None => writeln!(
+            s,
+            "It is in no thread, so there is none to reply in. If you need the owner's word, ask a question."
+        ),
+    };
+    s.push_str(include_str!("../skills/said.md"));
+    s.push_str(ASK);
+    if relay {
+        s.push_str(&crate::relay::commands(&j.role, limits));
+    } else {
+        s.push_str("No other command reaches the hub from this turn.\n");
+    }
+    if j.role == "controller" {
+        text_rules(j, &mut s);
+    }
+    context(j, limits, &mut s);
+    s
+}
+
+/// The layers come before all else of a prompt. The same text gives the same bytes in every
+/// session, so the head of a layer names its blob and not the commit, which moves with each
+/// landing (hgl-ai#5108). A session that goes on is told what changed, and nothing else.
+pub fn start(base: &Base) -> String {
+    let mut s = String::new();
+    if let Some(why) = &base.unplaced {
+        let what = if base.goes_on {
+            "Whether the layers of the core and of your role changed is not known"
+        } else {
+            "The layers of the core and of your role are not at hand"
+        };
+        let _ = writeln!(s, "{what}: {why}\n");
+    }
+    for layer in &base.layers {
+        let (name, file, repo) = (&layer.name, layer.place.file(), &layer.place.repo);
+        let had = base.goes_on && layer.version.is_some();
+        let _ = match &layer.read {
+            Ok(Read::Same { .. }) => Ok(()),
+            Ok(Read::Whole { blob, text, .. }) => {
+                let text = text.trim_end();
+                let instead = if base.goes_on {
+                    ". It takes the place of any text of it that you were given"
+                } else {
+                    ""
+                };
+                writeln!(
+                    s,
+                    "Context: {name}, `{file}` in {repo}, blob {blob}{instead}\n{text}\n"
+                )
+            }
+            Ok(Read::Change { blob, diff, .. }) => writeln!(
+                s,
+                "Context: {name}, `{file}` in {repo}, is now blob {blob}. This changed in the text that you were given\n{}\n",
+                diff.trim_end()
+            ),
+            Err(why) if had => writeln!(s, "Whether {name} changed is not known: {why}\n"),
+            Err(why) => writeln!(s, "The text of {name} is not at hand: {why}\n"),
+        };
+    }
+    s
+}
+
+/// The deputy's turn for the owner's words in a thread (hgl-ai#3961). What others wrote is
+/// in JSON, so no text of it passes for the role's.
+pub fn deputy(j: &Job, read: &deputy::Read, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let thread = crate::said::thread(j).unwrap_or_default();
+    let mut s = start(&read.base);
+    if let Some(ways) = j.ways.as_ref().filter(|w| !w.lines.is_empty()) {
+        let _ = writeln!(
+            s,
+            "The owner's ways of working, at revision {} of the rules. They hold for each message that you write",
+            ways.revision
+        );
+        for way in &ways.lines {
+            let _ = writeln!(s, "- {}", way.text);
+        }
+    }
+    let _ = write!(
+        s,
+        "You are seat `{}` (deputy) on host `{}`, running {} with {} model `{}`.\nThe owner wrote to you in the thread {thread}, and you answer there: `hgl-ai ask reply {thread} --link TO=TEXT --body-file -`, the body on stdin. It goes out when this turn ends. This is a new session: what you know of the conversation is in this text. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        include_str!("../skills/deputy.md")
+    );
+    if relay {
+        let _ = write!(
+            s,
+            "Commands that read from this turn\n{}",
+            include_str!("../skills/deputy-commands.md")
+        );
+    } else {
+        s.push_str("No command reads anything from this turn: you know only what is below.\n");
+    }
+    thread_record(j, thread, &mut s);
+    since(j, read.news.as_ref(), limits, &mut s);
+    let _ = writeln!(s, "What you answer now, as the note has it");
+    for item in j.items() {
+        let _ = writeln!(s, "{}\n{}", item.note["env"], item.note["body"]);
+    }
+    let (answers, cut) = waiting(j);
+    if let [_, later @ ..] = &answers[..]
+        && !later.is_empty()
+    {
+        let _ = writeln!(
+            s,
+            "The owner wrote more since, and no other turn answers it. Answer these messages of the thread in the same reply: {}.",
+            later.join(", ")
+        );
+    }
+    if !cut.is_empty() {
+        let _ = writeln!(
+            s,
+            "The record shortens these later messages of the owner, and each has a turn of its own that answers it. Leave them to it: {}.",
+            cut.join(", ")
+        );
+    }
+    if let Some(why) = &read.unsure {
+        let _ = writeln!(
+            s,
+            "You may have answered some of this before: what the record leaves out could not be read ({}).",
+            single_line(why, 300)
+        );
+    }
+    s
+}
+
+/// The thread as the bridge read it, and what its record leaves out.
+fn thread_record(j: &Job, thread: &str, s: &mut String) {
+    let Some(t) = &j.owner_thread else {
+        s.push_str("The thread's record is not at hand: you have the note alone. If you need what was said before, ask back.\n");
+        return;
+    };
+    let _ = writeln!(
+        s,
+        "The thread's record, at revision {}. Each message has its `sender`, and only those of `owner` are the owner's\n{}",
+        t.revision, t.record
+    );
+    if let Some(older) = t.record["older"].as_u64().filter(|n| *n > 0) {
+        let first = t.record["messages"][0]["id"].as_str();
+        let _ = write!(
+            s,
+            "The record leaves out {older} older messages of this thread. "
+        );
+        let _ = match first {
+            Some(first) => writeln!(
+                s,
+                "`hgl-ai thread show {thread} --at {first}` shows the ones before the first that it has."
+            ),
+            None => writeln!(s, "`hgl-ai thread show {thread}` shows what can be read."),
+        };
+    }
+    if t.record["cut"] == true {
+        let _ = writeln!(
+            s,
+            "The record shortens a text, or leaves out decisions, changes or proposals. `hgl-ai thread show {thread} --at MESSAGE` shows a message whole."
+        );
+    }
+}
+
+/// What was done since the seat's last turn, the newest first, as much as fits.
+fn since(j: &Job, news: Option<&News>, limits: &Limits, s: &mut String) {
+    let Some(from) = &j.since else {
+        s.push_str("This seat had no turn before, so there is no list of what was done since.\n");
+        return;
+    };
+    let (rows, more) = match news {
+        Some(Ok((rows, more))) => (rows, *more),
+        Some(Err(why)) => {
+            let _ = writeln!(
+                s,
+                "What was done since your last turn, at {from}, is not at hand: {}",
+                single_line(why, 300)
+            );
+            return;
+        }
+        None => return,
+    };
+    if rows.is_empty() {
+        let _ = writeln!(
+            s,
+            "No thread changed and nothing was done since your last turn, at {from}."
+        );
+        return;
+    }
+    let _ = writeln!(
+        s,
+        "The threads that changed and what was done since your last turn, at {from}, the newest first"
+    );
+    let mut room = usize::try_from(limits.count(&SINCE_BYTES)).unwrap_or(usize::MAX);
+    let mut shown = 0;
+    for row in rows {
+        let line = row.to_string();
+        // With the end of its line.
+        let Some(left) = room.checked_sub(line.len() + 1) else {
+            break;
+        };
+        room = left;
+        shown += 1;
+        let _ = writeln!(s, "{line}");
+    }
+    if shown < rows.len() {
+        let _ = writeln!(
+            s,
+            "{} older rows are left out, as they do not fit ({}).",
+            rows.len() - shown,
+            limits.shown_counts(&[&SINCE_BYTES])
+        );
+    }
+    if more || shown < rows.len() {
+        let _ = writeln!(s, "`hgl-ai thread find --from {from}` lists them.");
+    }
+}
+
+/// The architect's turn for a worker's lines for a context layer (hgl-ai#3433).
+pub fn lines(j: &Job, limits: &Limits) -> String {
+    let b = &j.binding;
+    let place = match j.layer.get() {
+        Some(place) => match &place.path {
+            Some(path) => format!("`{path}` in {}", place.repo),
+            None => format!("the `AGENTS.md` and the docs of {}", place.repo),
+        },
+        None => "a place that is not known".into(),
+    };
+    let mut s = j.base.get().map(start).unwrap_or_default();
+    if let Some(topics) = j.topics.as_ref().filter(|t| !t.is_empty()) {
+        s.push_str("Your open topics\n");
+        for topic in topics {
+            let _ = writeln!(s, "{topic}");
+        }
+    }
+    let _ = write!(
+        s,
+        "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nA worker's task is over, and its handoff had lines for {}, which is {place}. Decide whether the layer should change. This turn belongs to no task and has no checkout: the current directory is empty and read-only. Do not build, test or push.\n{}",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        crate::lines::layer(j),
+        include_str!("../skills/lines.md")
+    );
+    s.push_str(&crate::relay::commands(&j.role, limits));
+    s.push_str("The note, with text from the worker\n");
+    let note = &j.items()[0].note;
+    let _ = writeln!(s, "{}\n{}", note["env"], note["body"]);
+    s
+}
+
+/// A control seat's last turn on a task, for the layer of its role (hgl-ai#3424). `has`:
+/// whether the session has the text of that layer as it is now.
+pub fn distil(j: &Job, place: &crate::distil::Place, has: bool, limits: &Limits) -> String {
+    let b = &j.binding;
+    let text = if has {
+        "This session was given the text of the layer, and each change of it since. Propose nothing that it has already. If a line is to take the place of one there, give that one as it stands in `replaces`."
+    } else {
+        "This session does not have the current text of the layer: a copy that you were given earlier can be out of date. If a line is to take the place of one that you know to be there, give that one in `replaces`."
+    };
+    let mut s = format!(
+        "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nTask {}#{} is over, as the note below says, and this is your last turn on it: your session on it is then forgotten. The layer of your role is `{}` in the repository `{}`. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        j.serves(),
+        j.role,
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        j.issue(),
+        place.path,
+        place.repo,
+        include_str!("../skills/distil.md").replace("{text}", text)
+    );
+    s.push_str(&crate::relay::lookups());
     context(j, limits, &mut s);
     s
 }
@@ -461,6 +779,8 @@ pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) ->
     let answer = json!({"kind":"contract-read","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
     let _ = writeln!(s, "The JSON of an agreement\n{answer}");
+    s.push_str(BESIDE_AN_ANSWER);
+    s.push_str(ASK);
     if relay {
         s.push_str(&crate::relay::commands(&j.role, limits));
     }
@@ -507,7 +827,7 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
             if !both.is_empty() {
                 s.push_str("Main changed these files of this change too. Check that the change still fits them, in the checkout:\n");
                 for path in both {
-                    let _ = writeln!(s, "- {}", single_line(path, 200));
+                    let _ = writeln!(s, "- {}", single_line(path, usize::MAX));
                 }
             }
         }
@@ -546,8 +866,11 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
     if let Some(hold) = &j.hold {
         let _ = writeln!(s, "Hold in effect. {hold}");
     }
-    if j.resume().is_none() {
-        let mut text = j.thread.as_ref().unwrap()["text"].clone();
+    // A turn from the inbox has no task, and so no thread of one.
+    if j.resume().is_none()
+        && let Some(thread) = &j.thread
+    {
+        let mut text = thread["text"].clone();
         let said = text.as_object_mut().and_then(|t| t.remove("comments"));
         let _ = writeln!(s, "Task thread. {OTHERS}\n{text}");
         if let Some(said) = said.as_ref().and_then(Value::as_array)
@@ -772,7 +1095,22 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_is_told_of_the_issue_commands_where_its_run_has_a_relay() {
+    fn every_conflicted_file_is_named() {
+        let conflict = |n| Conflict {
+            path: format!("file-{n}"),
+            kind: "both changed it",
+            marked: false,
+            pin: false,
+        };
+        let merge = Merge::Waits("main".into(), (0..300).map(conflict).collect(), vec![]);
+        let mut s = String::new();
+        merging(&mut s, &merge);
+        assert_eq!(s.matches("both changed it, no markers\n").count(), 300);
+        assert!(s.contains("- file-299: "), "{s}");
+    }
+
+    #[test]
+    fn a_worker_is_told_of_the_log_and_issue_commands_where_its_run_has_a_relay() {
         let told = |relay: bool| {
             build(Context {
                 job: &Job::parse(&example("assign")).unwrap(),
@@ -786,13 +1124,23 @@ mod tests {
             })
         };
         let (with, without) = (told(true), told(false));
-        for command in ["hgl-ai issues find WORDS", "hgl-ai issue new --title"] {
+        for command in [
+            "hgl-ai build log BUILD",
+            "hgl-ai test log RUN",
+            "hgl-ai issues find WORDS",
+            "hgl-ai issue new --title",
+        ] {
             assert!(with.contains(command) && !without.contains(command));
         }
         // They come before the text that says that there are no others.
         let at = |part: &str| with.find(part).unwrap();
+        assert!(at("hgl-ai test log") < at("The only helper commands are the ones above"));
         assert!(at("hgl-ai issue new") < at("The only helper commands are the ones above"));
         assert!(!with.contains("neither does any write to the forge"));
+        // The help needs no hub, so it works without a relay too.
+        for command in ["hgl-ai build --help", "hgl-ai test --help"] {
+            assert!(with.contains(command) && without.contains(command));
+        }
     }
 
     #[test]

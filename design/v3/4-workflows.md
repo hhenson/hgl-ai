@@ -1167,15 +1167,22 @@ sequenceDiagram
   record that it rests on. Its turn runs in a session of its own, from the base, and the
   bridge has that session forgotten when the turn ends. So a note that comes after the
   task has closed, or from a task that the architect never worked on, opens nothing
-  again and leaves nothing to clear. Whether the notes of many workers are gathered
-  into one for a layer is open (hgl-ai#2451, question 8).
+  again and leaves nothing to clear.
+- **The workers' lines come once a day** (hgl-ai#2451, question 8; to come:
+  hgl-ai#5110 and #5111, until then each note has a turn at once). The bridge keeps the
+  `distil` notes until the next tick of the schedule `distil`, and one turn takes all that
+  wait, 50 at most. The rest go into the turn after it. So a line that several workers sent
+  is seen as such, which is the best sign that it belongs in a layer. The turn opens one
+  task at most for a layer, and where one is open it comments there. A layer that cannot
+  be used is named with the reason, and the others go on. A turn that dies before it
+  opened a task runs once more.
 - **The designer's layer is its own.** The designer is a control role of its own, so the
   rule of one layer for a role gives it one, and the architect another.
-- **A layer has a cap and an owner,** stated at the head of its file. `checks layers`
+- **A layer has a cap and a keeper,** stated at the head of its file. `checks layers`
   refuses a change that takes it past the cap, or that adds a line which names no
-  record. A version that shortens a layer is adopted only after a back-test,
+  record. Lines are taken out, merged or reworded to save room only after a back-test,
   `hgl-ai backtest`, has replayed recorded questions against the short and the full
-  text.
+  text. A line whose record changed, was withdrawn or was wrong goes as in any change.
 - **A new version is read by the next session that starts.** A session that is live is
   given the change with its next turn. The base comes first in every session and
   changes only by version, so the provider's prompt cache serves it again.

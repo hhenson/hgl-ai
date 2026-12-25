@@ -1,0 +1,1611 @@
+//! `hgl-ai bridge status` (cmd.bridge.status.v1): the hosts with their seats, and each
+//! note that waits, with why and the way past it. It reads the hub alone, so it has the
+//! seats and the notes of a bridge that is away too (hgl-ai#4379).
+//!
+//! The hub lists no seat's unacknowledged notes. A note waits here where a bridge has
+//! stated that it took it (`evt.bridge.note`) and nothing has ended it. One that no
+//! bridge has taken yet is not listed.
+use super::*;
+use accounts::picked;
+use bindings::list;
+use kit::{
+    clock::parse_stamp,
+    command::Done,
+    hub::{EVENTS, Seat},
+};
+use std::collections::BTreeSet;
+
+const FEED: [&str; 3] = ["evt.bridge.note", "evt.bridge.seat", "evt.bridge.up"];
+
+/// How many documents are read at once.
+const AHEAD: usize = 32;
+
+/// A bridge is silent once its last sign is older than this many of its intervals (alive.v1).
+const MISSED: i64 = 3;
+
+/// The states of a row that the bridge alone can tell.
+const STATED: [&str; 4] = ["held", "limited", "stopped", "off"];
+
+async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Doc>> {
+    let names = hub.doc_keys(prefix).await?;
+    let mut read = futures::stream::iter(names)
+        .map(|name| async move { hub.doc_get(&name).await })
+        .buffered(AHEAD);
+    let mut found = Vec::new();
+    while let Some(doc) = read.next().await {
+        found.extend(doc?);
+    }
+    Ok(found)
+}
+
+/// The documents under `prefix` by the host that each names.
+async fn by_host(hub: &dyn Hub, prefix: &str) -> Result<BTreeMap<String, Value>> {
+    let docs = documents(hub, prefix).await?.into_iter();
+    let named = |doc: Doc| Some((doc.value["host"].as_str()?.to_owned(), doc.value));
+    Ok(docs.filter_map(named).collect())
+}
+
+/// What the hub says of the bridges and their seats.
+struct View {
+    now: Time,
+    rules: Value,
+    alive: BTreeMap<String, Value>,
+    load: BTreeMap<String, Value>,
+    up: BTreeMap<String, Value>,
+    /// Each seat's document by the seat's name, and when it was written.
+    seats: BTreeMap<String, (Value, Time)>,
+    /// What was last stated of each seat.
+    stated: BTreeMap<String, Value>,
+    /// The notes here that end an ask, the one that goes first before the others, by the
+    /// seat that waits and the ask's id.
+    answers: BTreeMap<(String, String), Vec<Answer>>,
+}
+
+/// A note that waits where the seat of an ask takes it, and that is the ask's reply by its
+/// sender, address and scope, closes the ask's task, or gives the ask up.
+struct Answer {
+    note: String,
+    /// Its revision, as an override of it names it.
+    at: String,
+    /// The seat whose turn takes it ([`Open::by`]).
+    by: String,
+    task: Value,
+    means: Means,
+    /// The ask that has to end before an `assign` that gives up is taken: it needs every
+    /// other wait to be over with no result ([`replies::given_up`]).
+    after: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Means {
+    /// The bridge ends the ask by it.
+    Ends,
+    /// An `assign`: the work of the ask is over with no result.
+    GivesUp,
+    /// The records do not show that the reply is of the work that was asked for, so the
+    /// ask stays.
+    Unproven,
+}
+
+impl Answer {
+    fn proven(&self) -> bool {
+        self.means != Means::Unproven
+    }
+}
+
+/// Why a note waits.
+struct Why {
+    waits: &'static str,
+    text: String,
+    /// The ask that is waited for, and its task.
+    ask: Option<(Value, Value)>,
+}
+
+impl Why {
+    fn new(waits: &'static str, text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            waits,
+            text,
+            ask: None,
+        }
+    }
+}
+
+/// A note that a bridge took and nothing has ended.
+struct Note {
+    id: String,
+    seat: Value,
+    kind: Value,
+    sender: Value,
+    task: Value,
+}
+
+/// The notes that wait, by their events in the hub's order.
+fn waiting(events: &[Message]) -> Vec<Note> {
+    let mut notes: BTreeMap<String, Note> = BTreeMap::new();
+    for event in events.iter().filter(|e| e.env.kind == "evt.bridge.note") {
+        let body = &event.body;
+        let Some(id) = body["note"].as_str() else {
+            continue;
+        };
+        let seat = match (body["state"].as_str(), body["end"].as_str()) {
+            (Some("taken"), _) => &body["seat"],
+            // It waits at the next seat, whose bridge may not have taken it.
+            (_, Some("move")) => &body["moved_to"],
+            _ => {
+                notes.remove(id);
+                continue;
+            }
+        };
+        let note = Note {
+            id: id.into(),
+            seat: seat.clone(),
+            kind: body["kind"].clone(),
+            sender: body["sender"].clone(),
+            task: body["task"].clone(),
+        };
+        notes.insert(id.into(), note);
+    }
+    notes.into_values().collect()
+}
+
+fn seat_of(value: &Value) -> Option<Seat> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// No turn of the seat is to come, and none runs.
+fn is_over(value: &Value) -> bool {
+    value["cleared"] == true || (value.get("ended").is_some() && value.get("turn").is_none())
+}
+
+fn asks(value: &Value) -> impl Iterator<Item = &Value> {
+    list(value, "asks").iter().filter(|a| dispatch::waiting(a))
+}
+
+impl View {
+    async fn read(hub: &dyn Hub, events: &[Message]) -> Result<Self> {
+        let mut seats = BTreeMap::new();
+        for doc in documents(hub, seat::SEATS).await? {
+            let name = seat::name_of(&doc.name).to_owned();
+            if seat::parts(&name).is_ok() {
+                seats.insert(name, (doc.value, doc.created));
+            }
+        }
+        let (mut stated, mut up) = (BTreeMap::new(), BTreeMap::new());
+        for event in events {
+            let body = event.body.clone();
+            if event.env.kind == "evt.bridge.up" {
+                if let Some(host) = body["host"].as_str().map(str::to_owned) {
+                    up.insert(host, body);
+                }
+            } else if event.env.kind == "evt.bridge.seat"
+                // What is stated once of a binding is not what the seat does now.
+                && !matches!(body["state"].as_str(), Some("bound" | "cleared" | "released"))
+                && let Some(name) = seat_of(&body["seat"]).and_then(|s| seat::key(&s).ok())
+            {
+                stated.insert(name, body);
+            }
+        }
+        Ok(Self {
+            now: hub.clock().now(),
+            rules: hub.doc_get(RULES).await?.map_or(Value::Null, |d| d.value),
+            alive: by_host(hub, "doc.bridge.alive.").await?,
+            load: by_host(hub, "doc.bridge.load.").await?,
+            up,
+            seats,
+            stated,
+            answers: BTreeMap::new(),
+        })
+    }
+
+    /// Find what the notes `open` answer, each only at a seat that takes it from where it
+    /// waits, with the proof that its admission there needs.
+    async fn answer(&mut self, bus: &Bus, open: &[Open]) -> Result<()> {
+        for (name, (value, _)) in &self.seats {
+            for ask in asks(value) {
+                let Some(id) = ask["id"].as_str() else {
+                    continue;
+                };
+                let mut found = Vec::new();
+                for note in open.iter().filter(|o| !o.unread) {
+                    let Some(msg) = &note.msg else {
+                        continue;
+                    };
+                    if !ways::ours(name, &json!(note.seat)) {
+                        continue;
+                    }
+                    if let Some(means) = answers(bus, value, ask, msg).await? {
+                        found.push(Answer {
+                            note: note.note.id.clone(),
+                            at: note.at(),
+                            by: note.by(&self.rules)?,
+                            task: dispatch::task(msg),
+                            means,
+                            after: None,
+                        });
+                    }
+                }
+                found.sort_by_key(|answer| answer.means);
+                if !found.is_empty() {
+                    self.answers.insert((name.clone(), id.into()), found);
+                }
+            }
+        }
+        self.order_assigns();
+        Ok(())
+    }
+
+    /// An `assign` waits where an ask of its worker has a reply here, or may have one.
+    fn order_assigns(&mut self) {
+        let mut first = BTreeMap::new();
+        for (name, (value, _)) in &self.seats {
+            let keeps = asks(value).filter(|ask| {
+                let means = self.answer_to(name, ask).map(|a| a.means);
+                means != Some(Means::GivesUp)
+            });
+            // The one whose reply is here before one that has none.
+            let replied = |ask: &&Value| self.answer_to(name, ask).is_none_or(|a| !a.proven());
+            if let Some(id) = keeps.min_by_key(replied).and_then(|ask| ask["id"].as_str()) {
+                first.insert(name.clone(), id.to_owned());
+            }
+        }
+        for ((name, _), answers) in &mut self.answers {
+            for answer in answers.iter_mut().filter(|a| a.means == Means::GivesUp) {
+                answer.after = first.get(name).cloned();
+            }
+        }
+    }
+
+    fn answers_to(&self, name: &str, ask: &Value) -> &[Answer] {
+        let id = ask["id"].as_str().unwrap_or_default();
+        let found = self.answers.get(&(name.into(), id.into()));
+        found.map_or(&[], Vec::as_slice)
+    }
+
+    /// The one that goes first.
+    fn answer_to(&self, name: &str, ask: &Value) -> Option<&Answer> {
+        self.answers_to(name, ask).first()
+    }
+
+    /// Each hold of the rules that keeps back a turn of `by` on `task`: a topic is held as
+    /// its desk is, and by name too. The hold that a desk states can be of another task.
+    fn holds(&self, by: &str, task: &Value) -> Vec<Hold> {
+        self.covering(by, task).unwrap_or_default()
+    }
+
+    fn covering(&self, by: &str, task: &Value) -> Option<Vec<Hold>> {
+        let holds = self.rules["dispatch_hold"]["holds"].clone();
+        let holds: Vec<Hold> = serde_json::from_value(holds).ok()?;
+        let seat = seat::parts(by).ok()?;
+        let (desk, role, binding) = match &seat {
+            Seat::Worker { role, .. } => {
+                let binding = bindings::in_force(self.value(by))?.clone();
+                (by, json!(seat::role(role)), binding)
+            }
+            Seat::Topic { name, .. } | Seat::Control { name } => {
+                let mut rows = list(&self.rules, "seat").iter();
+                let row = rows.find(|row| row["name"] == name.as_str());
+                let account = dispatch_hold::login_of(row.unwrap_or(&Value::Null), name);
+                let host = bindings::holder(self.value(name))?;
+                let role = bound::control_role(&self.rules, name);
+                let mut binding = json!({"host":host});
+                // The deputy has a login for each turn: its document says why none is free.
+                if role != deputy::ROLE {
+                    binding["account"] = json!(account);
+                }
+                (name.as_str(), role, binding)
+            }
+        };
+        let config = |name: &str| SeatConfig {
+            name: name.into(),
+            role: role.as_str().unwrap_or_default().into(),
+            binding: binding.clone(),
+            text: String::new(),
+        };
+        // The deputy's note is no work on the task that it names.
+        let none = Value::Null;
+        let task = if role == deputy::ROLE { &none } else { task };
+        let seats = [config(desk), config(by)];
+        let covers = |hold: &Hold| seats.iter().any(|seat| hold.covers(seat, task));
+        Some(holds.into_iter().filter(covers).collect())
+    }
+
+    /// That `name` waits for `ask`, of the task `of`, and what ends that. A reply that is
+    /// proven ends it by itself, and to end the wait would lose the reply.
+    fn waits_for(&self, name: &str, ask: &Value, of: &Value) -> String {
+        let (kind, id) = (ask["kind"].as_str(), ask["id"].as_str());
+        let (kind, id) = (kind.unwrap_or_default(), id.unwrap_or_default());
+        let wait = format!("{name} waits for its {kind} {id}");
+        let end = ways::end_wait(name, &ask["id"], of);
+        match self.answer_to(name, ask) {
+            None => format!("{wait}. If no reply comes: {end}"),
+            Some(Answer {
+                note,
+                after: Some(after),
+                ..
+            }) => format!("{wait}, which note {note} gives up once the wait for {after} is over"),
+            Some(answer) if answer.proven() => {
+                let frees = self.frees(answer);
+                format!(
+                    "{wait}, which note {} ends once it is taken: {frees}",
+                    answer.note
+                )
+            }
+            Some(answer) => format!(
+                "{wait}. Note {} answers it, but the records of the builder and the tester do \
+                 not prove that it is of that work, so it ends nothing. If that stays: {end}",
+                answer.note
+            ),
+        }
+    }
+
+    /// What lets the note of `answer` be taken.
+    fn frees(&self, answer: &Answer) -> String {
+        let desk = match seat::parts(&answer.by) {
+            Ok(Seat::Topic { name, .. }) => name,
+            _ => answer.by.clone(),
+        };
+        let deliver = format!(
+            "`hgl-ai bridge override deliver {} --at {} --reason REASON`",
+            answer.note, answer.at
+        );
+        let said = self.said(&desk);
+        let holds = self.holds(&answer.by, &answer.task);
+        match said["state"].as_str() {
+            Some("stopped") => "restart its host".into(),
+            Some("held") if said["held"]["reason"] == passed::UNREAD => {
+                "correct the rules with `hgl-ai rules`".into()
+            }
+            _ if !holds.is_empty() => format!("{}, or {deliver}", clear(&holds)),
+            Some("held") if said["held"]["id"].is_null() => deliver,
+            Some("limited") => deliver,
+            _ => "nothing here holds it back".into(),
+        }
+    }
+
+    fn value(&self, name: &str) -> &Value {
+        self.seats
+            .get(name)
+            .map_or(&Value::Null, |(value, _)| value)
+    }
+
+    /// Since when the bridge of `host` gives no sign. None: it gives one.
+    fn away(&self, host: &str) -> Option<String> {
+        let Some(sign) = self.alive.get(host).or_else(|| self.load.get(host)) else {
+            return Some("no sign of it is on the hub".into());
+        };
+        let at = sign["at"].as_str().unwrap_or_default();
+        self.silent(sign).then(|| format!("last sign at {at}"))
+    }
+
+    /// Whether what `sign` says is too old to be so now (alive.v1, doc.bridge.load.v1).
+    fn silent(&self, sign: &Value) -> bool {
+        let at = parse_stamp(sign["at"].as_str().unwrap_or_default());
+        let every = sign["every_s"].as_i64().unwrap_or(0);
+        at.is_none_or(|at| self.now - at > chrono::Duration::seconds(every * MISSED))
+    }
+
+    /// What the seat's bridge last stated of it, on the host that has it now.
+    fn said(&self, name: &str) -> &Value {
+        let host = bindings::holder(self.value(name));
+        let stated = self.stated.get(name);
+        stated
+            .filter(|s| s["host"].as_str() == host)
+            .unwrap_or(&Value::Null)
+    }
+
+    /// The turn that the seat runs, a control seat's in one of its topics too.
+    fn turn(&self, name: &str) -> &Value {
+        let own = &self.value(name)["turn"];
+        let said = self.said(name);
+        if own.is_object() || seat::is_bound(name) || said["state"] != "busy" {
+            return own;
+        }
+        &said["turn"]
+    }
+
+    /// The row of a seat that `host` has. None: it has nothing to do.
+    fn seat(&self, name: &str, host: &str) -> Result<Option<Value>> {
+        let value = self.value(name);
+        let seat = seat::parts(name)?;
+        if bindings::holder(value) != Some(host)
+            || matches!(seat, Seat::Topic { .. })
+            || is_over(value)
+        {
+            return Ok(None);
+        }
+        let said = self.said(name);
+        let row = ["profile", "effort", "activity"];
+        let mut row = if let Some(binding) = bindings::in_force(value) {
+            let mut row = picked(said, &row);
+            let keys = [
+                "seat", "role", "runtime", "family", "model", "account", "task",
+            ];
+            let bound = bound::seat_event(name, binding, &self.rules, "idle")?;
+            merge(&mut row, picked(&bound, &keys));
+            row["binding"] = binding["number"].clone();
+            row
+        } else {
+            let keys = ["runtime", "family", "model", "account"];
+            let mut row = picked(said, &[&row[..], &keys].concat());
+            row["seat"] = json!(seat);
+            row["role"] = match said.get("role") {
+                Some(role) => role.clone(),
+                None => bound::control_role(&self.rules, name),
+            };
+            row
+        };
+        let turn = self.turn(name);
+        let stated = said["state"].as_str().filter(|s| STATED.contains(s));
+        let stated = stated.filter(|s| *s != "held" || said["held"].is_object());
+        let waits = || said["state"] == "waiting" && !seat::is_bound(name);
+        let state = if turn.is_object() {
+            row["turn"] = picked(turn, &["id", "started_at", "task"]);
+            "busy"
+        } else if let Some(state) = stated {
+            if state == "held" {
+                row["held"] = said["held"].clone();
+            }
+            state
+        } else if asks(value).next().is_some() || waits() {
+            "waiting"
+        } else {
+            "idle"
+        };
+        row["state"] = json!(state);
+        Ok(Some(row))
+    }
+
+    fn hosts(&self) -> Result<Vec<Value>> {
+        let holds = |(value, _): &(Value, Time)| {
+            // An idle topic's binding can name a host that its desk has left.
+            let own = value["seat"]["kind"] != "topic" && !is_over(value);
+            let host = bindings::holder(value).filter(|_| own);
+            host.map(str::to_owned)
+        };
+        let mut names: BTreeSet<String> = self.seats.values().filter_map(holds).collect();
+        names.extend(self.alive.keys().chain(self.load.keys()).cloned());
+        names.iter().map(|host| self.host(host)).collect()
+    }
+
+    fn host(&self, host: &str) -> Result<Value> {
+        let mut seats = Vec::new();
+        for name in self.seats.keys() {
+            seats.extend(self.seat(name, host)?);
+        }
+        let now = self
+            .load
+            .get(host)
+            .filter(|load| !self.silent(load))
+            .map_or(&Value::Null, |load| &load["now"]);
+        let [total, used] = ["disk_total_bytes", "disk_used_bytes"].map(|key| now[key].as_u64());
+        let free = total
+            .zip(used)
+            .map(|(total, used)| total.saturating_sub(used));
+        // v3 has no memory cap of a whole host (evt.bridge.host): 0 says none.
+        let mut row = json!({"host":host,"seats":seats,"memcap_gb":0,
+            "work_root_free_gb":free.unwrap_or(0) / 1_000_000_000,"free_measured":free.is_some()});
+        let sign = self.alive.get(host).or_else(|| self.load.get(host));
+        row["updated_at"] = match sign.and_then(|sign| sign["at"].as_str()) {
+            Some(at) => json!(at),
+            // Only its seats' documents name the host.
+            None => {
+                let here = self.seats.values();
+                let here = here.filter(|(value, _)| bindings::holder(value) == Some(host));
+                json!(utc_stamp(here.map(|(_, at)| *at).max().unwrap_or(self.now)))
+            }
+        };
+        if self.away(host).is_some() {
+            row["down_since"] = row["updated_at"].clone();
+        }
+        // The process that gave the last sign, and no earlier one.
+        if let (Some(alive), Some(up)) = (self.alive.get(host), self.up.get(host))
+            && alive["id"] == up["id"]
+        {
+            let keys = [
+                "running_version",
+                "running_commit",
+                "started_at",
+                "id",
+                "pid",
+            ];
+            row["bridge"] = picked(up, &keys);
+            row["bridge"]["upgrading"] = json!(false);
+        }
+        Ok(row)
+    }
+
+    /// Why `note` starts no turn at `seat`, and the way past it. `at`: the
+    /// revision that an override of it names.
+    fn why(&self, open: &Open, at: &str) -> Result<Why> {
+        let (note, seat) = (&open.note, &open.seat);
+        let name = seat::key(seat)?;
+        let id = &note.id;
+        let way = |way: &str| {
+            let words = if way == ways::MOVE { " SEAT" } else { "" };
+            format!("`hgl-ai bridge override {way} {id}{words} --at {at} --reason REASON`")
+        };
+        let past = format!("{}, or {}", way(ways::MOVE), way(ways::DROP));
+        // What follows a cure. A closure of the coordinator's is not moved either.
+        let else_past = match open.begun {
+            true => format!(". The close of its task has begun with {id}, so it is not dropped"),
+            false => format!(", or {past}"),
+        };
+        // A control seat's bridge takes its topics' notes.
+        let served = match seat {
+            Seat::Topic { name, .. } => name.clone(),
+            _ => name.clone(),
+        };
+        let Some(host) = bindings::holder(self.value(&served)) else {
+            return Ok(match seat {
+                Seat::Worker { .. } => {
+                    let bind = "has no binding in force: the coordinator binds it, or";
+                    Why::new("unbound", format!("{name} {bind} {past}"))
+                }
+                _ if open.begun => {
+                    let text = format!("no bridge serves {served}: serve it again{else_past}");
+                    Why::new("away", text)
+                }
+                _ => Why::new("away", format!("no bridge serves {served}: {past}")),
+            });
+        };
+        if let Some(since) = self.away(host) {
+            let away = format!("the bridge of {host} is away ({since}): start it{else_past}");
+            return Ok(Why::new("away", away));
+        }
+        if open.unread {
+            let drop = way(ways::DROP);
+            let text = format!("its document cannot be read, and only a drop gets past it: {drop}");
+            return Ok(Why::new("held", text));
+        }
+        let by = open.by(&self.rules)?;
+        let docs = BTreeSet::from([by.as_str(), served.as_str()]);
+        for name in &docs {
+            if let Some(turn) = self.turn(name)["id"].as_str() {
+                let end = ways::end_turn(turn);
+                let text = format!("{name} runs turn {turn}. If that does not end: {end}");
+                return Ok(Why::new("busy", text));
+            }
+        }
+        let said = self.said(&served);
+        if said["state"] == "stopped" {
+            let text = format!("{host} answered stopped: restart it{else_past}");
+            return Ok(Why::new("stopped", text));
+        }
+        if let Some(why) = self.wait(note, &docs) {
+            return Ok(why);
+        }
+        let deliver = way(ways::DELIVER);
+        let task = match open.msg.as_ref().map(dispatch::task) {
+            Some(task) if task.is_object() => task,
+            _ => seat::task(&seat::parts(&by)?),
+        };
+        let holds = self.holds(&by, &task);
+        let reason = said["held"]["reason"].as_str();
+        let recorded = deputy::recorded(self.value(&served), id);
+        match said["state"].as_str() {
+            // No turn starts without them, for a `deliver` neither.
+            Some("held") if reason == Some(passed::UNREAD) => {
+                let text = format!("{served} is held: {}", passed::UNREAD);
+                let text = format!("{text}. Correct them with `hgl-ai rules`{else_past}");
+                return Ok(Why::new("held", text));
+            }
+            _ if !holds.is_empty() => {
+                let by_hold = holds
+                    .iter()
+                    .map(|h| format!("hold {} ({})", h.id, h.reason));
+                let by_hold = by_hold.collect::<Vec<_>>().join(" and ");
+                let clear = clear(&holds);
+                let text = format!("{by} is held by {by_hold}: {clear}, or {deliver}");
+                return Ok(Why::new("held", text));
+            }
+            _ if recorded.is_some() => {
+                let (why, spent) = recorded.unwrap_or_default();
+                let waits = if spent { "limited" } else { "held" };
+                let text = format!("{id} waits at {served}: {why}. End that, or {deliver}");
+                return Ok(Why::new(waits, text));
+            }
+            // Its login: a hold has an id.
+            Some("held") if said["held"]["id"].is_null() => {
+                let reason = reason.unwrap_or("no reason is given");
+                let text = format!("{served} is held: {reason}. End that, or {deliver}");
+                return Ok(Why::new("held", text));
+            }
+            Some("limited") => {
+                let text = "is spent: it goes on at the reset, or";
+                let text = format!("the login of {served} {text} {deliver}");
+                return Ok(Why::new("limited", text));
+            }
+            Some("off") => {
+                return Ok(Why::new(
+                    "off",
+                    format!("{served} is off: serve it again{else_past}"),
+                ));
+            }
+            _ => {}
+        }
+        if let Some(why) = self.tree(&name, seat, host) {
+            return Ok(why);
+        }
+        Ok(Why::new(
+            "busy",
+            format!(
+                "nothing on the hub keeps it: its turn is about to start, or the check `notes` \
+                 of `hgl-ai doctor` on {host} says why not"
+            ),
+        ))
+    }
+
+    /// The ask that keeps `note` back, of the documents `docs`: its worker's, or its
+    /// topic's and its desk's.
+    fn wait(&self, note: &Note, docs: &BTreeSet<&str>) -> Option<Why> {
+        let mine = |name: &str, ask: &Value| {
+            let mut answers = self.answers_to(name, ask).iter();
+            answers.find(|a| a.note == note.id && a.after.is_none())
+        };
+        let ends = |name: &str, ask: &Value| mine(name, ask).is_some_and(Answer::proven);
+        let mut all = Vec::new();
+        for name in docs {
+            let value = self.value(name);
+            all.extend(asks(value).map(|ask| (*name, value, ask)));
+        }
+        let own = all.iter().any(|(name, _, ask)| ends(name, ask));
+        // A reply to one wait of a control seat or a topic passes the others, also those of
+        // the other document ([`dispatch::waits`]). A worker's passes those alone that a
+        // note here ends.
+        let passes = |name: &str, value: &Value, ask: &Value| {
+            let proven = self.answer_to(name, ask).is_some_and(Answer::proven);
+            own && (value["seat"]["kind"] != "worker" || proven)
+        };
+        let mut kept = Vec::new();
+        for (name, value, ask) in all {
+            if passes(name, value, ask) {
+                continue;
+            }
+            let of = match dispatch::ask_task(value, ask) {
+                Value::Null => note.task.clone(),
+                task => task,
+            };
+            let ours = seat::is_bound(name) || of == note.task;
+            if of.is_object() && ours && ask["id"].is_string() {
+                kept.push((name, ask, of));
+            }
+        }
+        // Its own ask, which it does not prove; then one whose reply goes first.
+        let (name, ask, of) = kept.into_iter().min_by_key(|(name, ask, _)| {
+            if mine(name, ask).is_some() {
+                return 0;
+            }
+            match self.answer_to(name, ask).map(|a| a.means) {
+                Some(Means::Ends) => 1,
+                Some(Means::Unproven) | None => 2,
+                Some(Means::GivesUp) => 3,
+            }
+        })?;
+        let mut why = Why::new("wait", self.waits_for(name, ask, &of));
+        why.ask = Some((ask["id"].clone(), of));
+        Some(why)
+    }
+
+    /// What keeps a worker's note from the tree of its task on `host`.
+    fn tree(&self, name: &str, seat: &Seat, host: &str) -> Option<Why> {
+        let tree = seat::tree(seat, host)?;
+        let owes = |value: &Value| bindings::owing(value, host).next().is_some();
+        let again = "it is tried again by itself";
+        if owes(self.value(name)) {
+            let text = format!("{name} owes a round end on {host}: {again}");
+            return Some(Why::new("owed", text));
+        }
+        let mut owed = None;
+        for (other, (value, _)) in self.seats.iter().filter(|(other, _)| *other != name) {
+            let Ok(of) = seat::parts(other) else {
+                continue;
+            };
+            let worker = matches!(of, Seat::Worker { .. });
+            // The waits of a topic hold the tree on the host that serves its desk now
+            // ([`Bridge::trees`]).
+            let on = match &of {
+                Seat::Topic { name, .. } => bindings::holder(self.value(name)),
+                _ => bindings::holder(value),
+            };
+            if on != Some(host) || (worker && seat::tree(&of, host).as_ref() != Some(&tree)) {
+                continue;
+            }
+            if let Some(turn) = value["turn"]["id"].as_str().filter(|_| worker) {
+                let end = ways::end_turn(turn);
+                let text = format!("{other} runs turn {turn} in {tree}. If it does not end: {end}");
+                return Some(Why::new("tree", text));
+            }
+            for ask in asks(value) {
+                let task = dispatch::ask_task(value, ask);
+                // A worker's wait whose reply is here holds the tree no longer. That of a
+                // control seat or a topic does until the reply is taken.
+                let over = match worker {
+                    true => self.answer_to(other, ask).is_some_and(Answer::proven),
+                    false => seat::task_tree(&task, host).as_ref() != Some(&tree),
+                };
+                if over {
+                    continue;
+                }
+                let text = format!("{tree} is kept: {}", self.waits_for(other, ask, &task));
+                return Some(Why::new("tree", text));
+            }
+            if worker && owes(value) {
+                let text = format!("{other} owes a round end in {tree}: {again}");
+                owed = Some(Why::new("owed", text));
+            }
+        }
+        owed
+    }
+}
+
+/// The command that clears `holds`.
+fn clear(holds: &[Hold]) -> String {
+    let ids: Vec<_> = holds.iter().map(|hold| hold.id.to_string()).collect();
+    format!("`hgl-ai hold clear {}`", ids.join(" "))
+}
+
+fn merge(row: &mut Value, more: Value) {
+    if let (Some(row), Value::Object(more)) = (row.as_object_mut(), more) {
+        row.extend(more);
+    }
+}
+
+/// Whether `msg`, which waits at the seat of `value`, ends `ask` there, as the seat's bridge
+/// judges it ([`bound::Bound`]). None: it does not speak of it.
+async fn answers(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Means>> {
+    if dispatch::closes(value, ask, msg) {
+        return Ok(Some(Means::Ends));
+    }
+    if dispatch::assigns(value, msg) {
+        let given_up = replies::fruitless(bus, value, ask).await;
+        return Ok(given_up.then_some(Means::GivesUp));
+    }
+    if !replies::candidate(&bus.senders, value, ask, msg) {
+        return Ok(None);
+    }
+    match replies::prove(bus, value, ask, msg).await {
+        Ok(Some(_)) => Ok(Some(Means::Ends)),
+        Ok(None) => Ok(Some(Means::Unproven)),
+        Err(error) if outage::away(&error) => Err(error),
+        // A record that cannot be read proves nothing.
+        Err(_) => Ok(Some(Means::Unproven)),
+    }
+}
+
+/// A note that waits, with what the hub holds of it.
+struct Open {
+    note: Note,
+    /// Where it waits: its document says so before its events.
+    seat: Seat,
+    revision: Option<u64>,
+    /// It has a document that cannot be read.
+    unread: bool,
+    /// The close of its task has begun with it, so no override drops it ([`topics`]).
+    begun: bool,
+    msg: Option<Message>,
+}
+
+impl Open {
+    /// None: its document says that it is over.
+    async fn read(bus: &Bus, note: Note) -> Result<Option<Self>> {
+        let doc = bus.hub.doc_get(&dispatch::note_key(&note.id)).await?;
+        let readable = |doc: &Doc| passed::readable(bus, &note.id, &doc.value);
+        let unread = doc.as_ref().is_some_and(|doc| !readable(doc));
+        let read = doc.as_ref().filter(|_| !unread);
+        if read.is_some_and(|doc| doc.value.get("end").is_some()) {
+            return Ok(None);
+        }
+        let to = read.map_or(&note.seat, |doc| &doc.value["seat"]);
+        let Some(seat) = seat_of(to) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            seat,
+            revision: doc.as_ref().map(|doc| doc.revision.0),
+            unread,
+            begun: read.is_some_and(|doc| topics::close_begun(&doc.value)),
+            msg: bus.hub.fetch(&note.id).await?,
+            note,
+        }))
+    }
+
+    /// The seat whose turn takes it: a control seat's note that names a task is for the
+    /// topic of that task. The deputy opens none.
+    fn by(&self, rules: &Value) -> Result<String> {
+        if let Seat::Control { name } = &self.seat
+            && bound::control_role(rules, name) == deputy::ROLE
+        {
+            return seat::key(&self.seat);
+        }
+        if let (Seat::Control { name } | Seat::Topic { name, .. }, Some(msg)) =
+            (&self.seat, &self.msg)
+            && let Some(topic) = topics::name(name, msg)?
+        {
+            return Ok(topic);
+        }
+        seat::key(&self.seat)
+    }
+
+    /// The revision that an override of it names.
+    fn at(&self) -> String {
+        let at = self.revision;
+        at.map_or("none".into(), |at| at.to_string())
+    }
+}
+
+fn note_row(view: &View, open: Open) -> Result<Value> {
+    let why = view.why(&open, &open.at())?;
+    let Open {
+        note,
+        seat,
+        revision,
+        msg,
+        ..
+    } = open;
+    let mut row = json!({"note":note.id,"seat":seat,"revision":revision,"waits":why.waits,
+        "text":why.text});
+    if let Some(msg) = msg {
+        row["seq"] = json!(msg.place.seq);
+    }
+    if let Some(kind) = note.kind.as_str() {
+        row["kind"] = json!(kind.trim_start_matches("note."));
+    }
+    if note.sender.is_string() {
+        row["sender"] = note.sender.clone();
+    }
+    let own = seat::task(&seat);
+    if own.is_object() {
+        row["task"] = own;
+    } else if note.task.is_object() {
+        row["task"] = note.task.clone();
+    }
+    if let Some((ask, task)) = why.ask {
+        row["ask"] = ask;
+        row["task"] = task;
+    }
+    Ok(row)
+}
+
+/// Read the hub, and say what stands there.
+pub(super) async fn look(hub: &Arc<dyn Hub>, contracts: Contracts) -> Result<Done> {
+    let bus = Bus {
+        hub: hub.clone(),
+        contracts: Arc::new(Mutex::new(contracts)),
+        publications: Default::default(),
+        bound: Default::default(),
+        senders: Senders::built().map_err(anyhow::Error::msg)?,
+        link: None,
+    };
+    let feed = feed::read(&**hub, &FEED.map(String::from)).await?;
+    let mut view = View::read(&**hub, &feed.events).await?;
+    let hosts = view.hosts()?;
+    let mut open = Vec::new();
+    for note in waiting(&feed.events) {
+        open.extend(Open::read(&bus, note).await?);
+    }
+    view.answer(&bus, &open).await?;
+    let rows = open.into_iter().map(|open| note_row(&view, open));
+    let notes = rows.collect::<Result<Vec<_>>>()?;
+    let text = text(&view, &hosts, &notes, &feed);
+    Ok(Done::new(json!({"hosts":hosts,"notes":notes}), text))
+}
+
+fn name_of(seat: &Value) -> String {
+    let name = seat_of(seat).and_then(|seat| seat::key(&seat).ok());
+    name.unwrap_or_else(|| seat.to_string())
+}
+
+/// The same for a person, with the command that ends each wait.
+fn text(view: &View, hosts: &[Value], notes: &[Value], feed: &feed::Feed) -> String {
+    let mut lines = Vec::new();
+    for host in hosts {
+        let name = host["host"].as_str().unwrap_or_default();
+        lines.push(match view.away(name) {
+            Some(since) => format!("{name}: its bridge is away ({since})"),
+            None => format!("{name}: its bridge runs"),
+        });
+        for seat in list(host, "seats") {
+            let state = seat["state"].as_str().unwrap_or_default();
+            let mut line = format!("  {} {state}", name_of(&seat["seat"]));
+            if let (Some(model), Some(account)) = (seat["model"].as_str(), seat["account"].as_str())
+            {
+                line += &format!(" {model}@{account}");
+            }
+            if let Some(turn) = seat["turn"]["id"].as_str() {
+                line += &format!(", turn {turn}");
+            }
+            if let Some(reason) = seat["held"]["reason"].as_str() {
+                line += &format!(", {reason}");
+            }
+            lines.push(line);
+        }
+    }
+    for (name, (value, _)) in view.seats.iter().filter(|(_, (value, _))| !is_over(value)) {
+        for ask in asks(value) {
+            let task = dispatch::ask_task(value, ask);
+            lines.push(view.waits_for(name, ask, &task));
+        }
+    }
+    for note in notes {
+        let at = note["revision"].as_u64();
+        lines.push(format!(
+            "note {} --at {} for {}, {}: {}",
+            note["note"].as_str().unwrap_or_default(),
+            at.map_or("none".into(), |at| at.to_string()),
+            name_of(&note["seat"]),
+            note["waits"].as_str().unwrap_or_default(),
+            note["text"].as_str().unwrap_or_default()
+        ));
+    }
+    if notes.is_empty() {
+        lines.push("no note that a bridge took waits".into());
+    }
+    lines.push("Not listed: a note that no bridge has taken yet.".into());
+    if !feed.gaps.is_empty() {
+        let gone: u64 = feed.gaps.iter().map(|(first, last)| last - first + 1).sum();
+        lines.push(format!(
+            "Not listed either: a note taken in an event that {EVENTS} holds no longer ({gone} \
+             places)."
+        ));
+    }
+    lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kit::{Clock, testing::player::Player};
+
+    const TURN: &str = "20261219T120000Z-one-review-demo-13-1";
+
+    fn worker(role: &str, issue: u64) -> Value {
+        json!({"kind":"worker","role":role,"repo":"demo","issue":issue})
+    }
+
+    fn task(issue: u64) -> Value {
+        json!({"repo":"demo","issue":issue})
+    }
+
+    struct Rig {
+        p: Player,
+        contracts: Contracts,
+        bridge: kit::hub::memory::MemoryClient,
+    }
+
+    impl Rig {
+        async fn new() -> Self {
+            let p = Player::new(&["../../contracts".into()]).unwrap();
+            let bridge = p.hub.connect("bridge.one");
+            let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
+            let rig = Self {
+                p,
+                contracts,
+                bridge,
+            };
+            let rules = json!({"accounts":{"login":{"host":"one","runtime":"codex"}},
+                "models":{"model-a":{"family":"gpt"}},
+                "seat":[{"name":"desk","role":"designer"}]});
+            let hub = rig.p.connect("rules");
+            hub.doc_create(RULES, rules).await.unwrap();
+            rig
+        }
+
+        async fn doc(&self, name: &str, value: Value) -> u64 {
+            self.bridge.doc_create(name, value).await.unwrap().0
+        }
+
+        /// The bridge of `host` gave a sign now.
+        async fn alive(&self, host: &str) {
+            let at = utc_stamp(self.p.clock.now());
+            let sign = json!({"unit":"bridge","host":host,"version":"1","id":"i","started_at":at,
+                "at":at,"every_s":30});
+            self.doc(&format!("doc.bridge.alive.{host}"), sign).await;
+        }
+
+        /// The worker `role` of demo#`issue`, bound to `host`.
+        async fn bound(&self, role: &str, issue: u64, host: &str, more: Value) {
+            let mut value = json!({"seat":worker(role, issue),"repo":"demo","issue":issue,
+                "bindings":[{"number":1,"host":host,"account":"login","model":"model-a",
+                    "level":"task-only","proven":true}]});
+            merge(&mut value, more);
+            let name = format!("{}worker.{role}.demo.{issue}", seat::SEATS);
+            self.doc(&name, value).await;
+        }
+
+        async fn state(&self, body: Value) {
+            let event = Draft::new("evt.bridge.note", body);
+            self.bridge.publish(event).await.unwrap();
+        }
+
+        async fn taken(&self, id: &str, seat: &Value) {
+            let mut body = json!({"note":id,"seat":seat,"kind":"note.build",
+                "sender":"builder.build-a","state":"taken"});
+            if seat["issue"].is_u64() {
+                body["task"] = task(seat["issue"].as_u64().unwrap());
+            }
+            self.state(body).await;
+        }
+
+        async fn look(&mut self) -> Done {
+            let hub = self.p.connect("operator");
+            let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
+            let done = look(&hub, contracts).await.unwrap();
+            let record = json!({"args":["--json"],"exit":0,"result":done.value});
+            let wrong = self.contracts.check_value("cmd.bridge.status.v1", &record);
+            assert!(wrong.is_empty(), "{wrong:?}: {record}");
+            done
+        }
+    }
+
+    fn note<'a>(done: &'a Done, id: &str) -> &'a Value {
+        let notes = list(&done.value, "notes");
+        notes.iter().find(|n| n["note"] == id).expect(id)
+    }
+
+    /// The bridge of host two gave its last sign an hour ago. Its worker's note is listed
+    /// with the revision that a drop takes, and one that was moved is with its next seat.
+    #[tokio::test(start_paused = true)]
+    async fn the_notes_of_a_seat_whose_bridge_is_away_are_listed_with_the_way_past_them() {
+        let mut rig = Rig::new().await;
+        rig.alive("two").await;
+        // The bridge of host one runs, and its load is an hour old.
+        let load = json!({"host":"one","at":utc_stamp(rig.p.clock.now()),"every_s":30,
+            "now":{"disk_total_bytes":9_000_000_000_u64,"disk_used_bytes":1_000_000_000}});
+        rig.doc("doc.bridge.load.one", load).await;
+        rig.p.clock.advance(chrono::Duration::hours(1));
+        rig.alive("one").await;
+        let (away, unbound) = (worker("impl", 12), worker("impl", 14));
+        rig.bound("impl", 12, "two", json!({})).await;
+        for id in ["none", "over", "ran"] {
+            rig.taken(id, &away).await;
+        }
+        rig.state(json!({"note":"ran","seat":away,"state":"ended","end":"turn","turn":TURN}))
+            .await;
+        // Its event is still to come.
+        let end = json!({"kind":"drop","request":"r"});
+        rig.doc(
+            "doc.bridge.note.over",
+            json!({"note":"over","seat":away,"end":end}),
+        )
+        .await;
+        rig.taken("moved", &away).await;
+        rig.state(
+            json!({"note":"moved","seat":away,"state":"ended","end":"move",
+            "moved_to":unbound,"kind":"note.build","sender":"builder.build-a"}),
+        )
+        .await;
+        let doc = json!({"note":"moved","seat":unbound});
+        let at = rig.doc("doc.bridge.note.moved", doc).await;
+        // The close of a task has begun with this one, and its desk is served nowhere.
+        let desk = json!({"kind":"control","name":"desk"});
+        rig.taken("closure", &desk).await;
+        let doc = json!({"note":"closure","seat":desk,"closes":true});
+        rig.doc("doc.bridge.note.closure", doc).await;
+
+        let done = rig.look().await;
+        assert_eq!(list(&done.value, "notes").len(), 3, "{}", done.value);
+        let text = text_of(&done, "closure");
+        assert!(
+            text.contains("no bridge serves desk: serve it again"),
+            "{text}"
+        );
+        assert!(!text.contains("override drop"), "{text}");
+        let none = note(&done, "none");
+        assert_eq!(none["waits"], "away");
+        assert_eq!(none["revision"], Value::Null);
+        assert_eq!(none["kind"], "build");
+        let text = none["text"].as_str().unwrap();
+        let drop = "`hgl-ai bridge override drop none --at none --reason REASON`";
+        assert!(
+            text.contains("bridge of two is away") && text.contains(drop),
+            "{text}"
+        );
+        let moved = note(&done, "moved");
+        assert_eq!(moved["waits"], "unbound");
+        assert_eq!(moved["seat"], unbound);
+        assert_eq!(moved["revision"], at);
+        let hosts = list(&done.value, "hosts");
+        assert_eq!(hosts.len(), 2);
+        assert!(hosts[0].get("down_since").is_none());
+        assert_eq!(hosts[0]["free_measured"], false);
+        assert_eq!(hosts[0]["work_root_free_gb"], 0);
+        assert_eq!(hosts[1]["down_since"], hosts[1]["updated_at"]);
+        assert_eq!(hosts[1]["seats"][0]["account"], "login");
+        assert!(done.text.contains("note none --at none"), "{}", done.text);
+    }
+
+    /// Each note says what keeps it, and names the command that ends that.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_names_the_turn_the_wait_or_the_hold_that_keeps_it() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let turn = json!({"id":TURN,"started_at":"20261219T120000Z","notes":[],"end_id":"e"});
+        let asks = json!([{"id":"a-1","kind":"build"}]);
+        rig.bound("impl", 12, "one", json!({ "asks": asks })).await;
+        rig.bound("review", 13, "one", json!({ "turn": turn }))
+            .await;
+        rig.bound("impl", 13, "one", json!({})).await;
+        rig.bound("impl", 14, "one", json!({})).await;
+        let desk = json!({"kind":"control","name":"desk"});
+        let asks = json!([{"id":"a-2","kind":"test","task":task(15)}]);
+        let doc = json!({"seat":desk,"serving":"one","asks":asks});
+        rig.doc("doc.bridge.seat.control.desk", doc).await;
+        let hold = json!({"id":7,"rules":3,"reason":"maintenance","queued":1});
+        rig.held(worker("impl", 14), hold).await;
+        // The desk's wait keeps the tree of demo#15 from its worker.
+        rig.bound("impl", 15, "one", json!({})).await;
+        // So does that of a topic whose desk moved here since its last note.
+        rig.bound("impl", 17, "one", json!({})).await;
+        let doc = json!({"seat":{"kind":"topic","name":"desk","repo":"demo","issue":17},
+            "repo":"demo","issue":17,"asks":[{"id":"a-4","kind":"test"}],
+            "bindings":[{"number":1,"host":"two","account":"login","model":"model-a"}]});
+        rig.doc("doc.bridge.seat.topic.desk.demo.17", doc).await;
+        let topic = json!({"kind":"topic","name":"desk","repo":"demo","issue":15});
+        for (id, seat) in [
+            ("wait", worker("impl", 12)),
+            ("busy", worker("review", 13)),
+            ("tree", worker("impl", 13)),
+            ("held", worker("impl", 14)),
+            ("topic", topic),
+            ("desks", worker("impl", 15)),
+            ("topics", worker("impl", 17)),
+        ] {
+            rig.taken(id, &seat).await;
+        }
+
+        let done = rig.look().await;
+        for (id, waits, part) in [
+            (
+                "wait",
+                "wait",
+                "bridge end wait worker.impl.demo.12 a-1 --reason",
+            ),
+            ("busy", "busy", TURN),
+            ("tree", "tree", "worker.review.demo.13 runs turn"),
+            ("held", "held", "`hgl-ai hold clear 7`"),
+            ("desks", "tree", "end wait desk a-2 --task demo#15 --reason"),
+            ("topics", "tree", "end wait topic.desk.demo.17 a-4 --reason"),
+            ("topic", "wait", "end wait desk a-2 --task demo#15 --reason"),
+        ] {
+            let row = note(&done, id);
+            assert_eq!(row["waits"], waits, "{row}");
+            assert!(row["text"].as_str().unwrap().contains(part), "{row}");
+        }
+        assert_eq!(note(&done, "topic")["ask"], "a-2");
+        let seats = list(&done.value["hosts"][0], "seats");
+        let states: Vec<_> = seats
+            .iter()
+            .map(|s| (name_of(&s["seat"]), s["state"].as_str().unwrap()))
+            .collect();
+        let states: Vec<_> = states.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        assert_eq!(
+            states,
+            [
+                ("desk", "waiting"),
+                ("worker.impl.demo.12", "waiting"),
+                ("worker.impl.demo.13", "idle"),
+                ("worker.impl.demo.14", "held"),
+                ("worker.impl.demo.15", "idle"),
+                ("worker.impl.demo.17", "idle"),
+                ("worker.review.demo.13", "busy"),
+            ]
+        );
+    }
+
+    const BUILD: &str = "20261217-000000-000001";
+
+    impl Rig {
+        /// `seat` states `held`, and the rules have the hold that it names.
+        async fn held(&self, seat: Value, held: Value) {
+            if held["id"].is_u64() {
+                let covers = json!({"kind":"seat","seat":seat});
+                self.holds(json!([{"id":held["id"],"reason":held["reason"],"covers":covers}]))
+                    .await;
+            }
+            let role = ["designer", "implementor"][usize::from(seat["kind"] == "worker")];
+            let mut body = json!({"host":"one","seat":seat,"role":role,"state":"held"});
+            body["held"] = held;
+            let event = Draft::new("evt.bridge.seat", body);
+            self.bridge.publish(event).await.unwrap();
+        }
+
+        /// A note of `sender` about demo#`issue` waits at `seat`.
+        async fn sent(&self, sender: &str, seat: Value, id: &str, about: Value, note: Draft) {
+            let note = note.id(id).about(serde_json::from_value(about).unwrap());
+            let to = seat_of(&seat).unwrap();
+            let hub = self.p.hub.connect(sender);
+            hub.send_note_to(&to, note).await.unwrap();
+            self.taken(id, &seat).await;
+        }
+
+        /// The ask `ask` of `seat` for the build `build`, what the builder says of it, and
+        /// the builder's record of it.
+        fn build(seat: &Value, ask: &str, build: &str) -> (Value, Value, Value) {
+            let of = task(seat["issue"].as_u64().unwrap());
+            let row = json!({"kind":"build","id":ask,"ref":build,"purpose":"iterate",
+                "expected":"build","turn":TURN,"task":of});
+            let head = "1111111111111111111111111111111111111111";
+            let summary = json!({"v":1,"id":build,"repo":"demo","head":head,"host":"build-a",
+                "platform":"linux","arch":"x86_64","executor":"local","status":"pass",
+                "steps":[{"name":"compile","status":"pass"}],
+                "started_at":"20261217T000000Z","log_dir":""});
+            let mut record = summary.clone();
+            record["purpose"] = json!("iterate");
+            record["unit"] = json!("demo");
+            record["notify_parts"] = seat.clone();
+            let role = ["designer", "implementor"][usize::from(seat["kind"] == "worker")];
+            record["asked"] = json!({"request":{
+                "env":{"id":ask,"kind":"req.builder.run","v":2,"time":"20261217T000000Z",
+                    "sender":"bridge.one","about":of,"role":role,
+                    "seat_parts":seat,"reply":"_INBOX.bridge.one.ask",
+                    "until":"20261217T000500Z"},
+                "body":{"id":build,"repo":"demo","issue":of["issue"],"head":head,
+                    "purpose":"iterate","unit":"demo"}}});
+            (row, summary, record)
+        }
+
+        /// The builder's note `id` to `seat` says what `summary` does.
+        async fn replied(&self, seat: &Value, ask: &str, id: &str, summary: Value) {
+            let mut about = task(seat["issue"].as_u64().unwrap());
+            about["ask"] = json!(ask);
+            let note = Draft::new("note.build", summary);
+            self.sent("builder.build-a", seat.clone(), id, about, note)
+                .await;
+        }
+
+        async fn recorded(&self, record: Value) {
+            let name = format!("doc.builder.build.{}", record["id"].as_str().unwrap());
+            let builder = self.p.hub.connect("builder.build-a");
+            builder.doc_create(&name, record).await.unwrap();
+        }
+
+        /// The rules have these holds, and no other.
+        async fn holds(&self, holds: Value) {
+            let hub = self.p.connect("rules");
+            let live = hub.doc_get(RULES).await.unwrap().unwrap();
+            let mut rules = live.value;
+            rules["dispatch_hold"] = json!({ "holds": holds });
+            hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        }
+
+        async fn desk(&self, asks: Value) -> Value {
+            let desk = json!({"kind":"control","name":"desk"});
+            let doc = json!({"seat":desk,"serving":"one","asks":asks});
+            self.doc("doc.bridge.seat.control.desk", doc).await;
+            desk
+        }
+
+        /// The desk's topic of demo#`issue`.
+        async fn topic(&self, issue: u64, asks: Value) -> Value {
+            let topic = json!({"kind":"topic","name":"desk","repo":"demo","issue":issue});
+            let doc = json!({"seat":topic,"repo":"demo","issue":issue,"asks":asks,
+                "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+            let name = format!("doc.bridge.seat.topic.desk.demo.{issue}");
+            self.doc(&name, doc).await;
+            topic
+        }
+    }
+
+    fn text_of<'a>(done: &'a Done, id: &str) -> &'a str {
+        note(done, id)["text"].as_str().unwrap()
+    }
+
+    /// The reply of the held worker of demo#16 is proven: nothing advises to end its wait.
+    /// That of demo#18 has no record of its own, so the wait stays, and the way to end it is
+    /// named.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_reply_that_the_records_prove_takes_the_place_of_ending_a_wait() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let seat = worker("impl", 16);
+        let (row, summary, record) = Rig::build(&seat, "a-3", BUILD);
+        rig.bound("impl", 16, "one", json!({ "asks": [row] })).await;
+        rig.replied(&seat, "a-3", "reply", summary).await;
+        rig.recorded(record).await;
+        let unread = json!({"reason":passed::UNREAD,"queued":1});
+        rig.held(worker("impl", 16), unread).await;
+        rig.taken("behind", &worker("impl", 16)).await;
+        let seat = worker("impl", 18);
+        let (row, summary, _) = Rig::build(&seat, "a-5", BUILD);
+        rig.bound("impl", 18, "one", json!({ "asks": [row] })).await;
+        rig.replied(&seat, "a-5", "unproven", summary).await;
+
+        let done = rig.look().await;
+        assert_eq!(note(&done, "reply")["waits"], "held");
+        assert!(text_of(&done, "reply").contains("Correct them with `hgl-ai rules`"));
+        assert_eq!(note(&done, "behind")["ask"], "a-3");
+        assert!(text_of(&done, "behind").contains("which note reply ends"));
+        let end = "`hgl-ai bridge end wait worker.impl.demo.16";
+        assert!(!done.text.contains(end), "{}", done.text);
+
+        assert_eq!(note(&done, "unproven")["waits"], "wait");
+        assert_eq!(note(&done, "unproven")["ask"], "a-5");
+        let text = text_of(&done, "unproven");
+        let end = "`hgl-ai bridge end wait worker.impl.demo.18 a-5 --reason REASON`";
+        assert!(text.contains("do not prove"), "{text}");
+        assert!(text.contains(end), "{text}");
+    }
+
+    /// The reviewer of demo#12 has its closure and the implementor has none, whose wait goes
+    /// on. The desk has that of demo#19 under a hold, and keeps the tree until it takes it.
+    #[tokio::test(start_paused = true)]
+    async fn a_closure_ends_the_waits_of_the_seat_that_takes_it_alone() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let asks = json!([{"id":"a-1","kind":"build"}]);
+        rig.bound("impl", 12, "one", json!({ "asks": asks })).await;
+        rig.bound("review", 12, "one", json!({})).await;
+        rig.bound("impl", 19, "one", json!({})).await;
+        let desk = rig
+            .desk(json!([{"id":"a-6","kind":"test","task":task(19)}]))
+            .await;
+        let hold = json!({"id":9,"rules":3,"reason":"maintenance","queued":1});
+        rig.held(desk.clone(), hold).await;
+        let closed = || Draft::new("note.closed", json!({}));
+        let review = worker("review", 12);
+        rig.sent("coordinator", review, "ours", task(12), closed())
+            .await;
+        rig.sent("coordinator", desk, "desks", task(19), closed())
+            .await;
+        rig.taken("wait", &worker("impl", 12)).await;
+        rig.taken("tree", &worker("impl", 19)).await;
+
+        let done = rig.look().await;
+        let end = "`hgl-ai bridge end wait worker.impl.demo.12 a-1 --reason REASON`";
+        assert!(text_of(&done, "wait").contains(end), "{}", done.text);
+        assert_eq!(note(&done, "tree")["waits"], "tree");
+        let text = text_of(&done, "tree");
+        for part in [
+            "desk waits for its test a-6, which note desks ends",
+            "`hgl-ai hold clear 9`",
+            "`hgl-ai bridge override deliver desks --at none --reason REASON`",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(!done.text.contains("end wait desk"), "{}", done.text);
+        assert_eq!(note(&done, "desks")["waits"], "held");
+    }
+
+    /// A hold of one topic keeps its reply, and the desk states no hold. The worker's note
+    /// waits for the tree, and is told what lets the reply go.
+    #[tokio::test(start_paused = true)]
+    async fn a_topics_own_hold_is_named_where_its_reply_keeps_the_tree() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        rig.desk(json!([])).await;
+        let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":21});
+        let (row, summary, record) = Rig::build(&seat, "a-7", BUILD);
+        rig.topic(21, json!([row])).await;
+        rig.replied(&seat, "a-7", "reply", summary).await;
+        rig.recorded(record).await;
+        rig.bound("impl", 21, "one", json!({})).await;
+        rig.taken("tree", &worker("impl", 21)).await;
+        let covers = json!({"kind":"seat","seat":seat});
+        rig.holds(json!([{"id":11,"reason":"maintenance","covers":covers}]))
+            .await;
+
+        let done = rig.look().await;
+        assert_eq!(note(&done, "tree")["waits"], "tree");
+        assert_eq!(note(&done, "reply")["waits"], "held");
+        let deliver = "`hgl-ai bridge override deliver reply --at none --reason REASON`";
+        for id in ["tree", "reply"] {
+            let text = text_of(&done, id);
+            assert!(text.contains("`hgl-ai hold clear 11`"), "{text}");
+            assert!(text.contains(deliver), "{text}");
+        }
+    }
+
+    /// The desk has an older ask of the task. The topic's reply passes it, and another note
+    /// to the desk about the task waits for both.
+    #[tokio::test(start_paused = true)]
+    async fn a_topics_reply_does_not_wait_for_an_ask_of_its_desk() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let old = json!([{"id":"a-8","kind":"test","task":task(22)}]);
+        let desk = rig.desk(old).await;
+        let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":22});
+        let (row, summary, record) = Rig::build(&seat, "a-9", BUILD);
+        rig.topic(22, json!([row])).await;
+        rig.replied(&seat, "a-9", "reply", summary).await;
+        rig.recorded(record).await;
+        // The topic of demo#23 waits, and its desk does not.
+        rig.topic(23, json!([{"id":"a-10","kind":"test"}])).await;
+        let said = Draft::new("note.said", json!({"text":"work"}));
+        rig.sent("builder.build-a", desk, "said", task(23), said)
+            .await;
+
+        let done = rig.look().await;
+        assert_ne!(note(&done, "reply")["waits"], "wait");
+        assert!(!text_of(&done, "reply").contains("end wait"));
+        assert_eq!(note(&done, "said")["waits"], "wait");
+        assert_eq!(note(&done, "said")["ask"], "a-10");
+    }
+
+    /// The `assign` gives up the build that was stopped, but not before the reply to the
+    /// other one is taken. So nobody is told to deliver it first.
+    #[tokio::test(start_paused = true)]
+    async fn an_assign_goes_after_the_reply_to_another_wait() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let seat = worker("impl", 24);
+        let (row, summary, record) = Rig::build(&seat, "a-11", BUILD);
+        let (stopped, _, mut over) = Rig::build(&seat, "a-12", "20261217-000000-000002");
+        over["status"] = json!("stopped");
+        rig.bound("impl", 24, "one", json!({ "asks": [stopped, row] }))
+            .await;
+        rig.recorded(record).await;
+        rig.recorded(over).await;
+        rig.replied(&seat, "a-11", "reply", summary).await;
+        let assign = Draft::new("note.assign", json!({"text":"work"}));
+        rig.sent("coordinator", seat.clone(), "assign", task(24), assign)
+            .await;
+        let hold = json!({"id":9,"rules":3,"reason":"maintenance","queued":2});
+        rig.held(seat, hold).await;
+
+        let done = rig.look().await;
+        assert_eq!(note(&done, "reply")["waits"], "held");
+        assert_eq!(note(&done, "assign")["ask"], "a-11");
+        let text = text_of(&done, "assign");
+        assert!(text.contains("which note reply ends"), "{text}");
+        assert!(!done.text.contains("deliver assign"), "{}", done.text);
+        let after = "which note assign gives up once the wait for a-11 is over";
+        assert!(done.text.contains(after), "{}", done.text);
+    }
+
+    /// The desk states the hold of demo#31, whose note waits there. The reply of its topic of
+    /// demo#32 is under another: to clear the first would let go what the second does not
+    /// keep, and not the reply.
+    #[tokio::test(start_paused = true)]
+    async fn of_two_holds_at_one_desk_each_note_names_its_own() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let desk = rig.desk(json!([])).await;
+        let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":32});
+        let (row, summary, record) = Rig::build(&seat, "a-13", BUILD);
+        rig.topic(32, json!([row])).await;
+        rig.replied(&seat, "a-13", "reply", summary).await;
+        rig.recorded(record).await;
+        rig.bound("impl", 32, "one", json!({})).await;
+        rig.taken("tree", &worker("impl", 32)).await;
+        let said = Draft::new("note.said", json!({"text":"work"}));
+        rig.sent("builder.build-a", desk.clone(), "other", task(31), said)
+            .await;
+        let stated = json!({"id":7,"rules":3,"reason":"maintenance","queued":2});
+        rig.held(desk, stated).await;
+        rig.holds(json!([
+            {"id":7,"reason":"task","covers":{"kind":"task","task":task(31)}},
+            {"id":11,"reason":"topic","covers":{"kind":"seat","seat":seat}}]))
+            .await;
+
+        let done = rig.look().await;
+        for (id, waits, hold) in [
+            ("reply", "held", "`hgl-ai hold clear 11`"),
+            ("tree", "tree", "`hgl-ai hold clear 11`"),
+            ("other", "held", "`hgl-ai hold clear 7`"),
+        ] {
+            assert_eq!(note(&done, id)["waits"], waits, "{id}");
+            let text = text_of(&done, id);
+            assert!(text.contains(hold), "{text}");
+            assert_eq!(text.matches("hold clear").count(), 1, "{text}");
+        }
+    }
+
+    /// The deputy has a section in place of a row. Neither a hold of the fleet nor one of the
+    /// task that its note names keeps the note, nor one of a login that has its name. Its
+    /// document says for what each note waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_of_the_deputy_waits_for_what_its_seat_states() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let hub = rig.p.connect("rules");
+        let live = hub.doc_get(RULES).await.unwrap().unwrap();
+        let mut rules = live.value;
+        rules["deputy"] = json!({"host":"one","default":"quick",
+            "models":{"quick":{"model":"model-a","accounts":["login"]}}});
+        hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        let seat = json!({"kind":"control","name":"deputy"});
+        let waits = json!([{"model":"quick","notes":["said"],"for":"login login: not signed in"},
+            {"model":"deep","notes":["next"],"for":"login x: spent","until":"20261225T000000Z",
+                "spent":true}]);
+        let doc = json!({"seat":seat,"serving":"one","asks":[],"waits":waits});
+        rig.doc("doc.bridge.seat.control.deputy", doc).await;
+        let said = Draft::new("note.said", json!({"text":"Go on?"}));
+        for id in ["said", "next"] {
+            rig.sent("owner", seat.clone(), id, task(31), said.clone())
+                .await;
+        }
+        let stated = json!({"reason":"login login: not signed in","queued":2});
+        rig.held(seat, stated).await;
+        rig.holds(json!([
+            {"id":7,"reason":"fleet","covers":{"kind":"fleet"}},
+            {"id":8,"reason":"task","covers":{"kind":"task","task":task(31)}},
+            {"id":9,"reason":"login","covers":{"kind":"account","account":"deputy"}}]))
+            .await;
+
+        let done = rig.look().await;
+        for (id, waits, why) in [
+            (
+                "said",
+                "held",
+                "waits at deputy: login login: not signed in.",
+            ),
+            ("next", "limited", "login x: spent, until 20261225T000000Z."),
+        ] {
+            assert_eq!(note(&done, id)["waits"], waits);
+            let text = text_of(&done, id);
+            assert!(text.contains(why), "{text}");
+            assert!(!text.contains("hold clear"), "{text}");
+        }
+    }
+
+    /// Every login of the one note is spent, so its seat states `limited`, and so is the note.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_of_the_deputy_whose_logins_are_spent_is_limited() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let hub = rig.p.connect("rules");
+        let live = hub.doc_get(RULES).await.unwrap().unwrap();
+        let mut rules = live.value;
+        rules["deputy"] = json!({"host":"one","default":"quick",
+            "models":{"quick":{"model":"model-a","accounts":["login"]}}});
+        hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        let seat = json!({"kind":"control","name":"deputy"});
+        let waits = json!([{"model":"quick","notes":["said"],"for":"login login: spent",
+            "until":"20261225T000000Z","spent":true}]);
+        let doc = json!({"seat":seat,"serving":"one","asks":[],"waits":waits});
+        rig.doc("doc.bridge.seat.control.deputy", doc).await;
+        let said = Draft::new("note.said", json!({"text":"Go on?"}));
+        rig.sent("owner", seat.clone(), "said", task(31), said)
+            .await;
+        let body = json!({"host":"one","seat":seat,"role":deputy::ROLE,"state":"limited"});
+        let event = Draft::new("evt.bridge.seat", body);
+        rig.bridge.publish(event).await.unwrap();
+
+        let done = rig.look().await;
+        assert_eq!(note(&done, "said")["waits"], "limited");
+        let text = text_of(&done, "said");
+        let why = "login login: spent, until 20261225T000000Z.";
+        assert!(text.contains(why), "{text}");
+        assert_eq!(done.value["hosts"][0]["seats"][0]["state"], "limited");
+    }
+
+    /// The fleet table places the desk, so its row names no account: a hold of its profile's
+    /// login, or without one of its own name, keeps its topic's reply.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_of_the_login_of_a_desk_that_the_fleet_places_is_named() {
+        for (profile, login) in [(Some("shared"), "shared"), (None, "desk")] {
+            let mut rig = Rig::new().await;
+            rig.alive("one").await;
+            let desk = rig.desk(json!([])).await;
+            let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":33});
+            let (row, summary, record) = Rig::build(&seat, "a-14", BUILD);
+            rig.topic(33, json!([row])).await;
+            rig.replied(&seat, "a-14", "reply", summary).await;
+            rig.recorded(record).await;
+            rig.bound("impl", 33, "one", json!({})).await;
+            rig.taken("tree", &worker("impl", 33)).await;
+            let stated = json!({"id":12,"rules":3,"reason":"maintenance","queued":1});
+            rig.held(desk, stated).await;
+            rig.holds(json!([{"id":12,"reason":"maintenance",
+                "covers":{"kind":"account","account":login}}]))
+                .await;
+            let hub = rig.p.connect("rules");
+            let live = hub.doc_get(RULES).await.unwrap().unwrap();
+            let mut rules = live.value;
+            rules["fleet"] = json!({"bridge_hosts":{"one":["desk"]}});
+            if let Some(profile) = profile {
+                rules["seat"][0]["profile"] = json!(profile);
+            }
+            hub.doc_update(RULES, rules, live.revision).await.unwrap();
+
+            let done = rig.look().await;
+            for (id, waits) in [("reply", "held"), ("tree", "tree")] {
+                assert_eq!(note(&done, id)["waits"], waits, "{login} {id}");
+                let text = text_of(&done, id);
+                assert!(text.contains("`hgl-ai hold clear 12`"), "{login}: {text}");
+            }
+        }
+    }
+}

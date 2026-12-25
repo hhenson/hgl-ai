@@ -22,6 +22,10 @@ use crate::schema;
 const KIND: &str = "evt.release.stopped";
 const PREFIX: &str = "doc.release.stops.";
 
+/// The cause and the `of` of a run's document that cannot be read.
+pub const UNREAD: &str = "unread";
+pub const RUN: &str = "run";
+
 /// Whose stops they are.
 pub struct Of<'a> {
     pub repo: &'a str,
@@ -212,6 +216,17 @@ pub async fn keep(
     }
     held.save(hub).await?;
     Ok(next)
+}
+
+/// The run's document can be read, and nothing else of it was looked at: only the stop that it
+/// could not be has ended.
+pub async fn is_read(hub: &dyn Hub, of: &Of<'_>) -> Result<()> {
+    let mut held = Held::read(hub, of).await?;
+    for row in &mut held.record.stops {
+        row.ended |= row.word("cause") == Some(UNREAD) && row.word("of") == Some(RUN);
+    }
+    held.save(hub).await?;
+    send(hub, of).await
 }
 
 /// Send the event of each stop that is due, in their order, also of one that ended before it

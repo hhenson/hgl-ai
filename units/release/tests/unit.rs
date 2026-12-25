@@ -349,8 +349,8 @@ fn a_target_whose_check_cannot_be_named_is_refused() {
         ),
         ("doc.release.run.v1", "/properties/stop/properties/step"),
         (
-            "override.release.v2",
-            "/oneOf/1/properties/item/properties/step",
+            "override.release.v3",
+            "/oneOf/2/properties/item/properties/step",
         ),
         (
             "evt.release.published.v1",
@@ -652,11 +652,12 @@ async fn a_need_that_is_not_met_names_the_way_to_it() {
         stop("needs", "hgl-ai release sync hgl_spec"),
     ];
     assert_eq!(stops(run.clone()).await, two);
-    // One that the list never sends to GitHub has no command.
-    run["needs"][1]["repo"] = json!("elsewhere");
-    assert_eq!(stops(run.clone()).await[1], ("needs".into(), None));
-    run["needs"][1]["repo"] = json!("homebrew-hgraph");
-    assert_eq!(stops(run).await[1], ("needs".into(), None));
+    // One that the list never sends to GitHub does not come: another cut is needed.
+    let ends = stop("needs", "hgl-ai release withdraw hgl-compiler");
+    for repo in ["elsewhere", "homebrew-hgraph"] {
+        run["needs"][1]["repo"] = json!(repo);
+        assert_eq!(stops(run.clone()).await[1], ends, "{repo}");
+    }
 }
 
 #[tokio::test]

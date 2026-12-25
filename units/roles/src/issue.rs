@@ -1,5 +1,5 @@
 //! `hgl-ai issue new` (`cmd.roles.issue.v1`, hgl-ai#4456): a worker proposes a follow-up
-//! issue from its turn. It is one `req.forge.write` through the turn's relay, and the
+//! issue from its turn, and the architect a change to a layer (hgl-ai#3433). It is one `req.forge.write` through the turn's relay, and the
 //! bridge checks it again and says in the text who proposed it.
 use crate::{
     ask::Flags,
@@ -27,7 +27,7 @@ use tokio::{
 /// The turn's ID. An adaptor gives `HGL_AI_TURN` a value of its own, as the marker of the
 /// run's processes, so a command cannot take the turn from there.
 pub const TURN_ENV: &str = "HGL_AI_TURN_ID";
-/// The repository of the turn's task. `HGL_AI_SEAT` is a name to show, and nothing reads it.
+/// The repository of the turn's task, or of the layer that a `note.distil` is for. `HGL_AI_SEAT` is a name to show, and nothing reads it.
 pub const REPO_ENV: &str = "HGL_AI_TURN_REPO";
 
 /// The worker's turn that the command runs in.
@@ -89,7 +89,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Proposal> {
 }
 
 /// The turn's start, by its ID, as the forge writes a time.
-fn started(turn: &str) -> Option<String> {
+pub fn started(turn: &str) -> Option<String> {
     let at = turn.get(..16).filter(|_| job::turn_id(turn))?;
     parse_stamp(at)?;
     Some(format!(

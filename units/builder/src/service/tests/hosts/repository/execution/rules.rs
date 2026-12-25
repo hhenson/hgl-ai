@@ -2,7 +2,7 @@
 use super::target::{HOME, Home};
 use super::*;
 use crate::driver::known::Main;
-use std::os::unix::fs::PermissionsExt as _;
+use crate::program::executable;
 
 const LIST: &str = "units/next/list.toml";
 const PROGRAM: &str = "units/checks/src/rules.txt";
@@ -35,10 +35,9 @@ if [ -n "$json" ]; then echo "{{\"findings\":[$list]}}"; else echo "$found"; fi
 
 fn install(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    // Not written in place: a program that a fork has open to write cannot be started.
+    // Not written in place: a start meets the old program or the whole new one.
     let new = path.with_extension("new");
-    fs::write(&new, text).unwrap();
-    fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&new, text);
     fs::rename(new, path).unwrap();
 }
 
@@ -125,6 +124,41 @@ async fn a_landed_rule_judges_the_next_build_with_an_old_program_installed() {
         // It is the rule that passes it, and no excuse.
         assert_eq!((&step["exit"], &step["reason"]), (&json!(0), &Value::Null));
     }
+}
+
+/// A landed program that judges nothing would hold up its own repair too. The operator sets
+/// that version aside, and the one before it judges.
+#[tokio::test]
+async fn the_operator_can_go_past_a_landed_program_that_cannot_judge() {
+    let mut home = Home::with_old_rules().await;
+    let own = "units/demo/list.toml";
+    home.land(&[(PROGRAM, "allows the list\n")]);
+    home.built_checks(&id(0), own).await;
+    let version = home.land(&[(PROGRAM, "broken\n")]);
+    home.built_checks(&id(1), "-").await;
+    let artifacts = home.site.worker.lane.cfg.root.join("artifacts");
+    let packed = artifacts.join(id(1)).join("pack/bin/hgl-ai-checks");
+    install(&packed, "#!/bin/sh\nexit 1\n");
+    let head = home.change(&[(own, Some("name\n"))]);
+    let built = home.build("ready", "demo", &id(2), &head).await;
+    assert_eq!(built["status"], "not-run", "{built}");
+    let why = built["reason"].as_str().unwrap();
+    assert!(
+        why.contains(&format!("(by checks {version:.12} of")),
+        "{why}"
+    );
+
+    let mut cfg = home.site.worker.lane.cfg.clone();
+    cfg.checks_skip = vec!["short".into()];
+    assert!(Lane::for_shell(cfg.clone()).await.is_err());
+    cfg.checks_skip = vec![version[..12].into()];
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = home.site.worker.lane.exec.clone();
+    lane.arch = home.site.worker.lane.arch.clone();
+    home.site.worker = Worker::new(lane);
+    let (built, step) = home.rows("ready", &id(3), &head).await;
+    assert_eq!(built["status"], "pass", "{built}");
+    assert_eq!((&step["exit"], &step["reason"]), (&json!(0), &Value::Null));
 }
 
 /// Later rules than those of its own main do not judge a tree.
@@ -350,7 +384,7 @@ async fn an_alert_that_the_hub_does_not_take_holds_up_nothing() {
     // The sender tries again only as the scripted clock goes on: one cut is an outage.
     home.memory.cut("evt.builder.fault", 0);
     let started = worker.start(h.clone()).await.unwrap();
-    let held = worker.slots.clone().acquire_owned().await.unwrap();
+    let held = worker.slots.acquire().await.unwrap();
     for (n, purpose) in [(0, "ready"), (1, "iterate")] {
         let mut asked = home.asked(purpose, "demo", &id(n), &head);
         // So that the second runs too, and takes no result of the first.

@@ -179,8 +179,13 @@ async fn an_open_card_on_a_rule_is_always_there() {
     let c = fleet.said("r-1", start("Cadence")).await;
     up.stop().await.unwrap();
     let card = |id: &str, act: &str, state: &str| {
+        // The list names a record that its contract refuses.
+        let kind = match act {
+            "priority" => "req.forge.write",
+            _ => "req.rules.set",
+        };
         json!({ "id": id, "at": fleet.stamp(), "act": act, "state": state,
-            "sentence": "demo may have 6.", "request": { "kind": "req.rules.set",
+            "sentence": "demo may have 6.", "request": { "kind": kind,
                 "body": { "key": "fleet.open_prs.demo", "value": 6, "reason": "asked" } } })
     };
     let hub = fleet.owner();

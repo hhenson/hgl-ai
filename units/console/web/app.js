@@ -1,3 +1,4 @@
+import * as chats from "./chat.js";
 import { desk } from "./drafts.js";
 import * as threads from "./find.js";
 import * as model from "./model.js";
@@ -28,7 +29,7 @@ function bar(used, pace, full) {
   return e;
 }
 
-const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, past: null, words: "", box: "", thread: null, aim: null, listAt: 0 };
+const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, past: null, words: "", box: "", thread: null, aim: null, next: null, sought: "", listAt: 0 };
 const now = () => Date.now() + state.offset;
 const { list, some } = model;
 const timed = (ms, from) => model.clock(ms, from, state.status?.weekday_days ?? 6);
@@ -40,6 +41,7 @@ function connect() {
   const source = new EventSource("api/live");
   source.onmessage = (e) => {
     const update = JSON.parse(e.data);
+    const away = !state.status || state.status.lost || state.lost;
     if (update.all) state.docs = {};
     state.offset = model.time(update.now) - Date.now();
     [state.heard, state.lost] = [Date.now(), null];
@@ -48,6 +50,9 @@ function connect() {
       if (doc === null) delete state.docs[name];
       else state.docs[name] = doc;
     }
+    chat.settle();
+    // The hub is back, or the page is new: what was not recorded goes out again.
+    if (away && !state.status?.lost) chat.run();
     drawing.soon();
   };
   // The browser connects again by itself, unless the answer was no stream at all.
@@ -115,7 +120,18 @@ const workers = (row) =>
 const prose = (says) => says.split("`").map((t, i, all) => (i % 2 && i < all.length - 1 ? h("code", null, t) : t));
 
 /** Text of several lines, with blocks of code. */
-const rich = (says) => says.split(/^```.*\n?/m).map((t, i) => (!t.trim() ? null : i % 2 ? h("pre", null, t.trimEnd()) : h("p", null, prose(t.trim()))));
+const rich = (says, inline = prose) => says.split(/^```.*\n?/m).map((t, i) => (!t.trim() ? null : i % 2 ? h("pre", null, t.trimEnd()) : h("p", null, inline(t.trim()))));
+
+/** The page's own address, without what is after the `#`. */
+const here = () => location.href.split("#")[0];
+/** A link to a record: on this page where it is shown here. Text alone where no address is known. */
+function recordLink(to, says) {
+  const place = chats.inside(to, state.docs, here());
+  return place ? h("a", { href: place }, says) : a(threads.record(to, state.status), says);
+}
+/** A text of the chat: as `prose`, with its links as links. */
+const linked = (says) => says.split("`").map((t, i, all) => (i % 2 && i < all.length - 1 ? h("code", null, t)
+  : chats.pieces(t).map((p) => (p.to ? recordLink(p.to, p.text) : p.text))));
 
 /** What is open stays so when the page is drawn again. */
 const unfolded = new Set();
@@ -293,11 +309,11 @@ function questionCard(q, alone = false) {
 const cards = () => model.proposals(state.docs, state.status, now());
 const taps = tapping({
   send, touch, signedIn, now, draw: () => draw(true),
-  find: (row) => { const { open, doing, over } = cards(); return [...open, ...doing, ...over].find((p) => p.row === row); },
+  find: (row) => cards().all.find((p) => p.row === row),
 });
 
 const factView = (f) => [h("dt", null, f.name),
-  h("dd", null, f.long ? h("div", { class: "long", tabindex: "0" }, rich(f.says)) : f.block ? h("pre", null, f.says)
+  h("dd", null, f.line ? lineView(f.line) : f.long ? h("div", { class: "long", tabindex: "0" }, rich(f.says)) : f.block ? h("pre", null, f.says)
     : f.code ? h("code", null, f.says) : f.url ? a(f.url, f.says) : prose(f.says))];
 
 /** The end of a proposal's card: its buttons, or how one gets them. */
@@ -316,15 +332,16 @@ function deciding(p, { busy, off, why }) {
     p.touch ? h("small", null, "It changes what the deputy may do, so you touch your passkey again first.") : null, failed);
 }
 
-/** What the deputy proposed or did, as a card. A signed-in reader decides one that waits. */
-function proposalCard(p) {
+/** What the deputy proposed or did, as a card. A signed-in reader decides one that waits. `row`:
+ *  the mark of its row. In a thread the row is the item of the list, which the card is in. */
+function proposalCard(p, row = { "data-row": p.row }) {
   const waits = p.state === "waiting";
   // Also without a sign-in: a card that changes under the reader says so.
   taps.face(p);
   const tap = taps.of(p);
   const head = waits ? "● Proposal for you" : p.by === "table" && p.state === "done" ? "Done by the deputy itself" : p.deputy ? "Proposal of the deputy" : "Your change";
   const tags = [p.act, waits && p.deputy && "by the deputy", `${p.deputy ? "proposed" : "asked"} ${model.when(p.since, now())}`].filter(Boolean).join(", ");
-  return h("article", { class: `card ask${waits ? " open" : ""}`, "data-row": p.row, "data-whole": "" },
+  return h("article", { class: `card ask${waits ? " open" : ""}`, ...row, "data-whole": "" },
     h("p", { class: "tags" }, h("b", null, head), " ", h("small", null, tags)),
     h("h3", null, prose(p.sentence)),
     p.facts.length ? h("dl", { class: "shows" }, p.facts.map(factView)) : null,
@@ -460,6 +477,9 @@ const wayFacts = ({ roles, thread, at }) => h("p", { class: "quiet" }, `For ${li
   thread ? ["Said in ", h("a", { href: threads.address(thread.id) }, prose(thread.title || thread.id)), thread.title ? h("small", null, ` ${thread.id}`) : "", at === null ? "" : `, ${clock(at)}`, "."]
     : `The thread is not stated${at === null ? "" : `, said ${clock(at)}`}.`);
 
+/** A line, on its own card and on the card of a proposal to change it. */
+const lineView = ({ text, ...facts }) => [h("h3", null, prose(text)), wayFacts(facts)];
+
 /** The earlier versions of a line. Each can be put back with a tap, unless `off`. */
 const versions = (id, all, busy, off = false) => h("ol", { class: "versions" }, all.map((v, i) =>
   h("li", null, h("b", null, prose(v.text)), wayFacts(v), v.from === null ? null : h("small", null, `Held from ${clock(v.from)}`),
@@ -467,10 +487,10 @@ const versions = (id, all, busy, off = false) => h("ol", { class: "versions" }, 
 
 const shownAs = (id, line) => ({ "data-id": id, "data-shown": JSON.stringify(line) });
 
-function wayCard({ id, line, text, earlier, ...facts }) {
+function wayCard({ id, line, earlier, ...says }) {
   const { busy } = tries.get(draftOf(id)) ?? {};
   return h("li", { class: "card ask", "data-row": id, ...shownAs(id, line) },
-    h("h3", null, prose(text)), wayFacts(facts),
+    lineView(says),
     wayEnd(id, wayButton(id, "edit", "Correct it", { busy }), " ", wayButton(id, "out", "Take it out", { busy })),
     earlier.length ? fold(`way ${id}`, some(earlier.length, "earlier version"), versions(id, earlier, busy)) : null);
 }
@@ -499,6 +519,100 @@ function waysView() {
     gone.length ? h("section", { class: "cards", "data-part": "gone" }, h("h2", null, "Taken out ", h("small", null, String(gone.length))),
       h("ul", { class: "ways" }, gone.map((g) => goneCard(g, full)))) : null,
     past?.why ? h("p", { class: "empty card" }, `The earlier versions cannot be read: ${past.why}`) : past?.lines ? null : h("p", { class: "quiet" }, "Reading the earlier versions…"),
+  ];
+}
+
+// ---- The deputy
+
+/** How many days of its turns, and of what was counted, stand open. */
+const DAYS = 14;
+
+const powerRow = (r) =>
+  h("tr", { "data-row": r.act },
+    cell("", null, r.says),
+    cell("when you asked for it", null, r.asked),
+    cell("by itself", null, r.alone, r.note ? h("small", null, r.note) : null),
+    cell("last cards", null, r.cards, r.ready ? h("small", { class: "ready" }, "✓ Enough to let it do this by itself") : null));
+
+/** A day of the hub, which is one in UTC. */
+const dayName = (day) => new Date(`${day}T00:00:00Z`).toLocaleDateString([], { timeZone: "UTC", weekday: "short", day: "numeric", month: "short", year: "numeric" });
+
+const dayRow = (d) =>
+  h("tr", { "data-row": d.day },
+    cell("", { class: "nowrap", title: d.day }, dayName(d.day)),
+    cell("for your messages", null, String(d.said)),
+    cell("for events", null, String(d.woken)),
+    cell("for other things", null, String(d.other)),
+    cell("turns in all", null, String(d.turns)),
+    cell("cost", null, d.cost.says, d.cost.tokens ? h("small", null, d.cost.tokens) : null));
+
+const dayTable = (days) => table(["Day", "For your messages", "For events", "For other things", "Turns in all", "Cost"], days.map(dayRow), "turns");
+
+/** How the table is changed, where it can be, and what makes a row have enough. */
+const changing = ({ acts, there, asks }) => {
+  const ready = acts.find((r) => r.ready);
+  return h("p", { class: "quiet" },
+    asks ? "To change a row, or to take a change back, ask the deputy for it and tap the card that comes. That tap needs a new touch of your passkey."
+      : `${there ? "The deputy cannot propose a change of this table: it may never change a rule when you ask for it." : "The rules have no deputy, so none can propose a change of this table."} The operator can change it by command.`,
+    ready ? ` A row has enough when you took each of its last ${ready.sample} cards unchanged, none was undone within a week, and what came of each is known.` : "");
+};
+
+/** What one wake is, which the rows count and the notes are for. */
+const wakeSays = ({ gather, there }) => h("p", { class: "quiet" },
+  gather ? `Events of one subject within ${gather} min are one wake of a row.` : "Each event is a wake of its own.",
+  " Each row that an event matches counts it, but one note at most tells of it: one that already gathers its subject, or else that of the first row here with a note left for the day. A row counts on without a note.",
+  there ? "" : " The rules have no deputy, so no note is sent and no event waits.");
+
+const countRow = (day) => (r) =>
+  h("tr", { "data-row": r.key },
+    cell("", { class: "nowrap", title: day }, dayName(day)),
+    cell("", null, h("code", null, r.event), r.when ? ` where ${r.when}` : "", r.note ? h("small", null, r.note) : null),
+    cell("stage", null, h("code", null, r.stage), r.means ? h("small", null, r.means) : null),
+    cell("wakes", null, r.wakes),
+    cell("events", null, r.events),
+    cell("notes", null, r.notes));
+
+const countTable = (days) => table(["Day", "Row", "Stage", "Wakes", "Events", "Notes"], days.flatMap((d) => d.rows.map(countRow(d.day))), "counts");
+
+/** What the notifier counted, also for a row that the rules no longer have. */
+function countsPart() {
+  const { status } = state;
+  const wrong = status.sources[model.COUNTS] || (status.refused.includes(model.COUNTS) && "they are not what their contract says");
+  const days = model.counts(state.docs);
+  return h("section", { "data-part": "counts" }, h("h2", null, "How often each row counted ", h("small", null, "by day in UTC")),
+    wrong ? h("p", { class: "empty card" }, `The counts cannot be shown: ${wrong}`)
+      : !days.length ? h("p", { class: "empty card" }, "No wake is counted yet.") : [
+        h("p", { class: "quiet" }, "A wake is on the day of its first event. Events are how many the wakes gathered, notes how many were sent to the deputy. A row whose stage changed is counted as another row.",
+          days.some((d) => d.rows.some((r) => r.sum)) ? " Where rows were counted together, a single row of that event and stage has at least what it shows, and one that is missing can be in the sum." : "",
+          " An old day can be missing because it is no longer kept."),
+        countTable(days.slice(0, DAYS)),
+        days.length > DAYS ? fold("deputy counts", some(days.length - DAYS, "older day"), countTable(days.slice(DAYS))) : null]);
+}
+
+/** It has no button. To let an act through at once is a change of `powers`, and the plain act of
+ *  `req.owner.answer.v2` has no field for the value that the page showed, so unit owner refuses it
+ *  for a rule. A card of the deputy's does the same, with the touch of the passkey (tap.js). */
+function deputyView() {
+  const { status } = state;
+  const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
+  const all = model.deputy(state.docs);
+  const { acts, powers, days, wakes } = all;
+  const unread = () => h("p", { class: "empty card" }, `The rules cannot be shown: ${wrong}`);
+  return [
+    h("section", { "data-part": "powers" }, h("h2", null, "What the deputy may do"),
+      wrong ? unread() : [
+        powers ? null : h("p", null, "The rules have no table of powers, so the deputy may do none of its acts."),
+        table(["Act", "When you asked for it", "By itself", "Its last cards"], acts.map(powerRow), "powers"),
+        changing(all)]),
+    h("section", { "data-part": "turns" }, h("h2", null, "What it costs ", h("small", null, "turns of the deputy, by day in UTC")),
+      days.length ? [dayTable(days.slice(0, DAYS)), days.length > DAYS ? fold("deputy days", some(days.length - DAYS, "older day"), dayTable(days.slice(DAYS))) : null]
+        : h("p", { class: "empty card" }, "No turn of the deputy is counted yet.")),
+    h("section", { class: "cards", "data-part": "wakes" }, h("h2", null, "What wakes it"),
+      wrong ? unread() : !wakes.length ? h("p", { class: "empty card" }, "No event does.") : [
+        wakeSays(all),
+        h("ul", { class: "card list wakes" }, wakes.map((w) =>
+          h("li", { "data-row": w.key }, h("code", null, w.event), w.when ? ` where ${w.when}` : "", h("small", null, w.does))))]),
+    countsPart(),
   ];
 }
 
@@ -640,11 +754,12 @@ function tasksView() {
   const older = over.slice(LATELY);
   return [
     answeredNote(),
+    chatView(),
     h("div", { class: open.length || shown.length ? "beside even" : null, "data-part": "status" }, status, open.length || shown.length ? h("section", null,
       open.length ? questionCard(open[0]) : null,
       open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null,
-      h("div", { "data-part": "proposals" }, shown.map(proposalCard)),
-      older.length ? fold("proposals", `${some(older.length, "more proposal")} of the last day`, older.map(proposalCard)) : null) : null),
+      h("div", { "data-part": "proposals" }, shown.map((p) => proposalCard(p))),
+      older.length ? fold("proposals", `${some(older.length, "more proposal")} of the last day`, older.map((p) => proposalCard(p))) : null) : null),
     h("div", { class: "beside", "data-part": "work" },
       h("section", null, h("h2", null, "Active tasks ", h("small", null, active.length ? `${active.length}, ${active[0].person ? "those that wait for a person, then " : ""}the nearest to landing first` : "")),
         activeList(active, "short"),
@@ -820,6 +935,175 @@ function accountsView() {
         : h("p", { class: "empty card" }, "No window is stated.")));
 }
 
+// ---- The chat -------------------------------------------------------------------------
+
+const chat = chats.chatting({
+  storage: () => localStorage, tab: () => sessionStorage, send, signedIn, now, docs: () => state.docs, draw: () => draw(true),
+  went(m, thread) {
+    // To its thread, unless the reader is elsewhere by now, or writes on.
+    if (!thread || m.from !== location.hash || threads.addressed(m.from) || (m.own && chat.draft(m.where).text)) return;
+    state.next = m.id;
+    location.hash = threads.address(thread);
+  },
+});
+
+/** The name of a box in an element's id: `home`, a thread, or `new/` and the thread it is about. */
+const boxId = (where) => where.replace("/", "-");
+
+/** The menu beside the button: who answers, for this message or for the thread from now on. */
+function menuView(where, to) {
+  const { rows, standard } = chats.menu(state.docs, now());
+  const { model: picked, keep } = chat.draft(where);
+  const on = chat.row(to, picked);
+  if (!on) return null;
+  const id = boxId(where);
+  return fold(`menu ${where}`, `Answered by ${on}`, h("fieldset", { class: "menu" }, h("legend", null, "Which model answers"),
+    rows.map((r) => h("label", { for: `model-${id}-${r.name}` },
+      h("input", { type: "radio", id: `model-${id}-${r.name}`, name: `model-${id}`, value: r.name, "data-model": where, checked: r.name === on ? "" : null }),
+      h("span", null, h("b", null, r.name), " ", h("small", null, [r.model, r.name === standard && "the standard one", !r.free && (r.until ? `no account is free until ${clock(r.until)}` : "no account is free")].filter(Boolean).join(", "))))),
+    h("label", { for: `keep-${id}` }, h("input", { type: "checkbox", id: `keep-${id}`, "data-keep": where, checked: keep ? "" : null }), "For this thread from now on, not for this message alone")));
+}
+
+/** The one box to type in. Its text is a property and not in the markup, as in `field`. The box is
+ *  a row of its own, so that it stays where it is while its owner writes. */
+function chatBox(where, to, label, about = "") {
+  if (!signedIn()) return canSignIn() ? h("p", { class: "quiet", "data-part": "box" }, h("a", { href: "signin" }, "Sign in"), ` to write to ${chats.SYSTEM}.`) : null;
+  const { text, model: picked } = chat.draft(where);
+  const box = h("textarea", { id: `say-${boxId(where)}`, rows: "3", "data-say": where });
+  box.value = text;
+  const why = chat.refused(where);
+  const none = chats.noAccount(chats.menu(state.docs, now()), chat.row(to, picked), clock);
+  return h("div", { "data-part": "box" }, h("div", { class: "answer say", "data-row": `box ${where}` },
+    h("label", { class: "field" }, label, box),
+    why ? h("p", { class: "failed", role: "alert" }, "▲ ", why) : null,
+    chat.loose(where) ? h("p", { class: "failed", role: "status" }, "▲ This browser has no room to keep what you write. It is gone if you leave or reload the page.") : null,
+    none ? h("p", { class: "quiet" }, none) : null,
+    h("div", { class: "press" }, h("button", { type: "button", "data-put": where, "data-to": to ?? "", "data-about": about || null }, "Send"), menuView(where, to))));
+}
+
+/** The messages that unit owner has not said to be recorded, of the thread `to`, or all of them. */
+function unsentView(to = null) {
+  const all = chat.unsent().filter((m) => to === null || m.to === to);
+  if (!all.length) return null;
+  return h("ol", { class: "thread", "data-part": "unsent" }, all.map((m) => h("li", { class: "you", "data-row": m.id },
+    h("small", { "data-free": "" }, m.busy ? "You, sending…" : m.refused ? "● You, not taken" : "● You, not recorded yet", !to && m.to ? [", in ", threadLink(m.to, null, prose(ownDoc(m.to)?.title ?? m.to))] : ""),
+    rich(m.text, linked),
+    m.busy ? null : [
+      h("p", { class: "failed", role: "status" }, "▲ ", [m.refused, m.why].filter(Boolean).join(" ") || "It goes out after the one before it."),
+      h("div", { class: "answer press" }, m.refused ? null : h("button", { type: "button", "data-resend": "" }, "Send again"),
+        h("button", { type: "button", class: "plain", "data-unsend": m.id, title: m.refused ? null : "It may be recorded all the same, if its reply was lost" }, "Put it back in the box"))])));
+}
+
+/** What the last message of a thread waits for. */
+function standing(t, where) {
+  const w = chats.waits(state.docs, t, now(), (m) => chat.asked(m, t.id), clock);
+  if (!w) return null;
+  return h("p", { class: w.bad ? "failed" : "quiet", role: "status", "data-part": "standing" }, w.bad ? "▲ " : "", w.says, " ",
+    w.again && signedIn() ? h("button", { type: "button", "data-ask-again": where, "data-of": t.id }, "Ask again") : null);
+}
+
+/** The chat on the first screen. It goes on with the last conversation until that is quiet. */
+function chatView() {
+  if (!signedIn() && !canSignIn()) return null;
+  const t = chats.latest(state.docs, now(), state.status.quiet_hours ?? 4);
+  const last = t?.messages.at(-1);
+  return h("section", { class: "cards chat", "data-part": "chat" }, h("h2", null, `Chat with ${chats.SYSTEM}`),
+    unsentView(),
+    t ? h("p", { "data-part": "goes on" }, "Goes on with ", threadLink(t.id, last.id, prose(t.title)), ". ", h("small", null, `${chats.speaker(state.docs, last.sender)}, ${model.when(last.at, now())}. `), h("a", { href: "#new" }, "New")) : null,
+    t ? standing(t, "home") : null,
+    chatBox("home", t?.id ?? null, t ? "Your message" : "Your message. It starts a new thread."));
+}
+
+/** A box that starts a thread, whatever was said last. `about`: the thread that it is about. */
+function newView(about) {
+  const of = about && ownDoc(about);
+  const where = about ? `new/${about}` : "home";
+  return [
+    h("p", null, h("a", { href: about ? threads.address(about) : "#" }, about ? "← The thread" : "← Everything")),
+    h("section", { class: "cards chat", "data-part": "chat" }, h("h2", { class: "title" }, "New chat"),
+      about ? h("p", null, "About ", threadLink(about, null, prose(of?.title ?? about)), ". The link goes with your message.") : null,
+      unsentView(),
+      chatBox(where, null, "Your message. It starts a new thread.", about ? `About: ${of?.title ?? about}, ${here()}${threads.address(about)}` : "")
+        ?? h("p", { class: "quiet" }, "This page cannot take a message: no sign-in is set up.")),
+  ];
+}
+
+/** The end of a thread: what its last message waits for, and the box, or why it has none. */
+function chatEnd(t) {
+  if (!chats.takes(t)) {
+    if (!signedIn() && !canSignIn()) return null;
+    return h("p", { "data-part": "box" }, t.day ? "This is a record of the terminal, and nobody reads a message in it. " : "Unit release asks this and reads the answer alone. ",
+      h("a", { href: `#new/${t.id}` }, "New chat about this"));
+  }
+  const who = chats.speaker(state.docs, t.seat);
+  return [standing(t, t.id), unsentView(t.id), chatBox(t.id, t.id, t.kind === "question" ? `Ask ${who} back, or add something` : `Write to ${who}`)];
+}
+
+/** The way from a search to the chat: a question is asked, and so is what was not found. */
+function askView(nothing) {
+  const { sought } = state;
+  if (!sought || !(nothing || chats.isQuestion(sought)) || (!signedIn() && !canSignIn())) return null;
+  return h("div", { class: "card ask", "data-part": "ask" }, h("p", null, h("b", null, "Ask the chat: "), sought),
+    signedIn() ? h("div", { class: "answer" }, h("button", { type: "button", "data-ask": "" }, "Ask"), " ", h("small", null, "It starts a new thread."))
+      : h("p", { class: "quiet" }, h("a", { href: "signin" }, "Sign in"), " to ask it."));
+}
+
+/** A box has its text as a property, which drawing compares only where the markup differs. */
+function syncBoxes() {
+  for (const box of document.querySelectorAll("[data-say]")) {
+    const { text } = chat.draft(box.dataset.say);
+    if (box.value !== text) box.value = text;
+  }
+}
+
+/** Send what is in the box of `button`, where the reader saw that it goes. */
+function put({ put: where, to, about = "" }) {
+  const box = document.getElementById(`say-${boxId(where)}`);
+  // What the reader sees is what goes.
+  if (box.value !== chat.draft(where).text) chat.change(where, { text: box.value });
+  if (!box.value.trim()) return box.focus();
+  chat.say(where, to || null, { about, from: location.hash });
+}
+
+/** A message of a thread whole. Its document can have shortened it, and says only that something is.
+ *  It is read anew then: what the page has read of the thread can have parts of the document in it. */
+async function wholeText(id, m) {
+  const doc = ownDoc(id);
+  if (!doc.cut) return m.body;
+  const read = m.id ? await ask(threads.place(id, m.id)) : null;
+  const whole = read?.messages?.find((x) => x.id === m.id)?.body;
+  if (whole === undefined) throw new Error("Unit owner did not give it.");
+  return whole;
+}
+
+/** Have the last message of a thread in the box once more. */
+async function askAgain(where, id) {
+  const again = chats.waits(state.docs, ownDoc(id), now(), (m) => chat.asked(m, id), clock)?.again;
+  const user = signedIn()?.id;
+  if (!again || !user) return;
+  let whole;
+  try {
+    whole = await wholeText(id, again);
+  } catch (e) {
+    if (signedIn()?.id === user) chat.fail(where, `Your message cannot be read whole, so it is not in the box: ${e.message}`);
+    return;
+  }
+  // Meanwhile the page can be another user's.
+  if (signedIn()?.id !== user) return;
+  chat.fail(where, "");
+  const { text } = chat.draft(where);
+  if (!text.includes(whole)) chat.change(where, { text: [whole, text].filter(Boolean).join("\n\n") });
+  draw(true);
+  document.getElementById(`say-${boxId(where)}`)?.focus();
+}
+
+/** Ask what was searched for. The button goes with the tap, so a second one finds none. */
+function askSought() {
+  const text = state.sought;
+  state.sought = "";
+  chat.say("home", null, { text, from: location.hash });
+}
+
 // ---- The threads ----------------------------------------------------------------------
 
 /** Ask unit owner, through the console: the result, or an Error with the reason. */
@@ -876,6 +1160,7 @@ function search(wanted) {
 
 /** Take what is in the box: a time in it becomes a filter, and the rest stays as words. */
 function submit() {
+  state.sought = state.box.trim();
   const { words, from, to } = threads.parse(state.box, now());
   state.box = words;
   // It can be the text that the page was drawn with, and then drawing does not change it.
@@ -968,8 +1253,11 @@ function threadsView() {
   const other = shown && shown !== wanted;
   const asked = shown ? threads.says(shown, now(), clock) : "";
   return [
-    h("h2", null, "Threads ", h("small", null, "every question and conversation, the newest first")),
+    h("h2", null, "Threads ", h("small", null, "every question and conversation, the newest first"), " ", signedIn() ? h("small", null, h("a", { href: "#new" }, "New chat")) : null),
     searchBox(),
+    askView(shown && !busy && !why && !days.length),
+    unsentView(),
+    chat.refused("home") ? h("p", { class: "failed", role: "alert", "data-part": "refused" }, "▲ ", chat.refused("home"), " ", h("a", { href: "#new" }, "Your text is kept")) : null,
     why ? h("p", { class: "failed", role: "alert", "data-part": "why" }, "▲ ", why, other ? " This is still the list of the search before. " : " ", h("button", { type: "button", "data-again": "" }, "Try again")) : null,
     h("p", { class: "quiet busy", role: "status", "data-part": "busy" }, busy ? "Searching…" : ""),
     shown && !busy && !why && isOld(held) ? h("p", { "data-part": "new" }, h("button", { type: "button", "data-again": "" }, "Something has changed since. Show it")) : null,
@@ -986,7 +1274,7 @@ function opened(id, goal) {
   if (state.thread?.id !== id || state.thread.goal !== goal) state.thread = { id, goal, read: null, busy: null, why: null, begun: false };
   const t = state.thread;
   if (drawn !== location.hash) {
-    state.aim = goal;
+    [state.aim, state.next] = [goal ?? state.next, null];
     // Opened again, what could not be read is asked for again.
     if (t.why && !t.read) Object.assign(t, { begun: false, why: null });
   }
@@ -1047,12 +1335,17 @@ function noMessage(t, doc) {
 
 const VIA = { page: "on this page", slack: "in Slack", terminal: "in the terminal" };
 
+// It holds no list under the pointer (smooth.js): what is said next comes below it.
 const messageView = (m, goal) =>
   h("li", { class: [m.sender === "owner" && "you", goal && m.id === goal && "goal"].filter(Boolean).join(" ") || null, "data-row": m.id ?? `${m.at} ${m.sender}` },
-    h("small", null, [m.sender === "owner" ? "You" : m.sender, m.model, VIA[m.via], clock(m.at)].filter(Boolean).join(", ")),
-    rich(m.body),
+    h("small", { "data-free": "" }, [chats.speaker(state.docs, m.sender), m.model, VIA[m.via], clock(m.at)].filter(Boolean).join(", ")),
+    m.unknown ? h("p", null, badge("", "I don't know")) : m.asks_back ? h("p", null, badge("", "Asks you back")) : null,
+    rich(m.body, linked),
     m.left_out ? h("small", null, "Pasted text was left out here.") : null,
-    m.links?.length ? h("small", null, "From: ", m.links.map((x, i) => [i ? ", " : "", a(threads.record(x.to, state.status), x.text || x.to)])) : null);
+    m.links?.length ? h("small", null, "From: ", m.links.map((x, i) => [i ? ", " : "", recordLink(x.to, x.text || x.to)])) : null);
+
+/** A proposal's card between the messages. As a message it holds no list under the pointer. */
+const cardInThread = (p) => h("li", { class: "act", "data-row": p.row }, proposalCard(p, { "data-free": "" }));
 
 const further = (t, shown, way) => {
   if (!shown[way]) return null;
@@ -1065,6 +1358,7 @@ function threadView({ thread: id, message: goal }) {
   const { open, over } = model.questions(state.docs, state.status);
   const q = [...open, ...over].find((x) => x.id === id);
   const decisions = doc?.decisions ?? [];
+  const rows = threads.placed(shown, cards().all.filter((p) => p.thread === id));
   return [
     h("p", null, h("a", { href: "#threads" }, "← Threads")),
     q ? h("div", { class: "cards" }, questionCard(q, true)) : h("h2", { class: "title" }, doc ? prose(doc.title) : id, " ", h("small", null, doc ? about(doc) : "")),
@@ -1073,15 +1367,16 @@ function threadView({ thread: id, message: goal }) {
     h("section", { class: "cards", "data-part": "messages" }, h("h2", null, "Messages"),
       t.why ? h("p", { class: "failed", role: "alert", "data-part": "why" }, "▲ ", t.why, " ", t.failed ? h("button", { type: "button", "data-retry": "" }, "Try again") : null) : null,
       further(t, shown, "older"),
-      shown.messages.length ? h("ol", { class: "thread", id: "messages" }, shown.messages.map((m) => messageView(m, goal)))
+      rows.length ? h("ol", { class: "thread", id: "messages" }, rows.map((r) => (r.card ? cardInThread(r.card) : messageView(r.message, goal))))
         : h("p", { class: "empty card" }, noMessage(t, doc)),
-      further(t, shown, "newer")),
+      further(t, shown, "newer"),
+      doc ? chatEnd(doc) : null),
   ];
 }
 
 const VIEWS = {
   "#threads": threadsView,
-  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#ways": waysView,
+  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#ways": waysView, "#deputy": deputyView,
 };
 
 /** The view that the address names. */
@@ -1093,6 +1388,8 @@ function view(hash) {
   }
   const place = threads.addressed(hash);
   if (place) return threadView(place);
+  const fresh = /^#new(?:\/([qc]-[0-9a-f]{8}))?$/.exec(hash);
+  if (fresh) return newView(fresh[1] ?? null);
   return VIEWS[hash]?.() ?? tasksView();
 }
 
@@ -1141,7 +1438,7 @@ function draw(own = false, ms = glide()) {
   const warned = above.textContent === wrong.join("");
   const warn = () => { if (!warned) above.replaceChildren(...wrong.map((text) => h("p", null, text))); };
   const page = threads.addressed(location.hash) ? "#threads"
-    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#ways"].includes(location.hash) ? location.hash : "#";
+    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -1165,6 +1462,7 @@ function draw(own = false, ms = glide()) {
     if (focus !== document.activeElement && focus?.isConnected) focus.focus({ preventScroll: true });
     if (pointer) read(pointer);
   }
+  syncBoxes();
   aim();
   connection(wrong);
   document.dispatchEvent(new CustomEvent("drawn"));
@@ -1206,6 +1504,16 @@ document.addEventListener("input", (e) => {
     drafted(draft, { [field]: e.target.value });
     if (field === "choice") { tries.delete(draft); draw(true); }
   }
+  const { say, model: answers, keep } = e.target.dataset;
+  if (say) {
+    const was = chat.loose(say);
+    chat.change(say, { text: e.target.value });
+    if (chat.loose(say) !== was) draw(true);
+  }
+  if (answers || keep) {
+    chat.change(answers ?? keep, answers ? { model: e.target.value } : { keep: e.target.checked });
+    draw(true);
+  }
   if (e.target.id === "box") {
     state.box = e.target.value;
     // Emptied, as by the browser's own button for that.
@@ -1229,9 +1537,15 @@ document.addEventListener("click", (e) => {
   const button = e.target.closest?.("button");
   if (!button) return;
   const { around, line, drop, again, more, retry, read: way } = button.dataset;
+  const { put: where, resend, unsend, askAgain: into, of, ask: asks } = button.dataset;
+  if (where) put(button.dataset);
+  if (resend !== undefined) chat.run();
+  if (unsend) chat.unsend(unsend);
+  if (into) askAgain(into, of);
+  if (asks !== undefined) askSought();
   if (around) {
     // All that happened then, so no other filter stays.
-    [state.box, state.aim] = ["", line];
+    [state.box, state.sought, state.aim] = ["", "", line];
     document.getElementById("box").value = "";
     search({ ...threads.ALL, around });
   }
@@ -1252,6 +1566,12 @@ document.addEventListener("submit", (e) => {
   if (e.target.id !== "find") return;
   e.preventDefault();
   submit();
+});
+// A line break is a line break. With Ctrl or Cmd it sends.
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey) || !e.target.dataset?.say) return;
+  e.preventDefault();
+  document.querySelector(`[data-put="${CSS.escape(e.target.dataset.say)}"]`)?.click();
 });
 let scrolled = 0;
 document.addEventListener("scroll", () => {
@@ -1274,10 +1594,13 @@ function forget() {
 onSession(() => {
   const user = signedIn();
   if (user && mine.belongs(user.id)) forget();
+  if (user) chat.belongs(user.id);
   draw(true);
+  chat.run();
 });
 onSignOut(() => {
   mine.clear();
+  chat.clear();
   forget();
 });
 for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {

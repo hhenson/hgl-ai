@@ -1,11 +1,16 @@
 //! One turn, including the work left by an interrupted turn.
 use hgl_ai_kit::clock::{Clock, UtcClock, utc_stamp};
+use hgl_ai_kit::redact;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 mod ask;
+mod bare;
+mod base;
 mod child;
 mod close;
+mod deputy;
+mod distil;
 mod endpoint;
 mod escalate;
 mod git;
@@ -16,6 +21,8 @@ mod issue;
 mod job;
 mod launch;
 mod limits;
+mod lines;
+mod links;
 mod merge_again;
 mod note_checks;
 mod note_send;
@@ -23,11 +30,11 @@ mod pin;
 mod prepared;
 mod prompt;
 mod record;
-mod redact;
 mod relay;
 mod replies;
 mod review;
 mod run_lock;
+mod said;
 #[cfg(test)]
 mod scripted;
 #[cfg(test)]
@@ -37,6 +44,7 @@ mod soft_limit;
 mod target;
 mod triage;
 mod turn;
+mod way;
 pub mod work;
 pub use git::Git;
 
@@ -276,7 +284,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         };
         if words == ["roles", "turn"] || words == ["turn"] {
             let request = ctx.request.as_ref().context("missing request")?;
-            // A closing note never reaches a model's turn.
+            // A worker's closing note never reaches a model's turn.
             let closing = close::is_closing(request)
                 .then(|| close::Closing::parse(request))
                 .transpose()?;
@@ -312,7 +320,13 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
                 });
                 return Ok(hgl_ai_kit::command::Done::new(result, ""));
             }
-            let j = j.expect("a task turn");
+            let j = j.expect("a model's turn");
+            // Without a number the bridge asks for no `prepared`. It still serves the run.
+            let bridge = if j.has_lines() || j.deputy() {
+                prepared::Bridge::new(&env).ok()
+            } else {
+                bridge
+            };
             let result = rt.block_on(async {
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
                 let turn = turn::turn(&env, &j, out, rx, bridge);

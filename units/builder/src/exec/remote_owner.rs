@@ -228,6 +228,20 @@ const POSIX_HIGHEST_FN: &str = r#"hgl_hi() {
 }
 "#;
 
+/// POSIX shell functions that take the names in a directory from `find`, as they are: `ls`
+/// may quote them. `hgl_list DIR TEST...` prints the path of each entry that passes, and
+/// succeeds only if it could read all of `DIR`. `hgl_absent DIR NAME` succeeds only if such
+/// a listing does not have `NAME`, which holds no pattern character.
+const POSIX_LIST_FNS: &str = r#"hgl_list() {
+  hgl_dir=$1
+  shift
+  find "$hgl_dir/." ! -name . -prune "$@" -print 2>/dev/null
+}
+hgl_absent() {
+  hgl_found=$(hgl_list "$1" -name "$2") && [ -z "$hgl_found" ]
+}
+"#;
+
 /// PowerShell function `Get-HglHighestOwner`: returns the highest canonical
 /// `<locks>.<generation>` regular file in `odir`, compared numerically without overflow,
 /// or `''` if absent or empty.
@@ -554,15 +568,23 @@ if [ -e \"$rec.cancel.part\" ]; then\n\
 fi\n\
 /bin/sh -c \"$1\"\n\
 rc=$?\n\
-\"$7\" {ARG} drain \"$$\" {grace_secs} >/dev/null 2>&1 || exit {UNPROVEN_EXIT}\n\
+\"$7\" {ARG} drain \"$$\" {grace_secs} \"$4\" >/dev/null 2>&1 || exit {UNPROVEN_EXIT}\n\
 rm -f \"$rec\"\n\
 exit $rc\n"
             );
+            // The limit is on the payload alone, so that a longer wrapper refuses no recipe
+            // that ran before. A POSIX system takes far more in one argument.
+            let payload = dialect.quote(payload);
+            if payload.len() > MAX_COMMAND {
+                return Err(format!(
+                    "the command is {} bytes for the remote shell; the limit is {MAX_COMMAND}",
+                    payload.len()
+                ));
+            }
             let cmdline = format!(
-                "{} {ARG} session {nonce} /bin/sh -c {} hgl {} {} {} {} {} {} {}",
+                "{} {ARG} session {nonce} /bin/sh -c {} hgl {payload} {} {} {} {} {} {}",
                 dialect.quote(helper),
                 dialect.quote(&inner),
-                dialect.quote(payload),
                 dialect.quote(work_dir),
                 dialect.quote(&own),
                 dialect.quote(nonce),
@@ -570,7 +592,10 @@ exit $rc\n"
                 dialect.quote(&roots_json),
                 dialect.quote(helper),
             );
-            posix_checked(cmdline)
+            Ok(RemoteCmd {
+                cmdline,
+                stdin: None,
+            })
         }
         Dialect::PowerShell => {
             let job_name = format!("{JOB_OBJECT_PREFIX}{nonce}");
@@ -646,6 +671,43 @@ exit $rc\n",
             ps_stdin_cmd(script)
         }
     }
+}
+
+/// Print the highest owner marker in `work_dir/owner`, or nothing without one. It needs no
+/// marker of its own.
+pub fn highest_owner(dialect: Dialect, work_dir: &str) -> Result<RemoteCmd, String> {
+    let odir = dialect.quote(&format!("{work_dir}/owner"));
+    match dialect {
+        Dialect::Posix => {
+            posix_checked(dialect.command(&format!("{POSIX_HIGHEST_FN}hgl_hi {odir}\n"))?)
+        }
+        Dialect::PowerShell => ps_stdin_cmd(format!(
+            "{PS_HIGHEST_FN}Write-Output (Get-HglHighestOwner {odir})\nexit 0\n"
+        )),
+    }
+}
+
+/// Print `gone HIGHEST` if the record of the POSIX command `nonce` of `owner` is proven not
+/// to be there, else `kept HIGHEST`. The marker is read first: a command that records after
+/// a higher one is there runs nothing. Only a whole listing without the name is proof: of
+/// the record's directory, or of one above it where that is gone too.
+pub(super) fn former_record(work_dir: &str, owner: OwnerMarker, nonce: &str) -> String {
+    let q = |s: &str| Dialect::Posix.quote(s);
+    format!(
+        "{POSIX_HIGHEST_FN}\
+{POSIX_LIST_FNS}\
+work={work}\n\
+own={own}\n\
+hi=$(hgl_hi \"$work/owner\")\n\
+if hgl_absent \"$work/records/$own\" {nonce}.json ||\n\
+  hgl_absent \"$work/records\" \"$own\" || hgl_absent \"$work\" records; then\n\
+  echo \"gone $hi\"\n\
+else\n\
+  echo \"kept $hi\"\n\
+fi\n",
+        work = q(work_dir),
+        own = q(&owner.file_name()),
+    )
 }
 
 /// Guard a control or cleanup script with the highest-owner check: exits [`FENCED_EXIT`]
@@ -872,7 +934,9 @@ exit 0",
     guarded_script(Dialect::PowerShell, work_dir, owner, &body)
 }
 
-/// Guarded listing of all `<marker>/<file>` entries under `work_dir/records/`.
+/// Guarded listing of all `<marker>/<file>` entries under `work_dir/records/`. On POSIX it
+/// fails if it could not read all of them. An entry that goes meanwhile can fail a listing,
+/// so each has a second try. [`whole_listing`] reads the answer.
 pub fn list_records(
     dialect: Dialect,
     work_dir: &str,
@@ -881,23 +945,34 @@ pub fn list_records(
     let rdir = format!("{work_dir}/records");
     let body = match dialect {
         Dialect::Posix => format!(
-            "rdir={rdir_q}\n\
-if [ ! -d \"$rdir\" ]; then exit 0; fi\n\
-for d in \"$rdir\"/*; do\n\
-  [ -d \"$d\" ] && [ ! -L \"$d\" ] || continue\n\
+            "{POSIX_LIST_FNS}\
+rdir={rdir_q}\n\
+hgl_dirs() {{ hgl_list \"$rdir\" -type d ! -name '.*'; }}\n\
+hgl_files() {{ hgl_list \"$rdir/$m\" -type f ! -name '.*'; }}\n\
+hgl_unread() {{ echo \"cannot read $1\" >&2; exit 1; }}\n\
+IFS='\n'\n\
+set -f\n\
+dirs=$(hgl_dirs) || dirs=$(hgl_dirs) || {{\n\
+  hgl_absent {work_q} records && echo {LISTED} && exit 0\n\
+  hgl_unread \"$rdir\"\n\
+}}\n\
+for d in $dirs; do\n\
   m=${{d##*/}}\n\
+  files=$(hgl_files) || files=$(hgl_files) || {{\n\
+    hgl_absent \"$rdir\" \"$m\" && continue\n\
+    hgl_unread \"$rdir/$m\"\n\
+  }}\n\
   printf 'DIR %s\\n' \"$m\"\n\
-  for f in \"$d\"/*; do\n\
-    [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue\n\
-    printf 'FILE %s %s\\n' \"$m\" \"${{f##*/}}\"\n\
-  done\n\
+  for f in $files; do printf 'FILE %s %s\\n' \"$m\" \"${{f##*/}}\"; done\n\
 done\n\
+echo {LISTED}\n\
 exit 0",
+            work_q = dialect.quote(work_dir),
             rdir_q = dialect.quote(&rdir),
         ),
         Dialect::PowerShell => format!(
             "$rdir = {rdir_q}\n\
-if (!(Test-Path -LiteralPath $rdir -PathType Container)) {{ exit 0 }}\n\
+if (!(Test-Path -LiteralPath $rdir -PathType Container)) {{ Write-Output '{LISTED}'; exit 0 }}\n\
 foreach ($d in @(Get-ChildItem -LiteralPath $rdir -Directory -Force -ErrorAction SilentlyContinue)) {{\n\
   if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ continue }}\n\
   Write-Output ('DIR ' + $d.Name)\n\
@@ -906,11 +981,25 @@ foreach ($d in @(Get-ChildItem -LiteralPath $rdir -Directory -Force -ErrorAction
     Write-Output ('FILE ' + $d.Name + ' ' + $f.Name)\n\
   }}\n\
 }}\n\
+Write-Output '{LISTED}'\n\
 exit 0",
             rdir_q = dialect.quote(&rdir),
         ),
     };
     guarded_script(dialect, work_dir, owner, &body)
+}
+
+/// The last line of a listing.
+const LISTED: &str = "END";
+
+/// The lines of an answer to [`list_records`], if all of it came: a command can succeed and
+/// its output still be cut off on the way.
+pub fn whole_listing(stdout: &str) -> Result<std::str::Lines<'_>, String> {
+    let entries = stdout.trim_end().strip_suffix(LISTED);
+    match entries.filter(|entries| entries.is_empty() || entries.ends_with('\n')) {
+        Some(entries) => Ok(entries.lines()),
+        None => Err("the answer is not complete".into()),
+    }
 }
 
 /// Guarded read of a single record file (bounded to 64 KiB).
@@ -1088,6 +1177,34 @@ mod tests {
             "order: token -> record -> check -> payload -> drain -> remove"
         );
         assert!(cmd.cmdline.ends_with(&format!(" '{HELPER}'")));
+    }
+
+    /// hgl-ai#3209: neither the wrapper nor a long path takes room from the payload.
+    #[test]
+    fn a_posix_payload_has_the_whole_limit() {
+        let own = OwnerMarker {
+            locks: u128::MAX,
+            generation: u64::MAX,
+        };
+        let work = format!("/{}", "w".repeat(1000));
+        let command = |payload: &str| {
+            recorded_command(
+                Dialect::Posix,
+                &work,
+                own,
+                Some(HELPER),
+                NONCE,
+                "step",
+                std::slice::from_ref(&work),
+                payload,
+                GRACE_SECS,
+            )
+        };
+        // Two quotes around it.
+        let most = "x".repeat(MAX_COMMAND - 2);
+        assert!(command(&most).unwrap().cmdline.contains(&most));
+        let why = command(&format!("{most}x")).unwrap_err();
+        assert!(why.contains("the limit is 8000"), "{why}");
     }
 
     /// hgl-ai#1445: no POSIX command needs Perl or Python on the remote, and none is
@@ -1306,6 +1423,24 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_that_was_cut_off_is_not_an_empty_one() {
+        let lines = |s| whole_listing(s).map(|lines| lines.collect::<Vec<_>>());
+        assert!(lines("END\n").unwrap().is_empty());
+        assert_eq!(
+            lines("DIR 1.1\r\nFILE 1.1 a.json\r\nEND\r\n").unwrap(),
+            ["DIR 1.1", "FILE 1.1 a.json"]
+        );
+        for cut in [
+            "",
+            "DIR 1.1\n",
+            "DIR 1.1\nFILE 1.1 a.json\n",
+            "FILE 1.1 END\n",
+        ] {
+            assert!(lines(cut).is_err(), "{cut:?}");
+        }
+    }
+
+    #[test]
     fn every_helper_command_fits_max_command_for_both_dialects() {
         let own = OwnerMarker {
             locks: 1796652487123456789,
@@ -1329,6 +1464,7 @@ mod tests {
                 .unwrap(),
                 guarded_script(d, work, own, "exit 0").unwrap(),
                 guarded_kill_own_record(d, work, own, Some(HELPER), NONCE, GRACE_SECS).unwrap(),
+                highest_owner(d, work).unwrap(),
                 list_records(d, work, own).unwrap(),
                 read_record_file(
                     d,

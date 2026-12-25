@@ -1,6 +1,6 @@
 //! The page and its data, over plain HTTP on loopback. A TLS proxy gives it to the private
 //! network, as it does v2's console. No route here writes: those that do are in `answer`,
-//! `tap` and `ways`, and those of the sign-in are in `signin`. That in `find` asks unit owner
+//! `chat`, `tap` and `ways`, and those of the sign-in are in `signin`. That in `find` asks unit owner
 //! and changes nothing.
 
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
@@ -14,14 +14,13 @@ use axum::{
     routing::{get, post},
 };
 use futures::Stream;
-use hgl_ai_kit::{Hub, HubError};
+use hgl_ai_kit::{Hub, HubError, redact::single_line};
 use serde_json::json;
 
 use crate::{
-    answer,
+    answer, chat,
     feed::{self, Feed},
     find,
-    redact::single_line,
     settings::Live,
     signin::{self, Auth},
     tap,
@@ -147,6 +146,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/app.css", file(css, include_str!("../web/app.css")))
         .route("/app.js", file(js, include_str!("../web/app.js")))
         .route("/model.js", file(js, include_str!("../web/model.js")))
+        .route("/chat.js", file(js, include_str!("../web/chat.js")))
         .route("/find.js", file(js, include_str!("../web/find.js")))
         .route("/drafts.js", file(js, include_str!("../web/drafts.js")))
         .route("/smooth.js", file(js, include_str!("../web/smooth.js")))
@@ -154,6 +154,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/live", get(live))
         .route("/api/timeline/{key}", get(timeline))
         .route("/api/find", post(find::find))
+        .route("/api/chat", post(chat::say))
         .route("/api/threads/{id}/answer", post(answer::answer))
         .route("/api/ways", get(ways::past))
         .route("/api/ways/{id}", post(ways::change))

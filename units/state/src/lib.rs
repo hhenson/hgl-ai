@@ -172,6 +172,7 @@ impl<'a> Event<'a> {
                     self.field("task"),
                     self.field("notify_parts"),
                     self.field("seat"),
+                    self.field("parts"),
                     self.field("worker"),
                     self.field("reviewer"),
                     &self.field("binding")["worker"],
@@ -350,6 +351,15 @@ fn valid_tree(host: &str, tree: &Value) -> bool {
 }
 fn valid_turn(b: &Value) -> bool {
     let notes = rows(&b["notes"]);
+    // The contract's reader check of `idle`. The schema does not make it.
+    if b.get("idle").is_some()
+        && !(b["phase"] == "ended"
+            && b["outcome"] == "clean"
+            && b["seat"]["kind"] == "worker"
+            && !notes.is_empty())
+    {
+        return false;
+    }
     // A probe has no note or trigger and emits only its end.
     if notes.is_empty() {
         if b["phase"] == "started" {
@@ -1218,10 +1228,12 @@ async fn replay(
                 provisional = provisional.or(Some(msg.place.seq));
             }
         }
-        // Older indexes could admit conflicting targets or helper asks.
-        // Apply the live checks before discovery and the requester fold.
+        // Older indexes could admit conflicting targets, helper asks or an
+        // `idle` that its turn cannot state. Apply the live checks before
+        // discovery and the requester fold.
         if *applied
             && (pipeline::is_result(&msg.env.kind)
+                || (msg.env.kind == "evt.bridge.turn" && msg.body.get("idle").is_some())
                 || matches!(msg.env.kind.as_str(), "evt.roles.asked" | "evt.roles.done"))
         {
             let event = Event::new(msg, at.clone());

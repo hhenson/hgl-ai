@@ -410,6 +410,7 @@ mod gone;
 mod hosts;
 #[cfg(test)]
 mod hosts_tests;
+mod in_force;
 mod line;
 mod nightly;
 mod progress;
@@ -418,6 +419,7 @@ mod publish;
 mod recovery_tests;
 mod replaced;
 mod request;
+pub(crate) mod resources;
 mod standby;
 
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
@@ -534,7 +536,7 @@ impl KeyLocks {
 
 #[derive(Clone)]
 pub struct Worker {
-    lane: Arc<Lane>,
+    pub(crate) lane: Arc<Lane>,
     active: Active,
     slots: Arc<tokio::sync::Semaphore>,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
@@ -553,6 +555,8 @@ pub struct Worker {
     stop: tokio::sync::watch::Sender<bool>,
     // Set by a stop: no run begins, and those that have begun go on.
     quiet: tokio::sync::watch::Sender<bool>,
+    // Follows the step figures of the rules document.
+    figures: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     // Only the worker's startup connection may outlive a delivery. The kit
     // fences the hub passed to an unskip handler as soon as it returns.
     serving: Arc<Mutex<Option<Bus>>>,
@@ -594,6 +598,7 @@ impl Worker {
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
             binding_retries: Default::default(),
+            figures: Default::default(),
             serving: Default::default(),
             stop: tokio::sync::watch::channel(false).0,
             quiet: tokio::sync::watch::channel(false).0,
@@ -613,6 +618,11 @@ impl Worker {
             "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
             survey.kept.join(" ")
         );
+        // This tester has the root alone and no run has begun, so a lock file that nobody
+        // holds is what a stop left, also of a run whose directory is gone.
+        if let Err(e) = self.lane.live.others() {
+            tracing::warn!(%e, "could not remove the lock files of ended runs");
+        }
         let rows = records(h.as_ref()).await?;
         for r in &rows {
             let Ok(id) = field(r, "id") else { continue };
@@ -775,6 +785,10 @@ impl Worker {
             }
         }
         self.drained().await;
+        // To the end of the last run, whose steps may wait for a figure.
+        if let Some(following) = self.figures.lock().unwrap().take() {
+            following.abort();
+        }
         if self.takeover.try_lock().is_err() {
             tracing::info!("the exit waits for the cap of a former tester to end");
             drop(self.takeover.lock().await);
@@ -793,16 +807,15 @@ impl Worker {
     }
     /// An error and its first cause for this host's log.
     fn logged(&self, e: &anyhow::Error) -> (String, String) {
-        let cfg = &self.lane.cfg;
-        let known = [(cfg.root.as_path(), "[root]")];
+        let roots = self.lane.roots();
+        let known: Vec<_> = roots.into_iter().map(|root| (root, "[root]")).collect();
         let line = |e: &(dyn std::error::Error + 'static)| {
             crate::redact::local(&crate::recipe::logged(e), &known, HUB_MESSAGE)
         };
         (line(e.as_ref()), line(e.root_cause()))
     }
     fn shared(&self, text: &str, max: usize) -> String {
-        let cfg = &self.lane.cfg;
-        crate::redact::shared(text, &[&cfg.root], max)
+        crate::redact::shared(text, &self.lane.roots(), max)
     }
     fn check_submission(r: &Value) -> Result<&str> {
         let id = field(r, "id")?;
@@ -937,8 +950,9 @@ impl Worker {
                 && self.lane.here.runs(&b),
             "different build"
         );
+        lane::check_version(r, &b)?;
         crate::asker::check_build(r, &b)?;
-        ensure!(b["replaced"].is_null(), "build replaced");
+        self.lane.in_force(h, &b).await?;
         Ok(b)
     }
     /// `begun` is set before the record says that the run runs.
@@ -958,6 +972,7 @@ impl Worker {
         // Here, so that it does not wait, and again after each wait.
         replaced::check(h.as_ref(), r, &b).await?;
         // Before admission, so that no reused verdict answers for a bad plan.
+        plan::same_plan(r, &b)?;
         plan::check_plan(r, &b)?;
         // `full` is from the event, and the steps that run are from the record.
         ensure!(
@@ -1005,15 +1020,9 @@ impl Worker {
         let r = &d.value;
         let lane = self.lane.clone();
         let record = r.clone();
-        // Persist ownership before any filesystem work. A missing index
-        // after a crash cannot tell us whether an old worker took a tree.
-        advance(h.as_ref(), id, |r| {
-            r["taking"] = true.into();
-            if lock.is_some() {
-                r["tester_owned"] = true.into();
-            }
-        })
-        .await?;
+        // Before any filesystem work: after a crash the record alone tells
+        // that this run can have output.
+        advance(h.as_ref(), id, |r| r["taking"] = true.into()).await?;
         self.check_open(h.as_ref(), r, cancel).await?;
         let guard = cancel.clone();
         let dir = tokio::task::spawn_blocking(move || {
@@ -1093,6 +1102,15 @@ impl Worker {
         if !pending(&r) || !self.owns(&r) {
             return Ok(true);
         }
+        // What it tested can be replaced since it was read, also while the tester was down.
+        let replaced = match result {
+            Ok(s) if matches!(s.status, BuildStatus::Pass | BuildStatus::Fail) => {
+                let from = json!(s.reused.as_ref().map(|reused| &reused.from));
+                in_force::why(h, &r, &from).await?
+            }
+            _ => None,
+        };
+        let replaced = replaced.map(anyhow::Error::msg);
         // Order a pending outcome against the coordinator's tombstone.
         // A restarted or retrying run may no longer have a cancellation hook.
         let (_guard, was_closed) = if let Some(t) = task(&r) {
@@ -1111,21 +1129,25 @@ impl Worker {
         // What it waited for is no reason of its end.
         line::clear(&mut r);
         let ended = anyhow::anyhow!("ended");
-        let result = if cancelled {
+        let void = match cancelled {
+            true => Some(&ended),
+            false => replaced.as_ref(),
+        };
+        let result = if let Some(why) = void {
             if let Ok(summary) = result {
-                let bounded = crate::summary::bounded(summary);
+                let bounded = crate::summary::shared(summary, &self.lane.roots());
                 r["tests"] = json!(bounded.tests);
                 r["steps"] = json!(bounded.steps);
                 r["errors"] = json!(bounded.errors);
                 r["errors_total"] = json!(bounded.errors_total);
             }
-            Err(&ended)
+            Err(why)
         } else {
             result.as_ref()
         };
         match result {
             Ok(s) => {
-                let bounded = crate::summary::bounded(s);
+                let bounded = crate::summary::shared(s, &self.lane.roots());
                 let mut summary = serde_json::to_value(&bounded)?;
                 summary["tests"] = json!(bounded.tests);
                 for k in [
@@ -1192,14 +1214,7 @@ impl Worker {
         }
         if r["taking"] == true {
             ensure!(!self.lane.launcher.fenced(), "retaining claim, {RECOVERY}");
-            if r["freed"] != true
-                && let Some(t) = task(&r)
-            {
-                if r["tester_owned"] != true {
-                    let lane = self.lane.clone();
-                    let run = id.to_owned();
-                    tokio::task::spawn_blocking(move || lane.free_legacy(&t, &run)).await??;
-                }
+            if r["freed"] != true && task(&r).is_some() {
                 publish::mark(h, id, "freed").await?;
             }
         }
@@ -1448,12 +1463,8 @@ impl Worker {
                     hook();
                 }
                 tombstone?;
-                let mut legacy = Vec::new();
                 for id in &ids {
                     let d = self.end(h, id).await?;
-                    if d.value["taking"] == true && d.value["tester_owned"] != true {
-                        legacy.push(id.clone());
-                    }
                     if d.value["taking"] == true
                         && d.value["freed"] != true
                         && d.value["published"] != true
@@ -1470,7 +1481,7 @@ impl Worker {
                     ensure!(!self.lane.launcher.fenced(), RECOVERY);
                     let lane = self.lane.clone();
                     let ids = tokio::task::spawn_blocking(move || {
-                        lane.remove(&t, &ids, &legacy)?;
+                        lane.remove(&t, &ids)?;
                         Ok::<_, anyhow::Error>(ids)
                     })
                     .await??;
@@ -1502,9 +1513,7 @@ mod tests {
         let p = Player::new(&examples.roots()).unwrap();
         let hub = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
-        let cfg =
-            serde_json::from_value(json!({"host":"test-a","root":root.path(),"tree":"unused"}))
-                .unwrap();
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":root.path()})).unwrap();
         let w = Worker::new(Lane::new(cfg).unwrap());
         let request = p
             .contracts
@@ -1579,10 +1588,8 @@ mod tests {
             run["taking"] = true.into();
             let dir = tempfile::tempdir().unwrap();
             let worker = || {
-                let cfg = serde_json::from_value(
-                    json!({"host":"test-a","root":dir.path(),"tree":"unused"}),
-                )
-                .unwrap();
+                let cfg =
+                    serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
                 Worker::new(Lane::new(cfg).unwrap())
             };
             let w = worker();
@@ -1711,9 +1718,7 @@ mod tests {
         let p = Player::new(&examples.roots()).unwrap();
         let hub = p.connect("tester");
         let dir = tempfile::tempdir().unwrap();
-        let cfg =
-            serde_json::from_value(json!({"host":"test-a","root":dir.path(),"tree":"unused"}))
-                .unwrap();
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
         let lane = Lane::new(cfg).unwrap();
         let records = lane.launcher.records().unwrap().clone();
         use crate::exec::record::{Container, Record};
@@ -1854,9 +1859,7 @@ mod tests {
         h.doc_create(&key(id), interrupted).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         for _ in 0..2 {
-            let cfg =
-                serde_json::from_value(json!({"host":"test-a","root":dir.path(),"tree":"unused"}))
-                    .unwrap();
+            let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
             let worker = Worker::new(Lane::new(cfg).unwrap());
             worker.start(h.clone()).await.unwrap();
             worker.shutdown().await;

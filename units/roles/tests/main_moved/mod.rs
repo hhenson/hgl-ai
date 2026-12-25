@@ -143,8 +143,7 @@ fn a_send_back_and_a_failed_ready_build_take_main_and_no_other_turn_does() {
     let f = Fixture::new();
     f.shared(&[("theirs", "0\n")]);
     f.model("");
-    let mut back = assign();
-    back["notes"][0]["note"]["env"]["kind"] = json!("note.sendback");
+    let back = findings();
     let mut failed = f.ready_pass(
         &json!({"role":{"turn":LATER,"head":f.head()}}),
         &json!("20261219-100000-abc123"),
@@ -167,29 +166,340 @@ fn a_send_back_and_a_failed_ready_build_take_main_and_no_other_turn_does() {
     assert_eq!(f.merges(), 2);
 }
 
+/// Review findings: a send-back that names no conflict.
+pub fn findings() -> Value {
+    let mut j = assign();
+    j["notes"][0]["note"]["env"]["kind"] = json!("note.sendback");
+    j
+}
+
+/// hgl-ai#4921: the worker has no Git, so the marks are all that it sees of main's side.
 #[test]
-fn a_conflict_with_main_is_undone_and_its_files_are_named() {
+fn a_turn_that_takes_main_starts_with_the_conflict_and_settles_it() {
+    for req in [findings(), assign()] {
+        let f = Fixture::new();
+        let main = f.conflicting();
+        let before = f.head();
+        f.model(&format!(
+            "cp both ../../../seen; echo settled >both; rm gone; echo fix >own; {READY}"
+        ));
+        let r = f.turn(&req);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        assert_eq!(
+            (f.rev("HEAD^1"), f.rev("HEAD^2")),
+            (Some(before), Some(main.clone()))
+        );
+        assert_eq!(f.at(&["show", "HEAD:both"]), "settled\n");
+        assert_eq!(f.at(&["show", "HEAD:own"]), "fix\n");
+        assert!(f.rev("HEAD:gone").is_none());
+        let seen = fs::read_to_string(f.root.join("seen")).unwrap();
+        for part in [
+            "<<<<<<< ",
+            "\ntask\n||||||| ",
+            &format!("\nbase\n======= {main}\nmain\n>>>>>>> "),
+        ] {
+            assert!(seen.contains(part), "{part}: {seen}");
+        }
+        let told = f.told();
+        for part in [
+            &format!("merged main at {main}"),
+            "- both: both sides changed it\n",
+            "- gone: deleted or renamed on this branch, changed on main, no markers\n",
+        ] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
+        assert!(!told.contains("newest main"), "{told}");
+        let build = find(&r, "req.builder.run").unwrap();
+        assert_eq!(build["body"]["head"], json!(f.head()));
+    }
+}
+
+#[test]
+fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
+    // The `-diff` ones have no lines in a patch, and Git merges their text all the same. The
+    // last five are moved with their marks, four of them to a path with another marker size
+    // (hgl-ai#4997).
+    let hidden = Some("both -diff\nmoved -diff\n");
+    for (attributes, moves, marked) in [
+        (None, "", "both"),
+        (hidden, "", "both"),
+        (hidden, "mv both moved;", "moved"),
+        (
+            Some("both -diff conflict-marker-size=10\nmoved -diff\n"),
+            "mv both moved;",
+            "moved",
+        ),
+        (
+            Some("both -diff\nmoved -diff conflict-marker-size=10\n"),
+            "mv both moved;",
+            "moved",
+        ),
+        (
+            Some("both -diff conflict-marker-size=1\nmoved -diff\n"),
+            "mv both moved;",
+            "moved",
+        ),
+        (
+            Some("both conflict-marker-size=10\n"),
+            "mv both moved;",
+            "moved",
+        ),
+    ] {
+        let f = Fixture::new();
+        let main = if let Some(attributes) = attributes {
+            f.shared(&[(".gitattributes", attributes), ("both", "base\n")]);
+            f.commit_files(&[("both", "task\n")]);
+            f.at(&["push", "-q", "origin", "q12-fix"]);
+            f.land(&[("both", "main\n")])
+        } else {
+            f.conflicting()
+        };
+        let before = f.head();
+        f.model(&format!("echo fix >own; {moves} {READY}"));
+        let mut j = findings();
+        let r = f.turn(&j);
+        let refusal = r["round_end"]["refusal"].as_str().unwrap();
+        let why = format!("unresolved conflict: {marked}:");
+        assert!(refusal.contains(&why), "{refusal}");
+        assert_eq!(r["round_end"]["pushed"], false, "{r}");
+        assert!(find(&r, "req.builder.run").is_none(), "{r}");
+        assert_eq!((f.head(), f.merges()), (before.clone(), 0));
+
+        f.model(
+            "cat own >../../../kept; test ! -e moved || mv moved both; \
+             cp both ../../../seen; echo settled >both",
+        );
+        j["owed"] = json!({"turn":"evt-first","refusal":refusal});
+        j["turn_id"] = LATER.into();
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
+        assert_eq!(said("kept"), "fix\n");
+        assert!(said("seen").contains("\nmain\n>"));
+        assert!(f.told().contains("- both: both sides changed it"));
+        assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+        assert!(f.rev("HEAD^1:moved").is_none());
+        assert_eq!(f.at(&["show", "HEAD^1:both"]), "task\n");
+        assert_eq!(f.rev("HEAD^1^"), Some(before));
+        assert_eq!(f.at(&["show", "HEAD:both"]), "settled\n");
+        assert_eq!(f.at(&["show", "HEAD:own"]), "fix\n");
+    }
+}
+
+/// hgl-ai#5056: the role labels Git's separator, and not the heading in main's own text.
+#[test]
+fn a_conflict_settled_down_to_its_separator_is_refused_and_a_heading_is_not() {
+    let text = "task\nbase\nTitle\n=======\nmain\n";
+    for (attributes, name) in [
+        ("", "both"),
+        ("", "moved"),
+        ("both -diff\nmoved -diff\n", "both"),
+        ("both -diff\nmoved -diff\n", "moved"),
+        ("both conflict-marker-size=10\n", "moved"),
+    ] {
+        let f = Fixture::new();
+        f.shared(&[(".gitattributes", attributes), ("both", "base\n")]);
+        f.commit_files(&[("both", "task\n")]);
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        let main = f.land(&[("both", "Title\n=======\nmain\n")]);
+        let before = f.head();
+        f.model(&format!(
+            "sed '/^[<|>]/d' both >new; rm both; mv new {name}; {READY}"
+        ));
+        let mut j = findings();
+        let r = f.turn(&j);
+        let refusal = r["round_end"]["refusal"].as_str().unwrap();
+        let line = |n: u32| refusal.contains(&format!("{name}:{n}"));
+        assert!(refusal.contains("unresolved conflict: "), "{refusal}");
+        assert!(line(3) && !line(5), "{refusal}");
+        assert!(find(&r, "req.builder.run").is_none(), "{r}");
+        assert_eq!((f.head(), f.merges()), (before, 0));
+
+        f.model(&format!(
+            "sed '/^==* /d' {name} >new; mv new {name}; printf 'Heading\\n=======\\n' >notes"
+        ));
+        j["owed"] = json!({"turn":"evt-first","refusal":refusal});
+        j["turn_id"] = LATER.into();
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+        assert_eq!(f.at(&["show", &format!("HEAD:{name}")]), text);
+        assert_eq!(f.at(&["show", "HEAD:notes"]), "Heading\n=======\n");
+    }
+}
+
+/// hgl-ai#4997: a quote and a redirection are no markers of a size that the merge used.
+#[test]
+fn text_like_a_marker_goes_with_the_merge() {
+    // Git writes no marker in `whole`.
+    for settles in [
+        "echo settled >both",
+        "rm both",
+        "echo settled | tee whole >both",
+    ] {
+        let f = Fixture::new();
+        let files = |side| [("both", side), ("whole", side)];
+        f.shared(&[(".gitattributes", "whole -merge conflict-marker-size=1\n")]);
+        f.shared(&files("base\n"));
+        f.commit_files(&files("task\n"));
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        let main = f.land(&files("main\n"));
+        let notes = format!("> {main}\n< HEAD\nHeading\n=======\n");
+        f.model(&format!(
+            "printf '> {main}\\n< HEAD\\nHeading\\n=======\\n' >notes; {settles}"
+        ));
+        let r = f.turn(&findings());
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+        assert_eq!(f.at(&["show", "HEAD:notes"]), notes);
+    }
+}
+
+/// hgl-ai#4997: a quote of main's commit in the file does not stand for its markers.
+#[test]
+fn a_moved_conflict_with_long_markers_is_refused_beside_a_quote() {
+    let f = Fixture::new();
+    let attributes = "both -diff conflict-marker-size=4096\nmoved -diff\n";
+    let text = |quote: &str, side: &str| format!("{quote}\n1\n2\n3\n4\n5\n{side}\n");
+    f.shared(&[(".gitattributes", attributes), ("both", &text("", "base"))]);
+    let main = f.land(&[("both", &text("", "main"))]);
+    f.commit_files(&[("both", &text(&format!("> {main}"), "task"))]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    let before = f.head();
+    f.model(&format!("sed 1d both >moved; rm both; {READY}"));
+    let r = f.turn(&findings());
+    let refusal = r["round_end"]["refusal"].as_str().unwrap();
+    assert!(
+        refusal.contains("unresolved conflict: moved:6"),
+        "{refusal}"
+    );
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    assert_eq!((f.head(), f.merges()), (before, 0));
+}
+
+/// hgl-ai#4997: Git adds one to the size where both sides renamed the file, and here a filter
+/// hides the markers in the checkout.
+#[test]
+fn a_moved_conflict_of_a_file_that_both_sides_renamed_is_refused() {
+    let f = Fixture::new();
+    for (name, tr) in [("smudge", "tr '<>' '()'"), ("clean", "tr '()' '<>'")] {
+        f.at(&["config", &format!("filter.signs.{name}"), tr]);
+    }
+    let attributes = "*.txt filter=signs conflict-marker-size=8\n\
+        both.txt conflict-marker-size=7\nmoved.txt conflict-marker-size=7\n";
+    let text = |side: &str| format!("1\n2\n3\n4\n5\n{side}\n6\n7\n8\n9\n10\n");
+    f.shared(&[(".gitattributes", attributes), ("both.txt", &text("base"))]);
+    f.at(&["mv", "both.txt", "left.txt"]);
+    f.commit_files(&[("left.txt", &text("task"))]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    f.land(&[("more", "more\n")]);
+    let other = f.root.join("other");
+    f.git.run(&other, ["mv", "both.txt", "right.txt"]).unwrap();
+    f.land(&[("right.txt", &text("main"))]);
+    let before = f.head();
+    f.model(&format!(
+        "cp left.txt ../../../seen; mv left.txt moved.txt; rm right.txt; {READY}"
+    ));
+    let r = f.turn(&findings());
+    let seen = fs::read_to_string(f.root.join("seen")).unwrap();
+    assert!(seen.contains("\n(((((((( HEAD:left.txt\n"), "{seen}");
+    let refusal = r["round_end"]["refusal"].as_str().unwrap();
+    assert!(
+        refusal.contains("unresolved conflict: moved.txt:6"),
+        "{refusal}"
+    );
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    assert_eq!((f.head(), f.merges()), (before, 0));
+}
+
+/// hgl-ai#5056: each new path has one stage in the index, and the markers name the sides.
+#[test]
+fn a_heading_in_a_file_that_both_sides_renamed_gets_no_label() {
+    // Long enough that Git finds the renames.
+    let shared = |from: u32| -> String {
+        let lines = from..from + 20;
+        lines
+            .map(|n| format!("a line that both have, {n}\n"))
+            .collect()
+    };
+    // A quoted marker can name a path that Git refuses, or one that is not there.
+    for quote in [
+        "",
+        "|||||||| empty tree:../example\n|||||||| empty tree:b\n",
+    ] {
+        let f = Fixture::new();
+        let text = |side: &str| format!("{quote}{}{side}\n{}", shared(0), shared(20));
+        let heading = "Title\n========\nmain";
+        f.shared(&[("both.txt", &text("base"))]);
+        f.at(&["mv", "both.txt", "left.txt"]);
+        f.commit_files(&[("left.txt", &text("task"))]);
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        f.land(&[("more", "more\n")]);
+        let other = f.root.join("other");
+        f.git.run(&other, ["mv", "both.txt", "right.txt"]).unwrap();
+        let main = f.land(&[("right.txt", &text(heading))]);
+        f.model("cp left.txt right.txt ../../..; echo settled >left.txt; rm right.txt");
+        let r = f.turn(&findings());
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        for name in ["left.txt", "right.txt"] {
+            let seen = fs::read_to_string(f.root.join(name)).unwrap();
+            let part = format!("\nbase\n======== {main}\n{heading}\n>>>>>>>> {main}:right.txt\n");
+            assert!(seen.contains(&part), "{name}: {seen}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_run_leaves_no_half_merge() {
     let f = Fixture::new();
     let main = f.conflicting();
     let before = f.head();
-    f.model(&format!("cp both seen; {READY}"));
-    let r = f.turn(&assign());
+    f.model("cp both ../../../seen");
+    f.run.answer("cannot-start.json").unwrap();
+    let r = f.turn(&findings());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    let seen = fs::read_to_string(f.root.join("seen")).unwrap();
+    assert!(seen.contains("<<<<<<< "), "{seen}");
+    f.pushed(&r);
+    assert_eq!(f.head(), before);
+    assert!(f.rev("MERGE_HEAD").is_none());
+    assert_eq!(fs::read_to_string(f.src.join("both")).unwrap(), "task\n");
+    assert!(!f.src.join("gone").exists() && !f.src.join("other").exists());
+
+    // The next turn has the merge again.
+    f.model("echo settled >both");
+    f.run.answer("codex-ok.json").unwrap();
+    let mut again = findings();
+    again["turn_id"] = LATER.into();
+    f.pushed(&f.turn(&again));
+    assert_eq!(f.rev("HEAD^2"), Some(main));
+}
+
+#[test]
+fn a_conflict_before_the_ready_build_is_undone_and_the_send_back_has_it() {
+    let f = Fixture::new();
+    let main = f.conflicting();
+    let before = f.head();
+    f.model(&format!("echo work >own; {READY}"));
+    // This note does not take main at the start.
+    let r = f.turn(&said());
     assert_eq!(r["outcome"], "clean", "{r}");
     f.pushed(&r);
     assert_eq!((f.rev("HEAD^1"), f.merges()), (Some(before), 0));
-    assert_eq!(fs::read_to_string(f.src.join("seen")).unwrap(), "task\n");
-    assert!(!f.src.join("other").exists());
-    let told = f.told();
-    for part in [
-        &format!("goes on without the newest main: {main} conflicts with it"),
-        "- both: both sides changed it\n",
-        "- gone: deleted or renamed on this branch, changed on main\n",
-    ] {
-        assert!(told.contains(part), "{part}: {told}");
-    }
-    // The same conflict at the round end costs the Ready build nothing.
+    assert!(f.rev("MERGE_HEAD").is_none() && !f.src.join("other").exists());
     let build = find(&r, "req.builder.run").unwrap();
     assert_eq!(build["body"]["head"], json!(f.head()));
+
+    f.model("echo settled >both; rm gone");
+    let mut back = conflict::sent_back(&main);
+    back["turn_id"] = LATER.into();
+    f.pushed(&f.turn(&back));
+    assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
 }
 
 #[test]
@@ -357,20 +667,73 @@ fn a_merge_never_takes_an_ignored_local_file() {
 
 #[test]
 fn a_file_that_main_no_longer_ignores_is_not_committed() {
+    // With the second the merge conflicts too.
+    for theirs in ["0\n", "main\n"] {
+        let f = Fixture::new();
+        f.shared(&[(".gitignore", "/local\n"), ("theirs", "0\n")]);
+        f.commit_files(&[("theirs", "task\n")]);
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        fs::write(f.src.join("local"), "mine\n").unwrap();
+        f.land(&[(".gitignore", "/other\n"), ("theirs", theirs)]);
+        f.model("");
+        let before = f.head();
+        f.pushed(&f.turn(&assign()));
+        assert_eq!(f.head(), before);
+        assert_eq!(fs::read_to_string(f.src.join("local")).unwrap(), "mine\n");
+        let told = f.told();
+        assert!(
+            told.contains("no longer ignores local files: local"),
+            "{told}"
+        );
+    }
+}
+
+/// The conflicted `.gitignore` still ignores the file. The settled one does not.
+#[test]
+fn a_file_that_the_settled_conflict_no_longer_ignores_is_not_committed() {
     let f = Fixture::new();
-    f.shared(&[(".gitignore", "/local\n"), ("theirs", "0\n")]);
+    f.shared(&[(".gitignore", "/local\n/dir/\n")]);
+    f.commit_files(&[(".gitignore", "/local\n/dir/\n/task\n")]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
     fs::write(f.src.join("local"), "mine\n").unwrap();
-    f.land(&[(".gitignore", "/other\n")]);
-    f.model("");
+    fs::create_dir(f.src.join("dir")).unwrap();
+    fs::write(f.src.join("dir/file"), "mine\n").unwrap();
+    let main = f.land(&[(".gitignore", "/other\n")]);
     let before = f.head();
-    f.pushed(&f.turn(&assign()));
-    assert_eq!(f.head(), before);
-    assert_eq!(fs::read_to_string(f.src.join("local")).unwrap(), "mine\n");
-    let told = f.told();
+    f.model("echo /other >.gitignore; echo fix >own");
+    let mut j = findings();
+    let r = f.turn(&j);
+    let refusal = r["round_end"]["refusal"].as_str().unwrap();
     assert!(
-        told.contains("no longer ignores local files: local"),
-        "{told}"
+        refusal.contains("no longer ignores local files: dir/file, local."),
+        "{refusal}"
     );
+    assert_eq!(r["round_end"]["pushed"], false, "{r}");
+    assert_eq!(f.head(), before);
+
+    // The checkpoint of that turn has its own file alone.
+    f.model("printf '/local\\n/dir/\\n/other\\n/task\\n' >.gitignore");
+    j["owed"] = json!({"turn":"evt-first","refusal":refusal});
+    j["turn_id"] = LATER.into();
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert!(f.told().contains("no longer ignores local files"));
+    assert_eq!(
+        (f.rev("HEAD^2"), f.rev("HEAD^1^")),
+        (Some(main), Some(before))
+    );
+    assert_eq!(f.at(&["show", "HEAD^1:own"]), "fix\n");
+    for commit in ["HEAD^1", "HEAD"] {
+        let files = f.at(&["ls-tree", "-r", "--name-only", commit]);
+        assert!(
+            !files.lines().any(|p| p == "local" || p == "dir/file"),
+            "{commit}: {files}"
+        );
+    }
+    for file in ["local", "dir/file"] {
+        assert_eq!(fs::read_to_string(f.src.join(file)).unwrap(), "mine\n");
+    }
 }
 
 /// The clone's own main is older than what the role merged.

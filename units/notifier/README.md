@@ -9,7 +9,8 @@ report and stalls follow ("Left", below).
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
-  `evt.release.published.v1`, every `evt.<unit>.override` (`override-record.v1`) and `doc.rules.v2`.
+  `evt.release.published.v1`, `evt.release.stopped.v1`, every `evt.<unit>.override`
+  (`override-record.v1`) and `doc.rules.v2`.
 - Commands: `hgl-ai notifier serve`, `health`, `wakes`, `override skip|unskip MESSAGE --reason ...`.
 
 ## What is sent
@@ -26,6 +27,12 @@ these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 ```
 
 The row `{ "event": "evt.builder.fault" }` sends a fault that the builder finds in main.
+
+The row `{ "event": "evt.release.stopped" }` sends each stop of a release run or of a sync with
+GitHub that a person has to end, once ([release](../release/README.md), "What the operator is
+told"). Its title names the repository, what stopped, the reason and the command that goes on. A
+long reason is cut and the command stays whole. A command that does not fit in `title_chars` even
+without the reason is left out: `hgl-ai release status` shows it.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
 --reason TEXT` replaces the whole list, so send every row.
@@ -209,7 +216,7 @@ Copied at `fae84b3177ab514c1e0b390b6f6fa8a98cfec344`.
 | `Notify`, `SmtpTls` and the channel checks of `crates/config/src/console.rs` | `src/channel.rs` | `to` is required: there are no console users here |
 | `on_new_question`, `on_status_from`, `tell_status`, `send_disk`, `p1_retry`, `disk_retry`, `p1_backoff`, `p1_loop`, `restore`, `restore_disk`, `undelivered` of `crates/console/src/service.rs` | `src/item.rs`, `src/sender.rs`, `src/service.rs` | The lists under `P1_KEY` and `DISK_KEY` are one document for each item, each with its own wait. The rules' rows replace the alert markers |
 
-From units: `redact.rs` with its cases and the shape of `settings.rs` from the coordinator,
+From units: the line layout of `redact.rs` and the shape of `settings.rs` from the coordinator,
 `schema.rs`, `build.rs` and `way.rs` from usage.
 
 ## Left of hgl-ai#2400

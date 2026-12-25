@@ -99,6 +99,70 @@ async fn a_reviewers_crash_repeats_its_request_until_the_last_try() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+const REFUSED: &str = "This content was flagged for possible risk.";
+
+/// The provider refused the turn, which only v3 can say.
+fn refused(m: &mut Message) {
+    m.env.v = 3;
+    m.body["ending"] = json!({"kind":"refused","why":REFUSED});
+}
+
+#[tokio::test]
+async fn a_refused_turn_is_run_again_and_told_as_a_crashed_one_is() {
+    let (mut p, unit, ctx) = coding().await;
+    for n in 1..=4 {
+        let last = notes(&p).pop();
+        let end = failed(&p, &format!("refused-{n}"), |m| {
+            if let Some(note) = last {
+                m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+            }
+            refused(m);
+        });
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            let out = (notes(&p).len(), told(&p).len());
+            assert_eq!(out, (n.min(3), n / 4));
+        }
+    }
+    let said = told(&p).remove(0);
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    let why = reason(&said);
+    assert!(why.contains("ending refused"), "{why}");
+    assert!(why.contains(REFUSED), "{why}");
+    // No account is held back for it.
+    assert_eq!(quota::waiting(&ctx).await, 0);
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_reviewers_refused_turn_repeats_its_request_on_the_same_binding() {
+    let (p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    let end = reviewer_turn(&p, "failed", "refused-1", &first, refused);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+    }
+    let next = asks(&p).pop().unwrap();
+    assert_eq!(next.env.recipient(), first.env.recipient());
+    assert_eq!(next.body["review"], first.body["review"]);
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_idle_end_is_told_from_v3_as_from_v2() {
+    for v in [2, 3] {
+        let (p, _, ctx) = coding().await;
+        play(&ctx, &idle(&p, "idle-1", |m| m.env.v = v)).await;
+        let said = told(&p);
+        assert_eq!(said.len(), 1, "v{v}");
+        assert_eq!(said[0].body["rule"], "worker-stalled", "v{v}");
+    }
+}
+
 #[tokio::test]
 async fn the_number_of_tries_is_a_setting() {
     let file = HostFile::new("failed-turns");
@@ -381,4 +445,323 @@ async fn an_unprepared_turn_with_its_ready_in_hand_asks_for_no_assign() {
     assert!(reason(&said).contains("it is not run again"));
     assert!(!reason(&said).contains("waits for"), "{}", reason(&said));
     assert!(answering.findings().is_empty());
+}
+
+/// Another turn had the task's tree, so nothing of this one ran.
+fn in_use(m: &mut Message) {
+    not_prepared(m);
+    m.body["outcome"] = json!("busy");
+    m.body["error"] = json!("in-use");
+    m.body["can_write"] = json!(false);
+    m.body["family"] = Value::Null;
+    m.body.as_object_mut().unwrap().remove("model");
+}
+
+/// The implementor's turn on its newest note ended `busy`.
+fn busy(p: &Player, id: &str) -> Message {
+    let last = notes(p).pop();
+    turn(p, "ended", id, |m| {
+        if let Some(note) = last {
+            m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+        }
+        in_use(m);
+    })
+}
+
+/// What `why` shows of the last wait.
+fn waits(p: &Player) -> String {
+    let mut parks = decisions(p, "park");
+    parks.retain(|m| m.body["rule"] == "not-run");
+    reason(parks.last().unwrap()).to_owned()
+}
+
+/// #5040: nothing else runs it again or tells anyone.
+#[tokio::test]
+async fn a_busy_turn_is_tried_again_after_a_wait_and_the_last_one_is_told() {
+    let (mut p, unit, ctx) = coding().await;
+    for (n, wait) in [60, 120, 240].into_iter().enumerate() {
+        let end = busy(&p, &format!("busy-{n}"));
+        play(&ctx, &end).await;
+        p.clock.advance(chrono::Duration::seconds(wait - 1));
+        play(&ctx, &end).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (n, 0));
+        let why = waits(&p);
+        let of = format!("try {} of 3", n + 1);
+        for part in ["ended busy (in-use)", of.as_str()] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        rerun::after(&p, &ctx, 1, true).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (n + 1, 0));
+        let wake = decisions(&p, "again").pop().unwrap();
+        assert!(reason(&wake).contains("turn"), "{}", reason(&wake));
+        let step = decisions(&p, "assign").pop().unwrap();
+        assert_eq!(step.body["rule"], "failed-turn-again");
+        assert_eq!(step.body["trigger"], end.place.seq);
+        assert!(reason(&step).contains("ended busy"), "{}", reason(&step));
+    }
+    let last = busy(&p, "busy-last");
+    for _ in 0..2 {
+        play(&ctx, &last).await;
+        p.clock.advance(chrono::Duration::days(1));
+        assert_eq!((notes(&p).len(), told(&p).len()), (3, 1));
+    }
+    let said = told(&p).remove(0);
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    for part in [
+        "ended busy, 4 times",
+        "in-use",
+        "hgl-ai coordinator override step demo#12 assign --reason TEXT",
+    ] {
+        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+    }
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_reviewers_busy_turn_repeats_its_request_after_each_wait() {
+    let (mut p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut ask = first.clone();
+    for (n, wait) in [60, 120, 240].into_iter().enumerate() {
+        let end = reviewer_turn(&p, "ended", &format!("busy-{n}"), &ask, in_use);
+        play(&ctx, &end).await;
+        p.clock.advance(chrono::Duration::seconds(wait - 1));
+        play(&ctx, &end).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (n + 1, 0));
+        rerun::after(&p, &ctx, 1, true).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (n + 2, 0));
+        ask = asks(&p).pop().unwrap();
+        assert_eq!(ask.env.recipient(), first.env.recipient());
+    }
+    let last = reviewer_turn(&p, "ended", "busy-last", &ask, in_use);
+    for _ in 0..2 {
+        play(&ctx, &last).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (4, 1));
+    }
+    let step = format!("override step demo#12 review --pr 40 --head {HEAD}");
+    let said = told(&p).remove(0);
+    assert!(reason(&said).contains(&step), "{}", reason(&said));
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// It took in no note, so there is no request to repeat.
+#[tokio::test]
+async fn a_busy_round_end_alone_is_told_only_if_no_turn_is_to_come() {
+    for waiting in [true, false] {
+        let (p, _, ctx) = coding().await;
+        if waiting {
+            play(&ctx, &busy(&p, "busy-1")).await;
+        }
+        let alone = turn(&p, "ended", "alone", |m| {
+            in_use(m);
+            m.body["notes"] = json!([]);
+        });
+        for _ in 0..2 {
+            play(&ctx, &alone).await;
+            let out = (notes(&p).len(), told(&p).len());
+            assert_eq!(out, (0, usize::from(!waiting)), "{waiting}");
+        }
+        if waiting {
+            rerun::after(&p, &ctx, 60, true).await;
+            assert_eq!((notes(&p).len(), told(&p).len()), (1, 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_assign_during_the_wait_takes_the_place_of_the_next_try() {
+    use crate::step::{assign, request, set_aside, take};
+    let (p, _, ctx) = coding().await;
+    let end = busy(&p, "busy-1");
+    play(&ctx, &end).await;
+    let mut ask = request("ov-1", 12, assign());
+    ask.body["item"]["repo"] = json!("demo");
+    set_aside(take(&ctx, &ask).await);
+    assert_eq!(notes(&p).len(), 1);
+    p.clock.advance(chrono::Duration::seconds(60));
+    play(&ctx, &end).await;
+    assert_eq!((notes(&p).len(), told(&p).len()), (1, 0));
+}
+
+/// The tries are those of work that was not run, not those of a failed turn.
+#[tokio::test]
+async fn the_tries_of_a_busy_turn_are_those_of_work_that_was_not_run() {
+    let file = HostFile::new("busy-turns");
+    for (tries, escalated) in [(0, 1), (1, 0)] {
+        file.set(&format!("failed_turn_tries = 0\nnot_run_tries = {tries}"));
+        let (p, _, ctx) = coding().await;
+        let d = file.start(service());
+        let end = busy(&p, "busy-1");
+        assert_eq!(d.handle(&ctx, &end).await, Handled::Done);
+        assert_eq!((notes(&p).len(), told(&p).len()), (0, escalated));
+    }
+}
+
+/// It ran and said that it is blocked, and then another git held up its commit.
+#[tokio::test]
+async fn a_busy_turn_that_ran_and_spoke_is_not_repeated() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &blocked(&p, "blocked-1", worker())).await;
+    let end = turn(&p, "ended", "busy-1", |m| {
+        m.body["outcome"] = json!("busy");
+        m.body["error"] = json!("no commit: a git is running in the checkout");
+        m.body["forge_has"] = json!(false);
+        m.body["owed_host"] = json!("host-a");
+        m.body.as_object_mut().unwrap().remove("end_head");
+    });
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        p.clock.advance(chrono::Duration::days(1));
+    }
+    assert_eq!((notes(&p).len(), told(&p).len()), (0, 1));
+    assert_eq!(told(&p)[0].body["rule"], "worker-blocked");
+    let mut parks = decisions(&p, "park");
+    parks.retain(|m| m.body["rule"] == "not-run");
+    assert!(parks.is_empty());
+}
+
+#[tokio::test]
+async fn a_busy_turns_try_that_the_rules_take_back_is_told_and_not_sent() {
+    for review in [false, true] {
+        let (p, ctx, end, step) = if review {
+            let (p, _, ctx, ask) = under_review().await;
+            let end = reviewer_turn(&p, "ended", "busy-1", &ask, in_use);
+            let step = format!("review --pr 40 --head {HEAD}");
+            (p, ctx, end, step)
+        } else {
+            let (p, _, ctx) = coding().await;
+            let end = busy(&p, "busy-1");
+            (p, ctx, end, "demo#12 assign --reason TEXT".to_owned())
+        };
+        let before = (notes(&p).len(), asks(&p).len());
+        rerun::allow(&p, 1).await;
+        play(&ctx, &end).await;
+        rerun::allow(&p, 0).await;
+        p.clock.advance(chrono::Duration::seconds(59));
+        play(&ctx, &end).await;
+        assert!(told(&p).is_empty(), "{review}");
+        rerun::after(&p, &ctx, 1, true).await;
+        // The controller has it now, also if the rules allow more again.
+        rerun::allow(&p, 3).await;
+        for _ in 0..2 {
+            p.clock.advance(chrono::Duration::seconds(300));
+            play(&ctx, &end).await;
+        }
+        assert_eq!((notes(&p).len(), asks(&p).len()), before, "{review}");
+        let said = told(&p);
+        assert_eq!(said.len(), 1, "{review}");
+        assert_eq!(said[0].body["rule"], "turn-failed");
+        assert_eq!(said[0].body["to"], "controller");
+        for part in ["no try is left", "in-use", step.as_str()] {
+            assert!(
+                reason(&said[0]).contains(part),
+                "{part}: {}",
+                reason(&said[0])
+            );
+        }
+    }
+}
+
+/// The bridge shows this turn of the implementor under way.
+async fn under_way(p: &Player, id: &str, notes: Value, ready: Option<&str>) {
+    revise(p, "bridge.host-a", IMPL, |d| {
+        d["turn"] = json!({"id":format!("20261220T100000Z-host-a-{id}"),
+            "started_at":"20261220T100000Z","notes":notes,"end_id":format!("{id}-end"),
+            "binding":1});
+        if let Some(by) = ready {
+            d["turn"]["override"] = json!(by);
+        }
+    })
+    .await;
+}
+
+async fn none_under_way(p: &Player) {
+    revise(p, "bridge.host-a", IMPL, |d| {
+        d.as_object_mut().unwrap().remove("turn");
+    })
+    .await;
+}
+
+/// #5096: the bridge starts the owed round end alone at once after the turn
+/// that another git held up, so often before that turn's end is judged.
+#[tokio::test]
+async fn a_round_end_that_runs_alone_only_delays_the_one_repeat() {
+    for ran_out in [false, true] {
+        let (mut p, unit, ctx) = quota::writing(&["claude-b"]).await;
+        let answering = p.answer_requests(&unit).await;
+        let end = if ran_out {
+            quota::author_ran_out(&p)
+        } else {
+            crashed(&p, "crash-1")
+        };
+        under_way(&p, "alone", json!([]), None).await;
+        let started = turn(&p, "started", "alone", |m| m.body["notes"] = json!([]));
+        for m in [&end, &started, &end] {
+            play(&ctx, m).await;
+            assert_eq!((notes(&p).len(), told(&p).len()), (0, 0), "{ran_out}");
+        }
+
+        none_under_way(&p).await;
+        let alone = turn(&p, "no-model-round-end-alone", "alone-end", |m| {
+            m.body["id"] = json!("20261220T100000Z-host-a-alone");
+        });
+        for m in [&alone, &alone, &end, &started] {
+            play(&ctx, m).await;
+            assert_eq!((notes(&p).len(), told(&p).len()), (1, 0), "{ran_out}");
+        }
+        let steps = decisions(&p, "assign");
+        assert_eq!(steps.len(), 1, "{ran_out}");
+        // A bind to another account names the event that made it.
+        let (rule, by) = if ran_out {
+            ("allowance-spent", &alone)
+        } else {
+            ("failed-turn-again", &end)
+        };
+        assert_eq!(steps[0].body["rule"], rule);
+        assert_eq!(steps[0].body["trigger"], by.place.seq, "{ran_out}");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// The worker went on: nothing is repeated, whether that turn is seen under way
+/// at the failed end or starts while the repeat is kept.
+#[tokio::test]
+async fn a_later_turn_for_a_note_or_a_ready_takes_the_place_of_the_repeat() {
+    for ready in [None, Some("ov-ready-1")] {
+        for kept in [false, true] {
+            let at = format!("{ready:?} {kept}");
+            let (p, _, ctx) = coding().await;
+            let end = crashed(&p, "crash-1");
+            if kept {
+                under_way(&p, "alone", json!([]), None).await;
+                play(&ctx, &end).await;
+            }
+            let taken = match ready {
+                None => json!(["note-later"]),
+                Some(_) => json!([]),
+            };
+            under_way(&p, "later", taken, ready).await;
+            if !kept {
+                play(&ctx, &end).await;
+            }
+            let started = turn(&p, "started", "later", |m| match ready {
+                None => m.body["notes"] = json!([{"id":"note-later","kind":"assign"}]),
+                Some(by) => {
+                    m.body["notes"] = json!([]);
+                    m.body["override"] = json!(by);
+                }
+            });
+            play(&ctx, &started).await;
+            none_under_way(&p).await;
+            for _ in 0..2 {
+                play(&ctx, &end).await;
+                assert!(notes(&p).is_empty(), "{at}");
+            }
+            assert!(decisions(&p, "assign").is_empty(), "{at}");
+        }
+    }
 }

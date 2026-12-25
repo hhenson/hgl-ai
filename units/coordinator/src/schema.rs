@@ -32,12 +32,14 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "bridge" / "evt.bridge.seat.v1",
         "bridge" / "evt.bridge.account.v1",
         "bridge" / "evt.bridge.turn.v2",
+        "bridge" / "evt.bridge.turn.v3",
         "bridge" / "evt.bridge.note.v1",
         "scheduler" / "evt.scheduler.tick.v1",
         "common" / "binding.v1",
         "coordinator" / "evt.coordinator.decision.v2",
         "coordinator" / "override.coordinator.v2",
-        "coordinator" / "req.coordinator.again.v1"
+        "coordinator" / "req.coordinator.again.v1",
+        "coordinator" / "req.coordinator.review.v1"
     )
 });
 static PATTERNS: LazyLock<HashMap<String, Regex>> = LazyLock::new(|| {

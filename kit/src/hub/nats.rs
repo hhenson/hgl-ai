@@ -34,7 +34,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,14 +58,16 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
-    HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
-    Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable, check_event_filters,
-    check_inbox_filters, check_kv_key, check_message_stream, check_name, control_inbox_filters,
-    covers, event_step, first_after, gap_before, is_host, is_sender, is_token, matches, reply_kind,
-    returns, stream_and_subject, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
+    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision,
+    Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable,
+    check_event_filters, check_inbox_filters, check_kv_key, check_message_stream, check_name,
+    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_sender,
+    is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
+
+mod held;
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
 pub const API_PREFIX: &str = "JS.HUB.API";
@@ -573,6 +575,7 @@ impl NatsHub {
             config,
             consumer,
             last: None,
+            given: Arc::default(),
             watched: None,
         })
     }
@@ -1034,6 +1037,8 @@ struct Reader {
     /// The stream sequence of the last message given, after which an ephemeral reader
     /// made again starts.
     last: Option<u64>,
+    /// The number, among the consumer's deliveries, of the last one that this reader read.
+    given: Arc<AtomicU64>,
     /// Of a watch: the document, and when its bucket was made. In another one, `last` is
     /// the place of nothing that it has read.
     watched: Option<(String, time::OffsetDateTime)>,
@@ -1217,6 +1222,7 @@ impl Pull for Reader {
         let got = got?;
         if let Some(seq) = got.as_ref().and_then(|m| m.info().ok()) {
             self.last = Some(seq.stream_sequence);
+            self.given.store(seq.consumer_sequence, Ordering::SeqCst);
         }
         Ok(got)
     }
@@ -1483,6 +1489,76 @@ impl Drop for NatsAck {
                 }
             });
         }
+    }
+}
+
+/// A serial durable that a former process had a delivery or a pull of as this one opened it.
+/// The hub hears a pull out also where its reader is gone, and gives it a message.
+struct LeftOut {
+    conn: Arc<Conn>,
+    clock: Arc<dyn Clock>,
+    stream: String,
+    consumer: String,
+    /// [`Reader::given`].
+    ours: Arc<AtomicU64>,
+    /// The delivery that a pull was seen to wait behind. The next pull may not be out yet.
+    waited: AtomicU64,
+    opened: Time,
+}
+
+impl LeftOut {
+    fn by_a_former(reader: &Reader, clock: Arc<dyn Clock>) -> Option<Self> {
+        let info = reader.consumer.cached_info();
+        (info.num_ack_pending > 0 || info.num_waiting > 0).then(|| Self {
+            conn: reader.conn.clone(),
+            stream: reader.stream.clone(),
+            consumer: info.name.clone(),
+            ours: reader.given.clone(),
+            waited: AtomicU64::new(0),
+            opened: clock.now(),
+            clock,
+        })
+    }
+}
+
+#[async_trait]
+impl super::predecessor::Hold for LeftOut {
+    /// A delivery out that this process was not given is a former one's only where a pull
+    /// waits: one given back stays out for the hub until the next pull, which gets it, and
+    /// one on its way here has ended ours.
+    ///
+    /// The hub does not say when a delivery was last extended. So past the wait that began
+    /// as it was given, it is the wait from the open, and past that one from now.
+    async fn now(&self) -> Result<super::predecessor::Held> {
+        use super::predecessor::Held;
+        let info = self
+            .conn
+            .consumer_info(&self.stream, &self.consumer)
+            .await?;
+        let now = self.clock.now();
+        let theirs = info.filter(|i| {
+            i.num_ack_pending > 0
+                && i.delivered.consumer_sequence != self.ours.load(Ordering::SeqCst)
+        });
+        let Some(i) = theirs else {
+            // No pull from before the open is left after this.
+            return Ok(match now < self.opened + MAX_PULL {
+                true => Held::NotNow,
+                false => Held::Over,
+            });
+        };
+        let number = i.delivered.consumer_sequence;
+        if i.num_waiting > 0 {
+            self.waited.store(number, Ordering::SeqCst);
+        }
+        if self.waited.load(Ordering::SeqCst) != number {
+            return Ok(Held::NotNow);
+        }
+        let given = i.delivered.last_active.and_then(hub_time);
+        let ends = [given, Some(self.opened)].into_iter().flatten();
+        let mut ends = ends.map(|t| t + i.config.ack_wait);
+        let until = ends.find(|t| *t > now).unwrap_or(now + i.config.ack_wait);
+        Ok(Held::Until(until))
     }
 }
 
@@ -1861,7 +1937,11 @@ impl Hub for NatsHub {
                 continue;
             }
             let config = self.durable(durable, filter_subjects);
-            all.push(self.deliveries(self.reader(stream, config).await?));
+            let reader = self.reader(stream, config).await?;
+            if let Some(held) = LeftOut::by_a_former(&reader, self.clock.clone()) {
+                super::predecessor::found(held);
+            }
+            all.push(self.deliveries(reader));
         }
         // No filter: nothing comes, and the consumer stays open, as on the hub in memory.
         if all.is_empty() {
@@ -2117,6 +2197,11 @@ impl Hub for NatsHub {
         Ok(revisions(reader, unit, &bucket))
     }
 
+    async fn doc_hold(&self, prefix: &str) -> Result<Held> {
+        let (unit, under) = check_under(prefix)?;
+        Ok(Held::new(held::source(self.conn.clone(), unit, under)))
+    }
+
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let (unit, keys) = check_prefix(prefix)?;
         let bucket = bucket(unit);
@@ -2190,6 +2275,73 @@ mod tests {
         assert_eq!(watch.next().await.unwrap().unwrap().revision, restored);
         hub.doc_delete(name, restored).await.unwrap();
         assert!(watch.next().await.unwrap().unwrap().is_deleted());
+    }
+
+    /// What an administrator does to a bucket by hand is seen too: a raw delete, a document
+    /// that is not JSON, which is an error until it is mended, and a message taken out.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_held_set_follows_what_is_done_by_hand() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let mut server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        let held = hub.doc_hold("doc.state.by.").await.unwrap();
+        let names = async || {
+            let docs = held.newest().await?;
+            Ok::<_, HubError>(docs.keys().cloned().collect::<Vec<_>>())
+        };
+        for name in ["doc.state.by.a", "doc.state.by.b"] {
+            hub.doc_create(name, Value::from(1)).await.unwrap();
+        }
+        assert_eq!(names().await.unwrap(), ["doc.state.by.a", "doc.state.by.b"]);
+        store.delete("by.a").await.unwrap();
+        assert_eq!(names().await.unwrap(), ["doc.state.by.b"]);
+
+        store.put("by.a", "{".into()).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(names().await, Err(HubError::Invalid(_))));
+        }
+        store.put("by.a", "1".into()).await.unwrap();
+        assert_eq!(names().await.unwrap(), ["doc.state.by.a", "doc.state.by.b"]);
+
+        // With no marker: the last one written, or an earlier one, with nothing written
+        // since or with something.
+        let stream = server.admin().get_stream("KV_doc_state").await.unwrap();
+        let purge = async |key: &str| {
+            let filter = format!("$KV.doc_state.by.{key}");
+            stream.purge().filter(filter).await.unwrap();
+        };
+        purge("a").await;
+        assert_eq!(names().await.unwrap(), ["doc.state.by.b"]);
+        for key in ["c", "d", "e"] {
+            store.put(format!("by.{key}"), "1".into()).await.unwrap();
+        }
+        assert_eq!(names().await.unwrap().len(), 4);
+        purge("b").await;
+        let left = ["doc.state.by.c", "doc.state.by.d", "doc.state.by.e"];
+        assert_eq!(names().await.unwrap(), left);
+        purge("c").await;
+        store.put("by.e", "2".into()).await.unwrap();
+        assert_eq!(names().await.unwrap(), left[1..]);
+        store.put("by.d", "{".into()).await.unwrap();
+        store.put("by.e", "3".into()).await.unwrap();
+        assert!(matches!(names().await, Err(HubError::Invalid(_))));
+        purge("d").await;
+        store.put("other", "1".into()).await.unwrap();
+        assert_eq!(names().await.unwrap(), left[2..]);
+
+        // Nothing was written, but an older copy may be there since the connection was lost.
+        let was = held.newest().await.unwrap();
+        assert!(Arc::ptr_eq(&was, &held.newest().await.unwrap()));
+        server.while_stopped(|_| ()).await;
+        let is = held.newest().await.unwrap();
+        assert_eq!(was, is);
+        assert!(!Arc::ptr_eq(&was[left[2]], &is[left[2]]));
     }
 
     #[test]
@@ -2273,6 +2425,93 @@ mod tests {
             .into_iter()
             .flat_map(|case| (0..8).map(move |n| (case, n)));
         futures::future::join_all(all.map(|(case, n)| one(case, n))).await;
+    }
+
+    /// What a former process left of a serial durable, and what the service that opens it
+    /// then says that it waits for (hgl-ai#4869).
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_former_hold_is_one_that_a_pull_waits_behind() {
+        use crate::hub::predecessor::Former;
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let clock = Arc::new(crate::clock::UtcClock);
+        let hub = server.connect("state", clock).await.unwrap();
+        let events = server.admin().get_stream(EVENTS).await.unwrap();
+        let publish = async |subject: &str| {
+            let draft = Draft::new(subject, serde_json::json!({}));
+            hub.publish(draft).await.unwrap().place
+        };
+        let filters = |of: &str| vec![format!("evt.state.{of}")];
+        let open = async |of: &str, former: &Former| {
+            let filters = filters(of);
+            former.of(hub.consume(of, &filters)).await.unwrap()
+        };
+        // A pull whose reader is not the kit's: what it is given stays out.
+        let pull = async |of: &str, more: pull::BatchConfig| {
+            let config = hub.durable(of, filters(of));
+            let consumer = hub.conn.open(EVENTS, config).await.unwrap();
+            let inbox = async_nats::Subject::from(hub.conn.client.new_inbox());
+            let answers = hub.conn.client.subscribe(inbox.clone()).await.unwrap();
+            let one = pull::BatchConfig { batch: 1, ..more };
+            consumer.request_batch(one, inbox).await.unwrap();
+            answers
+        };
+        let long = || pull::BatchConfig {
+            expires: Some(MAX_PULL),
+            ..Default::default()
+        };
+        // The hub takes the pulls of a consumer in turn: once it has answered this one, it
+        // has each before it.
+        let taken = async |of: &str| {
+            let now = pull::BatchConfig {
+                no_wait: true,
+                ..Default::default()
+            };
+            let answer = pull(of, now).await.next().await.unwrap();
+            assert_ne!(answer.status.unwrap_or(StatusCode::OK), StatusCode::OK);
+        };
+        let info = async |of: &str| {
+            let name = consumer_name("state", of);
+            events.consumer_info(&name).await.unwrap()
+        };
+
+        // Given back, and out for the hub until the next pull: nobody holds it.
+        let of = "returned";
+        let mut reader = open(of, &Former::default()).await;
+        publish("evt.state.returned").await;
+        let read = reader.next().await.unwrap().unwrap();
+        read.nak(Duration::ZERO).await.unwrap();
+        drop(reader);
+        let former = Former::default();
+        let next = open(of, &former).await;
+        let now = info(of).await;
+        assert_eq!((now.num_ack_pending, now.num_waiting), (1, 0));
+        assert_eq!(former.until().await.unwrap(), None);
+        drop(next);
+
+        // Nothing out at the open, and a pull of the former process, which gets what comes.
+        let of = "pulled";
+        let mut gone = pull(of, long()).await;
+        taken(of).await;
+        let former = Former::default();
+        let mut next = open(of, &former).await;
+        assert!(futures::poll!(next.next()).is_pending());
+        taken(of).await;
+        assert_eq!(former.until().await.unwrap(), None);
+        publish("evt.state.pulled").await;
+        let given = gone.next().await.unwrap();
+        assert!(given.reply.is_some(), "{given:?}");
+        let last = info(of).await.delivered.last_active.unwrap();
+        let until = hub_time(last + ACK_WAIT);
+        assert_eq!(former.until().await.unwrap(), until);
+        // Given back, it comes here, and what this process has out is its own.
+        hub.conn.nak(given.reply.unwrap()).await.unwrap();
+        let mine = next.next().await.unwrap().unwrap();
+        assert_eq!(info(of).await.num_ack_pending, 1);
+        assert_eq!(former.until().await.unwrap(), None);
+        mine.ack().await.unwrap();
     }
 
     #[cfg(feature = "integration")]

@@ -5,7 +5,7 @@ use hgl_ai_kit::{Time, clock::parse_stamp};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct UsageRecord {
     pub place: u64,
     pub runtime: String,
@@ -21,14 +21,14 @@ pub struct UsageRecord {
     #[serde(default)]
     pub exhaustion: Vec<Exhaustion>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Bucket {
     pub scope: String,
     pub window: String,
     pub used_pct: f64,
     pub resets_at: Option<String>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Exhaustion {
     scope: String,
     window: Option<String>,

@@ -12,6 +12,9 @@ const ACCOUNT = "doc.usage.account.";
 const ASKED = "doc.owner.thread.";
 const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
+const CARDS = "doc.owner.acts";
+const SEAT = "doc.usage.seat.control.";
+export const COUNTS = "doc.notifier.wakes";
 
 /** The documents under a prefix, each with the rest of its name. */
 export const under = (docs, prefix) =>
@@ -470,6 +473,11 @@ const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /** The roles in one order. `all` has the others in it. */
 const whom = (roles) => (roles.includes("all") ? ["all"] : FOR.filter((r) => roles.includes(r)));
 
+/** A line as each card of it shows it: whom it is for, and where and when it was said. */
+const told = (docs, line) => ({
+  text: line.text, roles: line.roles.map(forWhom), thread: line.thread ? { id: line.thread, title: docs[ASKED + line.thread]?.title ?? "" } : null, at: time(line.at),
+});
+
 /**
  * The owner's ways of working, each with its earlier versions, the newest first; and the lines
  * that were taken out, the last one first. `past` has the versions of each line by its id, the
@@ -477,8 +485,7 @@ const whom = (roles) => (roles.includes("all") ? ["all"] : FOR.filter((r) => rol
  */
 export function ways(docs, past = {}) {
   const now = docs[RULES]?.ways ?? {};
-  const said = (line) => ({ line, text: line.text, roles: line.roles.map(forWhom), thread: thread(line.thread), at: time(line.at) });
-  const thread = (id) => (id ? { id, title: docs[ASKED + id]?.title ?? "" } : null);
+  const said = (line) => ({ line, ...told(docs, line) });
   const before = (id, line) => {
     const all = (past[id] ?? []).toReversed();
     return (line && equal(all[0]?.line, line) ? all.slice(1) : all).filter((v) => v.line).map((v) => ({ ...said(v.line), from: time(v.at), same: equal(v.line, line) }));
@@ -523,6 +530,156 @@ export function sending(draft, stands, full) {
   return way(draft);
 }
 
+// ---- The deputy -----------------------------------------------------------------------
+
+/** Each act of the table of powers in words, in the order of design/v3/9-chat.md.
+ *  tests/contracts.rs compares them with `doc.owner.acts.v1`. */
+export const POWERS = {
+  task: "File a task, or add words to one",
+  pass: "Pass a question to the architect or a designer",
+  decision: "Record a decision of yours in one line",
+  priority: "Set a priority",
+  rule: "Change a rule or a hold",
+  way: "Keep a way of working, or change one",
+  again: "Build or test again",
+  end_run: "End a run or a wait",
+  land: "Land a change",
+  deploy: "Deploy a version",
+};
+
+/** One column of a row of `powers`. `most`: how many a day may be done at once. */
+function leave(act, said, most) {
+  if (said !== "at_once" && said !== "tap") return "never";
+  // It waits for a tap whatever the row says.
+  if (act === "way") return "on your tap, always";
+  if (said === "tap" || most === 0) return "on your tap";
+  return most === undefined ? "at once" : `at once, up to ${most} a day`;
+}
+
+/** How the last cards of an act did, as unit owner counted them. */
+function did(row) {
+  if (!row?.cards) return "no card yet";
+  const undone = row.undone ? ` (${row.undone} undone within a week)` : "";
+  const parts = [row.unchanged && `${row.unchanged} taken unchanged${undone}`, row.declined && `${row.declined} declined`, row.replaced && `${row.replaced} replaced by a better one`].filter(Boolean);
+  return `${some(row.cards, "card")}${parts.length ? `: ${parts.join(", ")}` : ""}`;
+}
+
+/** What some rows of `days` cost. A row without a model ran none, so it lacks nothing. */
+function cost(rows, locale) {
+  const ran = rows.filter((r) => r.model);
+  const known = ran.map((r) => r.cost).filter(Boolean);
+  const sums = {};
+  for (const c of known) if (c.currency) sums[c.currency] = (sums[c.currency] ?? 0) + c.cost;
+  const money = Object.entries(sums).map(([currency, n]) => `${n.toFixed(2)} ${currency}`);
+  const part = ran.some((r) => r.unknown || r.cost?.cost === undefined);
+  const sum = (field) => known.reduce((n, c) => n + c[field], 0).toLocaleString(locale);
+  const unread = ran.reduce((n, r) => n + (r.unknown ?? 0), 0);
+  return {
+    says: money.length ? `${part ? "at least " : ""}${money.join(" and ")}` : ran.length ? "not stated" : "none",
+    tokens: [known.length && `${sum("input_tokens")} tokens in, ${sum("output_tokens")} out`, unread && `${some(unread, "turn")} without a full figure`].filter(Boolean).join(", "),
+  };
+}
+
+/** A part of a document's name, as `key_token` of kit/src/hub/seat.rs writes a seat's. */
+export const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+
+/** The longest that notifier gathers events or has one wait, whatever the rules say
+ *  (units/notifier/src/wake.rs). */
+const MOST_MINUTES = 24 * 60;
+
+/** Another row can have the note of a wake, so none is promised for each. */
+const notes = (r) => `Can send the deputy a note for a wake, at most ${some(r.per_day, "note")} a day.`;
+
+/** What a row of `wakes` does with its event. */
+const WAKES = {
+  count: () => "Counts its wakes only: it starts nothing.",
+  beside: (r) => `${notes(r)} You get the event as without this row.`,
+  instead: (r) => `${notes(r)} Where it sends the note, an event that goes to you waits up to ${Math.min(r.minutes, MOST_MINUTES)} min for the deputy's message, but one of priority P1 never waits.`,
+};
+
+/** The `when` of a row in words. Each value is quoted: one can have " or " in it. */
+const where = (when) => Object.entries(when ?? {}).map(([field, values]) => `${field} is ${values.map((v) => JSON.stringify(v)).join(" or ")}`).join(", and ");
+
+/** The stages of a row in words, in their order. */
+const STAGES = { count: "counts only", beside: "can send a note, beside your event", instead: "can send a note, and your event can wait for the answer" };
+
+/** The rows of one day as the notifier counted them. Two values of `when` are its own and no field
+ *  of an event: `(rows)`, several rows counted together, and `(row)`, one too long to keep whole. */
+function counted(day, rows) {
+  const together = (r) => Boolean(r.when?.["(rows)"]);
+  const sums = new Set(rows.filter(together).map((r) => `${r.event} ${r.stage}`));
+  const order = Object.keys(STAGES);
+  return rows.map((r) => {
+    const [sum, long] = [together(r), r.when?.["(row)"]];
+    // What else this row counted that day is in the sum.
+    const least = !sum && sums.has(`${r.event} ${r.stage}`);
+    const says = (n) => `${least ? "at least " : ""}${n}`;
+    const when = sum || long ? "" : where(r.when);
+    return {
+      key: `${day} ${r.event} ${r.stage} ${JSON.stringify(r.when ?? {})}`,
+      event: r.event, when, sum, stage: r.stage,
+      note: sum ? "Several rows counted together: the figures are their sum." : long ? `A row too long to keep whole: ${long.join(" ").slice(0, 19)}…` : "",
+      means: STAGES[r.stage] ?? "",
+      wakes: says(r.wakes), events: says(r.events), notes: says(r.notes),
+    };
+  }).sort((a, b) => text(a.event, b.event) || order.indexOf(a.stage) - order.indexOf(b.stage) || a.sum - b.sum || text(a.key, b.key));
+}
+
+/** What the notifier counted for each row of `wakes`, by day in UTC, the newest first. A day of the
+ *  document is `YYYYMMDD`. */
+export const counts = (docs) =>
+  Object.entries(docs[COUNTS]?.days ?? {}).filter(([, rows]) => rows.length).sort(([a], [b]) => text(b, a)).map(([name, rows]) => {
+    const day = name.replace(/^(\d{4})(\d\d)(\d\d)$/, "$1-$2-$3");
+    return { day, rows: counted(day, rows) };
+  });
+
+/**
+ * What the deputy may do, act by act, with how its cards did; its turns of each day, the newest
+ * first; and what wakes it. `powers`: whether there is a table at all. `there`: whether the rules
+ * have a deputy. `asks`: whether it can propose a change of the table when the owner asks.
+ */
+export function deputy(docs, locale = []) {
+  const { powers, wakes, deputy: section } = docs[RULES] ?? {};
+  const { name = "deputy", limits = {} } = section ?? {};
+  const counted = docs[CARDS]?.rows;
+  const acts = [...new Set([...Object.keys(POWERS), ...Object.keys(powers ?? {})])].map((act) => {
+    const [row, cards] = [powers?.[act], counted?.find((r) => r.act === act)];
+    const columns = [row?.asked, row?.alone];
+    const [asked, alone] = columns.map((said) => leave(act, said, limits[act]));
+    return {
+      act, asked, alone,
+      says: POWERS[act] ?? act,
+      cards: counted ? did(cards) : "not counted yet",
+      // Unit owner does not look at the table. The offer is of what the deputy does unasked: not
+      // where that is at once already or never, nor where the limit of a day lets none through.
+      ready: Boolean(cards?.offer) && row?.alone === "tap" && limits[act] !== 0,
+      sample: cards?.cards ?? 0,
+      // Unit rules knows which.
+      note: act === "rule" && columns.includes("at_once") ? "Some rules always wait for your tap." : "",
+    };
+  });
+  const rows = docs[SEAT + token(name)]?.days ?? [];
+  const turns = (some) => some.reduce((n, r) => n + r.turns, 0);
+  return {
+    acts,
+    powers: Boolean(powers),
+    there: Boolean(section),
+    asks: Boolean(section) && ["at_once", "tap"].includes(powers?.rule?.asked),
+    gather: Math.min(wakes?.gather_minutes ?? 5, MOST_MINUTES),
+    days: [...new Set(rows.map((r) => r.day))].sort((a, b) => text(b, a)).map((day) => {
+      const its = rows.filter((r) => r.day === day);
+      const [said, woken, all] = [turns(its.filter((r) => r.for === "said")), turns(its.filter((r) => r.for === "wake")), turns(its)];
+      return { day, said, woken, other: all - said - woken, turns: all, cost: cost(its, locale) };
+    }),
+    wakes: (wakes?.rows ?? []).map((r, i) => ({
+      key: `${i} ${r.event}`,
+      event: r.event,
+      when: where(r.when),
+      does: WAKES[r.stage]?.(r) ?? r.stage,
+    })),
+  };
+}
+
 // ---- Proposals ------------------------------------------------------------------------
 
 const DAY = 86_400_000;
@@ -536,6 +693,12 @@ const ACTS = {
 const value = (v) =>
   v === null || v === undefined ? { says: "not set" } : typeof v === "object" ? { says: JSON.stringify(v, null, 2), block: true } : { says: String(v), code: true };
 
+/** A line of the page "How you work" as a value: `line` is what its card there shows. */
+function lineValue(docs, v, none) {
+  if (v === null) return { says: none };
+  return typeof v?.text === "string" && Array.isArray(v.roles) ? { says: v.text, line: told(docs, v) } : value(v);
+}
+
 /** What stands under the sentence of a proposal: what unit owner read itself, and what the
  *  request names. Each has its name and what it `says`. */
 function facts(p, t, docs, status) {
@@ -548,9 +711,12 @@ function facts(p, t, docs, status) {
     if (body.repo && body.number) add(name, `${body.repo}#${body.number}`, { url: link(status.issue_url, body.repo, body.number) });
   };
   if (p.act === "rule" || p.act === "way") {
-    add("Key", shows.key ?? body.key, { code: true });
-    if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
-    else change({ says: "not stated" }, value(body.value));
+    const key = shows.key ?? body.key;
+    const one = p.act === "way" && key?.startsWith("ways.");
+    const has = (v, none) => (one ? lineValue(docs, v, none) : value(v));
+    add("Key", key, { code: true });
+    if ("now" in shows || "then" in shows) change(has(shows.now, "no such line"), has(shows.then, "taken out"));
+    else change({ says: "not stated" }, has(body.value, "taken out"));
   } else if (p.act === "deploy") {
     add("Unit", shows.unit ?? body.unit);
     if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
@@ -611,7 +777,8 @@ const ofPowers = (key) => key === "powers" || Boolean(key?.startsWith("powers.")
 
 /**
  * The proposals of every thread: those that wait for the owner's tap, the oldest first; those
- * on their way; and those that ended within a day, the newest first.
+ * on their way; and those that ended within a day, the newest first. `all` has the older ones
+ * too, in the order in which they came: a thread keeps its cards.
  */
 export function proposals(docs, status, now) {
   const rows = under(docs, ASKED).flatMap(([, t]) => (t.proposals ?? []).map((p) => {
@@ -648,19 +815,21 @@ export function proposals(docs, status, now) {
   // section and a key in it change each other. What was not changed by a proposal is not known
   // here: src/tap.rs looks into the rules themselves.
   const rules = rows.filter((r) => r.rule);
+  const lately = (r) => now - (r.ended ?? r.at) < DAY;
   const place = (r) => (r.state === "doing" ? Infinity : r.state === "done" ? r.ended ?? r.at : -Infinity);
   const touches = (a, b) => a.rule === b.rule || a.rule.startsWith(`${b.rule}.`) || b.rule.startsWith(`${a.rule}.`);
   for (const [i, r] of rules.entries()) {
     const others = rules.filter((o) => o !== r && touches(o, r));
-    r.back = r.state === "done" && r.had && !others.some((o) => place(o) > place(r) || (place(o) === place(r) && rules.indexOf(o) > i));
+    r.back = r.state === "done" && r.had && lately(r) && !others.some((o) => place(o) > place(r) || (place(o) === place(r) && rules.indexOf(o) > i));
     // What became of the change back is on a card of its own.
     if (r.state === "done") r.mark = [r.state, ...others.map((o) => `${o.row} ${o.state}`)].join(", ");
   }
   const old = (a, b) => a.at - b.at || text(a.row, b.row);
   return {
+    all: rows.toSorted(old),
     open: rows.filter((r) => r.state === "waiting").sort(old),
     doing: rows.filter((r) => r.state === "doing").sort(old),
-    over: rows.filter((r) => r.became && now - (r.ended ?? r.at) < DAY).sort((a, b) => (b.ended ?? b.at) - (a.ended ?? a.at) || text(a.row, b.row)),
+    over: rows.filter((r) => r.became && lately(r)).sort((a, b) => (b.ended ?? b.at) - (a.ended ?? a.at) || text(a.row, b.row)),
   };
 }
 

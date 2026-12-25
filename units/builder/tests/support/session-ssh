@@ -36,6 +36,18 @@ case $* in
     fi
     if [ -e "$state/kill-hangs" ]; then read -r _ < "$state/never"; fi ;;
 esac
+# The copy of the helper, a PowerShell command, or the question whether the remote
+# answers, does not end.
+case $* in
+  'exit 0'|true) hangs=answer-hangs ;;
+  *hgl-ai-helper-*.part.*) hangs=upload-hangs ;;
+  *powershell*) hangs=powershell-hangs ;;
+  *) hangs= ;;
+esac
+if [ -n "$hangs" ] && [ -e "$state/$hangs" ]; then
+  echo "$hangs" $$ > "$state/started"
+  read -r _ < "$state/never"
+fi
 case $* in
   *ccache*)
     echo cleanup >> "$state/cleanups"
@@ -46,6 +58,8 @@ case $* in
 esac
 # A login shell runs its last command in its own process.
 case $* in *"__remote-helper session"*) set -- "exec $*" ;; esac
+# A login may set it, and `ls` then quotes each name.
+export QUOTING_STYLE=c
 exec 3<&0
 setsid sh -c "$*" <&3 3<&- &
 wait "$!"

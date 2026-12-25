@@ -6,6 +6,7 @@ mod faults;
 mod files;
 pub(crate) mod pins;
 mod placement;
+mod releases;
 mod reviewed;
 mod site;
 mod whole;
@@ -20,6 +21,7 @@ use crate::{
         ssh::{Conn, Dialect, Ssh},
     },
     request,
+    turn::Turn,
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;
@@ -55,6 +57,10 @@ pub struct Settings {
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
     pub git_urls: BTreeMap<String, String>,
+    /// Landed versions of `units/checks` that judge no build here, each by its commit or the
+    /// first 12 digits of it: the way past one that cannot judge (hgl-ai#4453).
+    #[serde(default)]
+    pub checks_skip: Vec<String>,
     // Optional read-only Git object stores on the executor, by repository.
     #[serde(default)]
     pub placement_sources: BTreeMap<String, String>,
@@ -130,9 +136,13 @@ pub struct Lane {
     /// The builds that asked tree for a checkout and have not given it back. tree can
     /// give one that the build then has no workspace for.
     taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    /// One for each checkout that was given back: see [`Lane::free_at`].
-    releases: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
+    /// See [`Lane::free_at`].
+    releases: releases::Releases,
     admission: Option<Arc<driver::admission::Host>>,
+    /// At the last look a former command kept this host from making a new checkout.
+    refuses: tokio::sync::watch::Sender<bool>,
+    /// Held during a look, so that an older one does not have the last word.
+    looking: std::sync::Mutex<()>,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
 }
 
@@ -236,6 +246,12 @@ pub(crate) fn task_issue(r: &Value) -> Option<u64> {
 #[error("{0}")]
 pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 
+/// The build has no verdict. The summary has what is known of its steps, such as a failure
+/// whose retry could not start.
+#[derive(Debug, thiserror::Error)]
+#[error("executor lost supervision")]
+pub(crate) struct Unsupervised(pub Box<Summary>);
+
 pub struct Prepared {
     pub checked_base: String,
     pub work_key: String,
@@ -292,6 +308,11 @@ impl Lane {
                 "invalid builder peer"
             );
         }
+        ensure!(
+            cfg.checks_skip.iter().all(|v| (12..=40).contains(&v.len())
+                && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+            "checks_skip takes commits, each with 12 to 40 lowercase hex digits"
+        );
         fs::create_dir_all(&cfg.root)?;
         let mut arch = std::env::consts::ARCH.to_owned();
         let mut admission = None;
@@ -336,10 +357,12 @@ impl Lane {
             )
             .with_cap(remote.cap.as_deref().context("missing remote cap")?)
             .with_waits(cfg.waits.clone())
+            .with_journal(cfg.root.join("remote-commands"))
             .with_checks(remote.checks.as_deref().context("missing remote checks")?);
             let lane = if shell {
                 router.connect(&conn).await.map_err(anyhow::Error::msg)?;
-                Arc::new(lane)
+                let lane = tokio::task::spawn_blocking(move || lane.following()).await?;
+                Arc::new(lane.map_err(|e| anyhow::anyhow!("{e:?}"))?)
             } else {
                 let lane = Arc::new(lane.recorded());
                 let (stop, rx) = tokio::sync::watch::channel(false);
@@ -362,7 +385,11 @@ impl Lane {
                 .rust_default(cfg.rust_default.clone())
                 .programs([cfg.checks.clone()])
                 .require_seatbelt(cfg!(target_os = "macos"));
-            let local = if shell { local } else { local.recorded()? };
+            let local = if shell {
+                local.beside_service()
+            } else {
+                local.recorded()?
+            };
             if cfg.resources.concurrency > 0 {
                 let pool = driver::admission::Host::native(
                     cfg!(target_os = "macos"),
@@ -386,6 +413,8 @@ impl Lane {
             exec,
             arch,
             admission,
+            refuses: Default::default(),
+            looking: Default::default(),
             artifact_limit: crate::exec::ArtifactLimit::of(artifacts),
         };
         lane.check_site().await?;
@@ -398,9 +427,27 @@ impl Lane {
             let _ = conn.task.await;
         }
     }
+    /// A shell can outlast the builder that owned the remote at its start.
+    pub(crate) fn follow_owner(&self) -> Result<()> {
+        let Some(ssh) = &self.ssh else {
+            return Ok(());
+        };
+        ssh.follow_owner().map_err(|e| anyhow::anyhow!("{e:?}"))
+    }
     pub fn shell_marker(&self, user: &str) -> Result<PathBuf> {
         crate::build::check_build_id(user)?;
         Ok(self.cfg.root.join("shell-users").join(user))
+    }
+    /// Hold the marker of `user` while its process lives. It is on the disk before tree is
+    /// asked for a checkout: with neither a marker nor a build nobody would free that one.
+    pub fn hold_shell_marker(&self, user: &str) -> Result<(PathBuf, crate::lock::FileLock)> {
+        let marker = self.shell_marker(user)?;
+        let dir = marker.parent().context("invalid shell marker")?;
+        crate::durable::make_dir(dir)?;
+        let held = crate::lock::FileLock::lock_file(&marker)?;
+        fs::File::open(&marker)?.sync_all()?;
+        crate::durable::sync(dir)?;
+        Ok((marker, held))
     }
     /// The step pool, on a native lane that has one.
     pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
@@ -511,19 +558,29 @@ impl Lane {
     /// Give the tree back. `false`: a command of this build may still write in it, so it
     /// stays the build's. The caller tries again later.
     pub fn free(&self, key: &str, id: &str) -> Result<bool> {
-        self.free_at(key, id, None)
+        self.free_at(key, id, None, || ())
+    }
+
+    /// [`Lane::free`], which calls `waits` once it finds another release of `key` under way
+    /// (tests).
+    #[doc(hidden)]
+    pub fn free_told(&self, key: &str, id: &str, waits: impl FnOnce()) -> Result<bool> {
+        self.free_at(key, id, None, waits)
     }
 
     // Without a workspace the build failed while it took the tree, or before a restart.
     // If `dir` is not known either, a command in any checkout counts.
-    fn free_at(&self, key: &str, id: &str, dir: Option<String>) -> Result<bool> {
+    fn free_at(
+        &self,
+        key: &str,
+        id: &str,
+        dir: Option<String>,
+        waits: impl FnOnce(),
+    ) -> Result<bool> {
         // One at a time from the cleanup to the release. Else a second call for the same
         // build could still clean when the next build has the checkout.
-        let release = {
-            let mut releases = self.releases.lock().unwrap();
-            releases.entry(key.to_owned()).or_default().clone()
-        };
-        let _one = release.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = self.releases.turn(key);
+        let _one = turn.wait(waits);
         let workspace = self.workspaces.lock().unwrap().get(id).cloned();
         let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
         let settled = || {
@@ -588,6 +645,11 @@ impl Lane {
     // Recovery also covers a lost make/copy reply. Never give back a
     // different user's tree (including a later user of this same key).
     pub fn free_owned(&self, id: &str) -> Result<bool> {
+        // A make or copy whose reply was lost may write its row after this list.
+        if let Err(error) = self.exec.settle_tree() {
+            tracing::warn!(%id, ?error, "a lost command of tree may still take a checkout");
+            return Ok(false);
+        }
         let mut freed = true;
         let rows = self.tree("list", &[], None)?;
         for row in rows.as_array().context("invalid tree list")? {
@@ -596,7 +658,7 @@ impl Lane {
                 && row["user"]["build"] == id
             {
                 let dir = self.checkout_dir(&json!({"dir":row["path"]})).ok();
-                freed &= self.free_at(field(row, "key")?, id, dir)?;
+                freed &= self.free_at(field(row, "key")?, id, dir, || ())?;
             }
         }
         if freed {
@@ -619,18 +681,70 @@ impl Lane {
                 }
             }
             if !listed {
-                // Only tree knows where a new checkout goes: to none of the other ones,
-                // and to no directory of this service (README). A command that may write
-                // anywhere else may write there.
-                let service = self.cfg.root.canonicalize()?;
-                if self.ssh.is_none() && !others.iter().any(|o| Path::new(o).starts_with(&service))
-                {
-                    others.push(service.to_str().context("invalid root")?.into());
-                }
-                self.exec.settle_outside(&others).map_err(not_free)?;
+                self.settle_new(others)?;
             }
         }
         self.tree(cmd, &[], Some(request))
+    }
+
+    /// Before tree makes a new checkout, beside the listed ones `others`. Only tree knows
+    /// where it goes: to none of these, and to no directory of this service (README). A
+    /// command that may write anywhere else may write there.
+    fn settle_new(&self, mut others: Vec<String>) -> Result<()> {
+        // The records name what is below the root as it is configured, which can be
+        // through a link.
+        let service = [self.cfg.root.canonicalize()?, self.cfg.root.clone()];
+        let inside = |dir: &String| service.iter().any(|s| Path::new(dir).starts_with(s));
+        if self.ssh.is_none() && !others.iter().any(inside) {
+            for root in &service {
+                others.push(root.to_str().context("invalid root")?.into());
+            }
+        }
+        self.exec.settle_outside(&others).map_err(not_free)
+    }
+
+    /// Look whether a former command keeps this host from making a new checkout. A remote
+    /// executor ends its commands itself.
+    pub(crate) fn look_new(&self) {
+        let _one = self.looking.lock().unwrap_or_else(|e| e.into_inner());
+        let free = || {
+            let listed = self.checkouts()?.into_iter();
+            self.settle_new(listed.filter_map(|(_, dir)| dir.ok()).collect())
+        };
+        let refuses = self.ssh.is_none() && self.exec.unsettled() && free().is_err();
+        self.refuses
+            .send_if_modified(|was| std::mem::replace(was, refuses) != refuses);
+    }
+
+    /// Whether it did at the last look, and may still.
+    pub(crate) fn refuses(&self) -> bool {
+        *self.refuses.borrow() && self.exec.unsettled()
+    }
+
+    /// Its `changed` returns when a look found otherwise than the one before.
+    pub(crate) fn refusal_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.refuses.subscribe()
+    }
+
+    /// As after a look that found that no new checkout can be made.
+    #[cfg(test)]
+    pub(crate) fn refuse_new(&self) {
+        self.refuses.send_replace(true);
+    }
+
+    /// This lane as the proxy of an executor that is not connected.
+    #[cfg(test)]
+    pub(crate) fn cut_off(mut self) -> Self {
+        let root = &self.cfg.root;
+        let conn = Conn::direct("cut-off", "cut-off", "ssh".into(), root, Dialect::Posix);
+        self.ssh = Some(Arc::new(Ssh::new(
+            Platform::Linux,
+            Dialect::Posix,
+            "/unused",
+            Default::default(),
+            conn.unwrap(),
+        )));
+        self
     }
 
     /// The key and directory of each checkout that tree lists for this host.
@@ -871,7 +985,7 @@ impl Lane {
                 &format!("{rev}:{}", crate::unit::path(unit, "recipe.toml")),
             ],
         )?;
-        let recipe = Recipe::parse(&text)?;
+        let recipe = Recipe::parse(&text).map_err(crate::recipe::RecipeError::told)?;
         ensure!(
             recipe.unit.as_deref() == Some(unit),
             "recipe names another unit"
@@ -937,7 +1051,7 @@ impl Lane {
             .then(|| self.judge(&ws, main, programs))
             .transpose()?;
         if let Some(judge) = judge.as_ref().filter(|_| proof) {
-            self.check_target(&ws, (unit, purpose), main, &tree, &judge.path)?;
+            self.check_target(&ws, (unit, purpose), main, &tree, judge)?;
         }
         let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         let files = (purpose == "artifact")
@@ -967,6 +1081,10 @@ impl Lane {
             ),
         };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
+        // A proof reads the change's, so that none lands which no artifact could be built by.
+        if stamped(repo, purpose) || proof && repo == crate::unit::HOME {
+            self.keeps_stamp(&ws.src, unit, &candidate)?;
+        }
         let omissions = candidate.left_out.clone();
         let whole = whole::planned(unit, purpose)
             .then(|| self.plan_whole(&ws, &landed, &candidate, main, b["full"] == true))
@@ -1134,7 +1252,7 @@ impl Lane {
             log_dir,
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
-            admission: self.admission.as_ref().map(|a| a.build()),
+            admission: (self.admission.as_ref()).map(|a| a.build().of(Turn::of(purpose))),
             measured_as: driver::peaks::scope(record),
             artifact_limit: self.artifact_limit.clone(),
             waits: self.cfg.waits.clone(),
@@ -1160,6 +1278,32 @@ impl Lane {
             whole,
             reviewed,
         })
+    }
+
+    /// Refuse a unit whose recipe or shell scripts name the stamp: one that sets it would
+    /// compile another commit into a program than the record has (hgl-ai#3522).
+    fn keeps_stamp(&self, src: &str, unit: &str, recipe: &Recipe) -> Result<()> {
+        let name = driver::STAMP_ENV;
+        let refuse = |by: &str| -> Result<()> {
+            let why = format!("{by} names {name}, which only the builder sets");
+            Err(InvalidSteps(crate::recipe::RecipeError::Invalid(why)).into())
+        };
+        for step in &recipe.steps {
+            if step.scripts().any(|script| script.contains(name)) {
+                return refuse(&format!("the script of step {}", step.name));
+            }
+        }
+        let scripts = format!(":(glob){}", crate::unit::path(unit, "**/*.sh"));
+        let mut args = vec!["--no-literal-pathspecs", "grep", "-l", "-F", "-e", name];
+        args.extend(["HEAD", "--", &scripts]);
+        let out = self.exec.git(src, &args);
+        let out = out.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        // Git ends with 1 where no file has it.
+        ensure!(out.ok || out.code == Some(1), "cannot read the scripts");
+        match out.stdout.lines().next() {
+            Some(file) => refuse(file.trim_start_matches("HEAD:")),
+            None => Ok(()),
+        }
     }
 
     /// Whose installer pins may write the SDK cache (hgl-ai#3811). A build of main has its
@@ -1221,7 +1365,10 @@ impl Lane {
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
-            bail!("executor lost supervision")
+            let last = counted(&summary);
+            // For the readers of its logs. The record can miss this one: the error has it too.
+            progress(&last);
+            return Err(Unsupervised(Box::new(last)).into());
         }
         summary.total_steps = Some(total);
         let running = |s: &Summary| Summary {
@@ -1322,8 +1469,7 @@ impl Lane {
         // No build has this id. The marker keeps it until the checkout is free, also over
         // a restart.
         let id = crate::build::new_build_id();
-        let marker = self.shell_marker(&id)?;
-        let _held = crate::lock::FileLock::lock_file(&marker)?;
+        let (marker, _held) = self.hold_shell_marker(&id)?;
         let build = (|| -> Result<()> {
             let result = self.change_tree(
                 "make",
@@ -1370,10 +1516,11 @@ impl Lane {
             self.install(&dir, &object, text.as_bytes())?;
             text
         };
-        let r = Recipe::parse(&text)?;
+        let r = Recipe::parse(&text).map_err(crate::recipe::RecipeError::told)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
+        // Its approvals to leave a step out count for the repository that it names.
+        ensure!(r.repo == repo, "recipe names another repository");
         if refresh {
-            ensure!(r.repo == repo, "recipe names another repository");
             let snapshot = self.cfg.root.join("placement").join(rev);
             crate::check_head(rev)?;
             if unit == "release" {

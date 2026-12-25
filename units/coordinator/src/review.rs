@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct History {
     ready: BTreeMap<String, Vec<Ready>>,
     seen: BTreeSet<String>,
@@ -46,6 +46,14 @@ pub(crate) struct History {
 pub(crate) struct IssueState {
     pub opened: u64,
     closed: u64,
+    // The forge's own time of that closure, in nanoseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_at: Option<i64>,
+}
+
+fn nanos(at: &str) -> Option<i64> {
+    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    at.timestamp_nanos_opt()
 }
 
 impl IssueState {
@@ -62,10 +70,23 @@ impl IssueState {
         self.opened = self.opened.max(at);
         newer
     }
-    pub fn close(&mut self, at: u64) -> bool {
+    /// The same of a closure, with the forge's own time of it.
+    pub fn close(&mut self, at: u64, closed_at: &serde_json::Value) -> bool {
         let newer = at > self.closed;
-        self.closed = self.closed.max(at);
+        if newer {
+            self.closed = at;
+            self.closed_at = closed_at.as_str().and_then(nanos);
+        }
         newer
+    }
+    /// Whether it was opened again after this closure, or after a later one.
+    pub fn opened_after(&self, closed_at: &str) -> bool {
+        let asked = nanos(closed_at);
+        !self.closed() && asked.is_some() && self.closed_at >= asked
+    }
+    /// Whether a closure came after this place.
+    pub fn closed_since(&self, at: u64) -> bool {
+        self.closed > at
     }
 }
 
@@ -88,7 +109,7 @@ impl Visit {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Ready {
     at: u64,
     pr: Option<u64>,

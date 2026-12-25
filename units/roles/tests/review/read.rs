@@ -8,7 +8,7 @@ const DONE: &str = "hgl-ai note send --kind done";
 
 impl Fixture {
     /// A checkout whose change is one of `contracts/`, and a designer that sends `receipt`.
-    fn designer() -> Self {
+    pub fn designer() -> Self {
         let f = Self::architect();
         let adaptor = f.root.join("bin/seat-claude");
         let text = fs::read_to_string(&adaptor).unwrap();
@@ -30,7 +30,7 @@ impl Fixture {
     }
 
     /// The request as the coordinator's note and the bridge make it.
-    fn read(&self) -> Value {
+    pub fn read(&self) -> Value {
         let mut req = self.signoff();
         req["turn_id"] = json!("20261219T100000Z-host-a-designer-demo-12-1-1");
         req["role"] = json!("designer");
@@ -146,7 +146,7 @@ fn a_designer_objects_with_its_reasons_and_no_agreement_leaves() {
         fs::remove_file(f.root.join(file)).unwrap();
     }
     let r = f.signed(&req, "failed", &[]);
-    assert_eq!(r["failure"]["why"], "missing answer to the contract read");
+    names(&r, "missing answer to the contract read", &[&merge(&req)]);
 }
 
 #[test]

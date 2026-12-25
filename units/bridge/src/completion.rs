@@ -44,6 +44,7 @@ impl Job {
             request,
             delivered: false,
             ready: false,
+            read: None,
         }
     }
 
@@ -83,17 +84,43 @@ pub(super) async fn taken(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
     bus.publish_once("evt.bridge.note", 1, &id, &body).await
 }
 
-/// State the drop of a note whose seat is cleared.
-pub(super) async fn dropped(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
-    let mut body = notice(&json!(seat::parts(name)?), msg);
+fn cleared_id(name: &str, note: &str) -> String {
+    format!("drop-{:x}", Sha256::digest(format!("{name}\0{note}")))
+}
+
+fn cleared(mut body: Value) -> Value {
     body["state"] = json!("ended");
     body["end"] = json!("drop");
     body["reason"] = json!("cleared");
-    let id = format!(
-        "drop-{:x}",
-        Sha256::digest(format!("{name}\0{}", msg.env.id))
-    );
+    body
+}
+
+/// State the drop of a note whose seat is cleared.
+pub(super) async fn dropped(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
+    let body = cleared(notice(&json!(seat::parts(name)?), msg));
+    let id = cleared_id(name, &msg.env.id);
     bus.publish_once("evt.bridge.note", 1, &id, &body).await
+}
+
+/// The same for the note `id`, which the hub holds no longer, so its kind and its
+/// sender are not known. Its task is that of `word`, which says that it was moved.
+pub(super) async fn dropped_gone(bus: &Bus, name: &str, id: &str, word: &Message) -> Result<()> {
+    let event = cleared_id(name, id);
+    // One that was stated while the hub had the note says more, and stands.
+    if let Some(stated) = bus.hub.fetch(&event).await? {
+        ensure!(
+            stated.env.kind == "evt.bridge.note" && stated.body["note"] == id,
+            "event id already used"
+        );
+        return Ok(());
+    }
+    let mut body = json!({"note":id,"seat":seat::parts(name)?});
+    let task = dispatch::task(word);
+    if !task.is_null() {
+        body["task"] = task;
+    }
+    bus.publish_once("evt.bridge.note", 1, &event, &cleared(body))
+        .await
 }
 
 /// State the drop of the note `id` by the override `request`. `msg` is the note
@@ -207,7 +234,7 @@ pub(super) async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
 }
 
 /// The statement that the turn's note is over, where the turn keeps a notice.
-fn ended_notice(turn: &Value) -> Result<Option<Value>> {
+pub(super) fn ended_notice(turn: &Value) -> Result<Option<Value>> {
     let id = turn["id"].as_str().context("missing turn id")?;
     let Some(body) = turn.get("notice") else {
         return Ok(None);
@@ -254,7 +281,9 @@ pub(super) async fn admission(bus: &Bus, value: &Value) -> Result<Option<Doc>> {
     Ok(note.filter(|n| {
         // A topic's note is for its control seat. The turn id is enough there.
         n.value["end"]["kind"] == "turn"
-            && n.value["end"]["turn"] == turn["id"]
+            && (n.value["end"]["turn"] == turn["id"]
+                // The note's end stays the turn that died, and this one runs it again.
+                || (turn["again"].is_object() && n.value["end"]["turn"] == turn["again"]["turn"]))
             && (turn["binding"].is_u64() || n.value["seat"] == value["seat"])
     }))
 }
@@ -378,12 +407,20 @@ impl SeatRt {
             publish_owed(bus, &mut doc).await?;
         }
         let sends = doc.value.get("events").is_some();
+        let note = run.delivery.as_ref().and_then(|d| d.message.as_ref().ok());
+        let kept = note.is_some_and(|msg| deputy::keeps(&doc.value, &msg.env.id));
         drop(doc);
         self.done = None;
         self.renewed = false;
         let run = self.running.take().context("no running turn")?;
         self.activity.turn_ended(bus.hub.clock().now());
-        run.delivery.context("no note")?.ack().await?;
+        self.desk.running = None;
+        let delivery = run.delivery.context("no note")?;
+        if kept {
+            held::queue(&mut self.pending, delivery);
+        } else {
+            delivery.ack().await?;
+        }
         if !sends {
             return Ok(());
         }
@@ -442,14 +479,33 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> 
         .context("no turn")?;
     let event = out.end_event(&turn, bus.hub.clock().now())?;
     bus.check("evt.bridge.turn.v2", &event)?;
-    let end = json!({"id":turn["end_id"],"body":event,"model_ran":out.model_ran,"published":false});
-    next.as_object_mut()
-        .unwrap()
-        .entry("turns")
-        .or_insert(json!([]))
-        .as_array_mut()
-        .unwrap()
-        .push(end);
+    let mut end =
+        json!({"id":turn["end_id"],"body":event,"model_ran":out.model_ran,"published":false});
+    match deputy::died(&next, &turn, out)? {
+        Some(deputy::Died::Again(row)) => deputy::owe(&mut next, row),
+        Some(deputy::Died::Unsure(row)) => {
+            bus.check("evt.bridge.note.v1", &row["notice"])?;
+            deputy::doubt(&mut next, row);
+        }
+        Some(deputy::Died::Over(notice)) => {
+            bus.check("evt.bridge.note.v1", &notice)?;
+            end["died"] = notice;
+        }
+        None => {}
+    }
+    // The end of a turn of the deputy that died in doubt stays until that is decided.
+    let open: Vec<_> = list(&next, "undecided")
+        .iter()
+        .map(|row| row["turn"].clone())
+        .collect();
+    let turns = next.as_object_mut().unwrap().entry("turns");
+    let turns = turns.or_insert(json!([])).as_array_mut().unwrap();
+    // A marked end is on the hub, and a control seat needs it no more. In this
+    // write, so that the document never holds it beside the new one.
+    turns.retain(|t| {
+        t["published"] != true || t["untold"] == true || open.contains(&t["body"]["id"])
+    });
+    turns.push(end);
     doc.save(bus, next).await?;
     publish_owed(bus, doc).await
 }
@@ -459,13 +515,22 @@ fn own(value: &Value, body: &Value) -> bool {
     body["seat"] == value["seat"] && body["can_write"] == false && body.get("binding").is_none()
 }
 
+/// Whether a decided end, or what became of its note since, is still to be published.
+pub(super) fn unstated(end: &Value) -> bool {
+    end["published"] == false || end["untold"] == true
+}
+
 /// Whether the turns in a control seat's document can be recovered from it: what
 /// [`recover`] would refuse is found before the claim is written.
 pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
     let turns = list(value, "turns").iter();
-    let mut owed = turns.filter(|end| end["published"] == false);
+    let mut owed = turns.filter(|end| unstated(end));
     let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
-    owed.all(|end| stated(&end["body"]))
+    let told = |end: &Value| {
+        let notice = end.get("died");
+        notice.is_none_or(|notice| bus.check("evt.bridge.note.v1", notice).is_ok())
+    };
+    owed.all(|end| stated(&end["body"]) && told(end))
         && value.get("turn").is_none_or(|turn| {
             list(turn, "notes").len() == 1
                 && dated(turn)
@@ -481,19 +546,76 @@ pub(super) async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
         return Ok(());
     };
     let mut next = doc.value.clone();
-    for (i, end) in ends
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e["published"] == false)
-    {
+    for (i, end) in ends.iter().enumerate().filter(|(_, e)| unstated(e)) {
         let id = end["id"].as_str().context("no end id")?;
         ensure!(own(&doc.value, &end["body"]), "foreign turn");
-        bus.publish_once("evt.bridge.turn", 2, id, &end["body"])
-            .await?;
+        // One that the hub confirmed can have left it since, and is not stated twice.
+        if end["published"] == false {
+            bus.publish_once("evt.bridge.turn", 2, id, &end["body"])
+                .await?;
+        }
+        if let Some(notice) = end.get("died") {
+            let id = format!("died-{:x}", Sha256::digest(id));
+            bus.publish_once("evt.bridge.note", 1, &id, notice).await?;
+        }
         next["turns"][i]["published"] = json!(true);
+        if let Some(end) = next["turns"][i].as_object_mut() {
+            end.remove("untold");
+        }
     }
     if next != doc.value {
         doc.save(bus, next).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A control seat keeps its newest end, and beside it only the ends that something is
+    /// still open of: a deputy's death in doubt, or one that is not told yet.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_stays_while_what_follows_it_is_open() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let seat = json!({"kind":"control","name":"deputy"});
+        let id = |n: usize| format!("20261219T120000Z-first-deputy-{n}");
+        let start = |n: usize| {
+            json!({"phase":"started","id":id(n),"host":"first","seat":seat,
+                "role":deputy::ROLE,"family":"gpt","can_write":false,"notes":[{"id":"one"}],
+                "started_at":"20261219T120000Z"})
+        };
+        let now = bus.hub.clock().now();
+        let end = |n: usize| {
+            let turn = json!({"start":start(n),"started_at":"20261219T120000Z"});
+            let body = TurnOut::failed("restart").end_event(&turn, now).unwrap();
+            json!({"id":format!("end-{n}"),"body":body,"model_ran":false,"published":true})
+        };
+        let turn = json!({"id":id(3),"started_at":"20261219T120000Z","notes":["one"],
+            "end_id":"end-3","start":start(3)});
+        let doubt = json!({"note":"two","turn":id(2),"events":["draft"]});
+        let value = json!({"seat":seat,"serving":"first","turns":[end(1), end(2)],
+            "undecided":[doubt],"turn":turn});
+        let name = seat::document("deputy");
+        let revision = bus.hub.doc_create(&name, value.clone()).await.unwrap();
+        let mut doc = Record {
+            name,
+            revision: Some(revision),
+            value: value.clone(),
+            writing: None,
+        };
+        let mut out = TurnOut::failed("restart");
+        (out.outcome, out.ending) = ("clean".into(), None);
+        decide(&bus, &mut doc, value, &out).await.unwrap();
+        let kept: Vec<_> = list(&doc.value, "turns").iter().map(|t| &t["id"]).collect();
+        assert_eq!(kept, ["end-2", "end-3"]);
+    }
 }

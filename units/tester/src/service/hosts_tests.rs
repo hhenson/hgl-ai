@@ -313,8 +313,13 @@ async fn a_tester_starts_only_under_the_identity_of_its_own_host() {
     let mut two = Two::new();
     let (h, _) = two.tester("test-b", linux(), &[]);
     let (_, tester) = two.tester("test-a", linux(), &[]);
-    let refused = tester.jobs.start(h).await.unwrap_err().to_string();
+    let refused = tester.jobs.start(h.clone()).await.unwrap_err().to_string();
     assert!(refused.contains("hub identity"), "{refused}");
+    // Nor does it write that host's row.
+    let refused = crate::cli::begin(&tester.jobs, &h).await.unwrap_err();
+    assert!(refused.to_string().contains("hub identity"), "{refused}");
+    let row = format!("{}test-a", crate::service::resources::IN_FORCE);
+    assert!(h.doc_get(&row).await.unwrap().is_none());
 }
 
 fn overriding(two: &Two, way: &str, id: &str) -> (Message, Override) {
@@ -659,7 +664,6 @@ async fn a_closure_removes_no_output_of_a_run_that_began_after_it() {
         r["about"]["issue"] = 12.into();
         r["status"] = "running".into();
         r["taking"] = true.into();
-        r["tester_owned"] = true.into();
         r.as_object_mut().unwrap().remove("published");
     })
     .await;

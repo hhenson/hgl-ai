@@ -9,6 +9,19 @@ async fn wait_on(h: &dyn Hub, id: &str, other: &str) {
     }
 }
 
+/// Whether the result of `leader` can answer for the version of `r`. A gate has none. An
+/// artifact or a release has one. An older tester did not save it, so such a run neither
+/// gives nor takes a result.
+fn same_version(leader: &Value, r: &Value) -> bool {
+    let unknown = |r: &Value| {
+        r["version"].is_null() && matches!(r["purpose"].as_str(), Some("artifact" | "release"))
+    };
+    if unknown(leader) || unknown(r) {
+        return false;
+    }
+    leader["version"].is_null() || r["version"].is_null() || leader["version"] == r["version"]
+}
+
 pub(super) async fn admit(
     h: &dyn Hub,
     r: &Value,
@@ -60,7 +73,9 @@ pub(super) async fn admit(
                 && d.value["fingerprint"] == name
                 && d.value["replaced"].is_null()
                 && !plan::is_replacement(r)
+                && same_version(&d.value, r)
                 && crate::asker::of(&d.value).is_ok()
+                && in_force::why(h, &d.value, &Value::Null).await?.is_none()
             {
                 let how = if d.value["status"] == "fail" || attached.as_ref() == Some(&d.name) {
                     ReuseKind::Attached

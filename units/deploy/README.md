@@ -10,8 +10,12 @@ The unit links the kit and has its own Cargo workspace.
 Run `hgl-ai-deploy serve` once and `hgl-ai-deploy agent` per host.
 The kit host file's `[deploy]` section supplies `host`, `repo`, `hub`,
 `credential` and `keys.install` (public NKeys). Only the service needs
-a separate signing credential at `signer`. The contracts are those that the
-program was built with. A `contracts` setting has no effect.
+a separate signing credential at `signer`. At SIGTERM the service finishes the
+message in hand and exits 0. One that is not done within `[kit] stop_for` goes back
+to the hub at once (kit README, "Stopped by SIGTERM"). A stop for a replaced binary
+has no such limit, also where SIGTERM comes during it.
+The contracts are those that the program was built with. A `contracts` setting
+has no effect.
 
 Both service and agents read a unit's `unit.toml` for installation permissions
 and the release's `release.toml` to check package inputs against
@@ -40,7 +44,9 @@ rolls independently. A unit needs a complete artifact and full release-test
 pass for every platform in its landing. A package also needs a full
 release pass for each exact artifact it packs on that platform, including
 older versions. Deploy status keeps the last admission failure per unit
-in `stalled` while other units roll. A unit whose order ended before the
+in `stalled` while other units roll, and `ways` has the command that gets a unit past
+what holds it, where there is one. For a signed order that is the way to its version, also
+where the fleet wants another one. A unit whose order ended before the
 install, such as one whose builder is offline, is there too. It gets its next
 order after every other unit that can roll. A new build of it does not wait.
 
@@ -97,8 +103,9 @@ before it can use dependent evidence. A new input cannot repair an old
 package or verdict. When the parent is still in force, deploy waits for a
 new package or release verdict. In deploy status, `waiting` maps the held
 build or run to the retry that caused the wait. An ID mapped to itself
-records a permanent still-in-force refusal. Other units can roll meanwhile, and a
-request for one goes before an ordinary request whose version has no proof yet.
+records a refusal because the work is still in force, whatever command the producer
+adds to it. Other units can roll meanwhile, and a request for one goes before an
+ordinary request whose version has no proof yet.
 
 After the dependency passes, the operator can run
 `hgl-ai deploy recover ID --reason TEXT` with the held package or run ID.
@@ -128,14 +135,18 @@ the bridge publishes it. To move a contract to another unit, use
 `hgl-ai deploy override roll`.
 
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
-`hgl-ai restart HOST`. Restart waits for the agent's decision, which
+`hgl-ai restart HOST`. `restarts` in deploy status has the `hgl-ai hold clear` for each
+restart that is not done, also of a host without a report. The `hgl-ai restart` that waits
+for a hold which is cleared goes on waiting where the bridge of the host has answered, as the restart then
+still comes. Else it ends with an error, and `restarts` of the host shows whether one came. Restart waits for the agent's decision, which
 waits for a roll under way on that host but not for a broken unit. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
 marked artifact, give `--build BUILD` for each platform on which a host runs
 the unit. Other platforms of the gate need no build. An override can
 set aside release tests. Each target platform must still be in the landing
 and the version's installation manifest. An override stays queued until each
-host has the build. It ends when a host joins on a platform that it has no
+host has the build. One that cannot go, such as one whose build was replaced, lets the
+other overrides go first. It ends when a host joins on a platform that it has no
 build for, when only hosts that get no order now are left, and when no host runs
 the unit any longer. `closed` then has the reason.
 
@@ -165,6 +176,33 @@ the order's ID in `flight` of deploy status. There are two such cases:
   A broken unit whose version nobody can tell then holds another roll only by the
   contracts of the two versions of that order and of the prior one in the report.
 
+An install that is still under way after twice `helper_seconds`, 20 minutes by default,
+makes its unit `broken`, too. Once the helper is done or gone, the flight can be ended. Until then `end` is refused, whatever version is there.
+
+An order that the agent cannot begin ends by itself, with nothing installed, and the
+other units go first: its signer is not in the host's `keys.install`, its confirmation
+through `req.deploy.roll` was refused, or the helper gave no status for `inspect_seconds`.
+Where a refused confirmation finds a switch half done, the unit is `broken` instead.
+
+Where rules refuse the pin of a roll-back, the flight stays open and the agent asks
+again. `ways` has the `hgl-ai rules set pins.UNIT` that sets the pin by hand. The agent
+then goes on with that one.
+
+After the set was restored, a host can have a unit in the middle of an order that the set
+no longer has. The report has that order (`order`), and the service puts it in `ended`: the
+agent takes it back, or waits for the repair of a broken unit, and the host then gets orders
+again. The other hosts do meanwhile. A flight in that set which its host has finished before
+is dropped, and its request ends for the other hosts, too. An agent that sees the set
+before the service does so changes nothing until its own order is there. A report from
+an older agent does not have the order.
+That host gets none, and `stalled` names the host and unit.
+
+An order in a host's report that is newer than each order of the set also shows that the set
+was restored. Its overrides can have been carried out since, and rolled back, so they end
+with that reason in `closed`. Ask again for one that was not. Its flight ends in the same
+way, unless the host is in the middle of it. An agent begins no order that is older than
+one that any host has had, and none while a host's report is unreadable.
+
 Any other flight is refused. The request is in `ends` of deploy status until a
 tick decides it, at the latest after `wait`. The command shows `pending` and the
 request's ID after `ask_seconds`. Give the same `--id` again for the outcome.
@@ -180,6 +218,32 @@ override was taken, or a later roll. So is what a signed order rolled, once
 each host with the unit has that version. A signed order is for one host: while
 another one has a different version and that is wanted, it ends with a reason
 in `closed`, unless the rules pin the unit at the order's version.
+
+### Rights on the hub
+
+A new version can need rights on the hub that the one before did not have. Last of all
+before each order the service runs `install rights` (units/install) on the hub's host. It
+names the unit's versions in use: wanted, installed and kept on any host, and the one to
+order. It gives the files from their build records. A right goes with the last version in
+use that has it.
+
+`installer` in `[deploy]` of the service's host file is the path of `hgl-ai-install` of the
+same login, read at the start. Left out, it is where install stages that command,
+`.local/bin/v3/units/install/bin/hgl-ai-install` in the login's home. Health warns with
+`rights` where no file is there.
+
+- The unit waits while there is no installer or it fails, and while the hub lacks a right
+  of the unit's own that this version needs. `stalled` in deploy status has the reason.
+  Each tick asks again, so after `install apply` the roll goes on by itself. Other units go
+  on, unless the unit has the version on one host already.
+- It also waits if no build record has the version's files, as nobody knows its rights
+  then. That holds for a version that the host has or kept, too: while the unit was not in
+  the agent's settings, a right that only this version has can have gone.
+- A left-out right of the operator's or of the hub's settings holds nothing.
+- An override asks too, and rolls whatever the answer. `stalled` then has what is missing.
+  It is the way on, also for a rollback, while the installer cannot run.
+- A unit that a host's agent no longer has does not count for that host. A version that
+  runs there by hand can lose a right that no other version in use has.
 
 ## Limits
 
@@ -208,12 +272,13 @@ is a setting in `[deploy.limits]` of the host file:
 | `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. The larger of the service's figure and the one in the host's report counts. |
 | `fetch_save_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
 | `helper_seconds` | 600 | One call of the helper, an install too. Keep it above `manager_seconds` of a user pair. |
-| `inspect_seconds` | 150 | For an inspection after an install or a roll-back, with its retries. |
+| `inspect_seconds` | 150 | For an inspection before or after an install or after a roll-back, with its retries. They share this one deadline: the agent then stops waiting and the command is cancelled, but its process can take a little longer to be gone. |
 | `inspect_every_seconds`, `inspect_once_seconds` | 5, 15 | Between two of those retries, and the most for one inspection. |
 | `ready_seconds` | 120 | A daemon that started and is not ready for so long has failed. `health_seconds` if that is less. |
 | `ask_seconds` | 30 | One request to another unit, a health question too. A command takes the figure of the set. |
 | `command_health_seconds` | 30 | The health command of a unit that is no service. It also ends with what is left of `health_seconds`. |
 | `reboot_seconds` | 30 | The reboot helper. |
+| `rights_seconds` | 120 | One `install rights` before an order. Keep it above `reload_seconds` of the hub's profile. |
 | `behind_seconds` | 3600 | Health has `behind` for a host that lacks a wanted version for longer. |
 | `binary_every_seconds` | 30 | Between two looks of the service and the agent for their own new program. They end at the second look that shows it. A change counts at once, from the last look. |
 | `exit_poll_milliseconds` | 20 | Between two looks whether a helper has ended, once its output has. |
@@ -229,6 +294,7 @@ checked together: `0 < rest < retire < warn < pressure <= 0.926`,
 `0 < health_every_seconds <= health_restored_seconds <= health_seconds`,
 `own_end_seconds`, `authorisation_seconds`, `inspect_seconds`, `ask_seconds`,
 `command_health_seconds` and `reboot_seconds` at most `helper_seconds`,
+`rights_seconds` at most `missing_round_seconds`,
 `inspect_every_seconds` and `inspect_once_seconds` at most `inspect_seconds`,
 `2 * binary_every_seconds <= max(own_end_seconds, health_seconds)`,
 `max(helper_seconds, health_seconds) + 120 + fetch_save_seconds <= missing_round_seconds <= 86400`,
@@ -372,11 +438,15 @@ the run that failed began with the program that is there now. So a crash of the
 old agent after the install puts nothing back: the new one starts. The file is
 removed before the report says that the order is over, so a later crash puts
 nothing back. If it cannot be removed, the order stays open and the agent tries
-again in each round. A refused order is still refused then. A `broken` order is
-open too: what is installed can be a version that does not start, so its way back
-stays until the order is ended. An agent that finds no such order at its start
-removes it too. An older version does not: roll back to one only with an operator
-watching.
+again in each round. A refused order is still refused then, as the report has the
+refusal before the file is removed. A `broken` order is open too: what is installed
+can be a version that does not start, so its way back stays until the order is
+ended. An agent that finds no such order at its start removes it too. An older
+version does not: roll back to one only with an operator watching.
+
+For any unit, a crash before a refusal is saved can make it an interruption. The
+request of an override or a rollback then orders again, up to `interruptions`. An
+externally signed order ends at its first interruption.
 
 systemd does not say why the new agent failed. If the hub is away as it starts, a
 good version also counts as failed.
@@ -384,15 +454,14 @@ To clear its pin is not enough, as its build stays in `failed_builds`. That
 version comes back only by `hgl-ai deploy override roll`, and a later landing
 rolls once the pin is gone.
 
-The exported root helper is Linux-specific. Each unit has its own protected
+A Mac has a root helper of its own, see The helper of a Mac. On Linux each unit has its own protected
 directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
 `deploy_user`, `binary`, `stage` and optionally `manager` and `hands_over`, one key and value
 per line. A service names its pair program as `manager`, see Service pairs.
 The service manager must drain on stop. A drain can be
 cut off after it chose the new slot. A later roll-back then finishes that
 switch and starts the new slot on the version put back. If the helper cannot
-do so within `health_seconds`, the unit is broken, with the reason. A macOS
-installation needs a native helper implementing the same verbs and receipts.
+do so within `health_seconds`, the unit is broken, with the reason.
 The agent checks a fresh up event for the host and boot, then requests health
 from that host. Two records are of one boot if their `boot_id` is equal, also
 after the clock was set. Only where a side has none is the time in `boot`
@@ -493,10 +562,144 @@ must start as a standby beside the old one.
 A failed service is set back to idle after it is retired or abandoned, so that
 the next roll can use its slot. Its log stays.
 
+### The helper of a Mac
+
+`hgl-ai-deploy-mac`, a program of this unit's build, is the root helper on macOS. It has the
+same verbs, receipts, `private` journal and signed-order path as the Linux one: the agent
+calls it with `sudo -n`, by the same three forms (`--supervised status|check`, `--reserved
+install`, a lone verb). It has no `install-idle`: on a Mac root starts the first slot, so the
+login never has a pair that is not in use. No argument is a path, label, account or command,
+and it never runs what it installs: launchd starts that, as the role of the definition.
+
+Install (#2412) supplies for each unit, all of root, with no write permission or ACL for
+others, also on each parent directory:
+
+| Path | Mode | Holds |
+| --- | --- | --- |
+| `DIR/hgl-ai-deploy` | 0755 | a reviewed copy of `hgl-ai-deploy-mac`. The agent never replaces it. |
+| `DIR/profile` | 0644 | `deploy_user`, `stage`, `binary`. For a service also `manager launchd-pair`, and `hands_over yes` where the unit has it. |
+| `DIR/private`, `binary`, `stage` | as for Linux | the same. `private/slot` only for a service. |
+| `DIR/labels` | 0644 | `LABEL-A LABEL-B` |
+| `DIR/service-user` | 0644 | `ROLE UID`: not root, and not in `admin` or `wheel` |
+| `DIR/a.plist`, `DIR/b.plist` | 0644 | the definitions of the two slots |
+| `DIR/manager_seconds` | 0644 | optional, as for a user pair |
+| `LABEL-A.pair.plist` in `LaunchDaemons` of `/Library` | 0644 | at first a copy of `DIR/a.plist` |
+
+Each definition has its
+own `Label`, `UserName` the role, `ProgramArguments` that begin with `binary`, `RunAtLoad`
+true, `KeepAlive` true or `{SuccessfulExit = false}`, and an `ExitTimeOut` above 0, as long
+as the work of the unit can take: launchd's own is 20 seconds, and it then kills. `GroupName`
+and `Disabled` are refused, and so is a `Program` other than `binary`. Then root loads the
+pair file once with `launchctl bootstrap system`, and `sudo DIR/hgl-ai-deploy verify` has to
+end with `ready to roll`.
+
+The grant of the deploy login is for these exact command lines and no other, without
+`SETENV`: `DIR/hgl-ai-deploy` with `--supervised status`, `--supervised check`, `--reserved
+install` and `rollback`, and for a service also `selection`, `start-a`, `start-b`, `drain` and
+`abandon`. It has no shell, `launchctl` or file tool. The `reboot` helper of
+`[deploy.agent]` is another program with its own grant, see The reboot helper of a Mac.
+
+After that the agent alone changes `binary`, `private` and the pair file, by a proved
+order. A new helper, definition, label, role, profile or grant is a step of the owner.
+
+**The pair.** An idle slot is not loaded in launchd. Only the pair file is in its boot
+directory, and a switch replaces that by one rename. So a restart of the host at any moment
+starts one slot, never both or none. A lost reply of launchd is settled by a look at the
+service. A failed look is an error, never an idle slot, and a stop that launchd did not answer
+in time is no stop: it is asked again, else the switch stays open for the next `drain`.
+
+**Readiness.** The kit sends no `READY=1` on macOS. `start` thus asks that the
+slot's process runs and stays for two seconds. A process that ends sooner fails the start. That
+it serves is the agent's proof: `up` and health of that very process. The agent leaves its PID
+as `proved` in the stage, and `drain` keeps the slot that has this process and retires the
+other. That is the old slot if the host started again before the drain, as launchd then
+started that one from the new program. `drain` starts nothing, and with no such process it
+refuses. Each proof serves one drain.
+
+**Hand-over.** With `hands_over yes` the rules of Service pairs hold. The helper knows the
+version of a process by the file that it was started from (`lsof`), as `private/images`
+notes each installed file with its SHA-256. The program must be Mach-O. Replacing `binary`
+by hand makes the next install refuse, until the service has started from the new file.
+SIGKILL goes to a label (`launchctl kill`), and only once launchd was told to unload it, as
+it then starts no other process there. So only a process that was seen to run the version
+taken back can get it.
+
+`abandon` prints `pending` if a process that was told to stop still works after 30 seconds: one
+of the version put back that started just before, or any of a unit that does not hand over. It
+notes the slots that have to end in `private/ending`, and handles each one whatever becomes of
+the other: each has its own part of `manager_seconds`, and the start comes last. The agent stays in `rolling_back` and asks again at each
+pass, however long the work takes, until the slot runs again. launchd ends the process at the
+latest after its `ExitTimeOut`. Until then `install` refuses. A restart of the host settles it
+too. If `abandon` fails for `health_seconds` the unit is broken, as on Linux: repeat it by hand
+(`sudo DIR/hgl-ai-deploy abandon`), then end the order.
+
+An old process that worked on through a roll-back publishes no second `up`. `abandon` prints
+`alone` if at its end only the selected slot is loaded. The agent then takes a health answer
+with the commit put back as the proof. Without that word, as on Linux, it wants a new `up`.
+
+**Deploy itself.** The new agent runs as on Linux: the old one ends once it sees the new
+file. launchd has no `ExecStopPost`, so the agent's service starts a guard, which starts the
+agent: `DIR/hgl-ai-deploy guard LOCK.rolling`, with `DIR` that of deploy and `LOCK` the `lock`
+of `[deploy.agent]`. It runs `binary agent`, passes SIGTERM on and ends with its status. It
+puts the version before back, by `rollback` of the same grant, if all of this holds:
+
+- the agent failed, or ended with any status before it was ready, or was not ready in 300
+  seconds. Told to stop, or status 0 or 75 once ready, is no failure;
+- `LOCK.rolling` names the version that the helper has now;
+- that run began with the program that is installed now.
+
+Then it ends with an error, and launchd starts it again. If the helper refuses, the next
+failure repeats this. Install supplies the definition, of root in `LaunchDaemons` of
+`/Library`: `UserName` the deploy login, never root (the guard refuses it),
+`ProgramArguments` as above, `HGL_AI_HOST_FILE` and the agent's other variables, `RunAtLoad`
+true, `KeepAlive` `{SuccessfulExit = false}` and an `ExitTimeOut` above 0. sudo needs no line
+for `guard`.
+
+From v2, as #2681 names it at `9fb8f993`: the pair journal, the lost reply, the statuses of a
+service that is not loaded and the wait for a label's end of
+`crates/install/src/client/macos-install.sh`, the doubles of `macos-test.sh` and the
+selection of `service/daemon_pair.rs`. Not carried: accounts, homes, logs, login items, the
+ready file, the drain by SIGHUP (launchd's own stop is SIGTERM, which v3 takes) and
+the enabled state of a label, which a restart between two changes could leave on for both.
+
+Not yet seen on a real Mac, so for the operator to check before the first automatic roll:
+sudo's hand-over of the socket and of the locked file, the output of `launchctl print`, `bootout`
+and `kill` of a service that drains for long, `lsof` for a replaced program, a restart of the
+host in a switch, and the guard under launchd.
+
+### The reboot helper of a Mac
+
+`hgl-ai-reboot-mac`, a program of this unit's build, restarts the host for a planned restart.
+Root places a reviewed copy, which the agent never replaces:
+
+| | |
+| --- | --- |
+| Path | `/opt/hgl-v3/units/deploy/hgl-ai-reboot` |
+| Owner, mode | root (UID 0), 0755 |
+| `[deploy.agent]` | `reboot = "/opt/hgl-v3/units/deploy/hgl-ai-reboot"` |
+
+The sudo line, with `UID` the number of the deploy login:
+
+```
+#UID ALL=(root) NOPASSWD: NOSETENV: /opt/hgl-v3/units/deploy/hgl-ai-reboot reboot
+```
+
+The agent runs `/usr/bin/sudo -n -- PATH reboot` and waits `reboot_seconds`. The helper takes
+that one word: anything else ends with status 2. As `hgl-ai-deploy-mac` does, it refuses
+unless it runs as root and its file and each parent directory are no links, belong to root and
+give others no write permission, also by an ACL. Then it runs `/sbin/shutdown -r now`, once,
+with nothing of the caller's environment. A failure of `shutdown` is its own.
+
+It does not wait for the restart: `shutdown` leaves a process behind that does it. Not yet
+seen on a real Mac, so for the operator to check: that this process outlives sudo, and one
+planned restart (`hgl-ai restart HOST`).
+
 ## Verification
 
 Run `sh ci/v3-gate.sh deploy` at the repository root. Paused-time tests
-exercise interruption, replacement, pins and reboot decisions. Integration
+exercise interruption, replacement, pins and reboot decisions. The Mac's helper runs on real files with a scripted
+launchd and shutdown, on both platforms: whole rolls, and one cut off before each lasting change, with
+and without a restart of the host. Integration
 starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
 users, with real user managers that see only the test's own units, and with

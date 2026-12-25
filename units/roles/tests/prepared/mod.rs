@@ -2,9 +2,16 @@
 //! before its `accepted`, and no answer in between loses whose work is whose.
 use super::*;
 use std::{
-    net::{TcpListener, TcpStream},
-    process::{Child, ChildStdin},
+    io::Read as _,
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::process::ExitStatusExt as _,
+    process::{Child, ChildStdin, Output},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
+    time::Duration,
 };
 
 pub const TOKEN: &str = "0123456789abcdef";
@@ -13,16 +20,80 @@ const FIRST: &str = "20261219T100000Z-host-a-impl-demo-12-1-1";
 const SECOND: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
 const THIRD: &str = "20261219T120000Z-host-a-impl-demo-12-1-3";
 
+/// A child that one thread waits for and another can kill. It is reaped under the lock
+/// alone, so a kill reaches it or nobody.
+#[derive(Clone, Default)]
+pub struct Shared(Arc<Mutex<Option<Child>>>);
+
+impl Shared {
+    /// Nothing where there is no child, or where it is reaped.
+    fn kill(&self) -> std::io::Result<()> {
+        self.0.lock().unwrap().as_mut().map_or(Ok(()), Child::kill)
+    }
+
+    fn set(&self, child: Child) {
+        *self.0.lock().unwrap() = Some(child);
+    }
+
+    /// As [`Child::wait_with_output`], with the lock free until the child has ended.
+    fn output(&self) -> Output {
+        let (pid, mut out, mut err) = {
+            let mut held = self.0.lock().unwrap();
+            let child = held.as_mut().unwrap();
+            let (out, err) = (child.stdout.take(), child.stderr.take());
+            (child.id(), out.unwrap(), err.unwrap())
+        };
+        let stderr = thread::spawn(move || {
+            let mut text = Vec::new();
+            err.read_to_end(&mut text).unwrap();
+            text
+        });
+        let mut stdout = Vec::new();
+        out.read_to_end(&mut stdout).unwrap();
+        let stderr = stderr.join().unwrap();
+        loop {
+            // SAFETY: waitid(2) writes only `info`, for which zeros are valid. With WNOWAIT
+            // the child stays unreaped, and its id its own.
+            let seen = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
+            };
+            if seen == 0 {
+                break;
+            }
+            // A signal can interrupt it, as `Child::wait` allows for too.
+            let e = std::io::Error::last_os_error();
+            assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "waitid: {e}");
+        }
+        let status = self.0.lock().unwrap().as_mut().unwrap().wait().unwrap();
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+/// Wakes the listener at this address when it goes, also by a panic, so that nobody waits
+/// there for a role that nobody watches.
+pub struct Wake(pub SocketAddr);
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        // Refused where the listener is gone, and then nobody waits.
+        let _ = TcpStream::connect(self.0);
+    }
+}
+
 /// The role that waits for its reply.
 pub struct Asking {
-    pid: i32,
+    role: Shared,
     stdin: ChildStdin,
 }
 
 impl Asking {
     pub fn kill(&self) {
-        // SAFETY: the child is not reaped before it is dead.
-        assert_eq!(unsafe { libc::kill(self.pid, libc::SIGKILL) }, 0);
+        self.role.kill().unwrap();
     }
 }
 
@@ -40,19 +111,27 @@ pub fn refuse(p: &Value) -> Option<String> {
     Some(json!({ "refused": no }).to_string())
 }
 
-/// Answer the one request of a connection; none where the role has ended.
+/// Answer the next request but a read of the rules; none where the role has ended. The rules
+/// here place no layer.
 pub fn serve(
     listener: &TcpListener,
     reply: impl FnOnce(&Value) -> Option<String>,
 ) -> Option<Value> {
-    let (mut stream, _) = listener.accept().unwrap();
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).unwrap();
-    if line.is_empty() {
-        return None;
-    }
-    let request: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(request["token"], TOKEN);
+    let (mut stream, request) = loop {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        if line.is_empty() {
+            return None;
+        }
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["token"], TOKEN);
+        if request["read"] != json!({"doc":"doc.rules"}) {
+            break (stream, request);
+        }
+        let rules = json!({"ok":{"revision":7,"value":{"context":{}}}});
+        writeln!(stream, "{rules}").unwrap();
+    };
     let mut record = json!({"request":request,"reply":{"error":"none"}});
     let errors = check("cmd.bridge.prepared.v1", &record);
     assert!(errors.is_empty(), "{errors:?} {record}");
@@ -105,14 +184,16 @@ impl Fixture {
             .spawn()
             .unwrap();
         let mut asking = Asking {
-            pid: role.id() as i32,
+            role: self.asking.clone(),
             stdin: role.stdin.take().unwrap(),
         };
+        // Before the reply, which can kill it.
+        self.asking.set(role);
+        let role = self.asking.clone();
         // Its end wakes the listener, whether it asked or not.
         let done = thread::spawn(move || {
-            let output = role.wait_with_output().unwrap();
-            drop(TcpStream::connect(address).unwrap());
-            output
+            let _wake = Wake(address);
+            role.output()
         });
         let prepared = serve(&listener, |p| reply(p, &mut asking));
         if prepared.is_some() {
@@ -435,33 +516,136 @@ fn a_hygiene_refusal_that_only_a_round_end_meets_is_the_reason_of_its_failure() 
     );
 }
 
+/// Longer than any wait on a loaded host, and shorter than the silence that ends the whole
+/// test program without a word of where it stood.
+const HANG: Duration = Duration::from_secs(120);
+
+/// For a stopped wait to reap its process.
+const REAP: Duration = Duration::from_secs(30);
+
+/// What `wait` gives. One that never ends fails the test by its name, `what`.
+fn within<T: Send + 'static>(what: &str, wait: impl FnOnce() -> T + Send + 'static) -> T {
+    within_or(what, || {}, wait)
+}
+
+/// The same, where `stop` ends the process that a hanging `wait` waits for.
+fn within_or<T: Send + 'static>(
+    what: &str,
+    stop: impl FnOnce(),
+    wait: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (done, ended) = mpsc::channel();
+    let waiting = thread::spawn(move || {
+        let _ = done.send(wait());
+    });
+    // test-sleeps: exception: a hang guard around an event wait, to name the one that hangs
+    match ended.recv_timeout(HANG) {
+        Ok(got) => got,
+        Err(RecvTimeoutError::Timeout) => {
+            stop();
+            // test-sleeps: exception: a hang guard around the end of the stopped wait
+            let _ = ended.recv_timeout(REAP);
+            panic!("still waiting after {HANG:?}: {what}")
+        }
+        // It panicked: its own words are the failure.
+        Err(RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(waiting.join().unwrap_err())
+        }
+    }
+}
+
+/// The first role, until [`First::end`].
+struct First {
+    role: Option<Child>,
+    hold: fs::File,
+}
+
+impl First {
+    /// Kill it while it waits for its `tree free`, and then let that go on.
+    fn end(mut self) {
+        let role = self.role.as_mut().unwrap();
+        role.kill().unwrap();
+        let status = role.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
+        self.hold.write_all(b"go\n").unwrap();
+        self.role = None;
+    }
+}
+
+/// A failed test leaves neither the role nor its `tree free`, as far as it can. It waits for
+/// neither: that could keep back the failure.
+impl Drop for First {
+    fn drop(&mut self) {
+        if let Some(mut role) = self.role.take() {
+            let _ = role.kill();
+            let _ = self.hold.write_all(b"go\n");
+            let _ = thread::Builder::new().spawn(move || role.wait());
+        }
+    }
+}
+
 /// Killed after its push, before its result: only the journal has its turn id.
 #[test]
 fn a_writer_that_died_after_its_push_is_still_named() {
-    let f = Fixture::new();
-    for name in ["hold", "started"] {
-        f.fifo(name);
-    }
+    let f = within("the fixture is made", || {
+        let f = Fixture::new();
+        for name in ["hold", "started"] {
+            f.fifo(name);
+        }
+        f
+    });
     fs::write(f.root.join("hold-on"), "free").unwrap();
+    // Open for both, so that neither end of a pipe waits for the other to open.
+    let open = |name: &str| {
+        let mut both = fs::File::options();
+        both.read(true).write(true);
+        both.open(f.root.join(name)).unwrap()
+    };
+    let (hold, both) = (open("hold"), open("started"));
+    let mut started = BufReader::new(fs::File::open(f.root.join("started")).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut cmd = f.bound_command(&turn(FIRST, None), &listener);
-    let mut role = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    serve(&listener, accept).unwrap();
-    let mut started = BufReader::new(fs::File::open(f.root.join("started")).unwrap());
-    let mut line = String::new();
-    started.read_line(&mut line).unwrap();
-    role.kill().unwrap();
-    role.wait().unwrap();
-    // Let the orphaned `tree free` end before the next turn.
-    fs::write(f.root.join("hold"), "").unwrap();
-    while started.read_line(&mut line).unwrap() > 0 {}
-    let head = f.head();
-    let (r, p) = f.accepted(&turn(SECOND, Some(json!({"turn":"evt-first"}))));
-    f.pushed(&r);
+    let first = First {
+        hold: hold.try_clone().unwrap(),
+        role: Some(
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ),
+    };
+    within("the first role asks the bridge", move || {
+        serve(&listener, accept).unwrap()
+    });
+    let mut started = within("the first role starts `tree free`", move || {
+        let mut line = String::new();
+        started.read_line(&mut line).unwrap();
+        assert_eq!(line, "held\n");
+        started
+    });
+    within("the killed role ends", move || first.end());
+    // The orphaned `tree free` ends before the next turn. From here on it alone has
+    // `started` open for writing; `hold` stays open here, so that its line is not lost.
+    drop(both);
+    within("the orphaned `tree free` ends", move || {
+        let mut rest = String::new();
+        started.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "");
+    });
+    drop(hold);
+    let (f, head) = within("Git reads the head", move || {
+        let head = f.head();
+        (f, head)
+    });
+    let asking = f.asking.clone();
+    let stop = || {
+        let _ = asking.kill();
+    };
+    let (f, r, p) = within_or("the second turn ends", stop, move || {
+        let (r, p) = f.accepted(&turn(SECOND, Some(json!({"turn":"evt-first"}))));
+        (f, r, p)
+    });
+    within("Git shows the second turn's push", move || f.pushed(&r));
     let cp = &p["checkpoint"];
     assert_eq!(
         (&cp["committed"], &cp["pushed"]),

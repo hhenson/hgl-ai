@@ -2,17 +2,18 @@
 use super::*;
 use std::sync::Mutex;
 
-type Event = futures::future::BoxFuture<'static, ()>;
+pub(crate) type Event = futures::future::BoxFuture<'static, ()>;
 
-/// What this unit reads (a name and null) or has written (with its value).
-type Call = fn(&str, &Value) -> bool;
+/// What this unit reads (a name, or a prefix, and null) or has written (with its
+/// value).
+pub(crate) type Call = fn(&str, &Value) -> bool;
 
 pub(super) struct Altered {
     pub hub: Arc<dyn hgl_ai_kit::Hub>,
     // The first write of the waits document lands while its watch opens,
     // after the watch found no key and before it began.
     pub race: Mutex<Option<Event>>,
-    // This happens once, before the first such read or after such a write.
+    // This happens once, before the first such read or after such a list or write.
     pub during: Mutex<Option<(Call, Event)>>,
     // EVT places the stream no longer holds.
     pub expired: std::collections::BTreeSet<u64>,
@@ -76,7 +77,7 @@ async fn begin(reads: &Mutex<(usize, usize)>) {
 }
 
 /// The same unit, with this event during its first such call.
-pub(super) fn during(ctx: &Ctx, call: Call, event: Event) -> Ctx {
+pub(crate) fn during(ctx: &Ctx, call: Call, event: Event) -> Ctx {
     let mut ctx = ctx.clone();
     ctx.hub = Arc::new(Altered {
         during: Mutex::new(Some((call, event))),
@@ -107,7 +108,7 @@ pub(crate) fn idling(ctx: &Ctx, name: &'static str) -> (Ctx, Arc<tokio::sync::No
 }
 
 /// The same unit, and each operation that it asks of the hub.
-pub(super) fn counted(ctx: &Ctx) -> (Ctx, Arc<Mutex<Vec<String>>>) {
+pub(crate) fn counted(ctx: &Ctx) -> (Ctx, Arc<Mutex<Vec<String>>>) {
     let altered = Altered::new(ctx);
     let calls = altered.calls.clone();
     let mut ctx = ctx.clone();
@@ -209,6 +210,17 @@ impl hgl_ai_kit::Hub for Altered {
         self.reads.lock().unwrap().0 -= 1;
         read
     }
+    async fn events_tail(&self) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Place> {
+        self.hub.events_tail().await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
+        self.hub.event_next(filters, after, through).await
+    }
     async fn settled(
         &self,
         identity: &str,
@@ -294,6 +306,8 @@ impl hgl_ai_kit::Hub for Altered {
     }
     async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
         self.call("doc_keys", prefix);
-        self.hub.doc_keys(prefix).await
+        let keys = self.hub.doc_keys(prefix).await?;
+        self.meet(prefix, &Value::Null).await;
+        Ok(keys)
     }
 }

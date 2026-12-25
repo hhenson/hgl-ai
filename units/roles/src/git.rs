@@ -1,10 +1,15 @@
 //! A thin runner over the `git` command line (docs/design.md §1: no git library).
 
 use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::{Result, TreeError, child::Stop};
+use crate::{
+    Env, Result, TreeError,
+    child::Stop,
+    limits::{FORGE_ANSWER, GIT_BUSY_TRIES, Limits, Wait},
+};
 
 /// How to run `git`: the program and extra environment (tests isolate the user's config).
 #[derive(Debug, Clone)]
@@ -13,6 +18,14 @@ pub struct Git {
     pub(crate) script: Option<crate::scripted::Script>,
     pub program: PathBuf,
     pub env: Vec<(OsString, OsString)>,
+    /// Names the host file with the settings.
+    pub(crate) host: Stop,
+}
+
+/// Whether a program that was busy once more is started again.
+fn try_again(tries: &mut u64, host: &Stop) -> bool {
+    *tries += 1;
+    *tries < Limits::read(&host.env).count(&GIT_BUSY_TRIES)
 }
 
 impl Default for Git {
@@ -22,6 +35,7 @@ impl Default for Git {
             script: None,
             program: PathBuf::from("git"),
             env: Vec::new(),
+            host: Stop::new(&Env::new()),
         }
     }
 }
@@ -60,6 +74,7 @@ impl Git {
                 ),
                 ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             ],
+            host: Stop::new(&Env::new()),
         }
     }
 
@@ -96,26 +111,76 @@ impl Git {
         if let Some(script) = &self.script {
             return Ok(script.next(&args));
         }
+        self.when_free(|| self.command(cwd, &args, env).output())
+    }
+
+    /// Give what a command prints to `read` as it comes: it can be more than the memory
+    /// holds. An error where the command fails, whatever `read` made of it.
+    pub(crate) fn read_env<T>(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        env: &[(&str, &OsStr)],
+        read: impl FnOnce(&mut dyn BufRead) -> std::io::Result<T>,
+    ) -> Result<T> {
+        let io = |e| TreeError::io(&self.program, e);
+        let ended = |status: std::process::ExitStatus, stderr: &[u8]| {
+            if status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(stderr);
+            Err(failed(args, status.code(), &stderr))
+        };
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            let out = script.next(args);
+            let value = read(&mut out.stdout.as_slice()).map_err(io)?;
+            return ended(out.status, &out.stderr).map(|()| value);
+        }
+        let mut child = self.when_free(|| {
+            self.command(cwd, args, env)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })?;
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped above"));
+        let mut stderr = child.stderr.take().expect("piped above");
+        // Both at once: a command that fills the one waits, and does not end the other.
+        let (value, told) = std::thread::scope(|scope| {
+            let told = scope.spawn(move || {
+                let mut told = vec![];
+                stderr.read_to_end(&mut told).map(|_| told)
+            });
+            let value = read(&mut stdout);
+            // Closed before the wait: a command that still prints ends.
+            drop(stdout);
+            (value, told.join().expect("the reader of stderr"))
+        });
+        let status = child.wait().map_err(io)?;
+        let value = value.map_err(io)?;
+        ended(status, &told.map_err(io)?).map(|()| value)
+    }
+
+    /// Start a command, again where its program was busy.
+    fn when_free<T>(&self, start: impl Fn() -> std::io::Result<T>) -> Result<T> {
         // A program exec'd while it is open for writing fails with ETXTBSY before it
         // runs (hgl-ai#1083: on a busy build host a just-written test `git` wrapper is
         // opened for writing again by another process between its write and its first
         // exec). Nothing ran, so retrying is side-effect-free; a program that stays
         // busy fails as before. No sleep: the failed spawn and a yield are the pacing.
-        let mut busy = None;
-        for _ in 0..200 {
-            match self.command(cwd, &args, env).output() {
+        let mut tries = 0;
+        loop {
+            match start() {
                 Ok(out) => return Ok(out),
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                    busy = Some(e);
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && try_again(&mut tries, &self.host) =>
+                {
                     std::thread::yield_now();
                 }
                 Err(e) => return Err(TreeError::io(&self.program, e)),
             }
         }
-        Err(TreeError::io(
-            &self.program,
-            busy.expect("busy after 200 attempts"),
-        ))
     }
 
     fn command(&self, cwd: &Path, args: &[OsString], env: &[(&str, &OsStr)]) -> Command {
@@ -136,14 +201,16 @@ impl Git {
         cmd
     }
 
-    /// [`Git::output_env`] for a command that reaches the forge, which can accept a
-    /// connection and never answer. An error where it was ended: its outcome is unknown.
-    async fn remote_env(
+    /// [`Git::output_env`] for a command that `stop` or its `limit` ends, as one that reaches
+    /// the forge, which can accept a connection and never answer. An error where it was
+    /// ended: its outcome is unknown.
+    async fn stoppable_env(
         &self,
         cwd: &Path,
         args: &[OsString],
         env: &[(&str, &OsStr)],
         stop: &Stop,
+        limit: Option<&Wait>,
     ) -> Result<std::process::Output> {
         #[cfg(test)]
         if let Some(script) = &self.script {
@@ -153,11 +220,13 @@ impl Git {
         let mut tries = 0;
         loop {
             let mut cmd = self.command(cwd, args, env).into();
-            match crate::child::output(&mut cmd, stop, Some(&crate::limits::FORGE_ANSWER)).await {
+            match crate::child::output(&mut cmd, stop, limit).await {
                 Ok(Ok(out)) => return Ok(out),
                 Ok(Err(why)) => return Err(failed(args, None, &why)),
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 200 => {
-                    tries += 1;
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && try_again(&mut tries, stop) =>
+                {
                     tokio::task::yield_now().await;
                 }
                 Err(e) => return Err(TreeError::io(&self.program, e)),
@@ -172,7 +241,8 @@ impl Git {
         S: AsRef<OsStr>,
     {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-        let out = Out::from(self.remote_env(cwd, &args, &[], stop).await?);
+        let out = self.stoppable_env(cwd, &args, &[], stop, Some(&FORGE_ANSWER));
+        let out = Out::from(out.await?);
         if out.ok {
             Ok(out.stdout)
         } else {
@@ -258,6 +328,12 @@ pub(crate) struct TreeGit {
 type GitInvocation = (Vec<OsString>, Vec<(String, OsString)>);
 
 impl TreeGit {
+    /// Run under the turn's `stop`, with the settings of its host.
+    pub(crate) fn under(&mut self, stop: Stop) {
+        self.git.host = stop.clone();
+        self.stop = stop;
+    }
+
     pub(crate) fn checkout_git_dir(&self, cwd: &Path) -> Result<Option<PathBuf>> {
         let dotgit = cwd.join(".git");
         let dir = if dotgit.is_dir() {
@@ -312,8 +388,30 @@ impl TreeGit {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
-        let out = self.git.remote_env(cwd, &args, &vars, &self.stop).await?;
-        Ok(Out::from(out))
+        let limit = Some(&FORGE_ANSWER);
+        let out = self.git.stoppable_env(cwd, &args, &vars, &self.stop, limit);
+        Ok(Out::from(out.await?))
+    }
+
+    /// [`TreeGit::run_bytes_env`] for a local command that a controller's end stops.
+    pub(crate) async fn stoppable_bytes<I, S>(&self, cwd: &Path, args: I) -> Result<Vec<u8>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let (args, vars) = self.args_env(cwd, args, &[])?;
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        let out = self.git.stoppable_env(cwd, &args, &vars, &self.stop, None);
+        let out = out.await?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(failed(&args, out.status.code(), &stderr))
+        }
     }
 
     /// [`TreeGit::run`] for a command that reaches the forge.
@@ -381,6 +479,21 @@ impl TreeGit {
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
         self.git.run_env(cwd, args, &vars)
+    }
+
+    /// [`Git::read_env`] in the checkout at `cwd`.
+    pub(crate) fn read<T>(
+        &self,
+        cwd: &Path,
+        args: &[String],
+        read: impl FnOnce(&mut dyn BufRead) -> std::io::Result<T>,
+    ) -> Result<T> {
+        let (args, vars) = self.args_env(cwd, args, &[])?;
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        self.git.read_env(cwd, &args, &vars, read)
     }
 
     pub(crate) fn run_bytes_env<I, S>(

@@ -81,7 +81,8 @@ pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
     let words = shlex::split(script).ok_or_else(invalid)?;
     let directory = |s: &str| {
         !s.is_empty()
-            && !s.starts_with('-')
+            // `cd -` and `cd -P` are no names. A path is joined to where the step is.
+            && (s.contains('/') || !s.starts_with('-'))
             && Path::new(s).components().all(|c| {
                 matches!(
                     c,
@@ -114,6 +115,23 @@ pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
     }
     Ok(commands)
 }
+/// The directory of an SDK that a step may read whole. One that holds `work`, a run's
+/// directory below the tester's root, would show the step what other runs keep there.
+fn sdk_directory(configured: Option<&String>, work: &Path) -> std::io::Result<PathBuf> {
+    let refused = |why: &str| Err(std::io::Error::other(why));
+    let Some(dir) = configured.map(Path::new) else {
+        return refused("not configured");
+    };
+    if !dir.is_absolute() {
+        return refused("its path in [tester.sdk] is not absolute");
+    }
+    // cap takes no link, and a host may configure one.
+    let dir = dir.canonicalize()?;
+    if work.starts_with(&dir) {
+        return refused("its path in [tester.sdk] holds the tester's root");
+    }
+    Ok(dir)
+}
 impl Local {
     fn step_roots(&self, ws: &Workspace, step: &StepSpec) -> std::io::Result<Vec<PathBuf>> {
         let mut roots = vec![PathBuf::from(&ws.src), PathBuf::from(&ws.build)];
@@ -139,16 +157,15 @@ impl Local {
         launch.log_budget = step.log_budget;
         launch.packed = true;
         for name in &step.sdks {
-            // cap takes no link, and a host may configure one.
-            let dir = self.sdk.get(name).map(|dir| Path::new(dir).canonicalize());
-            let dir = dir.unwrap_or_else(|| Err(std::io::Error::other("not configured")));
-            let dir = dir.map_err(|e| std::io::Error::other(format!("needs sdk:{name}: {e}")))?;
+            let dir = sdk_directory(self.sdk.get(name), &self.input_root)
+                .map_err(|e| std::io::Error::other(format!("needs sdk:{name}: {e}")))?;
             launch.readable.push(dir);
         }
         launch.readable.extend(self.rustup_home.clone());
         if step.sockets {
             launch.sockets = step.scratch.as_ref().map(PathBuf::from);
         }
+        launch.terminal = step.terminal;
         let cmd = cmd(&mut launch)?;
         Ok(launch.run_piped(&cmd, spec, log, cancel))
     }
@@ -256,7 +273,8 @@ impl Executor for Local {
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
-            .with_address_limit(step.address_limit);
+            .with_address_limit(step.address_limit)
+            .with_pooled(step.pooled);
         self.run_step_cmd(
             ws,
             step,
@@ -295,6 +313,9 @@ impl Executor for Local {
         let mut out = super::Collected::default();
         let mut total = 0u64;
         let limit = target.limit;
+        // Something that matches could not be read. Whatever its name is now, the
+        // attempt can make a report of it.
+        let mut unread = false;
         // A glob matches files in a single directory. Use its ordinal
         // instead of copying absolute or child-controlled parent paths.
         for (index, p) in patterns.iter().enumerate() {
@@ -315,17 +336,20 @@ impl Executor for Local {
                 // A glob in a directory that was never produced has no matches.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => {
+                    unread = true;
                     out.reports_incomplete |= selects_xml;
                     continue;
                 }
             };
             let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
+                unread = true;
                 out.reports_incomplete |= selects_xml;
                 continue;
             };
             let mut names = Vec::new();
             for entry in entries {
                 let Ok(entry) = entry else {
+                    unread = true;
                     out.reports_incomplete |= selects_xml;
                     continue;
                 };
@@ -334,8 +358,9 @@ impl Executor for Local {
                     if n != "." && n != ".." && wildcard(&pat, n) {
                         names.push(n.to_owned());
                     }
-                } else if name.to_bytes().ends_with(b".xml") && wildcard(&pat, name.to_bytes()) {
-                    out.reports_incomplete = true;
+                } else if wildcard(&pat, name.to_bytes()) {
+                    unread = true;
+                    out.reports_incomplete |= name.to_bytes().ends_with(b".xml");
                 }
             }
             names.sort();
@@ -360,11 +385,21 @@ impl Executor for Local {
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        unread = true;
                         out.reports_incomplete |= name.ends_with(".xml");
                         let name = crate::redact::single_line(&name, 200);
                         out.left_out.push(format!("{name} {e}"));
                     }
                 }
+            }
+        }
+        // The attempt can open what is closed here, and move or rename it. The
+        // workspace was listed when it was made, so its files are known all the same.
+        if target.before && unread {
+            for (path, version) in self.states.files(ws) {
+                let seen = target.seen.files.entry(version);
+                let seen = seen.or_insert_with(|| super::Seen::of(None));
+                seen.paths.insert(path);
             }
         }
         out
@@ -473,6 +508,28 @@ fn refusal(
     }
 }
 
+impl super::Seen {
+    fn of(path: Option<PathBuf>) -> Self {
+        Self {
+            paths: path.into_iter().collect(),
+            others: super::Others::Seen,
+            digest: None,
+            unchanged: false,
+        }
+    }
+}
+
+fn file_version(meta: &std::fs::Metadata) -> super::FileVersion {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    )
+}
+
 /// Ok(None) is a previously seen version, not a missing report.
 fn copy_artifact(
     directory: &std::os::fd::OwnedFd,
@@ -483,9 +540,12 @@ fn copy_artifact(
     count: usize,
     (limit, used): (ArtifactLimit, u64),
 ) -> std::io::Result<Option<(PathBuf, u64)>> {
+    use super::Others;
     use rustix::fs::{Mode, OFlags, openat};
+    use std::collections::btree_map::Entry;
     use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
+    let report = name.ends_with(".xml");
     let mut file = std::fs::File::from(openat(
         directory,
         name,
@@ -494,22 +554,32 @@ fn copy_artifact(
     )?);
     let meta = file.metadata()?;
     let refused = refusal(&meta, count, limit, used).map(std::io::Error::other);
-    let version = (
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-    );
+    let version = file_version(&meta);
     // Inventory every version even at the limit, so retries
     // continue to exclude unchanged first-attempt reports.
     let path = dir.join(name);
-    match target.seen.entry(version) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(super::Seen { path, digest: None });
+    let aliased = || std::io::Error::other("moved, or has two names");
+    // The bytes of a file that is only handed on say nothing about its other names.
+    let mut handed_on = false;
+    match target.seen.files.entry(version) {
+        Entry::Vacant(entry) => {
+            entry.insert(super::Seen::of(Some(path)));
         }
-        std::collections::btree_map::Entry::Occupied(mut entry) if entry.get().path == path => {
-            if !meta.is_file() {
+        Entry::Occupied(mut entry) if target.before => {
+            entry.get_mut().paths.insert(path);
+            return Ok(None);
+        }
+        Entry::Occupied(mut entry) if !report && !matches!(entry.get().others, Others::Seen) => {
+            match &entry.get().others {
+                Others::Kept(kept) if *kept == path => return Ok(None),
+                Others::Kept(_) => return Err(aliased()),
+                _ => entry.get_mut().others = Others::Kept(path),
+            }
+            handed_on = true;
+        }
+        Entry::Occupied(mut entry) if entry.get().paths.contains(&path) => {
+            // One comparison is enough for all the names of a file.
+            if !meta.is_file() || entry.get().unchanged {
                 return Ok(None);
             }
             let Some(before) = entry.get().digest else {
@@ -518,15 +588,16 @@ fn copy_artifact(
             };
             let limit = meta.len() + 1;
             if copy_hashed(&mut file.by_ref().take(limit), std::io::sink())?.1 == before {
+                entry.get_mut().unchanged = true;
                 return Ok(None);
             }
-            // Not read again until the copy below is whole.
+            // Not read again until the copy below is whole. Its other names are now
+            // names of this report.
             entry.get_mut().digest = None;
+            entry.get_mut().paths = [path].into();
             std::io::Seek::rewind(&mut file)?;
         }
-        std::collections::btree_map::Entry::Occupied(_) => {
-            return Err(std::io::Error::other("moved, or has two names"));
-        }
+        Entry::Occupied(_) => return Err(aliased()),
     }
     if let Some(e) = refused {
         return Err(e);
@@ -537,7 +608,7 @@ fn copy_artifact(
     if bytes != meta.len() {
         return Err(std::io::Error::other("changed while it was copied"));
     }
-    if let Some(seen) = target.seen.get_mut(&version) {
+    if !handed_on && let Some(seen) = target.seen.files.get_mut(&version) {
         seen.digest = Some(digest);
     }
     let to = dest.join(name);
@@ -547,6 +618,52 @@ fn copy_artifact(
         ))?;
     tmp.persist_noclobber(&to)?;
     Ok(Some((to, bytes)))
+}
+
+#[test]
+fn the_names_of_an_unchanged_file_are_compared_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = dir.path().join("reports");
+    std::fs::create_dir(&reports).unwrap();
+    std::fs::write(reports.join("a.xml"), "old").unwrap();
+    std::fs::hard_link(reports.join("a.xml"), reports.join("b.xml")).unwrap();
+    let directory: std::os::fd::OwnedFd = std::fs::File::open(&reports).unwrap().into();
+    let mut seen = super::ArtifactVersions::default();
+    let mut collect = |name: &str, before: bool| {
+        let limit = ArtifactLimit::default();
+        let dest = dir.path().join(if before { "before" } else { "after" });
+        let mut target = super::ArtifactTarget {
+            before,
+            dir: &dest,
+            seen: &mut seen,
+            limit,
+        };
+        let copy = copy_artifact(
+            &directory,
+            &reports,
+            name,
+            &dest,
+            &mut target,
+            0,
+            (limit, 0),
+        );
+        copy.unwrap().is_some()
+    };
+    assert!(collect("a.xml", true) && !collect("b.xml", true));
+    assert!(!collect("a.xml", false));
+    // Other bytes of the same version: only one more comparison could tell.
+    let time = reports
+        .join("a.xml")
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::write(reports.join("a.xml"), "new").unwrap();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(reports.join("a.xml"));
+    file.unwrap().set_modified(time).unwrap();
+    assert!(!collect("b.xml", false));
 }
 
 #[test]
@@ -562,7 +679,7 @@ fn only_packed_programs_are_test_commands() {
 
 #[test]
 fn a_packed_suite_directory_can_be_one_name_but_its_program_cannot() {
-    for dir in ["units", "./units", "units/demo", "."] {
+    for dir in ["units", "./units", "units/demo", ".", "-suite/demo", "./-P"] {
         let script = format!("cd {dir} && tests/check");
         assert!(packed_command(&script).is_ok(), "{script}");
     }
@@ -570,8 +687,42 @@ fn a_packed_suite_directory_can_be_one_name_but_its_program_cannot() {
         let script = format!("cd {dir} && tests/check");
         assert!(packed_command(&script).is_err(), "{script}");
     }
+    assert!(packed_command("-suite/tests/check --all").is_ok());
     assert!(packed_command("cd units && check").is_err());
+    assert!(packed_command("cd units && -check").is_err());
     assert!(packed_command("cd units").is_err());
+}
+
+#[test]
+fn an_sdk_is_an_absolute_directory_that_does_not_hold_the_testers_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().canonicalize().unwrap();
+    let work = at.join("root/logs/run/work");
+    let sdk = at.join("sdk");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir(&sdk).unwrap();
+    let link = |name: &str, to: &Path| {
+        let link = at.join(name);
+        std::os::unix::fs::symlink(to, &link).unwrap();
+        link
+    };
+    let of = |path: &Path| sdk_directory(Some(&path.display().to_string()), &work);
+    assert_eq!(of(&sdk).unwrap(), sdk);
+    assert_eq!(of(&link("to-sdk", &sdk)).unwrap(), sdk);
+    // This one exists, wherever the test runs.
+    let e = of(Path::new(".")).unwrap_err().to_string();
+    assert!(e.contains("not absolute"), "{e}");
+    for above in [
+        PathBuf::from("/"),
+        at.clone(),
+        at.join("root"),
+        link("to-root", &at),
+    ] {
+        let e = of(&above).unwrap_err().to_string();
+        assert!(e.contains("holds the tester's root"), "{e}");
+    }
+    assert!(of(&at.join("absent")).is_err());
+    assert!(sdk_directory(None, &work).is_err());
 }
 
 #[test]

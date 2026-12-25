@@ -9,6 +9,7 @@
 
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -17,7 +18,7 @@ use chrono::Duration;
 use hgl_ai_kit::{
     Hub, HubError, Time,
     clock::{parse_stamp, utc_stamp, whole_second_up},
-    hub::{Revision, new_id},
+    hub::{Revision, is_id, new_id},
     way::Check,
 };
 use serde_json::{Value, json};
@@ -40,8 +41,12 @@ use crate::{
     waits,
 };
 
+mod base;
+mod past;
 mod prove;
 
+pub use base::{Stands, Word};
+pub use past::{Act, Asked};
 pub use prove::waits_of;
 use prove::{Looked, STEPS};
 
@@ -71,6 +76,11 @@ struct Held {
 /// Of the two checks of a run's stops: its document, and that of what it waits for.
 const WAITS: &str = "waits";
 
+/// The checks of `health` that `status` shows as stops, before the repository's name: no run
+/// could be started, and an open run that the settings do not name.
+pub const START: &str = "start-";
+pub const IDLE: &str = "run-";
+
 pub struct Preparer {
     hub: Arc<dyn Hub>,
     pub list: Arc<List>,
@@ -86,6 +96,12 @@ pub struct Preparer {
     records: Records,
     /// Why no run could be started, by repository. A run's own trouble is in its document.
     trouble: Mutex<BTreeMap<String, String>>,
+    /// The repositories whose last tag on GitHub stands for a landing that is not known: why,
+    /// and the operator's way past it.
+    unknown: Mutex<BTreeMap<String, (String, String)>>,
+    /// The repositories with a run that waits for the settings to name them, each with what
+    /// `health` says of it and the command that ends the run.
+    idle: Mutex<BTreeMap<String, (String, String)>>,
 }
 
 impl Preparer {
@@ -109,6 +125,8 @@ impl Preparer {
             wake: Notify::new(),
             records: Records::default(),
             trouble: Mutex::default(),
+            unknown: Mutex::default(),
+            idle: Mutex::default(),
         }
     }
 
@@ -129,13 +147,31 @@ impl Preparer {
     pub fn checks(&self) -> Vec<Check> {
         let mut checks = vec![self.figures.check(&self.list), self.rules.check()];
         checks.extend(self.github.check());
-        let trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
-        checks.extend(trouble.iter().map(|(repo, why)| {
+        let unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
+        checks.extend(unknown.iter().map(|(repo, (why, way))| {
             Check::warn(
-                format!("start-{repo}"),
-                format!("no run could be started: {why}"),
-                format!("mend it; the next tick tries again, or `hgl-ai release prepare {repo}`"),
+                format!("{START}{repo}"),
+                format!(
+                    "no run can be started: {why}. COMMIT is the landing that was released. In \
+                     doubt take an earlier one: what counts as released is never reviewed"
+                ),
+                way.clone(),
             )
+        }));
+        let trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+        let other = trouble
+            .iter()
+            .filter(|(repo, _)| !unknown.contains_key(*repo));
+        checks.extend(other.map(|(repo, why)| {
+            Check::warn(
+                format!("{START}{repo}"),
+                format!("no run could be started: {why}. The next tick tries it again"),
+                format!("hgl-ai release prepare {repo}"),
+            )
+        }));
+        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        checks.extend(idle.iter().map(|(repo, (what, ends))| {
+            Check::warn(format!("{IDLE}{repo}"), what.clone(), ends.clone())
         }));
         checks
     }
@@ -145,18 +181,36 @@ impl Preparer {
         self.wake.notify_one();
     }
 
+    /// The repository's entry. An error says why it is not released here.
+    fn released(&self, repo: &str) -> Result<&Entry, String> {
+        self.list
+            .release(repo)
+            .ok_or_else(|| match self.list.synced(repo) {
+                Some(_) => format!("{repo} is only synced, by the release list"),
+                None => format!("{repo} is not in the release list"),
+            })
+    }
+
     // --- Starting -----------------------------------------------------------------------
 
     /// Start a run of `repo` for the message `id`. `version`: the one that the operator
     /// named. An error is a read that failed, and nothing was written.
     pub async fn start(&self, repo: &str, id: &str, version: Option<&str>) -> Result<Started> {
+        let started = self.start_one(repo, id, version).await;
+        if matches!(started, Ok(Started::Yes)) {
+            // Whoever started it, what kept an earlier try from it is past.
+            let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+            trouble.remove(repo);
+        }
+        started
+    }
+
+    async fn start_one(&self, repo: &str, id: &str, version: Option<&str>) -> Result<Started> {
         let _busy = self.busy.lock().await;
         let no = |why: String| Ok(Started::No(why));
-        let Some(r) = self.list.release(repo) else {
-            return no(match self.list.synced(repo) {
-                Some(_) => format!("{repo} is only synced, by the release list"),
-                None => format!("{repo} is not in the release list"),
-            });
+        let r = match self.released(repo) {
+            Ok(r) => r,
+            Err(why) => return no(why),
         };
         let figures = self.figures();
         if !figures.serves(repo) {
@@ -168,17 +222,25 @@ impl Preparer {
         let mut abandoned = Vec::new();
         if let Some(doc) = &earlier {
             match &doc.run {
-                Err(e) => return no(format!("the run of {repo} cannot be read: {e:#}")),
+                Err(e) => {
+                    let way = run::way_past(repo, &doc.value);
+                    return no(format!(
+                        "the run of {repo} cannot be read: {e:#}. `{way}` ends it"
+                    ));
+                }
                 Ok(run) if run.id == id => return Ok(Started::Yes),
                 Ok(run) if !run.state.over() => {
                     let state = run.state.word();
-                    return no(format!("{repo} has a run that is not over: {state}"));
+                    let way = run::way_past(repo, &doc.value);
+                    return no(format!(
+                        "{repo} has a run that is not over: {state}. `{way}` ends it"
+                    ));
                 }
                 Ok(run) => abandoned.extend(run.abandoned.iter().map(|a| a.version.clone())),
             }
         }
-        let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
-        let view = cut::view(forge, github, r, None, &abandoned).await?;
+        let forge = self.forge.as_ref();
+        let view = self.view(r, &abandoned).await?;
         if !view.is_new(forge, r).await? {
             let tag = view.last.map_or_else(String::new, |l| l.since.tag);
             return no(format!("nothing is new in {repo} since {tag}"));
@@ -242,6 +304,11 @@ impl Preparer {
         }
         Run::read(doc.clone()).context("the new run")?;
         let key = run::key(repo)?;
+        if let Some(earlier) = &earlier {
+            past::settle(self.hub.as_ref(), repo, earlier).await?;
+        }
+        // The earlier run is over. What it left that cannot be read would stop this one too.
+        waits::clear(self.hub.as_ref(), repo).await?;
         match &earlier {
             None => self.hub.doc_create(&key, doc).await?,
             Some(earlier) => self.hub.doc_update(&key, doc, earlier.revision).await?,
@@ -350,8 +417,7 @@ impl Preparer {
             .flat_map(|run| run.abandoned.iter().map(|a| a.version.clone()))
             .collect();
         let _busy = self.busy.lock().await;
-        let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
-        let view = cut::view(forge, github, r, None, &abandoned).await?;
+        let view = self.view(r, &abandoned).await?;
         Ok(view.last.is_none_or(|last| now >= last.at + wait))
     }
 
@@ -387,10 +453,17 @@ impl Preparer {
     pub async fn advance(&self, r: &Entry) -> Option<Time> {
         let _busy = self.busy.lock().await;
         let figures = self.figures();
-        if !figures.serves(&r.repo) {
-            return None;
-        }
         let again = || Some(self.now() + figures.retry_every);
+        if !figures.serves(&r.repo) {
+            return match self.idles(&r.repo).await {
+                Ok(()) => None,
+                Err(e) => {
+                    tracing::warn!(repo = %r.repo, why = %line(&format!("{e:#}")), "not looked at");
+                    again()
+                }
+            };
+        }
+        self.set_idle(&r.repo, None);
         let began = self.now();
         let went = match self.go_on(r, &figures).await {
             Ok(next) => match self.say(&r.repo, &figures).await {
@@ -417,6 +490,54 @@ impl Preparer {
         }
     }
 
+    fn set_idle(&self, repo: &str, what: Option<(String, String)>) {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        match what {
+            Some(what) => idle.insert(repo.to_owned(), what),
+            None => idle.remove(repo),
+        };
+    }
+
+    /// Look at the run of a repository that the settings do not name, and take it no further.
+    /// `health` says that it waits. The operator is told of one that cannot be read, as of any
+    /// other: naming the repository would not mend it.
+    async fn idles(&self, repo: &str) -> Result<()> {
+        let hub = self.hub.as_ref();
+        let Some(doc) = run::of(hub, repo).await? else {
+            self.set_idle(repo, None);
+            return Ok(());
+        };
+        let unnamed = status::unnamed(repo);
+        let ends = run::way_past(repo, &doc.value);
+        match &doc.run {
+            Err(e) => {
+                let why = line(&format!("{e:#}"));
+                let what = format!(
+                    "the run of {repo} cannot be read: {why}. {unnamed} either. The command ends \
+                     the run"
+                );
+                self.set_idle(repo, Some((what, ends)));
+                self.tell_unread(repo, &doc.value, e).await?;
+            }
+            Ok(run) => {
+                let what = format!(
+                    "the run of {repo} waits: {unnamed}. Name it there, or the command ends the run"
+                );
+                let open = !run.state.over();
+                self.set_idle(repo, open.then_some((what, ends)));
+                let of = Of {
+                    repo,
+                    run: Some(stops::Run {
+                        id: &run.id,
+                        version: run.version.as_deref(),
+                    }),
+                };
+                stops::is_read(hub, &of).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn go_on(&self, r: &Entry, figures: &Figures) -> Result<Option<Time>> {
         let Some(doc) = run::of(self.hub.as_ref(), &r.repo).await? else {
             return Ok(None);
@@ -428,6 +549,19 @@ impl Preparer {
             revision: doc.revision,
             run,
         };
+        if held.run.state == State::Preparing
+            && held.run.stop.is_none()
+            && let Err(e) = self.hold(r, &held.run).await
+        {
+            if e.is::<HubError>() {
+                return Err(e);
+            }
+            let steps = ["version", "needs"].into_iter().chain(STEPS);
+            let step = steps.into_iter().find(|step| !held.run.done(step));
+            return self
+                .failed(&mut held, step.unwrap_or("reviews"), &e, figures)
+                .await;
+        }
         let mut again = false;
         loop {
             if held.run.state != State::Preparing || held.run.stop.is_some() {
@@ -444,7 +578,13 @@ impl Preparer {
                     Ok(Looked::Waits(next)) => return Ok(next),
                     Err(e) => (step, Err(e)),
                 }
-            } else if !again && !self.reviews_stand(&held.run).await? {
+            } else if !again
+                && !match self.reviews_stand(&held.run).await {
+                    Ok(stand) => stand,
+                    Err(e) if e.is::<HubError>() => return Err(e),
+                    Err(e) => return self.failed(&mut held, "reviews", &e, figures).await,
+                }
+            {
                 again = true;
                 tracing::warn!(repo = %r.repo, "a review counts no longer, by the revoked bridges");
                 let open = json!({ "state": "open", "at": utc_stamp(self.now()) });
@@ -471,17 +611,19 @@ impl Preparer {
     /// When the next one is to be told of.
     async fn tell(&self, repo: &str, began: Time, figures: &Figures) -> Result<Option<Time>> {
         let hub = self.hub.as_ref();
-        let Ok(Some(run)) = self.run(repo).await else {
+        let Some(doc) = run::of(hub, repo).await? else {
             return Ok(None);
         };
-        let waits = match waits_of(hub, &run).await {
-            Ok(waits) => Some(waits),
-            Err(e) if e.is::<HubError>() => return Err(e),
-            // What only they say is not known, so nothing of it begins or ends.
-            Err(_) => None,
+        let run = match doc.run {
+            Ok(run) => run,
+            Err(e) => return self.tell_unread(repo, &doc.value, &e).await,
         };
-        let known = waits.is_some();
-        let waits = waits.unwrap_or_default();
+        let waits = match waits_of(hub, &run).await {
+            Err(e) if e.is::<HubError>() => return Err(e),
+            waits => waits,
+        };
+        // Of those that cannot be read, nothing that only they say begins or ends.
+        let known = waits.is_ok();
         let mut met = Vec::new();
         for stall in status::stalls(&run, &waits, &self.list) {
             let Some(alert) = stall.alert else { continue };
@@ -505,6 +647,7 @@ impl Preparer {
                     ("stopped".to_owned(), None, When::Now)
                 }
                 Alert::NotRun(of) => ("not_run".to_owned(), Some(of), now),
+                Alert::Unread(of) => ("unread".to_owned(), Some(of.to_owned()), now),
                 Alert::NoReceipt(commit) => ("no_receipt".to_owned(), Some(commit), now),
                 Alert::Other { cause, of, kept } => {
                     let when = if kept { When::Held } else { later };
@@ -541,6 +684,39 @@ impl Preparer {
         // The documents say what the last look found, so what is not there is gone.
         let next = stops::keep(hub, &of, &met, |check| known || check != WAITS).await?;
         stops::send(hub, &of).await?;
+        Ok(next)
+    }
+
+    /// Tell the operator that the run's document cannot be read, once.
+    async fn tell_unread(
+        &self,
+        repo: &str,
+        value: &Value,
+        why: &anyhow::Error,
+    ) -> Result<Option<Time>> {
+        let id = value["id"].as_str().filter(|id| is_id(id));
+        let of = Of {
+            repo,
+            run: Some(stops::Run {
+                id: id.unwrap_or("unknown"),
+                version: None,
+            }),
+        };
+        let stall = status::unread_run(repo, value, why);
+        let stop = Stop {
+            cause: stops::UNREAD.into(),
+            of: Some(stops::RUN.into()),
+            step: Some(stall.step),
+            reason: line(&stall.reason),
+            command: stall.command,
+            check: "run".into(),
+            id: None,
+            at: None,
+            when: When::Now,
+        };
+        // What else the run waited for is not known.
+        let next = stops::keep(self.hub.as_ref(), &of, &[stop], |check| check == "run").await?;
+        stops::send(self.hub.as_ref(), &of).await?;
         Ok(next)
     }
 
@@ -584,16 +760,15 @@ impl Preparer {
     /// The version and its cut, where a file holds the version: found on `main`, or asked
     /// for by one issue.
     async fn version(&self, r: &Entry, held: &mut Held, figures: &Figures) -> Result<Went> {
-        let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
+        let forge = self.forge.as_ref();
         let abandoned: Vec<_> = held
             .run
             .abandoned
             .iter()
             .map(|a| a.version.clone())
             .collect();
-        let since = held.run.since.as_ref().map(|s| s.tag.as_str());
-        let mut view = cut::view(forge, github, r, since, &abandoned).await?;
-        if since.is_none() {
+        let mut view = self.view_of(r, &held.run).await?;
+        if held.run.since.is_none() {
             // Its first release, also where a tag has come since the run started.
             view.last = None;
         }
@@ -729,7 +904,13 @@ impl Preparer {
         let until = until.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
         let mut reason = line(&format!("{error:#}"));
         let command = match error.is::<Wrong>() {
-            true => "withdraw",
+            true => {
+                let entry = self.list.release(&repo).filter(|_| name == "needs");
+                if let Some(then) = entry.and_then(cut::moves) {
+                    write!(reason, ". Land the mend{then}").unwrap();
+                }
+                "withdraw"
+            }
             false if now >= until => {
                 reason.push_str(" (tried until the limit)");
                 "again"

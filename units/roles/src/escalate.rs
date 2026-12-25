@@ -1,27 +1,25 @@
 //! The controller's turn for one `note.escalate` (hgl-ai#3642): what the coordinator could
 //! not decide. It takes no tree and has no round end. Its finding is the summary of the
 //! turn's record, and what it settles goes out through the relay while it runs.
+//! A control seat's turn for the owner's words ([`crate::said`]) runs the same way.
 use crate::{
-    Env, Git, Trees,
+    Env,
+    bare::{Bare, stopped},
+    base,
     job::{Job, id},
-    launch::{self, Run},
     limits::Limits,
-    note_send::TurnHandler,
-    prepared, prompt, record,
-    redact::single_line,
-    run_lock::{Idle, RunLock},
+    prompt,
     soft_limit::Control,
-    turn::{claim_lock, fail, session},
-    work::WorkRecord,
+    turn::{fail, session},
 };
 use anyhow::{Result, ensure};
-use serde_json::{Value, json};
-use std::{fs::Permissions, io::Write, os::unix::fs::PermissionsExt as _, path::Path};
+use serde_json::Value;
+use std::io::Write;
 
-/// Why `note send` and `ask` are refused. State would show a `blocked` in place of the
-/// escalation's reason, and the answer to a question comes to no turn of this seat.
-pub const NOTHING_SENT: &str = "a controller's turn sends no note and no question. End with \
-     what you did, or what you could not do and who can: that is the summary of the turn";
+/// Why `note send` is refused. State would show a `blocked` in place of the escalation's
+/// reason.
+pub const NO_NOTE: &str = "a controller's turn sends no note. End with what you did, or what \
+     you could not do and who can: that is the summary of the turn";
 
 /// The longest `text` of note.escalate.v1, in characters.
 const MAX_TEXT: usize = 8192;
@@ -59,94 +57,44 @@ pub fn check(j: &Job) -> Result<()> {
     Ok(())
 }
 
+/// The turn of a control seat without a checkout.
 pub async fn turn(
     env: &Env,
     j: &Job,
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    // Not the key of the task's tree: a worker can have its turn there meanwhile.
-    let seat = j.seat["name"].as_str().unwrap_or_default();
-    let key = format!("{}={}={}={seat}", j.binding.host, j.repo(), j.issue());
-    let _claim = claim_lock(env, &key)?;
-    let idle = RunLock::new(env, &key)?.settle().await?;
-    let private = tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
-    let cwd = private.path().canonicalize()?;
-    let draft = record::Draft::new(j);
-    let mut result = json!({"outcome":"clean","messages":[]});
-
-    let prepared = prepared::request((&j.turn_id, j.binding.number), false, None, session(j));
-    let refused = control.prepare(&prepared).await.denied();
-    let ended = control.ended();
-    if refused.is_some() || ended.is_some() {
-        if let Some((why, ending)) = ended {
-            fail(j, &mut result, &why, Some(ending));
-        } else {
-            result["outcome"] = "prep-failed".into();
-            result["why"] = json!(single_line(&refused.unwrap_or_default(), 512));
-        }
-        result["record"] = draft.finish(j, &result, "", &cwd, None);
-        return Ok(result);
+    let (bare, idle) = Bare::take(env, j).await?;
+    let base = base::start(env, j, control).await;
+    if let Some(result) = stopped(j, control, None) {
+        return Ok(bare.finish(j, result, None));
     }
-
-    let prompt = prompt::escalate(j, &Limits::read(env), control.bridge.is_some());
-    let (mut result, run, _) = run_apart(env, j, &cwd, prompt, idle, out, control).await;
-    let ran = run.launched.then_some(&run);
-    result["record"] = draft.finish(j, &result, "", &cwd, ran);
-    Ok(result)
-}
-
-/// The run of a turn that has no checkout, in the private directory `cwd`: the turn's
-/// result without its record, the run, and what the run gave to send.
-pub async fn run_apart(
-    env: &Env,
-    j: &Job,
-    cwd: &Path,
-    prompt: String,
-    idle: Idle,
-    out: &mut dyn Write,
-    control: &mut Control<'_>,
-) -> (Value, Run, Vec<Value>) {
-    let mut result = json!({"outcome":"clean","messages":[]});
-    // The handler of every turn has a checkout. This one's is the private directory, and no
-    // operation that would use it as one is open to these roles.
-    let trees = Trees::new(cwd.to_owned(), Git::default());
-    let kept = WorkRecord::default();
-    let handler = TurnHandler {
-        job: j,
-        trees: &trees,
-        dir: cwd,
-        scope: None,
-        kept: &kept,
-        out: Default::default(),
+    if let Some(result) = bare.refused(j, control, session(j)).await {
+        return Ok(bare.finish(j, result, None));
+    }
+    let (limits, relay) = (Limits::read(env), control.bridge.is_some());
+    let task = if j.owners_words() {
+        prompt::said(j, &limits, relay)
+    } else {
+        prompt::escalate(j, &limits, relay)
     };
-    let mut run = Run::default();
-    let launched = launch::launch(env, &handler, cwd, prompt, idle, out, control, &mut run);
-    if let Err(e) = launched.await {
-        run.failed(e);
+    let prompt = prompt::start(&base) + &task;
+    let (mut result, run) = bare.run(env, j, prompt, idle, out, control).await;
+    base.state(env, j, &mut result, &run);
+    if result["outcome"] == "clean" {
+        let messages = result["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        if let Some(why) = crate::said::owes(j, messages) {
+            fail(j, &mut result, &why, None);
+        }
     }
-    if let Some(why) = &run.error {
-        fail(j, &mut result, why, run.ending.take());
-    } else if run.quota {
-        result["outcome"] = json!("quota");
-        result["why"] = json!("allowance spent");
-    }
-    if let Some(proof) = run.proof.take() {
-        result["run"] = proof;
-    }
-    if run.launched {
-        result["messages"] = json!([record::usage(j, &run)]);
-    }
-    let sent = handler.out.into_inner().messages;
-    (result, run, sent)
+    Ok(bare.finish(j, result, Some(&run)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::job::{contract, example};
+    use serde_json::json;
 
     const WITH_PR: &str = "review-route";
     const WITHOUT_PR: &str = "unavailable-fact-no-pr";
@@ -275,6 +223,7 @@ mod tests {
             "hgl-ai coordinator again",
             "does not serve it in a turn yet",
             "what you could not do and who can",
+            "hgl-ai ask --title",
             "for ESCALATION, is `about.step`",
             r#""step":"route-review-no-family-120801""#,
         ] {

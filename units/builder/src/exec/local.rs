@@ -167,6 +167,13 @@ impl Local {
         Ok(self)
     }
 
+    /// `build shell`'s lane, beside the builder service of this root: it records nothing,
+    /// and heeds the service's records.
+    pub fn beside_service(mut self) -> Self {
+        self.launcher = Launcher::observing(self.root.join("records")).on_host(self.host.clone());
+        self
+    }
+
     /// `[builder] rust_default`: the toolchain provisioned as the default of each
     /// toolchain root the lane owns (BUILD-19).
     pub fn rust_default(mut self, channel: Option<String>) -> Self {
@@ -1060,15 +1067,16 @@ impl FetchChild<'_> {
         let rust = self
             .cargo
             .filter(|cargo| crate::cache::fetch_env::rustup_proxy(cargo, path).is_none())
-            .and_then(|cargo| super::toolchain::distribution(cargo, self.home));
+            .map(|cargo| super::toolchain::distribution(cargo, self.home))
+            .unwrap_or_default();
         let more = [
             self.layout.npm_globalconfig.parent().map(Path::to_owned),
             self.rustup_home.map(Path::to_owned),
             Some(self.home.join(".cargo/bin")),
-            rust,
         ];
+        let more = more.into_iter().flatten().chain(rust);
         std::iter::once(self.checkout.to_owned())
-            .chain(more.into_iter().flatten().filter(|p| p.is_dir()))
+            .chain(more.filter(|p| p.is_dir()))
             .collect()
     }
 }
@@ -1617,8 +1625,9 @@ impl Executor for Local {
         opts: &crate::driver::Options,
         compiler: Option<&str>,
         cancel: &Cancel,
+        waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
-        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel)
+        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting)
     }
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
@@ -1765,6 +1774,7 @@ cargo fetch --offline --locked --target "$host""#;
             mem_bytes: 1 << 30,
             time: Duration::from_secs(120),
             address_limit: false,
+            pooled: false,
             macos_debug: false,
         };
         let cap = CapSpec::new(step.mem_bytes)
@@ -1849,7 +1859,8 @@ cargo fetch --offline --locked --target "$host""#;
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
-            .with_address_limit(step.address_limit);
+            .with_address_limit(step.address_limit)
+            .with_pooled(step.pooled);
         // A lane that owns its rustup home names it to every step (BUILD-19).
         let rustup = self.toolchain_dir();
         let direct = |launch: &mut super::launch::Launch| {
@@ -1987,13 +1998,16 @@ cargo fetch --offline --locked --target "$host""#;
                         continue;
                     }
                 };
+                // A command can set the mtime back, but not the ctime.
                 let version = format!(
-                    "{}:{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}:{}:{}",
                     meta.dev(),
                     meta.ino(),
                     meta.len(),
                     meta.mtime(),
-                    meta.mtime_nsec()
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec()
                 );
                 if !target.seen.insert((dir.join(&n), version)) {
                     continue;
@@ -2019,8 +2033,7 @@ cargo fetch --offline --locked --target "$host""#;
                     match copied {
                         Ok(Some(bytes)) => {
                             target.again.copied();
-                            target.spent.files += 1;
-                            target.spent.bytes += bytes;
+                            target.spent.add(bytes);
                             out.files.push(to);
                         }
                         Ok(None) => out.leave(&n, "grew over the limit while it was copied"),
@@ -2049,6 +2062,10 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn unsettled(&self) -> bool {
         self.launcher.unsettled()
+    }
+
+    fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.launcher.kept_changes()
     }
 
     fn keeps(&self, nonce: &str) -> Result<bool, HostError> {
@@ -2761,19 +2778,29 @@ mod tests {
         let archives = root.join("sources.1/archives");
         // The first start has no archive directory yet.
         assert!(!local.take_over(&Cancel::default()).unwrap().replaced);
-        std::fs::create_dir_all(archives.join(".partial-dir")).unwrap();
         let sum = "0".repeat(64);
         let partial = format!(".partial-{sum}-1-0");
+        // The publisher's name, but no regular file.
+        std::fs::create_dir_all(archives.join(format!(".partial-{sum}-1-1"))).unwrap();
         let outside = fixture.path().join("outside");
         for file in [
             &archives.join(&partial),
             &archives.join(&sum),
             &archives.join("notes"),
+            // Names that the publisher cannot make.
+            &archives.join(".partial-notes"),
+            &archives.join(format!(".partial-{sum}-1")),
+            &archives.join(format!(".partial-{sum}-1-x")),
+            &archives.join(format!(".partial-{sum}-01-0")),
+            &archives.join(format!(".partial-{sum}-1-00")),
+            &archives.join(format!(".partial-{sum}-{}-0", 1_u64 << 32)),
+            &archives.join(format!(".partial-{sum}-1-0-0")),
+            &archives.join(".partial-0-1-0"),
             &outside,
         ] {
             std::fs::write(file, b"archive").unwrap();
         }
-        std::os::unix::fs::symlink(&outside, archives.join(".partial-link")).unwrap();
+        std::os::unix::fs::symlink(&outside, archives.join(format!(".partial-{sum}-1-2"))).unwrap();
         let names = || {
             let entries = std::fs::read_dir(&archives).unwrap();
             entries
@@ -3032,6 +3059,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
             cargo: None,
         };
@@ -3090,6 +3118,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
             limit_slice: false,
             track_profile: false,
@@ -3167,6 +3196,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
         };
         for mode in [
@@ -3240,6 +3270,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            pooled: false,
             macos_debug: false,
         };
         let mut cmd = Command::new("/usr/bin/env");
@@ -3270,6 +3301,41 @@ touch "$TMPDIR/proof""#
         };
         let reads = child.readable("".as_ref());
         assert_eq!(reads, [checkout.clone(), root.join("fetch/control")]);
+    }
+
+    /// Rust's own installer can have the account's `.local` or `.cargo` as its prefix.
+    #[test]
+    fn a_fetch_reads_no_other_file_in_the_prefix_of_a_plain_rust() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (home, checkout) = (root.join("home"), root.join("tree/src"));
+        std::fs::create_dir_all(&checkout).unwrap();
+        let layout = crate::cache::fetch_layout_at(&root.join("fetch")).unwrap();
+        for (prefix, private) in [(".local", "share/keys"), (".cargo", "credentials.toml")] {
+            let prefix = home.join(prefix);
+            for dir in ["bin", "lib/rustlib", "share"] {
+                std::fs::create_dir_all(prefix.join(dir)).unwrap();
+            }
+            let cargo = prefix.join("bin/cargo");
+            for file in [&cargo, &prefix.join(private)] {
+                std::fs::write(file, "").unwrap();
+            }
+            let child = FetchChild {
+                home: &home,
+                checkout: &checkout,
+                layout: &layout,
+                run: &layout.runs.join("one"),
+                rustup_home: None,
+                cargo: Some(&cargo),
+            };
+            let reads = child.readable("".as_ref());
+            let read = |path: &Path| reads.iter().any(|dir| path.starts_with(dir));
+            assert!(
+                read(&cargo) && read(&prefix.join("lib/rustlib")),
+                "{reads:?}"
+            );
+            assert!(!read(&prefix.join(private)), "{reads:?}");
+        }
     }
 
     #[test]

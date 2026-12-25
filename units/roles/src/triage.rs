@@ -3,9 +3,10 @@
 //! goes out through the relay while it runs, and its count goes out after it. It reads the
 //! code of `main` in its private directory.
 use crate::{
-    Env, Git, check_head,
+    Env, Git,
+    bare::run_apart,
+    base, check_head,
     child::Stop,
-    escalate::run_apart,
     job::{Job, id, matches},
     launch,
     limits::{Limits, host_table},
@@ -118,7 +119,10 @@ pub async fn turn(
     let draft = record::Draft::new(j);
     let stop = control.stop.clone();
 
-    let git = Git::default();
+    let git = Git {
+        host: stop.clone(),
+        ..Git::default()
+    };
     let main = control
         .step(async {
             let files = files_of_main(env, &git, &stop, j.repo(), &cwd).await;
@@ -145,8 +149,10 @@ pub async fn turn(
         }
     };
 
-    let prompt = prompt::triage(j, &Limits::read(env), &commit);
+    let base = base::start(env, j, control).await;
+    let prompt = prompt::start(&base) + &prompt::triage(j, &Limits::read(env), &commit);
     let (mut result, run, sent) = run_apart(env, j, &cwd, prompt, idle, out, control).await;
+    base.state(env, j, &mut result, &run);
     let forgotten = control.step(forget(env, j, &stop)).await;
     if result["outcome"] == "clean" {
         if let Some((why, ending)) = control.ended() {

@@ -23,6 +23,8 @@ pub(in crate::dispatch) struct Unread {
     order: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     short: Option<Short>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pause: Option<failed::Pause>,
 }
 
 /// The implementor's turn that ran out or failed, with what it was asked.
@@ -36,6 +38,8 @@ pub(in crate::dispatch) struct Spent {
     pub(super) tried: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::dispatch) short: Option<Short>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pause: Option<failed::Pause>,
 }
 
 fn listed(trigger: u64, spent: BTreeSet<Offered>) -> Option<Short> {
@@ -48,7 +52,13 @@ impl Routing {
         review.or(self.review_short.as_ref())
     }
 
+    /// Whether this request is due again. One that a pause holds is not yet.
     pub(super) fn unread(&self, order: Option<&Order>) -> bool {
+        self.left(order) && self.quota.as_ref().is_none_or(|q| q.pause.is_none())
+    }
+
+    /// Whether a turn left this request without an answer.
+    pub(super) fn left(&self, order: Option<&Order>) -> bool {
         let unread = self.quota.as_ref().zip(order);
         unread.is_some_and(|(q, o)| q.order == o.id)
     }
@@ -72,9 +82,21 @@ impl Routing {
     }
 }
 
-/// Whether the worker took up other notes after this turn.
+/// Whether this turn took up no note.
+fn no_note(turn: &Value) -> bool {
+    turn["notes"].as_array().is_none_or(Vec::is_empty)
+}
+
+/// Whether this turn is a round end that runs alone (#5096). It takes up no
+/// request. An operator's `ready` has no note either, but sends the work on.
+fn round_end_alone(turn: &Value) -> bool {
+    no_note(turn) && turn["override"].is_null()
+}
+
+/// Whether the worker went on after this turn, or does so now.
 fn went_on(doc: &Value, turn: &Value) -> bool {
-    if doc["turn"]["id"].is_string() && doc["turn"]["id"] != *turn {
+    let now = &doc["turn"];
+    if now["id"].is_string() && now["id"] != *turn && !round_end_alone(now) {
         return true;
     }
     took_notes_after(doc, turn)
@@ -91,7 +113,7 @@ pub(super) fn took_notes_after(doc: &Value, turn: &Value) -> bool {
     later.any(|t| t["notes"].as_array().is_some_and(|n| !n.is_empty()))
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep the request that this turn left for want of allowance, if it left
     /// one. The caller saves the row.
     pub(in crate::dispatch) async fn ran_out(
@@ -113,10 +135,12 @@ impl Dispatch {
             self.finish_repeat(hub, row).await?;
         }
         if b["phase"] == "started" {
-            // Its session goes on by itself.
-            // The round end that runs alone takes up no send-back.
-            let alone = b["notes"].as_array().is_none_or(Vec::is_empty);
-            let over = |s: &Spent| s.request.at < m.place.seq && !(s.request.refused && alone);
+            // Its session goes on by itself, but not by a round end alone. An
+            // operator's `ready` takes up no send-back either.
+            let over = |s: &Spent| {
+                let stays = round_end_alone(b) || (s.request.refused && no_note(b));
+                s.request.at < m.place.seq && !stays
+            };
             if author && row.spent.as_deref().is_some_and(over) {
                 row.spent = None;
             }
@@ -148,7 +172,11 @@ impl Dispatch {
         let Some(order) = order.map(|o| o.id.clone()) else {
             return Ok(false);
         };
-        row.routing.quota = Some(Unread { order, short: None });
+        row.routing.quota = Some(Unread {
+            order,
+            short: None,
+            pause: None,
+        });
         Ok(true)
     }
 
@@ -198,6 +226,7 @@ impl Dispatch {
             head: None,
             supersedes: bound_by(&doc).map(str::to_owned),
             again,
+            busy: false,
             refused: false,
         };
         match last {
@@ -226,6 +255,7 @@ impl Dispatch {
             notes,
             tried: 0,
             short: None,
+            pause: None,
         }));
         Ok(true)
     }
@@ -278,15 +308,27 @@ impl Dispatch {
             *rev = j.save(hub, Some(*rev)).await?;
             return Ok(());
         }
+        if let Some(pause) = &spent.pause {
+            if pause.due > hub.clock().now() {
+                // Listed for its time by `run_again`.
+                return Ok(());
+            }
+            if !self.has_try(hub, pause).await? {
+                self.give_up(hub, &mut j.row, pause).await?;
+                j.row.spent = None;
+                *rev = j.save(hub, Some(*rev)).await?;
+                return Ok(());
+            }
+        }
         let mut s = j.snapshot(hub).await?;
         let history = s.workers.get(&worker).filter(|h| !h.cleared);
         let Some(current) = history.and_then(|h| h.current.clone()) else {
             return Ok(());
         };
         s.tasks.insert(task.clone(), j.row.work.clone());
-        Self::restore(hub, &task, &mut s).await?;
+        self.reading.restore(hub, &task, &mut s).await?;
         let rules = rules(hub).await?;
-        let usage = Self::usage(hub).await?;
+        let usage = self.reading.usage(hub).await?;
         let signed_out = allowance::signed_out(hub).await?;
         let now = hub.clock().now();
         let own = current.account.clone().zip(current.model.clone());
@@ -295,6 +337,9 @@ impl Dispatch {
         // turn or commit was not the account's fault, and binds no other.
         let direct = spent.request.again.is_some() || spent.request.refused;
         if direct || own.is_some_and(|o| rules.usable(&o, &usage, &signed_out, now)) {
+            if !j.fresh() {
+                return self.fail_over_anew(hub, j, rev, trigger).await;
+            }
             let note = spent.request.note(&task);
             let seq = self.notes.send(hub, &worker.seat(), note).await?;
             self.repeated(hub, &mut j.row, seq).await?;
@@ -316,8 +361,9 @@ impl Dispatch {
         // Also for a pick: the bridge can refuse its bind.
         spent.short = listed(trigger, rules.spent(&usage, &signed_out, now));
         match pool.recommend(&worker, class, Request::Failover, None) {
+            Ok(_) if !j.fresh() => self.fail_over_anew(hub, j, rev, trigger).await,
             Ok(pick) => {
-                j.reservations.push((worker.clone(), pick.binding.clone()));
+                j.reserve(&worker, &pick.binding)?;
                 j.row.pending = Some(Step {
                     trigger,
                     completed: None,
@@ -347,6 +393,19 @@ impl Dispatch {
                 Ok(())
             }
         }
+    }
+
+    /// The same by a new reading. The owner can have been asked since, too.
+    async fn fail_over_anew(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+    ) -> Result<()> {
+        self.reading.end();
+        self.see_held(hub, j, rev, trigger).await?;
+        Box::pin(self.fail_over(hub, j, rev, trigger)).await
     }
 
     /// The bind, its decision, then the note. A refusal leaves the request for
@@ -397,6 +456,9 @@ impl Dispatch {
         let reason = match request.again {
             _ if request.refused => {
                 "the commit of its turn was refused: back to the worker it has".into()
+            }
+            Some(n) if request.busy => {
+                format!("its turn ended busy: the same request to the worker it has, try {n}")
             }
             Some(n) => {
                 format!("its turn failed: the same request to the worker it has, try {n}")

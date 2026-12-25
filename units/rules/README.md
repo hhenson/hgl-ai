@@ -41,8 +41,9 @@ removed and blocks no other edit.
 
 A pin's key is a unit name, a freeze's a repository name. Their reasons are
 one line of 1 to 200 bytes. Their authors, and a schedule's, are one line of 1
-to 64. A key of `context.layers` is a role of a `seat` row or a worker's role
-(`impl`, `review-final`). A schedule may hold no unknown field. Edits and
+to 64. A key of `context.layers` is the role of a turn: a role of a `seat` row, or
+`deputy`. A worker's role (`impl`, `review-final`) is refused: its layer is under
+`implementor` or `reviewer`. A schedule may hold no unknown field. Edits and
 reverts may not add or change a row that breaks one of these. A stored one can
 be corrected or removed and blocks no other edit, hold expiry or recovery.
 
@@ -146,10 +147,11 @@ one decision. No v3 document counts decisions, so neither is checked.
 
 ## Urgent events
 
-The first document sends the owner v2's urgent events, and three that v3 adds: the
-coordinator's escalations, a roll-back and a report of the forge's receiver (#2400,
-#3329). A hub that has a document keeps its own rows. `rules set urgent` replaces the
-whole list, so send every row.
+The first document sends the owner v2's urgent events, and four that v3 adds: the
+coordinator's escalations, a roll-back, a report of the forge's receiver (#2400,
+#3329) and a release run or GitHub sync that stopped until a person acts (#4748). A hub
+that has a document keeps its own rows. `rules set urgent` replaces the whole list, so
+send every row.
 
 ## Review history
 

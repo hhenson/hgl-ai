@@ -5,13 +5,21 @@ use hgl_ai_kit::hub::{Answer, Seat};
 use std::collections::BTreeMap;
 
 #[cfg(feature = "integration")]
+#[path = "deputy.rs"]
+mod deputy;
+#[cfg(feature = "integration")]
 #[path = "given_up.rs"]
 mod given_up;
+#[path = "handover.rs"]
+mod handover;
 #[path = "idle.rs"]
 mod idle;
 #[cfg(feature = "integration")]
 #[path = "logins.rs"]
 mod logins;
+#[cfg(feature = "integration")]
+#[path = "owner_ways.rs"]
+mod owner_ways;
 #[path = "settling.rs"]
 mod settling;
 #[cfg(feature = "integration")]
@@ -86,7 +94,8 @@ fi
 writes=false; session=new; head="\"$start\""
 if [[ $request =~ '"binding":{'[^}]*'"session":' ]]; then session=resume; fi
 case "$request" in
-  # A passing release test makes Ready with no model.
+  # An override, or a passing release test, makes Ready with no model.
+  *'"override":{'*) session=none ;;
   *'"kind":"release"'*'"purpose":"ready"'*'"status":"pass"'*) session=none ;;
   *'"role":"implementor"'*) writes=true ;;
   *'"role":"pin-updater"'*) writes=true; session=none ;;
@@ -100,7 +109,7 @@ esac
 says="{\"turn_id\":\"$turn\",\"binding\":$number,\"writes\":$writes,\"start_head\":$head,\"session\":\"$session\"$checkpoint}"
 # A run alone has nothing to prepare; one that is busy, or that the forge
 # stops at the owed end, does not come to it.
-case "$request" in *'"notes":['*) ;; *) says=none ;; esac
+case "$request" in *'"notes":['* | *'"override":{'*) ;; *) says=none ;; esac
 case "$answer" in *'"outcome":"busy"'* | *'"outcome":"blocked"'*) says=none ;; esac
 if [ -n "$owed_end" ] && [[ $answer != *'"run":'* && $answer != *'"round_end":'* ]]; then says=none; fi
 if [[ $request != *'"number":'* ]]; then says=none; fi
@@ -117,9 +126,22 @@ if [ "$says" != none ]; then
     '{"accepted":'*"\"turn_id\":\"$turn\""*)
       if [[ $says == *'"writes":true'* ]]; then echo "$turn" > "HEAD.last"; fi ;;
     *)
+      # A close says that it left the place (roles, close).
+      case "$request" in
+        *'"kind":"note.landed"'* | *'"kind":"note.closed"'*)
+          echo '{"outcome":"prep-failed","why":"not prepared","place_removed":false,"messages":[]}'
+          exit 0 ;;
+      esac
       echo "{\"outcome\":\"failed\",\"messages\":[],\"failure\":{\"turn_id\":\"$turn\",\"why\":\"not prepared\",\"ending\":{\"kind\":\"start-failed\",\"why\":\"not prepared\"}}}"
       exit 0 ;;
   esac
+fi
+# With `sends.N` it first has the bridge send that message, as `hgl-ai` does in a turn.
+if [ -f "sends.$n" ]; then
+  exec 3<> "/dev/tcp/${HGL_AI_NOTE_ENDPOINT/://}" || exit 1
+  echo "{\"token\":\"$HGL_AI_NOTE_TOKEN\",\"send\":$(cat "sends.$n")}" >&3
+  IFS= read -r reply <&3
+  exec 3>&-
 fi
 if [ -f "hold.$n" ]; then read -r line || exit 1; fi
 out=$(fill "$answer")
@@ -192,6 +214,10 @@ impl Script {
     fn hold(&self, run: usize) {
         std::fs::write(self.0.join(format!("hold.{run}")), "").unwrap();
     }
+    /// Run N has the bridge send `message` while it runs.
+    fn sends(&self, run: usize, message: Value) {
+        std::fs::write(self.0.join(format!("sends.{run}")), message.to_string()).unwrap();
+    }
     /// The requests in run order. Overlapping runs take separate slots
     /// (review 12329 item 13); a stopped bridge can leave one unwritten.
     fn runs(&self) -> Vec<Value> {
@@ -226,6 +252,17 @@ fn wrote(head: &str) -> Value {
         "round_end":{"head":head,"branch":"task","pushed":true,"commits":[head]},
         "record":record(head, true),
         "run":{"session":"model-a-[impl-demo#12]","result_ok":true}})
+}
+
+/// The versions of the context layers that a turn's result names.
+fn versions() -> Value {
+    json!({"core":H1,"project":H2,"role":H3})
+}
+
+/// `result`, of a session that has those versions.
+fn layered(mut result: Value) -> Value {
+    result["layers"] = versions();
+    result
 }
 
 /// Roles' record of a writer's run that committed `head` (roles, record).
@@ -302,6 +339,13 @@ fn worker(role: &str) -> Seat {
     }
 }
 
+/// What the notifier wakes the deputy with (note.wake.v1).
+fn wake() -> Value {
+    json!({"event":{"kind":"evt.deploy.rolled_back","id":"evt-1",
+        "title":"The owner unit was rolled back","link":"https://console.example/deploy"},
+        "stage":"beside"})
+}
+
 fn worker_rules() -> Value {
     let mut rules = rules(json!([]));
     rules["accounts"]["other"] = json!({"host":"second","user":own(),"runtime":"claude"});
@@ -360,7 +404,7 @@ impl W {
     }
     async fn start_as(&self, opts: Options) -> Running {
         let hub = self.h.p.hub.connect(&format!("bridge.{}", opts.host));
-        Bridge::start(std::sync::Arc::new(hub), opts, self.h.p.clock.now())
+        Bridge::start(std::sync::Arc::new(hub), opts, self.h.p.clock.now(), None)
             .await
             .unwrap()
     }
@@ -873,6 +917,7 @@ async fn a_bind_writes_only_the_next_number_and_a_login_that_fits() {
 #[tokio::test(start_paused = true)]
 async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
     let mut w = W::new().await;
+    w.roles.answer(1, layered(wrote(H1)));
     let running = w.start().await;
     w.bind("impl", 1).await;
     let first = w.assign("first").await;
@@ -898,11 +943,12 @@ async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
         request["thread"]["text"]["comments"][0]["body"],
         "Keep the flag."
     );
-    for key in ["history", "handoff", "owed"] {
+    for key in ["history", "handoff", "owed", "layers"] {
         assert!(request.get(key).is_none(), "{key}");
     }
     let request = &runs[1];
     assert_eq!(request["binding"]["session"], "model-a-[impl-demo#12]");
+    assert_eq!(request["layers"], versions());
     // Beside the saved session the author has the thread, with what was said
     // since, and not the notes that the session has read.
     assert_eq!(request["thread"], runs[0]["thread"]);
@@ -1005,6 +1051,7 @@ async fn a_start_and_a_bind_cannot_both_be_written() {
 #[tokio::test(start_paused = true)]
 async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes() {
     let mut w = W::new().await;
+    w.roles.answer(1, layered(wrote(H1)));
     let running = w.start().await;
     let (second, theirs) = w.second().await;
     w.bind("impl", 1).await;
@@ -1015,7 +1062,10 @@ async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes(
     let doc = w.h.doc(DOC).await;
     assert_eq!(doc["bindings"][1]["level"], "task-only");
     assert!(doc["bindings"][1]["level_reason"].is_string());
-    assert!(doc["bindings"][1].get("session").is_none());
+    assert_eq!(doc["bindings"][0]["layers"], versions());
+    for key in ["session", "layers"] {
+        assert!(doc["bindings"][1].get(key).is_none(), "{key}");
+    }
 
     // No result of the model: the binding stays unproven.
     let mut empty = wrote(H2);
@@ -1032,6 +1082,8 @@ async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes(
     assert_eq!(request["handoff"]["record"]["model"]["done"], "written");
     assert!(request["thread"].is_object());
     assert_eq!(request["binding"]["level"], "task-only");
+    // Its session is new, so it starts from the layers of `main`.
+    assert!(request.get("layers").is_none());
 
     w.assign("proven").await;
     let doc = w.until(DOC, |d| d["bindings"][0]["released"] == true).await;
@@ -1534,6 +1586,92 @@ async fn a_restart_before_the_first_turn_of_the_next_life_changes_nothing() {
     opened_again(true).await;
 }
 
+/// The issue is closed and opened again: a control seat's topic has a part in the
+/// new life once the implementor is bound in it (hgl-ai#4612). `had`: it had a topic
+/// in the first life, which was cleared.
+async fn topic_opened_again(had: bool) {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.live_and_clear(here("impl", 1), "closed").await;
+    let coordinator = w.h.p.connect("coordinator");
+    let close = async |id: &str| {
+        let note = Draft::new("note.closed", json!({"text":"Closed"}));
+        let note = note.id(id).about(demo());
+        let place = coordinator.send_note("desk", note).await.unwrap().place;
+        w.h.ack(&place).await;
+        w.until(TOPIC, |d| d.get("cleared_by").is_some()).await
+    };
+    let end = async |id: &str| {
+        let note = w.h.doc(&format!("doc.bridge.note.{id}")).await;
+        note["end"]["kind"].clone()
+    };
+    if had {
+        w.h.ack(&w.h.send_task("open").await).await;
+        assert!(w.roles.runs().last().unwrap().get("life").is_none());
+        close("desk-closed").await;
+        // Until the implementor is bound again, nothing says that the task goes on.
+        w.h.ack(&w.h.send_task("early").await).await;
+        assert_eq!(end("early").await, "drop");
+    }
+    let ran = w.roles.runs().len();
+    let reply = w.ask(again(here("impl", 2))).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+
+    let sign = Draft::new("note.signoff", json!({"text":"Sign-off asked."}));
+    let of = kit::About {
+        pr: Some(40),
+        head: Some(H1.into()),
+        ..demo()
+    };
+    let sign = coordinator
+        .send_note("desk", sign.id("sign").about(of))
+        .await;
+    w.h.ack(&sign.unwrap().place).await;
+    assert_eq!(end("sign").await, "turn");
+    let number = if had { 2 } else { 1 };
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), ran + 1);
+    let request = &runs[ran];
+    assert_eq!(request["life"], LIFE);
+    assert_eq!(request["binding"]["number"], number);
+    assert_eq!(request["topic"]["seat"]["issue"], 12);
+    assert!(request["thread"].is_object());
+    for key in ["history", "owed"] {
+        assert!(request.get(key).is_none(), "{key}");
+    }
+    let doc = w.h.doc(TOPIC).await;
+    assert_eq!(doc["life"], LIFE);
+    assert!(doc.get("cleared").is_none() && doc.get("ended").is_none());
+    // The next note goes on in the same life.
+    w.h.ack(&w.h.send_task("more").await).await;
+    let runs = w.roles.runs();
+    assert_eq!(runs[ran + 1]["life"], LIFE);
+    assert_eq!(runs[ran + 1]["binding"]["number"], number);
+
+    // Its closure ends that life too, and no later note of it opens another.
+    close("desk-closed-again").await;
+    w.h.ack(&w.h.send_task("late").await).await;
+    assert_eq!(end("late").await, "drop");
+    assert_eq!(w.roles.runs().len(), ran + 2);
+    let cleared = w.seats("cleared");
+    let topics = cleared.iter().filter(|s| s["seat"]["kind"] == "topic");
+    assert_eq!(topics.count(), number);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_cleared_topic_is_opened_again_with_its_task() {
+    topic_opened_again(true).await;
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_first_topic_in_a_later_life_names_that_life() {
+    topic_opened_again(false).await;
+}
+
 /// The next life can be on another host, while this one's inbox of the worker
 /// is still open and its copy of a session is still to go.
 #[cfg(feature = "integration")]
@@ -1740,6 +1878,7 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
         .id("answer")
         .about(kit::About {
             ask: Some(sent.env.id.clone()),
+            head: Some(H1.into()),
             ..demo()
         });
     let place = tester
@@ -1947,7 +2086,7 @@ async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
         json!({"outcome":"clean","messages":[],
             "run":{"session":session,"result_ok":true}})
     };
-    w.roles.answers(talked("model-a-[desk-demo#12]"));
+    w.roles.answers(layered(talked("model-a-[desk-demo#12]")));
     let running = w.start().await;
     for id in ["open", "again"] {
         let place = w.h.send_task(id).await;
@@ -1967,8 +2106,11 @@ async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
     assert!(runs[0]["thread"].is_object());
     assert_eq!(runs[1]["topic"]["session"], "model-a-[desk-demo#12]");
     assert!(runs[1].get("thread").is_none());
+    assert!(runs[0].get("layers").is_none());
+    assert_eq!(runs[1]["layers"], versions());
     // A note that names no task has no topic and no binding.
     assert!(runs[2].get("topic").is_none());
+    assert!(runs[2].get("layers").is_none());
     assert!(runs[2]["binding"].get("number").is_none());
 
     let doc = w.h.doc(TOPIC).await;
@@ -2162,6 +2304,7 @@ async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
     let usage = w.h.events("evt.roles.run").pop().unwrap();
     assert_eq!(usage.body["binding"], 1);
     assert_eq!(usage.body["seat"], json!(worker("impl")));
+    assert_eq!(usage.body["turn"], end["id"]);
     assert_eq!(usage.env.from_seat(), Some(worker("impl")));
     assert_eq!(m.body["purpose"], "ready");
     running.stop().await.unwrap();
@@ -2408,15 +2551,20 @@ async fn a_first_review_starts_a_new_session_with_the_thread() {
     let mut w = W::new().await;
     let running = w.start().await;
     w.bind("review", 1).await;
-    w.roles.answers(json!({"outcome":"clean","messages":[],
-        "run":{"session":"model-a-[review-demo#12]","result_ok":true}}));
+    w.roles
+        .answers(layered(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[review-demo#12]","result_ok":true}})));
     let round = |round: u64| json!({"text":"look","review":{"round":round}});
-    for (id, n) in [("one", 1), ("again", 1)] {
+    for (id, n) in [("one", 1), ("again", 1), ("two", 2)] {
         let place = w.note("review", id, "note.review", round(n)).await;
         w.h.ack(&place).await;
     }
     let runs = w.roles.runs();
     assert_eq!(runs[1]["binding"]["session"], "model-a-[review-demo#12]");
+    // The binding has the versions of the session before. The retry's session is
+    // new and starts from `main`; round two goes on with the session it has.
+    assert!(runs[1].get("layers").is_none());
+    assert_eq!(runs[2]["layers"], versions());
     // A retry of round one is given the thread and the notes before it, as
     // for a new session, which is what roles then prepares.
     assert!(runs[1]["thread"].is_object());
@@ -3220,6 +3368,7 @@ async fn writer_starts_and_ends_pair_as_the_coordinator_reads_them() {
     .unwrap();
     let about = kit::About {
         ask: Some("req-0104-7c1e".into()),
+        head: pass["body"]["head"].as_str().map(Into::into),
         ..demo()
     };
     let to = json!(worker("impl"));
@@ -3393,75 +3542,136 @@ async fn topic_build_wait(after_scan: bool) {
 }
 
 /// The architect's sign-off and a review of one change share the task's tree
-/// (hgl-ai#3440). The coordinator sends each once: one that ran while the
-/// other had the tree would end busy, and its proof would never come.
+/// (hgl-ai#3440), and so does the designer's read of a contract change (hgl-ai#2691).
+/// The coordinator sends each once: one that ran while the other had the tree would
+/// end busy, and its proof would never come.
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_review_waits_for_the_sign_off_that_has_the_tree() {
-    two_readers(true).await;
+    two_readers("architect", true).await;
 }
 
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_sign_off_waits_for_the_review_that_has_the_tree() {
-    two_readers(false).await;
+    two_readers("architect", false).await;
 }
 
-async fn two_readers(architect_first: bool) {
-    const ARCHITECT: &str = "doc.bridge.seat.topic.architect.demo.12";
-    const REVIEW: &str = "doc.bridge.seat.worker.review.demo.12";
-    let mut w = W::new().await;
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_review_waits_for_the_contract_read_that_has_the_tree() {
+    two_readers("designer", true).await;
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_contract_read_waits_for_the_review_that_has_the_tree() {
+    two_readers("designer", false).await;
+}
+
+/// The rules with one control seat, named as its role.
+#[cfg(feature = "integration")]
+fn control_rules(role: &str) -> Value {
     let mut config = worker_rules();
-    config["seat"] =
-        json!([{"name":"architect","role":"architect","model":"model-a","account":"login"}]);
-    w.h.change(config).await;
+    config["seat"] = json!([{"name":role,"role":role,"model":"model-a","account":"login"}]);
+    config
+}
+
+/// The coordinator's request `note-<step>` to the designer's topic, as its
+/// `contract_read.rs` writes it.
+#[cfg(feature = "integration")]
+async fn ask_read(w: &W, step: &str) -> Place {
+    let topic = Seat::Topic {
+        name: "designer".into(),
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let about = kit::About {
+        step: Some(step.into()),
+        ..pull()
+    };
+    let note = Draft::new("note.assign", json!({"text":"Read the contract."}));
+    let note = note.id(format!("note-{step}")).about(about);
+    let hub = w.h.p.connect("coordinator");
+    hub.send_note_to(&topic, note).await.unwrap().place
+}
+
+/// The pull request that is read.
+#[cfg(feature = "integration")]
+fn pull() -> kit::About {
+    kit::About {
+        pr: Some(40),
+        head: Some(H1.into()),
+        ..demo()
+    }
+}
+
+#[cfg(feature = "integration")]
+async fn two_readers(control: &str, control_first: bool) {
+    const REVIEW: &str = "doc.bridge.seat.worker.review.demo.12";
+    const STEP: &str = "read-41-7-demo-12";
+    let topic = format!("doc.bridge.seat.topic.{control}.demo.12");
+    let signs = control == "architect";
+    let mut w = W::new().await;
+    w.h.change(control_rules(control)).await;
     w.roles.claims();
     w.roles.hold(1);
     let running = w.start().await;
     w.bind("review", 1).await;
     // What each reader's run answers: its verdict on the asked head.
     let about = json!({"repo":"demo","issue":12,"pr":40,"head":H1});
-    let verdict = |signs: bool| {
+    let read = {
+        let mut read = about.clone();
+        read["step"] = json!(STEP);
+        read["ask"] = json!(format!("note-{STEP}"));
+        read
+    };
+    let verdict = |of_control: bool| {
         let mut body = json!({"repo":"demo","pr":40,"head":H1,"main":H2,
             "verdict":"clean","evidence":"Read whole."});
-        let mut kind = "evt.roles.receipt";
-        if signs {
+        let (mut kind, mut of) = ("evt.roles.receipt", &about);
+        if of_control && signs {
             kind = "evt.roles.signoff";
             body["kind"] = json!("signoff");
             body["limitations"] = json!("");
+        } else if of_control {
+            (kind, of) = ("evt.roles.done", &read);
+            body = json!({"text":"The contract is right."});
         }
-        json!({"outcome":"clean","messages":[{"kind":kind,"about":about,"body":body}],
+        json!({"outcome":"clean","messages":[{"kind":kind,"about":of,"body":body}],
             "run":{"session":format!("model-a-[{kind}]"),"result_ok":true}})
     };
-    w.roles.answer(1, verdict(architect_first));
-    w.roles.answer(2, verdict(!architect_first));
-    let of = kit::About {
-        pr: Some(40),
-        head: Some(H1.into()),
-        ..demo()
+    w.roles.answer(1, verdict(control_first));
+    w.roles.answer(2, verdict(!control_first));
+    let asked = if signs {
+        "sign".to_owned()
+    } else {
+        format!("note-{STEP}")
     };
-    let ask = async |signs: bool| {
+    let ask = async |of_control: bool| {
         let hub = w.h.p.connect("coordinator");
-        if signs {
+        if of_control && signs {
             let note = Draft::new("note.signoff", json!({"text":"Sign-off asked."}));
-            let note = note.id("sign").about(of.clone());
+            let note = note.id("sign").about(pull());
             hub.send_note("architect", note).await.unwrap().place
+        } else if of_control {
+            ask_read(&w, STEP).await
         } else {
             let body = json!({"text":"Review asked.","review":{"round":1}});
-            let note = Draft::new("note.review", body).id("look").about(of.clone());
+            let note = Draft::new("note.review", body).id("look").about(pull());
             let to = worker("review");
             hub.send_note_to(&to, note).await.unwrap().place
         }
     };
-    let (first, second, waits) = if architect_first {
-        (ARCHITECT, REVIEW, "look")
+    let (first, second, waits) = if control_first {
+        (topic.as_str(), REVIEW, "look")
     } else {
-        (REVIEW, ARCHITECT, "sign")
+        (REVIEW, topic.as_str(), asked.as_str())
     };
-    let one = ask(architect_first).await;
+    let one = ask(control_first).await;
     // Prepared, so it has the tree.
     let doc = w.until(first, |d| d["turn"]["prepared"].is_object()).await;
-    let two = ask(!architect_first).await;
+    let two = ask(!control_first).await;
     w.h.p
         .hub
         .until(|hub| {
@@ -3486,12 +3696,57 @@ async fn two_readers(architect_first: bool) {
         let turns = w.h.doc(name).await["turns"].clone();
         assert_eq!(turns.as_array().unwrap().len(), 1, "{turns:#}");
     }
-    for kind in ["evt.roles.signoff", "evt.roles.receipt"] {
+    let mut kinds = vec!["evt.roles.receipt"];
+    kinds.extend(signs.then_some("evt.roles.signoff"));
+    for kind in kinds {
         let given = messages(&w.h.p.hub, kind);
         assert_eq!(given.len(), 1, "{kind}");
         assert_eq!(given[0].body["head"], H1);
         assert_eq!(given[0].body["verdict"], "clean");
     }
+    let done = messages(&w.h.p.hub, "evt.roles.done");
+    assert_eq!(done.len(), usize::from(!signs));
+    for done in done {
+        assert_eq!(json!(done.env.about), read);
+    }
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Three reads of one topic: one whose run failed after its done, one that is blocked
+/// and one that names the read before it. Only the blocked one's word goes out.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_contract_read_says_done_only_for_its_own_request_and_a_clean_end() {
+    let mut w = W::new().await;
+    w.h.change(control_rules("designer")).await;
+    let says = |kind: &str, about: Value| json!([{"kind":kind,"about":about,"body":{"text":"The contract."}}]);
+    let ran = |messages: Value| {
+        json!({"outcome":"clean","messages":messages,
+            "run":{"session":"model-a-[designer-demo#12]","result_ok":true}})
+    };
+    let mut cut = failed(ran(json!([])));
+    cut["messages"] = says("evt.roles.done", json!({}));
+    w.roles.answer(1, cut);
+    w.roles.answer(2, ran(says("evt.roles.blocked", json!({}))));
+    let earlier = json!({"step":"read-2-7-demo-12"});
+    w.roles.answer(3, ran(says("evt.roles.done", earlier)));
+    let running = w.start().await;
+    for n in 1..=3 {
+        let place = ask_read(&w, &format!("read-{n}-7-demo-12")).await;
+        w.h.ack(&place).await;
+    }
+    assert!(w.h.events("evt.roles.done").is_empty());
+    let blocked = w.h.events("evt.roles.blocked");
+    assert_eq!(blocked.len(), 1);
+    let mut about = json!(pull());
+    about["step"] = json!("read-2-7-demo-12");
+    about["ask"] = json!("note-read-2-7-demo-12");
+    assert_eq!(json!(blocked[0].env.about), about);
+    let doc = w.h.doc("doc.bridge.seat.topic.designer.demo.12").await;
+    let turns = doc["turns"].as_array().unwrap().iter();
+    let ends: Vec<_> = turns.map(|t| t["body"]["outcome"].clone()).collect();
+    assert_eq!(ends, ["failed", "clean", "failed"]);
     running.stop().await.unwrap();
     w.check();
 }
@@ -3789,6 +4044,7 @@ async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
     .unwrap();
     let about = kit::About {
         ask: Some("req-0104-7c1e".into()),
+        head: pass["body"]["head"].as_str().map(Into::into),
         ..demo()
     };
     let to = json!(worker("impl"));
@@ -4945,7 +5201,7 @@ async fn a_stop_returns_every_held_note() {
     let hub = std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}")));
     let stop_on = async { stopped.await.unwrap() };
     let at = w.h.p.clock.now();
-    let served = tokio::spawn(Bridge::serve(hub, w.h.opts.clone(), at, stop_on));
+    let served = tokio::spawn(Bridge::serve(hub, w.h.opts.clone(), at, None, stop_on));
     w.h.p
         .hub
         .until(|hub| {

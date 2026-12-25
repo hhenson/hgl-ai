@@ -11,8 +11,8 @@ const SEAT: &str = "doc.state.seat.worker.impl.demo.12";
 const TIMES: [&str; 5] = ["100100", "100200", "100300", "100400", "100500"];
 
 /// The build or the run of this try, and what a worker waits for.
-struct Work {
-    test: bool,
+pub(super) struct Work {
+    pub test: bool,
 }
 const WORKS: [Work; 2] = [Work { test: false }, Work { test: true }];
 
@@ -32,7 +32,7 @@ impl Work {
         all(p, kind)
     }
     /// The work of this try was not run, and state shows the wait.
-    async fn ends(&self, p: &Player, n: usize, edit: impl FnOnce(&mut Message)) -> Message {
+    pub async fn ends(&self, p: &Player, n: usize, edit: impl FnOnce(&mut Message)) -> Message {
         let path = if self.test {
             "tester/evt.tester.not_run.v1.examples/ok/custom-topic"
         } else {
@@ -113,7 +113,7 @@ fn wakes(p: &Player) -> Vec<Message> {
     said
 }
 /// Let this many seconds pass, and take the wake if one is due.
-async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
+pub(super) async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
     p.clock.advance(chrono::Duration::seconds(seconds));
     if due {
         let n = wakes(p).len();
@@ -136,7 +136,7 @@ fn passing(p: &Player) -> Message {
     )
 }
 /// The next try goes out after this many seconds, and no reply comes in time.
-async fn unanswered(work: &Work, p: &Player, ctx: &Ctx, seconds: i64) {
+pub(super) async fn unanswered(work: &Work, p: &Player, ctx: &Ctx, seconds: i64) {
     let n = work.asked(p).len();
     p.clock.advance(chrono::Duration::seconds(seconds));
     let m = passing(p);
@@ -158,13 +158,13 @@ fn invalid(m: &mut Message) {
         m.body["purpose"] = json!("iterate");
     }
 }
-async fn answered(work: &Work, reply: Reply) -> (Player, UnitToml, Ctx, Answering) {
+pub(super) async fn answered(work: &Work, reply: Reply) -> (Player, UnitToml, Ctx, Answering) {
     let (mut p, unit, ctx) = coding().await;
     p.fixtures = p.fixtures.reply(work.contract(), reply);
     let a = p.answer_requests(&unit).await;
     (p, unit, ctx, a)
 }
-fn runs(work: &Work, n: usize) -> Reply {
+pub(super) fn runs(work: &Work, n: usize) -> Reply {
     let mut reply = Reply::accepted();
     reply.value = Some(json!({"id":work.id(n)}));
     reply
@@ -366,7 +366,7 @@ async fn tries_that_start_after_the_wait_for_a_reply_are_counted() {
 const REFUSAL: &str = "checks change refuses the change: it touches units/demo and design";
 
 /// The builder refuses the change of a Ready.
-fn unfit(m: &mut Message) {
+pub(super) fn unfit(m: &mut Message) {
     m.body["status"] = json!("not-run");
     m.body["not_run_cause"] = json!("invalid-request");
     m.body["reason"] = json!(REFUSAL);
@@ -696,7 +696,7 @@ async fn a_silent_producer_is_asked_again_under_the_same_id() {
     assert!(told(&p).is_empty());
 }
 
-async fn allow(p: &Player, tries: usize) {
+pub(super) async fn allow(p: &Player, tries: usize) {
     revise(p, "rules", "doc.rules.rules", |r| {
         r["stall_limits"]["not_run_tries"] = json!(tries);
     })

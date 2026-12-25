@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 // The coordinator's rule for work that was not run (hgl-ai#3908).
 const NOT_RUN: &str = "not-run";
 
+/// The detail of `waits` while an `assign` waits behind its seat's unanswered
+/// ask (hgl-ai#4213). `state.detail` keeps the reason. No reason can read the
+/// same: `single_line` puts a backslash before each quote of one.
+pub(super) const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct LastNote {
     seq: u64,
@@ -152,6 +157,9 @@ struct ActiveTurn {
     reported: Option<ReportedBlock>,
     // The role said that this turn's commit was refused (hgl-ai#4243).
     refused: bool,
+    // The waits that the start of a control seat's turn would end, where the
+    // seat does not work the task itself. They stand until the turn ends.
+    kept: Vec<Wait>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -404,9 +412,27 @@ impl Work {
         *entry = row;
     }
     fn wait(&mut self, key: Wait, on: &str, detail: &str) {
+        // A new wait of the same name outlives the turn that kept the old one.
+        for turn in self.turns.values_mut() {
+            turn.kept.retain(|kept| *kept != key);
+        }
         self.not_run.retain(|_, known| *known != key);
         self.waiting
             .insert(key, (on.into(), single_line(detail, 200)));
+    }
+    fn end_turn(&mut self, id: &str) -> Option<ActiveTurn> {
+        let turn = self.turns.remove(id)?;
+        for key in &turn.kept {
+            self.waiting.remove(key);
+        }
+        Some(turn)
+    }
+    fn end_turns_of(&mut self, seat: &str) {
+        let of_seat = self.turns.iter().filter(|(_, turn)| turn.seat == seat);
+        let ids: Vec<_> = of_seat.map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            self.end_turn(&id);
+        }
     }
     fn wait_not_run(&mut self, key: Wait, on: &str, detail: &str, place: u64) {
         self.wait(key.clone(), on, detail);
@@ -691,6 +717,17 @@ impl Work {
         let seat = fleet::address(&b["seat"]);
         let id = text(&b["id"]).to_string();
         let current = current && self.matches_head(t, table, e.head());
+        let state = turn_state(b);
+        let mut kept = Vec::new();
+        if b["phase"] == "started" && state.is_empty() {
+            let bound = Wait::Bound(note_address(&b["seat"]));
+            let admits = |id: &String| e.admitted.iter().any(|n| n["id"] == *id);
+            let ends = self.waiting.iter().filter(|(key, _)| match key {
+                Wait::Note(id, _) => admits(id),
+                key => **key == bound,
+            });
+            kept.extend(ends.map(|(key, wait)| (key.clone(), wait.clone())));
+        }
         for n in &e.admitted {
             let recipient = n["to"]
                 .as_str()
@@ -769,31 +806,25 @@ impl Work {
                 self.holds.remove(&seat);
                 self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
                 self.waiting.remove(&Wait::Allowance(seat.clone()));
-                let role = b["role"].as_str().unwrap_or(text(&b["seat"]["role"]));
-                let name = match role {
-                    "reviewer" | "review" => "REVIEWING",
-                    "debugger" | "debug" => "DEBUGGING",
-                    "test-writer" | "test" => "TESTING",
-                    s if s.starts_with("review-") => "REVIEWING",
-
-                    _ => "CODING",
-                };
-                if name == "REVIEWING" {
+                if state == "REVIEWING" {
                     self.waiting.remove(&Wait::Ready);
                 }
+                let keys = kept.iter().map(|(key, _)| key.clone()).collect();
+                self.waiting.extend(kept);
                 self.turns.insert(
                     id,
                     ActiveTurn {
                         seat,
                         legacy: e.msg.env.seat.clone(),
-                        state: name.into(),
+                        state: state.into(),
                         reported: None,
                         refused: false,
+                        kept: keys,
                     },
                 );
             }
             "ended" | "failed" => {
-                let turn = self.turns.remove(&id);
+                let turn = self.end_turn(&id);
                 let told = turn.as_ref().is_some_and(|turn| turn.refused);
                 let reported = turn.and_then(|turn| turn.reported);
                 // A turn that got no further than an earlier owed round end,
@@ -949,7 +980,7 @@ impl Work {
                             self.unblock(binding.place);
                             self.bind(&b["seat"], &binding.row);
                         }
-                        self.turns.retain(|_, turn| turn.seat != seat);
+                        self.end_turns_of(&seat);
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
                         self.waiting
                             .entry(Wait::Bound(note_address(&b["seat"])))
@@ -965,7 +996,7 @@ impl Work {
                         self.end(&seat);
                         self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
-                        self.turns.retain(|_, turn| turn.seat != seat);
+                        self.end_turns_of(&seat);
                     }
                     "limited" => self.wait(Wait::Allowance(seat), "allowance", ""),
                     _ => {}
@@ -1167,6 +1198,15 @@ impl Work {
             }
             _ => {}
         }
+    }
+    /// Whether an `assign` waits for a seat that the bridge calls `waiting`: it
+    /// has an ask for a build or a test run with no answer.
+    fn holds_assign(&self, t: &Task, fleet: &Fleet) -> bool {
+        self.waiting.iter().any(|(key, (on, kind))| {
+            on == "turn"
+                && kind == "assign"
+                && matches!(key, Wait::Note(_, address) if fleet.awaits(t, address))
+        })
     }
     fn state(&self) -> (&str, &str, &str) {
         if self.done {
@@ -1404,6 +1444,7 @@ impl Work {
             |k, _| !matches!(k, Wait::Request { key, .. } if fleet.requests.get(key).is_none()),
         );
         let (name, on, detail) = self.state();
+        let held = matches!(on, "build" | "test" | "turn") && self.holds_assign(t, fleet);
         let prev = &self.row["state"];
         let mut ended = None;
         let mut row = json!({"id":e.msg.env.id,"place":e.msg.place.seq,"kind":e.kind,"sender":e.msg.env.sender,"at":e.at,"state":name});
@@ -1444,14 +1485,18 @@ impl Work {
             if !detail.is_empty() {
                 state["detail"] = json!(detail);
             }
-            let wait = json!({"on":on,"since":state["since"]});
-            if name == "WAITING" {
-                self.row["waits"] = wait;
-                extend(&mut self.row["waits"], pick(&state, &["detail"]));
-            } else {
-                remove(&mut self.row, &["waits"]);
-            }
             self.row["state"] = state;
+        }
+        let state = &self.row["state"];
+        if state["name"] == "WAITING" {
+            let mut waits = json!({"on":text(&state["for"]),"since":state["since"]});
+            extend(&mut waits, pick(state, &["detail"]));
+            if held {
+                waits["detail"] = json!(HELD_ASSIGN);
+            }
+            self.row["waits"] = waits;
+        } else {
+            remove(&mut self.row, &["waits"]);
         }
         self.append(t, e, row, out);
         out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());
@@ -1534,10 +1579,35 @@ fn first_note(b: &Value, fixing: bool) -> (&'static str, &'static str) {
     }
 }
 
+// The state that a turn gives its task. It is empty for a control seat's turn
+// on a task that it does not work itself, such as the controller's on an
+// escalation: the task stays as it was. The bridge says whether a turn can write.
+fn turn_state(b: &Value) -> &'static str {
+    match b["role"].as_str().unwrap_or(text(&b["seat"]["role"])) {
+        "reviewer" | "review" => "REVIEWING",
+        "debugger" | "debug" => "DEBUGGING",
+        "test-writer" | "test" => "TESTING",
+        s if s.starts_with("review-") => "REVIEWING",
+        _ if control_name(&b["seat"]).is_some() && b["can_write"] != true => "",
+        _ => "CODING",
+    }
+}
+
 fn summary(e: &Event) -> Option<String> {
     let b = e.b;
     match e.kind {
         "evt.coordinator.decision" if b["rule"] == NOT_RUN => Some(text(&b["reason"]).to_owned()),
+        "evt.coordinator.decision"
+            if matches!(text(&b["action"]), "escalate" | "block" | "park")
+                && !text(&b["reason"]).is_empty() =>
+        {
+            Some(format!(
+                "{} {}: {}",
+                text(b.get("state")?),
+                text(&b["action"]),
+                text(&b["reason"])
+            ))
+        }
         "evt.bridge.seat" | "evt.coordinator.decision" => Some(format!(
             "{} {} {}",
             text(b.get("state")?),

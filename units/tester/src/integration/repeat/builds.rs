@@ -199,6 +199,45 @@ async fn a_night_runs_the_newest_whole_artifact_that_has_night_tests() {
     server.abort();
 }
 
+/// hgl-ai#4855: an unaddressed piece leaves a document, and may be passed on.
+#[tokio::test]
+async fn each_read_of_a_build_names_the_host_that_did_its_work() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let from = "20261219-100000-abcdef";
+    artifact(&p, &built, from, |d| {
+        d["purpose"] = "gate".into();
+        d["host"] = "host-b".into();
+    })
+    .await;
+    let reusing = "20261219-110000-abcdef";
+    artifact(&p, &built, reusing, |d| {
+        d["reused"] = json!({"from":from,"host":"host-b","how":"pass"});
+    })
+    .await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver_build(&mut p, &mut service, &built).await;
+    w.drained().await;
+    // The night reads the recipe alone, and then the whole artifact.
+    let tick = tick(&p);
+    deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
+    w.drained().await;
+    let ended = events(&p, "evt.tester.not_run");
+    assert_eq!(events(&p, "evt.tester.verdict").len(), 2, "{ended:?}");
+    let reads = events(&p, "req.builder.artifact");
+    for (build, host, count) in [
+        (built["body"]["id"].as_str().unwrap(), "host-a", 2),
+        (reusing, "host-b", 3),
+    ] {
+        let of: Vec<_> = reads.iter().filter(|m| m.body["id"] == build).collect();
+        assert_eq!(of.len(), count, "{build}");
+        assert!(of.iter().all(|m| m.env.host.as_deref() == Some(host)));
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn an_unreadable_recipe_still_ends_its_night_in_a_reason() {
     let e = Examples::new();

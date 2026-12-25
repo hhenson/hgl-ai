@@ -32,7 +32,7 @@ pub fn read(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, false)
+    read_in(&dir, summary, step, bytes, false).map_err(|e| e.why)
 }
 
 /// Read a local excerpt for a shared transcript. The original files stay intact.
@@ -43,7 +43,7 @@ pub fn read_redacted(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, true)
+    read_in(&dir, summary, step, bytes, true).map_err(|e| e.why)
 }
 
 /// Read a run under a trusted local root, without following symlinks in the run path.
@@ -71,14 +71,66 @@ pub fn saved_redacted(
     let parent = dir.parent().context("no log parent")?;
     let root = open_dir(parent).map_err(|e| error(e.to_string()))?;
     let dir = open_file(&root, Path::new(id)).map_err(|e| error(e.to_string()))?;
-    let summary = read_status(&dir, step)
-        .map_err(|e| error(e.to_string()))?
-        .filter(|s| s.id == id && s.host == host)
-        .context("log unavailable")?;
+    // A range that no log can have is told, whatever is left of the log.
+    let gone = |why| match byte_range(bytes, 0) {
+        Err(e) => error(e),
+        Ok(_) => Gone(why).into(),
+    };
+    let Some(summary) = read_status(&dir, step).map_err(|e| error(e.to_string()))? else {
+        let why = "log unavailable".to_owned();
+        return Err(match status_gone(&dir) {
+            true => gone(why),
+            false => error(why),
+        });
+    };
+    if summary.id != id || summary.host != host {
+        return Err(error("log unavailable".into()));
+    }
     read_in(&dir, &summary, step, bytes, true).map_err(|e| {
-        let missing = step.and_then(|step| NoStep::of(&summary, step));
-        missing.map_or_else(|| error(e), anyhow::Error::new)
+        if let Some(missing) = step.and_then(|step| NoStep::of(&summary, step)) {
+            return missing.into();
+        }
+        match e.gone {
+            true => gone(e.why),
+            false => error(e.why),
+        }
     })
+}
+
+/// A file that the run has by its records is not there, as while its output is removed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Gone(String);
+
+/// Whether a file that [`read_status`] needs is not there.
+fn status_gone(dir: &std::fs::File) -> bool {
+    let absent = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+    match open_file(dir, Path::new(crate::store::STATUS_FILE)) {
+        Err(e) => absent(e),
+        Ok(file) => {
+            file.metadata().is_ok_and(|m| m.len() > MAX_STATUS)
+                && open_file(dir, Path::new(crate::store::LOG_INDEX)).is_err_and(absent)
+        }
+    }
+}
+
+/// Why [`read_in`] gives no bytes.
+struct Unread {
+    why: String,
+    /// The summary names the file, and it is not there.
+    gone: bool,
+}
+
+impl From<String> for Unread {
+    fn from(why: String) -> Self {
+        Self { why, gone: false }
+    }
+}
+
+impl From<&str> for Unread {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
 }
 
 /// A step was asked for that has no log. It holds the names that have one.
@@ -121,7 +173,7 @@ fn read_saved(
         .ok()
         .flatten()
         .filter(|s| s.id == id && s.host == host)?;
-    Some(read_in(dir, &s, step, bytes, false))
+    Some(read_in(dir, &s, step, bytes, false).map_err(|e| e.why))
 }
 
 fn read_in(
@@ -130,7 +182,7 @@ fn read_in(
     step: Option<&str>,
     bytes: Option<&str>,
     redact: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Unread> {
     let step = match step {
         Some(s) => s,
         None => {
@@ -203,7 +255,10 @@ fn read_in(
     if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err("invalid log path".into());
     }
-    let mut f = open_file(dir, path).map_err(|e| e.to_string())?;
+    let mut f = open_file(dir, path).map_err(|e| Unread {
+        gone: e.kind() == io::ErrorKind::NotFound,
+        why: e.to_string(),
+    })?;
     let metadata = f.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() {
         return Err("log is not a regular file".into());
@@ -211,7 +266,7 @@ fn read_in(
     let len = metadata.len();
     let range = byte_range(bytes, len)?;
     if redact {
-        return redacted_reader(f.take(len), range).map_err(|e| e.to_string());
+        return Ok(redacted_reader(f.take(len), range).map_err(|e| e.to_string())?);
     }
     f.seek(SeekFrom::Start(range.start))
         .map_err(|e| e.to_string())?;
@@ -646,7 +701,9 @@ mod tests {
         let mut step = StepSummary::new("check", StepStatus::Fail);
         step.log = Some("check.log".into());
         s.steps.push(step);
-        let cases = crate::redact::tests::cases();
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../../kit/tests/fixtures/redaction.json"))
+                .unwrap();
         for (kind, case) in ["inline", "whole"].iter().flat_map(|kind| {
             cases[kind]
                 .as_array()

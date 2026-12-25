@@ -103,15 +103,136 @@ pub fn keys(sdk: &Path) -> BTreeMap<String, String> {
     .into()
 }
 
+/// A checkout in `root`, and the options of its build.
+#[cfg(target_os = "linux")]
+fn job(
+    root: &Path,
+    upstream: &Upstream,
+    admission: Option<crate::driver::BuildAdmission>,
+) -> (crate::exec::Workspace, crate::driver::Options) {
+    let dir = |name: &str| {
+        let dir = root.join("job").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    let ws = crate::exec::Workspace {
+        src: dir("src").display().to_string(),
+        build: dir("build").display().to_string(),
+        tmp: dir("tmp").display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let opts = crate::driver::Options {
+        admission,
+        sdk_authority: crate::driver::SdkAuthority::Current,
+        git_urls: upstream.urls.clone(),
+        log_dir: dir("logs"),
+        ..Default::default()
+    };
+    (ws, opts)
+}
+
+/// hgl-ai#3146: the installer reserves 32 GiB, and holds 4 of them here.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_pool_charges_a_running_sdk_installer_what_it_holds_until_it_ends() {
+    use crate::{
+        cap::Method,
+        driver::admission::Host,
+        exec::{Executor, local::Local},
+    };
+    use std::io::Write as _;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let service = root.join("service");
+    let upstream = Upstream::new(&root.join("upstream"), &service);
+    let sdk = root.join("sdk");
+    // A recorded lane has its archives by generation, and this is its first.
+    fs::rename(service.join("sources"), service.join("sources.1")).unwrap();
+    let local = Local::new(service, keys(&sdk), Default::default());
+    let local = local.recorded_with(Method::Rlimit).unwrap();
+    let pool = Host::reading(64 << 30, 4 << 30);
+    let (ws, opts) = job(&root, &upstream, Some(pool.build()));
+    let (started, release) = (root.join("started"), root.join("release"));
+    super::mkfifo(&release);
+    // Open to the end, so that the installer finds the line when it comes to read it.
+    let both = fs::File::options().read(true).write(true).open(&release);
+    let mut both = both.unwrap();
+    let installer = format!(
+        "$(echo \"$HGL_AI_RECORD\" > {}; read -r name < {}; echo \"$name\")",
+        started.display(),
+        release.display()
+    );
+    let recipe = format!(
+        "repo='demo'\n{}[[step]]\nname='sdk'\nrun='true'\n",
+        upstream.release(TAG, &installer)
+    );
+    let recipe = crate::Recipe::parse(&recipe).unwrap();
+    let compiler = Some(upstream.urls["hgl-compiler"].as_str());
+    let cancel = Default::default();
+    let mut charged = None;
+    let (line, made) = super::during(
+        &started,
+        || local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &cancel, &mut |_| ()),
+        |nonce| {
+            // Of this launch: the one that made the dependencies has the same permit.
+            if crate::container::valid_nonce(nonce) {
+                charged = pool.charged(Some(nonce));
+            }
+            both.write_all(b"first\n").unwrap();
+        },
+    );
+    assert!(crate::container::valid_nonce(&line), "{line} {made:?}");
+    assert_eq!(made.unwrap().unwrap().0, TAG);
+    assert_eq!((charged, pool.charged(None)), (Some(4 << 30), Some(0)));
+    let name = fs::read_to_string(sdk.join(format!("hgraph-sdk-{TAG}/installer")));
+    assert_eq!(name.unwrap(), "first\n");
+}
+
+/// hgl-ai#5015: an installation holds its memory in the pool, so cap must not ask its own
+/// ledger for it again. Without a pool, cap asks.
+#[cfg(target_os = "linux")]
+#[test]
+fn both_installer_runs_tell_cap_whether_the_pool_holds_their_memory() {
+    use crate::{
+        driver::admission::Host,
+        exec::{Executor, local::Local},
+    };
+    for (pool, told) in [
+        (Some(Host::new(64 << 30, 8, true)), "1\n1\n"),
+        (None, "unset\nunset\n"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        // The cap of tests/support notes here what each installer run tells it.
+        fs::write(root.join("pooled"), "").unwrap();
+        let service = root.join("service");
+        let upstream = Upstream::new(&root.join("upstream"), &service);
+        let sdk = root.join("sdk");
+        fs::create_dir(&sdk).unwrap();
+        let local = Local::new(service, keys(&sdk), Default::default());
+        let (ws, opts) = job(&root, &upstream, pool.map(|host| host.build()));
+        let recipe = format!(
+            "repo='demo'\n{}[[step]]\nname='sdk'\nrun='true'\n",
+            upstream.release(TAG, "first")
+        );
+        let recipe = crate::Recipe::parse(&recipe).unwrap();
+        let compiler = Some(upstream.urls["hgl-compiler"].as_str());
+        let cancel = Default::default();
+        let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &cancel, &mut |_| ());
+        assert_eq!(made.unwrap().unwrap().0, TAG);
+        assert_eq!(fs::read_to_string(root.join("pooled")).unwrap(), told);
+    }
+}
+
 /// hgl-ai#3810: cap grants no directory that is absent, and gives a fetch no program of
 /// the account's home.
 #[cfg(target_os = "linux")]
 #[test]
 fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
-    use crate::{
-        driver::{Options, SdkAuthority},
-        exec::{Executor, Workspace, local::Local},
-    };
+    use crate::exec::{Executor, local::Local};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let service = root.join("service");
@@ -121,27 +242,8 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
     let sdk = root.join("sdk");
     fs::create_dir(&sdk).unwrap();
     let local = Local::new(service, keys(&sdk), Default::default());
-    let dir = |name: &str| {
-        let dir = root.join("job").join(name);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    };
-    let ws = Workspace {
-        src: dir("src").display().to_string(),
-        build: dir("build").display().to_string(),
-        tmp: dir("tmp").display().to_string(),
-        job: None,
-        clone: None,
-        base_sha: None,
-        slot: false,
-    };
-    let opts = Options {
-        sdk_authority: SdkAuthority::Current,
-        git_urls: upstream.urls.clone(),
-        log_dir: dir("logs"),
-        ..Default::default()
-    };
-    // The second release finds the dependencies of the first.
+    let (ws, opts) = job(&root, &upstream, None);
+    // The second release finds the dependencies of the first, whose own run came before.
     for (tag, installer) in [(TAG, "first"), ("2.3.4", "second")] {
         let recipe = format!(
             "repo='demo'\n{}[[step]]\nname='sdk'\nrun='true'\n",
@@ -149,7 +251,8 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
         );
         let recipe = crate::Recipe::parse(&recipe).unwrap();
         let compiler = Some(upstream.urls["hgl-compiler"].as_str());
-        let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &Default::default());
+        let cancel = Default::default();
+        let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &cancel, &mut |_| ());
         let logs = ["deps", "sdk"].map(|log| {
             let log = opts.log_dir.join(format!("provision-hgraph-{log}.log"));
             fs::read_to_string(log).unwrap_or_default()
@@ -166,4 +269,20 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
         assert_eq!(read(format!("hgraph-sdk-{tag}/wrote-deps")), "no\n");
         assert_eq!(read("deps/wrote-beside".into()), "no\n");
     }
+    // A release that is not there: the reason has Git's own (hgl-ai#3680).
+    let recipe = format!(
+        "repo='demo'\n{}[[step]]\nname='sdk'\nrun='true'\n",
+        upstream.release("3.4.5", "third")
+    );
+    let recipe = crate::Recipe::parse(&recipe).unwrap();
+    git(Path::new(&upstream.urls["hgraph"]), &["tag", "-d", "3.4.5"]);
+    let compiler = Some(upstream.urls["hgl-compiler"].as_str());
+    let cancel = Default::default();
+    let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &cancel, &mut |_| ());
+    let why = made.unwrap_err();
+    let how = "git fetch of the SDK inputs from hgraph refs/tags/3.4.5 failed with exit 128: ";
+    assert!(
+        why.starts_with(how) && why[how.len()..].contains("3.4.5"),
+        "{why}"
+    );
 }

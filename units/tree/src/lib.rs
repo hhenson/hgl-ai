@@ -2,10 +2,13 @@
 mod checkout;
 pub mod command;
 mod confined;
+mod evidence;
+mod keep;
 mod lock;
 mod model;
 mod place;
-mod redact;
+mod processes;
+mod release;
 mod reopen;
 mod retire;
 mod task_tree;
@@ -17,6 +20,7 @@ pub mod layout;
 mod remove;
 mod restore;
 pub mod slug;
+mod stash;
 mod submodule;
 
 use std::collections::{BTreeMap, HashSet};
@@ -25,7 +29,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::redact::single_line;
+use hgl_ai_kit::redact::single_line;
 
 pub use git::Git;
 
@@ -70,9 +74,33 @@ pub enum TreeError {
     MissingCommit(String),
     #[error("{0}")]
     BranchBlocked(String),
+    /// The state of a kept checkout, which stays as it was, keeps its branch from the pushed
+    /// one. `files` is a sample of what stands in the way. No failed lookup is one of these:
+    /// a turn that recovers gets the tree on this error alone.
+    #[error("{why}")]
+    RefreshBlocked {
+        why: String,
+        files: Vec<String>,
+        omitted_files: usize,
+    },
+    /// An earlier removal took the place. With the receipt of that removal, for the operator.
+    #[error("{0}")]
+    Gone(String, Box<serde_json::Value>),
+    /// An error of a task's place, and the way past it.
+    #[error("{0}")]
+    Stalled(Box<TreeError>, String),
 }
 
 impl TreeError {
+    /// [`TreeError::RefreshBlocked`], where it is no matter of files.
+    pub(crate) fn refresh_blocked(why: impl Into<String>) -> Self {
+        TreeError::RefreshBlocked {
+            why: why.into(),
+            files: Vec::new(),
+            omitted_files: 0,
+        }
+    }
+
     pub fn io(path: &Path, source: std::io::Error) -> Self {
         TreeError::Io {
             path: path.to_path_buf(),
@@ -84,6 +112,8 @@ impl TreeError {
 pub type Result<T> = std::result::Result<T, TreeError>;
 
 pub const TASK_FILE: &str = "task.json";
+/// In a salvage patch, before the path of the separate patch of its staged changes.
+const STAGED_PATCH: &str = "# staged patch: ";
 /// The record of a tree whose removal began: no longer a tree to reuse (its checkout may be
 /// gone), kept until the removal finishes so a retry knows the branch to delete.
 pub const REMOVING_FILE: &str = "task.removing.json";
@@ -272,6 +302,8 @@ impl Trees {
                 }
                 self.remove_dir(&dir)?;
             }
+            // An earlier removal's note says nothing of the tree that is made now.
+            keep::forget_salvage(&dir);
             self.git.run(&clone, ["worktree", "prune"])?;
             for sub in ["tmp", "build"] {
                 mkdir(&dir.join(sub))?;
@@ -415,6 +447,7 @@ impl Trees {
                     tips: &[own_ref],
                     diff: None,
                 },
+                &mut Vec::new(),
             )?;
         }
         let track = if on_remote && !matches!(source, ImplementBranch::PullRequest { .. }) {
@@ -426,10 +459,10 @@ impl Trees {
         if src.join(".git").is_file() {
             // Conversion or retry after checkout. Keep the worktree and its
             // output. The same branch selection and salvage apply as on add.
-            self.git.run(
-                &src,
-                ["checkout", "--no-overwrite-ignore", track, "-B", &own, from],
-            )?;
+            let args = ["checkout", "--no-overwrite-ignore", track, "-B", &own, from];
+            self.vacating(&src, &[from], submodule::Fill::Worker, || {
+                self.git.run(&src, args)
+            })?;
         } else {
             let args: [&std::ffi::OsStr; 7] = [
                 "worktree".as_ref(),
@@ -539,16 +572,13 @@ impl Trees {
     ) -> Result<()> {
         let src = dir.join("src");
         let failed = |_| TreeError::Invalid("could not reconcile the PR branch checkout".into());
-        let on = self
-            .git
-            .output(&src, ["symbolic-ref", "--quiet", "HEAD"])
-            .map_err(failed)?;
-        if on.code == Some(1) && file.branch.as_deref() == Some(branch) {
+        let on = self.head_ref(&src).map_err(failed)?;
+        if on.is_none() && file.branch.as_deref() == Some(branch) {
             return self.restore_detached(dir, file, Some(pushed));
         }
-        let Some(local) = on.stdout.trim().strip_prefix("refs/heads/") else {
-            return Err(TreeError::BranchBlocked(
-                "HEAD is detached from the task branch".into(),
+        let Some(local) = on.as_deref().and_then(|on| on.strip_prefix("refs/heads/")) else {
+            return Err(TreeError::refresh_blocked(
+                "HEAD is detached from the task branch",
             ));
         };
         // An earlier manual recovery may already have checked out the PR branch here.
@@ -560,19 +590,24 @@ impl Trees {
                     .map_err(failed)?
                     .is_some())
         {
-            return Err(TreeError::BranchBlocked(
-                "HEAD is on a different task branch".into(),
+            return Err(TreeError::refresh_blocked(
+                "HEAD is on a different task branch",
             ));
         }
         let unchanged = file.branch.as_deref() == Some(branch) && file.local() == Some(local);
-        if matches!(
-            self.refresh_to(&src, local, branch, pushed)
-                .map_err(failed)?,
-            Refresh::Blocked { .. }
-        ) {
-            return Err(TreeError::BranchBlocked(
-                "local work prevents a safe fast-forward to the PR head".into(),
-            ));
+        if let Refresh::Blocked {
+            why,
+            files,
+            omitted_files,
+        } = self
+            .refresh_to(&src, local, branch, pushed)
+            .map_err(failed)?
+        {
+            return Err(TreeError::RefreshBlocked {
+                why: format!("local work prevents a safe fast-forward to the PR head: {why}"),
+                files,
+                omitted_files,
+            });
         }
         if !unchanged {
             // Keep HEAD and the local branch. If interrupted before task.json is written,
@@ -631,19 +666,16 @@ impl Trees {
             main.as_ref(),
         ];
         if src.join(".git").exists() {
-            for next in [main.as_str(), head] {
-                self.vacate_submodules(&src, next, submodule::Fill::Copy)?;
-            }
-            self.git.run(
-                &src,
-                [
-                    "checkout",
-                    "--quiet",
-                    "--detach",
-                    "--no-overwrite-ignore",
-                    &main,
-                ],
-            )?;
+            let args = [
+                "checkout",
+                "--quiet",
+                "--detach",
+                "--no-overwrite-ignore",
+                &main,
+            ];
+            self.vacating(&src, &[&main, head], submodule::Fill::Copy, || {
+                self.git.run(&src, args)
+            })?;
         } else {
             self.git.run(clone, args)?;
         }
@@ -979,8 +1011,19 @@ impl Trees {
         let dir = dir.to_path_buf();
         let record = dir.join(TASK_FILE);
         let removing = dir.join(REMOVING_FILE);
-        let resumed = !record.is_file() && removing.is_file();
-        let file = read_task(&dir).or_else(|_| read_task_file(&removing)).ok();
+        // A record that cannot be read gives up neither a branch nor a file.
+        let own = keep::set_aside_record(&dir);
+        let marked = own.is_some();
+        let noted = keep::saved_legacy(&dir);
+        let resumed = !record.is_file() && (marked || noted.is_some());
+        if resumed && !marked && !keep::no_source(&dir) {
+            return Err(TreeError::Invalid(format!(
+                "{}: files are left there that an earlier removal may not have saved; the tree is kept",
+                dir.display()
+            )));
+        }
+        let known = noted.as_ref().map(|noted| noted.file.clone());
+        let file = read_task(&dir).ok().or(own).or(known);
         let freed_bytes = dir_size(&dir);
         let src = dir.join("src");
         let clone = self
@@ -988,12 +1031,15 @@ impl Trees {
             .clone_dir(&task.repo)
             .ok()
             .filter(|c| c.join("HEAD").is_file());
-        let mut salvage = None;
+        let again = noted.is_some();
+        let mut salvage = noted.and_then(|noted| noted.salvage);
         let checkout = src.join(".git").exists();
         // The recorded local branch goes with the tree unless another live tree has it now
         // (checked out, or named in its `task.json`): it took it over after an interrupted
         // removal (hgl-ai#89), and keeps it.
         let local = file.as_ref().and_then(|f| f.local()).map(str::to_string);
+        // It stays with the note alone: only the tree's own record gives it up.
+        let local = local.filter(|_| record.is_file() || marked);
         let taken = match (&clone, &local) {
             (Some(c), Some(b)) => self.live_tree_of(c, &task.repo, b, Some(&dir))?,
             _ => None,
@@ -1026,13 +1072,13 @@ impl Trees {
                     // Salvage saves no ignored file, and nothing of a submodule.
                     self.head_and_state(&src)
                         .and_then(|head| self.check_changes(&src, &head, true))
-                        .map_err(|why| {
-                            TreeError::BranchBlocked(format!("{why}; the tree is kept"))
+                        .map_err(|e| {
+                            TreeError::BranchBlocked(format!("{}; the tree is kept", e.why()))
                         })?;
                 }
                 let made = file.as_ref().map(|f| f.start.as_str());
-                salvage =
-                    self.salvage_tree(&src, seat, task, &dir, &tips, SalvageOrigin::Legacy(made))?;
+                let origin = SalvageOrigin::Legacy(made);
+                salvage = self.salvage_tree(seat, task, &dir, &tips, origin, &mut Vec::new())?;
             } else if let Some(c) = &clone {
                 if checkout {
                     tracing::warn!(src = %src.display(), "worktree metadata unavailable; its uncommitted changes are not salvaged");
@@ -1046,15 +1092,28 @@ impl Trees {
                     tips: &tips,
                     diff: None,
                 };
-                salvage = self.save(c, seat, task, s)?;
+                salvage = self.save(c, seat, task, s, &mut Vec::new())?;
             }
         }
         // Once salvaged, and before anything removes the checkout, the record leaves
         // `task.json`: a removal that stops after this leaves no tree to reuse, and the
         // next create finishes it first (hgl-ai#89). A rename that fails leaves the tree
         // whole.
-        if record.is_file() {
-            std::fs::rename(&record, &removing).map_err(|e| TreeError::io(&removing, e))?;
+        let set_aside = record.is_file();
+        if set_aside {
+            // A retry can no longer make the salvage, but still names it.
+            if let Some(file) = &file {
+                keep::note_salvage(&dir, salvage.as_deref(), file, false)?;
+            }
+            std::fs::rename(&record, &removing).map_err(|e| {
+                keep::forget_salvage(&dir);
+                TreeError::io(&removing, e)
+            })?;
+        }
+        if (set_aside || marked && again)
+            && let Some(file) = &file
+        {
+            keep::note_salvage(&dir, salvage.as_deref(), file, true)?;
         }
         if checkout && let Some(clone) = &clone {
             let args: [&std::ffi::OsStr; 4] = [
@@ -1101,6 +1160,7 @@ impl Trees {
             }
         }
         self.remove_dir(&dir)?;
+        keep::forget_salvage(&dir);
         let key = crate::tree_key(&self.host, seat, task, review);
         Ok(Some(Removed {
             key,
@@ -1114,16 +1174,19 @@ impl Trees {
 
     /// Salvage a tree being removed: its uncommitted changes (untracked files included),
     /// and every commit of its `HEAD` and of `tips` (the branch the removal deletes) that
-    /// origin lacks ([`Trees::save`]). `None` when there is nothing.
+    /// origin lacks ([`Trees::save`]). `None` when there is nothing. `written` gets each patch
+    /// once it is there, the separate one of its staged changes too, also where a later step
+    /// fails.
     fn salvage_tree(
         &self,
-        src: &Path,
         seat: &Seat,
         task: &TaskKey,
         dir: &Path,
         tips: &[String],
         origin: SalvageOrigin<'_>,
+        written: &mut Vec<PathBuf>,
     ) -> Result<Option<PathBuf>> {
+        let src = &dir.join("src");
         let checkout = self.checkout_head(src)?;
         // Read-only on the tree's own index: no optional locks, and the untracked files are
         // added to a copy of it, so a held or stale `index.lock` cannot stop the salvage.
@@ -1187,10 +1250,11 @@ impl Trees {
                     let now = crate::utc_now_stamp();
                     let mut patch = format!("# hgl-ai salvage of {seat} {}#{} at {now}\n# staged changes against {base}\n", task.repo, task.issue).into_bytes();
                     patch.extend(staged);
-                    let path = self.write_salvage(seat, task, &now, patch, None)?;
-                    let mut both = format!("# staged patch: {}\n", path.display()).into_bytes();
+                    let path = self.write_salvage(seat, task, &now, patch, None, written)?;
+                    let mut both = format!("{STAGED_PATCH}{}\n", path.display()).into_bytes();
                     both.extend(diff);
                     diff = both;
+                    written.push(path);
                 }
                 if diff.is_empty() {
                     return Err(TreeError::Invalid(
@@ -1208,7 +1272,9 @@ impl Trees {
             tips,
             diff,
         };
-        self.save(src, seat, task, s)
+        let patch = self.save(src, seat, task, s, written)?;
+        written.extend(patch.clone());
+        Ok(patch)
     }
 
     /// The one salvage (PROTO-14, hgl-ai#89), before anything deletes or resets a ref: every
@@ -1216,13 +1282,15 @@ impl Trees {
     /// `refs/heads/<name>`) that origin lacks (and that is not `made`), and `diff`, the
     /// uncommitted changes ([`Saved`]). The commits are kept whole, merges included, in a git bundle beside the patch (same name, `.bundle`); the patch shows
     /// them (`format-patch`, which leaves merges out) and the diff. Keyed by content: a try
-    /// that finds the same writes nothing new. `None` when there is nothing.
+    /// that finds the same writes nothing new. `None` when there is nothing. `written` is as
+    /// in [`Trees::write_salvage`].
     fn save(
         &self,
         cwd: &Path,
         seat: &Seat,
         task: &TaskKey,
         saved: Saved<'_>,
+        written: &mut Vec<PathBuf>,
     ) -> Result<Option<PathBuf>> {
         let Saved {
             what,
@@ -1336,7 +1404,8 @@ impl Trees {
             args.extend(range.iter().map(std::ffi::OsString::from));
             self.git.run(cwd, &args).map(|_| ())
         };
-        let path = self.write_salvage(seat, task, &now, patch, (commits > 0).then_some(&bundle))?;
+        let bundle: Option<BundleTo<'_>> = if commits > 0 { Some(&bundle) } else { None };
+        let path = self.write_salvage(seat, task, &now, patch, bundle, written)?;
         tracing::info!(%what, salvage = %path.display(), "salvaged");
         Ok(Some(path))
     }
@@ -1344,6 +1413,7 @@ impl Trees {
     /// Write `patch` (its first line names the seat, task and `now`) under
     /// `<work_root>/salvage/`, with the bundle `bundle` writes beside it, unless a patch of
     /// this seat and task already says the same (its bundle was written with it).
+    /// After a failure `written` gets each file of this call that could not be deleted again.
     fn write_salvage(
         &self,
         seat: &Seat,
@@ -1351,6 +1421,7 @@ impl Trees {
         now: &str,
         patch: Vec<u8>,
         bundle: Option<BundleTo<'_>>,
+        written: &mut Vec<PathBuf>,
     ) -> Result<PathBuf> {
         let dir = self.layout.salvage_dir();
         place::real_dir(&dir)?;
@@ -1390,7 +1461,17 @@ impl Trees {
         if let Some(b) = bundle {
             b(&path.with_extension("bundle"))?;
         }
-        std::fs::write(&path, patch).map_err(|e| TreeError::io(&path, e))?;
+        std::fs::write(&path, patch).map_err(|e| {
+            // A retry takes new names. What stays, as on a disk that is read-only now, is told.
+            for left in [path.clone(), path.with_extension("bundle")] {
+                if std::fs::remove_file(&left)
+                    .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                {
+                    written.push(left);
+                }
+            }
+            TreeError::io(&path, e)
+        })?;
         Ok(path)
     }
 
@@ -1572,18 +1653,21 @@ impl Trees {
         let src = dir.join("src");
         clear_stale_index_lock(&src);
         let local = f.local().unwrap_or(branch);
-        let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;
-        if on.code == Some(1) {
-            if let Err(e) = self.restore_detached(dir, f, None) {
-                return Ok(Refresh::Blocked {
-                    why: single_line(&e.to_string(), 512),
-                    files: Vec::new(),
-                    omitted_files: 0,
-                });
-            }
-            return Ok(Refresh::Current);
-        }
-        let on = on.stdout.trim();
+        let Some(on) = self.head_ref(&src)? else {
+            return match self.restore_detached(dir, f, None) {
+                Ok(()) => Ok(Refresh::Current),
+                Err(TreeError::RefreshBlocked {
+                    why,
+                    files,
+                    omitted_files,
+                }) => Ok(Refresh::Blocked {
+                    why,
+                    files,
+                    omitted_files,
+                }),
+                Err(e) => Err(e),
+            };
+        };
         if !on.strip_prefix("refs/heads/").is_some_and(|b| b == local) {
             let local = refresh_label(local);
             return Ok(Refresh::Blocked {
@@ -1625,10 +1709,36 @@ impl Trees {
         self.refresh_to(&src, local, branch, &self.rev(&src, &tracking)?)
     }
 
+    /// The ref that `HEAD` names, `None` where it is detached. A failed read is neither.
+    fn head_ref(&self, src: &Path) -> Result<Option<String>> {
+        let on = self.git.output(src, ["symbolic-ref", "--quiet", "HEAD"])?;
+        match on.code {
+            Some(0) => Ok(Some(on.stdout.trim().to_string())),
+            Some(1) => Ok(None),
+            code => Err(TreeError::Git {
+                args: "symbolic-ref --quiet HEAD".into(),
+                code,
+                stderr: on.stderr.trim().to_string(),
+            }),
+        }
+    }
+
     fn refresh_to(&self, src: &Path, local: &str, branch: &str, pushed: &str) -> Result<Refresh> {
         let head = self.rev(src, "HEAD")?;
-        let is_ancestor =
-            |a: &str, b: &str| self.git.check(src, ["merge-base", "--is-ancestor", a, b]);
+        let is_ancestor = |a: &str, b: &str| -> Result<bool> {
+            let out = self
+                .git
+                .output(src, ["merge-base", "--is-ancestor", a, b])?;
+            match out.code {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                code => Err(TreeError::Git {
+                    args: format!("merge-base --is-ancestor {a} {b}"),
+                    code,
+                    stderr: out.stderr.trim().to_string(),
+                }),
+            }
+        };
         if head == pushed || is_ancestor(pushed, &head)? {
             return Ok(Refresh::Current);
         }
@@ -1643,12 +1753,19 @@ impl Trees {
         };
         let theirs = changed(&head, pushed)?;
         if !is_ancestor(&head, pushed)? {
-            let base = self
-                .git
-                .run(src, ["merge-base", &head, pushed])?
-                .trim()
-                .to_string();
-            let (ours, theirs) = (changed(&base, &head)?, changed(&base, pushed)?);
+            let found = self.git.output(src, ["merge-base", &head, pushed])?;
+            let (ours, theirs) = match (found.code, found.stdout.trim()) {
+                (Some(0), base) => (changed(base, &head)?, changed(base, pushed)?),
+                // No common ancestor, as after a push of another root: all that differs.
+                (Some(1), "") => (theirs.clone(), theirs),
+                (code, _) => {
+                    return Err(TreeError::Git {
+                        args: format!("merge-base {head} {pushed}"),
+                        code,
+                        stderr: found.stderr.trim().to_string(),
+                    });
+                }
+            };
             let (files, omitted_files) = colliding(ours.iter().map(Vec::as_slice), &theirs);
             return Ok(Refresh::Blocked {
                 why: format!(
@@ -1675,18 +1792,27 @@ impl Trees {
             &[],
         )?;
         let mut dirty: Vec<_> = nul_paths(&status)
-            .filter_map(|e| e.get(3..))
-            .filter(|p| !p.is_empty())
+            .filter_map(|e| Some((e.first()?, e.get(3..)?)))
+            .filter(|(_, p)| !p.is_empty())
             .collect();
         if self.has_modules(src)? {
-            // A submodule that waits for its pin is no edit: it follows after the merge.
-            dirty.retain(|path| {
-                !theirs.iter().any(|p| collides(path, p))
-                    || !std::str::from_utf8(path)
-                        .is_ok_and(|p| self.untouched(src, p.trim_end_matches('/')))
-            });
+            // A submodule that waits for its pin is no edit: it follows after the merge. A
+            // staged pin is one, wherever the submodule itself stands.
+            let mut edits = Vec::new();
+            for (index, path) in dirty {
+                let waits = matches!(index, b' ' | b'?' | b'!')
+                    && theirs.iter().any(|p| collides(path, p))
+                    && match std::str::from_utf8(path) {
+                        Ok(p) => self.left_alone(src, p.trim_end_matches('/'))?,
+                        Err(_) => false,
+                    };
+                if !waits {
+                    edits.push((index, path));
+                }
+            }
+            dirty = edits;
         }
-        let (files, omitted_files) = colliding(dirty.into_iter(), &theirs);
+        let (files, omitted_files) = colliding(dirty.into_iter().map(|(_, path)| path), &theirs);
         if !files.is_empty() {
             return Ok(Refresh::Blocked {
                 why: format!(
@@ -1697,17 +1823,31 @@ impl Trees {
                 omitted_files,
             });
         }
-        self.vacate_submodules(src, pushed, submodule::Fill::Worker)?;
-        self.git.run(
-            src,
-            [
-                "merge",
-                "--ff-only",
-                "--no-overwrite-ignore",
-                "--quiet",
-                pushed,
-            ],
-        )?;
+        let args = [
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            "--quiet",
+            pushed,
+        ];
+        // Whether Git itself refused the move, and no step before it failed.
+        let mut refused = false;
+        let moved = self.vacating(src, &[pushed], submodule::Fill::Worker, || {
+            let merged = self.git.run(src, args);
+            refused = matches!(merged, Err(TreeError::Git { .. }));
+            merged
+        });
+        if let Err(e) = moved {
+            // Git moves no checkout whose merge or rebase has not ended.
+            if refused && let Ok(Some(state)) = self.operation(src) {
+                return Ok(Refresh::Blocked {
+                    why: clean::in_progress(state),
+                    files: Vec::new(),
+                    omitted_files: 0,
+                });
+            }
+            return Err(e);
+        }
         Ok(Refresh::Forwarded(pushed.to_string()))
     }
 
@@ -1745,7 +1885,13 @@ impl Trees {
         let url = self.remote.clone_url_for(repo);
         if !clone.join("HEAD").is_file() {
             mkdir(&clone)?;
-            self.git.run(&clone, ["init", "--quiet", "--bare"])?;
+            // The guard of the shared stash knows this storage alone, whatever a login's
+            // configuration prefers.
+            self.git.run_env(
+                &clone,
+                ["init", "--quiet", "--bare"],
+                &[("GIT_DEFAULT_REF_FORMAT", OsStr::new("files"))],
+            )?;
         }
         // A shared clone whose `core.bare` is not a boolean (hgl-ai#1078) is refused
         // before any use: git would read its working tree from the wrong place.
@@ -1911,13 +2057,15 @@ fn collides(a: &[u8], b: &[u8]) -> bool {
     a == b || under(a, b) || under(b, a)
 }
 
+/// How many paths a sample of files names.
+const MAX_FILES: usize = 8;
+
 fn refresh_label(text: &str) -> String {
     single_line(text, 128)
 }
 
 /// A sample of distinct colliding paths in Git's order, and the number omitted.
 fn colliding<'a>(ours: impl Iterator<Item = &'a [u8]>, theirs: &[Vec<u8>]) -> (Vec<String>, usize) {
-    const MAX_FILES: usize = 8;
     let mut seen = HashSet::new();
     let mut files = Vec::new();
     for path in ours {
@@ -1931,7 +2079,8 @@ fn colliding<'a>(ours: impl Iterator<Item = &'a [u8]>, theirs: &[Vec<u8>]) -> (V
 }
 
 fn git_dir(src: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(src.join(".git")).ok()?;
+    // A FIFO there would hold the caller, and the locks that it has.
+    let text = read_regular(&src.join(".git")).ok()?;
     // As Git reads it: a name can end with a space.
     let text = text.trim_end_matches(['\n', '\r']);
     let p = PathBuf::from(text.strip_prefix("gitdir: ")?);
@@ -2046,6 +2195,30 @@ pub fn read_task_or_removing(dir: &Path) -> Result<TaskFile> {
 /// 1 MiB.
 pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
     use std::io::Read;
+    let mut text = String::new();
+    open_regular(p)?.take(1 << 20).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// The most that a record of a place holds. A removal bounds what it lists far below that,
+/// so the openings of a task never fill it.
+pub(crate) const RECORD_BYTES: u64 = 64 << 20;
+
+/// [`read_regular`] for a record of a place, which names saved work: whole or an error.
+pub(crate) fn read_record(p: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    open_regular(p)?
+        .take(RECORD_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > RECORD_BYTES {
+        return Err(std::io::Error::other("larger than any record of tree"));
+    }
+    Ok(text)
+}
+
+/// Open a regular file, and never wait for one that is none.
+fn open_regular(p: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -2057,9 +2230,7 @@ pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    let mut text = String::new();
-    f.take(1 << 20).read_to_string(&mut text)?;
-    Ok(text)
+    Ok(f)
 }
 
 fn read_task_file(p: &Path) -> Result<TaskFile> {

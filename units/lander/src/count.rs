@@ -39,7 +39,7 @@ impl Fate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Attempted {
+pub(crate) struct Attempted {
     nonce: String,
     outcome: Fate,
 }
@@ -50,6 +50,11 @@ struct Attempted {
 pub struct Counted(Vec<Attempted>);
 
 impl Counted {
+    /// Of the rows that could be read.
+    pub(crate) fn of(rows: Vec<Attempted>) -> Self {
+        Self(rows)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

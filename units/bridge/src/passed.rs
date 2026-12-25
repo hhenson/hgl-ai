@@ -7,6 +7,17 @@ use super::*;
 use kit::Check;
 use std::collections::BTreeSet;
 
+/// Why a note waits whose document cannot be read.
+pub(super) const NOTE_UNREAD: &str = "its document cannot be read, and only a drop gets past it";
+
+/// In a note's document: its seat gave it up, with no turn and no override (`at`, `why`).
+/// That is final, whatever seat the rules make of its addressee later. The contract's `end`
+/// has no such kind.
+pub(super) const GIVEN_UP: &str = "given_up";
+
+/// Why every seat is held while the rules are not to be read.
+pub(super) const UNREAD: &str = "the rules could not be read";
+
 /// What the documents of a seat's waiting notes last said, by the notes' ids.
 #[derive(Default)]
 pub(super) struct Known {
@@ -15,6 +26,8 @@ pub(super) struct Known {
     /// Moved to another seat, which has not started its turn yet.
     away: BTreeSet<String>,
     unread: BTreeSet<String>,
+    /// A seat gave it up, and nobody takes it any more ([`GIVEN_UP`]).
+    given_up: BTreeSet<String>,
     /// The place of the `moved` note that brought each note that came by one.
     moved: BTreeMap<String, kit::Place>,
     /// Why a note's last try started no turn, where nobody else says so.
@@ -32,12 +45,15 @@ impl Known {
         self.delivers.remove(id);
         self.away.remove(id);
         self.unread.remove(id);
+        self.given_up.remove(id);
         let Some(doc) = doc else {
             return;
         };
         self.at.insert(id.into(), doc.revision.0);
         if !readable(bus, id, &doc.value) {
             self.unread.insert(id.into());
+        } else if doc.value.get(GIVEN_UP).is_some() {
+            self.given_up.insert(id.into());
         } else if !ways::ours(name, &doc.value["seat"]) {
             self.away.insert(id.into());
         } else if ways::delivers(&doc.value) {
@@ -54,6 +70,15 @@ impl Known {
         self.away.contains(&msg.env.id) || self.unread.contains(&msg.env.id)
     }
 
+    /// Its document cannot be read. It is still this seat's as far as anybody knows.
+    pub fn unread(&self, msg: &Message) -> bool {
+        self.unread.contains(&msg.env.id)
+    }
+
+    pub fn given_up(&self, msg: &Message) -> bool {
+        self.given_up.contains(&msg.env.id)
+    }
+
     pub fn away(&self, msg: &Message) -> bool {
         self.away.contains(&msg.env.id)
     }
@@ -67,7 +92,12 @@ impl Known {
         self.at.retain(|id, _| ids.contains(id));
         self.why.retain(|id, _| ids.contains(id));
         self.moved.retain(|id, _| ids.contains(id));
-        for set in [&mut self.delivers, &mut self.away, &mut self.unread] {
+        for set in [
+            &mut self.delivers,
+            &mut self.away,
+            &mut self.unread,
+            &mut self.given_up,
+        ] {
             set.retain(|id| ids.contains(id));
         }
     }
@@ -103,12 +133,14 @@ pub(super) async fn arrived(
         // The document alone says whose the note is: a later move, a drop or a
         // turn leaves this one nothing to do.
         let doc = bus.hub.doc_get(&dispatch::note_key(&first)).await?;
-        let waits = doc.is_some_and(|doc| {
-            readable(bus, &first, &doc.value)
-                && doc.value.get("end").is_none()
-                && ways::ours(name, &doc.value["seat"])
+        let ours = doc.filter(|doc| {
+            readable(bus, &first, &doc.value) && ways::ours(name, &doc.value["seat"])
         });
-        if !waits {
+        let end = ours.as_ref().map(|doc| &doc.value["end"]);
+        if end.is_none_or(|end| !end.is_null()) {
+            if end.is_some_and(|end| end["kind"] == "drop" && end.get("cleared").is_some()) {
+                state_drop(bus, name, &first, msg).await?;
+            }
             d.ack().await?;
             return Ok(None);
         }
@@ -127,12 +159,45 @@ pub(super) async fn arrived(
     Ok(Some((d, Some(place))))
 }
 
+/// State the drop of the moved note `first` at the clearing of `name`, or of its
+/// topic for the note's task: a bridge can have stopped between the two. `word` is
+/// the `moved` note, which has the task too: the hub may hold `first` no longer.
+async fn state_drop(bus: &Bus, name: &str, first: &str, word: &Message) -> Result<()> {
+    let msg = bus.hub.fetch(first).await?;
+    let topic = if seat::is_bound(name) {
+        None
+    } else {
+        topics::name(name, msg.as_ref().unwrap_or(word))?
+    };
+    let name = topic.as_deref().unwrap_or(name);
+    match &msg {
+        Some(msg) => completion::dropped(bus, name, msg).await,
+        None => completion::dropped_gone(bus, name, first, word).await,
+    }
+}
+
 impl Known {
     /// Note how a delivery that is new here came.
     pub fn came(&mut self, d: &Delivery, moved: Option<kit::Place>) {
         if let (Some(id), Some(place)) = (id_of(d), moved) {
             self.moved.insert(id.into(), place);
         }
+    }
+
+    /// The sequence at which the hub still holds what brought `d` here: the note
+    /// itself, or the `moved` note that it came by. Read after an inbox was opened,
+    /// one that is there was there at the opening.
+    pub async fn stored(&self, bus: &Bus, d: &Delivery) -> Result<Option<u64>> {
+        let Some(id) = id_of(d) else {
+            return Ok(None);
+        };
+        let place = self.moved.get(id).unwrap_or_else(|| d.place());
+        // A stream that was made again can have another record there.
+        let found = bus.hub.read_at(place).await?.filter(|m| {
+            let of = m.env.about.as_ref().and_then(|a| a.note.as_deref());
+            m.env.id == id || (m.env.kind == ways::MOVED && of == Some(id))
+        });
+        Ok(found.map(|_| place.seq))
     }
 
     /// The note of `held` came again: by its own redelivery, which replaces the
@@ -251,7 +316,7 @@ impl Known {
                 continue;
             }
             let why = if self.unread.contains(id) {
-                Some("its document cannot be read, and only a drop gets past it".into())
+                Some(NOTE_UNREAD.into())
             } else {
                 held(msg).or_else(|| self.why.get(id).cloned())
             };
@@ -276,7 +341,7 @@ pub(super) fn held_back(
         return Some("stopped until its host restarts".into());
     }
     if state.invalid {
-        return Some("the rules could not be read".into());
+        return Some(UNREAD.into());
     }
     if let Some(hold) = state.holding(cfg, task) {
         return Some(format!("held by hold {} ({})", hold.id, hold.reason));
@@ -322,6 +387,9 @@ impl Bridge {
         let mut rows = Vec::new();
         for (name, seat) in &self.seats {
             rows.extend(seat.known.list(name, &seat.pending, |msg| {
+                if deputy::is(&seat.cfg) && !state.stopped && !state.invalid {
+                    return seat.desk.why(&msg.env.id);
+                }
                 let task = dispatch::task(msg);
                 held_back(state, &seat.cfg, &task, now).or_else(|| {
                     // A hold can cover the note's topic alone. Its binding is the seat's.

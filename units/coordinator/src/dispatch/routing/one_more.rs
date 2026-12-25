@@ -5,7 +5,7 @@
 //!
 //! The turn is a step of the task like the operator's (step.rs), with IDs made
 //! from the request. It is saved as given before anything goes out.
-use super::failed::prep_failed;
+use super::failed::not_run;
 use super::quota::took_notes_after;
 use super::report::{Decides, WORKER_RULES, id};
 use super::*;
@@ -89,7 +89,7 @@ impl OneMore {
             Some("ended" | "failed" | "round-end-done")
                 if implementor
                     && self.head_at < m.place.seq
-                    && !(prep_failed(b) && b["end_head"].is_null()) =>
+                    && !(not_run(b) && b["end_head"].is_null()) =>
             {
                 self.head_at = m.place.seq;
                 self.head = b["end_head"].as_str().map(str::to_owned);
@@ -138,7 +138,7 @@ impl Row {
     /// prepared can state none: it is still where the turn before it ended.
     pub(super) fn end_head<'a>(&'a self, b: &'a Value) -> Option<&'a str> {
         let stated = b["end_head"].as_str();
-        if stated.is_none() && prep_failed(b) {
+        if stated.is_none() && not_run(b) {
             return self.one_more.head.as_deref();
         }
         stated
@@ -263,7 +263,7 @@ async fn unanswerable(hub: &dyn Hub, ask: &Ask) -> Result<Option<String>> {
     Ok(None)
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// The kit takes one answer, for good. So try again here while the outcome
     /// is not known, and leave the rest to the row, as for an operator's step.
     pub(in crate::dispatch) async fn take_again(&self, hub: &dyn Hub, m: &Message) -> Reply {
@@ -277,6 +277,7 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let mut last = String::new();
         for _ in 0..tuning.step_tries {
+            self.reading.end();
             match Box::pin(self.one_more(hub, &ask)).await {
                 Ok(Ok((decision, before))) => {
                     return Reply {
@@ -299,7 +300,8 @@ impl Dispatch {
     async fn one_more(&self, hub: &dyn Hub, ask: &Ask) -> Result<Result<(String, bool), String>> {
         let tuning = self.tuning.get();
         let refused = |why: String| Ok(Err(why));
-        let (mut j, rev) = Journal::load(hub, &ask.task, None, tuning.history_reads).await?;
+        let (mut j, rev) =
+            Journal::load(hub, &self.reading, &ask.task, None, tuning.history_reads).await?;
         let mine = j.row.one_more.decision(|g| g.request == ask.request);
         if let (Some(rev), Some(decision)) = (rev, mine) {
             let step = j.row.stepped.as_ref();
@@ -330,7 +332,7 @@ impl Dispatch {
                 "the issue was opened again and its events are still being read".into(),
             );
         }
-        if let Some(waits) = crate::question::aside(&j.row.asks_owner(hub).await?) {
+        if let Some(waits) = crate::question::aside(&j.row.asks_owner(hub, &self.reading).await?) {
             return refused(format!("{waits}: ask again after that"));
         }
         // Finish what is open first. Its note then stands in the way below.

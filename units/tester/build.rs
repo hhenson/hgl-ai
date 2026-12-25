@@ -44,10 +44,10 @@ fn main() -> io::Result<()> {
         "tester",
         "checks",
         "cap",
-        "tree",
         "coordinator",
         "lander",
         "release",
+        "rules",
     ] {
         let dir = root.join(owner);
         println!("cargo:rerun-if-changed={}", dir.display());

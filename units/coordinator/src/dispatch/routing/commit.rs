@@ -92,7 +92,7 @@ impl Row {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Judge the refusal of an implementor's commit. The caller saves the row.
     pub(super) async fn refused_commit(
         &self,
@@ -154,6 +154,7 @@ impl Dispatch {
             head: visit.map(|v| v.head),
             supersedes: None,
             again: None,
+            busy: false,
             refused: true,
         };
         // A row that was made anew does not know that it is out.
@@ -165,6 +166,7 @@ impl Dispatch {
                 notes: taken(doc, turn),
                 tried: 0,
                 short: None,
+                pause: None,
             }));
         }
         Ok(Next::Handled)

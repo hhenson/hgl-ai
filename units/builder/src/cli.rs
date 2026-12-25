@@ -4,13 +4,14 @@ use crate::{
     build::{Summary, check_build_id, new_build_id},
     lane::{Lane, Settings},
     service::{
-        Builder, CLAIMS, Worker, claim_doc, records, resources::IN_FORCE, saved_host, stand_in,
-        waits_doc,
+        Builder, CLAIMS, Worker, check_identity, claim_doc, follow_waits, records,
+        resources::IN_FORCE, restore_waits, saved_host, stand_in, standby, waits_doc,
     },
     waits::Live,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Draft, Hub, HubError, Reply, Running, State, UtcClock,
     command::{Command, Ctx, Done},
@@ -24,6 +25,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    task::Poll,
 };
 pub struct Build;
 impl Command for Build {
@@ -117,7 +119,13 @@ impl Command for Build {
                 _ => {
                     let mut cfg: Settings = settings::load_from(&path, "builder")?;
                     cfg.waits = Live::of(path);
-                    administer(hub, cfg, cmd, args).await
+                    match cmd.as_str() {
+                        "shell" => shell(hub, cfg, args).await,
+                        _ => {
+                            ensure!(args.is_empty(), "unexpected arguments");
+                            serve(hub, cfg, stops()?).await
+                        }
+                    }
                 }
             }
         })
@@ -147,107 +155,220 @@ fn display(value: Value) -> Result<Done> {
     let text = serde_json::to_string_pretty(&value)?;
     Ok(Done::new(value, text))
 }
-async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) -> Result<Done> {
-    if cmd == "shell" {
-        let id = args.first().context("shell BUILD")?;
-        check_build_id(id)?;
-        let d = h
-            .doc_get(&format!("doc.builder.build.{id}"))
-            .await?
-            .context("unknown build")?;
-        ensure!(d.value["host"] == cfg.host, "run shell on the build host");
-        let lane = Lane::for_shell(cfg).await?;
-        ensure!(
-            !matches!(d.value["status"].as_str(), Some("running" | "queued")),
-            "build in progress"
-        );
-        // The shell owns its own tree user. A restart can free a
-        // crashed shell without releasing a still-live one.
-        let user = new_build_id();
-        let marker = lane.shell_marker(&user)?;
-        let _held = crate::lock::FileLock::lock_file(&marker)?;
-        let mut record = d.value;
-        record["id"] = user.clone().into();
-        let result = (|| -> Result<_> {
-            let (ws, _) = lane.take(&record, &Default::default())?;
-            Ok(lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?)
-        })();
-        // The builder frees what the marker still names.
-        if lane.free_owned(&user)? {
-            std::fs::remove_file(marker)?;
-        }
-        let status = result?;
-        ensure!(status == 0, "shell exited {status}");
-        return display(Value::Null);
+async fn shell(h: Arc<dyn Hub>, cfg: Settings, args: &[String]) -> Result<Done> {
+    let id = args.first().context("shell BUILD")?;
+    check_build_id(id)?;
+    let d = h
+        .doc_get(&format!("doc.builder.build.{id}"))
+        .await?
+        .context("unknown build")?;
+    ensure!(d.value["host"] == cfg.host, "run shell on the build host");
+    let lane = Lane::for_shell(cfg).await?;
+    ensure!(
+        !matches!(d.value["status"].as_str(), Some("running" | "queued")),
+        "build in progress"
+    );
+    // The shell owns its own tree user. A restart can free a
+    // crashed shell without releasing a still-live one.
+    let user = new_build_id();
+    let (marker, _held) = lane.hold_shell_marker(&user)?;
+    let mut record = d.value;
+    record["id"] = user.clone().into();
+    let result = (|| -> Result<_> {
+        let (ws, _) = lane.take(&record, &Default::default())?;
+        Ok(lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?)
+    })();
+    lane.follow_owner()?;
+    // The builder frees what the marker still names.
+    if lane.free_owned(&user)? {
+        std::fs::remove_file(marker)?;
     }
-    ensure!(cmd == "serve" && args.is_empty(), "unexpected arguments");
+    let status = result?;
+    ensure!(status == 0, "shell exited {status}");
+    display(Value::Null)
+}
+/// SIGTERM, as from the service manager, and SIGINT. Each one is a stop, also one that came
+/// before this is awaited.
+fn stops() -> Result<impl Stream<Item = ()> + Unpin + Send + 'static> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    Ok(stream::poll_fn(move |cx| {
+        match term.poll_recv(cx).is_ready() || int.poll_recv(cx).is_ready() {
+            true => Poll::Ready(Some(())),
+            false => Poll::Pending,
+        }
+    }))
+}
+/// The first stop starts no more builds, and those that run finish. The second one ends them.
+async fn obey(worker: Worker, mut stops: impl Stream<Item = ()> + Unpin) {
+    if stops.next().await.is_none() {
+        return;
+    }
+    tracing::info!("stopping: no new build starts, a second signal ends those that run");
+    worker.close();
+    if stops.next().await.is_some() {
+        tracing::warn!("stopped again: ending the builds that run");
+        worker.end_running();
+    }
+}
+/// Serve until the first of `stops`, a handover or a failure, and then until the last
+/// build that runs has ended. While another builder has `builder.lock`, this one is a
+/// standby.
+pub(crate) async fn serve(
+    h: Arc<dyn Hub>,
+    cfg: Settings,
+    mut stops: impl Stream<Item = ()> + Unpin + Send + 'static,
+) -> Result<Done> {
     let key = format!("doc.builder.control.{}", cfg.host);
     // Its own, so that an old and a new builder on one host each read theirs.
     let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
-    std::fs::create_dir_all(&cfg.root)?;
-    let _lock = crate::lock::FileLock::try_lock(&cfg.root.join("builder.lock"))?
-        .context("already serving")?;
-    let host = cfg.host.clone();
-    let lane = Lane::new(cfg).await?;
-    // Only the successor holding the service lock consumes a handover.
-    if let Some(d) = h.doc_get(&key).await?
-        && d.value["state"] == "handover"
-    {
-        h.doc_update(&key, json!({"state":"active"}), d.revision)
-            .await?;
-    }
-    let worker = Worker::new(lane);
-    // First, so that no recovered build starts under the host file's figures alone. To
-    // the end of the process, so that a change reaches the steps of a handover too.
-    let resources = worker.follow_resources(h.clone()).await;
-    let mut ownership = worker.start(h.clone()).await?;
     // Deploy takes a new version only from an `up` with the boot that its agent read.
     let boot = way::boot().context("cannot read boot")?;
-    let builder = Builder::new(contracts, worker.clone());
-    let start = || {
-        Builder::service(h.clone())
-            .boot(boot, Some(&host))
-            .start(builder.clone())
+    std::fs::create_dir_all(&cfg.root)?;
+    let path = cfg.root.join("builder.lock");
+    let lock = crate::lock::FileLock::try_lock(&path)?;
+    let (host, waits) = (cfg.host.clone(), cfg.waits.clone());
+    let (hub, open) = if lock.is_some() {
+        (h.clone(), None)
+    } else {
+        check_identity(h.as_ref(), &cfg)?;
+        tracing::info!("standby: another builder has builder.lock");
+        // Before the service starts, which can be given a request to return at once.
+        restore_waits(h.as_ref(), &host, &waits).await?;
+        let (hub, open) = standby::hub(h.clone(), waits.clone());
+        (hub, Some(open))
     };
-    let mut running = Some(start().await?);
-    worker.admit();
+    let unit = standby::Late::default();
+    let start = || {
+        Builder::service(hub.clone())
+            .boot(boot, Some(&host))
+            .start(unit.clone())
+    };
+    let mut running = match lock {
+        Some(_) => None,
+        None => Some(start().await?),
+    };
+    // Nothing of the lane is touched without the lock, not even its connection.
+    let clock = h.clock();
+    let begun = {
+        let begin = async {
+            let lock = match lock {
+                Some(lock) => lock,
+                None => {
+                    let lock = standby::lock(path).await?;
+                    tracing::info!("the other builder has ended: taking work");
+                    lock
+                }
+            };
+            anyhow::Ok((lock, Lane::new(cfg).await?))
+        };
+        let ended = async {
+            match running.as_mut() {
+                // Closing the runner's status channel wakes this wait.
+                Some(service) => drop(service.wait(|_| false).await),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            begun = begin => begun.map(Some),
+            () = ended => Ok(None),
+            () = follow_waits(clock.as_ref(), &waits), if open.is_some() => {
+                unreachable!("the waits are followed for ever")
+            }
+            Some(()) = stops.next() => Ok(None),
+        }
+    };
+    let (_lock, lane) = match begun {
+        Ok(Some(begun)) => begun,
+        // No build runs yet.
+        other => {
+            let stopped = match running {
+                Some(service) => service.stop().await,
+                None => Ok(()),
+            };
+            other?;
+            stopped?;
+            return display(json!({"stopped":true}));
+        }
+    };
+    let worker = Worker::new(lane);
+    // From here on a start can run builds, so a stop waits for it and for them.
+    let obeying = tokio::spawn(obey(worker.clone(), stops));
+    let (mut resources, mut owning) = (None, None);
+    // A start that fails can have builds that run too, so it ends as any other failure.
     let served: Result<()> = async {
-        use futures::StreamExt;
+        // Only the successor holding the service lock consumes a handover.
+        if let Some(d) = h.doc_get(&key).await?
+            && d.value["state"] == "handover"
+        {
+            h.doc_update(&key, json!({"state":"active"}), d.revision)
+                .await?;
+        }
+        // First, so that no recovered build starts under the host file's figures alone. To
+        // the end of the process, so that a change reaches the steps of a handover too.
+        resources = Some(worker.follow_resources(h.clone()).await);
+        let ownership = owning.insert(worker.start(h.clone()).await?);
+        unit.begin(Builder::new(contracts, worker.clone()));
+        if !worker.is_closing() {
+            match &open {
+                Some(open) => {
+                    open.send_replace(true);
+                }
+                None => running = Some(start().await?),
+            }
+            worker.admit();
+        }
         let mut control = h.doc_watch(&key).await?;
         let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
         tokio::pin!(requests);
         loop {
             tokio::select! {
-                result = &mut ownership => { result??; break }
-                signal = tokio::signal::ctrl_c() => { signal?; break }
-                ended = &mut requests => return ended,
+                // A stop first: with no service yet, `requests` would start one.
+                biased;
+                () = worker.closed() => break,
+                result = &mut *ownership => { result??; break }
                 update = control.next() => {
                     let d = update.context("control stream ended")??;
                     if d.value["state"] == "handover" || d.value["state"] == "retired" {
                         break
                     }
                 }
+                ended = &mut requests => return ended,
             }
         }
         Ok(())
     }
     .await;
-    if let Err(error) = worker.withdraw(h.as_ref()).await {
+    // Without a finished start this builder has given no sign of life.
+    if owning.is_some()
+        && let Err(error) = worker.withdraw(h.as_ref()).await
+    {
         tracing::warn!(%error, "the last sign of life stays until it is too old");
     }
     let stopped: Result<()> = match running {
-        Some(running) => running.stop().await.map_err(Into::into),
+        // A request that is answered now can wait for a build.
+        Some(running) => match running.stop_unless(worker.ended_running()).await {
+            Some(stopped) => stopped.map_err(Into::into),
+            None => Ok(()),
+        },
         None => Ok(()),
     };
     // Say so now: the exit waits for the running builds.
     if let Some(error) = served.as_ref().err().or(stopped.as_ref().err()) {
         tracing::error!(%error, "the service failed; exiting after the running builds");
     }
+    tracing::info!("no request is taken any more: exiting after the running builds");
     worker.quiesce();
     worker.drained().await;
     worker.share_peaks(h.as_ref()).await;
-    ownership.abort();
-    resources.abort();
+    if let Some(ownership) = owning {
+        ownership.abort();
+    }
+    if let Some(resources) = resources {
+        resources.abort();
+    }
+    obeying.abort();
     worker.shutdown_remote().await;
     // Why the request service ended says more than that it did.
     stopped?;
@@ -888,6 +1009,19 @@ mod tests {
     use hgl_ai_kit::testing::relay::PlayedRelay;
     use std::ffi::OsString;
 
+    /// hgl-ai#3219: `systemctl stop` sends it, and it must not end the builder at once.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_term_is_an_orderly_stop() {
+        for number in [libc::SIGTERM, libc::SIGINT] {
+            let mut stops = stops().unwrap();
+            // SAFETY: raise has no memory-safety preconditions, and the signal is caught.
+            assert_eq!(unsafe { libc::raise(number) }, 0);
+            // It came before the wait, as during a start.
+            assert_eq!(stops.next().await, Some(()));
+        }
+    }
+
     /// The command with `env`, and with a host file that is not there.
     async fn command(env: BTreeMap<OsString, OsString>, args: &[&str]) -> Result<Done> {
         let args = ["build"].iter().chain(args).map(|a| a.to_string());
@@ -1087,7 +1221,7 @@ mod tests {
         // The system can correct the time of its boot between two reads.
         let mut boots = vec![way::boot().unwrap()];
         for start in 1..=2 {
-            let service = administer(builder.clone(), host_a(root.path()), "serve", &[]);
+            let service = serve(builder.clone(), host_a(root.path()), stream::pending());
             let stop = async {
                 hub.until(|h| ups(h).len() == start).await;
                 control(builder.as_ref(), "host-a", "handover")
@@ -1104,6 +1238,54 @@ mod tests {
             assert!(boots.contains(&boot), "{boot} is not of {boots:?}");
         }
     }
+    /// hgl-ai#4090: the host file has a bad table, and a request waits already.
+    #[cfg(feature = "integration")]
+    #[tokio::test(start_paused = true)]
+    async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
+        use hgl_ai_kit::hub::memory::Ev;
+        let (hub, _) = hub();
+        hub.unit("bridge", "bridge", true);
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("host.toml");
+        std::fs::write(&file, "[builder.waits]\nstandby_return = '0s'\n").unwrap();
+        let mut cfg = host_a(root.path());
+        cfg.waits = Live::of(file);
+        let lock = root.path().join("builder.lock");
+        let _other = crate::lock::FileLock::try_lock(&lock).unwrap().unwrap();
+        let builder = Arc::new(hub.connect("builder.host-a"));
+        let last = json!({"owner":1,"in_force":{"standby_return":"9s"}});
+        let name = waits_doc("host-a");
+        builder.doc_create(&name, last).await.unwrap();
+
+        let bridge = hub.connect("bridge.host-a");
+        let until = bridge.clock().now() + chrono::Duration::hours(1);
+        let ask = json!({"id":"20261218-163500-4c2a19","step":null});
+        let ask = Draft::new("req.builder.log", ask);
+        let asked = tokio::spawn(async move { bridge.request(ask, until).await });
+        let sent = |h: &hgl_ai_kit::hub::memory::MemoryHub| {
+            let mut stored = h.stored().into_iter();
+            stored.find(|s| s.by.as_deref() == Some("bridge.host-a"))
+        };
+        hub.until(|h| sent(h).is_some()).await;
+        let place = sent(&hub).unwrap().place;
+
+        let read = hub.gate(&format!("get:{name}"));
+        let mut served = std::pin::pin!(serve(builder, cfg, stream::pending()));
+        tokio::select! {
+            ended = &mut served => panic!("{:?}", ended.err()),
+            () = read.reached() => {}
+        }
+        assert!(hub.stored().iter().all(|s| s.subject != "evt.builder.up"));
+        assert!(hub.events(&place).is_empty());
+        read.open();
+        tokio::select! {
+            ended = &mut served => panic!("{:?}", ended.err()),
+            () = hub.until(|h| !h.events(&place).is_empty()) => {}
+        }
+        let wait = std::time::Duration::from_secs(9);
+        assert_eq!(hub.events(&place), [Ev::Nak(wait)]);
+        asked.abort();
+    }
     /// hgl-ai#3027, hgl-ai#3940
     #[cfg(feature = "integration")]
     #[tokio::test(start_paused = true)]
@@ -1114,7 +1296,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let cfg = host_a(root.path());
             let builder = Arc::new(hub.connect("builder.host-a"));
-            let service = administer(builder.clone(), cfg, "serve", &[]);
+            let service = serve(builder.clone(), cfg, stream::pending());
             let bridge = hub.connect("bridge.host-a");
             let ask = async || {
                 let draft = Draft::new(
