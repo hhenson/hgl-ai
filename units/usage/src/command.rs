@@ -220,7 +220,9 @@ fn parse_pr_arg(args: &[&str]) -> Result<PrTarget> {
         return Err(usage_err("pr needs one pull request, REPO#PR"));
     };
     let Some((repo, pr)) = parse_repo_number(raw) else {
-        return Err(usage_err(format!("{raw:?} is not a pull request, expected REPO#PR")));
+        return Err(usage_err(format!(
+            "{raw:?} is not a pull request, expected REPO#PR"
+        )));
     };
     Ok(PrTarget { repo, pr })
 }

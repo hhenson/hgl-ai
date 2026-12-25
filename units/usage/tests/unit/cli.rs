@@ -753,7 +753,10 @@ async fn usage_pr_reads_valid_missing_unreadable_and_rejects_bad_args() {
     let missing = run("pr demo#12").await.unwrap_err();
     assert_eq!(exit_code_for(&missing), 1);
     let why = missing.to_string();
-    assert!(why.contains("no cost record for pull request demo#12"), "{why}");
+    assert!(
+        why.contains("no cost record for pull request demo#12"),
+        "{why}"
+    );
     assert_eq!(
         missing.downcast_ref::<WithValue>().unwrap().value,
         json!({ "repo": "demo", "pr": 12 })
@@ -828,7 +831,11 @@ async fn usage_pr_reads_valid_missing_unreadable_and_rejects_bad_args() {
 
     let dot_shown = run("pr my.repo#42").await.unwrap();
     assert_eq!(dot_shown.value, landed_doc);
-    assert!(dot_shown.text.contains("landed (20261224T120000Z, 0123456789abcdef"));
+    assert!(
+        dot_shown
+            .text
+            .contains("landed (20261224T120000Z, 0123456789abcdef")
+    );
     assert!(dot_shown.text.contains("Review rounds: 2"));
     assert!(dot_shown.text.contains("Escaped:       1"));
     assert!(dot_shown.text.contains("165000 in, 8500 out"));
@@ -993,7 +1000,10 @@ async fn usage_costs_lists_filters_limits_and_skips_unreadable() {
 
     // Ordered by folded.place descending, tie-breaking by repo ascending, pr descending.
     let all = run("usage costs").await.unwrap();
-    assert_eq!(ids(&all.value), ["demo#10", "alpha#3", "my.repo#7", "demo#2"]);
+    assert_eq!(
+        ids(&all.value),
+        ["demo#10", "alpha#3", "my.repo#7", "demo#2"]
+    );
     assert!(all.text.contains("PR "));
     assert!(all.text.contains("UNKNOWN"));
     assert!(all.text.contains("demo#10"));
@@ -1031,10 +1041,19 @@ async fn usage_costs_lists_filters_limits_and_skips_unreadable() {
 
     let with_bad = run("costs").await.unwrap();
     assert_eq!(with_bad.value["costs"].as_array().unwrap().len(), 4);
-    assert_eq!(with_bad.value["unreadable"], json!(["demo.99", "my_2erepo.98"]));
+    assert_eq!(
+        with_bad.value["unreadable"],
+        json!(["demo.99", "my_2erepo.98"])
+    );
     let bad_text = &with_bad.text;
-    assert!(bad_text.contains("demo.99: its record cannot be read\n"), "{bad_text}");
-    assert!(bad_text.contains("my_2erepo.98: its record cannot be read\n"), "{bad_text}");
+    assert!(
+        bad_text.contains("demo.99: its record cannot be read\n"),
+        "{bad_text}"
+    );
+    assert!(
+        bad_text.contains("my_2erepo.98: its record cannot be read\n"),
+        "{bad_text}"
+    );
 
     let scoped_bad = run("costs --repo demo").await.unwrap();
     assert_eq!(ids(&scoped_bad.value), ["demo#10", "demo#2"]);
@@ -1089,7 +1108,10 @@ async fn usage_pr_and_costs_json_and_errors_through_kit() {
     // `usage pr` missing returns exit 1 with structured error JSON.
     let (code, out, err) = invoke_cli(hub.clone(), "usage pr demo#404 --json").await;
     assert_eq!(code, 1);
-    assert!(err.contains("no cost record for pull request demo#404"), "{err}");
+    assert!(
+        err.contains("no cost record for pull request demo#404"),
+        "{err}"
+    );
     assert_eq!(
         serde_json::from_str::<Value>(&out).unwrap(),
         json!({

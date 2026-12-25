@@ -762,12 +762,26 @@ fn short_commit(commit: &str) -> String {
 /// total turns/tokens, and a breakdown table by `(role, model)`.
 pub fn pr_cost_summary(view: &PrCostView) -> String {
     let mut out = String::new();
-    out.push_str(&format!("PR:            {}#{}\n", sanitize(&view.repo), view.pr));
+    out.push_str(&format!(
+        "PR:            {}#{}\n",
+        sanitize(&view.repo),
+        view.pr
+    ));
     if let Some(task) = &view.task {
-        out.push_str(&format!("Task:          {}#{}\n", sanitize(&task.repo), task.issue));
+        out.push_str(&format!(
+            "Task:          {}#{}\n",
+            sanitize(&task.repo),
+            task.issue
+        ));
     }
-    out.push_str(&format!("Status:        {}\n", format_pr_status(view.landed.as_ref())));
-    out.push_str(&format!("Review rounds: {}\n", view.review_rounds.unwrap_or(0)));
+    out.push_str(&format!(
+        "Status:        {}\n",
+        format_pr_status(view.landed.as_ref())
+    ));
+    out.push_str(&format!(
+        "Review rounds: {}\n",
+        view.review_rounds.unwrap_or(0)
+    ));
     out.push_str(&format!("Escaped:       {}\n", view.escaped.unwrap_or(0)));
     out.push_str(&format!("Turns:         {}\n", view.turns.len()));
 
@@ -776,7 +790,11 @@ pub fn pr_cost_summary(view: &PrCostView) -> String {
             let (i, o) = t.format_tokens();
             (i, o, t.unknown_turns)
         }
-        Err(_) => ("?".to_owned(), "?".to_owned(), count_unknown_turns(&view.turns)),
+        Err(_) => (
+            "?".to_owned(),
+            "?".to_owned(),
+            count_unknown_turns(&view.turns),
+        ),
     };
     if total_unknown > 0 {
         out.push_str(&format!(
@@ -827,7 +845,12 @@ pub fn pr_cost_summary(view: &PrCostView) -> String {
                 };
                 (g.turns.to_string(), i, o, u)
             }
-            Err(_) => ("?".to_owned(), "?".to_owned(), "?".to_owned(), "?".to_owned()),
+            Err(_) => (
+                "?".to_owned(),
+                "?".to_owned(),
+                "?".to_owned(),
+                "?".to_owned(),
+            ),
         };
         let mut row = vec![role, model, turns, input, output];
         if show_unknown {
