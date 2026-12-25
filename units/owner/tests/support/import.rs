@@ -676,6 +676,7 @@ async fn a_long_thread_closed_here_stays_v2s() {
         .request("operator", "req.owner.override", "o-1", close)
         .await;
     assert_eq!(fleet.thread(Q).await["state"], "closed");
+    assert!(fleet.sent("note.").is_empty());
     let refused = fleet.owner_says("console", "r-1", say(Q, "Well.")).await;
     assert!(refusal(&refused).contains("v2's until v2 is retired"));
 }

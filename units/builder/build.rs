@@ -48,6 +48,8 @@ fn main() -> io::Result<()> {
         "release",
         "rules",
         "scheduler",
+        "owner",
+        "notifier",
         "seat",
     ] {
         let dir = root.join(owner);

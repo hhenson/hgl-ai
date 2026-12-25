@@ -96,13 +96,15 @@ head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`, and what an override
 aside to `doc.lander.dropped.<repo>.<override id>`. A landing marks the fences of its pull
 request as `ended` and deletes none: the late write of an earlier holder of the lease could bring
 one back. A fence also has the revision that its drop was saved over, so a drop after the landing
-is the newer one even if EVT has not moved. Each write moves at most 32 of
-each, so the document of an earlier lander gets smaller step by step (#3776).
+is the newer one even if EVT has not moved. Each write moves at most
+`figures.dispatch_compact_batch` (default 32) of each, so the document of an earlier lander
+gets smaller step by step (#3776).
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. No fact is
-dropped. The head names up to 16 pages. The next one moves them into the index, a tree of
-`doc.lander.evidence.index.<id>` with at most 256 rows each: the page of each fact under
+dropped. The head names up to `figures.evidence_head_pages` pages (default 16). The next one
+moves them into the index, a tree of `doc.lander.evidence.index.<id>` with at most
+`figures.evidence_index_rows` rows each (default 256): the page of each fact under
 each subject, and what Forge told of each pull request. Each page has the time when its EVT
 was made. A start reads the head's pages and the whole index, and a judgement the parts of
 the index and the pages with a fact of its change. A place that
@@ -140,7 +142,7 @@ of another way, line 8 names none. `drop` stands for
 | --- | --- | --- |
 | Evidence is missing or fails: review, sign-off, findings, gate, risk, hold label, freeze, open question, closing keyword, hygiene, a change of two units, a loss | lines 1 to 7, or `evt.lander.refused` | supply it, or `merge` |
 | The settings have no fitting row for the change | line 1 or 5 | the owner sets the row, or `merge` |
-| The designer's read of a contract change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
+| The designer's read of a change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
 | Evidence of the change cannot be read | the health checks `evidence` and `landing` | `merge` |
 | The head moved, conflicts with `main` or is on it, or the pull request is closed | `evt.lander.refused` or the override's refusal | none: ask for the new head |
 | The head holds a commit that a merge left as `main`, and `main` lacks it (#4815) | line 1, with both commits | none needed where `main` was read too early; after a rewrite of `main`, a head without that commit, or `merge` |
@@ -174,8 +176,9 @@ of another way, line 8 names none. `drop` stands for
   way. An earlier push that cannot be settled refuses it, with the command that sets that
   one aside. Overrides are served one at a time.
 - **Judged** for at most `figures.override_judge_seconds` in each try, so that evidence which
-  does not come holds up no override. Line 1 then says `not judged in time`. With three tries
-  a refusal can take over three times as long.
+  does not come holds up no override. Line 1 then says `not judged in time`. With
+  `figures.override_merge_tries` tries (default 3) a refusal can take over that many times as
+  long.
 - **The settings** are read again for each try, before the mark moves and last before the
   push. An override that they no longer allow is refused, unless its push was taken before
   that. So is one for a repository that is no longer in them. A saved answer is still given.
@@ -189,11 +192,12 @@ of another way, line 8 names none. `drop` stands for
   change touches. A line that was not judged counts as one that did not hold.
 - **The queue.** The pull request needs no ask. One that waits for the same head leaves the
   queue with the landing. One for another head is judged next, and `evt.lander.refused` ends it.
-- **Refused** is final: send a new one. That is after three tries, as `main` can move
+- **Refused** is final: send a new one. That is after `figures.override_merge_tries` tries
+  (default 3), as `main` can move
   between the judgement and the push, and at once for a head that moved or conflicts.
   One that comes after the wait below is in memory only until the kit asks again. If the
   lander restarts before that, or the kit does not ask within
-  `figures.override_late_seconds` and the answer goes, the same override gets three new
+  `figures.override_late_seconds` and the answer goes, the same override gets a new set of
   tries. It still lands the head once at most.
 - **No answer yet.** The lander takes other requests and events when an override takes
   longer than `figures.override_wait_seconds`. Then, and while its own push is not settled,
@@ -448,7 +452,8 @@ is the document's, and `ID` the identity that the forge's receiver has now.
 - **The record** (`evt.lander.override`, `override.lander.v3`) names in `set_aside` what was at
   fault, what became of the attempt, each lost ask and each dropped part, in at most 64 lines of
   256 characters. The last one says how many are left out and how many are cut, and the plan has
-  more: up to 1024 characters of a line and 256 KiB of dropped parts.
+  more: up to `figures.renew_listed_line_chars` characters of a line (default 1024) and
+  `figures.renew_listed_bytes` of dropped parts (default 256 KiB).
 - **Refused** if the lander can read the document, if it is not at `REVISION`, if the receiver is
   another, if the settings do not allow it as for `drop`, and if the hub or the forge cannot be
   reached before anything is written. After that the kit asks again until it is done, unless the
@@ -480,12 +485,14 @@ The evidence head:
 - **Facts** are those of every page that says it is of this EVT. A page from before #4713 does
   not say its EVT: it counts if no kept `doc.lander.evidence.before.*` names it. Once EVT was
   made again, the head of this EVT, or what is left of its index, has to name it too, and its
-  facts go into new pages. The new head names the last 16 pages, and a new index the others.
+  facts go into new pages. The new head names the last `figures.evidence_head_pages` pages
+  (default 16), and a new index the others.
 - **Places.** EVT is read again from its first kept place. A place that neither EVT nor a page
   shows is missing, as is one that the old head missed. So what the hub no longer has can count
-  as a [loss](#a-loss). Past 4096 ranges some are made one, and the facts between them are
+  as a [loss](#a-loss). Past `figures.evidence_missing_ranges` ranges (default 4096) some are
+  made one, and the facts between them are
   given up: first the oldest from after the time in `seats` was saved, which the bridge's
-  documents cover. The earlier ones go only where they alone are 4096 or more.
+  documents cover. The earlier ones go only where they alone reach that limit.
 - **`made`.** If it cannot be read, or a kept `before` cannot, only what EVT still has counts.
   Every other place stays missing. The pages that do not say their EVT are named by
   `doc.lander.evidence.before.pages-<digest>`, at most 4096 in each, so that none counts later.
@@ -543,7 +550,8 @@ No ask, label or result adds to it or takes from it.
 | --- | --- | --- |
 | a unit, or `repository` | that one | |
 | `kit`, also with locks of units | `kit` and every unit | `lander.checks` |
-| `contracts` | `contracts` | `lander.checks`, and the designer's read |
+| `contracts` | `contracts` | `lander.checks`, and [the designer's read](#the-designers-read) |
+| any that touches `read_paths` | as above | the designer's read too |
 
 - **Platforms** are the `verdicts` of each target's own row, and a row that is too short
   lets nothing land. `kit` and `contracts` need `linux-x86_64` and `macos-arm64`. A unit
@@ -659,7 +667,28 @@ such a base, and the gate is not run.
   atomic push. A drop takes a new lease too: requests on a base then wait for the next look. The mark cannot do this, as the receiver takes no other ref with it.
 - **A limit:** `from_build` cannot replay a gate on such a base before the base is on `main`.
 
-**The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
+### The designer's read
+
+A change of `contracts` needs it, and so does one that touches a path of `read_paths` in the
+repository's row of the landing settings (#5145):
+
+```toml
+[github.gate.REPO]
+read_paths = ["context/core.md", "context/roles/architect.md"]
+```
+
+- An entry is a prefix, compared as those of `signoff_paths` are, with each path that the staged
+  merge changes. A rename counts by both names. An empty entry makes the file invalid.
+- It holds in every repository that this lander lands, also where `repository` is the only row.
+  It adds to `contracts` and takes nothing from it. In a [followed](#a-followed-repository)
+  repository it has no effect.
+- It is worked out at each check, from the settings read then. So a line that the owner adds
+  while a gate runs holds for that landing too.
+- **The order for the owner:** first install the coordinator, the roles and the lander that serve
+  the key, then write the line, then restart the coordinator. Under an older coordinator nobody
+  asks for the read, and the change waits. An older lander does not require it.
+
+The rules are the coordinator's of #2693 (`src/contract_read.rs`). The
 coordinator asks for it at this visit of the head: its newest `forward` decision with the
 rule `contract-read` for the PR and head names the designer and the note. Until the read
 holds, line 1 is `missing` and no gate is asked for. Each check asks all of this again:
@@ -877,8 +906,9 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |
 | `figures.override_wait_seconds` | 5 | how long an override that merges keeps the lander from other requests and events, below 300 |
-| `figures.override_judge_seconds` | 60 | limit of one judgement of such an override. Each of its three tries has its own |
+| `figures.override_judge_seconds` | 60 | limit of one judgement of such an override. Each of its tries has its own |
 | `figures.override_late_seconds` | 600 | how long its answer is kept in memory for the kit to ask again, at least 60. The time that the lander waits for other overrides does not count. An older one goes when another is kept |
+| `figures.override_merge_tries` | 3 | judgement-and-push attempts one `override merge` makes, at least 1 |
 | `figures.attempts_counted` | 20 | how many first attempts of a repository are counted. With their reasons they take at most half of the hub's limit for a document: this times (6 x `attempts_reason_chars` + 512) bytes |
 | `figures.attempts_reason_chars` | 200 | characters kept of the forge's reason for refusing one of them |
 | `figures.attempts_hub_percent` | 10 | more hub refusals than this share of them is a warning |
@@ -889,7 +919,16 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.review_reason_bytes` | 256 | bytes of one reason in the judge's text, 16 to 16384 |
 | `figures.policy_id_bytes` | 80 | bytes of an id quoted from review rows that are refused, 16 to 16384 |
 | `figures.policy_error_bytes` | 512 | bytes of the decoder's error for review rows it cannot read, 16 to 16384 |
-| `figures.page_bytes` | 131072 | size of an evidence page and of an index document, up to the hub's limit for a document |
+| `figures.page_bytes` | 131072 | size of an evidence page (live or rebuilt) and of a `queue-renew` plan page, up to the hub's limit for a document |
+| `figures.evidence_head_pages` | 16 | pages named inline in `doc.lander.evidence` before they move into the index, at least 1 |
+| `figures.evidence_page_cache` | 32 | read evidence pages kept in memory |
+| `figures.evidence_index_rows` | 256 | rows or child references per `doc.lander.evidence.index.<id>` document, 2 to 2048 |
+| `figures.evidence_index_cache` | 64 | read evidence index documents kept in memory |
+| `figures.evidence_missing_ranges` | 4096 | missing ranges kept when rebuilding `doc.lander.evidence` before merging the oldest, at least 1. With `evidence_head_pages` they fit in half a hub document |
+| `figures.dispatch_compact_batch` | 32 | spent requests, fences and drops, of each, moved out of `doc.lander.dispatch.<repo>` on each save, at least 1 |
+| `figures.renew_listed_bytes` | 262144 | bytes of dropped-part lines kept in a private `queue-renew` plan, at least 1 |
+| `figures.renew_listed_line_chars` | 1024 | characters kept of one line in a private `queue-renew` plan before cutting, at least 256 |
+| `figures.receiver_error_chars` | 100 | characters kept of a forge receiver error in a `queue-renew` diagnostic, at least 1 |
 
 A change acts on the running service. A bad value keeps the last good one. The
 health check `settings` shows the figures and hold labels in force and the length of each held
@@ -1080,6 +1119,10 @@ of an override, a failure of each write, and another lander after each step.
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
 recipe, main moves, an inventory does not fit, the designer's read is late, and a head has
 merged a newer main than the forge first shows, by whoever moved it.
+
+`read_paths.rs` has the same read for the owner's `read_paths` in a repository whose only row is
+`repository`: with it and without it, a rename, a waived review, the architect's bar, and a line
+that is added after the gate.
 
 `ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, also under
 one that then fails, a restart between the gates, the order of the landings, which

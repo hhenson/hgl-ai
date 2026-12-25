@@ -170,17 +170,21 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
     }
 }
 
-/// The plan of a first unit as it is here: each step runs on each of its platforms, and
+/// The plan of each first unit as it is here: each step runs on each of its platforms, and
 /// the unit's files that a step names are in the plan.
 #[test]
-fn the_plan_of_the_scheduler_leaves_out_no_step_and_holds_what_its_steps_name() {
-    let recipe = include_str!("../../../plans/hgl-ai/scheduler/recipe.toml");
-    let tests = include_str!("../../../plans/hgl-ai/scheduler/tests.toml");
-    let manifest = include_str!("../../../plans/hgl-ai/scheduler/unit.toml");
-    assert!(!include_str!("../../../plans/hgl-ai/scheduler/pack.sh").is_empty());
-    let manifest: toml::Value = toml::from_str(manifest).unwrap();
-    assert_eq!(manifest["name"].as_str(), Some("scheduler"));
-    assert!(!manifest["platforms"].as_array().unwrap().is_empty());
+fn the_plan_of_each_first_unit_leaves_out_no_step_and_holds_what_its_steps_name() {
+    macro_rules! plan {
+        ($unit:literal) => {
+            (
+                $unit,
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/recipe.toml")),
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/tests.toml")),
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/unit.toml")),
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/pack.sh")),
+            )
+        };
+    }
     let plan = files(&["pack.sh", "recipe.toml", "tests.toml", "unit.toml"]);
     let own = files(&[
         "Cargo.lock",
@@ -196,26 +200,44 @@ fn the_plan_of_the_scheduler_leaves_out_no_step_and_holds_what_its_steps_name() 
         "tests/integration.rs",
         "unit.toml",
     ]);
-    for text in [recipe, tests] {
-        let file = Recipe::parse(text).unwrap();
-        assert_eq!(
-            (file.repo.as_str(), file.unit.as_deref()),
-            ("hgl-ai", Some("scheduler"))
-        );
-        assert!(file.left_out.is_empty() && file.release.is_none());
-        for step in &file.steps {
-            assert!(step.on.is_none() && step.paths.is_none(), "{}", step.name);
-            assert!(
-                step.platforms.is_none() && step.arch.is_none(),
-                "{}",
-                step.name
+    for (unit, recipe, tests, manifest, pack) in [plan!("scheduler"), plan!("slack")] {
+        assert!(!pack.is_empty(), "{unit}");
+        let manifest: toml::Value = toml::from_str(manifest).unwrap();
+        assert_eq!(manifest["name"].as_str(), Some(unit));
+        assert!(!manifest["platforms"].as_array().unwrap().is_empty());
+        let [recipe, tests] = [recipe, tests].map(|text| Recipe::parse(text).unwrap());
+        for file in [&recipe, &tests] {
+            assert_eq!(
+                (file.repo.as_str(), file.unit.as_deref()),
+                ("hgl-ai", Some(unit))
             );
+            assert!(file.left_out.is_empty() && file.release.is_none());
+            for step in &file.steps {
+                assert!(
+                    step.on.is_none() && step.paths.is_none(),
+                    "{unit}: {}",
+                    step.name
+                );
+                assert!(
+                    step.platforms.is_none() && step.arch.is_none(),
+                    "{unit}: {}",
+                    step.name
+                );
+            }
+            assert_eq!(unreviewed(&file.steps, &own, &plan), None, "{unit}");
         }
-        assert_eq!(unreviewed(&file.steps, &own, &plan), None);
+        let named = unreviewed(&recipe.steps, &own, &files(&[]));
+        assert_eq!(named, Some(("compile".into(), "pack.sh")), "{unit}");
+        let library = format!("tests/hgl_ai_{unit}");
+        let programs = tests.steps.iter().map(|step| match &step.run {
+            Run::One(run) => run.as_str(),
+            Run::PerPlatform(_) => panic!("{unit}: {} differs by platform", step.name),
+        });
+        assert_eq!(
+            programs.collect::<Vec<_>>(),
+            [library.as_str(), "tests/contracts", "tests/integration"]
+        );
     }
-    let recipe = Recipe::parse(recipe).unwrap();
-    let named = unreviewed(&recipe.steps, &own, &files(&[]));
-    assert_eq!(named, Some(("compile".into(), "pack.sh")));
 }
 
 #[test]

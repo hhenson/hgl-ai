@@ -613,6 +613,8 @@ Registered plans for first units (each unit's author copies the four files uncha
 
 - `scheduler` (hgl-ai#5242): `tests.toml` names the library's (`hgl_ai_scheduler`),
   `contracts` and `integration`.
+- `slack` (hgl-ai#5317): `tests.toml` names the library's (`hgl_ai_slack`),
+  `contracts` and `integration`.
 - `seat-kimi` (hgl-ai#5346): `tests.toml` names the library's (`hgl_ai_seat_kimi`)
   and `seat`.
 
