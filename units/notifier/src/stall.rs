@@ -703,7 +703,9 @@ fn extract_fields(body: &Value, rows: &[Row]) -> BTreeMap<String, String> {
     {
         if name.len() <= MAX_FIELD_NAME
             && !out.contains_key(name)
-            && let Some(val) = map.get(name).and_then(|v| scalar_string(v, MAX_FIELD_VALUE))
+            && let Some(val) = map
+                .get(name)
+                .and_then(|v| scalar_string(v, MAX_FIELD_VALUE))
         {
             out.insert(name.to_owned(), val);
         }

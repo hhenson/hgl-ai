@@ -371,14 +371,8 @@ impl Notify {
         }
         let mut pushed: BTreeMap<String, String> = BTreeMap::new();
         for (key, entry, detail) in &due {
-            let item = Item::stall_reminder(
-                &msg.env.id,
-                key,
-                entry,
-                detail.as_deref(),
-                &settings,
-                now,
-            );
+            let item =
+                Item::stall_reminder(&msg.env.id, key, entry, detail.as_deref(), &settings, now);
             let item_id = item.id.clone();
             if let Err(e) = self.tell_item(hub, item, None, now).await {
                 return Handled::Stuck(e.to_string());
