@@ -605,6 +605,24 @@ impl Door {
         Ok(false)
     }
 
+    /// See to it that the administrator of an earlier run is gone, wherever that run kept its
+    /// token. The forge deletes the tokens with it, and takes nothing more of what is left.
+    pub fn retire(&self, sys: &dyn System, name: &str) -> Result<()> {
+        ensure!(
+            name.starts_with(TEMPORARY),
+            "{name} is no temporary administrator"
+        );
+        if self.is_there(sys, name)? {
+            // The answer counts for nothing. The list does.
+            let _ = sys.run(&self.admin(&["delete", "--username", name])?);
+            ensure!(
+                !self.is_there(sys, name)?,
+                "the forge did not delete the administrator {name}"
+            );
+        }
+        Ok(())
+    }
+
     /// The name goes to the file before the forge makes the user, so that a
     /// run that is killed here leaves no unknown administrator.
     /// `keep_password` for what the forge takes a password alone.

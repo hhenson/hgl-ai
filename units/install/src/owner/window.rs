@@ -6,7 +6,7 @@
 use super::{Plan as Landing, *};
 use crate::{
     access::window::{Change, Request, Seen, Step},
-    window::{Ask, Guard, Halt, Holder, Lander, Look, Next, Record, Rules, Side, Words},
+    window::{Ask, Halt, Holder, Lander, Look, Next, Record, Rules, Sender, Side, Words},
 };
 use hgl_ai_kit::{Clock, UtcClock};
 use serde_json::Value;
@@ -355,13 +355,9 @@ impl Owner<'_> {
             .cloned()
             .collect(),
             change: None,
+            earlier: None,
         };
-        let ask_forge = |step: Step, change: Option<Change>| -> Result<Vec<String>> {
-            let request = Request {
-                step,
-                change,
-                ..request.clone()
-            };
+        let send = |request: Request| -> Result<Vec<String>> {
             let pid = forge.pid.borrow();
             let git = self.as_user(&forge.user, Some(&pid), "/").arg(this);
             self.ask(
@@ -370,6 +366,13 @@ impl Owner<'_> {
                 serde_json::to_string(&request)?,
                 limit,
             )
+        };
+        let ask_forge = |step: Step, change: Option<Change>| {
+            send(Request {
+                step,
+                change,
+                ..request.clone()
+            })
         };
         let seen = |said: Vec<String>| -> Result<Seen> {
             let last = said.last().context("the forge's part said nothing")?;
@@ -386,10 +389,24 @@ impl Owner<'_> {
 
         let saved = self.record(repo)?;
         let mut record = saved.unwrap_or_else(|| Record::new(repo));
-        // `Open` has just seen to it that no earlier run's administrator is there any more.
-        let before = record.clone();
-        record.begin(UtcClock.now().timestamp());
-        if record != before {
+        let sender = Sender {
+            administrator: request.door.administrator.clone(),
+            forge: format!("{} {}", request.door.config.display(), request.door.api),
+        };
+        // Where an earlier run kept its token can have changed since. Its name has not.
+        if let (Some(late), None) = (&record.late, record.fenced) {
+            ensure!(
+                late.forge == sender.forge,
+                "an earlier change of the rule was sent to another forge ({}), and nobody has \
+                 its answer. Run this with the settings of that one",
+                late.forge
+            );
+            send(Request {
+                step: Step::Retire,
+                earlier: Some(late.administrator.clone()),
+                ..request.clone()
+            })?;
+            record.fence(UtcClock.now().timestamp());
             self.note(&record_name(repo), &serde_json::to_string_pretty(&record)?)?;
         }
         for _ in 0..ROUNDS {
@@ -404,7 +421,8 @@ impl Owner<'_> {
                     lander_url: lander_url.into(),
                     hub: hub.url(),
                     policy,
-                    after: record.place,
+                    after: record.after(),
+                    stated: record.stated.clone(),
                 };
                 self.ask(
                     v3(),
@@ -419,17 +437,15 @@ impl Owner<'_> {
                 let git = self.as_user(&forge.user, Some(&pid), "/").arg(this);
                 let ask = serde_json::to_string(&guard)?;
                 let said = self.ask(git, &["window-guard"], ask, limit);
-                let said = said.and_then(|all| -> Result<Guard> {
-                    let last = all.last().context("it says nothing")?;
-                    Ok(serde_json::from_str(last)?)
-                });
+                let said = said.and_then(|all| all.last().cloned().context("it says nothing"));
                 said.map_err(|e| format!("{e:#}"))
             };
             let forge_since = self.started(&plan.receiver.service)?;
             let forge = seen(ask_forge(Step::Look, None)?)?;
             let look = Look {
                 forge: &forge,
-                guard: guarded.as_ref().map_err(String::as_str),
+                guard: guarded.as_deref().map_err(String::as_str),
+                sender: &sender,
                 forge_since,
                 v2: &v2,
                 v3: &v3,
@@ -471,12 +487,9 @@ impl Owner<'_> {
                     shown(&verdict.rights),
                     shown(&verdict.enabled)
                 );
-                // That v3 was seen with the right is kept, also from a look.
-                if record.owes && !before.owes {
-                    let kept = Record {
-                        owes: true,
-                        ..before
-                    };
+                // But what it saw of v3 can be gone by the next run.
+                let kept = before.seen(&record);
+                if kept != before {
                     self.note(&record_name(repo), &serde_json::to_string_pretty(&kept)?)?;
                 }
                 if verdict.rights.is_empty() {
@@ -529,7 +542,9 @@ impl Owner<'_> {
                     let unsent = first.strip_prefix("unsent: ");
                     // Nothing of it can come later if it had an answer or was never sent. Else
                     // the next run says when it can no longer be sent.
-                    record.late = unsent.is_none() && first != "answered";
+                    if unsent.is_some() || first == "answered" {
+                        record.late = None;
+                    }
                     self.note(&record_name(repo), &serde_json::to_string_pretty(&record)?)?;
                     if let Some(why) = unsent {
                         bail!("{why}. Run the same command again");
@@ -542,7 +557,7 @@ impl Owner<'_> {
                         )
                     })?;
                     ensure!(
-                        !record.late,
+                        record.late.is_none(),
                         "the change of the rule of main in {repo} had no answer. Both stacks are \
                          stopped there and have to stay so. Run the same command again: it says \
                          what to do first"
@@ -1193,6 +1208,7 @@ mod tests {
         /// The answer to the next write is lost.
         lose: Cell<Lost>,
         lander: RefCell<Lander>,
+        retired: Cell<u32>,
         /// The start of the forge's service.
         started: Cell<i64>,
         /// What the check of the receiver finds, as the forge's user.
@@ -1216,6 +1232,10 @@ mod tests {
                     Step::Open => self.administrators.set(self.administrators.get() + 1),
                     Step::Close => self.administrators.set(self.administrators.get() - 1),
                     Step::Look => (),
+                    Step::Retire => {
+                        assert!(request.earlier.unwrap().starts_with(access::TEMPORARY));
+                        self.retired.set(self.retired.get() + 1);
+                    }
                     Step::Write => {
                         let change = request.change.unwrap();
                         assert_eq!(change.seen, *seen);
@@ -1251,11 +1271,7 @@ mod tests {
                     let said = serde_json::json!({"ok": false, "error": why});
                     return Ok(Output::success(said.to_string()));
                 }
-                let guard = Guard {
-                    is: "receiver-1".into(),
-                    mark: self.seen.borrow().mark.as_ref().map(|m| m.at.clone()),
-                };
-                serde_json::to_string(&guard).unwrap()
+                "r1".into()
             } else if line.contains(" -p ExecMainStartTimestamp ") {
                 let at = format!("ExecMainStartTimestamp=@{}\n", self.started.get());
                 return Ok(Output::success(at));
@@ -1331,6 +1347,7 @@ mod tests {
                 lose: Default::default(),
                 unguarded: Default::default(),
                 despite: Default::default(),
+                retired: Default::default(),
                 started: Default::default(),
                 lander: RefCell::new(Lander {
                     running: true,
@@ -1420,6 +1437,7 @@ mod tests {
         w.lose.set(Lost::Nothing);
         let said = w.go(v2, Some(C1)).unwrap_err();
         assert!(said.contains("Restart the forge's service"), "{said}");
+        assert_eq!(w.retired.get(), 1);
         assert!(w.writes.borrow().is_empty());
         w.started.set(i64::from(u32::MAX) * 9);
 
@@ -1485,6 +1503,26 @@ mod tests {
         assert_eq!(word.why, "an urgent fix of v2");
         assert!(!word.who.is_empty() && word.at > 0);
         assert_eq!((word.to, word.mark.as_str()), (Holder::V2, "m1"));
+    }
+
+    #[test]
+    fn a_look_keeps_what_it_saw_of_v3() {
+        let w = Whole::new();
+        w.go(None, None).unwrap();
+        let lists = |push: &[&str]| {
+            w.seen.borrow_mut().rule["push_whitelist_usernames"] = serde_json::json!(push);
+        };
+        let kept = || {
+            w.host
+                .file(&format!("base{STATE}/{}", record_name(&w.repo)))
+        };
+        // Both have the right for a moment, and only a look is there to see it.
+        lists(&["v2-bot", "v3-lander"]);
+        w.go(None, None).unwrap_err();
+        lists(&["v3-lander"]);
+        let text = fs::read_to_string(kept()).unwrap();
+        let kept: Record = serde_json::from_str(&text).unwrap();
+        assert!(kept.doubt && kept.owes && kept.windows.is_empty() && kept.late.is_none());
     }
 
     #[test]

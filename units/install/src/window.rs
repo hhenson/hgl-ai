@@ -21,6 +21,8 @@ use std::time::Duration;
 const PUSH: &str = "push_whitelist_usernames";
 const MERGE: &str = "merge_whitelist_usernames";
 const CONTEXTS: &str = "status_check_contexts";
+/// So many of the hub's events are read at once. Each is a call to it.
+const STEPS: usize = 20_000;
 const LANDED: &str = "evt.lander.landed";
 /// So many of the last windows stay in the record.
 const WINDOWS: usize = 50;
@@ -153,28 +155,32 @@ pub struct Lander {
     /// What its health check `landing` says of the repository, or why that is not known. Only
     /// one that runs is asked.
     pub trouble: Option<String>,
-    /// `main` after the newest landing that it has stated since [`Ask::after`].
+    /// `main` after the newest landing that it has stated, up to `read`.
     pub recorded: Option<String>,
+    /// Up to where the hub's events were read for that.
+    pub read: Option<u64>,
     /// The newest place of the hub's events.
     pub tail: Option<u64>,
     /// Why any of it is not known.
     pub unknown: Vec<String>,
 }
 
-/// The receiver that guards the mark.
+/// Who sends a write, to tell later that it cannot send it any more. It has no secret.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Guard {
-    /// What tells it from another one: its seed and the repository's directory.
-    pub is: String,
-    /// The mark that it took itself, and that is still there. It forgets it at `renew`.
-    pub mark: Option<String>,
+pub struct Sender {
+    /// The temporary administrator of the run.
+    pub administrator: String,
+    /// The forge that has it: its settings file and its address.
+    pub forge: String,
 }
 
 pub struct Look<'a> {
     pub forge: &'a Seen,
-    /// The receiver, or why it is not known to guard the mark.
-    pub guard: Result<&'a Guard, &'a str>,
+    /// What the live receiver says that it is, or why it is not known to guard the mark.
+    pub guard: Result<&'a str, &'a str>,
+    /// This run.
+    pub sender: &'a Sender,
     /// When the forge's process started. What an earlier one was asked is over.
     pub forge_since: i64,
     pub v2: &'a Halt,
@@ -218,21 +224,22 @@ pub struct Record {
     pub repository: String,
     /// The write that was asked for last, until its window is there.
     pub intent: Option<Holder>,
-    /// A write was sent, and nobody has its answer. What the forge shows is no proof that it is
+    /// Who sent a write whose answer nobody has. What the forge shows is no proof that it is
     /// over.
-    pub late: bool,
+    pub late: Option<Sender>,
     /// When the administrator was gone with which that write was sent. After that the forge
     /// takes it no more, and a forge that started later does not have it.
     pub fenced: Option<i64>,
     /// v3 had the right, or may have had it, and its lander has not stated since then that
     /// nothing is left. Nothing else ends it. The operator's word is for one change.
     pub owes: bool,
+    /// The holder to whom the operator's word gave the window. It ends with anything that v3
+    /// could have done since.
+    pub covered: Option<Holder>,
     /// `main` and the mark when both were found stopped, until the window is there.
     pub closed: Option<(String, String)>,
     /// The last mark that was seen. One that is gone is no fence.
     pub mark: Option<String>,
-    /// What identified the receiver, and the one that the mark named then.
-    pub guard: Option<(String, String)>,
     /// `main` as the last run that ended well saw it.
     pub main: Option<String>,
     /// `main` up to which each stack's records and checks were known to be.
@@ -243,8 +250,10 @@ pub struct Record {
     pub doubt: bool,
     /// `main` when v3's last window was closed.
     pub left: Option<String>,
-    /// The place of the hub's events when v3's last window was closed.
+    /// Up to where the hub's events were read, and `main` after the newest landing there that
+    /// v3's lander has stated.
     pub place: Option<u64>,
+    pub stated: Option<String>,
     pub windows: Vec<Window>,
     /// Each time that the operator went on without a result of v3's lander.
     pub despite: Vec<Despite>,
@@ -332,10 +341,9 @@ impl Rules {
         out
     }
 
-    /// The part of the rule that this command owns (v2's `landing_fields`), for this holder and
-    /// nobody else. The rest of the rule is somebody's policy and is never sent. The list of
-    /// statuses is not sent either: the forge takes only a whole one, and one that somebody
-    /// added meanwhile would be lost.
+    /// The two lists of the rule that this command sets, for this holder and nobody else. No
+    /// other field is sent, since somebody could have changed it in that moment. What they have
+    /// to be is in [Self::problems] and [Self::statuses].
     pub fn fields(&self, holder: Holder) -> Value {
         let push: Vec<_> = self
             .side(holder)
@@ -344,17 +352,7 @@ impl Rules {
             .collect();
         // v3's lander merges by its push alone.
         let merge = if holder == V2 { push.clone() } else { vec![] };
-        json!({
-            "enable_push": true,
-            "enable_push_whitelist": true,
-            PUSH: push,
-            "push_whitelist_teams": [],
-            "push_whitelist_deploy_keys": false,
-            "enable_merge_whitelist": true,
-            MERGE: merge,
-            "merge_whitelist_teams": [],
-            "apply_to_admins": true,
-        })
+        json!({ PUSH: push, MERGE: merge })
     }
 
     /// The rule without those who may stay, and who of them is on its lists.
@@ -424,27 +422,49 @@ impl Record {
             v: 1,
             repository: repository.into(),
             intent: None,
-            late: false,
+            late: None,
             fenced: None,
             owes: true,
+            covered: None,
             closed: None,
             mark: None,
-            guard: None,
             main: None,
             v2_main: None,
             v3_main: None,
             doubt: false,
             left: None,
             place: None,
+            stated: None,
             windows: Vec::new(),
             despite: Vec::new(),
         }
     }
 
-    /// At the start of a run. The administrator of each run before is gone by then.
-    pub fn begin(&mut self, now: i64) {
-        if self.late && self.fenced.is_none() {
+    /// The administrator that sent the write is gone from its forge, since now at the latest.
+    pub fn fence(&mut self, now: i64) {
+        if self.late.is_some() && self.fenced.is_none() {
             self.fenced = Some(now);
+        }
+    }
+
+    /// From which place on the statements of v3's lander are to be read, where they are needed.
+    pub fn after(&self) -> Option<u64> {
+        let needed = self.doubt || self.left.is_some();
+        needed.then(|| self.place.unwrap_or_default())
+    }
+
+    /// What a look keeps of all that it judged: what it saw of v3, which can be gone by the
+    /// next run, and how far it read.
+    pub fn seen(&self, by: &Self) -> Self {
+        Self {
+            owes: by.owes,
+            covered: by.covered,
+            doubt: by.doubt,
+            v3_main: by.v3_main.clone(),
+            left: by.left.clone(),
+            place: by.place,
+            stated: by.stated.clone(),
+            ..self.clone()
         }
     }
 
@@ -517,10 +537,11 @@ impl Record {
     /// be there too.
     fn reconciled(&self, holder: Holder, look: &Look) -> bool {
         let main = Some(look.forge.main.as_str());
-        let stated = look.v3.recorded.as_deref() == main;
+        let stated = self.stated.as_deref() == main && look.v3.read == look.v3.tail;
         let v3_has = match self.doubt {
             true => stated,
-            false => stated || self.place.is_none() || self.left.as_deref() == main,
+            // Without a window of v3 before there is nothing that it could have left.
+            false => stated || self.left.is_none() || self.left.as_deref() == main,
         };
         let said = look.reconciled == main;
         match holder {
@@ -528,13 +549,6 @@ impl Record {
             V3 => said && v3_has || self.v3_main.as_deref() == main,
             Holder::None => true,
         }
-    }
-
-    /// What v3 knew of `main` counts no more, and its statements are read from the first one
-    /// on. The newest of them has to be of the `main` that is there.
-    fn forget_v3(&mut self) {
-        (self.v3_main, self.left) = (None, None);
-        self.place.get_or_insert(0);
     }
 
     fn has_main(&mut self, holder: Holder, main: &str) {
@@ -556,15 +570,27 @@ impl Record {
         // The first write is the only one that a push can still have come before.
         let closing = !there && (has[0] || has[1]);
         let last = self.windows.last().map(|w| w.holder);
-        // The whole change, up to its end. A word or a result has to hold at each step of it.
+        if let Some(read) = look.v3.read {
+            (self.place, self.stated) = (Some(read), look.v3.recorded.clone());
+        }
+        // v3's window was changed by another way than this command's.
+        let drift = has[0] && has[1] || last == Some(V3) && !has[1] && self.intent.is_none();
+        if has[1] || drift {
+            self.owes = true;
+            self.covered = None;
+        }
+        if drift {
+            self.doubt = true;
+        }
+        // The whole change, up to its end. A word or a result has to hold at each step of it,
+        // and again where v3 could have done anything since.
         let changing = !there || self.intent.is_some() || last != Some(to);
-        self.owes |= has[1];
-        let owes = self.owes && to != V3 && changing;
+        let owes = self.owes && to != V3 && (changing || self.covered != Some(to));
         let excused = look.despite.filter(|_| owes && look.v3.recovery.is_none());
-        let lost = last == Some(V3) && !has[1] && self.intent.is_none();
-        self.doubt |= has[0] && has[1] || lost;
         if self.doubt {
-            self.forget_v3();
+            // What v3 was known to have counts no more. The newest landing that its lander has
+            // stated has to be of the `main` that is there.
+            (self.v3_main, self.left) = (None, None);
         }
         let halts = [
             look.v2.clone(),
@@ -601,9 +627,9 @@ impl Record {
                     .into(),
             );
         }
-        if self.late {
+        if self.late.is_some() {
             if self.fenced.is_some_and(|at| look.forge_since > at) {
-                (self.late, self.fenced) = (false, None);
+                (self.late, self.fenced) = (None, None);
             } else {
                 verdict.act.push(
                     "an earlier change of the rule had no answer, and the forge could still \
@@ -612,32 +638,18 @@ impl Record {
                 );
             }
         }
-        let named = mark.map_or("", |m| m.receiver.as_str());
-        let old = self.guard.as_ref();
-        let stale = look
-            .guard
-            .is_ok_and(|g| old.is_some_and(|(was, mark)| *was != g.is && mark == named));
-        if let Err(why) = look.guard {
-            verdict.unknown.push(format!(
+        match (look.guard, mark) {
+            (Err(why), _) => verdict.unknown.push(format!(
                 "whether the receiver guards v3's mark: {why}. install landing FILE puts it in \
                  order"
-            ));
-        }
-        if owes && stale {
-            verdict.act.push(
-                "the receiver is another one than before, and v3's mark is from before. Let v3's \
-                 lander make a new mark while it serves the repository"
+            )),
+            // The receiver takes only a mark that names it, and only from v3's lander.
+            (Ok(live), Some(mark)) if owes && mark.receiver != live => verdict.act.push(
+                "v3's mark is of another receiver than the live one, as after `renew`, so it is \
+                 no fence there. Let v3's lander make a new mark while it serves the repository"
                     .into(),
-            );
-        }
-        if let (true, Ok(guard), Some(mark)) = (owes, look.guard, mark)
-            && guard.mark.as_ref() != Some(&mark.at)
-        {
-            verdict.act.push(
-                "the receiver did not take v3's mark itself, as after `renew`, so the mark is no \
-                 fence there. Let v3's lander make a new mark while it serves the repository"
-                    .into(),
-            );
+            ),
+            _ => (),
         }
         if mark.is_none() && self.mark.is_some() {
             verdict.act.push(
@@ -708,10 +720,17 @@ impl Record {
                  --reconciled {0}",
                 seen.main
             ));
-            if to == V3 && look.reconciled == Some(seen.main.as_str()) {
+            if to == V3 && look.v3.read != look.v3.tail {
+                verdict.unknown.push(format!(
+                    "what v3's lander has stated: the hub's events are read up to {} of {}. Run \
+                     this again, it goes on from there",
+                    look.v3.read.unwrap_or_default(),
+                    look.v3.tail.unwrap_or_default()
+                ));
+            } else if to == V3 && look.reconciled == Some(seen.main.as_str()) {
                 verdict.unknown.push(
-                    "whether v3's lander has recorded that main: it has stated no landing with \
-                     it since its last window"
+                    "whether v3's lander has recorded that main: the newest landing that it has \
+                     stated is of another"
                         .into(),
                 );
             }
@@ -720,10 +739,6 @@ impl Record {
             return verdict;
         }
         self.mark = mark.map(|m| m.at.clone());
-        if !stale {
-            // Else the mark stays one of the receiver before, also in v3's own window.
-            self.guard = look.guard.ok().map(|g| (g.is.clone(), named.to_owned()));
-        }
         if let Some((who, why)) = excused {
             verdict.notes.push(
                 "NOT PROVEN: that no push of v3's lander is on its way. Its queue does not have \
@@ -756,7 +771,7 @@ impl Record {
             let over = self.despite.len().saturating_sub(WINDOWS);
             self.despite.drain(..over);
             self.doubt = true;
-            self.forget_v3();
+            (self.v3_main, self.left) = (None, None);
         }
         if there {
             if moving {
@@ -765,8 +780,11 @@ impl Record {
             if to == V3 {
                 self.doubt = false;
             }
-            if owes && excused.is_none() {
-                self.owes = false;
+            if owes {
+                match excused {
+                    Some(_) => self.covered = Some(to),
+                    None => self.owes = false,
+                }
             }
             self.end(to, &seen.main, now, &mut verdict);
             return verdict;
@@ -775,7 +793,6 @@ impl Record {
         let write = if closing { Holder::None } else { to };
         if closing && has[1] && owes && !self.doubt && last != Some(V2) {
             // v3 alone could land up to here, and its lander has settled all of it.
-            self.place = look.v3.tail;
             self.left = Some(seen.main.clone());
         }
         if !kept.is_empty() {
@@ -785,7 +802,7 @@ impl Record {
                 kept.join(", ")
             ));
         }
-        (self.late, self.fenced) = (true, None);
+        (self.late, self.fenced) = (Some(look.sender.clone()), None);
         self.closed = Some(at);
         self.intent = Some(write);
         verdict.next = Next::Write(write);
@@ -826,8 +843,10 @@ pub struct Ask {
     pub hub: String,
     /// The landing rules in force, as root has read them.
     pub policy: Policy,
-    /// The place of the events from which on a landing counts as recorded since.
+    /// Up to where the statements of its lander were read before, and what they had then. None:
+    /// they are not needed.
     pub after: Option<u64>,
+    pub stated: Option<String>,
 }
 
 /// `install window-lander`, as the v3 user: what v3's lander shows of the repository.
@@ -918,8 +937,15 @@ async fn shown(host: &Host, ask: &Ask, out: &mut Lander) -> Result<()> {
     }
     let tail = hub.events_tail().await?;
     out.tail = Some(tail.seq);
-    if let Some(after) = ask.after.filter(|after| *after <= tail.seq) {
-        out.recorded = recorded(&hub, name, Place::new(&tail.stream, after), &tail).await?;
+    if let Some(after) = ask.after {
+        // One that is past the end is of a stream that was made again.
+        let (after, before) = match after <= tail.seq {
+            true => (after, ask.stated.clone()),
+            false => (0, None),
+        };
+        let from = Place::new(&tail.stream, after);
+        let (newest, read) = recorded(&hub, name, (from, before), &tail, STEPS).await?;
+        (out.recorded, out.read) = (newest, Some(read));
     }
     Ok(())
 }
@@ -959,17 +985,18 @@ fn queue(value: &Value, name: &str) -> Result<usize> {
     Ok(asks.context("its queue cannot be read")?.len())
 }
 
-/// `main` after the newest landing of the repository that v3's lander stated after `at`. What
-/// cannot be read could be a newer one, so nothing older counts past it.
+/// `main` after the newest landing of the repository that v3's lander has stated, from a place
+/// and what was the newest there, and up to where that was read: `most` places further at most.
+/// What cannot be read could be a newer one, so nothing older counts past it.
 async fn recorded(
     hub: &dyn Hub,
     name: &str,
-    mut at: Place,
+    (mut at, mut main): (Place, Option<String>),
     tail: &Place,
-) -> Result<Option<String>> {
+    most: usize,
+) -> Result<(Option<String>, u64)> {
     let landed = [LANDED.to_owned()];
-    let mut main = None;
-    loop {
+    for _ in 0..most {
         let step = hub.event_next(&landed, &at, tail).await?;
         match &step {
             EventStep::Event(m) => {
@@ -984,10 +1011,11 @@ async fn recorded(
             }
             EventStep::Unread(_) | EventStep::Gap { .. } => main = None,
             EventStep::Passed(_) => (),
-            EventStep::End => return Ok(main),
+            EventStep::End => return Ok((main, tail.seq)),
         }
         at = step.place().context("the hub gives no place")?.clone();
     }
+    Ok((main, at.seq))
 }
 
 #[cfg(test)]

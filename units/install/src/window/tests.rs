@@ -11,8 +11,6 @@ struct World {
     v2: Halt,
     v3: Lander,
     guard: Result<&'static str, &'static str>,
-    /// The receiver has followed the mark that is there.
-    took: bool,
     rules: Rules,
     now: i64,
     forge_since: i64,
@@ -91,10 +89,10 @@ impl World {
                 running: true,
                 asks: Some(0),
                 tail: Some(4),
+                read: Some(4),
                 ..Lander::default()
             },
-            guard: Ok("receiver-1"),
-            took: true,
+            guard: Ok("r1"),
             rules: rules(),
             now: 7,
             forge_since: 1,
@@ -124,14 +122,14 @@ impl World {
     }
 
     fn judge(&mut self, to: Holder) -> Verdict {
-        let at = self.seen.mark.as_ref().map(|m| m.at.clone());
-        let guard = self.guard.map(|is| Guard {
-            is: is.into(),
-            mark: at.filter(|_| self.took),
-        });
+        let sender = Sender {
+            administrator: "hgl-v3-tmp-1".into(),
+            forge: "f".into(),
+        };
         let look = Look {
             forge: &self.seen,
-            guard: guard.as_ref().map_err(|why| *why),
+            guard: self.guard,
+            sender: &sender,
             forge_since: self.forge_since,
             v2: &self.v2,
             v3: &self.v3,
@@ -149,14 +147,14 @@ impl World {
             self.seen.rule[key] = value.clone();
         }
         assert!(self.enabled().len() < 2);
-        self.record.late = false;
+        self.record.late = None;
         self.restart();
     }
 
     fn restart(&mut self) {
         let text = serde_json::to_string(&self.record).unwrap();
         self.record = serde_json::from_str(&text).unwrap();
-        self.record.begin(self.now);
+        self.record.fence(self.now);
     }
 
     /// Run until nothing more can be written: the writes, and the last verdict.
@@ -237,7 +235,6 @@ fn a_fix_of_v2_gets_the_window_and_v3_gets_it_back() {
     let (writes, verdict) = w.run(V3);
     assert_eq!(writes, [Holder::None]);
     says(&verdict, "--reconciled c2");
-    assert_eq!(w.record.place, Some(4));
     w.v3.recorded = Some("c1".into());
     says(&w.judge(V3), "--reconciled c2");
     // Its operator's word is not enough where v2 has moved main, nor is a landing alone.
@@ -454,7 +451,6 @@ fn a_stale_repair_that_lets_both_push_is_named_and_undone() {
     let (writes, verdict) = w.run(V3);
     assert_eq!(writes, [Holder::None]);
     says(&verdict, "whether v3's lander has recorded that main");
-    assert_eq!(w.record.place, Some(0));
     w.v3.recorded = Some("c1".into());
     assert_eq!(w.run(V3).0, [V3]);
     assert_eq!(w.seen.rule[PUSH], json!(["v3-lander"]));
@@ -500,11 +496,14 @@ fn another_receiver_needs_another_mark() {
     assert_eq!(w.run(V2).1.next, Next::Done);
     assert_eq!(w.run(V3).1.next, Next::Done);
     // As after `renew`, or for another repository in its place.
-    w.guard = Ok("receiver-2");
-    says(&w.judge(V2), "the receiver is another one than before");
+    w.guard = Ok("r2");
+    says(&w.judge(V2), "of another receiver than the live one");
     // A run for v3 with that mark does not make it one of the new receiver.
     assert_eq!(w.run(V3).1.next, Next::Done);
-    says(&w.judge(V2), "the receiver is another one than before");
+    says(&w.judge(V2), "of another receiver than the live one");
+    // Nor does a first run, which knows of no receiver before.
+    w.record = Record::new("o/one");
+    says(&w.judge(V2), "of another receiver than the live one");
     w.seen.mark = mark("m2").map(|m| Mark {
         receiver: "r2".into(),
         ..m
@@ -513,12 +512,6 @@ fn another_receiver_needs_another_mark() {
         receiver: "r2".into(),
         mark: "m2".into(),
     });
-    // A renewed receiver has forgotten what it took, also with no record of the one before.
-    w.took = false;
-    says(&w.judge(V2), "did not take v3's mark itself");
-    w.record.guard = None;
-    says(&w.judge(V2), "did not take v3's mark itself");
-    w.took = true;
     assert_eq!(w.run(V2).1.next, Next::Done);
 }
 
@@ -604,8 +597,13 @@ fn a_kept_user_is_no_stranger_and_is_never_sent() {
     assert_eq!(verdict.next, Next::Write(Holder::None));
     // Sent again it would undo that somebody took it off in that moment.
     assert!(verdict.notes[0].contains("owner (push_whitelist_usernames), owner (merge"));
+    // Nor is any other field, which somebody could have changed in that moment.
     for holder in [V2, V3, Holder::None] {
-        assert!(!w.rules.fields(holder).to_string().contains("owner"));
+        let fields = w.rules.fields(holder);
+        assert!(!fields.to_string().contains("owner"));
+        let mut sent: Vec<_> = fields.as_object().unwrap().keys().collect();
+        sent.sort();
+        assert_eq!(sent, [MERGE, PUSH]);
     }
     w.store(Holder::None);
     assert_eq!(w.run(V2).1.next, Next::Done);
@@ -655,18 +653,24 @@ async fn only_a_whole_read_says_which_landing_is_the_newest() {
             ..About::default()
         })
     };
-    let read = async |after: u64| {
+    // From a place, with what was the newest there.
+    let from = async |after: u64, before: Option<String>, most: usize| {
         let tail = hub.events_tail().await.unwrap();
         let after = Place::new(&tail.stream, after);
-        recorded(&hub, "one", after, &tail).await.unwrap()
+        recorded(&hub, "one", (after, before), &tail, most)
+            .await
+            .unwrap()
     };
+    let read = async |after: u64| from(after, None, 99).await.0;
     assert_eq!(read(0).await, None);
     hub.publish(landed("one", 'a')).await.unwrap();
     hub.publish(landed("one", 'b')).await.unwrap();
     hub.publish(landed("two", 'c')).await.unwrap();
     assert_eq!(read(0).await, Some(sha('b')));
-    // Nothing of the repository came after its last window.
-    assert_eq!(read(2).await, None);
+    // A read that ends early says where, and the next one goes on from there.
+    assert_eq!(from(0, None, 1).await, (Some(sha('a')), 1));
+    assert_eq!(from(1, Some(sha('a')), 1).await, (Some(sha('b')), 2));
+    assert_eq!(from(2, Some(sha('b')), 99).await, (Some(sha('b')), 3));
     // One that breaks its contract is the newest all the same, and says nothing.
     let mut bad = landed("one", 'd');
     bad.body["units"] = json!("x");
@@ -714,7 +718,9 @@ fn the_operators_word_goes_past_a_silent_lander_and_past_nothing_else() {
         }),
         // Nor does a first run take a mark that was never there for one.
         ("--despite needs v3's mark", |w| w.seen.mark = None),
-        ("did not take v3's mark itself", |w| w.took = false),
+        ("of another receiver than the live one", |w| {
+            w.guard = Ok("r2")
+        }),
         ("the hook is another", |w| {
             w.guard = Err("the hook is another")
         }),
@@ -795,6 +801,30 @@ fn the_operators_word_is_for_one_change_and_has_to_hold_up_to_its_end() {
 }
 
 #[test]
+fn what_v3_could_do_after_the_operators_word_needs_another_one() {
+    let mut w = World::stopped();
+    (w.v3.recovery, w.despite) = (None, Some("urgent"));
+    assert_eq!(w.run(V2).1.next, Next::Done);
+    w.despite = None;
+    assert_eq!(w.judge(V2).next, Next::Done);
+    // Both have the right for a moment, and then v2 alone, as after its window.
+    let alone = w.seen.rule[PUSH].take();
+    w.seen.rule[PUSH] = json!(["v2-bot", "v3-lander"]);
+    let mut seen = w.record.clone();
+    w.judge(V2);
+    seen = seen.seen(&w.record);
+    w.record = seen;
+    w.seen.rule[PUSH] = alone;
+    says(&w.judge(V2), "states no result of its recovery yet");
+    w.despite = Some("again");
+    w.v3.trouble = Some("not settled".into());
+    says(&w.judge(V2), "v3's lander reports: not settled");
+    w.v3.trouble = None;
+    assert_eq!(w.judge(V2).next, Next::Done);
+    assert_eq!(w.record.despite.len(), 2);
+}
+
+#[test]
 fn after_the_operators_word_v3_has_to_state_its_main_itself() {
     let mut w = World::stopped();
     (w.v3.recovery, w.despite) = (None, Some("urgent"));
@@ -814,9 +844,24 @@ fn after_the_operators_word_v3_has_to_state_its_main_itself() {
     assert_eq!(w.record.v3_main.as_deref(), Some("c1"));
     w.despite = Some("urgent");
     assert_eq!(w.run(V2).1.next, Next::Done);
-    (w.despite, w.v3.recorded) = (None, None);
+    w.despite = None;
+    // Its lander stated this very main before that word. An attempt that landed after it would
+    // have moved main, and one that did not is v3's own to settle.
+    assert_eq!(w.record.v3_main, None);
+    assert_eq!(w.run(V3).1.next, Next::Done);
+    // One that did land, just before the right went.
+    w.v3.recovery = None;
+    w.despite = Some("urgent");
+    w.late = Some("m1".into());
+    assert!(w.arrives());
+    w.reconciled = Some("late");
+    assert_eq!(w.run(V2).1.next, Next::Done);
+    w.despite = None;
     says(&w.run(V3).1, "whether v3's lander has recorded that main");
-    w.v3.recorded = Some("c1".into());
+    // Its statement is on the hub, and not all of that is read yet.
+    w.v3.read = Some(3);
+    says(&w.judge(V3), "are read up to 3 of 4");
+    (w.v3.read, w.v3.recorded) = (Some(4), Some("late".into()));
     assert_eq!(w.run(V3).1.next, Next::Done);
     // v3 has the right again, so the next change needs a result or another word.
     says(&w.judge(V2), "states no result of its recovery yet");

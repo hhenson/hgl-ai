@@ -1278,7 +1278,7 @@ only if v3's lander has stated nothing, and
 
 - its queue is there and has no open ask,
 - its health check `landing` names nothing of the repository, or it is stopped,
-- the mark is there, and the receiver took it itself since it was set up or renewed, and
+- the mark is there, and names the live receiver, and
 - it is stopped, or `followed = true` is set for the repository.
 
 It goes past nothing else, is for one change, and has to hold at each step up to its end: a run
@@ -1286,7 +1286,7 @@ that goes on needs it again, and so does another target. The record keeps who, w
 what the three showed, for the last 50 times. The run prints what is not proven: a push that is
 still on its way finds no right on `main`, but a landing from just before can be stated late. So
 v3 gets the window back only if the newest landing that its lander has stated is of the actual
-`main`. Before a stopped lander starts again, set `followed`.
+`main`. Where v3 had the right in between, also for a moment, v2's window needs a new word. Before a stopped lander starts again, set `followed`.
 
 **No write is made unless both stacks are stopped for the repository.** First the right goes
 from the stack that has it, then the other one gets it. So a run can end anywhere: at each
@@ -1318,14 +1318,13 @@ moment at most one can land, and mostly none.
   `install landing` wrote them, in the place where Git finds them by the settings of the
   forge's own Git home. A copy of the forge's own hook is tried on a hook that takes and one
   that refuses. The receiver's `state N` has to say that nothing is stalled. The forge's user
-  looks, as its service sees the files. After `renew`, or with another repository in its place, v3's lander
-  has to make a new mark before v2 can get the window. The receiver tells its identity only to
-  the lander, for a pull request, so #5425 has to state it.
-- **The rule.** It sends only v2's landing fields. Approvals, signing, file patterns and
-  statuses have to be the same afterwards. A name, team or deploy key that FILE does not know
-  stops the run. A user of `keep` may be there. A write takes it off, since sending it again
-  could undo that somebody just took it off. Who shall be there puts it back once the window is
-  given.
+  looks, as its service sees the files. After `renew`, or with another repository
+  in its place, v3's lander has to make a new mark before v2 can get the window. The receiver
+  itself says what it is, by a question as the lander asks it (`receiver-question.v1`).
+- **The rule.** It sends only who may push and who may merge. Every other field has to be right
+  before, and the same afterwards. A name, team or deploy key that FILE does not know stops the
+  run. A user of `keep` may be there. A write takes it off, since sending it again could undo
+  that somebody just took it off. Who shall be there puts it back once the window is given.
 - **The required statuses** are changed by a person on the forge, once neither stack has the
   right and before the window is given:
   those of the incoming stack in, those that only the other one writes out. A run names each.
@@ -1334,10 +1333,12 @@ moment at most one can land, and mostly none.
   commands keeps `install landing` out, and v2's repair has to be stopped, with its schedule and
   its last run. Right before the write everything is read again, and a difference stops it.
 - **A write without an answer** could still be applied later, also where the forge already shows
-  it. Each run deletes its administrator, or the next one does, and from then on the forge
-  takes nothing of it any more. A part of it that was left cannot use the next run's. So no
-  further write is made until the forge's service has started after that: run the command
-  again, restart the service when it says so, and run it once more.
+  it. The record has the administrator that sent it. The next run sees to it that the same
+  forge has it no more, and from then on nothing of it is taken. So no further write is made
+  until the forge's service has started after that: run the command again, restart the service
+  when it says so, and run it once more.
+- **What v3's lander has stated** is read from the hub's events, 20000 at a time, and the record
+  keeps how far. On a hub with many the first time takes more runs, as each says.
 - **A person** who adds somebody to the two lists in the moment of a write is not held off, and
   that name is gone. Nobody gets a right back that was just taken. Let nobody change the rule
   while this runs.

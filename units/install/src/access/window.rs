@@ -11,6 +11,8 @@ const MARK: &str = "lander/mark";
 pub enum Step {
     /// Make this run's temporary administrator.
     Open,
+    /// See to it that the administrator of an earlier run is gone.
+    Retire,
     /// Say what the forge has.
     Look,
     /// Change the rule of `main`, and say what the forge has then.
@@ -31,6 +33,8 @@ pub struct Request {
     /// Commits that a stack has judged, which show who writes its statuses.
     pub status_heads: Vec<String>,
     pub change: Option<Change>,
+    /// The administrator that `Retire` is for.
+    pub earlier: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -212,8 +216,8 @@ impl Request {
         };
         ensure!(
             rest(&now.rule) == rest(&after.rule),
-            "the forge changed more of the rule of {} than it was asked to. See its approvals, \
-             signing and file patterns there",
+            "more of the rule of {} changed than this command asked for. Nothing else was sent, \
+             so see on the forge who changed it",
             self.main
         );
         Ok(Some(after))
@@ -223,6 +227,10 @@ impl Request {
         let seen = match self.step {
             Step::Open => return self.door.open(sys, false),
             Step::Close => return self.door.close(sys),
+            Step::Retire => {
+                let name = self.earlier.as_deref().context("no administrator")?;
+                return self.door.retire(sys, name);
+            }
             Step::Look => Some(self.look(&self.door.api(sys)?)?),
             Step::Write => self.write(sys)?,
         };
@@ -379,6 +387,7 @@ mod tests {
             landers: vec!["v2-bot".into(), "v3-lander".into()],
             status_heads: vec![sha('b')],
             change: None,
+            earlier: None,
         };
         (dir, forge, request)
     }
@@ -459,6 +468,46 @@ mod tests {
         let why = step(&forge, &late).unwrap_err();
         assert!(why.starts_with("unsent: another run"), "{why}");
         assert_eq!(forge.writes.get(), 0);
+    }
+
+    #[test]
+    fn an_administrator_of_an_earlier_run_is_gone_wherever_its_token_was() {
+        /// The forge's own list. `keeps`: it does not delete.
+        struct Users(RefCell<Vec<&'static str>>, bool);
+        impl System for Users {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+                let line = cmd.line();
+                if line.contains(" user delete ") {
+                    let keeps = |n: &&str| self.1 || !line.ends_with(n);
+                    self.0.borrow_mut().retain(keeps);
+                    return Ok(Output::success(""));
+                }
+                assert!(line.ends_with(" user list --admin"), "{line}");
+                let mut out = String::from("ID Username Email IsActive\n");
+                for name in self.0.borrow().iter() {
+                    out += &format!("4 {name} {name}@v3.invalid true\n");
+                }
+                Ok(Output::success(out))
+            }
+        }
+        let (_dir, _, r) = setup();
+        let retire = |users: &Users, name: &str| {
+            let r = Request {
+                step: Step::Retire,
+                earlier: Some(name.into()),
+                ..r.clone()
+            };
+            r.run(users).map_err(|e| e.to_string())
+        };
+        let users = Users(RefCell::new(vec!["root1", "hgl-v3-tmp-0"]), false);
+        retire(&users, "hgl-v3-tmp-0").unwrap();
+        assert_eq!(*users.0.borrow(), ["root1"]);
+        // It was gone before.
+        retire(&users, "hgl-v3-tmp-0").unwrap();
+        retire(&users, "root1").unwrap_err();
+        let users = Users(RefCell::new(vec!["hgl-v3-tmp-0"]), true);
+        let why = retire(&users, "hgl-v3-tmp-0").unwrap_err();
+        assert!(why.contains("did not delete"), "{why}");
     }
 
     #[test]

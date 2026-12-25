@@ -237,6 +237,42 @@ impl Request {
         Ok(())
     }
 
+    /// The live receiver's own identity. It is asked as the lander asks it, by a push that Git
+    /// does not make and that is always refused. No ref moves.
+    fn identity(&self, facts: &Facts, repo: &Repository) -> Result<String> {
+        let dir = repo.dir.to_str().context("bad path")?;
+        let git = Cmd::new("git").args(["--git-dir", dir, "rev-parse", "--verify"]);
+        let head = self.limits.system().run(&git.arg("refs/heads/main"))?;
+        ensure!(head.ok(), "{} has no main", repo.name);
+        let head = head.stdout.trim();
+        let hook = self.receiver(&self.file(), &self.state, &["pre-receive"])?;
+        // The answer is on its error output, which Git would pass on.
+        let ask = Cmd::new("sh")
+            .args(["-c", "exec \"$0\" \"$@\" 2>&1"])
+            .args(hook.argv())
+            .env("GIT_DIR", dir)
+            .env("GITEA_REPO_ID", repo.id.to_string())
+            .env("GITEA_PUSHER_ID", facts.lander.to_string())
+            .bounded_output(1 << 20)
+            .secret(format!(
+                "{} {head} refs/lander/probe/{}\n",
+                "0".repeat(head.len()),
+                new_id()
+            ));
+        let said = self.limits.system().run(&ask)?;
+        let answer = said
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("hgl-receiver "));
+        let answer = answer.and_then(|a| serde_json::from_str::<serde_json::Value>(a).ok());
+        let answer = answer.filter(|a| crate::reader::accepts("receiver-answer.v1", a));
+        // One that lets the push through asks nobody.
+        let is = answer
+            .filter(|_| !said.ok())
+            .and_then(|a| a["receiver"].as_str().map(str::to_owned));
+        is.with_context(|| format!("the receiver of {} does not say what it is", repo.name))
+    }
+
     fn main(&self) -> &str {
         let main = self.settings.get("main").and_then(|v| v.as_str());
         main.unwrap_or("main")
@@ -466,7 +502,7 @@ fn dispatches(r: &Request, own: &Path) -> Result<bool> {
 /// it up: the reviewed program, its settings with the lander's number, `main` and this hub, the
 /// two hooks as they were written, the forge's own hook that runs the first, and a record of
 /// the repository. It changes nothing. It says what identifies the receiver of the one
-/// repository: another seed, as after `renew`, or another directory is another receiver.
+/// repository, by its own answer to a question for that alone (`receiver-question.v1`).
 pub fn guards(r: &Request) -> Result<()> {
     let facts = r.facts()?;
     let state = Managed::new(&r.state, unsafe { libc::geteuid() });
@@ -477,21 +513,8 @@ pub fn guards(r: &Request) -> Result<()> {
     ensure!(state.read(&r.key())?.is_some(), "the receiver has no key");
     r.receive(&r.file(), &r.state, &["show"])?;
     for repo in &facts.repositories {
-        let seed = state.read(&r.state.join(format!("{}.id", repo.id)))?;
-        let seed = seed.unwrap_or_default();
-        ensure!(
-            seed.trim().len() >= 16,
-            "the receiver has no identity for {}",
-            repo.name
-        );
+        let is = r.identity(&facts, repo)?;
         let said = r.receive(&r.file(), &r.state, &["state", &repo.id.to_string()])?;
-        // It follows a ref from the first push on that it took since `init` or `renew`.
-        let mark = said.lines().find_map(|l| {
-            let (now, last) = l
-                .strip_prefix("refs/lander/mark: now ")?
-                .split_once(", last ")?;
-            (now == last && now.len() == 40).then(|| now.to_owned())
-        });
         let said = said.lines().last().unwrap_or("nothing");
         ensure!(
             said == SETTLED,
@@ -524,10 +547,7 @@ pub fn guards(r: &Request) -> Result<()> {
             "the forge's own hook pre-receive of {} does not run the others",
             repo.name
         );
-        let inode = repo.dir.metadata()?.ino();
-        let is = digest(format!("{}\n{}\n{inode}", repo.id, seed.trim()).as_bytes());
-        let guard = serde_json::to_string(&crate::window::Guard { is, mark })?;
-        report!("{guard}");
+        report!("{is}");
         for (hook, phase) in HOOKS {
             let path = repo.dir.join("hooks").join(hook);
             let text = r.old_hook(&path)?;
@@ -685,6 +705,11 @@ case $8 in
     read -r old new ref
     [ -d "$GIT_DIR/objects" ] && [ "$new" != "$old" -o "$ref" = refs/heads/main ] || exit 2
     grep -q "stops = $GITEA_PUSHER_ID" "$3" && exit 1
+    case $ref in refs/lander/probe/?*)
+      grep -q "^lander = $GITEA_PUSHER_ID$" "$3" && [ -s "$5/$GITEA_REPO_ID.id" ] &&
+        echo 'hgl-receiver {"receiver":"0123456789abcdef0123456789abcdef"}' >&2
+      exit 1 ;;
+    esac
     [ "$ref" = refs/heads/main ] && grep -q "^lander = $GITEA_PUSHER_ID$" "$3" && exit 1
     exit 0 ;;
   *) exit 2 ;;
@@ -880,7 +905,10 @@ done
         let two_before = two.metadata().unwrap().permissions();
         fs::set_permissions(&two, fs::Permissions::from_mode(0o755)).unwrap();
         mode(0o755);
+        crate::MESSAGES.set(Some(vec![]));
         guards(&forge.request).unwrap();
+        let said = crate::MESSAGES.take().unwrap();
+        assert_eq!(said, ["0123456789abcdef0123456789abcdef"; 2]);
         let text = fs::read_to_string(&own).unwrap();
         for other in [
             // It names the directory, and runs nothing of it.
@@ -932,7 +960,8 @@ done
         let id = forge.request.state.join("11.id");
         let seed = fs::read_to_string(&id).unwrap();
         fs::write(&id, "").unwrap();
-        guards(&forge.request).unwrap_err();
+        let why = guards(&forge.request).unwrap_err().to_string();
+        assert!(why.contains("does not say what it is"), "{why}");
         fs::write(&id, seed).unwrap();
         fs::set_permissions(&own, before).unwrap();
         fs::set_permissions(&two, two_before).unwrap();

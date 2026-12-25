@@ -25,6 +25,7 @@ fn installed_contracts() {
                 | "doc.lander.queue.v1"
                 | "landing-attempt.v1"
                 | "evt.lander.landed.v1"
+                | "receiver-answer.v1"
                 | "health.v1"
         );
         // The reader takes the body of a message, whose example is the whole of it.

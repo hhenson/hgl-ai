@@ -17,6 +17,9 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         "doc.lander.queue.v1" => {
             include_str!("../../../contracts/lander/doc.lander.queue.v1.schema.json")
         }
+        "receiver-answer.v1" => {
+            include_str!("../../../contracts/forge/receiver-answer.v1.schema.json")
+        }
         "evt.lander.landed.v1" => {
             include_str!("../../../contracts/lander/evt.lander.landed.v1.schema.json")
         }
