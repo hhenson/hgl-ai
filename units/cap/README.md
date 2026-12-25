@@ -39,6 +39,28 @@ The CLI uses the binding as its home. Other seat adaptors use the
 form. A sandboxed child gets a private directory for `TMPDIR` and
 `CLAUDE_CODE_TMPDIR`.
 
+In the `reviewer` profile, when `--cwd` (for a `seat-*` adaptor) or `--readable`
+names a linked Git worktree whose regular `.git` file has a validated two-way
+registration under `<work_root>/clones/<repo>/worktrees/<entry>` (with the
+checkout under `<work_root>` and outside `clones/`), cap grants read-only access
+to the checkout's own worktree folder (`worktrees/<entry>`) and the shared
+store's `objects`, `refs`, `info`, `config`, `packed-refs`, `HEAD` and `shallow`
+so `git` inspection commands (`git log`, `git diff`, `git show`, `git status`)
+work. Never granted: `clones/`, `clones/.locks`, other worktrees, other clones,
+credentials or any write; tampered pointers and symlinks grant nothing. Other
+profiles do not add these grants.
+- On Linux (Landlock), `worktrees/<entry>`, `objects`, `refs` and `info` (when
+  present) are granted as read-only directory descriptors, and existing regular
+  `config`, `packed-refs`, `HEAD` and `shallow` files are pinned read-only by
+  file descriptor (`O_NOFOLLOW`) at launch; a metadata file created or
+  atomically replaced afterwards gets a new inode outside the ruleset, while
+  absent files return `ENOENT`.
+- On macOS (Seatbelt), `worktrees/<entry>`, `objects`, `refs` and `info` are
+  granted as read-only canonical subpaths, and `config`, `packed-refs`, `HEAD`
+  and `shallow` as read-only literal paths when regular or absent at launch
+  (never symlinks), so absent optional files return `ENOENT` rather than `EPERM`;
+  `clones/.locks` is also explicitly denied after all grants.
+
 `--readable` grants a directory to read and never write, in every profile. A
 readable directory that is or is inside a writable one is refused. A step may
 write a build directory inside its readable source. For fetch each readable

@@ -14,6 +14,7 @@ mod agy;
 mod broker;
 #[cfg(target_os = "linux")]
 mod filter;
+mod git;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -81,6 +82,7 @@ pub fn executable(name: &OsStr) -> io::Result<PathBuf> {
 
 struct LaunchOptions {
     role: Role,
+    reviewer: bool,
     writable: Vec<Root>,
     // The directories the caller named to read. For fetch, the checkouts.
     readable: Vec<Root>,
@@ -91,6 +93,8 @@ struct LaunchOptions {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     terminal: bool,
     read: Vec<PathBuf>,
+    // Read-only Git worktree metadata and object/ref store for a reviewer checkout.
+    git: Vec<git::GitRead>,
     credential: Option<PathBuf>,
     agy: Option<agy::Login>,
     host: Option<PathBuf>,
@@ -189,11 +193,26 @@ impl LaunchOptions {
         !matches!(self.role, Role::Fetch | Role::Source)
     }
 
+    fn add_reviewer_git(&mut self, dir: &Path) {
+        if let Some(git) = git::resolve(dir) {
+            let dir = git.worktree_dir();
+            if !self.git.iter().any(|g| g.worktree_dir() == dir) {
+                self.git.push(git);
+            }
+        }
+    }
+
     fn readable(mut self, dirs: &[PathBuf]) -> io::Result<Self> {
         self.readable = dirs
             .iter()
             .map(|dir| Root::open(dir))
             .collect::<io::Result<_>>()?;
+        if self.reviewer {
+            let paths: Vec<_> = self.readable.iter().map(|r| r.path.clone()).collect();
+            for path in paths {
+                self.add_reviewer_git(&path);
+            }
+        }
         Ok(self)
     }
 
@@ -275,6 +294,7 @@ impl LaunchOptions {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let mut read = vec![program.canonicalize()?];
+        let mut cwds = Vec::new();
         let mut credential = None;
         let mut agy = None;
         let mut host = None;
@@ -306,17 +326,26 @@ impl LaunchOptions {
                 if arg == "--" {
                     break;
                 }
-                let value = if arg == "--binding" || arg == "--cwd" {
-                    words.next()
+                let (is_cwd, value) = if arg == "--binding" {
+                    (false, words.next())
+                } else if arg == "--cwd" {
+                    (true, words.next())
                 } else {
                     let bytes = arg.as_bytes();
-                    bytes
-                        .strip_prefix(b"--binding=")
-                        .or_else(|| bytes.strip_prefix(b"--cwd="))
-                        .map(OsStr::from_bytes)
+                    if let Some(value) = bytes.strip_prefix(b"--binding=") {
+                        (false, Some(OsStr::from_bytes(value)))
+                    } else if let Some(value) = bytes.strip_prefix(b"--cwd=") {
+                        (true, Some(OsStr::from_bytes(value)))
+                    } else {
+                        (false, None)
+                    }
                 };
                 if let Some(path) = value {
-                    read.push(Path::new(path).canonicalize()?);
+                    let path = Path::new(path).canonicalize()?;
+                    if is_cwd {
+                        cwds.push(path.clone());
+                    }
+                    read.push(path);
                 }
             }
             // The adaptor reads an explicit host file instead of the default.
@@ -332,18 +361,26 @@ impl LaunchOptions {
                 host_flag = kit.host_file.is_some();
             }
         }
-        Ok(Self {
+        let mut opts = Self {
             role,
+            reviewer: matches!(profile, Profile::Reviewer),
             writable,
             readable: Vec::new(),
             sockets: None,
             terminal: false,
             read,
+            git: Vec::new(),
             credential,
             agy,
             host,
             host_flag,
-        })
+        };
+        if opts.reviewer {
+            for cwd in &cwds {
+                opts.add_reviewer_git(cwd);
+            }
+        }
+        Ok(opts)
     }
 }
 
@@ -499,6 +536,18 @@ impl Launch {
         for root in opts.readable.iter().skip(usize::from(fetch)) {
             run.grant_readable(&root.path)?;
         }
+        for git in &opts.git {
+            for dir in &git.dirs {
+                run.grant_readable(&dir.path)?;
+            }
+            for dir in &git.absent_dirs {
+                run.grant_readable(dir)?;
+            }
+            for file in &git.files {
+                run.grant_resolved_file(file)?;
+            }
+            run.deny_resolved_tree(&git.locks)?;
+        }
         if fetch {
             for root in &opts.readable {
                 run.deny_git(&root.path)?;
@@ -511,6 +560,111 @@ impl Launch {
             tree,
             _control: control,
         })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn seatbelt_grants_reviewer_linked_git_read_only_and_denies_locks_and_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let common = work.join("clones/demo");
+    let gitdir = common.join("worktrees/src");
+    let other_gitdir = common.join("worktrees/other");
+    let locks = work.join("clones/.locks");
+    let src = work.join(".tasks/demo#1/demo#1/src");
+    let mine = root.join("sessions/mine");
+    for path in [
+        &gitdir,
+        &other_gitdir,
+        &common.join("objects"),
+        &common.join("refs"),
+        &common.join("info"),
+        &locks,
+        &work.join("clones/other"),
+        &src,
+        &mine,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(common.join("config"), "[core]\n\tbare = true\n").unwrap();
+    std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(common.join("credential"), "secret").unwrap();
+    std::fs::write(locks.join("demo.lock"), "lock").unwrap();
+    let dot_git = src.join(".git");
+    let head = "0123456789abcdef0123456789abcdef01234567\n";
+    std::fs::write(gitdir.join("HEAD"), head).unwrap();
+    std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    std::fs::write(gitdir.join("gitdir"), format!("{}\n", dot_git.display())).unwrap();
+    std::fs::write(&dot_git, format!("gitdir: {}\n", gitdir.display())).unwrap();
+    let program = root.join("seat-agy");
+    std::fs::write(&program, []).unwrap();
+    let cwd = src.clone().into_os_string();
+    let args = ["run".into(), "--cwd".into(), cwd];
+    let opts = LaunchOptions::with_home(
+        Profile::Reviewer,
+        std::slice::from_ref(&mine),
+        &program,
+        &args,
+        Some(root.clone()),
+    )
+    .unwrap();
+    let launch = Launch::seat(&opts, &program).unwrap();
+    let command = launch.command(&program).unwrap();
+    let argv: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    let (params, tail) = argv.split_at(argv.iter().position(|arg| *arg == "-p").unwrap());
+    let profile = tail[1];
+    let key_for = |target: &Path| -> Vec<&str> {
+        params
+            .iter()
+            .filter_map(|arg| arg.split_once('='))
+            .filter(|(_, value)| Path::new(value) == target)
+            .map(|(key, _)| key)
+            .collect()
+    };
+    for subpath in [
+        gitdir.as_path(),
+        common.join("objects").as_path(),
+        common.join("refs").as_path(),
+        common.join("info").as_path(),
+    ] {
+        let keys = key_for(subpath);
+        assert_eq!(keys.len(), 1, "{subpath:?}");
+        let key = keys[0];
+        assert!(profile.contains(&format!(r#"(allow file-read* (subpath (param "{key}")))"#)));
+        assert!(!profile.contains(&format!(r#"file-write* (subpath (param "{key}"))"#)));
+    }
+    for literal in [
+        common.join("config"),
+        common.join("packed-refs"),
+        common.join("HEAD"),
+        common.join("shallow"),
+    ] {
+        let keys = key_for(&literal);
+        assert_eq!(keys.len(), 1, "{literal:?}");
+        let key = keys[0];
+        assert!(profile.contains(&format!(r#"(allow file-read* (literal (param "{key}")))"#)));
+        assert!(!profile.contains(&format!(r#"file-write* (literal (param "{key}"))"#)));
+    }
+    let deny_keys = key_for(&locks);
+    assert_eq!(deny_keys.len(), 1);
+    let deny_key = deny_keys[0];
+    let deny_rule = format!(r#"(deny file-read* file-write* (subpath (param "{deny_key}")))"#);
+    let last_allow = profile.rfind("(allow file-read*").unwrap();
+    assert!(profile.rfind(&deny_rule).unwrap() > last_allow);
+    for forbidden in [
+        work.join("clones"),
+        common.clone(),
+        common.join("worktrees"),
+        other_gitdir,
+        work.join("clones/other"),
+        common.join("credential"),
+    ] {
+        assert!(key_for(&forbidden).is_empty(), "{forbidden:?}");
     }
 }
 

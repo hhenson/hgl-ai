@@ -1294,6 +1294,180 @@ if (echo forbidden > login/sessions/other/out) 2>/dev/null; then exit 15; fi
 }
 
 #[test]
+fn reviewer_reads_linked_worktree_git_history_without_store_writes() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let empty_config = root.join("gitconfig");
+    fs::write(&empty_config, "").unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    let seed = root.join("seed");
+    let work = root.join("work");
+    let common = work.join("clones/demo");
+    let locks = work.join("clones/.locks");
+    let other_clone = work.join("clones/other");
+    let other_src = work.join("other/other-src");
+    let src = work.join(".tasks/demo#1/demo#1/src");
+    let login = root.join("login");
+    let session = login.join("sessions/mine");
+    for path in [
+        &seed,
+        &locks,
+        &other_clone,
+        other_src.parent().unwrap(),
+        src.parent().unwrap(),
+        &session,
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    git(&seed, &["init", "--quiet"]);
+    git(&seed, &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(seed.join("file.txt"), "first\n").unwrap();
+    git(&seed, &["add", "file.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "first"]);
+    let rev_a = git(&seed, &["rev-parse", "HEAD"]);
+    fs::write(seed.join("file.txt"), "second\n").unwrap();
+    git(&seed, &["add", "file.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "second"]);
+    let rev_b = git(&seed, &["rev-parse", "HEAD"]);
+    let seed_s = seed.to_str().unwrap();
+    let common_s = common.to_str().unwrap();
+    let other_s = other_src.to_str().unwrap();
+    let src_s = src.to_str().unwrap();
+    git(&root, &["clone", "--quiet", "--bare", seed_s, common_s]);
+    let o_args = ["worktree", "add", "--quiet", "--detach", other_s, &rev_a];
+    let s_args = ["worktree", "add", "--quiet", "--detach", src_s, &rev_b];
+    git(&common, &o_args);
+    git(&common, &s_args);
+    let gitdir_of = |checkout: &std::path::Path| {
+        let text = fs::read_to_string(checkout.join(".git")).unwrap();
+        std::path::PathBuf::from(text.trim_end().strip_prefix("gitdir: ").unwrap())
+    };
+    let gitdir = gitdir_of(&src);
+    let other_gitdir = gitdir_of(&other_src);
+    fs::write(locks.join("demo.lock"), "lock-fixture").unwrap();
+    fs::write(work.join("clones/credential"), "secret-fixture").unwrap();
+    fs::write(common.join("credential"), "secret-fixture").unwrap();
+    fs::write(other_clone.join("secret"), "other-clone-secret").unwrap();
+    fs::write(login.join("service.key"), "login-secret").unwrap();
+
+    let script = r#"set -eu
+export HOME="$SESSION"
+head_log=$(git -C "$SRC" log -1 --format=%H)
+test "$head_log" = "$REV_B"
+diff_out=$(git -C "$SRC" diff "$REV_A" "$REV_B")
+printf '%s\n' "$diff_out" | grep -q -- '-first'
+printf '%s\n' "$diff_out" | grep -q -- '+second'
+test "$(git -C "$SRC" rev-parse refs/heads/topic)" = "$REV_B"
+if printf 'forbidden-store-write-canary\n' | git -C "$SRC" hash-object -w --stdin >/dev/null 2>&1; then exit 11; fi
+if git -C "$SRC" update-ref refs/heads/forbidden "$REV_B" 2>/dev/null; then exit 12; fi
+if git -C "$SRC" tag forbidden "$REV_B" 2>/dev/null; then exit 13; fi
+if (echo no > "$COMMON/objects/forbidden") 2>/dev/null; then exit 14; fi
+if (echo no > "$COMMON/refs/forbidden") 2>/dev/null; then exit 15; fi
+if (echo no > "$GITDIR/forbidden") 2>/dev/null; then exit 16; fi
+if (echo no > "$SRC/forbidden") 2>/dev/null; then exit 17; fi
+for file in "$LOCKS/demo.lock" "$WORK/clones/credential" "$COMMON/credential" "$OTHER_GITDIR/HEAD" "$OTHER_CLONE/secret" "$LOGIN/service.key"; do
+    if cat "$file" >/dev/null 2>&1; then exit 18; fi
+done
+for d in "$WORK/clones" "$LOCKS" "$COMMON/worktrees"; do
+    if ls "$d" >/dev/null 2>&1; then exit 19; fi
+done
+printf '%s' "$head_log"
+"#;
+    let seat = root.join("seat-example");
+    fs::write(&seat, format!("#!/bin/sh\n{script}")).unwrap();
+    fs::set_permissions(&seat, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for pack in [false, true] {
+        if pack {
+            git(&common, &["pack-refs", "--all"]);
+        }
+        let cases = [
+            vec![
+                "1G",
+                "--profile",
+                "reviewer",
+                "--writable",
+                session.to_str().unwrap(),
+                "--",
+                "./seat-example",
+                "run",
+                "--cwd",
+                src.to_str().unwrap(),
+            ],
+            vec![
+                "1G",
+                "--profile",
+                "reviewer",
+                "--writable",
+                session.to_str().unwrap(),
+                "--readable",
+                src.to_str().unwrap(),
+                "--",
+                "sh",
+                "-c",
+                script,
+            ],
+        ];
+        for args in cases {
+            let out = cap(&args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_CONFIG_GLOBAL")
+                .env_remove("HGL_AI_HOST_FILE")
+                .env_remove("XDG_CONFIG_HOME")
+                .env("SESSION", &session)
+                .env("SRC", &src)
+                .env("WORK", &work)
+                .env("COMMON", &common)
+                .env("GITDIR", &gitdir)
+                .env("OTHER_GITDIR", &other_gitdir)
+                .env("OTHER_CLONE", &other_clone)
+                .env("LOCKS", &locks)
+                .env("LOGIN", &login)
+                .env("REV_A", &rev_a)
+                .env("REV_B", &rev_b)
+                .output()
+                .unwrap();
+            if checked_sandbox_run(&args, &out) {
+                assert_eq!(out.stdout, rev_b.as_bytes());
+            }
+        }
+    }
+    for path in [
+        common.join("objects/forbidden"),
+        common.join("refs/forbidden"),
+        common.join("refs/heads/forbidden"),
+        common.join("refs/tags/forbidden"),
+        gitdir.join("forbidden"),
+        src.join("forbidden"),
+    ] {
+        assert!(!path.exists(), "{path:?}");
+    }
+}
+
+#[test]
 fn codex_reads_only_the_login_linked_from_the_selected_session() {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};

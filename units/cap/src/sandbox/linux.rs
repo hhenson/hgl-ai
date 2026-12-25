@@ -155,6 +155,14 @@ impl Rules {
         for path in opts.read.iter().chain(&opts.host) {
             rules.grant(path, READ)?;
         }
+        for git in &opts.git {
+            for dir in &git.dirs {
+                rules.grant_fd(&dir.dir, READ)?;
+            }
+            for file in &git.files {
+                rules.grant_fd(file, LANDLOCK_ACCESS_FS_READ_FILE)?;
+            }
+        }
         if let Some(path) = &opts.credential {
             rules.grant_fd(&open_login_file(path)?, LANDLOCK_ACCESS_FS_READ_FILE)?;
         }
