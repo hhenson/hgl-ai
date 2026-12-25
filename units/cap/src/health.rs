@@ -633,20 +633,20 @@ pub fn check_profile(profile: Profile, sandbox: &SandboxProbe) -> Check {
             (Some((_, Some(_))), SyscallProbe::ReachedKernel) => true,
             (Some((_, Some(_))), SyscallProbe::Inconclusive(why)) => {
                 warnings.push(format!("NULL SYS_seccomp probe inconclusive ({why})"));
-                warn_fixes.push(
-                    "verify any enclosing seccomp policy allows SYS_seccomp filter install",
-                );
+                warn_fixes
+                    .push("verify any enclosing seccomp policy allows SYS_seccomp filter install");
                 true
             }
             (Some((_, Some(_))), SyscallProbe::Denied(why)) => {
                 failures.push(format!("SYS_seccomp probe failed: {why}"));
-                fail_fixes.push(
-                    "remove or relax any enclosing seccomp filter blocking SYS_seccomp",
-                );
+                fail_fixes
+                    .push("remove or relax any enclosing seccomp filter blocking SYS_seccomp");
                 false
             }
             (Some((mode, None)), _) => {
-                failures.push(format!("CONFIG_SECCOMP_FILTER unavailable ({arch}, mode={mode})"));
+                failures.push(format!(
+                    "CONFIG_SECCOMP_FILTER unavailable ({arch}, mode={mode})"
+                ));
                 fail_fixes.push("enable CONFIG_SECCOMP_FILTER in the kernel");
                 false
             }
@@ -671,9 +671,8 @@ pub fn check_profile(profile: Profile, sandbox: &SandboxProbe) -> Check {
             }
             SyscallProbe::Denied(why) => {
                 failures.push(format!("metadata seccomp listener refused ({why})"));
-                fail_fixes.push(
-                    "run outside an enclosing sandbox that restricts seccomp listeners",
-                );
+                fail_fixes
+                    .push("run outside an enclosing sandbox that restricts seccomp listeners");
             }
         }
     }

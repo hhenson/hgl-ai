@@ -294,8 +294,7 @@ fn extract_health_args(raw: &[OsString]) -> Option<Vec<OsString>> {
             i += 2;
             continue;
         }
-        if arg.as_bytes().starts_with(b"--host-file=")
-            || arg.as_bytes().starts_with(b"--profile=")
+        if arg.as_bytes().starts_with(b"--host-file=") || arg.as_bytes().starts_with(b"--profile=")
         {
             prefix.push(arg.clone());
             i += 1;

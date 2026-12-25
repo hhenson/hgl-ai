@@ -3724,8 +3724,14 @@ fn cap_health_cli_matches_health_v1_contract() {
 
     // `--profile NAME` (before or after `health`) adds a `profile` check in health.v1.
     for (argv, expected_name) in [
-        (&["cap", "health", "--json", "--profile", "build"][..], "build"),
-        (&["cap", "--profile=source", "health", "--json"][..], "source"),
+        (
+            &["cap", "health", "--json", "--profile", "build"][..],
+            "build",
+        ),
+        (
+            &["cap", "--profile=source", "health", "--json"][..],
+            "source",
+        ),
     ] {
         let out = Command::new(binary())
             .args(argv)
