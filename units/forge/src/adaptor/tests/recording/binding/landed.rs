@@ -179,6 +179,15 @@ impl Rig {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_copy_of_the_issues_reads_what_a_ready_and_a_landing_wrote_on() {
+    let rig = Rig::bound().await;
+    let [task, pull] = [12, 40].map(|n| ("demo".to_owned(), n));
+    assert_eq!(rig.ingress.find.take_heard(), std::slice::from_ref(&pull));
+    assert_eq!(rig.hear(event(Some(12))).await, Handled::Done);
+    assert_eq!(rig.ingress.find.take_heard(), [task, pull]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_landing_closes_its_pull_request_and_issue_once() {
     let mut rig = Rig::bound().await;
     for _ in 0..2 {
@@ -983,4 +992,199 @@ async fn an_unskip_of_a_landing_by_an_override_still_says_so() {
     assert!(text.contains("Asked by: operator"), "{text}");
     assert_eq!(rig.states(), ["closed", "closed"]);
     running.stop().await.unwrap();
+}
+
+/// A landing without `about.issue` that is skipped before it is saved still finds its
+/// bound issue on unskip, closing it or tracking it as left open.
+#[tokio::test(start_paused = true)]
+async fn unskip_after_skip_before_save_resolves_the_bound_issue() {
+    for closes in [true, false] {
+        let mut rig = Rig::bound().await;
+        rig.stop();
+        if !closes {
+            rig.forge(|f| f.issue_timeline = json!([says(5, "none")]));
+        }
+        rig.bus.only("req.forge.*", &["operator"]);
+        let key = crate::fact::digest(&("demo", 40, MERGE));
+        let key = format!("doc.forge.landed.{key}");
+        rig.bus.cut(&key, 0);
+        let hub = rig.ingress.hub.clone();
+        let now = hub.clock().now();
+        let mut running = Service::new(ROLE, "test", hub.clone())
+            .boot(now, None)
+            .started(now)
+            .consume(&[landings::SUBJECT])
+            .start(read::Reader(rig.ingress.clone()))
+            .await
+            .unwrap();
+        let lander = rig.bus.connect("lander");
+        lander.publish(event(None)).await.unwrap();
+        let status = running
+            .wait(|s| s.stuck.is_some() || !s.handled.is_empty())
+            .await;
+        assert_eq!(status.stuck.unwrap().0, "merged-1", "closes {closes}");
+        assert!(hub.doc_get(&key).await.unwrap().is_none());
+
+        assert_eq!(ask(&rig.bus, "skip").await, "done");
+        assert!(hub.doc_get(&key).await.unwrap().is_none());
+        assert_eq!(ask(&rig.bus, "unskip").await, "done");
+
+        let doc = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(doc.value["settled"], true);
+        assert_eq!(doc.value["issue"], 12);
+        assert_eq!(doc.value["left_open"], !closes);
+        if closes {
+            assert_eq!(rig.states(), ["closed", "closed"]);
+            assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+            assert_eq!(rig.trouble(), QUIET);
+        } else {
+            assert_eq!(rig.states(), ["closed", "open"]);
+            assert_eq!(rig.written(), [COMMENT, PULL]);
+            assert_eq!(rig.trouble(), LEFT);
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+/// An attempt that runs while an unskip is closing the forge waits for the same key, so
+/// it cannot commit `skipped: true` under the unskip's feet.
+#[tokio::test(start_paused = true)]
+async fn an_attempt_waits_for_a_running_unskip_instead_of_racing_the_document() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    let mut ingress = start(&rig.bus, &rig.state);
+    let stall = Stall::over(&mut ingress, "/pulls/40", false);
+    rig.ingress = ingress;
+    let running = serve(&rig, event(Some(12))).await;
+    rig.forge(|f| f.write_answers = vec![Some(403)]);
+    landings::once(&rig.ingress).await;
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+
+    stall.on.store(true, Ordering::SeqCst);
+    let bus = rig.bus.clone();
+    let unskip = tokio::spawn(async move { ask(&bus, "unskip").await });
+    stall.reached.notified().await;
+
+    let mut trying = landings::once(&rig.ingress).boxed();
+    assert!(futures::poll!(&mut trying).is_pending());
+
+    stall.on.store(false, Ordering::SeqCst);
+    stall.release.notify_one();
+    assert_eq!(unskip.await.unwrap(), "done");
+    trying.await;
+
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    let key = format!("doc.forge.landed.{key}");
+    let doc = rig.ingress.hub.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(doc.value["settled"], true);
+    assert_ne!(doc.value["skipped"], true);
+    assert_eq!(doc.value["left_open"], false);
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    assert_eq!(rig.trouble(), QUIET);
+    running.stop().await.unwrap();
+}
+
+/// When an attempt has already read the skipped mark and is about to commit it, an unskip
+/// waits for the same key rather than winning first and letting the attempt overwrite
+/// `last` with `left_open: true`.
+#[tokio::test(start_paused = true)]
+async fn an_unskip_waits_for_a_running_attempt_and_never_leaves_the_closed_issue_reported_open() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    let running = serve(&rig, event(Some(12))).await;
+    rig.forge(|f| f.write_answers = vec![Some(403)]);
+    landings::once(&rig.ingress).await;
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    let key = format!("doc.forge.landed.{key}");
+    let hub = rig.ingress.hub.clone();
+    let aside_key = "doc.forge.aside.merged-1";
+    let aside_doc = hub.doc_get(aside_key).await.unwrap().unwrap();
+    let mut aside: hgl_ai_kit::Aside = serde_json::from_value(aside_doc.value).unwrap();
+    aside.unskip = Some(hgl_ai_kit::Taken {
+        request: "u-1".into(),
+        attempt: "a-1".into(),
+        until: rig.clock.now() + chrono::Duration::minutes(5),
+        given: false,
+        refused: None,
+    });
+    hub.doc_update(aside_key, json!(aside), aside_doc.revision)
+        .await
+        .unwrap();
+    let unskip_msg = aside.message().unwrap();
+
+    let updating = rig.bus.gate(&format!("put:{key}"));
+    let ingress = rig.ingress.clone();
+    let trying = tokio::spawn(async move { landings::once(&ingress).await });
+    updating.reached().await;
+
+    let mut unskip = landings::handle(&rig.ingress, hub.as_ref(), &unskip_msg).boxed();
+    assert!(futures::poll!(&mut unskip).is_pending());
+
+    updating.open();
+    trying.await.unwrap();
+    assert_eq!(unskip.await, Handled::Done);
+
+    let doc = hub.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(doc.value["settled"], true);
+    assert_ne!(doc.value["skipped"], true);
+    assert_eq!(doc.value["left_open"], false);
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    assert_eq!(rig.trouble(), QUIET);
+    running.stop().await.unwrap();
+}
+
+/// The unskip closed all and the hub's answer to its record is lost. The next one closes
+/// nothing, and still ends what the skip said of the issue.
+#[tokio::test(start_paused = true)]
+async fn an_unskip_after_a_lost_answer_tells_the_issue_as_closed() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    let mut ingress = start(&rig.bus, &rig.state);
+    let faults = Arc::new(FailReads::new(ingress.hub.clone()));
+    Arc::get_mut(&mut ingress).unwrap().hub = faults.clone();
+    rig.ingress = ingress;
+    let running = serve(&rig, event(Some(12))).await;
+    rig.forge(|f| f.write_answers = vec![Some(403)]);
+    landings::once(&rig.ingress).await;
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    landings::once(&rig.ingress).await;
+    assert_eq!(rig.trouble(), LEFT);
+
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    let key = format!("doc.forge.landed.{key}");
+    faults.answers.lock().unwrap().push_back((key, true));
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    let written = rig.written();
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    assert_eq!(rig.written(), written);
+    assert_eq!(rig.trouble(), QUIET);
+    running.stop().await.unwrap();
+}
+
+/// A try waits for the forge. The same landing, given again, does not wait for that try.
+#[tokio::test(start_paused = true)]
+async fn a_landing_that_comes_again_does_not_wait_for_a_slow_close() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    let mut ingress = start(&rig.bus, &rig.state);
+    let stall = Stall::over(&mut ingress, "/pulls/40", false);
+    rig.ingress = ingress;
+    let hub = rig.ingress.hub.clone();
+    let m = message(&rig.clock, event(Some(12)));
+    let done = landings::handle(&rig.ingress, hub.as_ref(), &m).await;
+    assert_eq!(done, Handled::Done);
+    stall.on.store(true, Ordering::SeqCst);
+    rig.go();
+    stall.reached.notified().await;
+    let again = landings::handle(&rig.ingress, hub.as_ref(), &m).now_or_never();
+    assert_eq!(again, Some(Handled::Done));
+    stall.on.store(false, Ordering::SeqCst);
+    stall.release.notify_one();
+    rig.idle().await;
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+    assert_eq!(rig.trouble(), QUIET);
 }

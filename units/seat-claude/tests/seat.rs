@@ -444,7 +444,7 @@ fn a_run_starts_agents_on_this_host_alone() {
 fn a_run_loads_no_project_instructions() {
     let given = given_settings();
     assert_eq!(
-        given["pluginConfigs"]["agents-md@builtin"]["options"]["instructionFiles"],
+        given["pluginConfigs"]["cc-plugin-agents-md@builtin"]["options"]["instructionFiles"],
         "managed-only"
     );
 }

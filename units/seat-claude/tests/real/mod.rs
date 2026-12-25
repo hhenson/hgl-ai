@@ -305,7 +305,10 @@ fn a_run_loads_no_project_instructions_from_the_checkout() {
     for (files, raw_sees) in [
         (&[("AGENTS.md", AGENTS_TEXT)][..], AGENTS_TEXT),
         (&[("CLAUDE.md", CLAUDE_TEXT)][..], CLAUDE_TEXT),
-        (&[("AGENTS.md", AGENTS_TEXT), ("CLAUDE.md", CLAUDE_TEXT)][..], CLAUDE_TEXT),
+        (
+            &[("AGENTS.md", AGENTS_TEXT), ("CLAUDE.md", CLAUDE_TEXT)][..],
+            CLAUDE_TEXT,
+        ),
     ] {
         let h = Host::new();
         checkout(&h.cwd);
@@ -346,7 +349,13 @@ fn a_run_loads_no_project_instructions_from_the_checkout() {
         h.set_program(&wrapper(&h, &api, &log));
         let out = h.run("claude-a", 1, OPUS, None, MAIN);
         assert_eq!(out.code, 0, "{files:?}: {}{}", out.stdout, out.stderr);
-        assert!(!api.saw(AGENTS_TEXT), "{files:?}: AGENTS.md reached the model");
-        assert!(!api.saw(CLAUDE_TEXT), "{files:?}: CLAUDE.md reached the model");
+        assert!(
+            !api.saw(AGENTS_TEXT),
+            "{files:?}: AGENTS.md reached the model"
+        );
+        assert!(
+            !api.saw(CLAUDE_TEXT),
+            "{files:?}: CLAUDE.md reached the model"
+        );
     }
 }

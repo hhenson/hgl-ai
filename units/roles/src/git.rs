@@ -203,7 +203,8 @@ impl Git {
 
     /// [`Git::output_env`] for a command that `stop` or its `limit` ends, as one that reaches
     /// the forge, which can accept a connection and never answer. An error where it was
-    /// ended: its outcome is unknown.
+    /// ended: its outcome is unknown. With `most` only that many bytes are read of what it
+    /// prints, and its status says nothing where there are more.
     async fn stoppable_env(
         &self,
         cwd: &Path,
@@ -211,6 +212,7 @@ impl Git {
         env: &[(&str, &OsStr)],
         stop: &Stop,
         limit: Option<&Wait>,
+        most: Option<u64>,
     ) -> Result<std::process::Output> {
         #[cfg(test)]
         if let Some(script) = &self.script {
@@ -220,7 +222,11 @@ impl Git {
         let mut tries = 0;
         loop {
             let mut cmd = self.command(cwd, args, env).into();
-            match crate::child::output(&mut cmd, stop, limit).await {
+            let ran = match most {
+                Some(most) => crate::child::first(&mut cmd, stop, limit, most).await,
+                None => crate::child::output(&mut cmd, stop, limit).await,
+            };
+            match ran {
                 Ok(Ok(out)) => return Ok(out),
                 Ok(Err(why)) => return Err(failed(args, None, &why)),
                 Err(e)
@@ -241,7 +247,7 @@ impl Git {
         S: AsRef<OsStr>,
     {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-        let out = self.stoppable_env(cwd, &args, &[], stop, Some(&FORGE_ANSWER));
+        let out = self.stoppable_env(cwd, &args, &[], stop, Some(&FORGE_ANSWER), None);
         let out = Out::from(out.await?);
         if out.ok {
             Ok(out.stdout)
@@ -323,6 +329,8 @@ pub(crate) struct TreeGit {
     pub(crate) git: Git,
     /// Ends a command that waits on the forge.
     pub(crate) stop: Stop,
+    /// The longest that such a command waits. None: its caller ends it with `stop`.
+    pub(crate) answer: Option<&'static Wait>,
 }
 
 type GitInvocation = (Vec<OsString>, Vec<(String, OsString)>);
@@ -388,8 +396,9 @@ impl TreeGit {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
-        let limit = Some(&FORGE_ANSWER);
-        let out = self.git.stoppable_env(cwd, &args, &vars, &self.stop, limit);
+        let out = self
+            .git
+            .stoppable_env(cwd, &args, &vars, &self.stop, self.answer, None);
         Ok(Out::from(out.await?))
     }
 
@@ -399,14 +408,32 @@ impl TreeGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.stoppable_first(cwd, args, None).await
+    }
+
+    /// [`TreeGit::stoppable_bytes`], but no more than the first `most`.
+    pub(crate) async fn stoppable_first<I, S>(
+        &self,
+        cwd: &Path,
+        args: I,
+        most: Option<u64>,
+    ) -> Result<Vec<u8>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let (args, vars) = self.args_env(cwd, args, &[])?;
         let vars: Vec<_> = vars
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
-        let out = self.git.stoppable_env(cwd, &args, &vars, &self.stop, None);
+        let out = self
+            .git
+            .stoppable_env(cwd, &args, &vars, &self.stop, None, most);
         let out = out.await?;
-        if out.status.success() {
+        // Git fails where nobody reads on.
+        let full = most.is_some_and(|most| out.stdout.len() as u64 >= most);
+        if full || out.status.success() {
             Ok(out.stdout)
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr);

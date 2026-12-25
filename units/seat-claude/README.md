@@ -143,8 +143,9 @@ A run loads no project instructions by itself (hgl-ai#5118): **roles** gives the
 layer (`AGENTS.md`), and the CLI would otherwise load `AGENTS.md` or `CLAUDE.md` from the
 working directory on its own.
 
-- `pluginConfigs["agents-md@builtin"].options.instructionFiles` is set to `"managed-only"`
-  in `--settings`, which leaves both `AGENTS.md` and `CLAUDE.md` out.
+- `pluginConfigs["cc-plugin-agents-md@builtin"].options.instructionFiles` is set to
+  `"managed-only"` in `--settings` (2.1.354), which leaves both `AGENTS.md` and `CLAUDE.md`
+  out.
 
 The stand-in refuses a run without this setting, and `tests/real/` checks it against the
 real CLI.
