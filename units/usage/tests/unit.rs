@@ -665,12 +665,14 @@ fn rewrite_holds_exhaustion_and_scoped_limit_set_aside_match_contract_examples()
                 window: "5h".into(),
                 observed_at: "20261218T173000Z".into(),
                 resets_at: "20261218T200000Z".into(),
+                plan: None,
             },
             UsageExhaustion {
                 scope: "all".into(),
                 window: "week".into(),
                 observed_at: "20261218T173000Z".into(),
                 resets_at: "20261221T000000Z".into(),
+                plan: None,
             },
         ],
         limit_reached: Some("secondary".into()),
@@ -772,6 +774,7 @@ fn rewrite_holds_exhaustion_and_scoped_limit_set_aside_match_contract_examples()
             window: "week".into(),
             observed_at: "20261218T190000Z".into(),
             resets_at: "20261221T000000Z".into(),
+            plan: None,
         }],
         limit_reached: Some("secondary".into()),
         ..late.clone()
@@ -1854,6 +1857,7 @@ async fn f4_forget_clears_fold_state_for_next_reading_through_handle() {
         window: "5h".into(),
         observed_at: "20270101T000000Z".into(),
         resets_at: "20270102T000000Z".into(),
+        plan: None,
     }];
     let mut d = reading_draft(&bad);
     d.body = strip_nulls(d.body);
@@ -2370,6 +2374,7 @@ async fn a_rewrite_after_forget_holds() {
         window: "month".into(),
         observed_at: "20261218T160000Z".into(),
         resets_at: "20270101T000000Z".into(),
+        plan: None,
     }];
     r.limit_reached = Some("primary".into());
     give(&bus, &svc, &ctx, &r, "forgot-1").await;
@@ -2809,6 +2814,265 @@ async fn a_label_changed_during_the_first_write_is_in_the_document() {
     }
 }
 
+/// hgl-ai#4622: a 5-hour window was spent, then the account's figures changed.
+#[test]
+fn exhaustion_ends_with_the_plan_or_the_window_it_was_of() {
+    let bucket = |window: &str, used_pct: f64, resets_at: &str| UsageBucket {
+        scope: "all".into(),
+        window: window.into(),
+        used_pct,
+        resets_at: Some(resets_at.into()),
+    };
+    let five = |used_pct| bucket("5h", used_pct, "20261218T200000Z");
+    let week = || bucket("week", 30.0, "20261221T000000Z");
+    let fold = |prev: &UsageRecord, r: &AccountReading, place| match fold_reading(
+        Some(prev),
+        r,
+        place,
+        None,
+    )
+    .unwrap()
+    {
+        FoldOutcome::Write(rec) => *rec,
+        other => panic!("{other:?}"),
+    };
+    let mut spent = reading("host-1", "plan", "20261218T160000Z");
+    spent.buckets = vec![five(100.0), week()];
+    let first = record_from(&spent, 1);
+    // Held once as an entry of its own, no longer only as the bucket at 100%.
+    let mut low = reading("host-1", "plan", "20261218T160500Z");
+    low.buckets = vec![five(10.0), week()];
+    let second = fold(&first, &low, 2);
+    assert_eq!(second.exhaustion.len(), 1);
+
+    let unread = "Current session: nearly there";
+    let cases = [
+        (
+            "same plan, window named",
+            Some("pro"),
+            vec![five(10.0), week()],
+            None,
+            true,
+        ),
+        ("unknown plan", None, vec![five(10.0), week()], None, true),
+        ("window gone", Some("pro"), vec![week()], None, false),
+        (
+            "plan changed",
+            Some("max"),
+            vec![five(10.0), week()],
+            None,
+            false,
+        ),
+        ("both", Some("max"), vec![week()], None, false),
+        ("no windows read", Some("pro"), vec![], None, true),
+        (
+            "a line unread",
+            Some("pro"),
+            vec![week()],
+            Some(unread),
+            true,
+        ),
+        (
+            "plan changed, the window's line unread",
+            Some("max"),
+            vec![week()],
+            Some(unread),
+            true,
+        ),
+    ];
+    for (name, plan, buckets, line, stands) in cases {
+        for prev in [&first, &second] {
+            let mut next = reading("host-1", "plan", "20261218T161000Z");
+            next.plan = plan.map(Into::into);
+            next.buckets = buckets.clone();
+            next.unparsed = line.map(Into::into).into_iter().collect();
+            let after = fold(prev, &next, 3);
+            assert_eq!(after.exhaustion.len(), usize::from(stands), "{name}");
+            // It does not come back with the reading after.
+            next.observed_at = "20261218T161500Z".into();
+            next.collected_at = next.observed_at.clone();
+            let later = fold(&after, &next, 4);
+            assert_eq!(later.exhaustion.len(), usize::from(stands), "{name}, later");
+        }
+    }
+
+    // Another window's exhaustion stands, and so does one that the new reading gives.
+    let mut both = spent.clone();
+    both.buckets[1].used_pct = 100.0;
+    let mut next = reading("host-1", "plan", "20261218T161000Z");
+    next.buckets = vec![week()];
+    let after = fold(&record_from(&both, 1), &next, 2);
+    assert_eq!(after.exhaustion.len(), 1);
+    assert_eq!(after.exhaustion[0].window, "week");
+    next.plan = Some("max".into());
+    next.exhaustion = vec![UsageExhaustion {
+        scope: "all".into(),
+        window: "week".into(),
+        observed_at: "20261218T161000Z".into(),
+        resets_at: "20261221T000000Z".into(),
+        plan: None,
+    }];
+    let after = fold(&record_from(&both, 1), &next, 2);
+    next.exhaustion[0].plan = Some("max".into());
+    assert_eq!(after.exhaustion, next.exhaustion);
+}
+
+/// hgl-ai#4622: an exhaustion is an entry of its own for each scope, window, plan as read
+/// and reset. None is merged with another, and each ends at its own reset, or with a
+/// reading of its scope and window that names another plan than its known one.
+#[test]
+fn each_exhaustion_stands_and_ends_by_itself() {
+    // An entry left after a step: scope, plan, hour of the reset.
+    type Entry<'a> = (&'a str, Option<&'a str>, u32);
+    // Time, plan, scope, percent used, hour of the reset, entries after it.
+    type Step<'a> = (&'a str, Option<&'a str>, &'a str, f64, u32, Vec<Entry<'a>>);
+    let (pro, max) = (Some("pro"), Some("max"));
+    let cases: [(&str, Vec<Step>); 7] = [
+        (
+            "review 1: readings of another scope in between",
+            vec![
+                ("1600", pro, "all", 100.0, 20, vec![]),
+                ("1605", pro, "spark", 5.0, 20, vec![("all", pro, 20)]),
+                ("1610", pro, "all", 10.0, 20, vec![("all", pro, 20)]),
+                ("1615", pro, "spark", 5.0, 20, vec![("all", pro, 20)]),
+                ("2000", pro, "all", 10.0, 23, vec![]),
+            ],
+        ),
+        (
+            "review 1: a change after readings without a plan",
+            vec![
+                ("1600", pro, "all", 100.0, 20, vec![]),
+                ("1605", None, "all", 10.0, 20, vec![("all", pro, 20)]),
+                ("1610", None, "all", 10.0, 20, vec![("all", pro, 20)]),
+                ("1615", max, "all", 10.0, 20, vec![]),
+            ],
+        ),
+        (
+            "review 2: another scope spent under an unknown plan",
+            vec![
+                ("1600", pro, "all", 100.0, 20, vec![]),
+                ("1605", None, "spark", 100.0, 20, vec![("all", pro, 20)]),
+                (
+                    "1610",
+                    max,
+                    "spark",
+                    10.0,
+                    20,
+                    vec![("all", pro, 20), ("spark", None, 20)],
+                ),
+                ("1615", max, "all", 10.0, 20, vec![("spark", None, 20)]),
+                ("2000", max, "spark", 10.0, 23, vec![]),
+            ],
+        ),
+        (
+            "review 3: an unknown plan with an earlier reset",
+            vec![
+                ("1600", pro, "all", 100.0, 20, vec![]),
+                ("1605", None, "all", 100.0, 19, vec![("all", pro, 20)]),
+                (
+                    "1610",
+                    None,
+                    "all",
+                    10.0,
+                    19,
+                    vec![("all", None, 19), ("all", pro, 20)],
+                ),
+                ("1615", max, "all", 10.0, 19, vec![("all", None, 19)]),
+                ("1900", max, "all", 10.0, 23, vec![]),
+            ],
+        ),
+        (
+            "an unknown plan with the same reset",
+            vec![
+                ("1600", None, "all", 100.0, 20, vec![]),
+                ("1605", pro, "all", 100.0, 20, vec![("all", None, 20)]),
+                (
+                    "1610",
+                    pro,
+                    "all",
+                    10.0,
+                    20,
+                    vec![("all", None, 20), ("all", pro, 20)],
+                ),
+                ("1615", max, "all", 10.0, 20, vec![("all", None, 20)]),
+            ],
+        ),
+        (
+            "one plan with two resets, and the same one read twice",
+            vec![
+                ("1600", pro, "all", 100.0, 19, vec![]),
+                ("1605", pro, "all", 100.0, 19, vec![("all", pro, 19)]),
+                ("1610", pro, "all", 100.0, 20, vec![("all", pro, 19)]),
+                (
+                    "1615",
+                    pro,
+                    "all",
+                    10.0,
+                    20,
+                    vec![("all", pro, 19), ("all", pro, 20)],
+                ),
+                ("1900", pro, "all", 10.0, 20, vec![("all", pro, 20)]),
+            ],
+        ),
+        (
+            "spent again under the new plan",
+            vec![
+                ("1600", pro, "all", 100.0, 20, vec![]),
+                ("1605", max, "all", 100.0, 20, vec![]),
+                ("1610", max, "all", 10.0, 20, vec![("all", max, 20)]),
+            ],
+        ),
+    ];
+    for (name, steps) in cases {
+        let mut rec: Option<UsageRecord> = None;
+        for (place, (at, plan, scope, used_pct, reset, entries)) in (1..).zip(steps) {
+            let mut next = reading("host-1", "entries", &format!("20261218T{at}00Z"));
+            next.plan = plan.map(Into::into);
+            next.buckets[0].scope = scope.into();
+            next.buckets[0].used_pct = used_pct;
+            next.buckets[0].resets_at = Some(format!("20261218T{reset}0000Z"));
+            let after = match fold_reading(rec.as_ref(), &next, place, None).unwrap() {
+                FoldOutcome::Write(rec) => *rec,
+                other => panic!("{other:?}"),
+            };
+            // The record's own plan is always the reading's.
+            assert_eq!(after.plan.as_deref(), plan, "{name}, {at}");
+            let left: Vec<_> = after
+                .exhaustion
+                .iter()
+                .map(|e| (e.scope.clone(), e.plan.clone(), e.resets_at.clone()))
+                .collect();
+            let wanted: Vec<_> = entries
+                .into_iter()
+                .map(|(scope, plan, reset)| {
+                    let reset = format!("20261218T{reset}0000Z");
+                    (scope.to_owned(), plan.map(str::to_owned), reset)
+                })
+                .collect();
+            assert_eq!(left, wanted, "{name}, {at}");
+            rec = Some(after);
+        }
+    }
+}
+
+/// hgl-ai#4622: an operator's figure of 100% is no exhaustion, and leaves no plan behind.
+#[test]
+fn a_reading_without_a_plan_in_a_hold_has_no_plan() {
+    let first = record_from(&reading("host-1", "held-plan", "20261218T160000Z"), 1);
+    let mut full = first.buckets.clone();
+    full[0].used_pct = 100.0;
+    let held = apply_rewrite(&first, "ov-full", &full).unwrap();
+    let mut next = reading("host-1", "held-plan", "20261218T160500Z");
+    next.plan = None;
+    let after = match fold_reading(Some(&held), &next, 2, None).unwrap() {
+        FoldOutcome::Write(rec) => *rec,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(after.buckets[0].used_pct, 100.0);
+    assert!(after.exhaustion.is_empty());
+    assert_eq!(after.plan, None);
+}
+
 /// The reading `r`, published as its host's bridge and not yet given to the service.
 async fn sent(bus: &MemoryHub, r: &AccountReading, id: &str) -> Message {
     let mut d = reading_draft(r);
@@ -2858,12 +3122,14 @@ async fn a_rewrite_mends_a_record_and_keeps_the_other_holds() {
         r.buckets = vec![
             bucket("5h", 20.0, "20261218T200000Z"),
             bucket("week", 10.0, "20261221T000000Z"),
+            bucket("month", 10.0, "20270101T000000Z"),
         ];
         r.exhaustion = vec![UsageExhaustion {
             scope: "all".into(),
             window: "month".into(),
             observed_at: "20261218T160000Z".into(),
             resets_at: "20270101T000000Z".into(),
+            plan: None,
         }];
         give(&bus, &svc, &ctx, &r, "mend-1").await;
         // The operator stopped the week.
@@ -2901,9 +3167,10 @@ async fn a_rewrite_mends_a_record_and_keeps_the_other_holds() {
             .iter()
             .map(|b| (b.window.as_str(), b.used_pct))
             .collect();
-        assert_eq!(figures.len(), 2, "{figures:?}");
+        assert_eq!(figures.len(), 3, "{figures:?}");
         assert!(figures.contains(&("5h", 5.0)), "{figures:?}");
         assert!(figures.contains(&("week", 100.0)), "{figures:?}");
+        assert!(figures.contains(&("month", 10.0)), "{figures:?}");
         assert_eq!(record.exhaustion.len(), 1);
         assert_eq!(record.exhaustion[0].window, "month");
         let holds = &record.operator.as_ref().unwrap().windows;
@@ -3081,15 +3348,28 @@ fn show_names_what_is_spent_and_the_way_past_it() {
     let mut rec = record_from(&reading("host-1", "spent", "20261218T165000Z"), 1);
     let command = format!("hgl-ai usage override rewrite {}", rec.key());
     assert!(!hgl_ai_usage::table(std::slice::from_ref(&rec), now).contains(&command));
-    rec.exhaustion = vec![UsageExhaustion {
-        scope: "all".into(),
-        window: "5h".into(),
-        observed_at: "20261218T160000Z".into(),
-        resets_at: "20261218T200000Z".into(),
-    }];
+    rec.exhaustion = vec![
+        UsageExhaustion {
+            scope: "all".into(),
+            window: "5h".into(),
+            observed_at: "20261218T160000Z".into(),
+            resets_at: "20261218T200000Z".into(),
+            plan: None,
+        },
+        UsageExhaustion {
+            scope: "all".into(),
+            window: "5h".into(),
+            observed_at: "20261218T160500Z".into(),
+            resets_at: "20261218T200000Z".into(),
+            plan: Some("pro".into()),
+        },
+    ];
     let shown = hgl_ai_usage::table(std::slice::from_ref(&rec), now);
-    assert!(
-        shown.contains("spent: all 5h until 20261218T200000Z"),
+    assert_eq!(
+        shown
+            .matches("spent: all 5h until 20261218T200000Z")
+            .count(),
+        1,
         "{shown}"
     );
     assert!(shown.contains(&command), "{shown}");
