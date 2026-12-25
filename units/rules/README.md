@@ -6,7 +6,8 @@ In a control seat's turn a command goes by the turn's relay and reads no
 settings. `serve` never uses the relay: it always reads `[rules.hub]`.
 
 ```text
-hgl-ai rules show [ways] [--revision N]
+hgl-ai rules show [ways|schedules|screen|mix|repos|limits|deputy|holds] [--revision N]
+hgl-ai rules diff FROM [TO]
 hgl-ai rules set KEY JSON --reason TEXT [--by NAME] [--thread ID] [--if-revision N]
 hgl-ai rules set --request FILE
 hgl-ai rules log
@@ -15,6 +16,18 @@ hgl-ai hold set (--host HOST | --seat SEAT ... | --all | --covers JSON) --reason
 hgl-ai hold clear (ID ... | --host HOST | --seat SEAT ... | --all) [--by NAME] [--reason TEXT]
 hgl-ai hold list
 ```
+
+`rules show` without a section prints the whole document at the live revision
+(or `--revision N`). Naming a section (`ways`, `schedules`, `screen`, `mix`,
+`repos`, `limits`, `deputy`, `holds`) prints concise human-readable lines, or
+`{"revision": N, "<section_key>": ...}` under `--json` (using `screen_rules`,
+`stall_limits`, and `dispatch_hold` for `screen`, `limits`, and `holds`).
+
+`rules diff FROM [TO]` compares archived revision `FROM` against `TO` (or the
+live `doc.rules.rules` revision when `TO` is omitted). It lists added, removed,
+and changed keys with sensitive values redacted, emits
+`{"from": ..., "to": ..., "added": [...], "removed": [...], "changed": [...]}`
+under `--json`, and fails on unknown revision numbers.
 
 `hold clear` unsets each hold that it names under `dispatch_hold.ID`, so each
 has its own event. `--all` unsets the section in one step and changes nothing
