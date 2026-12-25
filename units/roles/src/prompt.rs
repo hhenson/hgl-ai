@@ -191,7 +191,7 @@ fn merging(s: &mut String, merge: &Merge) {
         }
         return;
     }
-    s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A file without markers is committed as it is: edit, keep or delete it.\n");
+    s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A `===` line that ends in main's commit is a marker too. A file without markers is committed as it is: edit, keep or delete it.\n");
     // All of them: the author has no Git to find one that is left out.
     for c in conflicts {
         let _ = writeln!(s, "{}", conflict_line(c));
