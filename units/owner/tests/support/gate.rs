@@ -263,7 +263,7 @@ async fn a_task_links_its_thread() {
     let note = gate.note.clone();
     gate.proposes(of(task("p-1"), &note)).await;
     let body = gate.writes(1).await[0].2["body"].clone();
-    let link = format!("(<https://console.example/t/{}>)", gate.thread);
+    let link = format!("(<https://console.example/#thread/{}>)", gate.thread);
     assert!(body.as_str().unwrap().contains(&link), "{body}");
 }
 
@@ -1843,7 +1843,7 @@ async fn a_buttons_task_links_its_thread() {
     let thread = done.value.unwrap()["id"].as_str().unwrap().to_owned();
     let body = gate.writes(1).await[0].2["body"].clone();
     let first = format!(
-        "Written by the owner, from [thread {thread}](<https://console.example/t/{thread}>)."
+        "Written by the owner, from [thread {thread}](<https://console.example/#thread/{thread}>)."
     );
     assert!(body.as_str().unwrap().starts_with(&first), "{body}");
 }
