@@ -1277,7 +1277,8 @@ right: v3's lander settles its own first.
 only if v3's lander has stated nothing, and
 
 - its queue is there and has no open ask,
-- its health check `landing` names nothing of the repository, or it is stopped,
+- its health check `landing` names nothing of the repository, or it is stopped, in either slot
+  and as a single service,
 - the mark is there, and names the live receiver, and
 - it is stopped, or `followed = true` is set for the repository.
 
@@ -1286,7 +1287,8 @@ that goes on needs it again, and so does another target. The record keeps who, w
 what the three showed, for the last 50 times. The run prints what is not proven: a push that is
 still on its way finds no right on `main`, but a landing from just before can be stated late. So
 v3 gets the window back only if the newest landing that its lander has stated is of the actual
-`main`. Where v3 had the right in between, also for a moment, v2's window needs a new word. Before a stopped lander starts again, set `followed`.
+`main`. Where v3 had the right in between, also for a moment, or its mark
+has moved, v2's window needs a new word. Before a stopped lander starts again, set `followed`.
 
 **No write is made unless both stacks are stopped for the repository.** First the right goes
 from the stack that has it, then the other one gets it. So a run can end anywhere: at each
@@ -1337,8 +1339,9 @@ moment at most one can land, and mostly none.
   forge has it no more, and from then on nothing of it is taken. So no further write is made
   until the forge's service has started after that: run the command again, restart the service
   when it says so, and run it once more.
-- **What v3's lander has stated** is read from the hub's events, 20000 at a time, and the record
-  keeps how far. On a hub with many the first time takes more runs, as each says.
+- **What v3's lander has stated** is read from the hub's events. A run gives that a quarter of
+  `step_wait`, and the record keeps how far it came. On a hub with many events the first time
+  takes more runs, as each says. A stream that was made again is read from its beginning.
 - **A person** who adds somebody to the two lists in the moment of a write is not held off, and
   that name is gone. Nobody gets a right back that was just taken. Let nobody change the rule
   while this runs.

@@ -52,6 +52,14 @@ fn on() -> Halt {
     }
 }
 
+fn read(place: u64, stated: Option<&str>) -> Checkpoint {
+    Checkpoint {
+        made: "s".into(),
+        place,
+        stated: stated.map(str::to_owned),
+    }
+}
+
 fn gate(by: &str) -> BTreeMap<String, BTreeMap<String, String>> {
     [("h2".into(), [("gate".into(), by.into())].into())].into()
 }
@@ -89,7 +97,7 @@ impl World {
                 running: true,
                 asks: Some(0),
                 tail: Some(4),
-                read: Some(4),
+                read: Some(read(4, None)),
                 ..Lander::default()
             },
             guard: Ok("r1"),
@@ -235,12 +243,12 @@ fn a_fix_of_v2_gets_the_window_and_v3_gets_it_back() {
     let (writes, verdict) = w.run(V3);
     assert_eq!(writes, [Holder::None]);
     says(&verdict, "--reconciled c2");
-    w.v3.recorded = Some("c1".into());
+    w.v3.read = Some(read(4, Some("c1")));
     says(&w.judge(V3), "--reconciled c2");
     // Its operator's word is not enough where v2 has moved main, nor is a landing alone.
     w.reconciled = Some("c2");
     says(&w.judge(V3), "whether v3's lander has recorded that main");
-    w.v3.recorded = Some("c2".into());
+    w.v3.read = Some(read(4, Some("c2")));
     w.reconciled = None;
     says(&w.judge(V3), "--reconciled c2");
     w.reconciled = Some("c2");
@@ -451,7 +459,7 @@ fn a_stale_repair_that_lets_both_push_is_named_and_undone() {
     let (writes, verdict) = w.run(V3);
     assert_eq!(writes, [Holder::None]);
     says(&verdict, "whether v3's lander has recorded that main");
-    w.v3.recorded = Some("c1".into());
+    w.v3.read = Some(read(4, Some("c1")));
     assert_eq!(w.run(V3).0, [V3]);
     assert_eq!(w.seen.rule[PUSH], json!(["v3-lander"]));
 }
@@ -476,7 +484,7 @@ fn a_repair_that_took_the_window_for_v2_alone_is_closed_first() {
     }
     // What v3 was known to have before that counts no more, though main is the same.
     says(&w.judge(V3), "whether v3's lander has recorded that main");
-    w.v3.recorded = Some("c1".into());
+    w.v3.read = Some(read(4, Some("c1")));
     assert_eq!(w.run(V3).0, [V3]);
 }
 
@@ -653,37 +661,33 @@ async fn only_a_whole_read_says_which_landing_is_the_newest() {
             ..About::default()
         })
     };
-    // From a place, with what was the newest there.
-    let from = async |after: u64, before: Option<String>, most: usize| {
-        let tail = hub.events_tail().await.unwrap();
-        let after = Place::new(&tail.stream, after);
-        recorded(&hub, "one", (after, before), &tail, most)
-            .await
-            .unwrap()
-    };
-    let read = async |after: u64| from(after, None, 99).await.0;
-    assert_eq!(read(0).await, None);
+    let limit = Duration::from_secs(9);
+    let from = async |after: &Checkpoint| statements(&hub, "one", after, limit).await.unwrap().0;
+    let read = async || from(&Checkpoint::default()).await;
+    assert_eq!(read().await.stated, None);
     hub.publish(landed("one", 'a')).await.unwrap();
     hub.publish(landed("one", 'b')).await.unwrap();
     hub.publish(landed("two", 'c')).await.unwrap();
-    assert_eq!(read(0).await, Some(sha('b')));
-    // A read that ends early says where, and the next one goes on from there.
-    assert_eq!(from(0, None, 1).await, (Some(sha('a')), 1));
-    assert_eq!(from(1, Some(sha('a')), 1).await, (Some(sha('b')), 2));
-    assert_eq!(from(2, Some(sha('b')), 99).await, (Some(sha('b')), 3));
+    assert_eq!(read().await.stated, Some(sha('b')));
+    // The next one goes on from there, with what it had.
+    let three = read().await;
+    assert_eq!(three.place, 3);
+    hub.publish(landed("two", 'c')).await.unwrap();
+    let four = from(&three).await;
+    assert_eq!((four.place, four.stated), (4, Some(sha('b'))));
     // One that breaks its contract is the newest all the same, and says nothing.
     let mut bad = landed("one", 'd');
     bad.body["units"] = json!("x");
     hub.publish(bad).await.unwrap();
-    assert_eq!(read(0).await, None);
+    assert_eq!(read().await.stated, None);
     hub.publish(landed("one", 'e')).await.unwrap();
-    assert_eq!(read(0).await, Some(sha('e')));
+    assert_eq!(read().await.stated, Some(sha('e')));
     // What cannot be read could be a newer one, and so could what is gone.
     let place = memory.inject(LANDED, b"no envelope".to_vec());
-    assert_eq!(read(0).await, None);
+    assert_eq!(read().await.stated, None);
     hub.publish(landed("two", 'f')).await.unwrap();
     memory.remove(&place);
-    assert_eq!(read(0).await, None);
+    assert_eq!(read().await.stated, None);
 }
 
 #[test]
@@ -838,7 +842,7 @@ fn after_the_operators_word_v3_has_to_state_its_main_itself() {
     let (writes, verdict) = w.run(V3);
     assert_eq!(writes, [Holder::None]);
     says(&verdict, "whether v3's lander has recorded that main");
-    w.v3.recorded = Some("c1".into());
+    w.v3.read = Some(read(4, Some("c1")));
     assert_eq!(w.run(V3).1.next, Next::Done);
     // What was known of v3 before such a word does not count after it.
     assert_eq!(w.record.v3_main.as_deref(), Some("c1"));
@@ -859,9 +863,9 @@ fn after_the_operators_word_v3_has_to_state_its_main_itself() {
     w.despite = None;
     says(&w.run(V3).1, "whether v3's lander has recorded that main");
     // Its statement is on the hub, and not all of that is read yet.
-    w.v3.read = Some(3);
+    w.v3.read = Some(read(3, None));
     says(&w.judge(V3), "are read up to 3 of 4");
-    (w.v3.read, w.v3.recorded) = (Some(4), Some("late".into()));
+    w.v3.read = Some(read(4, Some("late")));
     assert_eq!(w.run(V3).1.next, Next::Done);
     // v3 has the right again, so the next change needs a result or another word.
     says(&w.judge(V2), "states no result of its recovery yet");
@@ -917,4 +921,139 @@ fn the_health_of_another_repository_is_no_trouble() {
     )];
     assert_eq!(trouble(&quiet, "one").unwrap(), None);
     assert!(trouble(&[], "one").is_err());
+}
+
+/// A stream that was made again can have as many events as the one before.
+#[tokio::test]
+async fn what_was_read_of_another_stream_counts_no_more() {
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("lander");
+    let sha = "a".repeat(40);
+    let limit = Duration::from_secs(9);
+    let landed = |repo: &str| {
+        let body = json!({
+            "merge": {"merge_commit": sha, "resulting_main": sha},
+            "units": [], "mark": "followed",
+        });
+        Draft::new(LANDED, body).about(About {
+            repo: Some(repo.into()),
+            ..About::default()
+        })
+    };
+    hub.publish(landed("one")).await.unwrap();
+    let (first, _) = statements(&hub, "one", &Checkpoint::default(), limit)
+        .await
+        .unwrap();
+    assert_eq!((first.place, &first.stated), (1, &Some(sha.clone())));
+    memory.remake_stream(hgl_ai_kit::hub::EVENTS);
+    hub.publish(landed("two")).await.unwrap();
+    let (again, tail) = statements(&hub, "one", &first, limit).await.unwrap();
+    assert_eq!((again.place, again.stated, tail), (1, None, 1));
+    assert_ne!(again.made, first.made);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hub_that_is_too_slow_loses_nothing_of_what_was_read() {
+    let tail = Place::new(hgl_ai_kit::hub::EVENTS, 9);
+    let limit = Duration::from_secs(9);
+    let mut from = Checkpoint::default();
+    // It gives two events in each run, and then no more in time.
+    for (run, place) in [2, 4, 6, 8].into_iter().enumerate() {
+        let mut given = 0;
+        let next = async |at: &Place| -> Result<EventStep> {
+            given += 1;
+            if given > 2 {
+                std::future::pending::<()>().await;
+            }
+            Ok(EventStep::Passed(Place::new(&at.stream, at.seq + 1)))
+        };
+        let deadline = tokio::time::Instant::now() + limit;
+        from = recorded(next, "one", from, &tail, deadline).await.unwrap();
+        assert_eq!(from.place, place, "run {run}");
+    }
+}
+
+#[test]
+fn a_lander_in_either_slot_or_its_single_service_runs() {
+    let runs = |live: &str, silent: &str| {
+        pair::runs("lander", |args| {
+            assert_eq!(args[..3], ["show", "-p", "LoadState,ActiveState"]);
+            Ok(match args[3] {
+                name if name == silent => "",
+                name if name == live => "LoadState=loaded\nActiveState=activating",
+                _ => "LoadState=not-found\nActiveState=inactive",
+            }
+            .to_owned())
+        })
+    };
+    // Slot b runs and is not enabled, as after a move that was cut off.
+    for live in [
+        pair::slot("lander", "a"),
+        pair::slot("lander", "b"),
+        pair::single("lander"),
+    ] {
+        assert!(runs(&live, "").unwrap(), "{live}");
+        assert!(runs("", &live).is_err(), "{live}");
+    }
+    assert!(!runs("", "").unwrap());
+}
+
+#[test]
+fn a_mark_that_moved_outside_v3s_window_ends_the_operators_word() {
+    let mut w = World::stopped();
+    (w.v3.recovery, w.despite) = (None, Some("urgent"));
+    assert_eq!(w.run(V2).1.next, Next::Done);
+    w.despite = None;
+    // v3 had the right again and landed, and v2 is alone on the lists once more.
+    (w.seen.main, w.seen.mark) = ("c5".into(), mark("m5"));
+    w.reconciled = Some("c5");
+    (w.v3.trouble, w.v3.asks) = (Some("not settled".into()), None);
+    // Only a look sees it first.
+    let before = w.record.clone();
+    says(&w.judge(V2), "has no queue of this repository");
+    w.record = before.seen(&w.record);
+    assert!(w.record.covered.is_none() && w.record.doubt);
+    says(&w.judge(V2), "states no result of its recovery yet");
+    (w.v3.asks, w.despite) = (Some(0), Some("again"));
+    says(&w.judge(V2), "v3's lander reports: not settled");
+    w.v3.trouble = None;
+    assert_eq!(w.judge(V2).next, Next::Done);
+}
+
+#[test]
+fn doubt_of_what_v3_has_lasts_while_it_runs() {
+    let mut w = World::stopped();
+    assert_eq!(w.run(V2).1.next, Next::Done);
+    assert_eq!(w.run(V3).1.next, Next::Done);
+    // v3 runs. For a moment v2 can land too, and moves main.
+    w.v3.followed = false;
+    let alone = w.seen.rule[PUSH].take();
+    w.seen.rule[PUSH] = json!(["v2-bot", "v3-lander"]);
+    let before = w.record.clone();
+    w.judge(V3);
+    w.record = before.seen(&w.record);
+    w.seen.rule[PUSH] = alone;
+    w.seen.main = "c7".into();
+    // Its window is in order, and that says nothing of what it has.
+    assert_eq!(w.judge(V3).next, Next::Done);
+    assert!(w.record.doubt);
+    w.v3.followed = true;
+    w.reconciled = Some("c7");
+    says(&w.judge(V3), "whether v3's lander has recorded that main");
+    w.v3.read = Some(read(4, Some("c7")));
+    assert_eq!(w.judge(V3).next, Next::Done);
+    assert!(!w.record.doubt);
+}
+
+#[test]
+fn a_write_on_another_forge_is_not_ended_by_a_start_of_this_one() {
+    let mut w = World::stopped();
+    w.record.late = Some(Sender {
+        administrator: "hgl-v3-tmp-0".into(),
+        forge: "another".into(),
+    });
+    w.record.fence(w.now);
+    w.forge_since = w.now + 1;
+    says(&w.judge(V2), "Restart the forge's service");
+    assert!(w.record.late.is_some());
 }

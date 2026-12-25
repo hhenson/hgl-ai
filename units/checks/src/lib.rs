@@ -25,6 +25,7 @@ pub mod schema;
 pub mod source;
 mod test_code;
 pub mod test_sleeps;
+pub mod test_time;
 pub mod units;
 
 use anyhow::bail;

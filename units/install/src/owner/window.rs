@@ -393,14 +393,17 @@ impl Owner<'_> {
             administrator: request.door.administrator.clone(),
             forge: format!("{} {}", request.door.config.display(), request.door.api),
         };
-        // Where an earlier run kept its token can have changed since. Its name has not.
-        if let (Some(late), None) = (&record.late, record.fenced) {
+        if let Some(late) = &record.late {
+            // Up to its end, also after its administrator is gone.
             ensure!(
                 late.forge == sender.forge,
                 "an earlier change of the rule was sent to another forge ({}), and nobody has \
                  its answer. Run this with the settings of that one",
                 late.forge
             );
+        }
+        // Where an earlier run kept its token can have changed since. Its name has not.
+        if let (Some(late), None) = (&record.late, record.fenced) {
             send(Request {
                 step: Step::Retire,
                 earlier: Some(late.administrator.clone()),
@@ -422,7 +425,8 @@ impl Owner<'_> {
                     hub: hub.url(),
                     policy,
                     after: record.after(),
-                    stated: record.stated.clone(),
+                    // The helper has more to do than this.
+                    read_seconds: (limit.as_secs() / 4).max(1),
                 };
                 self.ask(
                     v3(),
