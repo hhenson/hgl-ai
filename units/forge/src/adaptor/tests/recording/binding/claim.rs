@@ -366,6 +366,31 @@ async fn a_second_create_that_is_refused_leaves_the_claim_to_the_first() {
     assert_eq!(state.lock().unwrap().pulls.len(), 2);
 }
 
+/// The first create arrives between the two looks for it that come before the second one.
+#[tokio::test(start_paused = true)]
+async fn a_create_that_arrives_before_it_is_sent_again_is_read_into_the_copy() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert!(service.find.take_heard().is_empty());
+    state.lock().unwrap().change = Some(("pulls/main/", 2, |f| {
+        let first = f.in_flight.take().unwrap();
+        f.pulls.push(first);
+    }));
+    clock.advance(settle());
+    let Handled::Stuck(why) = apply(&service, &msg).await else {
+        panic!("not stuck")
+    };
+    assert!(why.contains("appeared on the forge just now"), "{why}");
+    assert_eq!(state.lock().unwrap().posts, 1);
+    assert_eq!(service.find.take_heard(), [("demo".to_owned(), 40)]);
+}
+
 /// A claim from before the time was saved waits from the first look at it.
 #[tokio::test(start_paused = true)]
 async fn a_lost_create_of_an_older_version_is_sent_again_too() {

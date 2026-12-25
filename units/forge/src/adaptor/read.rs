@@ -32,7 +32,7 @@ impl Unit for Reader {
         checks.push(self.0.decisions.check());
         checks.push(self.0.writes.check());
         checks.push(self.0.receipts.check());
-        checks.push(self.0.find.check());
+        checks.push(self.0.find.check(ctx.hub.clock().now()));
         checks
     }
 
@@ -86,6 +86,8 @@ impl Unit for Reader {
                 "expected read of a configured repository and positive number".into(),
             );
         };
+        // Whatever becomes of this read: the copy reads the item itself.
+        self.0.changed(&repo.repo, number);
         let hub = ctx.hub.as_ref();
         let id = &req.env.id;
         let result = self.0.read(hub, repo, number, Some(id)).await;
