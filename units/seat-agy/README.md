@@ -70,7 +70,7 @@ Git configuration and GitHub CLI configuration follow the binding home.
 
 ## The transcript of an ended task
 
-`forget` moves the conversations of the binding (`<id>.pb`) to
+`forget` moves the conversations of the binding (`<id>.db`, earlier `<id>.pb`) to
 `<login>/sessions/.ended/<binding>.<end, UTC>/` and deletes the rest of the
 directory, the login names too (#4655). A person reads them there. No run
 continues them. Links, files with a second name and anything else there go. A
@@ -106,8 +106,10 @@ management and handover. The stand-in keeps one conversation in
 `.gemini/antigravity-cli/conversations/<id>.pb` under the binding. Export
 prefixes the file with its id and a newline. Full import restores the bytes.
 Replay takes only user and assistant text from the stand-in’s message list
-and refuses opaque data. Real CLI layout, refresh and transfer remain for
-#2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
+and refuses opaque data. The real CLI keeps
+`<id>.db`, a SQLite file, from 1.6 on (#5313): both are found, the database first.
+An export is refused while its log `<id>.db-wal` is not empty. Refresh and
+transfer remain for #2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
 
 One command at a time holds a binding: a turn to its end, `where`, `export`,
 `import` and `forget`. Another is refused at once (#2801). It locks

@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "ov-20261226-b-skip-not-a-message-id",
+    "kind": "req.integration.override",
+    "v": 1,
+    "time": "20261226T011000Z",
+    "sender": "operator",
+    "until": "20261226T011500Z",
+    "reply": "_INBOX.operator.ov-20261226-b-skip-not-a-message-id"
+  },
+  "body": {
+    "way": "skip",
+    "item": {
+      "id": "tick 12"
+    },
+    "reason": "a tick that the unit cannot read"
+  }
+}

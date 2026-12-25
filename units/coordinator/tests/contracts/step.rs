@@ -2,7 +2,7 @@
 //! the worker that a task has one more turn (#3644).
 use super::room::{assigned, end, full, full_with};
 use super::*;
-use hgl_ai_coordinator::step;
+use hgl_ai_coordinator::{Tuning, step};
 use hgl_ai_kit::{
     command,
     way::{Override, WayOutcome},
@@ -628,7 +628,10 @@ async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
         found.retain(|m| m.body["rule"] == "step-again");
         found
     };
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     p.hub.until(|_| again().len() >= n).await;
     watch.abort();
     again()
@@ -768,7 +771,7 @@ async fn a_hold_and_the_label_that_keeps_an_issue_out_are_named() {
     }
 }
 
-struct Asks(Arc<dyn Hub>, tokio::runtime::Handle);
+struct Asks(Arc<dyn Hub>, tokio::runtime::Handle, Tuning);
 
 impl command::Command for Asks {
     fn unit(&self) -> &str {
@@ -779,7 +782,7 @@ impl command::Command for Asks {
     }
     fn run(&self, ctx: &command::Ctx) -> anyhow::Result<command::Done> {
         let asked = step::asked(ctx)?.expect("a step");
-        self.1.block_on(step::send(self.0.as_ref(), asked))
+        self.1.block_on(step::send(self.0.as_ref(), asked, &self.2))
     }
 }
 
@@ -796,7 +799,11 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     let hub = p.connect("operator");
     let ask = async |args: &str| {
         let args: Vec<String> = args.split(' ').map(str::to_owned).collect();
-        let cmd = Asks(hub.clone(), tokio::runtime::Handle::current());
+        let tuning = Tuning {
+            override_request_seconds: 40,
+            ..Tuning::default()
+        };
+        let cmd = Asks(hub.clone(), tokio::runtime::Handle::current(), tuning);
         let run = move || {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = command::run(&cmd, &args, &mut std::io::empty(), &mut out, &mut err);
@@ -810,12 +817,21 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     assert_eq!(ask(step).await, (0, format!("done ov-1\n{aside}")));
     assert_eq!(ask(step).await, (0, format!("done before ov-1\n{aside}")));
     assert_eq!(assigned(&p), [2385, 66]);
-    let (code, said) = ask("override step hgl-ai#999 assign --reason now --id ov-2").await;
+    let (code, said) =
+        ask("override step hgl-ai#999 assign --reason now --id ov-2 --wait 50").await;
     assert_eq!(code, 1);
     assert!(
         said.contains("refused ov-2: state has no such task"),
         "{said}"
     );
+    // The host file's wait, and the one that is given.
+    let stored = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    let asked: Vec<_> = stored
+        .filter(|m| ["ov-1", "ov-2"].contains(&m.env.id.as_str()))
+        .filter(|m| m.env.kind == "req.coordinator.override")
+        .map(|m| (m.env.until.unwrap() - m.env.time).num_seconds())
+        .collect();
+    assert_eq!((asked.first(), asked.last()), (Some(&40), Some(&50)));
     let head = "0123456789abcdef0123456789abcdef01234567";
     let review = format!("override step hgl-ai#999 review --pr 3 --head {head} --reason now");
     let (code, said) = ask(&format!("{review} --id ov-3")).await;

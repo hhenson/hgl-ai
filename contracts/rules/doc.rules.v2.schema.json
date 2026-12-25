@@ -2500,7 +2500,7 @@
         },
         "layers": {
           "type": "object",
-          "description": "The place of each role's layer, by role (doc.rules seat roles and the worker roles of seat-parts.v1).",
+          "description": "The place of each role's layer, by the role of a turn (`role` of cmd.roles.turn): a role of a `seat` row, or `deputy`. All stages of review have the layer `reviewer`. A worker's role of seat-parts.v1 (`impl`, `review-final`) names no layer: a reader ignores it, and rules takes no new one.",
           "additionalProperties": {
             "type": "object",
             "description": "A place: a repository and a path in it.",

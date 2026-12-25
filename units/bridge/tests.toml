@@ -15,7 +15,7 @@ name = "contracts"
 run = "cd units/bridge && tests/contracts"
 parser = "cargo"
 needs = ["step:unit", "tool:bash"]
-time = "10m"
+time = "25m" # 336 tests took 582 s on the Mac on 25 Dec
 
 [[step]]
 name = "integration"
