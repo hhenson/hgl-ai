@@ -18,9 +18,12 @@ impl Fixture {
     }
 
     fn opened(&self, name: &str) -> (String, String) {
-        let text = |name: &str| fs::read_to_string(self.root.join(name)).unwrap();
-        let exit = text(&format!("{name}-exit"));
-        (exit.trim().to_owned(), text(name))
+        let exit = self.opened_text(&format!("{name}-exit"));
+        (exit.trim().to_owned(), self.opened_text(name))
+    }
+
+    fn opened_text(&self, name: &str) -> String {
+        fs::read_to_string(self.root.join(name)).unwrap()
     }
 
     /// The host file, with the forge of [`Fixture::layer`] and `more`.
@@ -72,7 +75,8 @@ fn a_worker_opens_a_rule_of_another_repository_and_nothing_beyond_the_list() {
     assert!(first.contains("text from others"), "{first}");
     assert_eq!(
         read(f.root.join("json")),
-        json!({"repo":"rules","path":"docs/work.md","commit":rules[1],"text":text,"missing":0})
+        json!({"repo":"rules","path":"docs/work.md","commit":rules[1],"text":text,"missing":0,
+            "searchable":true})
     );
 
     let (exit, long) = f.opened("long");
@@ -140,4 +144,30 @@ fn a_forge_that_gives_no_answer_fails_the_command_and_not_the_turn() {
         exit == "1" && text.contains("the record was not read"),
         "{exit} {text}"
     );
+}
+
+/// The fetch is over and Git gives the file, but does not finish. The end of the time stops
+/// it in the same way; that needs a wait in real time, so a unit test on paused time has it.
+#[test]
+fn a_command_that_is_gone_while_git_prints_the_file_ends_that_git() {
+    let f = Fixture::new();
+    f.adaptor("sh before\nexec run/program \"$@\"");
+    f.layer("demo", "docs/work.md", ["Old.\n", PAGE]);
+    f.records("");
+    f.holds_git();
+    // `started` is at its end only once nothing of the held Git is left.
+    let gone = r#"printf 'cat-file blob' >hold-on
+hgl-ai record demo docs/work.md >rule 2>&1 &
+exec 4<started
+read -r word <&4
+kill $!
+cat <&4 >rest
+echo "$word" >ended
+"#;
+    fs::write(f.root.join("before"), gone).unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(f.opened_text("ended"), "held\n");
+    assert_eq!(f.opened_text("rest"), "");
+    f.pushed(&r);
 }

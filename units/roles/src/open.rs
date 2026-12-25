@@ -3,7 +3,7 @@
 //! reads the layers. The bridge has no part in it.
 use crate::{
     ask::Flags,
-    base::{self, Fetched},
+    base,
     child::Stop,
     job::Job,
     limits::{Limits, RECORD_ANSWER, RECORD_BYTES},
@@ -67,10 +67,13 @@ fn printed(sent: &Value) -> String {
         part("text")
     );
     if let Some(missing) = sent["missing"].as_u64().filter(|n| *n > 0) {
-        text += &format!(
-            "{missing} more bytes are left out. `--find TEXT` prints only the list items and \
-             paragraphs that hold TEXT."
-        );
+        text += &format!("{missing} more bytes are left out. ");
+        text += &match sent["searchable"].as_bool() {
+            Some(false) => format!(
+                "`--find` does not help here: it looks through no file of over {MOST_READ} bytes."
+            ),
+            _ => "`--find TEXT` prints only the list items and paragraphs that hold TEXT.".into(),
+        };
     }
     text
 }
@@ -173,8 +176,11 @@ impl TurnHandler<'_> {
         let fetch = base::fetch(&url, None, stop.clone(), None);
         let read = async {
             let fetched = fetch.await.map_err(|e| unread(&e))?;
+            let start = fetched.start(&asked.path, MOST_READ).await;
+            let start = start.map_err(|e| unread(&e))?;
+            let commit = fetched.commit.clone();
             // Beside the runtime, which goes on to serve the run.
-            let work = tokio::task::spawn_blocking(move || answer(&fetched, &asked, most));
+            let work = tokio::task::spawn_blocking(move || answer(&start, &commit, &asked, most));
             work.await.map_err(|e| unread(&e))?
         };
         match within(read, gone, limits.get(&RECORD_ANSWER), &stop).await {
@@ -188,27 +194,35 @@ impl TurnHandler<'_> {
     }
 }
 
-/// The answer for the file that was `fetched`. It blocks.
-fn answer(fetched: &Fetched, asked: &Wanted, most: usize) -> Result<Value, String> {
-    let (path, repo, commit) = (&asked.path, &asked.repo, &fetched.commit);
-    let (text, more) = fetched.start(path, MOST_READ).map_err(|e| unread(&e))?;
+/// The answer for a file, of which `text` was read and `more` bytes were not. It blocks.
+fn answer(
+    (text, more): &(String, u64),
+    commit: &str,
+    asked: &Wanted,
+    most: usize,
+) -> Result<Value, String> {
+    let (path, repo) = (&asked.path, &asked.repo);
+    let searchable = *more == 0;
     let (text, missing) = match &asked.find {
-        Some(_) if more > 0 => {
+        Some(_) if !searchable => {
             return Err(format!(
                 "{path} in {repo} at {commit} is too large to look for a text in it: over \
                  {MOST_READ} bytes"
             ));
         }
         Some(wanted) => {
-            let found = find(&text, wanted).ok_or_else(|| {
+            let found = find(text, wanted).ok_or_else(|| {
                 format!("no list item or paragraph of {path} in {repo} at {commit} holds {wanted}")
             })?;
             shown(&found, most)
         }
-        None => shown(&text, most),
+        None => shown(text, most),
     };
     let missing = missing as u64 + more;
-    Ok(json!({"repo":repo,"path":path,"commit":commit,"text":text,"missing":missing}))
+    Ok(
+        json!({"repo":repo,"path":path,"commit":commit,"text":text,"missing":missing,
+        "searchable":searchable}),
+    )
 }
 
 fn unread(why: &dyn std::fmt::Display) -> String {
@@ -533,7 +547,30 @@ Prose after the table.
         assert_eq!(sent(0), whole);
         let cut = sent(23);
         let last = cut.lines().last().unwrap();
-        assert!(last.starts_with("23 more bytes") && last.contains("--find"));
+        assert!(last.starts_with("23 more bytes") && last.contains("--find TEXT"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_read_whole_is_cut_and_not_searched_and_says_so() {
+        let mut asked = wanted("demo", "docs/a.md");
+        let of = |asked: &Wanted, more| answer(&("one\ntwo\n".into(), more), "c0", asked, 8);
+        let sent = of(&asked, 0).unwrap();
+        assert!(sent["missing"] == 8 && sent["searchable"] == true, "{sent}");
+        assert!(printed(&sent).contains("`--find TEXT` prints"));
+
+        let sent = of(&asked, 100).unwrap();
+        assert!(
+            sent["missing"] == 108 && sent["searchable"] == false,
+            "{sent}"
+        );
+        let text = printed(&sent);
+        let last = text.lines().last().unwrap();
+        assert!(last.starts_with("108 more bytes") && last.contains("`--find` does not help"));
+        assert!(!last.contains("--find TEXT"), "{last}");
+
+        asked.find = Some("one".into());
+        assert_eq!(of(&asked, 0).unwrap()["text"], "    one\n");
+        assert!(of(&asked, 100).unwrap_err().contains("too large"));
     }
 
     #[test]

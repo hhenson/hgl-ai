@@ -449,10 +449,12 @@ empty `record_repos` their prompt says that no record can be opened, and why.
 
 Each line is set in and has no control characters, so that no text of the file passes
 for the command's. What is over `record_bytes` is left out, and the last line says how
-much. Of a file over 16 MiB only the start is printed, and `--find` is refused.
-`record_answer` holds for the whole read, and `forge_answer` not for its Git commands.
-Where the forge gives no file in that time, or refuses, the command exits 1 with the
-reason and the turn goes on. The prompt names the command and the repositories.
+much. Of a file over 16 MiB only the start is printed, `--find` is refused, and that
+line says so. `record_answer` holds for the whole read, and `forge_answer` not for its
+Git commands. The end of that time, or of the command, stops the Git command that runs,
+also one that prints the file. Where the forge gives no file in that time, or refuses,
+the command exits 1 with the reason and the turn goes on. The prompt names the command
+and the repositories.
 
 ## Instructions
 

@@ -10,7 +10,6 @@ use crate::{
     soft_limit::Control,
 };
 use serde_json::{Value, json};
-use std::io::Read;
 
 /// Where a project's layer starts. No row of the rules places it.
 const PROJECT: &str = "AGENTS.md";
@@ -142,29 +141,20 @@ impl Fetched {
         Ok(found.ok)
     }
 
-    /// The size of the file `path`.
-    fn size(&self, path: &str) -> Result<u64> {
+    /// The first `most` bytes of the file `path` as text, and how many more it has. The
+    /// `stop` of the fetch ends this too.
+    pub async fn start(&self, path: &str, most: u64) -> Result<(String, u64)> {
         let blob = format!("{}:{path}", self.commit);
-        let git = &self.trees.git;
-        let size = git.run(self.dir.path(), ["cat-file", "-s", &blob])?;
-        let size = size.trim();
-        size.parse()
-            .map_err(|_| TreeError::Invalid(format!("{path} has no size: {size}")))
-    }
-
-    /// The first `most` bytes of the file `path` as text, and how many more it has.
-    pub fn start(&self, path: &str, most: u64) -> Result<(String, u64)> {
-        let blob = format!("{}:{path}", self.commit);
-        let args = ["cat-file".to_owned(), "blob".into(), blob];
-        let git = &self.trees.git;
-        let (text, more) = git.read(self.dir.path(), &args, |out| {
-            let mut text = Vec::new();
-            Read::take(&mut *out, most).read_to_end(&mut text)?;
-            // To its end: Git fails where nobody reads on.
-            let more = std::io::copy(out, &mut std::io::sink())?;
-            Ok((text, more))
-        })?;
-        Ok((String::from_utf8_lossy(&text).into_owned(), more))
+        let (git, at) = (&self.trees.git, self.dir.path());
+        let size = git.stoppable_bytes(at, ["cat-file", "-s", &blob]).await?;
+        let size = String::from_utf8_lossy(&size);
+        let size: u64 = size
+            .trim()
+            .parse()
+            .map_err(|_| TreeError::Invalid(format!("{path} has no size: {size}")))?;
+        let text = git.stoppable_first(at, ["cat-file", "blob", &blob], Some(most));
+        let text = String::from_utf8_lossy(&text.await?).into_owned();
+        Ok((text, size.saturating_sub(most)))
     }
 }
 
@@ -218,13 +208,12 @@ async fn read(
     stop: crate::child::Stop,
 ) -> Result<(String, String)> {
     let fetched = fetch(url, version, stop, Some(&FORGE_ANSWER)).await?;
-    // Before the read, which holds the whole file in memory.
-    let size = fetched.size(file)?;
-    if size > MAX_BYTES {
+    let (text, more) = fetched.start(file, MAX_BYTES).await?;
+    if more > 0 {
+        let size = MAX_BYTES + more;
         let why = format!("{file} has {size} bytes, over {MAX_BYTES}");
         return Err(TreeError::Invalid(why));
     }
-    let (text, _) = fetched.start(file, MAX_BYTES)?;
     Ok((fetched.commit, text))
 }
 
