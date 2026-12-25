@@ -72,6 +72,16 @@ still reads the limits in the kept ones.
   key out of the host file and remove `sessions/.ended/` and
   `sessions/.ending/`.
 
+## Health
+
+`seat-codex health --json` is read-only and never starts `codex` or touches a keyring.
+It checks settings, CLI availability, `CODEX_HOME`, `keep_transcripts`, the logins root
+directory (placement apart from the native Codex directory, non-symlink, owner, and no
+group/other write bits), each valid account directory and its `auth.json` via held
+directory descriptors (failing on symlinks, unsafe permissions, or
+unreadable/oversized/malformed JSON; warning when unsigned), and leftover entries under
+`sessions/.ending/` when no live `forget` holds its lock.
+
 ## Usage
 
 `usage` asks `codex app-server` for the login's current limits

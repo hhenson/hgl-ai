@@ -870,6 +870,7 @@ mod tests {
             "--kind report",
             "evt-0034-7c1e",
             "hgl-ai issues find",
+            "hgl-ai issues show REPO#N",
             "note-0019-7c1e",
         ] {
             assert!(run.contains(part), "{part}: {run}");

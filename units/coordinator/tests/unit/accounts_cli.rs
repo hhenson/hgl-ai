@@ -367,7 +367,7 @@ async fn untrusted_text_is_redacted_and_escaped_and_missing_rules_stays_readable
     let coord = memory.connect("coordinator");
     let secret = ["sk-", "ant-secret0123456789abcdef"].concat();
     let home = ["/", "home", "/alice/keys/id"].concat();
-    let detail = format!("hold line1\n\x1b[31m{secret} {home}");
+    let detail = format!("hold line1\n\x1b[31m {secret} {home}");
     coord
         .doc_create(
             DOC,
