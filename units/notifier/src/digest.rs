@@ -1,14 +1,14 @@
 //! The scheduled digest (hgl-ai#2400, hgl-ai#5319): on an `evt.scheduler.tick` of the
 //! `digest` schedule, reads the events since the last settled digest by place (`event_next`)
-//! — open `p2` questions (v2's `p2_batch` / `p2_prune`), `evt.lander.landed`, non-urgent
-//! `evt.<unit>.override` records — together with what `doc.state.unit.*` holds set aside,
-//! writes one `doc.notifier.item.<tick id>`, and advances [`RECORD`] only once a channel has
-//! taken that item.
+//! — open `p2` questions (v2's `p2_batch` / `p2_prune`), `evt.lander.landed`, `evt.<unit>.override`
+//! records that were not already delivered as urgent items — together with what
+//! `doc.state.unit.*` holds set aside, writes one `doc.notifier.item.<tick id>`, and advances
+//! [`RECORD`] only once a channel has taken that item.
 
 use std::collections::BTreeMap;
 
 use hgl_ai_kit::{
-    About, Check, EventStep, Hub, HubError, Message, Place, Revision, Time,
+    Check, EventStep, Hub, HubError, Message, Place, Revision, Time,
     clock::parse_stamp,
     hub::{self, EVENTS},
 };
@@ -16,8 +16,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 
 use crate::{
-    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, about, shown, thread_closed},
+    item::{
+        ANSWER, Asked, Item, ItemState, PREFIX, QUESTION, about, resolves_question, shown,
+        thread_closed,
+    },
     notify::Priority,
+    redact::bound,
     release, schema,
     sender::Queue,
     settings::Settings,
@@ -29,7 +33,6 @@ pub const RECORD: &str = "doc.notifier.digest";
 pub const SCHEDULE: &str = "digest";
 pub(crate) const TICK: &str = "evt.scheduler.tick";
 pub(crate) const LANDED: &str = "evt.lander.landed";
-pub(crate) const ANSWER: &str = "evt.owner.answer";
 const OVERRIDES: &str = "evt.*.override";
 const STATE_UNIT_PREFIX: &str = "doc.state.unit.";
 
@@ -41,6 +44,8 @@ pub const QUESTIONS: usize = 8;
 const LISTED: usize = 10;
 /// Characters to which parts are cut before items are left out.
 const LEAST_CHARS: usize = 100;
+/// Bytes of a digest link; longer addresses are omitted rather than broken (as in `release`).
+const LINK_BYTES: usize = 1000;
 
 const SCAN_FILTERS: [&str; 4] = [QUESTION, ANSWER, LANDED, OVERRIDES];
 
@@ -52,6 +57,10 @@ pub struct Cursor {
     pub through: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<Pending>,
+    /// A later valid digest tick that arrived while `pending` was still unsent; materialized
+    /// as soon as `pending` settles (including across restarts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<Deferred>,
 }
 
 /// A digest item created for a tick and not yet confirmed settled.
@@ -59,17 +68,29 @@ pub struct Cursor {
 pub struct Pending {
     pub item: String,
     pub through: u64,
+    /// Structured summary kept so retries prune newly answered or withdrawn `p2` questions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Summary>,
+}
+
+/// A later digest tick boundary retained while an earlier digest is still pending delivery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deferred {
+    pub item: String,
+    pub through: u64,
 }
 
 /// One open `p2` question in the digest (v2's `crates/owner/src/digest.rs::Question`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub seat: String,
     pub title: String,
 }
 
 /// Overrides in the window, counted by unit and way.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverrideCount {
     pub unit: String,
     pub way: String,
@@ -78,7 +99,7 @@ pub struct OverrideCount {
 }
 
 /// One message currently set aside (`skip`) in `doc.state.unit.*`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Aside {
     pub unit: String,
     pub id: String,
@@ -86,11 +107,15 @@ pub struct Aside {
 }
 
 /// Everything assembled for one scheduled digest.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
+    #[serde(default)]
     pub questions: Vec<Question>,
+    #[serde(default)]
     pub landings: Vec<String>,
+    #[serde(default)]
     pub overrides: Vec<OverrideCount>,
+    #[serde(default)]
     pub aside: Vec<Aside>,
 }
 
@@ -101,6 +126,16 @@ impl Summary {
             && self.overrides.is_empty()
             && self.aside.is_empty()
     }
+}
+
+/// Outcome of refreshing a pending digest item right before a send attempt.
+pub(crate) enum DigestSend {
+    /// Unchanged: send as-is.
+    Send,
+    /// Updated: caller persists `Item`, then records the pruned `Summary` on `pending`.
+    Updated(Summary),
+    /// Everything in the digest was pruned: caller should drop the item and settle.
+    Drop,
 }
 
 async fn load(hub: &dyn Hub) -> hub::Result<(Cursor, Option<Revision>)> {
@@ -133,29 +168,64 @@ async fn update(hub: &dyn Hub, mut change: impl FnMut(&mut Cursor) -> bool) -> h
 
 async fn advance_through(hub: &dyn Hub, through: u64) -> hub::Result<Cursor> {
     update(hub, |cursor| {
-        if through <= cursor.through && cursor.pending.is_none() {
+        let clear_deferred = cursor
+            .deferred
+            .as_ref()
+            .is_some_and(|d| d.through <= through);
+        if through <= cursor.through && cursor.pending.is_none() && !clear_deferred {
             return false;
         }
         cursor.through = cursor.through.max(through);
         cursor.pending = None;
+        if clear_deferred {
+            cursor.deferred = None;
+        }
         true
     })
     .await
 }
 
-async fn record_pending(hub: &dyn Hub, item: &str, through: u64) -> hub::Result<Cursor> {
+async fn record_pending(
+    hub: &dyn Hub,
+    item: &str,
+    through: u64,
+    summary: Option<Summary>,
+) -> hub::Result<Cursor> {
     update(hub, |cursor| {
         if cursor.through >= through {
             return false;
         }
-        if cursor
-            .pending
+        let clear_deferred = cursor
+            .deferred
             .as_ref()
-            .is_some_and(|p| p.item == item && p.through == through)
-        {
+            .is_some_and(|d| d.through <= through);
+        let same = |p: &Pending| p.item == item && p.through == through && p.summary == summary;
+        let same = cursor.pending.as_ref().is_some_and(same);
+        if same && !clear_deferred {
             return false;
         }
         cursor.pending = Some(Pending {
+            item: item.to_owned(),
+            through,
+            summary: summary.clone(),
+        });
+        if clear_deferred {
+            cursor.deferred = None;
+        }
+        true
+    })
+    .await
+}
+
+async fn record_deferred(hub: &dyn Hub, item: &str, through: u64) -> hub::Result<Cursor> {
+    update(hub, |cursor| {
+        if cursor.through >= through {
+            return false;
+        }
+        if cursor.deferred.as_ref().is_some_and(|d| d.through >= through) {
+            return false;
+        }
+        cursor.deferred = Some(Deferred {
             item: item.to_owned(),
             through,
         });
@@ -164,84 +234,172 @@ async fn record_pending(hub: &dyn Hub, item: &str, through: u64) -> hub::Result<
     .await
 }
 
-/// Advance the cursor after a digest item settles as `sent`. Called by [`crate::sender::Sender`]
-/// only once `doc.notifier.item.<item_id>` records delivery.
-pub(crate) async fn settle(hub: &dyn Hub, item_id: &str, seq: Option<u64>) -> hub::Result<()> {
+/// Advance the cursor after a digest item settles as `sent` (or `dropped`), then materialize
+/// any deferred tick that arrived while it was pending.
+pub(crate) async fn settle(
+    hub: &dyn Hub,
+    item_id: &str,
+    seq: Option<u64>,
+    from: Time,
+    settings: &Settings,
+    queue: &Queue,
+) -> hub::Result<()> {
     update(hub, |cursor| {
+        let mut changed = false;
         if let Some(pending) = cursor.pending.as_ref().filter(|p| p.item == item_id) {
             cursor.through = cursor.through.max(pending.through);
             cursor.pending = None;
-            return true;
-        }
-        // Crash recovery: item was created and delivered before `pending` was written.
-        if let Some(seq) = seq.filter(|&s| s > cursor.through && cursor.pending.is_none()) {
+            changed = true;
+        } else if let Some(seq) = seq.filter(|&s| s > cursor.through && cursor.pending.is_none()) {
+            // Crash recovery: item was created and delivered before `pending` was written.
             cursor.through = seq;
-            return true;
+            changed = true;
         }
-        false
+        if cursor
+            .deferred
+            .as_ref()
+            .is_some_and(|d| d.through <= cursor.through)
+        {
+            cursor.deferred = None;
+            changed = true;
+        }
+        changed
     })
-    .await
-    .map(drop)
+    .await?;
+    drain_deferred(hub, from, settings, queue).await
 }
 
-/// Reconcile any pending digest cursor against its item document at startup or before a tick.
-/// Advances `through` only if the pending item has already settled; leaves it alone while
-/// the item is still `unsent`.
-pub(crate) async fn reconcile(hub: &dyn Hub) -> hub::Result<Cursor> {
+/// Reconcile any pending digest cursor against its item document at startup or before a tick,
+/// and drain any deferred tick once no digest is pending.
+pub(crate) async fn reconcile(
+    hub: &dyn Hub,
+    from: Time,
+    settings: &Settings,
+    queue: &Queue,
+) -> hub::Result<Cursor> {
     let (cursor, _) = load(hub).await?;
-    let Some(pending) = cursor.pending.clone() else {
-        return Ok(cursor);
-    };
-    let name = format!("{PREFIX}{}", pending.item);
-    let state = match hub.doc_get(&name).await? {
-        None => None,
-        Some(doc) => match serde_json::from_value::<Item>(doc.value) {
-            Ok(item) => Some(item.state),
-            Err(e) => {
-                tracing::error!(item = name, "not an item, clearing pending digest: {e}");
-                None
+    let cursor = if let Some(pending) = cursor.pending.clone() {
+        let name = format!("{PREFIX}{}", pending.item);
+        let state = match hub.doc_get(&name).await? {
+            None => None,
+            Some(doc) => match serde_json::from_value::<Item>(doc.value) {
+                Ok(item) => Some(item.state),
+                Err(e) => {
+                    tracing::error!(item = name, "not an item, clearing pending digest: {e}");
+                    None
+                }
+            },
+        };
+        match state {
+            Some(ItemState::Unsent | ItemState::Pending) => cursor,
+            Some(ItemState::Sent | ItemState::Dropped) => {
+                update(hub, |c| {
+                    if c.pending.as_ref().is_some_and(|p| p.item == pending.item) {
+                        c.through = c.through.max(pending.through);
+                        c.pending = None;
+                        if c.deferred.as_ref().is_some_and(|d| d.through <= c.through) {
+                            c.deferred = None;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .await?
             }
-        },
-    };
-    match state {
-        Some(ItemState::Unsent | ItemState::Pending) => Ok(cursor),
-        Some(ItemState::Sent | ItemState::Dropped) => {
-            update(hub, |c| {
-                if c.pending.as_ref().is_some_and(|p| p.item == pending.item) {
-                    c.through = c.through.max(pending.through);
-                    c.pending = None;
-                    true
-                } else {
-                    false
-                }
-            })
-            .await
+            None => {
+                update(hub, |c| {
+                    if c.pending.as_ref().is_some_and(|p| p.item == pending.item) {
+                        c.pending = None;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .await?
+            }
         }
-        None => {
-            update(hub, |c| {
-                if c.pending.as_ref().is_some_and(|p| p.item == pending.item) {
-                    c.pending = None;
-                    true
-                } else {
-                    false
-                }
-            })
-            .await
+    } else {
+        cursor
+    };
+    if cursor.pending.is_none() && cursor.deferred.is_some() {
+        drain_deferred(hub, from, settings, queue).await?;
+        return load(hub).await.map(|(c, _)| c);
+    }
+    Ok(cursor)
+}
+
+async fn drain_deferred(
+    hub: &dyn Hub,
+    from: Time,
+    settings: &Settings,
+    queue: &Queue,
+) -> hub::Result<()> {
+    loop {
+        let (cursor, _) = load(hub).await?;
+        if cursor.pending.is_some() {
+            return Ok(());
+        }
+        let Some(deferred) = cursor.deferred else {
+            return Ok(());
+        };
+        if deferred.through <= cursor.through {
+            advance_through(hub, cursor.through).await?;
+            continue;
+        }
+        let prev = deferred.through;
+        materialize(
+            hub,
+            &deferred.item,
+            deferred.through,
+            cursor.through,
+            from,
+            settings,
+            queue,
+        )
+        .await?;
+        let (after, _) = load(hub).await?;
+        if after.pending.is_none() && after.deferred.as_ref().is_some_and(|d| d.through == prev) {
+            return Ok(());
+        }
+    }
+}
+
+async fn drop_unsent_item(hub: &dyn Hub, item_name: &str) -> hub::Result<()> {
+    loop {
+        let Some(doc) = hub.doc_get(item_name).await? else {
+            return Ok(());
+        };
+        let Ok(mut item) = serde_json::from_value::<Item>(doc.value) else {
+            return Ok(());
+        };
+        if item.state != ItemState::Unsent {
+            return Ok(());
+        }
+        item.state = ItemState::Dropped;
+        item.next_at = None;
+        let value = to_value(&item).expect("an item is JSON");
+        match hub.doc_update(item_name, value, doc.revision).await {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e),
         }
     }
 }
 
 /// Handle a validated `evt.scheduler.tick` for the `digest` schedule.
+/// Returns `true` when an item exists or was created for this tick.
 pub(crate) async fn on_tick(
     hub: &dyn Hub,
     msg: &Message,
     from: Time,
-    rows: &[Row],
     settings: &Settings,
     queue: &Queue,
-) -> hub::Result<()> {
-    let cursor = reconcile(hub).await?;
+) -> hub::Result<bool> {
+    let cursor = reconcile(hub, from, settings, queue).await?;
     let now = hub.clock().now();
+    let not_after = msg.body["not_after"].as_str().and_then(parse_stamp);
+    let stale = not_after.is_some_and(|until| now > until);
     if let Some(pending) = &cursor.pending {
         if pending.item == msg.env.id {
             let name = format!("{PREFIX}{}", pending.item);
@@ -251,11 +409,15 @@ pub(crate) async fn on_tick(
             {
                 queue.add(&item, now, None);
             }
+            return Ok(true);
         }
-        return Ok(());
+        if !stale && msg.place.seq > pending.through {
+            record_deferred(hub, &msg.env.id, msg.place.seq).await?;
+        }
+        return Ok(false);
     }
     if msg.place.seq <= cursor.through {
-        return Ok(());
+        return Ok(false);
     }
     // Crash recovery: item was created before `pending` was written.
     let item_name = format!("{PREFIX}{}", msg.env.id);
@@ -264,27 +426,58 @@ pub(crate) async fn on_tick(
     {
         match item.state {
             ItemState::Unsent => {
-                record_pending(hub, &msg.env.id, msg.place.seq).await?;
-                queue.add(&item, now, None);
+                let seq = msg.place.seq;
+                let summary = assemble(hub, cursor.through, seq, from).await?;
+                if summary.is_empty() {
+                    drop_unsent_item(hub, &item_name).await?;
+                    advance_through(hub, seq).await?;
+                } else {
+                    record_pending(hub, &msg.env.id, seq, Some(summary)).await?;
+                    queue.add(&item, now, None);
+                }
             }
             ItemState::Sent | ItemState::Dropped => {
                 advance_through(hub, msg.place.seq).await?;
             }
             ItemState::Pending => {}
         }
-        return Ok(());
+        return Ok(true);
     }
-    let not_after = msg.body["not_after"].as_str().and_then(parse_stamp);
-    if not_after.is_some_and(|until| now > until) {
-        return Ok(());
+    if stale {
+        return Ok(false);
     }
-    let summary = assemble(hub, cursor.through, msg.place.seq, from, rows).await?;
+    materialize(
+        hub,
+        &msg.env.id,
+        msg.place.seq,
+        cursor.through,
+        from,
+        settings,
+        queue,
+    )
+    .await
+}
+
+async fn materialize(
+    hub: &dyn Hub,
+    tick_id: &str,
+    through_seq: u64,
+    after_seq: u64,
+    from: Time,
+    settings: &Settings,
+    queue: &Queue,
+) -> hub::Result<bool> {
+    let now = hub.clock().now();
+    let item_name = format!("{PREFIX}{tick_id}");
+    let summary = assemble(hub, after_seq, through_seq, from).await?;
     if summary.is_empty() {
-        advance_through(hub, msg.place.seq).await?;
-        return Ok(());
+        drop_unsent_item(hub, &item_name).await?;
+        advance_through(hub, through_seq).await?;
+        return Ok(false);
     }
     let (title, priority, link) = render(&summary, settings);
-    let item = Item::digest(msg, title, priority, link, now);
+    let (id, seq) = (tick_id, through_seq);
+    let item = Item::digest_at(id, seq, title, priority, link, now);
     let value = to_value(&item).expect("an item is JSON");
     let stored = match hub.doc_create(&item_name, value).await {
         Ok(_) => Some(item),
@@ -296,25 +489,196 @@ pub(crate) async fn on_tick(
     };
     match stored {
         Some(item) if item.state == ItemState::Unsent => {
-            record_pending(hub, &msg.env.id, msg.place.seq).await?;
+            record_pending(hub, tick_id, through_seq, Some(summary)).await?;
             queue.add(&item, now, None);
+            Ok(true)
         }
         Some(item) if matches!(item.state, ItemState::Sent | ItemState::Dropped) => {
-            advance_through(hub, msg.place.seq).await?;
+            advance_through(hub, through_seq).await?;
+            Ok(true)
         }
-        _ => {}
+        _ => Ok(false),
+    }
+}
+
+/// Prune answered/withdrawn `p2` questions from a pending digest right before a channel send.
+pub(crate) async fn prepare_send(
+    hub: &dyn Hub,
+    item: &mut Item,
+    settings: &Settings,
+) -> hub::Result<DigestSend> {
+    let (cursor, _) = load(hub).await?;
+    let Some(pending) = cursor.pending.as_ref().filter(|p| p.item == item.id) else {
+        return Ok(DigestSend::Send);
+    };
+    let Some(summary) = pending.summary.as_ref() else {
+        return Ok(DigestSend::Send);
+    };
+    if summary.questions.is_empty() {
+        return Ok(DigestSend::Send);
+    }
+    let mut updated = summary.clone();
+    let before = updated.questions.len();
+    let qs = &mut updated.questions;
+    prune_questions(hub, qs, pending.through).await?;
+    if updated.is_empty() {
+        return Ok(DigestSend::Drop);
+    }
+    let (title, priority, link) = render(&updated, settings);
+    let changed = updated.questions.len() != before
+        || item.title != title
+        || item.priority != priority
+        || item.link != link;
+    if !changed {
+        return Ok(DigestSend::Send);
+    }
+    item.title = title;
+    item.priority = priority;
+    item.link = link;
+    Ok(DigestSend::Updated(updated))
+}
+
+/// Record the pruned `summary` on `cursor.pending` once the updated item has been persisted.
+pub(crate) async fn update_pending_summary(
+    hub: &dyn Hub,
+    item_id: &str,
+    summary: Summary,
+) -> hub::Result<()> {
+    update(hub, |cursor| {
+        let Some(pending) = cursor.pending.as_mut().filter(|p| p.item == item_id) else {
+            return false;
+        };
+        if pending.summary.as_ref() == Some(&summary) {
+            return false;
+        }
+        pending.summary = Some(summary.clone());
+        true
+    })
+    .await?;
+    Ok(())
+}
+
+/// Immediately prune a queued pending digest when an `evt.owner.answer` or `withdraw` arrives,
+/// dropping an empty `p2`-only digest without waiting for retry backoff.
+pub(crate) async fn prune_pending(
+    hub: &dyn Hub,
+    from: Time,
+    settings: &Settings,
+    queue: &Queue,
+) -> hub::Result<()> {
+    loop {
+        let (cursor, _) = load(hub).await?;
+        let Some(pending) = cursor.pending else {
+            return Ok(());
+        };
+        let Some(summary) = pending.summary else {
+            return Ok(());
+        };
+        if summary.questions.is_empty() {
+            return Ok(());
+        }
+        let name = format!("{PREFIX}{}", pending.item);
+        let Some(doc) = hub.doc_get(&name).await? else {
+            return Ok(());
+        };
+        let Ok(mut item) = serde_json::from_value::<Item>(doc.value) else {
+            return Ok(());
+        };
+        if item.state != ItemState::Unsent {
+            return Ok(());
+        }
+        let mut updated = summary.clone();
+        let before = updated.questions.len();
+        let qs = &mut updated.questions;
+        prune_questions(hub, qs, pending.through).await?;
+        if updated.questions.len() == before {
+            return Ok(());
+        }
+        if updated.is_empty() {
+            item.state = ItemState::Dropped;
+            item.next_at = None;
+            let value = to_value(&item).expect("an item is JSON");
+            match hub.doc_update(&name, value, doc.revision).await {
+                Ok(_) => {
+                    queue.remove(&name);
+                    let seq = Some(pending.through);
+                    settle(hub, &item.id, seq, from, settings, queue).await?;
+                    return Ok(());
+                }
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let (title, priority, link) = render(&updated, settings);
+        item.title = title;
+        item.priority = priority;
+        item.link = link;
+        let value = to_value(&item).expect("an item is JSON");
+        match hub.doc_update(&name, value, doc.revision).await {
+            Ok(_) => {
+                update_pending_summary(hub, &pending.item, updated).await?;
+                return Ok(());
+            }
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Remove questions that are closed in `doc.owner.thread.<id>` or already answered/withdrawn
+/// in `EVT` after `after_seq`.
+async fn prune_questions(
+    hub: &dyn Hub,
+    questions: &mut Vec<Question>,
+    after_seq: u64,
+) -> hub::Result<()> {
+    let mut open = Vec::with_capacity(questions.len());
+    for q in questions.drain(..) {
+        if !thread_closed(hub, &q.id).await? {
+            open.push(q);
+        }
+    }
+    *questions = open;
+    if questions.is_empty() {
+        return Ok(());
+    }
+    let tail = hub.events_tail().await?;
+    let mut at = Place::new(EVENTS, after_seq);
+    if at.seq >= tail.seq {
+        return Ok(());
+    }
+    let filters = [ANSWER.to_owned(), QUESTION.to_owned()];
+    loop {
+        match hub.event_next(&filters, &at, &tail).await? {
+            EventStep::End => break,
+            EventStep::Passed(place) | EventStep::Gap { last: place, .. } => at = place,
+            EventStep::Unread(m) => at = m.place,
+            EventStep::Event(m) => {
+                at = m.place.clone();
+                questions.retain(|q| {
+                    let asked = Asked {
+                        ask: q.id.clone(),
+                        seat: q.seat.clone(),
+                    };
+                    !resolves_question(&m, &asked)
+                });
+                if questions.is_empty() {
+                    break;
+                }
+            }
+        }
     }
     Ok(())
 }
 
-/// Scan `EVT` by place from `(after_seq, through_seq]` and read set-aside items from
+/// Scan `EVT` by place from `(after_seq, through_seq]`, skip events that already had their
+/// own immediate `doc.notifier.item.<id>` when handled, and read set-aside items from
 /// `doc.state.unit.*`.
 pub(crate) async fn assemble(
     hub: &dyn Hub,
     after_seq: u64,
     through_seq: u64,
     from: Time,
-    rows: &[Row],
 ) -> hub::Result<Summary> {
     let filters: Vec<String> = SCAN_FILTERS.iter().map(|s| (*s).to_owned()).collect();
     let mut at = Place::new(EVENTS, after_seq);
@@ -331,23 +695,45 @@ pub(crate) async fn assemble(
                 if after_seq == 0 && m.accepted_at().is_some_and(|t| t < from) {
                     continue;
                 }
-                scan.take(&m, rows);
+                scan.take(&m);
             }
         }
     }
 
+    // Preserve the routing decision made when each event was handled: an event that was
+    // delivered urgently already has `doc.notifier.item.<id>` on the hub, regardless of
+    // later rule changes.
     let mut questions = Vec::new();
     for id in scan.p2_order {
-        let Some((_, title)) = scan.p2_map.remove(&id) else {
+        let Some((event_id, seat, title)) = scan.p2_map.remove(&id) else {
             continue;
         };
-        if thread_closed(hub, &id).await? {
+        if has_item(hub, &event_id).await? {
             continue;
         }
-        questions.push(Question { id, title });
+        questions.push(Question { id, seat, title });
     }
-    let overrides = scan
-        .overrides
+    prune_questions(hub, &mut questions, through_seq).await?;
+
+    let mut landings = Vec::new();
+    for (event_id, line) in scan.landings {
+        if !has_item(hub, &event_id).await? {
+            landings.push(line);
+        }
+    }
+
+    let mut override_counts: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+    for (event_id, unit, way, refused) in scan.overrides {
+        if has_item(hub, &event_id).await? {
+            continue;
+        }
+        let entry = override_counts.entry((unit, way)).or_insert((0, 0));
+        entry.0 += 1;
+        if refused {
+            entry.1 += 1;
+        }
+    }
+    let overrides = override_counts
         .into_iter()
         .map(|((unit, way), (count, refused))| OverrideCount {
             unit,
@@ -359,22 +745,26 @@ pub(crate) async fn assemble(
     let aside = read_asides(hub).await?;
     Ok(Summary {
         questions,
-        landings: scan.landings,
+        landings,
         overrides,
         aside,
     })
 }
 
+async fn has_item(hub: &dyn Hub, event_id: &str) -> hub::Result<bool> {
+    Ok(hub.doc_get(&format!("{PREFIX}{event_id}")).await?.is_some())
+}
+
 #[derive(Default)]
 struct Scan {
     p2_order: Vec<String>,
-    p2_map: BTreeMap<String, (String, String)>,
-    landings: Vec<String>,
-    overrides: BTreeMap<(String, String), (u64, u64)>,
+    p2_map: BTreeMap<String, (String, String, String)>,
+    landings: Vec<(String, String)>,
+    overrides: Vec<(String, String, String, bool)>,
 }
 
 impl Scan {
-    fn take(&mut self, m: &Message, rows: &[Row]) {
+    fn take(&mut self, m: &Message) {
         let kind = m.env.kind.as_str();
         if m.env.v != 1 {
             return;
@@ -386,15 +776,13 @@ impl Scan {
                 }
                 match m.body["type"].as_str() {
                     Some("ask") if m.body["priority"] == "p2" => {
-                        if rows.iter().any(|r| r.matches(kind, &m.body)) {
-                            return;
-                        }
                         if let Some(asked) = Asked::of(m)
                             && !self.p2_map.contains_key(&asked.ask)
                         {
                             let title = m.body["title"].as_str().unwrap_or_default().to_owned();
                             self.p2_order.push(asked.ask.clone());
-                            self.p2_map.insert(asked.ask, (asked.seat, title));
+                            self.p2_map
+                                .insert(asked.ask, (m.env.id.clone(), asked.seat, title));
                         }
                     }
                     Some("withdraw") => {
@@ -402,7 +790,7 @@ impl Scan {
                             && self
                                 .p2_map
                                 .get(&by.ask)
-                                .is_some_and(|(seat, _)| seat == &by.seat)
+                                .is_some_and(|(_, seat, _)| seat == &by.seat)
                         {
                             self.p2_map.remove(&by.ask);
                         }
@@ -422,25 +810,16 @@ impl Scan {
                 if !schema::accepts("evt.lander.landed.v1", &m.body) || has_zero_head(m) {
                     return;
                 }
-                if rows.iter().any(|r| r.matches(kind, &m.body)) {
-                    return;
-                }
-                self.landings.push(landing_line(m));
+                self.landings.push((m.env.id.clone(), landing_line(m)));
             }
             kind if kind.starts_with("evt.") && kind.ends_with(".override") => {
                 if !schema::accepts("override-record.v1", &m.body) {
                     return;
                 }
-                if rows.iter().any(|r| r.matches(kind, &m.body)) {
-                    return;
-                }
                 let unit = kind.split('.').nth(1).unwrap_or_default().to_owned();
                 let way = m.body["way"].as_str().unwrap_or_default().to_owned();
-                let entry = self.overrides.entry((unit, way)).or_insert((0, 0));
-                entry.0 += 1;
-                if m.body["outcome"] == "refused" {
-                    entry.1 += 1;
-                }
+                let refused = m.body["outcome"] == "refused";
+                self.overrides.push((m.env.id.clone(), unit, way, refused));
             }
             _ => {}
         }
@@ -582,7 +961,7 @@ impl Limits {
 }
 
 /// Format a non-empty digest summary into `(title, priority, link)` bounded to fit a channel
-/// (`release::MOST_BYTES`), with all untrusted strings redacted.
+/// (`release::MOST_BYTES`), with all untrusted strings redacted and v3 console hash links.
 pub fn render(summary: &Summary, settings: &Settings) -> (String, Priority, String) {
     let priority = if summary.questions.is_empty() {
         Priority::Normal
@@ -593,32 +972,37 @@ pub fn render(summary: &Summary, settings: &Settings) -> (String, Priority, Stri
         && summary.landings.is_empty()
         && summary.overrides.is_empty()
         && summary.aside.is_empty();
-    let link = if single_question {
-        let about = About {
-            ask: Some(summary.questions[0].id.clone()),
-            ..About::default()
-        };
-        settings.link(Some(&about))
+    let console = settings.console_url.as_deref();
+    let mut link = if single_question {
+        let id = &summary.questions[0].id;
+        console
+            .map(|url| format!("{url}/#thread/{id}"))
+            .unwrap_or_default()
     } else if !summary.questions.is_empty() {
-        settings
-            .console_url
-            .as_deref()
-            .map(|url| format!("{url}/questions"))
+        console
+            .map(|url| format!("{url}/#questions"))
             .unwrap_or_default()
     } else {
         settings.link(None)
     };
+    if link.len() > LINK_BYTES {
+        link.clear();
+    }
     let mut limits = Limits {
         chars: settings.tuning.title_chars as usize,
         questions: QUESTIONS,
         listed: LISTED,
     };
-    let text = loop {
+    let mut text = loop {
         let text = within(&limits, summary, single_question);
         if text.len() + link.len() <= release::MOST_BYTES || !limits.shrink() {
             break text;
         }
     };
+    let max_text = release::MOST_BYTES.saturating_sub(link.len());
+    if text.len() > max_text {
+        text = bound(text, max_text);
+    }
     (text, priority, link)
 }
 
@@ -717,19 +1101,18 @@ pub(crate) async fn check(hub: &dyn Hub) -> Check {
             let detail = format!("no digest sent yet (through {})", cursor.through);
             Check::ok("digest", detail)
         }
-        Ok((cursor, Some(_))) => match cursor.pending {
-            Some(pending) => {
-                let detail = format!(
-                    "settled through {}; {} pending through {}",
-                    cursor.through, pending.item, pending.through
-                );
-                Check::ok("digest", detail)
+        Ok((cursor, Some(_))) => {
+            let mut detail = format!("settled through {}", cursor.through);
+            if let Some(pending) = cursor.pending {
+                let (id, seq) = (&pending.item, pending.through);
+                detail += &format!("; {id} pending through {seq}");
             }
-            None => {
-                let detail = format!("settled through {}", cursor.through);
-                Check::ok("digest", detail)
+            if let Some(deferred) = cursor.deferred {
+                let (id, seq) = (&deferred.item, deferred.through);
+                detail += &format!("; {id} deferred through {seq}");
             }
-        },
+            Check::ok("digest", detail)
+        }
     }
 }
 
@@ -749,6 +1132,7 @@ mod tests {
         let summary = Summary {
             questions: vec![Question {
                 id: "q-00000002".into(),
+                seat: "seat-a".into(),
                 title: "Pick a token=SECRET".into(),
             }],
             ..Summary::default()
@@ -756,7 +1140,7 @@ mod tests {
         let (title, priority, link) = render(&summary, &settings());
         assert_eq!(title, "p2 question: Pick a [redacted]");
         assert_eq!(priority, Priority::High);
-        assert_eq!(link, "https://console.example/t/q-00000002");
+        assert_eq!(link, "https://console.example/#thread/q-00000002");
     }
 
     #[test]
@@ -765,6 +1149,7 @@ mod tests {
             questions: (1..=10)
                 .map(|n| Question {
                     id: format!("q-{n:08x}"),
+                    seat: "seat-a".into(),
                     title: format!("Question {n}"),
                 })
                 .collect(),
@@ -783,7 +1168,7 @@ mod tests {
         };
         let (title, priority, link) = render(&summary, &settings());
         assert_eq!(priority, Priority::High);
-        assert_eq!(link, "https://console.example/questions");
+        assert_eq!(link, "https://console.example/#questions");
         assert!(
             title.starts_with("Digest: 10 p2 questions, 1 landed, 2 overrides, 1 set aside\n"),
             "{title}"
@@ -807,12 +1192,13 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_digest_shrinks_to_fit_the_channel_limit() {
+    fn a_huge_digest_and_oversized_console_url_stay_within_channel_limit() {
         let long = "\u{1f600}".repeat(500);
         let summary = Summary {
             questions: (0..20)
                 .map(|n| Question {
                     id: format!("q-{n:08x}"),
+                    seat: "seat-a".into(),
                     title: long.clone(),
                 })
                 .collect(),
@@ -838,5 +1224,11 @@ mod tests {
         let (title, _, link) = render(&summary, &s);
         assert!(title.len() + link.len() <= release::MOST_BYTES);
         assert!(title.contains("and 19 more"));
+
+        // An oversized `console_url` (> LINK_BYTES) is omitted rather than breaking the bound.
+        s.console_url = Some(format!("https://console.example/{}", "a".repeat(5000)));
+        let (title, _, link) = render(&summary, &s);
+        assert!(link.is_empty(), "{link}");
+        assert!(title.len() + link.len() <= release::MOST_BYTES);
     }
 }

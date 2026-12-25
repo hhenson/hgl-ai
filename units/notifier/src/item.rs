@@ -5,7 +5,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use hgl_ai_kit::{
-    About, Hub, Message, Place, Time,
+    About, EventStep, Hub, Message, Place, Time,
     adaptor::stamp::sha256_hex,
     hub::{self, EVENTS},
     redact::redact,
@@ -16,12 +16,13 @@ use serde_json::Value;
 use crate::{
     notify::{Notification, Priority},
     redact::bound,
-    release,
+    release, schema,
     settings::Settings,
 };
 
 pub const PREFIX: &str = "doc.notifier.item.";
 pub(crate) const QUESTION: &str = "evt.roles.question";
+pub(crate) const ANSWER: &str = "evt.owner.answer";
 pub(crate) const THREAD_PREFIX: &str = "doc.owner.thread.";
 /// The most bytes of the deputy's message that go out. All of it is in its thread.
 const SAID_BYTES: usize = 1500;
@@ -144,22 +145,23 @@ impl Item {
     }
 
     /// The item of a scheduled digest tick, to be sent now.
-    pub fn digest(
-        msg: &Message,
+    pub fn digest_at(
+        id: &str,
+        seq: u64,
         title: String,
         priority: Priority,
         link: String,
         now: Time,
     ) -> Self {
         Self {
-            id: msg.env.id.clone(),
+            id: id.to_owned(),
             title,
             priority,
             link,
             source: Some(Source {
-                kind: msg.env.kind.clone(),
-                id: msg.env.id.clone(),
-                seq: Some(msg.place.seq),
+                kind: crate::digest::TICK.into(),
+                id: id.to_owned(),
+                seq: Some(seq),
             }),
             asked: None,
             state: ItemState::Unsent,
@@ -309,6 +311,57 @@ pub(crate) async fn thread_closed(hub: &dyn Hub, ask: &str) -> hub::Result<bool>
     };
     let state = doc.value.get("state").and_then(Value::as_str);
     Ok(state.is_some_and(|state| state != "open"))
+}
+
+/// Whether `asked` is already resolved: either `doc.owner.thread.<ask>` is non-`open`, or
+/// `EVT` already holds an `evt.owner.answer` or matching asker `withdraw` after `after_seq`.
+pub(crate) async fn question_resolved(
+    hub: &dyn Hub,
+    asked: &Asked,
+    after_seq: Option<u64>,
+) -> hub::Result<bool> {
+    if thread_closed(hub, &asked.ask).await? {
+        return Ok(true);
+    }
+    let tail = hub.events_tail().await?;
+    let mut at = Place::new(EVENTS, after_seq.unwrap_or(0));
+    if at.seq >= tail.seq {
+        return Ok(false);
+    }
+    let filters = [ANSWER.to_owned(), QUESTION.to_owned()];
+    loop {
+        match hub.event_next(&filters, &at, &tail).await? {
+            EventStep::End => return Ok(false),
+            EventStep::Passed(place) | EventStep::Gap { last: place, .. } => at = place,
+            EventStep::Unread(m) => at = m.place,
+            EventStep::Event(m) => {
+                at = m.place.clone();
+                if resolves_question(&m, asked) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
+/// Whether event `m` answers `asked` or withdraws it as the seat that asked.
+pub(crate) fn resolves_question(m: &Message, asked: &Asked) -> bool {
+    if m.env.v != 1 {
+        return false;
+    }
+    match m.env.kind.as_str() {
+        ANSWER => {
+            m.env.sender == "owner"
+                && schema::accepts("evt.owner.answer.v1", &m.body)
+                && m.body["id"].as_str() == Some(asked.ask.as_str())
+        }
+        QUESTION => {
+            m.body["type"] == "withdraw"
+                && schema::accepts("evt.roles.question.v1", &m.body)
+                && Asked::of(m).as_ref() == Some(asked)
+        }
+        _ => false,
+    }
 }
 
 /// `demo#12`, with the pull request where there is one.

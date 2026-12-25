@@ -212,7 +212,7 @@ async fn a_scheduled_digest_combines_p2_landings_overrides_and_set_aside() {
     assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(sent.priority, Priority::High);
-    assert_eq!(sent.link, "https://console.example/questions");
+    assert_eq!(sent.link, "https://console.example/#questions");
     assert_eq!(
         sent.title,
         "Digest: 2 p2 questions, 2 landed, 2 overrides, 1 set aside\n\
@@ -297,8 +297,9 @@ async fn a_digest_reads_events_by_place_and_does_not_repeat_them() {
         .await;
 }
 
-/// Restart before delivery keeps the cursor unadvanced and retries once; restart after
-/// delivery reconciles the cursor and never duplicates the digest.
+/// Restart before delivery keeps the cursor unadvanced and retries once; a later valid tick
+/// while a digest is pending is retained as deferred and materializes on settlement (even
+/// across restarts) without a third tick; restart after `sent` reconciles without duplicating.
 #[tokio::test]
 async fn a_restart_before_or_after_digest_delivery_neither_loses_nor_duplicates() {
     // 1. Restart BEFORE delivery settles (channel down).
@@ -311,43 +312,61 @@ async fn a_restart_before_or_after_digest_delivery_neither_loses_nor_duplicates(
     let first_attempt = fleet.attempts.recv().await.unwrap();
     assert_eq!(first_attempt.title, "p2 question: Survives restart");
     assert_eq!(first_attempt.priority, Priority::High);
-    assert_eq!(first_attempt.link, "https://console.example/t/q-00000021");
+    let expected_link = "https://console.example/#thread/q-00000021";
+    assert_eq!(first_attempt.link, expected_link);
     fleet.settled("tick-digest-1", "unsent", "HTTP 500").await;
 
     // Cursor `through` must NOT advance before delivery settles!
-    assert_eq!(
-        fleet.cursor().await,
-        Some(json!({
-            "through": 0,
-            "pending": { "item": "tick-digest-1", "through": seq1 },
-        }))
-    );
+    let cur = fleet.cursor().await.unwrap();
+    assert_eq!(cur["through"], 0);
+    assert_eq!(cur["pending"]["item"], "tick-digest-1");
+    assert_eq!(cur["pending"]["through"], seq1);
+    assert!(cur.get("deferred").is_none());
 
     // Restart while still unsent.
     up.stop().await;
     let mut up = fleet.start().await;
     assert!(fleet.attempts.try_recv().is_err(), "keeps backoff");
 
-    // A second tick while the first is still unsent does not overwrite or duplicate it.
+    // A second valid tick while the first is still unsent is retained in `deferred` and
+    // survives another restart without overwriting or duplicating the first digest.
     fleet
         .landed("land-after", "demo", 9, "notifier", "rules")
         .await;
-    fleet.tick("tick-digest-2", "digest", 2, 300).await;
+    let seq2 = fleet.tick("tick-digest-2", "digest", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
+    let cur = fleet.cursor().await.unwrap();
+    let deferred_doc = json!({ "item": "tick-digest-2", "through": seq2 });
+    assert_eq!(cur["deferred"], deferred_doc);
 
-    // Backoff expires: first digest delivers and advances cursor to `seq1`.
+    // Restart again: both pending backoff and deferred tick survive.
+    up.stop().await;
+    let mut up = fleet.start().await;
+    assert!(fleet.attempts.try_recv().is_err(), "keeps backoff");
+
+    // Backoff expires: first digest delivers, then the deferred second tick materializes and
+    // delivers automatically without needing a third tick.
     fleet.after(30);
     let retry = fleet.attempts.recv().await.unwrap();
     assert_eq!(retry, first_attempt);
     fleet.settled("tick-digest-1", "sent", "").await;
+    let second = fleet.attempts.recv().await.unwrap();
+    assert_eq!(second.priority, Priority::Normal);
+    assert_eq!(second.link, "https://console.example/");
+    let expected = "Digest: 1 landed\nLanded:\n- demo#9 (notifier)";
+    assert_eq!(second.title, expected);
+    fleet.settled("tick-digest-2", "sent", "").await;
     fleet
         .once(digest::RECORD, |v| {
-            v["through"] == seq1 && v.get("pending").is_none()
+            v["through"] == seq2 && v.get("pending").is_none() && v.get("deferred").is_none()
         })
         .await;
 
     // 2. Crash AFTER `item` is written `sent` and BEFORE `doc.notifier.digest` is updated.
+    fleet
+        .landed("land-3", "demo", 10, "notifier", "rules")
+        .await;
     let point = format!("put:{}", digest::RECORD);
     let (pending_gate, settle_gate) = (fleet.bus.gate(&point), fleet.bus.gate(&point));
     let seq3 = fleet.tick("tick-digest-3", "digest", 3, 300).await;
@@ -356,22 +375,17 @@ async fn a_restart_before_or_after_digest_delivery_neither_loses_nor_duplicates(
     pending_gate.open();
     assert_eq!(handled(&mut up, "tick-digest-3").await, Handled::Done);
     let third = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        third.title,
-        "Digest: 1 landed\nLanded:\n- demo#9 (notifier)"
-    );
+    let expected = "Digest: 1 landed\nLanded:\n- demo#10 (notifier)";
+    assert_eq!(third.title, expected);
     fleet.settled("tick-digest-3", "sent", "").await;
     settle_gate.reached().await;
     // Kill before cursor advances!
     up.stop().await;
     settle_gate.open();
-    assert_eq!(
-        fleet.cursor().await,
-        Some(json!({
-            "through": seq1,
-            "pending": { "item": "tick-digest-3", "through": seq3 },
-        }))
-    );
+    let cur = fleet.cursor().await.unwrap();
+    assert_eq!(cur["through"], seq2);
+    assert_eq!(cur["pending"]["item"], "tick-digest-3");
+    assert_eq!(cur["pending"]["through"], seq3);
 
     // Restart reconciles the settled item into the cursor without sending again.
     let _up = fleet.start().await;
@@ -573,4 +587,198 @@ async fn invalid_landed_head_and_wrong_senders_are_refused() {
         handled(&mut up, "spoof-ans").await,
         Handled::Refused(_)
     ));
+}
+
+/// Failing the first attempt of a p2-only digest and answering its question drops the digest
+/// without resending, whether the answer arrives via `evt.owner.answer` or `doc.owner.thread`.
+#[tokio::test]
+async fn a_pending_p2_digest_is_dropped_when_its_question_is_answered() {
+    let mut fleet = Fleet::new(&[Some("HTTP 500"), Some("HTTP 500")]).await;
+    let mut up = fleet.start().await;
+
+    // 1. Answered via `evt.owner.answer`: dropped immediately without waiting for backoff.
+    let q1 = ask("p2", "Answered by event");
+    fleet.question("ask-1", "q-00000101", q1).await;
+    let seq1 = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-digest-1", "unsent", "HTTP 500").await;
+
+    fleet.answer("ans-1", "q-00000101").await;
+    assert_eq!(handled(&mut up, "ans-1").await, Handled::Done);
+    let item = fleet.item("tick-digest-1").await.unwrap();
+    assert_eq!(item["state"], "dropped");
+    assert_eq!(fleet.cursor().await, Some(json!({ "through": seq1 })));
+    fleet.after(30);
+    fleet.check("delivery").await;
+    assert!(fleet.attempts.try_recv().is_err(), "never resent");
+
+    // 2. Answered only in `doc.owner.thread.<id>`: pruned and dropped right before retry.
+    let q2 = ask("p2", "Answered in thread doc");
+    fleet.question("ask-2", "q-00000102", q2).await;
+    let seq2 = fleet.tick("tick-digest-2", "digest", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-digest-2", "unsent", "HTTP 500").await;
+
+    fleet.thread_doc("q-00000102", "answered").await;
+    fleet.after(30);
+    fleet.settled("tick-digest-2", "dropped", "").await;
+    fleet
+        .once(digest::RECORD, |v| {
+            v["through"] == seq2 && v.get("pending").is_none()
+        })
+        .await;
+    assert!(fleet.attempts.try_recv().is_err(), "never resent");
+}
+
+/// Failing the first attempt of a mixed digest and answering its p2 question prunes that
+/// question while keeping the other entries on retry.
+#[tokio::test]
+async fn a_retrying_mixed_digest_prunes_an_answered_p2_question_and_keeps_other_entries() {
+    for via_event in [false, true] {
+        let mut fleet = Fleet::new(&[Some("HTTP 500")]).await;
+        let mut up = fleet.start().await;
+
+        let q = ask("p2", "Drop on retry");
+        fleet.question("ask-1", "q-00000111", q).await;
+        fleet
+            .landed("land-1", "demo", 42, "notifier", "rules")
+            .await;
+        let seq1 = fleet.tick("tick-digest-1", "digest", 1, 300).await;
+        assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+
+        let first = fleet.attempts.recv().await.unwrap();
+        assert_eq!(first.priority, Priority::High);
+        assert_eq!(first.link, "https://console.example/#questions");
+        assert!(first.title.contains("Drop on retry"), "{}", first.title);
+        let has_land = first.title.contains("demo#42 (notifier)");
+        assert!(has_land, "{}", first.title);
+        fleet.settled("tick-digest-1", "unsent", "HTTP 500").await;
+
+        if via_event {
+            fleet.answer("ans-1", "q-00000111").await;
+            assert_eq!(handled(&mut up, "ans-1").await, Handled::Done);
+        } else {
+            fleet.thread_doc("q-00000111", "answered").await;
+        }
+
+        fleet.after(30);
+        let retry = fleet.attempts.recv().await.unwrap();
+        assert_eq!(retry.priority, Priority::Normal);
+        assert_eq!(retry.link, "https://console.example/");
+        let expected = "Digest: 1 landed\nLanded:\n- demo#42 (notifier)";
+        assert_eq!(retry.title, expected);
+        fleet.settled("tick-digest-1", "sent", "").await;
+        fleet
+            .once(digest::RECORD, |v| {
+                v["through"] == seq1 && v.get("pending").is_none()
+            })
+            .await;
+    }
+}
+
+/// Changing `urgent` rules between event arrival and the digest tick neither drops earlier
+/// non-urgent events nor repeats events that were already delivered immediately.
+#[tokio::test]
+async fn a_digest_preserves_the_routing_decision_made_when_events_were_handled() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+
+    // Non-urgent when handled: must stay in the digest even if made urgent later.
+    fleet
+        .landed("land-nonurgent", "demo", 50, "notifier", "rules")
+        .await;
+    let q1 = ask("p2", "Nonurgent p2");
+    fleet.question("ask-nonurgent", "q-00000121", q1).await;
+    assert_eq!(handled(&mut up, "land-nonurgent").await, Handled::Done);
+    assert_eq!(handled(&mut up, "ask-nonurgent").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+
+    // Make landings and p2 questions urgent, then send one of each (delivered immediately).
+    let rules = fleet.bus.connect("rules");
+    let orig = rules.doc_get(RULES).await.unwrap().unwrap();
+    let urgent = json!({ "urgent": [
+        { "event": "evt.lander.landed" },
+        { "event": "evt.roles.question", "when": { "priority": ["p2"] } },
+    ]});
+    let rev = rules.doc_update(RULES, urgent, orig.revision).await;
+    let rev = rev.unwrap();
+
+    fleet
+        .landed("land-urgent", "demo", 51, "notifier", "rules")
+        .await;
+    let q2 = ask("p2", "Urgent p2");
+    fleet.question("ask-urgent", "q-00000122", q2).await;
+    for _ in 0..2 {
+        fleet.attempts.recv().await.unwrap();
+    }
+    fleet.settled("land-urgent", "sent", "").await;
+    fleet.settled("ask-urgent", "sent", "").await;
+
+    // Remove those urgent rules before the tick runs.
+    rules.doc_update(RULES, orig.value, rev).await.unwrap();
+
+    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "Digest: 1 p2 question, 1 landed\n\
+         Questions (p2):\n\
+         - Nonurgent p2\n\
+         Landed:\n\
+         - demo#50 (notifier)"
+    );
+    fleet.settled("tick-digest-1", "sent", "").await;
+}
+
+/// An `evt.owner.answer` already in `EVT` drops the question before sending even when
+/// `doc.owner.thread.<id>` is absent or still `open` (both on restart and in initial backlog).
+#[tokio::test]
+async fn an_answer_already_in_evt_drops_a_question_even_without_a_closed_thread_doc() {
+    // 1. Downtime restart: answer published while stopped, thread doc still `open`, backoff
+    // already elapsed so the sender wakes before the consumer processes the answer event.
+    let mut fleet = Fleet::new(&[Some("down")]).await;
+    fleet.thread_doc("q-00000131", "open").await;
+    let up = fleet.start().await;
+    let q1 = ask("p1", "Answered while down");
+    fleet.question("ask-1", "q-00000131", q1).await;
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("ask-1", "unsent", "down").await;
+    up.stop().await;
+
+    fleet.answer("ans-1", "q-00000131").await;
+    fleet.after(30);
+    let _up = fleet.start().await;
+    fleet.settled("ask-1", "dropped", "").await;
+    assert!(fleet.attempts.try_recv().is_err(), "never resent");
+
+    // 2. First-delivery backlog: both ask and answer already in EVT, no thread document.
+    let mut fleet = Fleet::new(&[]).await;
+    let q2 = ask("p1", "Answered in backlog");
+    fleet.question("ask-2", "q-00000132", q2).await;
+    fleet.answer("ans-2", "q-00000132").await;
+    let mut up = fleet.start().await;
+    fleet.settled("ask-2", "dropped", "").await;
+    assert_eq!(handled(&mut up, "ans-2").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err(), "never sent");
+}
+
+/// A `wakes` row for `evt.scheduler.tick` counts and wakes the deputy for both non-digest
+/// and `digest` schedules.
+#[tokio::test]
+async fn a_wakes_row_for_scheduler_tick_counts_and_wakes_the_deputy() {
+    let rows = json!([{ "event": "evt.scheduler.tick", "stage": "beside", "per_day": 10 }]);
+    let fleet = Fleet::waking(rows, 0).await;
+    let mut up = fleet.start().await;
+
+    fleet.tick("tick-watch-1", "watch", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-watch-1").await, Handled::Done);
+    fleet.tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+
+    assert_eq!(fleet.counted("20261218", 2).await, [2, 2, 2]);
+    let notes = fleet.noted(2).await;
+    assert_eq!(notes.len(), 2);
 }

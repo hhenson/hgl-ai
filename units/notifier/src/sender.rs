@@ -13,8 +13,8 @@ use hgl_ai_kit::{Check, Hub, HubError, Time};
 use serde_json::to_value;
 
 use crate::{
-    digest,
-    item::{Failed, Item, ItemState, QUESTION, Said, asked_at, thread_closed},
+    digest::{self, DigestSend},
+    item::{Failed, Item, ItemState, QUESTION, Said, asked_at, question_resolved},
     notify::{self, Notification, Notifier},
     settings::{Live, Settings},
     wake::{Hold, Waker},
@@ -187,6 +187,7 @@ pub struct Sender {
     pub(crate) queue: Arc<Queue>,
     pub(crate) channels: Channels,
     pub(crate) waker: Arc<Waker>,
+    pub(crate) from: Time,
 }
 
 impl Sender {
@@ -233,9 +234,10 @@ impl Sender {
         }
     }
 
-    async fn settle_digest(&self, item: &Item) -> Result<(), HubError> {
+    async fn settle_digest(&self, item: &Item, settings: &Settings) -> Result<(), HubError> {
         if let Some(source) = item.source.as_ref().filter(|s| s.kind == digest::TICK) {
-            digest::settle(self.hub.as_ref(), &item.id, source.seq).await?;
+            let (hub, id, seq, q) = (self.hub.as_ref(), &item.id, source.seq, &self.queue);
+            digest::settle(hub, id, seq, self.from, settings, q).await?;
         }
         Ok(())
     }
@@ -251,7 +253,7 @@ impl Sender {
         // Its time is over: from here on no message of the deputy joins it.
         self.queue.change(name, |e| e.held = None);
         loop {
-            let Some(doc) = self.hub.doc_get(name).await? else {
+            let Some(mut doc) = self.hub.doc_get(name).await? else {
                 self.queue.remove(name);
                 return Ok(());
             };
@@ -265,19 +267,19 @@ impl Sender {
             };
             if took.is_none() {
                 if item.state != ItemState::Unsent {
-                    if item.state == ItemState::Sent {
-                        self.settle_digest(&item).await?;
+                    if matches!(item.state, ItemState::Sent | ItemState::Dropped) {
+                        self.settle_digest(&item, settings).await?;
                     }
                     self.queue.remove(name);
                     return Ok(());
                 }
                 if let Some(source) = item.source.as_ref().filter(|s| s.kind == QUESTION) {
-                    let ask = match &item.asked {
-                        Some(asked) => Some(asked.ask.clone()),
-                        None => asked_at(self.hub.as_ref(), source).await?.map(|a| a.ask),
+                    let asked = match item.asked.clone() {
+                        Some(asked) => Some(asked),
+                        None => asked_at(self.hub.as_ref(), source).await?,
                     };
-                    if let Some(ask) = ask
-                        && thread_closed(self.hub.as_ref(), &ask).await?
+                    if let Some(asked) = asked
+                        && question_resolved(self.hub.as_ref(), &asked, source.seq).await?
                     {
                         item.state = ItemState::Dropped;
                         item.next_at = None;
@@ -289,6 +291,38 @@ impl Sender {
                             }
                             Err(HubError::Conflict { .. }) => continue,
                             Err(e) => return Err(e),
+                        }
+                    }
+                }
+                if item.source.as_ref().is_some_and(|s| s.kind == digest::TICK) {
+                    let hub = self.hub.as_ref();
+                    match digest::prepare_send(hub, &mut item, settings).await? {
+                        DigestSend::Send => {}
+                        DigestSend::Updated(summary) => {
+                            let value = to_value(&item).expect("an item is JSON");
+                            match self.hub.doc_update(name, value, doc.revision).await {
+                                Ok(rev) => {
+                                    doc.revision = rev;
+                                    let id = &item.id;
+                                    digest::update_pending_summary(hub, id, summary).await?;
+                                }
+                                Err(HubError::Conflict { .. }) => continue,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        DigestSend::Drop => {
+                            item.state = ItemState::Dropped;
+                            item.next_at = None;
+                            let value = to_value(&item).expect("an item is JSON");
+                            match self.hub.doc_update(name, value, doc.revision).await {
+                                Ok(_) => {
+                                    self.settle_digest(&item, settings).await?;
+                                    self.queue.remove(name);
+                                    return Ok(());
+                                }
+                                Err(HubError::Conflict { .. }) => continue,
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                 }
@@ -339,7 +373,7 @@ impl Sender {
                     }
                 }
             } else if item.state == ItemState::Sent {
-                self.settle_digest(&item).await?;
+                self.settle_digest(&item, settings).await?;
                 self.queue.remove(name);
                 return Ok(());
             }
@@ -354,7 +388,7 @@ impl Sender {
             let value = to_value(&item).expect("an item is JSON");
             match self.hub.doc_update(name, value, doc.revision).await {
                 Ok(_) => {
-                    self.settle_digest(&item).await?;
+                    self.settle_digest(&item, settings).await?;
                     self.queue.remove(name);
                     return Ok(());
                 }

@@ -70,26 +70,36 @@ unless it is set otherwise. Where they would have more, the parts are cut shorte
 On each `evt.scheduler.tick` of the `digest` schedule (that has not passed its `not_after`),
 the notifier reads the `EVT` stream by place (`event_next`) from after the last settled
 digest through the tick's place, so events passed over earlier are not lost while the hub
-holds them:
+holds them. Events that already received an immediate `doc.notifier.item.<id>` when handled
+are skipped, preserving the routing decision made at handle time even if `urgent` rules
+change later:
 
-- open `p2` questions (`evt.roles.question` of type `ask` not matched by `urgent`), pruning
-  any withdrawn by their seat, answered by `evt.owner.answer`, or no longer `open` in
-  `doc.owner.thread.<id>`;
-- landings (`evt.lander.landed`, where not matched by `urgent`);
-- overrides (`evt.<unit>.override`, where not matched by `urgent`), counted by unit and way;
+- open `p2` questions (`evt.roles.question` of type `ask`), pruning any withdrawn by their
+  seat, answered by `evt.owner.answer`, or no longer `open` in `doc.owner.thread.<id>`;
+- landings (`evt.lander.landed`);
+- overrides (`evt.<unit>.override`), counted by unit and way;
 - currently set-aside messages (`aside` of `doc.state.unit.*`, joining multi-part sets and
   ignoring `withdrawn` documents).
 
 If nothing is in the window and nothing is set aside, the cursor advances and nothing is sent.
 Otherwise one `doc.notifier.item.<tick id>` is written (`high` priority when open `p2`
 questions are present, else `normal`) and bounded to 4000 bytes with all untrusted strings
-redacted. A single `p2` question alone links to its thread; otherwise a digest with `p2`
-questions links to `<console_url>/questions`, and one without links to the console.
+redacted (links longer than 1000 bytes are omitted). A single `p2` question alone links to
+`<console_url>/#thread/<id>`; otherwise a digest with `p2` questions links to
+`<console_url>/#questions`, and one without links to `<console_url>/`.
 
-`doc.notifier.digest`, private to this unit, holds the settled sequence `through` and any
-`pending` digest item. `through` advances only once the digest item settles as `sent` (and
-at startup if a process stopped between writing `sent` and advancing the cursor). A restart
-before or after delivery neither loses nor duplicates a digest.
+If a pending digest waits to retry and a `p2` question in it is answered or withdrawn before
+a channel takes it, that question is pruned before retry (dropping the digest and advancing
+the cursor if nothing else remains, or re-rendering the remaining entries).
+
+`doc.notifier.digest`, private to this unit, holds the settled sequence `through`, any
+`pending` digest item (with its structured summary), and any `deferred` later tick that
+arrived while `pending` was still unsent. `through` advances only once the digest item
+settles as `sent` (or `dropped`), and any `deferred` tick is materialized immediately upon
+settlement (and on restart reconciliation). A restart before delivery keeps `through`
+unadvanced and retries; a restart after `sent` is recorded reconciles the cursor without
+sending again. As for any item ("Delivery", 4), a process killed between a channel accepting
+the message and recording `sent` sends it once more after restart.
 
 ## Delivery
 
@@ -100,10 +110,12 @@ before or after delivery neither loses nor duplicates a digest.
    A new item goes before those that failed.
 4. Where only the record of a delivery fails, the record is written again and the message is
    not sent again. A process killed between the two sends it once more after its restart.
-5. A question that its own seat withdraws, or that the owner answers (`evt.owner.answer` or
-   non-`open` `doc.owner.thread.<id>`), before a channel takes it is `dropped` without
-   sending. Another seat's withdrawal drops nothing, as the owner unit refuses it. The item
-   keeps the thread and the seat in `asked`, since the question's event can expire first.
+5. A question that its own seat withdraws, or that the owner answers (`evt.owner.answer` in
+   `EVT` or non-`open` `doc.owner.thread.<id>`), before a channel takes it is `dropped`
+   without sending — including when the answer arrived in `EVT` during downtime or ahead in
+   the backlog before the consumer folded it. Another seat's withdrawal drops nothing, as the
+   owner unit refuses it. The item keeps the thread and the seat in `asked`, since the
+   question's event can expire first.
 
 With no channel set, items stay `unsent`. The health check `delivery` says how many wait and
 why the oldest does. Both are warnings, so a dead channel does not roll the unit back.

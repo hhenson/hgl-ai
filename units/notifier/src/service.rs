@@ -17,10 +17,10 @@ use serde_json::{Value, json, to_value};
 
 use crate::{
     digest,
-    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, asked_at},
+    item::{ANSWER, Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, asked_at},
     release, schema,
     sender::{Channels, Queue, Sender},
-    settings::{Live, Tuning},
+    settings::{Live, Settings, Tuning},
     wake::{self, Hold, Waker},
 };
 
@@ -32,7 +32,6 @@ const RELEASE: &str = release::KIND;
 const STOPPED: &str = "evt.release.stopped";
 const TICK: &str = digest::TICK;
 const LANDED: &str = digest::LANDED;
-const ANSWER: &str = digest::ANSWER;
 const OVERRIDES: &str = "evt.*.override";
 const READ: [&str; 11] = [
     DECISION,
@@ -87,9 +86,9 @@ pub async fn start(
     channels: Channels,
 ) -> hub::Result<(Running, Sender)> {
     let queue = Arc::new(Queue::default());
-    let tuning = live.refresh().tuning;
-    let from = begun(hub.as_ref(), &tuning).await?;
-    restore(hub.as_ref(), &queue, &tuning).await?;
+    let settings = live.refresh();
+    let from = begun(hub.as_ref(), &settings.tuning).await?;
+    restore(hub.as_ref(), &queue, from, &settings).await?;
     let waker = Arc::new(Waker {
         hub: hub.clone(),
         live: live.clone(),
@@ -111,6 +110,7 @@ pub async fn start(
         queue,
         channels,
         waker,
+        from,
     };
     Ok((running, sender))
 }
@@ -131,10 +131,15 @@ async fn begun(hub: &dyn Hub, tuning: &Tuning) -> hub::Result<Time> {
 
 /// Take back what is not delivered, before any event is read (v2's `restore` and
 /// `restore_disk`), and delete the records of items that are long over.
-async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<()> {
+async fn restore(
+    hub: &dyn Hub,
+    queue: &Queue,
+    from: Time,
+    settings: &Settings,
+) -> hub::Result<()> {
     let now = hub.clock().now();
-    let old = now - Duration::days(tuning.keep_days.into());
-    digest::reconcile(hub).await?;
+    let old = now - Duration::days(settings.tuning.keep_days.into());
+    digest::reconcile(hub, from, settings, queue).await?;
     let holds = wake::holds(hub).await?;
     for name in hub.doc_keys(PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
@@ -283,18 +288,23 @@ impl Notify {
         Ok(())
     }
 
-    async fn on_tick(&self, hub: &dyn Hub, msg: &Message) -> Handled {
-        if msg.body["schedule"] != digest::SCHEDULE {
-            return Handled::Done;
-        }
-        let (_, rows) = match urgent_rows(hub).await {
-            Ok(read) => read,
-            Err(why) => return Handled::Stuck(why),
-        };
+    async fn on_digest_tick(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         let s = self.live.refresh();
         let q = &self.queue;
-        match digest::on_tick(hub, msg, self.from, &rows, &s, q).await {
-            Ok(()) => Handled::Done,
+        let has_item = match digest::on_tick(hub, msg, self.from, &s, q).await {
+            Ok(has_item) => has_item,
+            Err(e) => return Handled::Stuck(e.to_string()),
+        };
+        let rules = match hub.doc_get(RULES).await {
+            Ok(Some(doc)) => doc.value,
+            Ok(None) => return Handled::Done,
+            Err(e) => {
+                tracing::warn!("a digest tick is not counted as a wake: {e}");
+                return Handled::Done;
+            }
+        };
+        match self.waker.take(&rules, msg, has_item, false).await {
+            Ok(_) => Handled::Done,
             Err(e) => Handled::Stuck(e.to_string()),
         }
     }
@@ -347,21 +357,31 @@ impl Unit for Notify {
         if kind == QUESTION
             && msg.body["type"] == "withdraw"
             && let Some(by) = Asked::of(msg)
-            && let Err(e) = self.drop_questions(hub, |asked| asked == &by).await
         {
-            return Handled::Stuck(e.to_string());
+            if let Err(e) = self.drop_questions(hub, |asked| asked == &by).await {
+                return Handled::Stuck(e.to_string());
+            }
+            let s = self.live.refresh();
+            if let Err(e) = digest::prune_pending(hub, self.from, &s, &self.queue).await {
+                return Handled::Stuck(e.to_string());
+            }
         }
         if kind == ANSWER
             && let Some(thread) = msg.body["id"].as_str()
-            && let Err(e) = self.drop_questions(hub, |asked| asked.ask == thread).await
         {
-            return Handled::Stuck(e.to_string());
+            if let Err(e) = self.drop_questions(hub, |asked| asked.ask == thread).await {
+                return Handled::Stuck(e.to_string());
+            }
+            let s = self.live.refresh();
+            if let Err(e) = digest::prune_pending(hub, self.from, &s, &self.queue).await {
+                return Handled::Stuck(e.to_string());
+            }
         }
         if msg.accepted_at().is_some_and(|at| at < self.from) {
             return Handled::Done;
         }
-        if kind == TICK {
-            return self.on_tick(hub, msg).await;
+        if kind == TICK && msg.body["schedule"] == digest::SCHEDULE {
+            return self.on_digest_tick(hub, msg).await;
         }
         // The owner is told of every release (hgl-ai#4341), whatever the rows are.
         let release = kind == RELEASE;
