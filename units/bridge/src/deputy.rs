@@ -162,26 +162,35 @@ fn stated(accounts: &Value, binding: &Value, now: Time) -> Option<Block> {
     })
 }
 
-fn blocked(state: &RunState, cfg: &SeatConfig, accounts: &Value, now: Time) -> Option<Block> {
+fn blocked(
+    state: &RunState,
+    cfg: &SeatConfig,
+    accounts: &Value,
+    now: Time,
+) -> std::result::Result<Option<String>, Block> {
     // Its note is of no task: a hold on one holds no answer to the owner.
     if let Some(hold) = state.holding(cfg, &Value::Null) {
-        return Some(Block {
+        return Err(Block {
             why: Some(format!("held by hold {} ({})", hold.id, hold.reason)),
             until: hold.until.clone(),
             spent: false,
         });
     }
     if let Some(block) = stated(accounts, &cfg.binding, now) {
-        return Some(block);
+        return Err(block);
     }
-    let (why, spent) = match state.barred(cfg, &Value::Null, now)? {
+    let bar = match state.admit(cfg, &Value::Null, now) {
+        Ok(account) => return Ok(account),
+        Err(bar) => bar,
+    };
+    let (why, spent) = match bar {
         accounts::Bar::Unread => (None, false),
         accounts::Bar::Spent(why) => (Some(why), true),
         accounts::Bar::Not(why) => (Some(why), false),
     };
     let login = cfg.binding["account"].as_str().unwrap_or_default();
     let resets = state.logins.resets(login, &cfg.binding, &state.rules, now);
-    Some(Block {
+    Err(Block {
         why,
         until: resets.filter(|_| spent).map(utc_stamp),
         spent,
@@ -194,6 +203,8 @@ pub(super) struct Offer {
     /// The first free account's binding. Where none is free, the one that the operator's
     /// `deliver` starts a note under.
     pub cfg: Option<SeatConfig>,
+    /// The vendor account fingerprint from the login reading that admitted `cfg`.
+    pub account: Option<String>,
     pub free: bool,
     why: Option<String>,
     until: Option<String>,
@@ -235,14 +246,19 @@ fn offer(look: &Look, cfg: &SeatConfig, row: &str) -> Offer {
                 }
             }
             Ok(cfg) => {
-                let Some(block) = blocked(look.state, &cfg, &look.accounts, look.now) else {
-                    return Offer {
-                        cfg: Some(cfg),
-                        free: true,
-                        ..Default::default()
-                    };
+                let block = match blocked(look.state, &cfg, &look.accounts, look.now) {
+                    Ok(account) => {
+                        return Offer {
+                            cfg: Some(cfg),
+                            account,
+                            free: true,
+                            ..Default::default()
+                        };
+                    }
+                    Err(block) => block,
                 };
                 if found.cfg.is_none() {
+                    found.account = look.state.logins.account(&cfg);
                     found.cfg = Some(cfg);
                 }
                 block
@@ -252,6 +268,7 @@ fn offer(look: &Look, cfg: &SeatConfig, row: &str) -> Offer {
             // The first account that can run it is not known before its reading.
             return Offer {
                 cfg: found.cfg,
+                account: found.account,
                 ..Default::default()
             };
         };
@@ -509,7 +526,7 @@ impl SeatRt {
     /// Whether the note is not over though its turn is: that died, and the note runs again
     /// or may.
     pub(super) async fn runs_again(&mut self, note: &str) -> bool {
-        is(&self.cfg) && keeps(&self.doc.lock().await.value, note)
+        keeps(&self.doc.lock().await.value, note)
     }
 
     /// Settle what follows the turns that died in doubt, as far as their drafts are settled.
@@ -543,9 +560,15 @@ async fn coordinated(bus: &Bus) -> Result<Value> {
     Ok(read.map_or(Value::Null, |doc| doc.value))
 }
 
+/// Whether a row of `again` is of the note. That of a turn on workers' lines has a list
+/// ([`gather::died`]).
+fn is_of(row: &Value, note: &str) -> bool {
+    row["note"] == note || list(row, "notes").iter().any(|id| id == note)
+}
+
 /// The row of a note whose first turn died, in the seat's document `value`.
 pub(super) fn owed<'a>(value: &'a Value, note: &str) -> Option<&'a Value> {
-    list(value, "again").iter().find(|row| row["note"] == note)
+    list(value, "again").iter().find(|row| is_of(row, note))
 }
 
 /// Keep the row of a note that is to run again. The ones of other notes stay.
@@ -560,7 +583,7 @@ pub(super) fn owe(next: &mut Value, row: Value) {
 pub(super) fn pay(next: &mut Value, note: &str) -> bool {
     let had = owed(next, note).is_some();
     let mut rows = list(next, "again").to_vec();
-    rows.retain(|row| row["note"] != note);
+    rows.retain(|row| !is_of(row, note));
     if !rows.is_empty() {
         next["again"] = json!(rows);
     } else if let Some(fields) = next.as_object_mut() {
@@ -706,10 +729,11 @@ pub(super) enum Died {
 /// not. `spoke` has the events of the turn that are out or still go, and `value`, the seat's
 /// document, the drafts among them.
 pub(super) fn died(value: &Value, turn: &Value, out: &TurnOut) -> Result<Option<Died>> {
-    let ended = out
-        .ending
-        .as_ref()
-        .is_some_and(|e| e["kind"] == "controller-ended");
+    let ended = turn.get(gather::ENDED_BY).is_some()
+        || out
+            .ending
+            .as_ref()
+            .is_some_and(|e| e["kind"] == "controller-ended");
     if turn["start"]["role"] != ROLE || out.outcome == "clean" || ended {
         return Ok(None);
     }

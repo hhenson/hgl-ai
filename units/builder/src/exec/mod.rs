@@ -906,6 +906,13 @@ pub trait Executor: Send + Sync {
     fn take_over(&self, _cancel: &Cancel) -> Result<Takeover, HostError> {
         Ok(Takeover::default())
     }
+    /// End what the builder process `owner` left running, which has ended beside this one.
+    /// Unlike [`Executor::take_over`] this leaves the roots alone, so builds can run meanwhile
+    /// (hgl-ai#4955). `true`: a command that is not proven gone may still write in them, so
+    /// no build may start before the next `take_over`, and that one waits for those that run.
+    fn end_left(&self, _owner: u32) -> Result<bool, HostError> {
+        Ok(false)
+    }
     /// Remove every job directory left by an earlier run of this builder, but those named
     /// in `keep` (an outgoing builder's, hgl-ai#1122).
     fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError>;

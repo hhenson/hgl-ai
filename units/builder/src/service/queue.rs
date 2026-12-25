@@ -31,8 +31,17 @@ enum Ask {
 
 /// The places of the host, the checkouts in use and the builds that wait.
 struct Held {
-    free: usize,
-    trees: BTreeSet<Tree>,
+    /// Below 0 while the builders beside this one run more builds than there are places.
+    free: isize,
+    /// The places that the builds of this builder have.
+    used: usize,
+    /// By how many it is stopped: no build may start while any does. See [`Places::pause`].
+    stopped: usize,
+    /// No build may start any more. See [`Places::close`].
+    closed: bool,
+    /// By how many. A build of another builder can have freed its checkout, and is counted
+    /// until it ends.
+    trees: BTreeMap<Tree, usize>,
     /// The last number given to a build.
     last: u64,
     /// Who waits, by number, so in the order asked.
@@ -48,7 +57,7 @@ impl Held {
             gates_first(kept.collect::<Vec<_>>(), |(_, (turn, _))| *turn)
         };
         let can_start = |ask: &Ask| match ask {
-            Ask::Build(tree) => !self.trees.contains(tree),
+            Ask::Build(tree) => !self.trees.contains_key(tree),
             Ask::Inputs | Ask::Resume => false,
             #[cfg(test)]
             Ask::Slot => true,
@@ -102,18 +111,60 @@ pub(super) struct Places(Arc<watch::Sender<Held>>);
 /// A place on the host, or a checkout, until this is dropped.
 pub(super) struct Hold {
     places: Places,
-    /// `None` for a place.
-    tree: Option<Tree>,
+    what: What,
+}
+
+enum What {
+    Place,
+    Tree(Tree),
+    /// The place of a build that another builder of this host runs, and its checkout.
+    Beside(Option<Tree>),
+}
+
+impl Held {
+    fn leave(&mut self, tree: &Tree) {
+        if let Some(users) = self.trees.get_mut(tree) {
+            *users -= 1;
+            if *users == 0 {
+                self.trees.remove(tree);
+            }
+        }
+    }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.places.0.send_modify(|held| match &self.tree {
-            Some(tree) => {
-                held.trees.remove(tree);
+        self.places.0.send_modify(|held| match &self.what {
+            What::Tree(tree) => held.leave(tree),
+            What::Place => {
+                held.free += 1;
+                held.used -= 1;
             }
-            None => held.free += 1,
+            What::Beside(tree) => {
+                held.free += 1;
+                if let Some(tree) = tree {
+                    held.leave(tree);
+                }
+            }
         });
+    }
+}
+
+/// No build starts until this is dropped.
+pub(super) struct Stopped(Places);
+
+impl Stopped {
+    /// Wait until no build of this builder has a place.
+    pub(super) async fn idle(&self) {
+        let mut changes = self.0.0.subscribe();
+        let idle = changes.wait_for(|held| held.used == 0).await.map(drop);
+        idle.expect("the sender lives in self");
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|held| held.stopped -= 1);
     }
 }
 
@@ -144,26 +195,32 @@ impl Asker<'_> {
     fn take(&self) -> Option<(Option<Hold>, Hold)> {
         let mut got = None;
         self.places.0.send_if_modified(|held| {
-            if held.free == 0 || held.order().first() != Some(&(self.asked, For::Slot)) {
+            let own = (self.asked, For::Slot);
+            if held.free <= 0
+                || held.stopped > 0
+                || held.closed
+                || held.order().first() != Some(&own)
+            {
                 return false;
             }
             held.free -= 1;
+            held.used += 1;
             got = held.line.remove(&self.asked);
             if let Some((_, Ask::Build(tree))) = &got {
-                held.trees.insert(tree.clone());
+                *held.trees.entry(tree.clone()).or_default() += 1;
             }
             true
         });
-        let hold = |tree| Hold {
+        let hold = |what| Hold {
             places: self.places.clone(),
-            tree,
+            what,
         };
         got.map(|(_, ask)| {
             let tree = match ask {
-                Ask::Build(tree) => Some(hold(Some(tree))),
+                Ask::Build(tree) => Some(hold(What::Tree(tree))),
                 _ => None,
             };
-            (tree, hold(None))
+            (tree, hold(What::Place))
         })
     }
 
@@ -189,7 +246,10 @@ impl Asker<'_> {
 impl Places {
     pub(super) fn new(free: usize) -> Self {
         Self(Arc::new(watch::Sender::new(Held {
-            free,
+            free: free.try_into().unwrap_or(isize::MAX),
+            used: 0,
+            stopped: 0,
+            closed: false,
             trees: Default::default(),
             last: 0,
             line: Default::default(),
@@ -205,6 +265,59 @@ impl Places {
             false
         });
         number
+    }
+
+    /// Count a build that another builder of this host runs, whose checkout is `tree` if that
+    /// is known. It has its place already, so this waits for none.
+    pub(super) fn beside(&self, tree: Option<Tree>) -> Hold {
+        self.0.send_modify(|held| {
+            held.free -= 1;
+            if let Some(tree) = &tree {
+                *held.trees.entry(tree.clone()).or_default() += 1;
+            }
+        });
+        Hold {
+            places: self.clone(),
+            what: What::Beside(tree),
+        }
+    }
+
+    /// Start no build from now on. Those that have a place go on.
+    pub(super) fn pause(&self) -> Stopped {
+        self.0.send_modify(|held| held.stopped += 1);
+        Stopped(self.clone())
+    }
+
+    /// Start no build any more: what others hold is no longer known.
+    pub(super) fn close(&self) {
+        self.0.send_modify(|held| held.closed = true);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.0.borrow().closed
+    }
+
+    /// Wait for [`Places::close`].
+    pub(super) async fn closed(&self) {
+        let mut changes = self.0.subscribe();
+        let closed = changes.wait_for(|held| held.closed).await.map(drop);
+        closed.expect("the sender lives in self");
+    }
+
+    /// Wait until a build is in the line.
+    #[cfg(all(test, feature = "integration"))]
+    pub(super) async fn asked(&self) {
+        let mut changes = self.0.subscribe();
+        let asked = changes.wait_for(|held| !held.line.is_empty()).await;
+        asked.map(drop).expect("the sender lives in self");
+    }
+
+    /// Wait until no build may start for now.
+    #[cfg(test)]
+    pub(super) async fn paused(&self) {
+        let mut changes = self.0.subscribe();
+        let paused = changes.wait_for(|held| held.stopped > 0).await.map(drop);
+        paused.expect("the sender lives in self");
     }
 
     fn ask(&self, asked: u64, turn: Turn, ask: Ask) -> Asker<'_> {
@@ -232,11 +345,15 @@ impl Places {
     pub(super) fn try_main(&self) -> Option<Hold> {
         let free = self.0.send_if_modified(|held| {
             let waits = |(_, ask): &(Turn, Ask)| matches!(ask, Ask::Build(None));
-            !held.line.values().any(waits) && held.trees.insert(None)
+            let free = !held.line.values().any(waits) && !held.trees.contains_key(&None);
+            if free {
+                held.trees.insert(None, 1);
+            }
+            free
         });
         free.then(|| Hold {
             places: self.clone(),
-            tree: Some(None),
+            what: What::Tree(None),
         })
     }
 
@@ -248,7 +365,7 @@ impl Places {
 
     #[cfg(test)]
     pub(super) fn available_permits(&self) -> usize {
-        self.0.borrow().free
+        self.0.borrow().free.try_into().unwrap_or(0)
     }
 }
 
@@ -305,6 +422,20 @@ impl Worker {
 
     pub(crate) async fn closed(&self) {
         cancelled(&self.closing).await;
+    }
+
+    /// Whether no queued build starts here any more: this builder stops, or what others
+    /// hold is no longer known and it is about to.
+    fn starts_none(&self) -> bool {
+        self.is_closing() || self.slots.is_closed()
+    }
+
+    /// Wait for [`Worker::starts_none`].
+    async fn none_starts(&self) {
+        tokio::select! {
+            () = self.closed() => {}
+            () = self.slots.closed() => {}
+        }
     }
 
     /// End the builds that run as not run.
@@ -379,7 +510,7 @@ impl Worker {
         let mut row = Row::of(d);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
-            if self.closing.is_cancelled() {
+            if self.starts_none() {
                 return Ok(None);
             }
             if let Some(gate) = h.doc_get(&control).await? {
@@ -393,6 +524,7 @@ impl Worker {
                             loop {
                                 tokio::select! {
                                     _=stop.notified()=>return Ok(()),
+                                    ()=self.slots.closed()=>return Ok(()),
                                     row=updates.next()=>{
                                         if row.context("control stream ended")??.value["state"]!="draining"{return Ok(());}
                                     }
@@ -412,7 +544,12 @@ impl Worker {
             if row.doc.value["unit"] == "release"
                 && let Some(input) = self.replaced_input(h, &row.doc.value).await?
             {
-                let ended = self.replacement_changed(h, &input, &stop);
+                let ended = async {
+                    tokio::select! {
+                        ended = self.replacement_changed(h, &input, &stop) => ended,
+                        () = self.slots.closed() => Ok(()),
+                    }
+                };
                 let asker = self.slots.ask(asked, turn, Ask::Inputs);
                 let why = |what| why(what, &input.id);
                 self.wait_for(h, &mut row, &asker, why, ended).await?;
@@ -421,11 +558,20 @@ impl Worker {
             // All the units of a landing use the same main tree. A build that waits for
             // it takes no place on the host.
             let asker = self.slots.ask(asked, turn, Ask::Build(tree.clone()));
-            let taken = asker.taken(cancel);
-            let (tree, slot) = self
-                .wait_for(h, &mut row, &asker, |what| why(what, ""), taken)
-                .await?;
-            if self.closing.is_cancelled() {
+            // A stop does not wait for the builds that have the places, which can be another
+            // builder's.
+            let taken = async {
+                tokio::select! {
+                    biased;
+                    taken = asker.taken(cancel) => taken.map(Some),
+                    () = self.none_starts() => Ok(None),
+                }
+            };
+            let taken = self.wait_for(h, &mut row, &asker, |what| why(what, ""), taken);
+            let Some((tree, slot)) = taken.await? else {
+                return Ok(None);
+            };
+            if self.starts_none() {
                 return Ok(None);
             }
             // An input can have been replaced while this waited, and its new build needs
@@ -438,7 +584,14 @@ impl Worker {
             }
             self.settle(h, &mut row).await?;
             // The hub's answers above can have taken long enough for a stop to come.
-            if self.closing.is_cancelled() {
+            if self.starts_none() {
+                return Ok(None);
+            }
+            // Before the record says so: the next builder tells by the file whether the
+            // build still runs.
+            let id = field(&row.doc.value, "id")?;
+            if !self.live.take(id).context("cannot hold the build")? {
+                tracing::error!(%id, "another process of this host runs this queued build");
                 return Ok(None);
             }
             waits_no_more(&mut row.doc.value);
@@ -446,7 +599,7 @@ impl Worker {
             self.save(h, row.doc).await?;
             let control = h.doc_get(&control).await?;
             let active = control.is_none_or(|v| v.value["state"] == "active");
-            if active && !self.closing.is_cancelled() {
+            if active && !self.starts_none() {
                 return Ok(Some((tree, slot)));
             }
             // A drain or a stop may have arrived while the claim was in flight.

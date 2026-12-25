@@ -318,8 +318,21 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     });
     let runs = page.docs.remove(&sign(&page).unwrap()).unwrap();
     assert_eq!(runs["unit"], "console");
-    let order = json!({ "queue_priority": fleet["queue_priority"] });
-    assert_eq!(page.docs.remove("doc.rules.rules"), Some(order));
+    let shown_rules = json!({
+        "queue_priority": fleet["queue_priority"],
+        "freezes": fleet["freezes"],
+        "schedules": fleet["schedules"],
+        "screen_rules": fleet["screen_rules"],
+        "stall_limits": fleet["stall_limits"],
+        "fleet": {
+            "status_post_every": fleet["fleet"]["status_post_every"],
+            "nightly_repos": fleet["fleet"]["nightly_repos"],
+            "open_prs": fleet["fleet"]["open_prs"],
+            "idle_intake_minutes": fleet["fleet"]["idle_intake_minutes"],
+            "priority_idle_minutes": fleet["fleet"]["priority_idle_minutes"],
+        },
+    });
+    assert_eq!(page.docs.remove("doc.rules.rules"), Some(shown_rules));
     let (shown, rest): (Map<_, _>, Map<_, _>) =
         (page.docs.clone().into_iter()).partition(|(name, _)| name.starts_with("doc.state.task."));
     assert_eq!(shown, tasks);

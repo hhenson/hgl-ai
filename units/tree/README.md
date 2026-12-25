@@ -8,8 +8,27 @@ checkout and clonefile copy, and the local tree commands. Only the kit is linked
 The binary takes the words after `hgl-ai`, including `tree`. Its host file's
 `[tree]` table supplies `host`, absolute `work_root` and `clone_url` with a
 `{repo}` placeholder. Optional `branch_prefix` defaults to empty and
-`stale_after` to `3d`. Listing is local. Staleness uses age only.
-Each row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
+`stale_after` to `3d`. `health [--json]` is local and read-only; it reports
+`health.v1` JSON under `--json` and concise check lines in plain text for
+`settings` (`[tree]` table fields), `work-root` (existence, directory type,
+and write access), `git` (`git --version`), and `locks` (warns on stale/orphan
+lock files, locks with unknown status, or leftover temporary directories under
+`work_root` without modifying trees or removing locks; active Git locks held by
+a running process are not flagged as stale), rejecting extra arguments or
+`--request` before reading any request payload with usage exit 2.
+`list [--local] [--stale] [--repo REPO] [--seat SEAT]
+[--kind task|review|test|debug|gate|main] [--limit N] [--json]` is local;
+staleness uses age only. `--repo` matches the repository of task, review and
+main trees; `--seat` matches a legacy tree's seat or the seat of the turn
+holding a v3 tree (written name or seat key); `--kind` selects primary task
+trees (`task`), review checkouts (`review`, v3 or legacy), sibling copies
+(`test`, `debug`, `gate`), or main trees (`main`); `--limit N` (a positive
+integer) caps the key-sorted output to at most `N` matching trees after
+filtering. Filtered-out rows and rows past `--limit` are skipped before
+disk-size measurement. Without `--json`, `list` prints a concise, redacted and
+escaped table (`KEY`, `KIND`, `REPO`, `BRANCH`, `USER`, `SIZE`, `PATH`) or
+`no trees` when none match; with `--json`, it prints the full JSON array. Each
+JSON row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
 directory (`null` if absent or a link), and for a task's trees `life`, the
 place's current life (absent where unknown, or for a main or legacy tree). Both
 sizes are measured after the place lock is released.

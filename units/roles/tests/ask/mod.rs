@@ -38,13 +38,14 @@ fn an_implementor_asks_replies_and_withdraws() {
          --suggest b --reason 'It is shorter.' --example '`2 turns left`' --json >asked\n",
         "id=$(sed 's/.*\\(q-[0-9a-f]*\\).*/\\1/' asked)\n",
         "echo 'The card is on page 3.' | hgl-ai ask reply $id --body-file - >sent\n",
-        "hgl-ai ask --title Second --priority p3 --question 'Which one?' --issue demo#7 >second\n",
+        "hgl-ai ask --title Second --priority p3 --question 'Which one?' \
+         --option 'a:First' --option 'b:Second' --suggest a --issue demo#7 >second\n",
         "hgl-ai ask withdraw $(head -n 1 second) --reason 'settled' --json >withdrawn\n",
         &refused("withdraw $(head -n 1 second)", "again"),
         &refused("withdraw q-feedf00d", "foreign"),
         &refused("withdraw c-89ab4567", "conversation"),
         &refused(
-            "--title T --priority p2 --question Q --suggest z",
+            "--title T --priority p2 --question Q --option a:Keep --option b:Change --suggest z",
             "suggested",
         ),
     ]
@@ -132,7 +133,8 @@ fn a_question_that_its_mask_makes_too_long_is_refused_in_the_turn() {
     let f = Fixture::new();
     let title = |n: usize| {
         format!(
-            "--title '{} token=a' --priority p2 --question Q",
+            "--title '{} token=a' --priority p2 --question Q \
+             --option a:Keep --option b:Change --suggest a",
             "t".repeat(n)
         )
     };
@@ -205,7 +207,10 @@ impl Fixture {
 
 /// `hgl-ai ask` with `more`, whose answer goes to `asked`.
 fn ask(more: &str) -> String {
-    format!("hgl-ai ask --title T --priority p1 --question 'Which one?' {more} >asked\n")
+    format!(
+        "hgl-ai ask --title T --priority p1 --question 'Which one?' \
+         --option a:First --option b:Second --suggest a {more} >asked\n"
+    )
 }
 
 /// hgl-ai#4504.
@@ -281,4 +286,58 @@ fn a_release_pass_makes_no_ready_while_a_question_is_open() {
     assert_eq!(r["handoff"]["role"]["asked"], json!([EARLIER]));
     pass["handoff"]["record"]["role"]["asked"] = json!(["evt-ready"]);
     assert!(find(&f.turn(&pass), "evt.roles.ready").is_some());
+}
+
+/// hgl-ai#5351: question shape, configurable `[roles] ask_words`, and bare `#N` refusal.
+#[test]
+fn ask_enforces_shape_word_limit_and_no_bare_refs() {
+    let f = Fixture::new();
+    f.host_file("[roles]\nask_words = 12\n");
+    let text = [
+        &refused("--title T --priority p2 --question Q", "no-opts"),
+        &refused(
+            "--title T --priority p2 --question Q --option a:One --suggest a",
+            "one-opt",
+        ),
+        &refused(
+            "--title T --priority p2 --question Q --option a:1 --option b:2 \
+             --option c:3 --option d:4 --option e:5 --suggest a",
+            "five-opts",
+        ),
+        &refused(
+            "--title T --priority p2 --question Q --option a:One --option b:Two",
+            "no-suggest",
+        ),
+        &refused(
+            "--title T --priority p2 \
+             --question 'one two three four five six seven eight nine ten' \
+             --option a:Keep --option b:Drop --suggest a",
+            "too-long",
+        ),
+        &refused(
+            "--title T --priority p2 --question 'See #42?' \
+             --option a:Keep --option b:Drop --suggest a",
+            "bare-ask",
+        ),
+        "hgl-ai ask --title T --priority p2 --question 'Keep demo#42?' \
+         --option a:Keep --option b:Drop --suggest a >asked\n",
+        "id=$(head -n 1 asked)\n",
+        &refused("reply $id --body 'See #99.'", "bare-reply"),
+        "hgl-ai ask reply $id \
+         --body 'See demo#99 and https://forge.invalid/demo/issues/99#42.' >replied\n",
+    ]
+    .concat();
+    let r = f.asks(&text, &assign());
+    assert_eq!(questions(&r).len(), 2);
+    for (file, why) in [
+        ("no-opts", "2 to 4 options"),
+        ("one-opt", "2 to 4 options"),
+        ("five-opts", "2 to 4 options"),
+        ("no-suggest", "give --suggest"),
+        ("too-long", "limit of 12"),
+        ("bare-ask", "#42"),
+        ("bare-reply", "#99"),
+    ] {
+        assert!(f.said(file).contains(why), "{file}: {}", f.said(file));
+    }
 }

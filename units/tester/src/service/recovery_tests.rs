@@ -205,7 +205,7 @@ fi
         }
     }));
     let job = lane::Prepared {
-        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), sdk: Default::default(), rustup_home: None, states: Default::default() },
+        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), place: None, sdk: Default::default(), rustup_home: None, states: Default::default() },
         ws,
         recipe: crate::Recipe::parse("repo='demo'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='junit'\nartifacts=['*.xml']").unwrap(),
         opts: driver::Options { release: true, log_dir: dir.clone(), times: 1, ..Default::default() },
@@ -530,8 +530,8 @@ async fn an_outcome_that_lost_the_race_publishes_the_one_that_won() {
     check_ended(&p, h.as_ref(), id).await;
     let saved = get(h.as_ref(), id).await.unwrap().value;
     assert_eq!(saved["steps"], json!([]));
-    let rates = crate::flakes::rates(vec![saved], h.clock().now()).unwrap();
-    assert_eq!(rates, json!({}));
+    let rates = crate::flakes::rates(vec![saved], h.clock().now(), |_| true).unwrap();
+    assert!(rates.is_empty(), "{rates:?}");
 }
 
 #[tokio::test]

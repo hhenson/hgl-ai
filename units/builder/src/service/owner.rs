@@ -95,7 +95,6 @@ impl Kept {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn has(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
     }
@@ -311,6 +310,11 @@ impl Worker {
             match self.free_kept_build(h, &id).await {
                 Ok(true) => {
                     self.kept.0.lock().unwrap().remove(&id);
+                    // A job that still states the result lets the build go itself.
+                    let active = self.active.lock().unwrap();
+                    if !active.contains_key(&id) {
+                        self.live.release(&id);
+                    }
                 }
                 Ok(false) => {}
                 Err(error) => tracing::warn!(%id, %error, "cannot free a kept checkout"),
@@ -376,22 +380,50 @@ impl Worker {
         }
     }
 
-    /// Free the checkouts whose user is an ended build. A former builder took such a one
-    /// after this one had read the record, and could not give it back.
-    pub(super) async fn free_left(&self, h: &dyn Hub) -> Result<()> {
+    /// The builds that have a checkout on this host, by tree's own list.
+    async fn list_build_users(&self) -> Result<BTreeSet<String>> {
         let lane = self.lane.clone();
-        for id in tokio::task::spawn_blocking(move || lane.build_users()).await?? {
+        tokio::task::spawn_blocking(move || lane.build_users()).await?
+    }
+
+    /// Hold checkouts of ended builds from `users`, removing those settled here.
+    async fn hold_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<bool> {
+        let mut handled = Vec::new();
+        let mut held = false;
+        for id in users.iter() {
             // A shell is such a user too. It has no record.
-            let Some(d) = h.doc_get(&key(&id)).await? else {
+            let Some(d) = h.doc_get(&key(id)).await? else {
+                handled.push(id.clone());
                 continue;
             };
             if d.value["host"] == self.lane.cfg.host
                 && !pending(&d.value)
-                && !self.active.lock().unwrap().contains_key(&id)
+                && !self.held_beside(id)
+                && !self.active.lock().unwrap().contains_key(id)
             {
                 self.kept.hold(&d.value);
+                handled.push(id.clone());
+                held = true;
             }
         }
+        for id in handled {
+            users.remove(&id);
+        }
+        Ok(held)
+    }
+
+    async fn free_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<()> {
+        if self.hold_listed(h, users).await? {
+            self.free_kept(h, None).await;
+        }
+        Ok(())
+    }
+
+    /// Free the checkouts whose user is an ended build. A former builder took such a one
+    /// after this one had read the record, and could not give it back.
+    pub(super) async fn free_left(&self, h: &dyn Hub) -> Result<()> {
+        let mut users = self.list_build_users().await?;
+        let _ = self.hold_listed(h, &mut users).await?;
         self.free_kept(h, None).await;
         Ok(())
     }
@@ -447,6 +479,8 @@ impl Worker {
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
         self.check_identity(h.as_ref())?;
         *self.own.lock().unwrap() = Some(h.clone());
+        // Before the first command, and before anything here is ended or freed.
+        let beside = self.look_beside(h.as_ref()).await?;
         let owner = owner_doc(&self.lane.cfg.host);
         let known = match h.doc_get(&owner).await? {
             Some(_) => None,
@@ -459,16 +493,26 @@ impl Worker {
         let cfg = &self.lane.cfg;
         restore_waits(h.as_ref(), &cfg.host, &cfg.waits).await?;
         let lane = self.lane.clone();
+        let gone = beside.gone();
         tokio::task::spawn_blocking(move || {
-            lane.exec
-                .set_owner(i128::from(epoch), generation)
-                .and_then(|()| lane.exec.take_over(&Cancel::default()))
-                .map_err(|e| anyhow::anyhow!("cannot take over: {e:?}"))
+            let take_over = || {
+                lane.exec.set_owner(i128::from(epoch), generation)?;
+                // A process that has just been killed can still hold the records of its
+                // commands. The takeover would leave those alone.
+                for owner in gone {
+                    lane.exec.end_left(owner)?;
+                }
+                lane.exec.take_over(&Cancel::default())
+            };
+            take_over().map_err(|e| anyhow::anyhow!("cannot take over: {e:?}"))
         })
         .await??;
+        self.forget_gone(&beside);
         // Tried again with the kept checkouts. One that cannot be freed must not keep the
         // builder from starting.
-        if let Err(error) = self.lane.reclaim_shells(None) {
+        let lane = self.lane.clone();
+        let shells = tokio::task::spawn_blocking(move || lane.reclaim_shells(None));
+        if let Err(error) = shells.await.unwrap_or_else(|e| Err(e.into())) {
             tracing::warn!(%error, "cannot free the checkout of a shell yet");
         }
         let mut ownership = h.doc_watch(&owner).await?;
@@ -489,10 +533,25 @@ impl Worker {
         };
         alive::drop_old(h.as_ref(), &self.lane.cfg.host).await?;
         let mut late = h.doc_watch(&late_doc(&self.lane.cfg.host)).await?;
+        // Read the working copies before reconciling or dispatching queued builds
+        // (hgl-ai#5257), then free checkouts of builds already ended and of any that
+        // reconciliation ends.
+        let mut listed = self.list_build_users().await;
+        let mut checkouts = match &mut listed {
+            Ok(users) => self.looked("checkouts", self.free_listed(h.as_ref(), users).await),
+            Err(_) => false,
+        };
         self.reconcile_runs(h.clone()).await?;
+        checkouts |= match listed {
+            Ok(mut users) => {
+                let freed = self.free_listed(h.as_ref(), &mut users).await;
+                self.looked("checkouts", freed)
+            }
+            Err(error) => self.looked("checkouts", Err(error)),
+        };
         let mut look = Look {
             queue: false,
-            checkouts: self.looked("checkouts", self.free_left(h.as_ref()).await),
+            checkouts,
         };
         self.signs.lock().await.owner = epoch;
         self.shows.send_replace(Some(epoch));
@@ -548,6 +607,7 @@ impl Worker {
             tokio::select! {
                 result = fence => result,
                 result = joins => result,
+                result = worker.follow_beside(&h, beside) => result,
                 () = waits => unreachable!("the waits are read for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),

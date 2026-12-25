@@ -273,12 +273,13 @@ fn main() -> ExitCode {
 async fn cli() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let json = args.iter().any(|a| a == "--json");
+    let single = args.iter().any(|a| a == "--single-user");
     let args = args
         .iter()
         .map(String::as_str)
-        .filter(|a| *a != "--json")
+        .filter(|a| !matches!(*a, "--json" | "--single-user"))
         .collect::<Vec<_>>();
-    match dispatch(&args, json).await {
+    match dispatch(&args, json, single).await {
         Ok(code) => code,
         Err(e) => {
             if json {
@@ -291,26 +292,55 @@ async fn cli() -> ExitCode {
     }
 }
 
-async fn dispatch(args: &[&str], json: bool) -> Result<ExitCode> {
+async fn dispatch(args: &[&str], json: bool, single: bool) -> Result<ExitCode> {
     if args.first() == Some(&"doctor") {
         let (checks, unreachable) = match args {
+            ["doctor"] if single => {
+                let login = client::single_user::Login::here()?;
+                let mut checks = login.layout();
+                let mut unreachable = false;
+                if !hgl_ai_kit::way::any_fail(&checks) {
+                    let host = login.open()?;
+                    let unstaged = login.unstaged(&host.system(), &host);
+                    let (more, offline) = match unstaged {
+                        Some(rows) => (rows, false),
+                        None => doctor::run(&host).await?,
+                    };
+                    checks.extend(more);
+                    unreachable = offline;
+                }
+                (checks, unreachable)
+            }
+            _ if single => anyhow::bail!("see help doctor"),
             ["doctor"] => doctor::run(&client::Host::open()?).await?,
             ["doctor", "backup", src, pin, rest @ ..] => {
                 use hgl_ai_kit::{Clock, UtcClock};
-                let limit = match rest {
-                    [] => forge::backup::MAX_AGE_SECS,
-                    ["--max-age-secs", limit] => limit.parse()?,
-                    _ => anyhow::bail!("see help doctor"),
-                };
-                (
-                    vec![forge::backup::doctor_check(
-                        src.as_ref(),
-                        pin,
-                        UtcClock.now().timestamp(),
-                        limit,
-                    )],
-                    false,
-                )
+                let (mut limit, mut scratch) = (forge::backup::MAX_AGE_SECS, None);
+                let mut rest = rest;
+                loop {
+                    rest = match rest {
+                        [] => break,
+                        ["--max-age-secs", secs, more @ ..] => {
+                            limit = secs.parse()?;
+                            more
+                        }
+                        ["--verify-restore", dir, more @ ..] => {
+                            scratch = Some(*dir);
+                            more
+                        }
+                        _ => anyhow::bail!("see help doctor"),
+                    };
+                }
+                let mut checks = vec![forge::backup::doctor_check(
+                    src.as_ref(),
+                    pin,
+                    UtcClock.now().timestamp(),
+                    limit,
+                )];
+                if let Some(dir) = scratch {
+                    checks.push(forge::backup::practise(src.as_ref(), pin, dir.as_ref()));
+                }
+                (checks, false)
             }
             _ => anyhow::bail!("see help doctor"),
         };
@@ -332,7 +362,7 @@ async fn dispatch(args: &[&str], json: bool) -> Result<ExitCode> {
     if json {
         MESSAGES.set(Some(vec![]));
     }
-    if args == ["install", "rights"] {
+    if args == ["install", "rights"] && !single {
         let request = rights::Request::read(stdin())?;
         let (_, profile) = plan::profile(&home()?)?;
         profile.validate()?;
@@ -344,11 +374,45 @@ async fn dispatch(args: &[&str], json: bool) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    install(args).await?;
+    let help = args.first() == Some(&"help") || args.contains(&"--help");
+    if single && !help {
+        single_user(args)?;
+    } else {
+        install(args).await?;
+    }
     if let Some(messages) = MESSAGES.take() {
         println!("{}", serde_json::json!({"ok":true,"messages":messages}));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The commands of one person's own Mac. No other command takes `--single-user`.
+fn single_user(args: &[&str]) -> Result<()> {
+    let login = client::single_user::Login::here()?;
+    match args {
+        ["install"] | ["install", "prepare"] => login.prepare(&sys::RealSystem),
+        ["install", "stage"] => login.open()?.stage(input()?),
+        ["install", "apply", rest @ ..] if matches!(rest, [] | ["--bridge-exit-seconds", _]) => {
+            let exit = rest
+                .get(1)
+                .map(|seconds| seconds.parse::<u32>())
+                .transpose();
+            let exit = exit.context("invalid --bridge-exit-seconds")?;
+            let host = login.open()?;
+            whole(login.apply(&host.system(), &host, &host.settings()?, exit))
+        }
+        ["install", "stop", names @ ..] => whole(login.stop(&sys::RealSystem, names)),
+        ["install", "login", account, "--runtime", runtime, rest @ ..]
+            if rest.iter().all(|a| matches!(*a, "--pasted" | "--reauth")) =>
+        {
+            let mut host = login.open()?;
+            let user = host.settings()?.user;
+            let pasted = rest.contains(&"--pasted") || *runtime == "claude";
+            let reauth = rest.contains(&"--reauth");
+            login::install(&mut host, account, runtime, &user, pasted, reauth)
+        }
+        _ => anyhow::bail!("--single-user does not go with this command, see help install"),
+    }
 }
 
 async fn install(args: &[&str]) -> Result<()> {
@@ -360,6 +424,12 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["install", "restore", src, dst, sha] => {
             return forge::backup::transfer(src.as_ref(), dst.as_ref(), Some(sha));
+        }
+        ["install", "restore", src, dst, sha, "--replace"] => {
+            return forge::backup::replace(src.as_ref(), dst.as_ref(), sha);
+        }
+        ["install", "prune-backups", dir, "--keep", keep] => {
+            return forge::backup::prune(dir.as_ref(), keep.parse()?);
         }
         ["install"] | ["install", "prepare"] => Mode::Prepare,
         ["install", "apply"] => Mode::Apply,
@@ -599,11 +669,11 @@ async fn install(args: &[&str]) -> Result<()> {
             }
             return Ok(());
         }
-        ["install", "start", wait, names @ ..] => {
-            let wait = hgl_ai_kit::settings::parse_duration(wait).context("invalid wait")?;
+        ["install", "start", rest @ ..] => {
+            let (wait, names) = start::parse_args(rest)?;
             let host = client::Host::open()?;
             let control = |args: &[&str]| linux::control(&host.home, args);
-            return whole(start::run(&host, names, wait, control).await);
+            return whole(start::run(&host, &names, wait, control).await);
         }
         ["install", "migrate-workers"] => {
             return client::Host::open()?.migrate_workers(false).await;
@@ -655,7 +725,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-pairs < FILE\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-pairs < FILE\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall start [--wait DUR] NAMES...\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall prepare|stage|apply|stop --single-user (a person's own Mac: stage < FILE, apply [--bridge-exit-seconds N], stop [SERVICE...])\ninstall login ACCOUNT --runtime RUNTIME [--pasted] [--reauth] --single-user\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--single-user] [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
             );
             return Ok(());
         }

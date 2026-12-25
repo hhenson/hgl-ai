@@ -1,7 +1,7 @@
 //! The read-only picker from routing/worker.rs. Each offer in the mix is
 //! an ordered group of eligible accounts, in place of a standing seat pool.
 use crate::{
-    Cause, Complexity, Counts, Policy, Refusal, Snapshot, Task, Tuning, UsageRecord,
+    Cause, Complexity, Counts, NotInMix, Policy, Refusal, Snapshot, Task, Tuning, UsageRecord,
     allowance::{Login, Offered},
     cause,
     review_facts::{Change, Fact},
@@ -355,6 +355,26 @@ impl Rules {
             .iter()
             .filter(move |row| row.role == w.role && class.is_none_or(|c| row.class == c))
             .flat_map(|row| &row.models)
+    }
+
+    /// Why no change of room, usage or holds gives this worker a model. An offer
+    /// without an account is none.
+    pub(crate) fn not_in_mix(&self, w: &Worker, class: Option<Complexity>) -> Option<NotInMix> {
+        let refused = |class| {
+            Some(NotInMix {
+                role: w.role.clone(),
+                class,
+            })
+        };
+        let lacks = |class| self.offered(w, class).all(|o| o.accounts.is_empty());
+        if lacks(None) {
+            return refused(None);
+        }
+        let class = class?;
+        if lacks(Some(class)) {
+            return refused(Some(class));
+        }
+        None
     }
 
     /// Whether usage lets this model take work on this account now, and its

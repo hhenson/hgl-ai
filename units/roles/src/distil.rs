@@ -393,7 +393,7 @@ async fn plan(bridge: &Bridge, j: &Job) -> Result<Plan> {
 }
 
 /// A document as the bridge reads it, null where there is none.
-async fn document(bridge: &Bridge, name: &str) -> Result<Value> {
+pub(crate) async fn document(bridge: &Bridge, name: &str) -> Result<Value> {
     let line = relay::own(bridge, "read", &json!({"doc":name})).await;
     let line = line.map_err(|e| anyhow!("{name}: {e}"))?;
     let mut reply: Value = serde_json::from_slice(&line.unwrap_or_default())

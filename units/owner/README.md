@@ -60,7 +60,10 @@ message, request, health check or start. The health check `inputs` names what is
 
 `evt.release.question` becomes a thread as a seat's question does (`src/release.rs`,
 hgl-ai#4346). Its `seat` is `release`. Its `context` is made from the parts of the release,
-with what is missing first, and a `context` of the question's own comes after them.
+with what is missing first, and a `context` of the question's own comes after them. Its
+`context` is bounded by `record_kib` rather than `text_kib`, so a long release note or list
+of what is missing stays in the record for the page; anything past `record_kib` is shortened
+at its end, and `thread show` reads it whole.
 
 - **A yes is taken from the console alone, with `session`,** the name of a session that a passkey
   opened (`req.owner.answer.v2`). From Slack, relayed, or from a page that gives no session it is
@@ -95,8 +98,8 @@ with what is missing first, and a `context` of the question's own comes after th
   The event of a rule that the gate set gives no second one: it has the gate's `request`.
 
 `decide`, `correct` and `strike` go as an answer does, with `evt.owner.decided` in step 4 and no
-note. What the event says is fixed in the pending document before the record is written. An
-answer has its own event and none of these.
+note. What the event says, and the last event's place before it, are fixed in the pending document
+before the record is written. An answer has its own event and none of these.
 
 ## The gate
 
@@ -118,8 +121,9 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 - **The ends:** `done`, `declined`, `refused` with its reason, `replaced` (not by one that is
   refused), `closed` with its thread. A note that is dropped makes its `pass` refused.
 - **A stop:** the act is written down as it goes out before the record says `doing`, under an id made
-  from the thread's and the proposal's. It goes out again as it was written down, and nothing is
-  compared. One that has its end goes out no more.
+  from the thread's and the proposal's, with the last event's place before a decision's event. It goes
+  out again as it was written down, and nothing is compared; a decision's event is looked for on the
+  hub from that place before it goes out again. One that has its end goes out no more.
 - **`rule` and `way`** change one key of the rules (`req.rules.set`); a hold is a rule, and `way` is for
   the keys of `ways` alone. `by`, `thread`, `tapped` and the revision are the unit's, not the model's.
   - The card has `key`, `now` and `then`, read here. At the tap that key is read again. With the same
@@ -468,10 +472,10 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
-| `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
+| `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says and the last event's place before it |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
-| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
+| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
 | `doc.owner.closing.<request>` | The record that a `close` writes, the revision that it writes over, and the seat waiting on an open question that it closes |
 | `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
@@ -488,7 +492,9 @@ in the thread is kept as a plain message. Only the seat that asked withdraws a q
 
 ```
 hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
+                   [--repo REPO] [--issue REPO#N] [--seat SEAT] [--decided] [--limit N | --count]
 hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
+hgl-ai thread show ID [--tail N | --decisions-only]
 hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
                    [--decided] [--via page|slack|terminal] [--limit N] [--after NEXT]
 hgl-ai thread since [D | --after-file FILE] [--limit N]
@@ -512,6 +518,22 @@ hgl-ai thread serve | health
 operator relays them, with `--user` (default `owner`), `--handle` and `--id`. They and `override` connect with `[hub]` of
 the host file, and `serve` with `[owner.hub]`. With no answer in time the outcome is not known:
 ask again with the `--id` that the command prints.
+
+`list` gives the threads that match all of its flags, the most urgent first. `--repo` and `--issue`
+go by the issue that the thread is linked to, in upper or lower case; `find --project` also finds a
+repository that only a message or a change names. `--seat` keeps threads whose asking or owning seat
+matches `SEAT` (a control seat name or a written worker or topic seat). `--decided` keeps a thread
+whose record has a decision that is neither struck nor replaced. `--limit`, 1 or more, keeps the
+first N of what is left. `--count` prints only how many match (with `--json`, `count` and
+`unreadable`) and does not go with `--limit`. `unreadable` names every record that cannot be read,
+whatever the flags.
+
+`show --tail N`, 1 or more, leaves out all messages but the newest N and says how many it left out;
+the rest of the thread stays. With `--json`, `older` counts them too, so `import` refuses such a
+thread as not whole. `show --decisions-only` gives the decisions in the thread's record, those
+struck or replaced too and marked so, or says that there are none; with `--json` it is `thread` (the
+ID), `decisions`, and `partial`, true where older decisions can be missing. Neither goes with the
+other, nor with `--at`, `--before` or `--after`.
 
 `find` and `show --at` ask the unit. D is a day of the machine's own zone, `YYYY-MM-DD`, or a time,
 `YYYYMMDDTHHMMSSZ`; `--to` a day has that day too, and `--around` a day is its noon. `--project` and
@@ -538,7 +560,7 @@ shows the values in force.
 | `decisions_kept` | 50 | 1 to 500 | The decisions in a record, those written last |
 | `changes_kept` | 50 | 1 to 500 | The changes in a record, those recorded last |
 | `proposals_kept` | 50 | 1 to 500 | The proposals in a record, the oldest that have ended dropped first; with as many open, one more is refused |
-| `text_kib` | 16 | 1 to 64 | One text in a record, and the links of one message |
+| `text_kib` | 16 | 1 to 64 | One text in a record, and the links of one message (a release question's `context` uses `record_kib` instead) |
 | `record_kib` | 256 | 64 to 384 | A whole record |
 | `quote_kib` | 256 | 1 to 384 | The question, and the option, as a note quotes them |
 | `answer_wait_seconds` | 300 | 5 to 3600 | A command's wait for the unit |

@@ -3,8 +3,11 @@
 //! `doc.usage.account.<runtime>.<account>`. Counts `evt.roles.run.v2` by the bindings of
 //! `evt.bridge.seat.v1` and states `evt.usage.cost.v1` ([`crate::task`]). Keeps
 //! `doc.usage.seat.control.<name>` from those runs and `evt.bridge.turn`, v2 and v3
-//! ([`crate::seat`]), and folds `doc.usage.model.<account>.<model>` and
-//! `doc.usage.host.<host>` from EVT ([`crate::rollup`]).
+//! ([`crate::seat`]), publishes `evt.usage.spent.v1` on allowance-spent turns
+//! ([`crate::spent`]), folds `doc.usage.cost.<repo>.<pr>` per pull request from turns,
+//! runs, receipts, escaped defects, landings, and forge PR events ([`crate::cost`]), and
+//! folds `doc.usage.model.<account>.<model>` and `doc.usage.host.<host>` from EVT
+//! ([`crate::rollup`]).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -19,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::cost;
 use crate::fold::{
     AccountReading, FoldOutcome, advance_override_place, apply_rewrite, fold_reading,
     parse_override_item,
@@ -27,6 +31,7 @@ use crate::record::{UsageBucket, rewrite_doc_name, usage_doc_name};
 use crate::rollup;
 use crate::schema;
 use crate::seat;
+use crate::spent;
 use crate::store;
 use crate::task;
 use crate::way::{NO_RECORD, REWRITE as REWRITE_WAY};
@@ -76,8 +81,10 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
     let svc = UsageService::with_seat_days(seat_days);
     let ready = async {
         svc.settle_all_pending(hub.as_ref()).await?;
+        cost::settle_pending(hub.as_ref()).await?;
         task::count_history(hub.as_ref()).await?;
         seat::count_history(hub.as_ref(), seat_days).await?;
+        cost::count_history(hub.as_ref()).await?;
         rollup::count_history(hub.as_ref()).await
     };
     if let Err(err) = ready.await {
@@ -93,10 +100,11 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
             task::RUN,
             task::SEAT,
             seat::TURN,
-            rollup::RECEIPT,
-            rollup::ESCAPED,
+            cost::RECEIPT,
+            cost::ESCAPED,
+            cost::LANDED,
+            cost::PR,
             rollup::ISSUE,
-            rollup::LANDED,
         ])
         .ways(&[REWRITE_WAY])
         .start(svc)
@@ -279,6 +287,28 @@ impl UsageService {
         match rollup::count(hub, &event).await {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
+            Err(e) => Handled::Stuck(format!("{e:#}")),
+        }
+    }
+
+    async fn handle_cost(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        let change = match cost::read(msg) {
+            Ok(Some(change)) => change,
+            Ok(None) => return Handled::Done,
+            Err(why) => return Handled::Refused(why),
+        };
+        let _guard = self.write_lock.lock().await;
+        match cost::count(hub, &change).await {
+            Ok(Ok(())) => Handled::Done,
+            Ok(Err(why)) => Handled::Refused(why),
+            Err(e) => Handled::Stuck(format!("{e:#}")),
+        }
+    }
+
+    async fn handle_spent(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        let _guard = self.write_lock.lock().await;
+        match spent::publish_if_spent(hub, msg).await {
+            Ok(_) => Handled::Done,
             Err(e) => Handled::Stuck(format!("{e:#}")),
         }
     }
@@ -688,6 +718,14 @@ impl UsageService {
     }
 }
 
+fn merge_handled(first: Handled, second: Handled) -> Handled {
+    match (first, second) {
+        (Handled::Stuck(e), _) | (_, Handled::Stuck(e)) => Handled::Stuck(e),
+        (Handled::Refused(why), _) | (_, Handled::Refused(why)) => Handled::Refused(why),
+        (Handled::Done, Handled::Done) => Handled::Done,
+    }
+}
+
 #[async_trait]
 impl Unit for UsageService {
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
@@ -695,25 +733,61 @@ impl Unit for UsageService {
         match msg.env.kind.as_str() {
             "evt.bridge.account" => self.handle_account(hub, msg).await,
             "evt.usage.override" => self.handle_override(hub, msg).await,
-            task::SEAT => match self.handle_task(hub, msg).await {
-                Handled::Done => self.handle_rollup(hub, msg).await,
-                other => other,
-            },
-            // A run is of a task or of a control seat, never of both.
-            task::RUN => match self.handle_task(hub, msg).await {
-                Handled::Done => match self.handle_seat(hub, msg).await {
-                    Handled::Done => self.handle_rollup(hub, msg).await,
-                    other => other,
-                },
-                other => other,
-            },
-            seat::TURN => match self.handle_seat(hub, msg).await {
-                Handled::Done => self.handle_rollup(hub, msg).await,
-                other => other,
-            },
-            rollup::RECEIPT | rollup::ESCAPED | rollup::ISSUE | rollup::LANDED => {
-                self.handle_rollup(hub, msg).await
+            task::SEAT => {
+                let first = self.handle_task(hub, msg).await;
+                if matches!(first, Handled::Stuck(_)) {
+                    return first;
+                }
+                let second = self.handle_rollup(hub, msg).await;
+                merge_handled(first, second)
             }
+            // A run is of a task or of a control seat, never of both. Each projection validates
+            // the message on its own, so a refusal in task or seat (e.g., an out-of-order sum
+            // overflow) still lets cost and rollup resolve their own EVT-order state.
+            task::RUN => {
+                let first = self.handle_task(hub, msg).await;
+                if matches!(first, Handled::Stuck(_)) {
+                    return first;
+                }
+                let second = self.handle_seat(hub, msg).await;
+                if matches!(second, Handled::Stuck(_)) {
+                    return second;
+                }
+                let third = self.handle_cost(hub, msg).await;
+                if matches!(third, Handled::Stuck(_)) {
+                    return third;
+                }
+                let fourth = self.handle_rollup(hub, msg).await;
+                merge_handled(merge_handled(merge_handled(first, second), third), fourth)
+            }
+            seat::TURN => {
+                let first = self.handle_seat(hub, msg).await;
+                if matches!(first, Handled::Stuck(_)) {
+                    return first;
+                }
+                if first == Handled::Done {
+                    let spent = self.handle_spent(hub, msg).await;
+                    if !matches!(spent, Handled::Done) {
+                        return spent;
+                    }
+                }
+                let second = self.handle_cost(hub, msg).await;
+                if matches!(second, Handled::Stuck(_)) {
+                    return second;
+                }
+                let third = self.handle_rollup(hub, msg).await;
+                merge_handled(merge_handled(first, second), third)
+            }
+            cost::RECEIPT | cost::ESCAPED | cost::LANDED => {
+                let first = self.handle_cost(hub, msg).await;
+                if matches!(first, Handled::Stuck(_)) {
+                    return first;
+                }
+                let second = self.handle_rollup(hub, msg).await;
+                merge_handled(first, second)
+            }
+            cost::PR => self.handle_cost(hub, msg).await,
+            rollup::ISSUE => self.handle_rollup(hub, msg).await,
             other => Handled::Refused(format!("{other} is not read by usage")),
         }
     }

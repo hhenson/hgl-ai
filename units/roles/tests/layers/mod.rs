@@ -90,23 +90,28 @@ fn ordered(prompt: &str, parts: &[&str]) {
 
 const HEAD: &str = "Context: the core layer, `core.md` in wrapper, blob ";
 
-/// A new session of `role` has the three layers before all else.
+const WAYS: &str = "The owner's ways of working, at revision 42";
+
+/// A new session of `role` has the three layers before all else, and then the owner's ways
+/// where the role writes to the owner.
 fn starts(f: &Fixture, role: &str, mut req: Value) {
     let [wrapper, project] = f.layered();
     req.as_object_mut().unwrap().remove("layers");
+    let mut given = contract("roles/cmd.roles.turn.v2.examples/ok/ways-first-in-session.json");
+    req["ways"] = given["request"]["ways"].take();
     let context = places(role);
     let (r, prompt) = if role == "triage" {
         f.run_told(&req, &PLAIN, |bridge| rules(bridge, &context))
     } else {
         f.placed(&req, &context)
     };
-    let parts = [
-        HEAD,
-        "Core, old.",
-        "Project, old.",
-        "Role, old.",
-        "You are seat",
-    ];
+    let mut parts = vec![HEAD, "Core, old.", "Project, old.", "Role, old."];
+    if matches!(role, "reviewer" | "triage") {
+        assert!(!prompt.contains(WAYS), "{prompt}");
+    } else {
+        parts.push(WAYS);
+    }
+    parts.push("You are seat");
     ordered(&prompt, &parts);
     let all = json!({"core":wrapper,"project":project,"role":wrapper});
     assert_eq!(r["layers"], all, "{role}");

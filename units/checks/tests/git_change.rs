@@ -1246,3 +1246,136 @@ fn leading_checks_group_matches_direct_for_checkout_request_and_errors() {
         assert_output(repo.command().args(args).output().unwrap(), 1, &[fragment]);
     }
 }
+
+#[test]
+fn health_reports_git_one_area_and_schemas_in_both_forms() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let repo = Fixture::new();
+    let mut contracts = hgl_ai_kit::testing::player::Contracts::built().unwrap();
+
+    let direct_json = assert_output(
+        repo.command().args(["health", "--json"]).output().unwrap(),
+        0,
+        &[],
+    );
+    let grouped_json = assert_output(
+        repo.command()
+            .args(["checks", "health", "--json"])
+            .output()
+            .unwrap(),
+        0,
+        &[],
+    );
+    assert_eq!(grouped_json, direct_json);
+    let value: serde_json::Value = serde_json::from_str(&direct_json.0).unwrap();
+    let errors = contracts.check("health.v1", &value);
+    assert!(errors.is_empty(), "{errors:?}: {value}");
+    assert_eq!(value["unit"], "checks");
+    let checks = value["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    for (i, name) in ["git", "one-area", "schemas"].into_iter().enumerate() {
+        assert_eq!(checks[i]["name"], name);
+        assert_eq!(checks[i]["level"], "ok");
+    }
+
+    let direct_text = assert_output(
+        repo.command().args(["health"]).output().unwrap(),
+        0,
+        &["ok   git:", "ok   one-area:", "ok   schemas:"],
+    );
+    let grouped_text = assert_output(
+        repo.command().args(["checks", "health"]).output().unwrap(),
+        0,
+        &["ok   git:", "ok   one-area:", "ok   schemas:"],
+    );
+    assert_eq!(grouped_text, direct_text);
+
+    // Missing `git` on PATH fails the `git` check while keeping `one-area` and `schemas` ok.
+    let empty_path = tempfile::tempdir().unwrap();
+    let direct_missing = assert_output(
+        repo.command()
+            .env("PATH", empty_path.path())
+            .args(["health", "--json"])
+            .output()
+            .unwrap(),
+        1,
+        &["a check failed"],
+    );
+    let grouped_missing = assert_output(
+        repo.command()
+            .env("PATH", empty_path.path())
+            .args(["checks", "health", "--json"])
+            .output()
+            .unwrap(),
+        1,
+        &["a check failed"],
+    );
+    assert_eq!(grouped_missing, direct_missing);
+    let missing_val: serde_json::Value = serde_json::from_str(&direct_missing.0).unwrap();
+    let errors = contracts.check("health.v1", &missing_val);
+    assert!(errors.is_empty(), "{errors:?}: {missing_val}");
+    assert_eq!(missing_val["checks"][0]["level"], "fail");
+    assert!(missing_val["checks"][0]["fix"].is_string());
+    assert_eq!(missing_val["checks"][1]["level"], "ok");
+    assert_eq!(missing_val["checks"][2]["level"], "ok");
+
+    let direct_missing_text = assert_output(
+        repo.command()
+            .env("PATH", empty_path.path())
+            .args(["health"])
+            .output()
+            .unwrap(),
+        1,
+        &["FAIL git:", "; fix: ", "ok   one-area:", "ok   schemas:"],
+    );
+    let grouped_missing_text = assert_output(
+        repo.command()
+            .env("PATH", empty_path.path())
+            .args(["checks", "health"])
+            .output()
+            .unwrap(),
+        1,
+        &["FAIL git:", "; fix: ", "ok   one-area:", "ok   schemas:"],
+    );
+    assert_eq!(grouped_missing_text, direct_missing_text);
+
+    // Both bare `health` and grouped `checks health` reject extra args and `--request` with Usage.
+    for args in [
+        &["health", "extra"][..],
+        &["checks", "health", "extra"][..],
+        &["health", "--root", "."][..],
+        &["checks", "health", "--root", "."][..],
+    ] {
+        let out = repo.command().args(args).output().unwrap();
+        let (stdout, _) = assert_output(out, 2, &["usage: hgl-ai checks health"]);
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+    }
+
+    let run_stdin = |args: &[&str], body: &str| {
+        let mut child = repo
+            .command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(body.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    for (args, stdin) in [
+        (&["health", "--request", "-"][..], "{}"),
+        (&["health", "--request", "-"], "{"),
+        (&["checks", "health", "--request", "-"], "{}"),
+        (&["checks", "health", "--request", "-"], "{"),
+        (&["health", "--request", "missing.json"], ""),
+        (&["checks", "health", "--request", "missing.json"], ""),
+        (&["--request", "missing.json", "health"], ""),
+    ] {
+        let out = run_stdin(args, stdin);
+        let (stdout, _) = assert_output(out, 2, &["takes no --request"]);
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+    }
+}

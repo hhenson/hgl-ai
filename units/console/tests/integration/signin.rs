@@ -138,24 +138,39 @@ async fn a_restart_keeps_the_sign_in_and_a_sign_out_ends_it() {
     // The passkey is known too.
     let mut fresh = Browser::new(&base);
     assert_eq!(sign_in(&mut fresh, &mut passkey).await.status(), 200);
+    let second = futures::StreamExt::next(&mut watch).await.unwrap().unwrap();
+    assert_ne!(second.name, doc.name);
 
     // A lost device's passkey is taken off beside the service, and its sign-in ends.
     let (mut lost, _) = signed_in(&base).await;
-    let passkeys = |args: &str| {
+    let ran = |args: &str| {
         let run = console(&h, args).output().unwrap();
         assert!(run.status.success(), "{run:?}");
         let text = String::from_utf8(run.stdout).unwrap();
         let (_, said) = text.split_once(SAYS).unwrap();
         serde_json::from_str::<serde_json::Value>(said).unwrap()
     };
-    let all = passkeys("--json passkeys");
+    let all = ran("--json passkeys");
     assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
     assert_eq!(lost.get("/api/session").await.status(), 200);
-    passkeys(&format!(
+    ran(&format!(
         "--json passkeys remove {}",
         all[1]["id"].as_str().unwrap()
     ));
     assert_eq!(lost.get("/api/session").await.status(), 401);
+    assert_eq!(b.get("/api/session").await.status(), 200);
+
+    // One sign-in alone is revoked beside the service, with the rights that it has.
+    let id = second.name.strip_prefix(sessions).unwrap();
+    let listed = ran("--json sessions");
+    assert!(
+        listed.as_array().unwrap().iter().any(|s| s["id"] == id),
+        "{listed}"
+    );
+    assert_eq!(fresh.get("/api/session").await.status(), 200);
+    let gone = ran(&format!("--json sessions revoke {id}"));
+    assert_eq!(gone["signed_out"], true, "{gone}");
+    assert_eq!(fresh.get("/api/session").await.status(), 401);
     assert_eq!(b.get("/api/session").await.status(), 200);
 
     let r = b.post_form("/auth/signout", &[], Some(ORIGIN)).await;

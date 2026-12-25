@@ -159,6 +159,17 @@ impl RunState {
         self.holds.iter().find(|h| h.covers(cfg, task))
     }
 
+    /// Whether a model may start for the seat now, and the vendor account
+    /// fingerprint from the login reading that allows it (hgl-ai#5247).
+    pub fn admit(
+        &self,
+        cfg: &SeatConfig,
+        task: &Value,
+        now: Time,
+    ) -> std::result::Result<Option<String>, accounts::Bar> {
+        self.logins.admit(cfg, task, self, now)
+    }
+
     /// Why no model may start for the seat now, whatever holds there are.
     pub fn barred(&self, cfg: &SeatConfig, task: &Value, now: Time) -> Option<accounts::Bar> {
         self.logins.bar(cfg, task, self, now)

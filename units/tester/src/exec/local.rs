@@ -68,6 +68,8 @@ pub struct Local {
     pub launcher: Launcher,
     pub input_root: PathBuf,
     pub inputs: BTreeMap<PathBuf, Input>,
+    /// Where the scratch of this run is, if that is outside the tester's root.
+    pub place: Option<crate::lane::scratch::Place>,
     pub sdk: BTreeMap<String, String>,
     /// The host's rustup home, which each step may read. Never one that a recipe names.
     pub rustup_home: Option<PathBuf>,
@@ -115,9 +117,10 @@ pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
     }
     Ok(commands)
 }
-/// The directory of an SDK that a step may read whole. One that holds `work`, a run's
-/// directory below the tester's root, would show the step what other runs keep there.
-fn sdk_directory(configured: Option<&String>, work: &Path) -> std::io::Result<PathBuf> {
+/// The directory of an SDK that a step may read whole. One that holds one of
+/// `kept`, a run's directory or the tester's root, would show the step what other runs keep
+/// there.
+fn sdk_directory(configured: Option<&String>, kept: &[&Path]) -> std::io::Result<PathBuf> {
     let refused = |why: &str| Err(std::io::Error::other(why));
     let Some(dir) = configured.map(Path::new) else {
         return refused("not configured");
@@ -127,7 +130,7 @@ fn sdk_directory(configured: Option<&String>, work: &Path) -> std::io::Result<Pa
     }
     // cap takes no link, and a host may configure one.
     let dir = dir.canonicalize()?;
-    if work.starts_with(&dir) {
+    if kept.iter().any(|kept| kept.starts_with(&dir)) {
         return refused("its path in [tester.sdk] holds the tester's root");
     }
     Ok(dir)
@@ -156,8 +159,10 @@ impl Local {
         launch.registration = step.slice.clone();
         launch.log_budget = step.log_budget;
         launch.packed = true;
+        let mut kept = vec![self.input_root.as_path()];
+        kept.extend(self.place.as_ref().map(|place| place.root.as_path()));
         for name in &step.sdks {
-            let dir = sdk_directory(self.sdk.get(name), &self.input_root)
+            let dir = sdk_directory(self.sdk.get(name), &kept)
                 .map_err(|e| std::io::Error::other(format!("needs sdk:{name}: {e}")))?;
             launch.readable.push(dir);
         }
@@ -232,6 +237,9 @@ impl Executor for Local {
             &path,
             Path::new(super::launch::packed::TAR),
         ))
+    }
+    fn no_room(&self, log: &[u8]) -> Option<String> {
+        self.place.as_ref()?.spoiled(log)
     }
     fn verify_retry(&self) -> bool {
         self.inputs
@@ -706,7 +714,7 @@ fn an_sdk_is_an_absolute_directory_that_does_not_hold_the_testers_root() {
         std::os::unix::fs::symlink(to, &link).unwrap();
         link
     };
-    let of = |path: &Path| sdk_directory(Some(&path.display().to_string()), &work);
+    let of = |path: &Path| sdk_directory(Some(&path.display().to_string()), &[&work]);
     assert_eq!(of(&sdk).unwrap(), sdk);
     assert_eq!(of(&link("to-sdk", &sdk)).unwrap(), sdk);
     // This one exists, wherever the test runs.
@@ -722,7 +730,7 @@ fn an_sdk_is_an_absolute_directory_that_does_not_hold_the_testers_root() {
         assert!(e.contains("holds the tester's root"), "{e}");
     }
     assert!(of(&at.join("absent")).is_err());
-    assert!(sdk_directory(None, &work).is_err());
+    assert!(sdk_directory(None, &[&work]).is_err());
 }
 
 #[test]

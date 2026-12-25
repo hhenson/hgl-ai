@@ -56,7 +56,7 @@ pub struct Figures {
     pub most_quoted: usize,
     /// The most characters of a title, an option line or a sanitized name.
     pub short: usize,
-    /// The console, whose `/t/<thread>` a comment links to.
+    /// The console, whose `/#thread/<thread>` a comment links to.
     pub console_url: Option<String>,
 }
 
@@ -206,6 +206,9 @@ struct Begun {
     to: Vec<Issue>,
     /// When it was last sent.
     sent: Time,
+    /// Confirmed time of HTTP dispatch, or recovery time when dispatch was uncertain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatched_at: Option<Time>,
 }
 
 /// The document of a decision.
@@ -278,6 +281,7 @@ impl<'a> Words<'a> {
             Some(begun) => {
                 if sending {
                     begun.sent = now;
+                    begun.dispatched_at = None;
                 }
                 if !begun.to.contains(on) {
                     begun.to.push(on.clone());
@@ -289,8 +293,19 @@ impl<'a> Words<'a> {
                 first: of.first.clone(),
                 to: vec![on.clone()],
                 sent: now,
+                dispatched_at: (!sending).then_some(now),
             }),
         }
+        self.save(known).await
+    }
+
+    /// Records the confirmed HTTP dispatch time, or a recovery anchor when uncertain.
+    async fn dispatched(&mut self, at: &At, sent_at: Time) -> Result<(), HubError> {
+        let mut known = self.known.clone();
+        let Some(begun) = known.begun.iter_mut().find(|begun| begun.at == *at) else {
+            return Ok(());
+        };
+        begun.dispatched_at = Some(sent_at);
         self.save(known).await
     }
 
@@ -307,19 +322,44 @@ impl<'a> Words<'a> {
     }
 
     /// Whether the forge has this comment there. An error: it does not say yet.
-    async fn there(&self, ingress: &Ingress, begun: &Begun, on: &Issue) -> Result<bool, String> {
+    async fn there(
+        &mut self,
+        ingress: &Ingress,
+        begun: &Begun,
+        on: &Issue,
+    ) -> Result<bool, String> {
         let settle = chrono::Duration::seconds(ingress.writes.settle_s().into());
         // One with no answer can still arrive for so long, also after the forge has read
         // its answer to this question. So the time before the question counts.
-        let over = self.hub.clock().now() >= begun.sent + settle;
+        let read_at = self.hub.clock().now();
         match lacking(ingress, on, &marker(&begun.event)).await {
             Ok(None) => {
                 // The copy can have read the issue before the forge showed the comment.
                 ingress.changed(&on.repo, on.issue);
                 Ok(true)
             }
-            Ok(Some(_)) if over => Ok(false),
-            _ => Err(UNSURE.into()),
+            Ok(Some(_)) => {
+                let dispatched_at = self
+                    .known
+                    .begun
+                    .iter()
+                    .find(|entry| entry.at == begun.at)
+                    .and_then(|entry| entry.dispatched_at);
+                let Some(since) = dispatched_at else {
+                    // Dispatch time was never persisted (e.g. a stop during a delayed hub save
+                    // or HTTP call, or a failed timestamp save): anchor settlement at recovery
+                    // so a later check cannot ignore an in-flight comment.
+                    let now = self.hub.clock().now();
+                    let _ = self.dispatched(&begun.at, now).await;
+                    return Err(UNSURE.into());
+                };
+                if read_at >= since + settle {
+                    Ok(false)
+                } else {
+                    Err(UNSURE.into())
+                }
+            }
+            Err(_) => Err(UNSURE.into()),
         }
     }
 
@@ -992,7 +1032,7 @@ async fn record(
             return Err(BEHIND.into());
         }
     }
-    if let Some(words) = &words {
+    if let Some(words) = &mut words {
         let mut unsure = Vec::new();
         for (begun, on) in &earlier {
             if item.to.contains(on) {
@@ -1223,18 +1263,35 @@ async fn post(
         let begun = words.begin(*of, issue, true).await;
         begun.map_err(|_| Failed::Hub(HUB.into()))?;
     }
+    let sent_at = ingress.hub.clock().now();
     let sent = landings::send(repo, Method::Post, path, &body, &what).await;
     // Also after an error, which can be a lost answer, and before the hub can fail.
     ingress.changed(&issue.repo, issue.issue);
-    let status = sent.map_err(Failed::Forge)?;
+    let status = match sent {
+        Ok(status) => status,
+        Err(why) => {
+            if let Some((words, of)) = &mut words {
+                let _ = words.dispatched(of.at, sent_at).await;
+            }
+            return Err(Failed::Forge(why));
+        }
+    };
     // The forge took nothing, so this try leaves no comment that may be there. One of an
     // earlier try still may. Any other failure can come after the comment was made.
-    if (400..500).contains(&status)
-        && status != 408
-        && let (Some((words, _)), Some(before)) = (&mut words, before)
+    if (400..500).contains(&status) && status != 408 {
+        if let (Some((words, _)), Some(before)) = (&mut words, before) {
+            let saved = words.save(before).await;
+            saved.map_err(|_| Failed::Hub(HUB.into()))?;
+        }
+    } else if let Err(why) = landings::taken(status, &what) {
+        if let Some((words, of)) = &mut words {
+            let _ = words.dispatched(of.at, sent_at).await;
+        }
+        return Err(Failed::Forge(why));
+    } else if let Some((words, of)) = &mut words
+        && *issue != of.first
     {
-        let saved = words.save(before).await;
-        saved.map_err(|_| Failed::Hub(HUB.into()))?;
+        let _ = words.dispatched(of.at, sent_at).await;
     }
     landings::taken(status, &what).map_err(Failed::Forge)?;
     match held {

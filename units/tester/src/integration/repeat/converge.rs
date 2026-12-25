@@ -35,8 +35,8 @@ async fn a_conflict_at_any_write_of_a_run_loses_no_flag_outcome_or_flake_sample(
         }
         assert_eq!(events(&p, "evt.tester.verdict").len(), 1);
         assert!(events(&p, "evt.tester.not_run").is_empty());
-        let rates = crate::flakes::rates(vec![run.clone()], h.clock().now()).unwrap();
-        assert_eq!(rates["demo/builder"][0]["runs"], 1, "write {writes}");
+        let rates = crate::flakes::rates(vec![run.clone()], h.clock().now(), |_| true).unwrap();
+        assert_eq!(rates["demo/builder"][0].runs, 1, "write {writes}");
         assert_eq!(run["flakes"]["min_runs"], 20);
         if !cut.competed() {
             // Every write of the run has had its turn.

@@ -47,6 +47,7 @@ async fn woken(p: &Player, ctx: &Ctx, n: usize) {
     let watch = tokio::spawn(hgl_ai_coordinator::watch(
         ctx.hub.clone(),
         Default::default(),
+        Default::default(),
     ));
     p.hub.until(|_| all().len() >= n).await;
     watch.abort();

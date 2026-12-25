@@ -6,7 +6,7 @@
 //! A task that is due a worker before state has its document waits in the
 //! same list, for the document's own fold (#3559). State writes a timeline
 //! before the task's document, so neither stands for the other.
-use crate::{Live, Task, timeline};
+use crate::{Kept, Live, Task, timeline};
 use anyhow::Result;
 use futures::{StreamExt, stream::SelectAll};
 use hgl_ai_kit::{About, Check, Draft, Hub, HubError};
@@ -266,15 +266,15 @@ async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
 
 /// Wake each parked row, each ask, bind and operator's step that is due again,
 /// and the tasks that wait for an allowance or for the owner.
-pub async fn watch(hub: Arc<dyn Hub>, tuning: Live) -> Result<()> {
+pub async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Result<()> {
     tokio::select! {
         ended = folds(hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::LAND, hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::STEP, hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::BIND, hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::RUN, hub.clone()) => ended,
-        ended = crate::question::watch(hub.clone(), tuning) => ended,
-        ended = crate::allowance::watch(hub) => ended,
+        ended = crate::question::watch(hub.clone(), tuning, kept.clone()) => ended,
+        ended = crate::allowance::watch(hub, kept) => ended,
     }
 }
 

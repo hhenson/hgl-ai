@@ -1,7 +1,8 @@
 //! The coordinator's worker pool. Only dispatch crosses the hub boundary.
-mod accounts;
+pub mod accounts;
 mod again;
 mod allowance;
+pub mod blocked;
 mod cap;
 mod cause;
 mod class;
@@ -9,6 +10,7 @@ mod dispatch;
 mod events;
 mod evidence;
 mod evt;
+pub mod health;
 mod lander;
 pub mod one_more;
 mod proof;
@@ -26,6 +28,7 @@ mod standing;
 pub mod step;
 mod tier;
 mod timeline;
+pub mod triage;
 mod tuning;
 mod unrun;
 mod wake;

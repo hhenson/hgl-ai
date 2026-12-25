@@ -847,6 +847,17 @@ impl History {
         self.head.through
     }
 
+    /// The EVT and the place up to which this copy has every event from the
+    /// first, with no earlier EVT lost. `None` once an earlier EVT is gone.
+    pub fn whole_through(&self) -> Option<(Time, u64)> {
+        let head = &self.head;
+        head.before.is_none().then(|| {
+            let first = head.missing.first();
+            let through = first.map_or(head.through, |&(a, _)| a - 1);
+            (head.made, through)
+        })
+    }
+
     /// The facts that name this pull request, in the order of their places.
     pub async fn of_pull(&mut self, repo: &str, pr: u64) -> Result<Vec<Message>> {
         let wanted = BTreeSet::from([subject(Some(repo), Some(pr))]);

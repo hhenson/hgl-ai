@@ -10,5 +10,6 @@ consumes = [
   "evt.release.stopped.v1",
   "evt.scheduler.tick.v1", "evt.owner.answer.v1",
   "override-record.v1", "doc.rules.v2", "doc.builder.build.v2", "doc.tester.run.v2",
+  "doc.state.task.v1", "doc.state.host.v1", "doc.state.day.v1",
 ]
 commands = ["notifier", "report"]

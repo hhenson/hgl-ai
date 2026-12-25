@@ -12,7 +12,7 @@
 //!   document is seen to differ.
 //! - New work goes out only by a reading that began after its task's journal was
 //!   loaded, whether or not it takes a place. Else the task is judged again.
-use super::held::{Pulls, Seats, Sets, Tasks};
+use super::held::{Pulls, Questions, Seats, Sets, Tasks};
 use super::*;
 use hgl_ai_kit::HeldDocs;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -237,7 +237,7 @@ struct Once {
     seats: OnceCell<Arc<Seated>>,
     tasks: OnceCell<Arc<Tasks>>,
     pulls: OnceCell<Arc<Pulls>>,
-    questions: OnceCell<Arc<Vec<Value>>>,
+    questions: OnceCell<Arc<Questions>>,
     texts: Mutex<BTreeMap<Task, Arc<Text>>>,
     usage: OnceCell<Vec<crate::UsageRecord>>,
 }
@@ -343,6 +343,11 @@ impl Reading {
         Ok(self.seat_documents(hub).await?.seats.snapshot(named))
     }
 
+    /// The tasks that the bridges show with a worker that is not cleared.
+    pub(crate) async fn with_worker(&self, hub: &dyn Hub) -> Result<BTreeSet<Task>> {
+        Ok(self.seat_documents(hub).await?.seats.with_worker())
+    }
+
     /// A seat's document was read by itself. If the reading has another, it is old.
     pub(super) fn seen(&self, key: &str, doc: Option<&Value>) {
         let mut state = lock(&self.state);
@@ -365,12 +370,12 @@ impl Reading {
         Ok(answer?)
     }
 
-    /// Every open question to the owner, as its thread.
-    pub(super) async fn questions(&self, hub: &dyn Hub) -> Result<Arc<Vec<Value>>> {
+    /// Every open question to the owner.
+    pub(crate) async fn questions(&self, hub: &dyn Hub) -> Result<Arc<Questions>> {
         let once = self.once();
         let read = once.questions.get_or_try_init(|| async {
             let (open, _) = self.kept.sets.questions.newest(hub).await?;
-            anyhow::Ok(Arc::new(open.threads()))
+            anyhow::Ok(open)
         });
         Ok(read.await?.clone())
     }

@@ -12,7 +12,7 @@ use serde_json::Value;
 
 /// Why `note send` is refused: the owner reads the thread, and the coordinator waits for
 /// nothing from this turn.
-pub const NO_NOTE: &str = "a turn for the owner's words sends no note. Say it to the owner \
+pub const NO_NOTE: &str = "this turn sends no note. Say it to the owner \
      with `hgl-ai ask reply ID --body-file -`";
 
 /// Why `note send` is refused when the operator closed the question with no answer.

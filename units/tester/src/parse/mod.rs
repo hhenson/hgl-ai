@@ -224,6 +224,24 @@ pub fn parse(
     p
 }
 
+fn shift_offsets(p: &mut Parsed, offset: u64) {
+    if offset == 0 {
+        return;
+    }
+    for t in &mut p.tests {
+        if t.source.is_none() {
+            t.start += offset;
+            t.end += offset;
+        }
+    }
+    for f in p.errors.iter_mut().chain(&mut p.warnings) {
+        if f.source.is_none() {
+            f.start += offset;
+            f.end += offset;
+        }
+    }
+}
+
 /// The tests of a log in which one failed, by whichever test tool wrote it: for a step whose
 /// own parser found none (hgl-ai#4205). `times` the step ran, one log after the other, and
 /// each one's result of a test counts.
@@ -235,6 +253,38 @@ pub fn failed_tests(log: &[u8], times: u32) -> Option<Parsed> {
             p.dedupe(ParserKind::Lines);
         }
         p.has_failed().then_some(p)
+    })
+}
+
+/// Like [`failed_tests`], over disjoint `(offset, bytes)` slices of one log so open
+/// failure sections end at each slice boundary and never span supervisor diagnostics
+/// between repetitions.
+pub(crate) fn failed_tests_in_slices(slices: &[(u64, &[u8])], times: u32) -> Option<Parsed> {
+    if let [(offset, slice)] = slices {
+        let mut p = failed_tests(slice, times)?;
+        shift_offsets(&mut p, *offset);
+        return Some(p);
+    }
+    let tools = [cargo::parse, ctest::parse, pytest::parse, hgltest::parse];
+    tools.iter().find_map(|parse| {
+        let mut combined = Parsed::default();
+        for &(offset, slice) in slices {
+            let mut p = parse(slice);
+            shift_offsets(&mut p, offset);
+            combined.tests.extend(p.tests);
+            combined.errors.extend(p.errors);
+            combined.warnings.extend(p.warnings);
+            combined.unnamed.0 += p.unnamed.0;
+            combined.unnamed.1 += p.unnamed.1;
+            combined.unnamed.2 += p.unnamed.2;
+            if p.cache.is_some() {
+                combined.cache = p.cache;
+            }
+        }
+        if times <= 1 {
+            combined.dedupe(ParserKind::Lines);
+        }
+        combined.has_failed().then_some(combined)
     })
 }
 
@@ -365,5 +415,16 @@ mod tests {
         let s = "é".repeat(MAX_MESSAGE);
         let c = clip(&s);
         assert!(c.len() <= MAX_MESSAGE + 3 && c.ends_with('…'));
+    }
+
+    #[test]
+    fn failed_tests_keeps_warnings_and_errors() {
+        let log = b"warning: check this\ntest a ... FAILED\n";
+        let parsed = failed_tests(log, 1).unwrap();
+        assert_eq!(parsed.tests.len(), 1);
+        assert_eq!(parsed.tests[0].name, "a");
+        assert_eq!(parsed.warnings.len(), 1);
+        assert_eq!(parsed.warnings[0].message, "check this");
+        assert_eq!(failed_tests_in_slices(&[(0, log)], 1), Some(parsed));
     }
 }

@@ -15,14 +15,21 @@ use super::{Config, auth};
 use hgl_ai_kit::adaptor::binding::account_ok;
 use hgl_ai_kit::adaptor::unattended;
 
-/// The most time a sign-in may take, from the start of the CLI.
+/// The default most time a sign-in may take, from the start of the CLI.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The sign-in deadline from `cfg.login_timeout()`.
+pub fn deadline(cfg: &Config) -> tokio::time::Sleep {
+    tokio::time::sleep(cfg.login_timeout())
+}
+
 /// The most of the CLI's output read for the address, in lines and in all.
 const MAX_LINES: usize = 200;
 const MAX_OUTPUT: u64 = 1 << 20;
 
-static ADDRESS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"https://[^\s<>\x22']+").expect("the address pattern"));
+static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"https://[^\s<>\x22'\x00-\x1f\x7f-\u{009f}]+").expect("the address pattern")
+});
 
 /// A refused login, with the contract's code where one says it; a failure of this
 /// host's settings or files has none.
@@ -103,9 +110,10 @@ async fn address_in(
 
 /// Sign `account` in. `out` gets the `code` line; `pasted` is the person's code (one
 /// line, `None` at the end of input), read off the runtime's thread so that the sign-in
-/// can give up while the person is away. `give_up` ends it: [`TIMEOUT`] after the start
-/// for the program, an event for a test. The CLI is then killed and reaped, and its
-/// exit ends the sign-in with whatever it left running (#2804).
+/// can give up while the person is away. `give_up` ends it: `cfg.login_timeout()`
+/// (default [`TIMEOUT`]) after the start for the program, an event for a test. The CLI
+/// is then killed and reaped, and its exit ends the sign-in with whatever it left running
+/// (#2804).
 pub async fn login(
     cfg: &Config,
     account: &str,
@@ -255,5 +263,20 @@ mod tests {
             ADDRESS.find(line).unwrap().as_str(),
             "https://login.example/oauth/authorize?code=true&state=x"
         );
+    }
+
+    /// #2815: ANSI escape sequences and other control characters terminate the URL.
+    #[test]
+    fn the_address_excludes_ansi_and_control_characters() {
+        let expected = "https://login.example/oauth/authorize?code=true&state=x";
+        for line in [
+            format!("\x1b[36m{expected}\x1b[0m\n"),
+            format!("\x1b]8;;{expected}\x07Sign in\x1b]8;;\x07\n"),
+            format!("{expected}\x7ftrailing"),
+            format!("{expected}\u{009b}0m"),
+        ] {
+            let found = ADDRESS.find(&line).unwrap().as_str();
+            assert_eq!(found, expected, "{line:?}");
+        }
     }
 }

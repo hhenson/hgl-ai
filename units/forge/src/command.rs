@@ -29,9 +29,11 @@ mod write;
 const FIND: &str = "req.forge.find";
 
 const TEXT: &str = "usage: hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L]
-                          [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
+                          [--without L] [--from D] [--to D] [--limit N] [--after NEXT]
+                          [--count] [--json]
        hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D]
-                          [--to D] [--limit N] [--after NEXT] [--json]
+                          [--to D] [--limit N] [--after NEXT] [--count]
+                          [--sort number|updated] [--reverse] [--json]
        hgl-ai issues show REPO#N [--after NEXT] [--json]
        hgl-ai issues new --repo R --title T --body-file F [--label L] [--key K] [--json]
        hgl-ai issues comment REPO#N --body-file F [--key K] [--json]
@@ -40,10 +42,14 @@ const TEXT: &str = "usage: hgl-ai issues find WORDS... [--repo R] [--open|--clos
 find finds issues and pull requests by their titles, texts and comments, the newest first.
 Each word must be there, in any order, also inside a longer word; words in quotes are one
 phrase. list gives the issues of a repository, the open ones unless --closed is given, by
-their numbers. Both give those with every --label and with no --without. show gives one with
-its text and its comments. --repo, --label and --without can be given more than once, but new
-takes one --repo. D is a day of this machine, YYYY-MM-DD, or a time, YYYYMMDDTHHMMSSZ: --from
-and --to go by the last change, and --to a day has that day too. F can be - for standard input.
+their numbers. Both give those with every --label and with no --without. --count prints how
+many issues are in the page (N+ where there are more, or {\"count\":N,\"more\":bool,\"after\":...}
+with --json). On list, --sort number|updated sorts the returned page (lowest number or newest
+change first), and --reverse reverses the order; neither can be used with --count. show gives
+one with its text and its comments. --repo, --label and --without can be given more than once,
+but new takes one --repo. D is a day of this machine, YYYY-MM-DD, or a time, YYYYMMDDTHHMMSSZ:
+--from and --to go by the last change, and --to a day has that day too. F can be - for
+standard input.
 Each write has a key, by which it is made once. It is printed on standard error before the
 write is sent: where a run is stopped or gets no answer, the same command with that --key
 asks again, and makes nothing twice.
@@ -172,11 +178,28 @@ fn issue(word: &str) -> Result<(&str, u64)> {
     parts.ok_or_else(|| usage(format!("{word:?} is not an issue, REPO#N")))
 }
 
+/// How `issues list` orders the returned page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sort {
+    Number,
+    Updated,
+}
+
+/// How `issues find` and `issues list` render the returned page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum View {
+    #[default]
+    Default,
+    Count,
+    Sorted(Option<Sort>, bool),
+}
+
 /// One request, whole, before the hub is reached.
 pub(crate) struct Asked {
     pub kind: &'static str,
     pub v: u32,
     pub body: Value,
+    pub view: View,
 }
 
 impl Asked {
@@ -185,7 +208,17 @@ impl Asked {
         if !schema::accepts(&id, &body) {
             return Err(usage(format!("the arguments do not match {id}")));
         }
-        Ok(Self { kind, v, body })
+        Ok(Self {
+            kind,
+            v,
+            body,
+            view: View::Default,
+        })
+    }
+
+    fn with_view(mut self, view: View) -> Self {
+        self.view = view;
+        self
     }
 }
 
@@ -208,9 +241,10 @@ pub(crate) fn parse<Z: TimeZone>(args: &[&str], place: &mut Place<'_, Z>) -> Res
 }
 
 fn find(args: &[&str], zone: &impl TimeZone) -> Result<Asked> {
+    let bare = ["--open", "--closed", "--count"];
     let one = ["--from", "--to", "--limit", "--after"];
     let many = ["--repo", "--label", "--without"];
-    let given = Given::read(args, &["--open", "--closed"], &one, &many)?;
+    let given = Given::read(args, &bare, &one, &many)?;
     let words = given.words.iter().map(|word| {
         // An argument of several words came in the quotes of the shell.
         match word.contains(char::is_whitespace) && !word.contains('"') {
@@ -227,21 +261,48 @@ fn find(args: &[&str], zone: &impl TimeZone) -> Result<Asked> {
     if let Some(state) = given.state()? {
         body["state"] = json!(state);
     }
-    Asked::new(FIND, 2, body)
+    let view = if given.one("--count").is_some() {
+        View::Count
+    } else {
+        View::Default
+    };
+    Ok(Asked::new(FIND, 2, body)?.with_view(view))
 }
 
 fn list(args: &[&str], zone: &impl TimeZone) -> Result<Asked> {
-    let one = ["--from", "--to", "--limit", "--after"];
+    let bare = ["--open", "--closed", "--count", "--reverse"];
+    let one = ["--from", "--to", "--limit", "--after", "--sort"];
     let many = ["--repo", "--label", "--without"];
-    let given = Given::read(args, &["--open", "--closed"], &one, &many)?;
+    let given = Given::read(args, &bare, &one, &many)?;
     if let Some(word) = given.words.first() {
         return Err(usage(format!("unexpected argument {word:?}")));
+    }
+    let sort = match given.one("--sort") {
+        None => None,
+        Some("number") => Some(Sort::Number),
+        Some("updated") => Some(Sort::Updated),
+        Some(other) => {
+            let msg = format!("--sort {other:?} is not number or updated");
+            return Err(usage(msg));
+        }
+    };
+    let count = given.one("--count").is_some();
+    let reverse = given.one("--reverse").is_some();
+    if count && (sort.is_some() || reverse) {
+        return Err(usage("--count cannot be used with --sort or --reverse"));
     }
     given.need("--repo")?;
     let mut body = given.bounds(zone)?;
     // A list is of one state.
     body["state"] = json!(given.state()?.unwrap_or("open"));
-    Asked::new(FIND, 2, body)
+    let view = if count {
+        View::Count
+    } else if sort.is_some() || reverse {
+        View::Sorted(sort, reverse)
+    } else {
+        View::Default
+    };
+    Ok(Asked::new(FIND, 2, body)?.with_view(view))
 }
 
 fn show(args: &[&str]) -> Result<Asked> {
@@ -322,6 +383,27 @@ fn shown(issue: &Value) -> String {
     s
 }
 
+/// The lines after an answer's rows or count: pagination, freshness and withheld repositories.
+fn footer(v: &Value, s: &mut String) {
+    if let Some(next) = v["next"].as_str() {
+        let next = plain(next, false);
+        s.push_str(&format!("There is more: the same with --after {next}\n"));
+    }
+    if v["filling"] == true {
+        s.push_str("The copy of the issues is still being filled, so some can be missing.\n");
+    } else {
+        s.push_str(&format!("As of {}\n", time(&v["as_of"])));
+    }
+    let withheld = v["withheld"].as_array().into_iter().flatten();
+    let withheld: Vec<_> = withheld.filter_map(Value::as_str).collect();
+    if !withheld.is_empty() {
+        let names = plain(&withheld.join(", "), false);
+        s.push_str(&format!(
+            "Not searched, since they are private or not known to be public: {names}\n"
+        ));
+    }
+}
+
 /// What a person reads of an answer. The text is others' words.
 fn printed(v: &Value) -> String {
     let mut s = v.get("issue").map(shown).unwrap_or_default();
@@ -345,24 +427,77 @@ fn printed(v: &Value) -> String {
     if s.is_empty() {
         s.push_str("nothing found\n");
     }
-    if let Some(next) = v["next"].as_str() {
-        let next = plain(next, false);
-        s.push_str(&format!("There is more: the same with --after {next}\n"));
+    footer(v, &mut s);
+    s
+}
+
+/// What a person and `--json` get for `--count`.
+fn counted(v: &Value) -> Done {
+    let count = v["issues"].as_array().map_or(0, Vec::len);
+    let next = v["next"].as_str();
+    let more = next.is_some();
+    let mut out = json!({ "count": count, "more": more });
+    if let Some(after) = next {
+        out["after"] = json!(after);
+    }
+    if let Some(as_of) = v["as_of"].as_str() {
+        out["as_of"] = json!(as_of);
     }
     if v["filling"] == true {
-        s.push_str("The copy of the issues is still being filled, so some can be missing.\n");
-    } else {
-        s.push_str(&format!("As of {}\n", time(&v["as_of"])));
+        out["filling"] = json!(true);
     }
     let withheld = v["withheld"].as_array().into_iter().flatten();
     let withheld: Vec<_> = withheld.filter_map(Value::as_str).collect();
     if !withheld.is_empty() {
-        let names = plain(&withheld.join(", "), false);
-        s.push_str(&format!(
-            "Not searched, since they are private or not known to be public: {names}\n"
-        ));
+        out["withheld"] = json!(withheld);
     }
-    s
+    let suffix = if more { "+" } else { "" };
+    let mut text = format!("{count}{suffix}\n");
+    footer(v, &mut text);
+    Done::new(out, text)
+}
+
+/// Sort the returned page of `issues` deterministically before rendering.
+fn sort_issues(value: &mut Value, sort: Option<Sort>, reverse: bool) {
+    fn num(v: &Value) -> u64 {
+        v["issue"].as_u64().unwrap_or(0)
+    }
+    fn repo(v: &Value) -> &str {
+        v["repo"].as_str().unwrap_or_default()
+    }
+    fn updated(v: &Value) -> &str {
+        v["updated_at"].as_str().unwrap_or_default()
+    }
+    let Some(issues) = value.get_mut("issues").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let compare = |a: &Value, b: &Value, sort: Sort| {
+        let ord = match sort {
+            Sort::Number => (num(a), repo(a)).cmp(&(num(b), repo(b))),
+            Sort::Updated => (updated(b), num(b), repo(a)).cmp(&(updated(a), num(a), repo(b))),
+        };
+        if reverse { ord.reverse() } else { ord }
+    };
+    match sort {
+        Some(sort) => issues.sort_by(|a, b| compare(a, b, sort)),
+        None if reverse => issues.reverse(),
+        None => {}
+    }
+}
+
+fn rendered(mut value: Value, view: View) -> Done {
+    match view {
+        View::Count => counted(&value),
+        View::Default => {
+            let text = printed(&value);
+            Done::new(value, text)
+        }
+        View::Sorted(sort, reverse) => {
+            sort_issues(&mut value, sort, reverse);
+            let text = printed(&value);
+            Done::new(value, text)
+        }
+    }
 }
 
 /// What came of a request.
@@ -417,8 +552,7 @@ pub(crate) async fn ask(
                      turn asks in version 1, which does not have them. Ask without them"
                 );
             }
-            let text = printed(&value);
-            Ok(Done::new(value, text))
+            Ok(rendered(value, asked.view))
         }
         Came::Refused(value, why) => Err(WithValue::new(why, value).into()),
     }
@@ -432,7 +566,7 @@ pub(crate) struct Caller {
 }
 
 /// What `[forge]` can have: the fields of the adaptor's `Settings`.
-const KEYS: [&str; 23] = [
+const KEYS: [&str; 24] = [
     "hub",
     "url",
     "events",
@@ -456,6 +590,7 @@ const KEYS: [&str; 23] = [
     "write",
     "receipt",
     "find",
+    "comparison",
 ];
 
 impl Caller {

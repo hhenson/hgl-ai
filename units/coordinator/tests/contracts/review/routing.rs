@@ -897,6 +897,7 @@ async fn a_review_goes_out_once_usage_has_the_reading_of_the_sign_in() {
         let watch = tokio::spawn(hgl_ai_coordinator::watch(
             ctx.hub.clone(),
             Default::default(),
+            Default::default(),
         ));
         let new = record(8, now);
         match usage.doc_get(KEY).await.unwrap() {
