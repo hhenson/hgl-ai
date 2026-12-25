@@ -438,6 +438,17 @@ fn a_run_starts_agents_on_this_host_alone() {
     }
 }
 
+/// hgl-ai#5118: roles gives the project's layer, so the CLI loads no project
+/// instructions (`AGENTS.md` or `CLAUDE.md`) by itself.
+#[test]
+fn a_run_loads_no_project_instructions() {
+    let given = given_settings();
+    assert_eq!(
+        given["pluginConfigs"]["agents-md@builtin"]["options"]["instructionFiles"],
+        "managed-only"
+    );
+}
+
 /// hgl-ai#3686: the start event counts, not the arguments. The stand-in never ends by
 /// itself here, so the adaptor has stopped it.
 #[test]

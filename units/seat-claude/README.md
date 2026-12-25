@@ -137,6 +137,18 @@ prompts, and the account's connectors can send mail.
 
 The stand-in refuses a start without the first, and a run or `/usage` without the second.
 
+## Project instructions
+
+A run loads no project instructions by itself (hgl-ai#5118): **roles** gives the project's
+layer (`AGENTS.md`), and the CLI would otherwise load `AGENTS.md` or `CLAUDE.md` from the
+working directory on its own.
+
+- `pluginConfigs["agents-md@builtin"].options.instructionFiles` is set to `"managed-only"`
+  in `--settings`, which leaves both `AGENTS.md` and `CLAUDE.md` out.
+
+The stand-in refuses a run without this setting, and `tests/real/` checks it against the
+real CLI.
+
 ## The CLI's tools that reach other sessions
 
 They are not MCP servers, so the switches above leave them (hgl-ai#3684).

@@ -24,31 +24,62 @@ const WANTS_REMOTE: &str = "[remote agent] isolation:'remote'";
 const MAIN: &str = "MAINTASK";
 const SUB: &str = "SUBTASK";
 
-/// The model: its first answer is `call` to `Agent`; a subagent and a later turn say `ok`.
+/// The model: its first answer is `call` to `Agent`, when given; a subagent and a later
+/// turn say `ok`.
 struct Api {
     port: u16,
     /// Whether a subagent asked for its turn.
     ran: Arc<Mutex<bool>>,
+    /// Every request body sent to `/v1/messages`.
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl Api {
     fn new(call: Value) -> Self {
+        Self::with_call(Some(call))
+    }
+
+    fn plain() -> Self {
+        Self::with_call(None)
+    }
+
+    fn with_call(call: Option<Value>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let ran = Arc::new(Mutex::new(false));
-        let seen = ran.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (seen, recorded) = (ran.clone(), requests.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let (call, seen) = (call.clone(), seen.clone());
+                let (call, seen, recorded) = (call.clone(), seen.clone(), recorded.clone());
                 // The CLI may drop a connection; the run's result shows if that mattered.
-                std::thread::spawn(move || stream.and_then(|s| answer(s, &call, &seen)));
+                std::thread::spawn(move || {
+                    stream.and_then(|s| answer(s, call.as_ref(), &seen, &recorded))
+                });
             }
         });
-        Api { port, ran }
+        Api {
+            port,
+            ran,
+            requests,
+        }
+    }
+
+    fn saw(&self, needle: &str) -> bool {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|body| body.contains(needle))
     }
 }
 
-fn answer(mut stream: TcpStream, call: &Value, ran: &Mutex<bool>) -> std::io::Result<()> {
+fn answer(
+    mut stream: TcpStream,
+    call: Option<&Value>,
+    ran: &Mutex<bool>,
+    requests: &Mutex<Vec<String>>,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut first = String::new();
     reader.read_line(&mut first)?;
@@ -68,7 +99,10 @@ fn answer(mut stream: TcpStream, call: &Value, ran: &Mutex<bool>) -> std::io::Re
     reader.read_exact(&mut body)?;
     let asked = first.starts_with("POST /v1/messages") && !first.contains("count_tokens");
     let (status, kind, text) = match serde_json::from_slice::<Value>(&body) {
-        Ok(request) if asked => ("200 OK", "text/event-stream", turn(&request, call, ran)),
+        Ok(request) if asked => {
+            requests.lock().unwrap().push(request.to_string());
+            ("200 OK", "text/event-stream", turn(&request, call, ran))
+        }
         _ => ("404 Not Found", "application/json", "{}".into()),
     };
     write!(
@@ -78,24 +112,23 @@ fn answer(mut stream: TcpStream, call: &Value, ran: &Mutex<bool>) -> std::io::Re
     )
 }
 
-fn turn(request: &Value, call: &Value, ran: &Mutex<bool>) -> String {
+fn turn(request: &Value, call: Option<&Value>, ran: &Mutex<bool>) -> String {
     let messages = request["messages"].to_string();
     let main = messages.contains(MAIN);
     if !main && messages.contains(SUB) {
         *ran.lock().unwrap() = true;
     }
-    let (block, delta, stop) = if main && !messages.contains("tool_result") {
-        (
+    let (block, delta, stop) = match call {
+        Some(call) if main && !messages.contains("tool_result") => (
             json!({"type": "tool_use", "id": "toolu_1", "name": "Agent", "input": {}}),
             json!({"type": "input_json_delta", "partial_json": call.to_string()}),
             "tool_use",
-        )
-    } else {
-        (
+        ),
+        _ => (
             json!({"type": "text", "text": ""}),
             json!({"type": "text_delta", "text": "ok"}),
             "end_turn",
-        )
+        ),
     };
     [
         json!({"type": "message_start", "message": {"id": "msg_1", "type": "message",
@@ -259,5 +292,61 @@ fn no_file_of_a_checkout_sends_an_agent_of_a_run_to_the_cloud() {
         let out = h.run("claude-a", 1, OPUS, None, MAIN);
         assert_eq!(out.code, 0, "{case}: {}{}", out.stdout, out.stderr);
         assert_eq!(outcome(&api, &log), (false, runs), "{case}");
+    }
+}
+
+/// hgl-ai#5118: the CLI alone loads a checkout's `AGENTS.md` (when there is no `CLAUDE.md`)
+/// and its `CLAUDE.md`; a run of the adaptor loads neither.
+#[test]
+#[ignore = "needs the real `claude` CLI on PATH; run by hand"]
+fn a_run_loads_no_project_instructions_from_the_checkout() {
+    const AGENTS_TEXT: &str = "HGL_AI_CHECKOUT_AGENTS_SENTINEL";
+    const CLAUDE_TEXT: &str = "HGL_AI_CHECKOUT_CLAUDE_SENTINEL";
+    for (files, raw_sees) in [
+        (&[("AGENTS.md", AGENTS_TEXT)][..], AGENTS_TEXT),
+        (&[("CLAUDE.md", CLAUDE_TEXT)][..], CLAUDE_TEXT),
+        (&[("AGENTS.md", AGENTS_TEXT), ("CLAUDE.md", CLAUDE_TEXT)][..], CLAUDE_TEXT),
+    ] {
+        let h = Host::new();
+        checkout(&h.cwd);
+        for (name, text) in files {
+            write(&h.cwd.join(name), text);
+        }
+        let api = Api::plain();
+        let log = h.root.join("debug.log");
+        let mut child = Command::new(wrapper(&h, &api, &log))
+            .args(["-p", "--model", OPUS, "--strict-mcp-config"])
+            .args(["--permission-mode", "bypassPermissions"])
+            .current_dir(&h.cwd)
+            .env("HOME", &h.root)
+            .env("CLAUDE_CONFIG_DIR", h.root.join("config"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(MAIN.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{files:?}: {out:?}");
+        assert!(api.saw(raw_sees), "{files:?}: raw CLI did not load it");
+
+        let h = Host::new();
+        h.signed_in("claude-a");
+        checkout(&h.cwd);
+        for (name, text) in files {
+            write(&h.cwd.join(name), text);
+        }
+        let api = Api::plain();
+        let log = h.root.join("debug.log");
+        h.set_program(&wrapper(&h, &api, &log));
+        let out = h.run("claude-a", 1, OPUS, None, MAIN);
+        assert_eq!(out.code, 0, "{files:?}: {}{}", out.stdout, out.stderr);
+        assert!(!api.saw(AGENTS_TEXT), "{files:?}: AGENTS.md reached the model");
+        assert!(!api.saw(CLAUDE_TEXT), "{files:?}: CLAUDE.md reached the model");
     }
 }
