@@ -1404,3 +1404,21 @@ async fn a_lost_answer_on_its_own_issue_is_not_forgotten_for_another_issue() {
         running.stop().await.unwrap();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_comment_that_an_unskip_finds_has_its_issue_read_again() {
+    let (mut rig, running, _) = skipped(moved()).await;
+    rig.forge(|f| f.answers = [None].into());
+    rig.go();
+    rig.idle().await;
+    assert_eq!(ask_for(&rig.bus, "skip", "moved").await, "done");
+    rig.later().await;
+    assert_eq!((rig.at(13).len(), rig.owed()), (1, None));
+    // The copy has read all that it heard of, before the forge showed the comment.
+    rig.ingress.find.take_heard();
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    has(&rig.at(12)[1], &[&not_newest(13)]);
+    let both = [12, 13].map(|issue| ("demo".to_owned(), issue));
+    assert_eq!(rig.ingress.find.take_heard(), both);
+    running.stop().await.unwrap();
+}

@@ -290,7 +290,11 @@ impl<'a> Words<'a> {
         // its answer to this question. So the time before the question counts.
         let over = self.hub.clock().now() >= begun.sent + settle;
         match lacking(ingress, on, &marker(&begun.event)).await {
-            Ok(None) => Ok(true),
+            Ok(None) => {
+                // The copy can have read the issue before the forge showed the comment.
+                ingress.changed(&on.repo, on.issue);
+                Ok(true)
+            }
             Ok(Some(_)) if over => Ok(false),
             _ => Err(UNSURE.into()),
         }
