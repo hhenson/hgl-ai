@@ -12,6 +12,7 @@ hgl-ai rules set KEY JSON --reason TEXT [--by NAME] [--thread ID] [--if-revision
 hgl-ai rules set --request FILE
 hgl-ai rules log [--limit N] [--key KEY] [--from REV] [--to REV]
 hgl-ai rules revert N --reason TEXT [--by NAME] [--thread ID] [--if-revision N]
+hgl-ai rules health [--json]
 hgl-ai hold set (--host HOST | --seat SEAT ... | --all | --covers JSON) --reason TEXT [--by NAME] [--until STAMP]
 hgl-ai hold clear (ID ... | --host HOST | --seat SEAT ... | --all) [--by NAME] [--reason TEXT]
 hgl-ai hold list [--host HOST] [--seat SEAT] [--role ROLE] [--active]
@@ -39,6 +40,14 @@ keeps the newest N of what the other flags leave. With no change left it prints
 `no rules changes` (`no matching rules changes` when filtered). `--json` gives
 the same selection as an array of the whole events, as they are stored. A
 limit of 0, or a `--from` after `--to`, is a usage error.
+
+`rules health [--json]` (and bare `health [--json]`) runs offline without
+connecting to the hub and reports `health.v1` JSON under `--json` or concise
+check lines in plain text: `settings` (`[rules.hub]` loads from the host file
+with a valid `url`), `credential` (`[rules.hub]` credential file exists as a
+regular file and is readable), and `defaults` (embedded `defaults.json` parses
+and passes `validate` and `doc.rules.v2` schema checks). Extra arguments and
+`--request` are rejected before reading any request payload with usage exit 2.
 
 `hold clear` unsets each hold that it names under `dispatch_hold.ID`, so each
 has its own event. `--all` unsets the section in one step and changes nothing

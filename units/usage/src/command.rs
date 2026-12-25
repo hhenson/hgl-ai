@@ -22,9 +22,9 @@ use crate::way;
 const SEAT_PREFIX: &str = "doc.usage.seat.";
 const SEAT_CONTROL_PREFIX: &str = "doc.usage.seat.control.";
 const COST_PREFIX: &str = "doc.usage.cost.";
-const USAGE_TEXT: &str = "usage: hgl-ai usage <serve|show [--all] [--runtime RUNTIME] \
-[--host HOST]|seats [SEAT]|task REPO#N|pr REPO#PR|costs [--repo REPO] [--limit N]|\
-label ACCOUNT LABEL|forget ACCOUNT|override ...>";
+const USAGE_TEXT: &str = "usage: hgl-ai usage <serve|health [--json]|show [--all] \
+[--runtime RUNTIME] [--host HOST]|seats [SEAT]|task REPO#N|pr REPO#PR|\
+costs [--repo REPO] [--limit N]|label ACCOUNT LABEL|forget ACCOUNT|override ...>";
 
 fn usage_err(why: impl std::fmt::Display) -> anyhow::Error {
     Usage(format!("{why}\n{USAGE_TEXT}")).into()

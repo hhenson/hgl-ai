@@ -276,13 +276,14 @@ After a restart with a bad set in the rules, the last good set is in force
 again: what it `set` goes over the host file's figures as they are now, if this
 host can have it (#3319).
 
-`builder resources [HOST]` shows `doc.builder.resources.<host>`: the figures
-in force, since when and from which revision of the rules, what those `set`, the
-pool's bytes, what was refused and why, the `rules_retry` in force, and the
-`owner` epoch of the start that wrote it. A start writes the row once it has taken
-over, and a former builder writes it no more. The builder logs
-each change with the old and the new value. A row that the hub does not take
-is written again later, and the figures change all the same.
+`builder resources [HOST]` prints a summary table of each host's limits in force,
+rules revision, and refusals or unknown keys; with `--json` it shows the full
+`doc.builder.resources.<host>` document, including all figures in force, `since`,
+`rules_revision`, what the rules `set`, `pool_bytes`, `refused`, `unknown`, the
+`retry` wait in force, and the `owner` epoch of the start that wrote it. A start
+writes the row once it has taken over, and a former builder writes it no more. The
+builder logs each change with the old and the new value. A row that the hub does not
+take is written again later, and the figures change all the same.
 
 A start reads the peaks from the hub's records of this host's builds. The builder
 processes of a lane share those of their steps in `ledger/.peaks`, so a handover
@@ -801,6 +802,14 @@ each filter given, also a landed artifact that no builder has taken yet, whose s
 `--json` it prints the JSON array of matching records. `--limit N` gives the N newest of
 these by the time in the ID, newest first; without it the order is not fixed. A bad value,
 a repeated flag or an unknown option is a usage error.
+`speed [UNIT]` takes `--repo REPO`, `--unit UNIT`, `--platform PLATFORM` (`linux`,
+`macos`, `windows`, or `<os>-<arch>`) and `--limit N` (#5451). It summarizes matching
+passed builds that were neither reused, replaced nor run with `without`, taking the N
+newest by the time in the ID when `--limit` is given; a bad value, a repeated flag or
+unit, or an unknown option is a usage error. Without `--json`, `speed` prints a table
+of group (`repo/unit/platform-arch`), count, p50, p90, max duration and hosts, and
+`resources [HOST]` prints a table of each host's pool, reserve, parallel steps, job
+and artifact limits, rules revision and status; `--json` keeps their JSON shapes.
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,

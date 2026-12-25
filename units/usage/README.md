@@ -15,12 +15,17 @@ allowance-spent turns.
   `evt.bridge.seat.v1`, `evt.bridge.turn.v2` and `.v3`, `evt.roles.receipt.v2`,
   `evt.roles.escaped.v1`, `evt.lander.landed.v1`, `evt.forge.pr.v1` (and its own
   `evt.usage.override` via `override-record.v1`).
-- Commands: `hgl-ai usage serve`,
+- Commands: `hgl-ai usage serve`, `health [--json]`,
   `show [--all] [--runtime RUNTIME] [--host HOST]`, `seats [SEAT]`,
   `task REPO#N`, `pr REPO#PR`, `costs [--repo REPO] [--limit N]`,
   `label ACCOUNT LABEL`, `forget ACCOUNT` (`collect` belongs to
-  the bridge and seat adaptors), and `override` (below). Each read command
-  supports `--json`: `show` filters account records by runtime and host, `seats`
+  the bridge and seat adaptors), and `override` (below). `health [--json]`
+  runs offline before connecting to the hub (rejecting extra arguments or
+  `--request` with usage exit 2) and emits `health.v1` JSON under `--json`
+  or concise check lines in plain text for `settings` (`[usage]` table and
+  `seat_days` within `1..=366`), `credential` (`[usage.hub]` credential file
+  exists and is readable), and `schemas` (built-in contract schemas compile
+  cleanly). Each read command supports `--json`: `show` filters account records by runtime and host, `seats`
   summarizes `doc.usage.seat.*` (with per-day rows when one seat is named),
   `task` shows per-worker and per-binding totals from `doc.usage.task.*`, `pr`
   summarizes `doc.usage.cost.<repo>.<pr>` (status/landing, review rounds,
