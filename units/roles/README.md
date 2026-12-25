@@ -1172,9 +1172,9 @@ payload:
 
 | Check | What it verifies |
 | --- | --- |
-| `git` | `git --version` runs and reports its version (bounded output) |
-| `settings` | `[roles]` in the host file (or defaults when no default host file exists) parses cleanly and reports active tuning values |
-| `tools` | sibling `tree` and `cap` binaries and `HGL_AI_ROOT` / `PATH` layout resolve |
+| `git` | `git --version` runs with bounded stdout/stderr and reports a recognizable Git version |
+| `settings` | `[roles]` in the host file (or defaults when no default host file exists) parses cleanly and reports effective tuning values |
+| `tools` | `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) has valid `unit.toml` group registrations and executable `tree` and `cap` binaries |
 
 It exits `0` when no check fails, `1` when any check fails, and `2` on usage errors (unexpected
 arguments or `--request`).

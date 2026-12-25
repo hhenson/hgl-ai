@@ -338,44 +338,27 @@ impl Limits {
         text
     }
 
-    /// Concise single-line summary of active `[roles]` settings without raw `clone_url` values.
+    /// Concise single-line summary of all effective `[roles]` settings without raw `clone_url`.
     pub(crate) fn summary(&self) -> String {
+        let mut parts = Vec::with_capacity(ALL.len() + COUNTS.len() + 3);
+        for wait in ALL {
+            parts.push(format!("{}={}s", wait.name, self.get(wait).as_secs()));
+        }
+        for count in COUNTS {
+            parts.push(format!("{}={}", count.name, self.count(count)));
+        }
+        parts.push(format!("merge_main={}", self.off(&MERGE_MAIN).is_none()));
         let clone_url = if self.forge().is_some() {
             "set"
         } else {
             "unset"
         };
-        let mut parts = vec![
-            format!("turn_gib={}", self.count(&TURN_GIB)),
-            format!("merge_main={}", self.off(&MERGE_MAIN).is_none()),
-            format!("forge_answer={}s", self.get(&FORGE_ANSWER).as_secs()),
-            format!("clone_url={clone_url}"),
-        ];
-        const CORE: [&str; 4] = ["turn_gib", "merge_main", "forge_answer", "clone_url"];
-        let mut overrides = Vec::new();
-        for (key, value) in &self.set {
-            if CORE.contains(&key.as_str()) {
-                continue;
-            }
-            if key == RECORD_REPOS {
-                let repos: Vec<&str> = self.record_repos().collect();
-                if repos.is_empty() {
-                    overrides.push("record_repos=none".to_owned());
-                } else {
-                    overrides.push(format!("record_repos={}", repos.join(",")));
-                }
-            } else if ALL.iter().any(|w| w.name == key)
-                && let Some(secs) = value.as_u64()
-            {
-                overrides.push(format!("{key}={secs}s"));
-            } else if let Some(n) = value.as_u64() {
-                overrides.push(format!("{key}={n}"));
-            }
-        }
-        if self.set.is_empty() {
-            parts.push("defaults".to_owned());
+        parts.push(format!("clone_url={clone_url}"));
+        let repos: Vec<&str> = self.record_repos().collect();
+        if repos.is_empty() {
+            parts.push("record_repos=none".to_owned());
         } else {
-            parts.extend(overrides);
+            parts.push(format!("record_repos={}", repos.join(",")));
         }
         parts.join(" ")
     }

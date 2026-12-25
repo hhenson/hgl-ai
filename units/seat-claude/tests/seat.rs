@@ -928,7 +928,7 @@ async fn at_its_limit<T: std::fmt::Debug>(
         }
         s = started => assert_eq!(s.unwrap(), "started\n"),
     }
-    tokio::time::advance(cfg.usage_timeout).await;
+    tokio::time::advance(cfg.usage_timeout()).await;
     tokio::time::resume();
     call.await
 }
@@ -952,6 +952,50 @@ async fn a_check_ends_with_its_cli_and_takes_its_group_with_it() {
     .await;
     let why = version.unwrap_err().why;
     assert_eq!(why, "the CLI's version was not given in time");
+    assert_groups_gone(&h, 1);
+}
+
+/// A sign-in that does not finish within `login_timeout` times out and kills its group.
+#[tokio::test]
+async fn a_timed_out_login_respects_configured_login_timeout() {
+    use hgl_ai_seat_claude::claude::{Config, login};
+    use std::time::Duration;
+    let h = Host::new();
+    h.set("login_timeout = \"45s\"");
+    let _open = held_fifo(&h.root.join("helper"));
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let cfg = Config::load(&h.host_file, &ctx).unwrap();
+    assert_eq!(cfg.login_timeout(), Duration::from_secs(45));
+    let (shown_tx, shown_rx) = tokio::sync::oneshot::channel();
+    let mut shown_tx = Some(shown_tx);
+    let attempt = login::login(
+        &cfg,
+        "claude-a",
+        "pasted",
+        login::deadline(&cfg),
+        |line| {
+            if line["line"] != "code" {
+                return;
+            }
+            if let Some(tx) = shown_tx.take() {
+                let _ = tx.send(());
+            }
+        },
+        std::future::pending(),
+    );
+    tokio::pin!(attempt);
+    tokio::select! {
+        r = &mut attempt => panic!("ended before showing code: {r:?}"),
+        s = shown_rx => s.unwrap(),
+    }
+    tokio::time::pause();
+    tokio::time::advance(cfg.login_timeout()).await;
+    tokio::time::resume();
+    let failed = attempt.await.unwrap_err();
+    assert_eq!(failed.code, Some("timed-out"));
+    assert_eq!(failed.error, "the sign-in was not done in time");
     assert_groups_gone(&h, 1);
 }
 
@@ -1001,7 +1045,7 @@ fn describe_and_health_read_the_cli() {
     // hgl-ai#3765: the time in force is shown, and a bad one stops nothing.
     let shown = "the transcript of an ended task is kept for 14d";
     assert!(health.stdout.contains(shown), "{}", health.stdout);
-    let timeouts = "cleanup_timeout 5s, drain_timeout 2s";
+    let timeouts = "usage_timeout 120s, login_timeout 900s, cleanup_timeout 5s, drain_timeout 2s";
     assert!(health.stdout.contains(timeouts), "{}", health.stdout);
     h.set("keep_transcripts = \"soon\"");
     let health = h.call(&["health", "--json"], b"");
@@ -1037,6 +1081,37 @@ fn bad_or_zero_cleanup_and_drain_timeouts_keep_last_good_and_never_stop_turns() 
         assert!(health.stdout.contains(part), "{}: {part}", health.stdout);
     }
     assert_eq!(h.run("claude-a", 1, OPUS, None, "do the task").code, 0);
+}
+
+#[test]
+fn bad_or_zero_usage_and_login_timeouts_keep_last_good_and_never_stop_commands() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let base = std::fs::read_to_string(&h.host_file).unwrap();
+    let set = |extra: &str| {
+        std::fs::write(&h.host_file, format!("{base}{extra}\n")).unwrap();
+    };
+
+    set("usage_timeout = \"45s\"\nlogin_timeout = \"10m\"");
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    let timeouts = "usage_timeout 45s, login_timeout 600s";
+    assert!(health.stdout.contains(timeouts), "{}", health.stdout);
+
+    set("usage_timeout = \"0s\"\nlogin_timeout = \"soon\"");
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    for part in [
+        "usage_timeout: must be greater than 0s",
+        "login_timeout: not a duration",
+        "usage_timeout 45s, login_timeout 600s",
+    ] {
+        assert!(health.stdout.contains(part), "{}: {part}", health.stdout);
+    }
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
+    let usage = h.call(&["usage", "--account", "claude-a", "--json"], b"");
+    assert_eq!(usage.code, 0, "{}{}", usage.stdout, usage.stderr);
 }
 
 /// hgl-ai#5426: the CLI can neither read nor write a user's keychain, and still reaches the
