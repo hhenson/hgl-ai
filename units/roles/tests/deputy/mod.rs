@@ -496,7 +496,7 @@ const IN_THREAD: &str = "https://console.example/t/c-39470001";
 fn a_wake_says_what_matters_in_the_thread_of_its_event() {
     let f = Fixture::deputy();
     f.agent(&format!(
-        "{}{}{}{}hgl-ai ask reply {THREAD} --link '{IN_THREAD}=The event' --body 'Nothing broke.' >sent\n{}",
+        "{}{}{}{}hgl-ai ask reply {THREAD} --link 'event=The event' --body 'Nothing broke.' >sent\n{}",
         refused("ask reply c-39470002 --body elsewhere", "elsewhere"),
         refused("ask reply c-39470001 --body bare", "bare"),
         refused("ask --title T --priority p2 --question Q", "question"),
@@ -531,7 +531,7 @@ fn a_wake_says_what_matters_in_the_thread_of_its_event() {
 fn a_wake_with_nothing_to_say_stays_in_its_thread_or_is_silent() {
     let f = Fixture::deputy();
     f.agent(&format!(
-        "hgl-ai ask reply {THREAD} --thread-only --link {IN_THREAD} --body 'Nothing to do.' >sent\n"
+        "hgl-ai ask reply {THREAD} --thread-only --link event --body 'Nothing to do.' >sent\n"
     ));
     let r = f.turn(&wake(ROLLED_BACK, IN_THREAD));
     assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");

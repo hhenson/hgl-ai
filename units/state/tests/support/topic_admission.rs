@@ -60,6 +60,14 @@ fn response_from(sender: &str, build: &Value, asker: Value) -> [Value; 6] {
     events
 }
 
+// Folded in reverse, a wait can end in the events known so far and not in all of
+// them. The duration that it gave is withdrawn, and its document stays marked.
+async fn current_picture(c: &Ctx) -> BTreeMap<String, Value> {
+    let mut docs = picture(c).await;
+    docs.retain(|key, doc| !key.starts_with("doc.state.usual.") || doc["withdrawn"] != true);
+    docs
+}
+
 async fn check_reverse_repair(events: &[Value], expected: &Ctx, case: &str) {
     let (_, repaired) = context();
     for (i, event) in events.iter().enumerate().rev() {
@@ -71,7 +79,11 @@ async fn check_reverse_repair(events: &[Value], expected: &Ctx, case: &str) {
         )
         .await;
     }
-    assert_eq!(picture(&repaired).await, picture(expected).await, "{case}");
+    assert_eq!(
+        current_picture(&repaired).await,
+        current_picture(expected).await,
+        "{case}"
+    );
 }
 
 async fn check_control_still_waits(events: &[Value], case: &str) {
@@ -438,7 +450,11 @@ async fn topic_report_needs_the_original_control_delivery_and_ask() {
             )
             .await;
         }
-        assert_eq!(picture(&c).await, picture(&repaired).await, "{case}");
+        assert_eq!(
+            current_picture(&c).await,
+            current_picture(&repaired).await,
+            "{case}"
+        );
     }
 }
 

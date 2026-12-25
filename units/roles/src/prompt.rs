@@ -193,7 +193,7 @@ fn merging(s: &mut String, merge: &Merge) {
         }
         return;
     }
-    s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A file without markers is committed as it is: edit, keep or delete it.\n");
+    s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A `===` line that ends in main's commit is a marker too. A file without markers is committed as it is: edit, keep or delete it.\n");
     // All of them: the author has no Git to find one that is left out.
     for c in conflicts {
         let _ = writeln!(s, "{}", conflict_line(c));
@@ -517,9 +517,7 @@ fn woken(j: &Job, relay: bool, s: &mut String) {
     };
     let how = "`, the body on stdin. It goes out when this turn ends.";
     let subject = crate::deputy::subject(j).filter(|_| relay);
-    let own = crate::deputy::thread(j);
-    let writes = own.is_some() || subject.is_some();
-    let _ = match (own, subject) {
+    let _ = match (crate::deputy::thread(j), subject) {
         (Some(id), _) => writeln!(
             s,
             "It is of the thread {id}. Write there: `hgl-ai ask reply {id} --link TO=TEXT --body-file -{how} `hgl-ai thread show {id}` shows what was said there."
@@ -533,12 +531,6 @@ fn woken(j: &Job, relay: bool, s: &mut String) {
             "Its link names no thread, and this turn cannot look for one, or the title names no subject. So write in none, and say in your last sentence what matters."
         ),
     };
-    // Not where the flag or its quotes would cut the link.
-    let link = body["event"]["link"].as_str().unwrap_or_default();
-    let plain = |c: char| !c.is_control() && !"'=`".contains(c);
-    if writes && link.chars().all(plain) {
-        let _ = writeln!(s, "To link the event itself: `--link '{link}=The event'`.");
-    }
     s.push_str(include_str!("../skills/wake.md"));
 }
 

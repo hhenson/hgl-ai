@@ -445,15 +445,26 @@ impl Reads {
     }
 }
 
-/// Whether `to` is the link of the event that woke the turn, as the note has it. With no page
-/// for it the notifier gives the event's kind and ID, which is neither a record nor an address.
-fn of_event(j: &Job, to: &str) -> bool {
-    let mut links = j.items().iter();
-    links.any(|item| {
-        let link = item.note["body"]["event"]["link"].as_str();
-        // A message has its masks by now.
-        j.woken() && link.is_some_and(|link| redact(link).trim() == to)
-    })
+/// What a run writes for the link of the event that woke it. The link itself can have a `=`,
+/// where `--link` ends it, or a quote of the shell.
+pub const EVENT: &str = "event";
+
+/// The link of the event that woke the turn, as the note has it. With no page for it the
+/// notifier gives the event's kind and ID, which is neither a record nor an address.
+fn event(j: &Job) -> Option<&str> {
+    let item = j.items().first().filter(|_| j.woken())?;
+    item.note["body"]["event"]["link"].as_str().map(str::trim)
+}
+
+/// Put the event's link in the place of each [`EVENT`] in the links of `body`.
+pub fn name_event(j: &Job, body: &mut Value) {
+    let links = body.get_mut("links").and_then(Value::as_array_mut);
+    let (Some(event), Some(links)) = (event(j), links) else {
+        return;
+    };
+    for link in links.iter_mut().filter(|link| link["to"] == EVENT) {
+        link["to"] = event.into();
+    }
 }
 
 /// Whether each link of `body`, a message in `thread`, may stand, or why which of them may not.
@@ -464,7 +475,8 @@ pub async fn check(j: &Job, stop: &Stop, thread: Option<&str>, body: &Value) -> 
     let mut bad = Vec::new();
     for link in body["links"].as_array().into_iter().flatten() {
         let to = link["to"].as_str().unwrap_or_default();
-        if of_event(j, to) {
+        // A message has its masks by now.
+        if event(j).is_some_and(|event| redact(event) == to) {
             continue;
         }
         let checked = match target(&limits, to) {

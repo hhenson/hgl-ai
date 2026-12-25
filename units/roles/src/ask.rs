@@ -432,7 +432,8 @@ impl TurnHandler<'_> {
         gone: impl Future<Output = ()>,
     ) -> Result<Value, String> {
         let j = self.job;
-        // First of all: a mask can be longer than what it hides, and the checks are of what
+        crate::links::name_event(j, &mut words.body);
+        // Before the checks: a mask can be longer than what it hides, and they are of what
         // goes out (hgl-ai#3574).
         masked(&mut words.body);
         if j.deputy() {

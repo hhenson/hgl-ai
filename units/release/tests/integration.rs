@@ -227,6 +227,16 @@ async fn live_service_and_commands() {
         "{refused}"
     );
     assert!(!refused.contains("is not read here"), "{refused}");
+    // There is no forge here, so the word is refused, and the unit writes that down first.
+    let head = "89abcdef".repeat(5);
+    let base = format!("release override base hgraph {head} 0.9.41 --reason test --wait 2m");
+    let base = run(&base.split(' ').collect::<Vec<_>>(), &called);
+    let refused = String::from_utf8(base.stderr).unwrap();
+    assert!(refused.contains("0.9.41 refused"), "{refused}");
+    let doc = unit.doc_get("doc.release.base.hgraph").await.unwrap();
+    let decided = &doc.unwrap().value["decided"][0]["refused"];
+    let why = decided.as_str().unwrap();
+    assert!(refused.contains(why), "{refused}: {why}");
 }
 
 /// The unit's copy of a repository, by real Git from a server that wants the token.

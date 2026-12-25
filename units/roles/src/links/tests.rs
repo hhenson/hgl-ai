@@ -88,6 +88,30 @@ fn a_wake_may_link_what_the_thread_that_it_writes_in_names() {
 }
 
 #[tokio::test]
+async fn a_wake_links_its_event_by_a_word_whatever_the_link_is() {
+    let stop = Stop::new(&Env::new());
+    for link in [
+        "https://console.example/?at=1&by='a'",
+        "evt.deploy.rolled_back evt-1",
+    ] {
+        let j = woken("A roll-back", link);
+        let mut body = json!({"links":[{"to":EVENT,"text":"The event"},{"to":"c-39470001"}]});
+        name_event(&j, &mut body);
+        let named = json!([{"to":link,"text":"The event"},{"to":"c-39470001"}]);
+        assert_eq!(body["links"], named);
+        let own = json!({"links":[named[0]]});
+        assert_eq!(check(&j, &stop, None, &own).await, Ok(()), "{link}");
+    }
+    // The owner's words are no event.
+    let owners = job(json!({}));
+    let mut body = json!({"links":[{"to":EVENT}]});
+    name_event(&owners, &mut body);
+    assert_eq!(body, json!({"links":[{"to":EVENT}]}));
+    let why = check(&owners, &stop, None, &body).await.unwrap_err();
+    assert!(why.contains("names no record"), "{why}");
+}
+
+#[tokio::test]
 async fn a_wake_may_link_its_event_where_that_has_no_page() {
     let bare = "evt.deploy.rolled_back evt-1";
     let link = |to: &str| json!({"links":[{"to":to}]});

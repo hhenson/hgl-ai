@@ -539,17 +539,7 @@ fn a_wake_is_told_its_event_its_time_and_where_to_write() {
     ] {
         assert!(!s.contains(part), "{part}: {s}");
     }
-    let own = "`--link 'https://console.example/deploy=The event'`";
-    assert!(s.contains(own), "{s}");
-    let mut bare = v.clone();
-    let link = |v: &mut Value, to: &str| v["notes"][0]["note"]["body"]["event"]["link"] = json!(to);
-    link(&mut bare, "evt.deploy.rolled_back evt-1");
-    let s = told(&bare, None, true);
-    let own = "`--link 'evt.deploy.rolled_back evt-1=The event'`";
-    assert!(s.contains(own), "{s}");
-    // The flag would cut this one.
-    link(&mut bare, "https://console.example/?at=1");
-    assert!(!told(&bare, None, true).contains("To link the event itself"));
+    assert!(s.contains("`--link event=TEXT`"), "{s}");
     let s = told(&wake_in_thread("beside"), None, true);
     assert!(s.contains(&format!("Write there: `hgl-ai ask reply {THREAD} --link")));
     assert!(s.contains("has gone to the owner already") && !s.contains("the first of"));
