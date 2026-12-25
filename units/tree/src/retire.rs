@@ -78,12 +78,11 @@ impl<'a> RemoveAsk<'a> {
                         if life.replace(value).is_some() {
                             return None;
                         }
-                    } else if let Some(value) = arg.strip_prefix("--id=") {
+                    } else {
+                        let value = arg.strip_prefix("--id=")?;
                         if id.replace(value).is_some() {
                             return None;
                         }
-                    } else {
-                        return None;
                     }
                 }
             }
