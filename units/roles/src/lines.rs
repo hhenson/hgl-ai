@@ -418,14 +418,14 @@ async fn find_open(
             Ok(None) => return Open::Unknown("no answer came".into()),
             Err(why) => return Open::Unknown(single_line(&why, 300)),
         };
-        let (found, next) = match parse_find_page(&line, layer, &place.repo) {
+        let found = match parse_find_page(&line, layer, &place.repo) {
             Ok(page) => page,
             Err(why) => return Open::Unknown(why),
         };
-        for (number, title) in found {
+        for (number, title) in found.issues {
             candidates.entry(number).or_insert(title);
         }
-        match next {
+        match found.next {
             None => break,
             Some(cursor) if after.as_deref() == Some(cursor.as_str()) => {
                 return Open::Unknown("the search repeated a page".into());
@@ -452,13 +452,19 @@ async fn find_open(
     Open::None
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct FindPage {
+    issues: Vec<(u64, String)>,
+    next: Option<String>,
+}
+
 /// Parse one page of a `req.forge.find` reply into candidate `(issue, title)` pairs and its
 /// optional `next` cursor.
 fn parse_find_page(
     line: &[u8],
     layer: &Layer,
     repo: &str,
-) -> std::result::Result<(Vec<(u64, String)>, Option<String>), String> {
+) -> std::result::Result<FindPage, String> {
     let reply: Value =
         serde_json::from_slice(line).map_err(|_| "the answer is no JSON".to_owned())?;
     if let Some(why) = reply["error"].as_str() {
@@ -487,7 +493,7 @@ fn parse_find_page(
         let empty = |key: &str| hit[key].as_str().is_none_or(str::is_empty);
         hit["comment"].is_null() && hit["hit"] == marker && empty("before") && empty("after")
     };
-    let found = issues
+    let issues = issues
         .iter()
         .filter(|i| {
             i["repo"] == repo
@@ -501,7 +507,7 @@ fn parse_find_page(
             Some((number, title))
         })
         .collect();
-    Ok((found, next))
+    Ok(FindPage { issues, next })
 }
 
 /// Read `doc.state.thread.<repo>.<number>` and confirm the issue starts with the layer-change
@@ -963,13 +969,13 @@ mod tests {
         let open_42 = row(42, "open", title, line.clone());
         assert_eq!(
             page(json!([open_80, open_42]), Some("cursor-1")),
-            Ok((
-                vec![
+            Ok(FindPage {
+                issues: vec![
                     (80, "Layer of the role reviewer: Newer".into()),
                     (42, title.into())
                 ],
-                Some("cursor-1".into())
-            ))
+                next: Some("cursor-1".into()),
+            })
         );
         // Closed task, comment quote, inline quote, longer line, wrong title or repo are ignored.
         let mut comment = line.clone();
@@ -993,7 +999,14 @@ mod tests {
             )]),
             json!([json!({"repo":"other","issue":12,"state":"open","title":title,"hits":[line]})]),
         ] {
-            assert_eq!(page(other.clone(), None), Ok((vec![], None)), "{other}");
+            assert_eq!(
+                page(other.clone(), None),
+                Ok(FindPage {
+                    issues: vec![],
+                    next: None,
+                }),
+                "{other}"
+            );
         }
         // Unanswered / error / refused search returns Err -> Open::Unknown.
         for bad in [
