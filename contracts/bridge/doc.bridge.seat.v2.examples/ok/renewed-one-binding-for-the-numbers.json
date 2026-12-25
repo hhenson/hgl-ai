@@ -1,0 +1,31 @@
+{
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 12
+  },
+  "repo": "demo",
+  "issue": 12,
+  "bindings": [
+    {
+      "number": 4000000000,
+      "host": "host-a",
+      "void": true
+    }
+  ],
+  "voided": [],
+  "asks": [],
+  "turns": [],
+  "renewed": [
+    {
+      "request": "ov-20261225-103",
+      "revision": 118,
+      "turns_whole": false,
+      "lost": [
+        "bindings",
+        "turns[0]"
+      ]
+    }
+  ]
+}

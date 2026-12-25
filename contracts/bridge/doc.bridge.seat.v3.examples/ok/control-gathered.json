@@ -1,0 +1,12 @@
+{
+  "seat": {
+    "kind": "control",
+    "name": "architect"
+  },
+  "topics": [],
+  "asks": [],
+  "gathered": {
+    "tick": "tick-distil-1766102400000000000-g1-6",
+    "at": "2026-12-25T02:00:00.900000001Z"
+  }
+}

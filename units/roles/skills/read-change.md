@@ -1,0 +1,7 @@
+- Read the whole assigned diff. Hold it against what the task says is to differ and against the documents that it names. A reviewer checks it for other defects apart from this. An earlier read covers its own head only.
+- Where the file is a context layer (its first line starts with `<!-- hgl-ai:layer`), for each line that is new, changed or gone:
+  - Open the record that the line names. Does it say this, and is it still in force?
+  - Is it the right layer? The core binds every role. What only one role or one project needs goes into that layer.
+  - Does it contradict a wider layer, or another line of this one?
+  - A line that goes: did its record change, was it withdrawn, or was it wrong? To save room is a reason only after a back-test.
+  - The files are public. No host details, no credential, no local path.

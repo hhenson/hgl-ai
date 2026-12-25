@@ -381,12 +381,14 @@ the owner any that should be the owner's.
     writes the change is a turn of that task, so its writer is on record.
 24. **A layer's cap and keeper are stated at the head of its file.** So `checks layers`
     needs the file only, and raising a cap is a reviewed change. It counts tokens in one
-    stated way, which is no vendor's: 4 bytes are one, rounded up. The first caps are the
-    owner's to set.
-25. **One thing is not drawn:** how the operator's check of a change to the architect's
-    layer reaches the lander. The operator is no seat and states no sign-off. It is with
-    the owner (hgl-ai#2451, question 1). The back-test is **roles**', and is built when a
-    layer passes three quarters of its cap. v2 has the command for two other roles.
+    stated way, which is no vendor's: 4 bytes are one, rounded up. The owner set the
+    first caps ([page 2](2-architecture.md#caps-and-keepers)).
+25. **The designer reads a change to the architect's layer** (the owner, 2026-12-25,
+    hgl-ai#2451, in place of the operator's check of decision 12), and one to the core.
+    The operator is no seat and states no sign-off, so its check had no way to the
+    lander. The designer's read of a contract has one, and the landing settings name the
+    further paths for it. The back-test is **roles**', and is built when a layer passes
+    three quarters of its cap. v2 has the command for two other roles.
 26. **The task's text is a document.** A new session needs the issue, its thread and the
     findings, and a note expires. **state** keeps them as `doc.state.thread.<repo>.<n>`,
     and the bridge gives them with the turn request, with the handoff record.
@@ -484,7 +486,7 @@ are the owner's are put on hgl-ai#2449.
   record.
 - The text of the building, testing and debugging skills. v3 only names them, which the
   owner accepted on 2026-12-18. Their text is written with the implementation design.
-- The text of the context layers and their first caps. v3 says where each layer lives and
-  how it changes.
+- The text of the context layers. v3 says where each layer lives, how it changes and how
+  long it may be.
 - The probes of each runtime that a handover at `full` or `replay` rests on. Each is a
   task that follows.
