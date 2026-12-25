@@ -156,9 +156,11 @@ fn origin(commit: &str, place: &Place) -> Value {
     json!({"commit":commit,"repo":place.repo,"path":place.file()})
 }
 
-/// What this host keeps of the session's layers. Its name has 64 hex digits.
+/// What this host keeps of the session's layers. Its name has 64 hex digits, of the whole
+/// binding: two seats can share a session name, and a new number is a new session.
 fn kept_file(env: &Env, j: &Job) -> anyhow::Result<PathBuf> {
-    let session = json!([j.binding.host, j.binding.account, j.session_name()]);
+    let b = &j.binding;
+    let session = json!([b.host, b.account, b.model, j.copy()]);
     let digest = Sha256::digest(session.to_string());
     Ok(state_dir(env)?.join(format!("layers-{digest:x}.json")))
 }
@@ -560,10 +562,34 @@ mod tests {
         assert_eq!(stated(&known, true, None), Some(json!({"core":OLD})));
         let place = json!({"commit":OLD,"repo":"wrapper","path":"core.md"});
         assert_eq!(kept(&env, &j), json!({"core":place}));
-        // One of another binding's session is not this one's.
-        let mut other = example("assign");
-        other["binding"]["account"] = json!("another-account");
-        assert_eq!(kept(&env, &Job::parse(&other).unwrap()), Value::Null);
+    }
+
+    #[test]
+    fn each_binding_has_a_file_of_its_own_for_its_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let env: Env = [("XDG_STATE_HOME".into(), dir.path().into())].into();
+        let file = |change: &dyn Fn(&mut Job)| {
+            let mut j = Job::parse(&example("assign")).unwrap();
+            change(&mut j);
+            (j.session_name(), kept_file(&env, &j).unwrap())
+        };
+        let seat =
+            |role: &str, repo: &str| json!({"kind":"worker","role":role,"repo":repo,"issue":3});
+        let one = file(&|j| j.seat = seat("review", "final-x"));
+        assert_eq!(one, file(&|j| j.seat = seat("review", "final-x")));
+        // The two share their written name, and so the name of their sessions.
+        let two = file(&|j| j.seat = seat("review-final", "x"));
+        assert_eq!(one.0, two.0);
+        assert_ne!(one.1, two.1);
+        let first = file(&|_| ()).1;
+        for other in [
+            file(&|j| j.binding.host = "other".into()),
+            file(&|j| j.binding.account = "other".into()),
+            file(&|j| j.binding.model = "other".into()),
+            file(&|j| j.binding.number += 1),
+        ] {
+            assert_ne!(first, other.1);
+        }
     }
 
     #[tokio::test]

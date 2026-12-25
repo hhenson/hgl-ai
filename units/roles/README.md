@@ -760,8 +760,9 @@ session's `layers` is empty, and one that goes on states none.
 
 The request has the commits alone, and the rules can move a layer without a landing. So
 `layers-DIGEST.json` in the role's state directory has the commit, the repository and the
-path of each layer that a session was given. It goes by host, account and session name, and
-is removed after 30 days without a turn. Where it is lost, the next turn gives each layer whole.
+path of each layer that a session was given. It goes by host, account, model, seat and
+binding number, since two seats can share a session name, and is removed after 30 days
+without a turn. Where it is lost, the next turn gives each layer whole.
 
 ## Lines for a layer
 

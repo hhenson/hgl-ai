@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "note-4731-0001",
+    "kind": "note.answer",
+    "v": 1,
+    "time": "20261225T090000Z",
+    "sender": "owner",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "q-feedf00d"
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "text": "[operator] Question q-feedf00d was closed with no answer: asked again as q-feedf00e.\n",
+    "closed": true
+  }
+}
