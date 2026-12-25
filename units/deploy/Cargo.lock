@@ -467,6 +467,7 @@ name = "hgl-ai-deploy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats",
  "async-trait",
  "base64",
  "chrono",
