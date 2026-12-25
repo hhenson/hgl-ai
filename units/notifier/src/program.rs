@@ -17,6 +17,7 @@ use crate::{
 };
 
 const HEALTH_USAGE: &str = "usage: hgl-ai notifier health [--json]";
+const REPORT_REQUEST: &str = "report takes no --request";
 const SETTINGS_FIX: &str = "name a host file that this login can read, with a [notifier] table";
 const CREDENTIAL_FIX: &str =
     "correct [notifier.hub] in the host file, or let this login read the file";
@@ -60,7 +61,7 @@ fn credential(host_file: &Path) -> Result<()> {
 /// [`reader`] has it.
 fn report(ctx: &command::Ctx, stdin: &mut dyn BufRead) -> Result<command::Done> {
     if ctx.request.is_some() {
-        return Err(command::Usage("report takes no --request".into()).into());
+        return Err(command::Usage(REPORT_REQUEST.into()).into());
     }
     let seat = ctx.env.get(std::ffi::OsStr::new("HGL_AI_SEAT"));
     let seat = seat.and_then(|s| s.to_str());
@@ -255,6 +256,10 @@ fn raw_usage_error(args: &[String]) -> Option<command::Usage> {
             }
             _ => words.push(arg.as_str()),
         }
+    }
+    // `report` is a group of its own, not one of `notifier`.
+    if has_request && words.first() == Some(&"report") {
+        return Some(command::Usage(REPORT_REQUEST.into()));
     }
     let words = words.strip_prefix(&["notifier"]).unwrap_or(&words);
     match words {
@@ -632,6 +637,53 @@ mod tests {
             let (code, out, err) = call(bad, "");
             assert_eq!((code, out.as_str()), (usage, ""), "{bad:?}");
             assert!(err.contains("usage: hgl-ai notifier wakes"), "{err}");
+        }
+    }
+
+    #[test]
+    fn report_rejects_request_and_bad_flags_before_hub() {
+        let usage = command::EXIT_USAGE;
+        for (args, stdin) in [
+            (&["report", "show", "--request", "-"][..], "{}"),
+            (&["report", "show", "--request", "-"], ""),
+            (
+                &["report", "show", "2", "--request=-", "--json"],
+                "not json",
+            ),
+            (&["report", "show", "--request", "missing.json"], ""),
+            (&["--request", "missing.json", "report", "list"], ""),
+            (
+                &["report", "list", "--from", "seat-a", "--request", "-"],
+                "{",
+            ),
+            (&["report", "post", "--body", "b", "--request", "-"], "{"),
+            (
+                &["--host-file", "h.toml", "report", "list", "--request"],
+                "",
+            ),
+        ] {
+            let (code, out, err) = call(args, stdin);
+            assert_eq!((code, out.as_str()), (usage, ""), "{args:?}");
+            assert!(err.contains(REPORT_REQUEST), "{err}");
+        }
+        let serve = ["--host-file", "report", "--request", "-", "serve"];
+        let serve: Vec<String> = serve.into_iter().map(String::from).collect();
+        assert!(raw_usage_error(&serve).is_none());
+
+        for bad in [
+            &["report"][..],
+            &["report", "show", "0"],
+            &["report", "show", "last"],
+            &["report", "show", "1", "2"],
+            &["report", "show", "--from", "Seat A"],
+            &["report", "show", "--max", "1", "--json"],
+            &["report", "list", "--from", "Seat A"],
+            &["report", "list", "--from", "a", "--from", "b"],
+            &["report", "list", "--from", "a", "--gate-speed"],
+        ] {
+            let (code, out, err) = call(bad, "");
+            assert_eq!((code, out.as_str()), (usage, ""), "{bad:?}");
+            assert!(err.contains("usage: hgl-ai report post"), "{err}");
         }
     }
 }
