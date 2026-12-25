@@ -3091,7 +3091,14 @@ impl FlowScanner<'_, '_, '_> {
                         vals.push((nw, SingleVal::Unknown));
                     }
                 }
-                self.bind_in_state(target, is_define, vals, tmp_state.worlds.overflow, ov, state);
+                self.bind_in_state(
+                    target,
+                    is_define,
+                    vals,
+                    tmp_state.worlds.overflow,
+                    ov,
+                    state,
+                );
                 return;
             }
         }
@@ -3857,8 +3864,7 @@ impl FlowScanner<'_, '_, '_> {
                         continue;
                     }
                     "while" | "for" | "loop" => {
-                        let (next_pos, falls_through) =
-                            self.scan_loop_like(word, pos, end, state);
+                        let (next_pos, falls_through) = self.scan_loop_like(word, pos, end, state);
                         if !falls_through {
                             outcome.falls_through = false;
                             break;
