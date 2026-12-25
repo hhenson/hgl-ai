@@ -1750,8 +1750,10 @@ impl<'a> Repo<'a> {
                     .is_some_and(|canon| cwd.starts_with(canon))
         });
         let cmd = std::fs::read(format!("/proc/{}/cmdline", script.pid));
-        let script_cmd_ok =
-            cmd.is_ok_and(|cmd| cmd.windows(root_dir.len()).any(|w| w == root_dir.as_bytes()));
+        let script_cmd_ok = cmd.is_ok_and(|cmd| {
+            cmd.windows(root_dir.len())
+                .any(|w| w == root_dir.as_bytes())
+        });
         let script_ok =
             proc_ppid(script.pid) == Some(parent.pid) && (script_cwd_ok || script_cmd_ok);
         let server_alive = self.forge.server_pidfd.as_ref().is_some_and(pidfd_alive);
