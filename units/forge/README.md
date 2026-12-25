@@ -544,7 +544,10 @@ What is not written yet is owed: without an issue and the rule, without a row, o
 the forge or the hub is away. The health check `decided` names the first with the event's
 ID and the reason, and it is tried again. `hgl-ai forge override skip` for that ID ends it, once a
 try has failed and the hub has settled the delivery. `unskip` writes it then and there,
-after the one that the worker is writing just then.
+after the one that the worker is writing just then. It is refused while a later event of the
+same decision is not settled and no comment of a later one is known: the forge can have taken
+that one and its answer be lost. Ask again once that one is written or skipped. A skipped one
+is looked for on its issues once more, so that a comment whose answer was lost is known.
 If a later event of the same decision is written already, the comment says that that one
 holds, and where it is.
 

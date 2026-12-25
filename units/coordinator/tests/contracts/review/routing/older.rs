@@ -281,60 +281,65 @@ async fn no_account(p: &Player, ctx: &Ctx) {
     }
 }
 
-/// The retry of a landed change's review was cut before its decision, and then the
-/// rules changed. demo#11 finds no account, and since then the reviewer's own is spent.
+/// The retry of a landed change's review was cut before its decision, with or without
+/// a rules change. demo#11 finds no account, and since then the reviewer's own is spent.
 #[tokio::test]
 async fn an_unsent_review_of_a_landed_change_is_planned_by_a_reading_of_its_own() {
-    for since in ["nothing", "a question", "a spent account"] {
-        let (p, unit, ctx, crash) = Due::Landed.setup().await;
-        spent_account(&p, &ctx).await;
-        quota::offered(&p, &["claude-c"]).await;
-        let answering = p.answer_requests(&unit).await;
-        p.hub.cut("evt.coordinator.decision", 0);
-        let cut = service().handle(&ctx, &crash).await;
-        assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
-        let order = &pool(&ctx).await["routing"]["review"];
-        assert_eq!(
-            (&order["sent"], &order["bind"]),
-            (&json!(false), &json!(false))
-        );
-        let picked = order["revision"].clone();
+    for revised in [false, true] {
+        for since in ["nothing", "a question", "a spent account"] {
+            let (p, unit, ctx, crash) = Due::Landed.setup().await;
+            spent_account(&p, &ctx).await;
+            quota::offered(&p, &["claude-c"]).await;
+            let answering = p.answer_requests(&unit).await;
+            p.hub.cut("evt.coordinator.decision", 0);
+            let cut = service().handle(&ctx, &crash).await;
+            assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+            let order = &pool(&ctx).await["routing"]["review"];
+            assert_eq!(
+                (&order["sent"], &order["bind"]),
+                (&json!(false), &json!(false))
+            );
+            let picked = order["revision"].clone();
 
-        no_account(&p, &ctx).await;
-        assert_eq!((asks(&p).len(), quota::waiting(&ctx).await), (1, 1));
-        revise(&p, "rules", "doc.rules.rules", |r| {
-            r["tasks_in_hand"] = json!(1)
-        })
-        .await;
-        let rules = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
-        assert_ne!(json!(rules.revision), picked);
-        let (own, _) = quota::reading(&ctx, "codex-b").await;
-
-        let known = quota::binds(&p).len();
-        let p = Arc::new(p);
-        let event = {
-            let p = p.clone();
-            async move {
-                match since {
-                    "a question" => ask(&p, "q-0123abcd", Some("demo#73")).await,
-                    "a spent account" => spend(&p, &own).await,
-                    _ => {}
-                }
+            no_account(&p, &ctx).await;
+            assert_eq!((asks(&p).len(), quota::waiting(&ctx).await), (1, 1));
+            if revised {
+                revise(&p, "rules", "doc.rules.rules", |r| {
+                    r["tasks_in_hand"] = json!(1)
+                })
+                .await;
             }
-        };
-        let m = offer(&p, "rules-1");
-        let ctx = altered::during(&ctx, refused, Box::pin(event));
-        play(&ctx, &m).await;
-        let sent = usize::from(since == "nothing");
-        assert_eq!(asks(&p).len(), 1 + sent, "{since}");
-        assert_eq!(quota::binds(&p).len(), known, "{since}");
-        let waits = 1 + usize::from(since == "a spent account");
-        assert_eq!(quota::waiting(&ctx).await, waits, "{since}");
-        assert_eq!(
-            quota::held(&ctx).await.len(),
-            usize::from(since == "a question")
-        );
-        assert!(answering.findings().is_empty());
+            let rules = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+            assert_eq!(json!(rules.revision) != picked, revised);
+            let (own, _) = quota::reading(&ctx, "codex-b").await;
+
+            let known = quota::binds(&p).len();
+            let p = Arc::new(p);
+            let event = {
+                let p = p.clone();
+                async move {
+                    match since {
+                        "a question" => ask(&p, "q-0123abcd", Some("demo#73")).await,
+                        "a spent account" => spend(&p, &own).await,
+                        _ => {}
+                    }
+                }
+            };
+            let m = offer(&p, "rules-1");
+            let ctx = altered::during(&ctx, refused, Box::pin(event));
+            play(&ctx, &m).await;
+            let sent = usize::from(since == "nothing");
+            assert_eq!(asks(&p).len(), 1 + sent, "{revised} {since}");
+            assert_eq!(quota::binds(&p).len(), known, "{revised} {since}");
+            let waits = 1 + usize::from(since == "a spent account");
+            assert_eq!(quota::waiting(&ctx).await, waits, "{revised} {since}");
+            assert_eq!(
+                quota::held(&ctx).await.len(),
+                usize::from(since == "a question"),
+                "{revised} {since}"
+            );
+            assert!(answering.findings().is_empty());
+        }
     }
 }
 

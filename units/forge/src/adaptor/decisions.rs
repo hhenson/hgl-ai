@@ -36,6 +36,8 @@ const RULES: &str = "doc.rules.rules";
 const THREAD: &str = "doc.owner.thread.";
 const HUB: &str = "the hub could not be read or written";
 const BEHIND: &str = "it waits for an earlier one on the same issue or of the same decision";
+const UNSURE: &str = "a later event of the same decision is not settled, and may be on its issue \
+    already: ask again once it is written or skipped";
 /// The most that `quoted` may be.
 const MOST_QUOTED: usize = 20_000;
 
@@ -151,6 +153,13 @@ impl Item {
             stream: self.stream,
             seq: self.place.seq,
         }
+    }
+
+    /// Its place in the worker's queue: in the order of the places, as the worker takes
+    /// what is due at one time.
+    fn key(&self, id: &str) -> String {
+        let made = self.stream.timestamp_nanos_opt().unwrap_or_default();
+        format!("{made:020}.{:020}.{}", self.place.seq, digest(&id))
     }
 
     fn entry(&self) -> Option<Entry> {
@@ -333,9 +342,7 @@ impl Decisions {
     }
 
     fn add(&self, item: &Item, entry: &Entry, now: Time) {
-        // In the order of the places, as the worker takes what is due at one time.
-        let made = item.stream.timestamp_nanos_opt().unwrap_or_default();
-        let key = format!("{made:020}.{:020}.{}", item.place.seq, digest(&entry.id));
+        let key = item.key(&entry.id);
         let mut to: BTreeSet<_> = item.to.iter().cloned().collect();
         to.extend(entry.stated.clone());
         to.extend(entry.was.clone());
@@ -364,6 +371,13 @@ impl Decisions {
         let open = self.open.lock().unwrap();
         let mut earlier = open.iter().take_while(|(other, _)| other.as_str() < key);
         earlier.any(|(_, open)| like(open))
+    }
+
+    /// Whether a later one of its decision is not settled.
+    fn before(&self, key: &str, decision: &str) -> bool {
+        let open = self.open.lock().unwrap();
+        let mut later = open.iter().filter(|(other, _)| other.as_str() > key);
+        later.any(|(_, open)| open.decision.as_deref() == Some(decision))
     }
 
     /// Whether an earlier one still goes to this issue. `rule`: where those go that state
@@ -583,10 +597,12 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         match hold().await {
             Ok(Some(held)) => Some(held),
             Ok(None) => {
+                let found = found(ingress, hub, &item, &entry).await;
+                let found = found.map_err(|_| trouble(HUB.into()))?;
                 item.skipped = true;
                 let settled = settle(hub, &name, item, &doc).await;
                 settled.map_err(|why| trouble(why.into()))?;
-                tracing::warn!(event=%entry.id, "a decision or an answer was skipped: it is not on its issue");
+                tracing::warn!(event=%entry.id, found, "a decision or an answer was skipped: unless it was found, it is not known to be on an issue");
                 decisions.over(key, hub.clock().now());
                 return Ok(());
             }
@@ -630,6 +646,44 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
             Err(trouble(why))
         }
     }
+}
+
+/// Whether one that a skip ends is on an issue all the same: the answer to its comment can
+/// have been lost. Then its decision's document says so, for an unskip of an earlier one. A
+/// forge that does not answer does not hold the skip.
+async fn found(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    item: &Item,
+    entry: &Entry,
+) -> Result<bool, HubError> {
+    let followed = ingress.rows.followed();
+    for issue in item.to.iter().filter(|issue| !followed.has(&issue.repo)) {
+        if !matches!(lacking(ingress, issue, entry).await, Ok(None)) {
+            continue;
+        }
+        let Some(decision) = &entry.decision else {
+            return Ok(true);
+        };
+        let name = format!("{PLACED}{decision}");
+        let now = Placed {
+            on: issue.clone(),
+            at: item.at(),
+        };
+        match hub.doc_get(&name).await? {
+            Some(doc) => {
+                let placed = serde_json::from_value::<Placed>(doc.value).ok();
+                if placed.is_none_or(|placed| placed.at < now.at) {
+                    hub.doc_update(&name, json!(now), doc.revision).await?;
+                }
+            }
+            None => {
+                hub.doc_create(&name, json!(now)).await?;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// The operator gives one again that a skip ended. The kit waits for the outcome, so it
@@ -694,6 +748,15 @@ async fn record(
         .and_then(|doc| serde_json::from_value::<Placed>(doc.value.clone()).ok());
     // An unskip can write one after a later one of its decision.
     let later = placed.as_ref().filter(|p| p.at > item.at());
+    // The forge can have taken a later one whose answer was lost, and no document says so.
+    // This one would then stand after it as if it were the newest.
+    if key.is_none()
+        && later.is_none()
+        && let Some(decision) = &entry.decision
+        && decisions.before(&item.key(&entry.id), decision)
+    {
+        return Err(UNSURE.into());
+    }
     let fixed = !item.to.is_empty();
     if !fixed {
         let before = placed.as_ref().filter(|_| later.is_none());

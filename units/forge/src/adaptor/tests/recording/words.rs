@@ -804,9 +804,13 @@ fn a_figure_that_makes_no_sense_is_refused() {
 }
 
 async fn ask(bus: &MemoryHub, way: &str) -> Value {
+    ask_for(bus, way, "blocked").await
+}
+
+async fn ask_for(bus: &MemoryHub, way: &str, id: &str) -> Value {
     let operator = bus.connect("operator");
     let until = operator.clock().now() + chrono::Duration::minutes(5);
-    let body = json!({"way":way,"item":{"id":"blocked"},"reason":"nobody needs it there"});
+    let body = json!({"way":way,"item":{"id":id},"reason":"nobody needs it there"});
     let request = Draft::new("req.forge.override", body);
     let Answer::Reply(reply) = operator.request(request, until).await.unwrap() else {
         panic!("missing {way} reply")
@@ -997,6 +1001,85 @@ async fn an_unskip_sees_the_correction_that_the_worker_is_writing() {
         &["**Correction of the owner's decision `dec-1`**"],
     );
     let told = "not the newest word on this decision:** a later one is on demo#13";
+    has(&texts[1], &[told, "**Decision of the owner `dec-1`**"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unskip_is_refused_while_a_later_one_may_be_on_the_issue() {
+    let first = with(decision("dec-1"), json!({"issue":"demo#12"}));
+    let line = json!({"what":"corrected","line":"Every three weeks."});
+    let second = with(first.clone(), line);
+    let (rig, running, stall) = skipped(vec![("blocked", first), ("later", second)]).await;
+    // The forge takes the correction, and its answer is lost.
+    rig.forge(|f| f.answers = [None].into());
+    stall.on.store(true, Ordering::SeqCst);
+    let mut work = Box::pin(decisions::work(rig.ingress.clone()));
+    tokio::select! {
+        biased;
+        () = &mut work => unreachable!(),
+        () = stall.reached.notified() => (),
+        () = rig.idle() => panic!("the forge held no comment"),
+    }
+    let leased = rig.bus.gate("wrote:doc.forge.aside.blocked");
+    let mut unskip = Box::pin(ask(&rig.bus, "unskip"));
+    tokio::select! {
+        biased;
+        state = &mut unskip => panic!("{state} before its lease"),
+        () = leased.reached() => (),
+    }
+    let hub = rig.ingress.hub.as_ref();
+    let first = hub.fetch("blocked").await.unwrap().unwrap();
+    let mut given = Box::pin(decisions::handle(&rig.ingress, hub, &first));
+    assert!(futures::poll!(&mut given).is_pending());
+    stall.on.store(false, Ordering::SeqCst);
+    stall.release.notify_waiters();
+    let done = tokio::select! {
+        biased;
+        () = &mut work => unreachable!(),
+        done = &mut given => done,
+    };
+    assert!(matches!(done, Handled::Stuck(why) if why.contains("a later event")));
+    leased.open();
+    assert_eq!(unskip.await, "refused");
+    assert_eq!(rig.at(12).len(), 1);
+    // The worker finds the correction. Then the first one says that it is not the newest.
+    let wait = DecidedFigures::default().retry_s.into();
+    rig.clock.advance(chrono::Duration::seconds(wait));
+    tokio::select! {
+        biased;
+        () = &mut work => unreachable!(),
+        () = rig.idle() => (),
+    }
+    assert_eq!((rig.at(12).len(), rig.owed()), (1, None));
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    let texts = rig.at(12);
+    assert_eq!(texts.len(), 2);
+    has(&texts[0], &["Correction", "> Every three weeks."]);
+    let told = "not the newest word on this decision:** a later one is on demo#12";
+    has(&texts[1], &[told, "**Decision of the owner `dec-1`**"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_skipped_one_whose_answer_was_lost_still_counts_as_the_newest() {
+    let first = with(decision("dec-1"), json!({"issue":"demo#12"}));
+    let line = json!({"what":"corrected","line":"Every three weeks."});
+    let second = with(first.clone(), line);
+    let (mut rig, running, _) = skipped(vec![("blocked", first), ("later", second)]).await;
+    rig.forge(|f| f.answers = [None].into());
+    rig.go();
+    rig.idle().await;
+    has(&rig.owed().unwrap(), &["event later"]);
+    assert_eq!(ask_for(&rig.bus, "skip", "later").await, "done");
+    // The worker has not come to it yet.
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    rig.later().await;
+    assert_eq!((rig.at(12).len(), rig.owed()), (1, None));
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    let texts = rig.at(12);
+    assert_eq!(texts.len(), 2);
+    let told = "not the newest word on this decision:** a later one is on demo#12";
     has(&texts[1], &[told, "**Decision of the owner `dec-1`**"]);
     running.stop().await.unwrap();
 }
