@@ -8,7 +8,7 @@ use crate::{
     check_head,
     job::{Job, id, matches},
     lines::REPO,
-    note_send::{TurnHandler, TurnSend},
+    note_send::{Outbox, TurnHandler, TurnSend},
     prepared::Bridge,
     relay,
 };
@@ -120,6 +120,29 @@ impl What {
             What::EndRun { .. } => "end_run",
             What::Land { .. } => "land",
             What::Deploy { .. } => "deploy",
+        }
+    }
+}
+
+impl Act {
+    /// The texts of one line. They are checked as given and with their masks: a mask can be
+    /// longer than what it hides, and can hide a line break.
+    fn lines(&self) -> Result<()> {
+        line("--sentence", &self.sentence)?;
+        match &self.what {
+            What::Decision { line: words, .. } => line("--line", words),
+            What::Task { title, .. } => {
+                let title = title.trim();
+                ensure!(
+                    !title.is_empty() && !title.contains(char::is_control),
+                    "--title is one line of text"
+                );
+                Ok(())
+            }
+            // The contract counts characters, and unit rules bytes.
+            What::Rule { reason, .. } | What::Way { reason, .. } => check_reason(reason, 200),
+            What::EndRun { reason, .. } => check_reason(reason, 512),
+            _ => Ok(()),
         }
     }
 }
@@ -415,10 +438,8 @@ fn waits(j: &Job, old: &str) -> Result<()> {
              Propose without --replaces",
             p["state"].as_str().unwrap_or("over")
         ),
-        None => ensure!(
-            record["cut"] == true,
-            "--replaces {old}: this thread has no such proposal"
-        ),
+        // A record that is cut has dropped only what has ended.
+        None => bail!("--replaces {old}: this thread has no such proposal that waits"),
     }
     Ok(())
 }
@@ -504,6 +525,14 @@ fn change(key: &str, value: &mut Value, by: &str, rules: Option<&Value>) -> Resu
     let Some(place) = place(key, rules)? else {
         return Ok(rules.map_or(Value::Null, |rules| rules[key].clone()));
     };
+    if let [HOLDS, id] = place[..] {
+        let n = id.parse::<u64>().ok().filter(|n| n.to_string() == id);
+        let n = n.with_context(|| format!("--key {key}: a hold is named by its number"))?;
+        ensure!(
+            value.is_null() || value["id"] == n,
+            "--key {key}: the value's `id` is not the {n} of the key"
+        );
+    }
     let now = rules.map_or(Value::Null, |rules| now(rules, &place));
     if value.is_null() {
         return Ok(now);
@@ -520,7 +549,7 @@ fn change(key: &str, value: &mut Value, by: &str, rules: Option<&Value>) -> Resu
     let (doc, at) = if let [HOLDS, id] = place[..] {
         if let Some(next) = rules.map(next_hold) {
             ensure!(
-                id == next.to_string() && value["id"] == next,
+                id == next.to_string(),
                 "--key {key}: a new hold takes the next id, and that is {next} now: use the key \
                  {HOLDS}.{next} and the `id` {next}"
             );
@@ -555,7 +584,7 @@ fn made(j: &Job, act: Act, rules: Result<Value, String>) -> Result<Made> {
         "--thread {}: this turn proposes in {own} alone, whose words it was given",
         act.thread
     );
-    line("--sentence", &act.sentence)?;
+    act.lines()?;
     let seat = j.seat["name"].as_str().unwrap_or_default();
     let mut body = json!({"act":act.what.act(),"sentence":act.sentence.trim()});
     if let Some(old) = &act.replaces {
@@ -568,8 +597,6 @@ fn made(j: &Job, act: Act, rules: Result<Value, String>) -> Result<Made> {
         What::Rule { .. } | What::Way { .. } | What::Pass { .. }
     );
     let set = |key: &str, mut value: Value, reason: &str| -> Result<(Value, Value)> {
-        // The contract counts characters, and unit rules bytes.
-        check_reason(reason, 200)?;
         let now = change(key, &mut value, seat, known)?;
         let mut shows = json!({"key":key,"then":value});
         if known.is_some() {
@@ -585,10 +612,6 @@ fn made(j: &Job, act: Act, rules: Result<Value, String>) -> Result<Made> {
                 "--repo {repo:?} is no repository's name"
             );
             let title = title.trim();
-            ensure!(
-                !title.is_empty() && !title.contains(char::is_control),
-                "--title is one line of text"
-            );
             ensure!(!text.trim().is_empty(), "an empty text");
             let first = crate::issue::started(&j.turn_id).context("the turn's ID has no time")?;
             body["request"] = json!({"kind":"req.forge.write","body":{"op":"create_issue",
@@ -616,7 +639,6 @@ fn made(j: &Job, act: Act, rules: Result<Value, String>) -> Result<Made> {
             issue,
             instead_of,
         } => {
-            line("--line", &words)?;
             of_owner(j, &message)?;
             body["line"] = json!(words.trim());
             body["message"] = json!(message);
@@ -655,7 +677,6 @@ fn made(j: &Job, act: Act, rules: Result<Value, String>) -> Result<Made> {
             body["request"] = json!({"kind":"req.tester.again","body":{"id":id}});
         }
         What::EndRun { mut run, reason } => {
-            check_reason(&reason, 512)?;
             run["decision"] = json!({"action":"end"});
             run["reason"] = json!(reason);
             body["request"] = json!({"kind":"req.bridge.run","body":run});
@@ -701,18 +722,25 @@ impl TurnHandler<'_> {
         if !self.job.deputy() {
             return Err(NOT_DEPUTY.into());
         }
-        // First of all, as `ask` does. A mask in a text is seen; in a value it would be set.
-        let exact = ["/what/rule/value", "/what/end_run/run"];
+        let act = |given: &Value| Act::deserialize(given).map_err(|_| "not a turn request");
+        let refused = |e: anyhow::Error| format!("nothing was proposed: {e:#}");
+        act(&given)?.lines().map_err(refused)?;
+        // Before all else, as `ask` does. A mask in a text is seen; in a value, or in a line
+        // that every later turn reads, it would be set.
+        let exact = ["/what/rule/value", "/what/way/line", "/what/end_run/run"];
         let before = exact.map(|at| given.pointer(at).cloned());
         masked(&mut given);
         if exact.map(|at| given.pointer(at).cloned()) != before {
             return Err(
-                "nothing was proposed: the value has what looks like a secret or a \
+                "nothing was proposed: what it would set has what looks like a secret or a \
                  private path, which no message may carry"
                     .into(),
             );
         }
-        let act: Act = serde_json::from_value(given).map_err(|_| "not a turn request")?;
+        if let Some(sent) = again(&self.out.borrow(), &given) {
+            return Ok(sent);
+        }
+        let act = act(&given)?;
         let rules = async {
             match &act.what {
                 What::Rule { .. } | What::Way { .. } | What::Pass { .. } => rules(bridge).await,
@@ -725,11 +753,12 @@ impl TurnHandler<'_> {
             () = gone => return Err("the command that asked is gone".into()),
             rules = rules => rules,
         };
-        let sent = made(self.job, act, rules).and_then(|made| self.propose(made));
-        sent.map_err(|e| format!("nothing was proposed: {e:#}"))
+        let sent = made(self.job, act, rules).and_then(|made| self.propose(given, made));
+        sent.map_err(refused)
     }
 
-    fn propose(&self, made: Made) -> Result<Value> {
+    /// Queue what was `made` of the command `given`.
+    fn propose(&self, given: Value, made: Made) -> Result<Value> {
         let j = self.job;
         let Made {
             mut body,
@@ -737,48 +766,49 @@ impl TurnHandler<'_> {
             unread,
         } = made;
         let mut out = self.out.borrow_mut();
+        // Two of them can have waited for the rules together.
+        if let Some(sent) = again(&out, &given) {
+            return Ok(sent);
+        }
         let mut in_place_of = None;
-        // The same command again, as after a lost answer, is the same proposal.
-        let same = out.messages.iter().find_map(|m| {
-            let id = m["body"]["id"].as_str().filter(|_| is_proposal(m))?;
-            (m["body"] == named(&body, id)).then(|| id.to_owned())
-        });
-        let id = if let Some(id) = same {
-            id
-        } else {
-            let id = format!("prop-{}", uuid::Uuid::new_v4().simple());
-            let mut at = None;
-            if let Some(old) = body["replaces"].as_str().map(str::to_owned) {
-                let of = |field: &str| {
-                    let mut all = out.messages.iter();
-                    all.position(|m| is_proposal(m) && m["body"][field] == *old)
-                };
-                if let Some(newer) = of("replaces") {
-                    let newer = &out.messages[newer]["body"]["id"];
-                    bail!("--replaces {old}: {newer} replaces it already. Replace that one");
-                }
-                at = of("id");
-                match at {
-                    // It never went out. Beside the new one it could be done as well.
-                    Some(at) => {
-                        let first = out.messages[at]["body"].get("replaces").cloned();
-                        let fields = body.as_object_mut().context("no proposal")?;
-                        fields.remove("replaces");
-                        fields.extend(first.map(|first| ("replaces".to_owned(), first)));
-                        in_place_of = Some(old);
-                    }
-                    None => waits(j, &old)?,
-                }
+        let id = format!("prop-{}", uuid::Uuid::new_v4().simple());
+        let mut at = None;
+        if let Some(old) = body["replaces"].as_str().map(str::to_owned) {
+            let of = |field: &str| {
+                let mut all = out.messages.iter();
+                all.position(|m| is_proposal(m) && m["body"][field] == *old)
+            };
+            if let Some(newer) = of("replaces") {
+                let newer = &out.messages[newer]["body"]["id"];
+                bail!("--replaces {old}: {newer} replaces it already. Replace that one");
             }
-            let about = json!({"ask":crate::said::thread(j)});
-            let message = json!({"kind":KIND,"about":about,"body":named(&body, &id)});
-            check_size(&message)?;
+            at = of("id");
             match at {
-                Some(at) => out.messages[at] = message,
-                None => out.messages.push(message),
+                // It never went out. Beside the new one it could be done as well.
+                Some(at) => {
+                    let first = out.messages[at]["body"].get("replaces").cloned();
+                    let fields = body.as_object_mut().context("no proposal")?;
+                    fields.remove("replaces");
+                    fields.extend(first.map(|first| ("replaces".to_owned(), first)));
+                    in_place_of = Some(old);
+                }
+                None => {
+                    ensure!(
+                        out.acts.iter().all(|(_, sent)| sent["id"] != *old),
+                        "--replaces {old}: another of this turn has its place already. \
+                         Replace that one"
+                    );
+                    waits(j, &old)?;
+                }
             }
-            id
-        };
+        }
+        let about = json!({"ask":crate::said::thread(j)});
+        let message = json!({"kind":KIND,"about":about,"body":named(&body, &id)});
+        check_size(&message)?;
+        match at {
+            Some(at) => out.messages[at] = message,
+            None => out.messages.push(message),
+        }
         let mut sent = json!({"id":id,"act":body["act"],"state":"proposed"});
         for (field, value) in [
             ("shows", Some(shows).filter(|shows| !shows.is_null())),
@@ -789,8 +819,20 @@ impl TurnHandler<'_> {
                 sent[field] = value;
             }
         }
+        out.acts.push((given, sent.clone()));
         Ok(sent)
     }
+}
+
+/// The answer that the same command got in this turn: it is given again after a lost answer.
+/// None once another has the place of its proposal.
+fn again(out: &Outbox, given: &Value) -> Option<Value> {
+    let mut same = out.acts.iter().filter(|(before, _)| before == given);
+    let (_, sent) = same.find(|(_, sent)| {
+        let mut all = out.messages.iter();
+        all.any(|m| is_proposal(m) && m["body"]["id"] == sent["id"])
+    })?;
+    Some(sent.clone())
 }
 
 /// Whether `message` is a proposal.

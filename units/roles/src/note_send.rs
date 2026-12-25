@@ -240,6 +240,8 @@ pub struct Said {
 #[derive(Default)]
 pub struct Outbox {
     pub messages: Vec<Value>,
+    /// Each command of `hgl-ai act` that was taken, with the answer that it got.
+    pub acts: Vec<(Value, Value)>,
     /// The build to ask for, and what the author says with it.
     pub ready: Option<(Choice, Said)>,
 }

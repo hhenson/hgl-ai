@@ -80,10 +80,18 @@ impl<'a, 'i> Flags<'a, 'i> {
                 (true, None) => String::new(),
                 (true, Some(_)) => bail!("{name} takes no value"),
                 (_, Some(value)) => value,
-                _ => it
-                    .next()
-                    .with_context(|| format!("{name} needs a value"))?
-                    .clone(),
+                _ => {
+                    let next = it.next();
+                    let next = next.with_context(|| format!("{name} needs a value"))?;
+                    // A forgotten value would take the flag after it for the text.
+                    let flag = next.split_once('=').map_or(next.as_str(), |(flag, _)| flag);
+                    ensure!(
+                        !known.contains(&flag),
+                        "{name} needs a value, and {flag} is the next flag. A text that begins \
+                         so is given as {name}=TEXT"
+                    );
+                    next.clone()
+                }
             };
             pairs.push((name, value));
         }
@@ -296,12 +304,20 @@ fn check_ask(body: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Every text of `body`, masked.
+/// Every text of `body`, masked, and every name in it.
 pub fn masked(body: &mut Value) {
     match body {
         Value::String(s) => *s = redact(s),
         Value::Array(a) => a.iter_mut().for_each(masked),
-        Value::Object(m) => m.values_mut().for_each(masked),
+        Value::Object(m) => {
+            let all = std::mem::take(m).into_iter();
+            *m = all
+                .map(|(name, mut value)| {
+                    masked(&mut value);
+                    (redact(&name), value)
+                })
+                .collect();
+        }
         _ => {}
     }
 }
@@ -696,6 +712,10 @@ mod tests {
             (&["--context-file", "-", "--example-file", "-"], "only one"),
             (&["--from", "seat-b"], "unexpected argument"),
             (&["--suggest"], "needs a value"),
+            (
+                &["--context", "--reason", "why"],
+                "--reason is the next flag",
+            ),
         ] {
             let e = asked(&[&two, more].concat()).unwrap_err().to_string();
             assert!(e.contains(why), "{more:?}: {e}");

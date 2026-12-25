@@ -306,6 +306,22 @@ fn a_wrong_act_says_what_is_wrong() {
         (&rule("pins", "{}"), "Name one entry"),
         (&rule("dispatch_hold.3", "{\"id\":3}"), "that is 4 now"),
         (
+            &rule("dispatch_hold.4", "{\"id\":5}"),
+            "not the 4 of the key",
+        ),
+        (&rule("dispatch_hold.04", "null"), "named by its number"),
+        (
+            &[
+                "rule",
+                "--key",
+                "dispatch_hold.bad",
+                "--remove",
+                "--reason",
+                "x",
+            ],
+            "named by its number",
+        ),
+        (
             &rule("dispatch_hold.4", "{\"id\":4}"),
             "\"reason\" is required",
         ),
@@ -324,7 +340,7 @@ fn a_wrong_act_says_what_is_wrong() {
         (&["end-run", "--turn", "t-1"], "needs --reason"),
         (
             &["end-run", "--wait", "{\"ask\":\"b\"}", "--reason", "x"],
-            "\"seat\" is required",
+            "req.bridge.run.v1: /wait: \"seat\" is required; /wait: \"task\" is required",
         ),
         (
             &["land", "--pr", "demo#16", "--head", "1f0d3c4"],
@@ -440,10 +456,40 @@ async fn an_act_replaces_one_that_waits() {
             .contains("replaces it already")
     );
     assert_eq!(sent.len(), 1);
-    // The record has dropped some.
+    // A record that is cut has dropped only what has ended.
     let mut v = request();
     v["owner_thread"]["record"]["cut"] = json!(true);
-    assert!(turn(&v, vec![first(12, Some("prop-none"))]).await.0[0].is_ok());
+    let (said, sent) = turn(&v, vec![first(12, Some("prop-none"))]).await;
+    let e = said[0].as_ref().unwrap_err();
+    assert!(e.contains("no such proposal") && sent.is_empty(), "{e}");
+}
+
+#[test]
+fn a_flag_is_not_the_value_of_the_one_before_it() {
+    let parsed = |more: &[&str]| {
+        let args = [
+            &["priority", "--issue", "demo#12", "--thread", THREAD],
+            more,
+        ]
+        .concat();
+        let args: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
+        parse(&args, &mut std::io::empty())
+    };
+    for more in [["--sentence", "--off"], ["--sentence", "--replaces=prop-1"]] {
+        let e = parsed(&more).unwrap_err().to_string();
+        assert!(e.contains("--sentence needs a value"), "{e}");
+    }
+    assert_eq!(parsed(&["--sentence=--off"]).unwrap().sentence, "--off");
+}
+
+#[test]
+fn a_hold_is_checked_without_the_rules_too() {
+    let value = r#"{"id":5,"reason":"Heat.","at":"20261223T160000Z"}"#;
+    for (key, ok) in [("dispatch_hold.5", true), ("dispatch_hold.4", false)] {
+        let act = command(&["rule", "--key", key, "--value", value, "--reason", "W"]);
+        let made = made(&job(), act.unwrap(), Err("the hub is away".into()));
+        assert_eq!(made.is_ok(), ok, "{key}");
+    }
 }
 
 /// Both would be done where the table lets the act through at once.
@@ -464,6 +510,8 @@ async fn one_that_replaces_another_of_the_turn_goes_out_alone() {
     let act = async |act: Value| handler.act(act, None, std::future::pending()).await;
     let old = id_of(&act(first(12, Some("prop-old"))).await);
     let new = act(first(13, Some(&old))).await.unwrap();
+    // Its answer was lost, and the same command comes again.
+    assert_eq!(act(first(13, Some(&old))).await.unwrap(), new);
     assert_eq!(new["in_place_of"], *old);
     assert!(told(&new).contains(&format!("takes the place of {old}")));
     let sent = handler.out.borrow().messages.clone();
@@ -471,6 +519,12 @@ async fn one_that_replaces_another_of_the_turn_goes_out_alone() {
     assert_eq!(sent[0]["body"]["id"], new["id"]);
     // The older card of the thread is still replaced.
     assert_eq!(sent[0]["body"]["replaces"], "prop-old");
+    // What another has replaced is not proposed beside it.
+    let newest = act(first(14, new["id"].as_str())).await.unwrap();
+    let e = act(first(13, Some(&old))).await.unwrap_err();
+    assert!(e.contains("has its place already"), "{e}");
+    let sent = handler.out.borrow().messages.clone();
+    assert_eq!((sent.len(), &sent[0]["body"]["id"]), (1, &newest["id"]));
 }
 
 #[tokio::test]
@@ -514,12 +568,40 @@ async fn a_text_goes_out_masked_and_a_value_with_a_secret_does_not() {
     let value = json!({"text":body,"roles":["all"]}).to_string();
     let key = "schedules.x";
     let rule = given(&["rule", "--key", key, "--value", &value, "--reason", "Why."]);
-    let (said, sent) = turn(&request(), vec![rule]).await;
-    let e = said[0].as_ref().unwrap_err();
-    assert!(
-        e.contains("looks like a secret") && !e.contains(&secret),
-        "{e}"
-    );
+    let name = ["ghp_", "abcdefghijkl"].concat();
+    let value = Value::from_iter([(name.clone(), json!("x"))]).to_string();
+    let in_name = given(&["rule", "--key", key, "--value", &value, "--reason", "Why."]);
+    let way = given(&[
+        "way", "--id", "a", "--text", &body, "--role", "all", "--reason", "Why.",
+    ]);
+    let (said, sent) = turn(&request(), vec![rule, in_name, way]).await;
+    for said in said {
+        let e = said.unwrap_err();
+        assert!(
+            e.contains("looks like a secret") && !e.contains(&secret) && !e.contains(&name),
+            "{e}"
+        );
+    }
+    assert!(sent.is_empty());
+}
+
+/// Its mask is one line.
+#[tokio::test]
+async fn a_text_of_several_lines_is_refused_also_where_a_mask_would_hide_them() {
+    let key = [
+        "-----BEGIN ",
+        "PRIVATE KEY-----\nabc\n-----END ",
+        "PRIVATE KEY-----",
+    ]
+    .concat();
+    let mut sentence = first(12, None);
+    sentence["sentence"] = json!(key);
+    let line = given(&["decision", "--line", &key, "--message", FIRST]);
+    let (said, sent) = turn(&request(), vec![sentence, line]).await;
+    for (said, flag) in said.iter().zip(["--sentence", "--line"]) {
+        let e = said.as_ref().unwrap_err();
+        assert!(e.contains(&format!("{flag} is one plain sentence")), "{e}");
+    }
     assert!(sent.is_empty());
 }
 

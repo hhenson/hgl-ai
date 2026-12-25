@@ -3153,6 +3153,7 @@ mod relay_tests {
                         delivery: Some(Delivery::detached(note)),
                         topic: None,
                         claims: None,
+                        login: Value::Null,
                         decision: mpsc::channel(1).0,
                         warning: handler.warning.clone(),
                         ending: false,
