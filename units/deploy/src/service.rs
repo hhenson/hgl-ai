@@ -1914,6 +1914,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn skip_and_unskip_validate_arguments_before_sending() {
         let (mem, _clock) = MemoryHub::scripted();
+        mem.only("req.deploy.override", &["operator"]);
         let hub = mem.connect("operator");
         for line in [
             "deploy override skip",
@@ -1956,6 +1957,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn skip_and_unskip_send_validated_override_requests() {
         let (mem, _clock) = MemoryHub::scripted();
+        mem.only("req.deploy.override", &["operator"]);
         let operator = mem.connect("operator");
         let deploy_hub = mem.connect("deploy");
         let mut reqs = deploy_hub.requests("deploy").await.unwrap();

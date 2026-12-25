@@ -2,12 +2,13 @@
 //! req.rules.set with the caller's hub identity.
 use crate::{hold, store, view, ways};
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, builder::NonEmptyStringValueParser};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, State,
     command::{Done, NotReady, Usage},
 };
 use serde_json::{Value, json};
+use std::num::NonZeroUsize;
 
 #[derive(Parser)]
 enum Group {
@@ -31,7 +32,8 @@ enum Cmd {
         /// Target revision. Defaults to the current live revision.
         to: Option<u64>,
     },
-    Log,
+    /// List the changes, oldest first, one line each.
+    Log(LogFilter),
     Set {
         key: String,
         value: String,
@@ -43,6 +45,59 @@ enum Cmd {
         #[command(flatten)]
         meta: Meta,
     },
+}
+
+#[derive(clap::Args)]
+struct LogFilter {
+    /// At most the newest N matching changes.
+    #[arg(long, value_name = "N")]
+    limit: Option<NonZeroUsize>,
+    /// Only changes of this key or of one below it: `ways` also matches
+    /// `ways.short`, but not `wakes`, and `ways.short` does not match `ways`.
+    #[arg(long, value_name = "KEY", value_parser = NonEmptyStringValueParser::new())]
+    key: Option<String>,
+    /// Only this revision and later ones.
+    #[arg(long, value_name = "REV")]
+    from: Option<u64>,
+    /// Only this revision and earlier ones.
+    #[arg(long, value_name = "REV")]
+    to: Option<u64>,
+}
+impl LogFilter {
+    fn check(&self) -> Result<()> {
+        if let (Some(from), Some(to)) = (self.from, self.to)
+            && from > to
+        {
+            return Err(Usage(format!("--from {from} is after --to {to}")).into());
+        }
+        Ok(())
+    }
+
+    fn matches(&self, event: &Value) -> bool {
+        let revision = event["revision"].as_u64();
+        self.from.is_none_or(|n| revision.is_some_and(|r| r >= n))
+            && self.to.is_none_or(|n| revision.is_some_and(|r| r <= n))
+            && self.key.as_deref().is_none_or(|key| {
+                event["keys"].as_array().is_some_and(|keys| {
+                    keys.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|k| k.strip_prefix(key))
+                        .any(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+            })
+    }
+
+    fn apply(&self, mut events: Vec<Value>) -> Vec<Value> {
+        events.retain(|event| self.matches(event));
+        if let Some(limit) = self.limit {
+            events.drain(..events.len().saturating_sub(limit.get()));
+        }
+        events
+    }
+
+    fn is_filtered(&self) -> bool {
+        self.key.is_some() || self.from.is_some() || self.to.is_some()
+    }
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -217,7 +272,12 @@ pub async fn run(h: &dyn Hub, args: &[String], request: Option<&Value>) -> Resul
             let text = diff.render();
             return Ok(Done::new(json!(diff), text));
         }
-        Group::Rules(Cmd::Log) => return output(json!(store::log(h).await?)),
+        Group::Rules(Cmd::Log(filter)) => {
+            filter.check()?;
+            let events = filter.apply(store::log(h).await?);
+            let text = view::log_lines(&events, filter.is_filtered());
+            return Ok(Done::new(json!(events), text));
+        }
         Group::Rules(Cmd::Set { key, value, meta }) => {
             let value: Value = serde_json::from_str(&value).context("value must be JSON")?;
             meta.request(json!({"key":key,"value":value}))

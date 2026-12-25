@@ -10,7 +10,7 @@ hgl-ai rules show [ways|schedules|screen|mix|repos|limits|deputy|holds] [--revis
 hgl-ai rules diff FROM [TO]
 hgl-ai rules set KEY JSON --reason TEXT [--by NAME] [--thread ID] [--if-revision N]
 hgl-ai rules set --request FILE
-hgl-ai rules log
+hgl-ai rules log [--limit N] [--key KEY] [--from REV] [--to REV]
 hgl-ai rules revert N --reason TEXT [--by NAME] [--thread ID] [--if-revision N]
 hgl-ai hold set (--host HOST | --seat SEAT ... | --all | --covers JSON) --reason TEXT [--by NAME] [--until STAMP]
 hgl-ai hold clear (ID ... | --host HOST | --seat SEAT ... | --all) [--by NAME] [--reason TEXT]
@@ -29,6 +29,16 @@ and changed keys with sensitive keys and values redacted (preserving path
 segments in JSON and escaping literal dots in text), emits
 `{"from": ..., "to": ..., "added": [...], "removed": [...], "changed": [...]}`
 under `--json`, and fails on unknown revision numbers.
+
+`rules log` prints the changes that the archive holds, oldest first, one line
+each: `rREV STAMP by NAME [KEYS]: REASON`, bounded and redacted, with at most
+eight keys named. `--key` keeps the changes of that key or of one below it:
+`ways` also matches `ways.short`, and `ways.short` does not match a change of
+the whole `ways`. `--from` and `--to` are inclusive revision bounds. `--limit`
+keeps the newest N of what the other flags leave. With no change left it prints
+`no rules changes` (`no matching rules changes` when filtered). `--json` gives
+the same selection as an array of the whole events, as they are stored. A
+limit of 0, or a `--from` after `--to`, is a usage error.
 
 `hold clear` unsets each hold that it names under `dispatch_hold.ID`, so each
 has its own event. `--all` unsets the section in one step and changes nothing
