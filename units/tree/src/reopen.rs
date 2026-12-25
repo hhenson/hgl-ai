@@ -333,7 +333,7 @@ impl Trees {
     /// operator: save it, and mark the place anew. A reopening by hand waits until someone
     /// dealt with what is saved, since it may name unsaved work. The renewal is over with
     /// [`Place::end_renewal`].
-    pub(crate) fn renew_mark(&self, p: &Place, id: Option<&str>) -> Result<Value> {
+    pub(crate) fn renew_mark(&self, p: &Place, request_id: Option<&str>) -> Result<Value> {
         let mark = p.mark();
         let life = p.life_left();
         let number = read(&p.numbered()).ok().flatten();
@@ -375,7 +375,7 @@ impl Trees {
         if !life.unknown {
             receipt["life"] = life.life.into();
         }
-        if let Some(id) = id {
+        if let Some(id) = request_id {
             receipt["id"] = id.into();
         }
         publish(
