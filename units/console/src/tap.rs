@@ -268,7 +268,7 @@ pub async fn tap(
         ..RECORDED
     };
     match ask(&app, Draft::new(REQUEST, body).v(2), &words).await {
-        Ok(()) => {
+        Ok(_) => {
             tracing::info!(thread = id, proposal, by = by.handle, "a tap is recorded");
             Json(json!({})).into_response()
         }

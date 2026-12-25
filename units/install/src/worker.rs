@@ -542,9 +542,11 @@ mod fixtures {
             fs::write(root.join("app.ini"), ini).unwrap();
             ok(&mut admin(root, &["migrate"]));
             // It says when it is ready, and its end is told on the same socket.
-            // The short name is for the limit of a socket's address.
-            let open = fs::File::open(root).unwrap();
-            let name = format!("/proc/{}/fd/{}/ready", std::process::id(), open.as_raw_fd());
+            // The short name is for the limit of a socket's address. The tester's sandbox
+            // takes only a process's own `self/fd`, so the forge inherits this descriptor:
+            // a duplicate stays open across exec.
+            let open = rustix::io::dup(fs::File::open(root).unwrap()).unwrap();
+            let name = format!("/proc/self/fd/{}/ready", open.as_raw_fd());
             let ready = UnixDatagram::bind(&name).unwrap();
             let teller = UnixDatagram::unbound().unwrap();
             teller.connect(&name).unwrap();

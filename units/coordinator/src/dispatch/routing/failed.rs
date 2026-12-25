@@ -6,13 +6,19 @@
 //! A turn that ended `prep-failed` (#4419) did not run either. It goes out
 //! once more, and the controller is told of the second one in a row.
 //!
+//! A turn that ended `busy` (#5040) found the task's tree in use. It goes out
+//! again after a wait, with the waits and the tries of work that was not run
+//! (unrun.rs). After the last one the controller is told. A round end that ran
+//! alone has no request: the turn of the next note takes it up.
+//!
 //! An implementor's request is kept in the row and sent as one that ran out of
 //! allowance is (quota.rs). A reviewer's is planned again by the route.
 //!
 //! A turn that a person or the controller ended is settled (#4254), as one that
 //! a bind displaced is: it is told at once and never run again.
-use super::report;
+use super::report::{self, Halted, failure};
 use super::*;
+use hgl_ai_kit::Time;
 
 /// The failed turns of one worker since its last clean one.
 #[derive(Default, Serialize, Deserialize)]
@@ -24,6 +30,25 @@ pub(in crate::dispatch) struct Failures {
     /// How many of the last ones in a row ended `prep-failed`.
     #[serde(default)]
     pub(super) unprepared: usize,
+    /// How many ended `busy`. A turn that failed in another way does not set
+    /// this back, so that the two in turn have an end.
+    #[serde(default)]
+    pub(super) busy: usize,
+}
+
+/// A request that goes out again at a time, since its turn ended `busy`.
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::dispatch) struct Pause {
+    /// The EVT place of the turn's end.
+    pub(super) at: u64,
+    pub(super) due: Time,
+    /// What `why` shows until then. Masked and cut.
+    pub(super) why: String,
+    worker: Worker,
+    /// How many of its turns ended `busy` before this one.
+    done: usize,
+    /// What is told of the turn if no try is left by then.
+    end: Value,
 }
 
 /// How many turns in a row that end `prep-failed` are reported.
@@ -35,6 +60,23 @@ pub(super) fn prep_failed(b: &Value) -> bool {
     b["outcome"] == "prep-failed"
 }
 
+/// Whether this turn found the task's tree in use, so that nothing of it ran.
+/// It is stated as `ended` too. A turn that ran and whose commit another git
+/// held up ends `busy` as well, once its own words are out: it is not repeated.
+/// The start of a turn that was not prepared names no head and no family, and
+/// writes nothing.
+pub(super) fn busy(b: &Value) -> bool {
+    b["outcome"] == "busy"
+        && b["can_write"] != true
+        && b["start_head"].is_null()
+        && b["family"].is_null()
+}
+
+/// Whether this turn ended with its request not acted on, and no failure.
+pub(super) fn not_run(b: &Value) -> bool {
+    prep_failed(b) || busy(b)
+}
+
 /// Whether a person or the controller ended this turn on purpose. The bridge
 /// gives it the outcome of any failed turn, so only its ending says so.
 pub(super) fn ended_on_purpose(b: &Value) -> bool {
@@ -42,6 +84,14 @@ pub(super) fn ended_on_purpose(b: &Value) -> bool {
 }
 
 impl Row {
+    /// The pauses that still hold a request.
+    pub(super) fn pauses(&self, now: Time) -> Vec<Pause> {
+        let author = self.spent.as_ref().and_then(|s| s.pause.as_ref());
+        let review = self.routing.quota.as_ref().and_then(|q| q.pause.as_ref());
+        let both = author.into_iter().chain(review);
+        both.filter(|p| p.due > now).cloned().collect()
+    }
+
     /// A clean turn sets its worker's count back. A round end alone names no
     /// note: it can follow each failure, and proves nothing of the request.
     pub(super) fn ended_clean(&mut self, m: &Message) -> Result<()> {
@@ -87,7 +137,11 @@ impl Handling<'_> {
             return Ok(true);
         }
         last.at = at;
-        let tries = last.tries + 1;
+        let busy = busy(&m.body);
+        let alone = m.body["notes"].as_array().is_none_or(Vec::is_empty);
+        last.busy += usize::from(busy && !alone);
+        let busy_ones = last.busy;
+        let tries = if busy { busy_ones } else { last.tries + 1 };
         last.unprepared = if prep_failed(&m.body) {
             last.unprepared + 1
         } else {
@@ -107,8 +161,41 @@ impl Handling<'_> {
             // A cut one before it still owes its decision.
             self.finish_repeat(hub, row).await?;
         }
-        let limit = self.tuning.get().failed_turn_tries;
-        if settled || tries > limit || unprepared >= UNPREPARED {
+        if busy && alone {
+            return self.goes_on(hub, row, worker).await;
+        }
+        let tuning = self.tuning.get();
+        let pause = if busy {
+            let limits = Limits::new(&rules(hub).await?, &tuning);
+            let done = busy_ones - 1;
+            let Some(due) = limits.due(hub.clock().now(), done) else {
+                return Ok(false);
+            };
+            let what = format!(
+                "turn {} of {} ended busy ({})",
+                m.body["id"].as_str().unwrap_or_default(),
+                worker.seat().written(),
+                m.body["error"].as_str().unwrap_or("no reason given")
+            );
+            let what = single_line(&what, tuning.lander_text_bytes);
+            let why = limits.waits(&what, due, done);
+            let mut end = json!({});
+            for field in ["id", "outcome", "error", "notes", "binding"] {
+                end[field] = m.body[field].clone();
+            }
+            Some(Pause {
+                at,
+                due,
+                why,
+                worker: worker.clone(),
+                done,
+                end,
+            })
+        } else {
+            None
+        };
+        let spent = !busy && tries > tuning.failed_turn_tries;
+        if settled || spent || unprepared >= UNPREPARED {
             return Ok(false);
         }
         // A row that was made anew does not know that the controller was told.
@@ -122,9 +209,94 @@ impl Handling<'_> {
         } else {
             false
         };
-        if again && let Some(last) = row.failures.get_mut(&worker.role) {
+        if again && let Some(pause) = pause {
+            if !author {
+                if let Some(unread) = &mut row.routing.quota {
+                    unread.pause = Some(pause);
+                }
+            } else if let Some(spent) = row.spent.as_mut().filter(|s| s.request.at == at) {
+                spent.request.busy = true;
+                spent.pause = Some(pause);
+            }
+        } else if again && let Some(last) = row.failures.get_mut(&worker.role) {
             last.tries = tries;
         }
         Ok(again)
+    }
+
+    /// Whether the figures in force still allow the try of this pause. They can
+    /// have dropped since the wait began.
+    pub(super) async fn has_try(&self, hub: &dyn Hub, pause: &Pause) -> Result<bool> {
+        let limits = Limits::new(&rules(hub).await?, &self.tuning.get());
+        Ok(pause.done < limits.tries)
+    }
+
+    /// Keep the controller's report of a turn whose next try was taken back, if
+    /// its request still stands. The caller saves the row.
+    pub(super) async fn give_up(&self, hub: &dyn Hub, row: &mut Row, pause: &Pause) -> Result<()> {
+        let (b, worker) = (&pause.end, &pause.worker);
+        let Some(next) = row.next_step(hub, worker, b).await? else {
+            return Ok(());
+        };
+        if hub.fetch(&report::id(&row.task, pause.at)).await?.is_some() {
+            return Ok(());
+        }
+        let turn = b["id"].as_str().unwrap_or_default();
+        let what = format!(
+            "turn {turn} of {} ended busy, and no try is left: it is not run again. \
+             Repair the cause first, then {next}",
+            worker.seat().written()
+        );
+        let to = control(&rules(hub).await?, "controller");
+        let binding = b["binding"].as_u64().unwrap_or_default();
+        let of = (binding, Some(turn.to_owned()));
+        // Nothing is given up while the repository is not served.
+        let decides = row.stalled(pause.at, worker, of, to, true);
+        let halted = Halted {
+            trigger: pause.at,
+            rule: "turn-failed",
+            worker: worker.clone(),
+            head: None,
+            what,
+            said: failure(b),
+        };
+        row.reports
+            .push(Report::new(halted, decides, &self.tuning.get()));
+        Ok(())
+    }
+
+    /// Let the route plan a reviewer's request again once its pause is over, or
+    /// give it up. An implementor's is judged where it is sent (quota.rs).
+    pub(super) async fn end_review_pause(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        now: Time,
+    ) -> Result<()> {
+        let unread = j.row.routing.quota.as_mut();
+        let Some(pause) = unread.and_then(|q| q.pause.take_if(|p| p.due <= now)) else {
+            return Ok(());
+        };
+        if !self.has_try(hub, &pause).await? {
+            self.give_up(hub, &mut j.row, &pause).await?;
+            j.row.routing.quota = None;
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether a later turn of this worker is still to come, or runs.
+    async fn goes_on(&self, hub: &dyn Hub, row: &Row, worker: &Worker) -> Result<bool> {
+        if worker.role != "impl" {
+            return Ok(false);
+        }
+        if row.spent.is_some() {
+            return Ok(true);
+        }
+        let Some(doc) = closing::worker_doc(hub, worker).await? else {
+            return Ok(false);
+        };
+        Ok(doc["turn"]["id"].is_string() || row.open_note(hub, &doc).await?.is_some())
     }
 }

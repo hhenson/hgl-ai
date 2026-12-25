@@ -239,6 +239,22 @@ pub fn check_build(r: &Value, b: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The `bad` examples of `doc.tester.run.v2` that are wrong in who asked. Others
+/// there can be wrong in something that `of` does not check.
+#[cfg(test)]
+pub(crate) const WRONG_ASKER: [&str; 10] = [
+    "custom-without-target.json",
+    "event-control-in-parts.json",
+    "event-incomplete-worker.json",
+    "event-two-targets.json",
+    "gate-event-with-target.json",
+    "gate-summary-with-target.json",
+    "iterate-without-target.json",
+    "ready-without-ask.json",
+    "ready-without-target.json",
+    "summary-two-targets.json",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,11 +281,12 @@ mod tests {
                 }
             }
         }
-        // Each of these is wrong in who asked. v1 accepts three of them.
+        // v1 accepts three of these.
         let (_, bad) = p.contracts.examples("doc.tester.run.v2").unwrap();
-        assert_eq!(bad.len(), 10);
-        for e in bad {
-            assert!(of(&e.value).is_err(), "{:?}", e.file);
+        for file in WRONG_ASKER {
+            let e = bad.iter().find(|e| e.file.ends_with(file));
+            let e = e.unwrap_or_else(|| panic!("no bad example {file}"));
+            assert!(of(&e.value).is_err(), "{file}");
         }
     }
 

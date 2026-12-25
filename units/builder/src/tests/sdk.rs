@@ -237,6 +237,8 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
     let root = temp.path().canonicalize().unwrap();
     let service = root.join("service");
     let upstream = Upstream::new(&root.join("upstream"), &service);
+    // The installer starts two levels below this directory (tests/support/cap).
+    fs::write(root.join("real-cap"), super::real_cap()).unwrap();
     let sdk = root.join("sdk");
     fs::create_dir(&sdk).unwrap();
     let local = Local::new(service, keys(&sdk), Default::default());
