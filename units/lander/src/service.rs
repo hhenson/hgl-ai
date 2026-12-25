@@ -138,9 +138,9 @@ struct Lane {
     /// Wide (`kit` or `contracts`) asks whose saved gates on `main` were found neither
     /// running nor ready on the last look, so they do not hold up another wide ask.
     wide_idle: BTreeSet<String>,
-    /// Accepted fresh wide gates whose `AskedOn` rows could not yet be saved, with their
-    /// original batch order, retried before ordering on the next round.
-    pending_wide: Vec<(Vec<AskedOn>, Vec<String>)>,
+    /// Accepted fresh wide gates whose `AskedOn` rows could not yet be saved, retried before
+    /// ordering on the next round.
+    pending_wide: Vec<Vec<AskedOn>>,
     /// What each open ask changes, as the last look saw it.
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
@@ -1550,10 +1550,10 @@ impl Lander {
         lane.untaken.retain(open);
         lane.wide_begun.retain(|request, _| open(request));
         lane.wide_idle.retain(open);
-        for (gates, _) in &mut lane.pending_wide {
+        for gates in &mut lane.pending_wide {
             gates.retain(|row| open(&row.request));
         }
-        lane.pending_wide.retain(|(gates, _)| !gates.is_empty());
+        lane.pending_wide.retain(|gates| !gates.is_empty());
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
@@ -1756,8 +1756,8 @@ impl Lander {
     /// Retry any accepted wide gate rows whose journal write failed in an earlier round,
     /// before `in_order` reads `lane.gates`.
     async fn flush_pending_wide(&self, lane: &mut Lane, r: &Repo, s: &Settings) -> Result<()> {
-        while let Some((gates, batch)) = lane.pending_wide.first().cloned() {
-            self.record_started_wide(lane, r, s, &gates, &batch).await?;
+        while let Some(gates) = lane.pending_wide.first().cloned() {
+            self.record_started_wide(lane, r, s, &gates).await?;
             lane.pending_wide.remove(0);
         }
         Ok(())
@@ -1840,9 +1840,7 @@ impl Lander {
             }
         }
         if !started_rows.is_empty() {
-            let batch: Vec<String> = asks.iter().map(|(ask, _)| ask.request.clone()).collect();
-            let rows = &started_rows;
-            self.record_started_wide(lane, r, s, rows, &batch).await?;
+            self.record_started_wide(lane, r, s, &started_rows).await?;
         }
         Ok(())
     }
@@ -2970,112 +2968,130 @@ impl Lander {
         r: &Repo,
         s: &Settings,
         mut open: Vec<Asking>,
-        wide_begun: usize,
+        mut wide_begun: usize,
     ) -> Result<bool> {
         let mut unkept = self.keep_bases(lane, &mut open).await;
         let mut dropped = self.filter_fresh_wide(lane, &mut open, wide_begun);
         if open.is_empty() {
             return unkept.map_or(Ok(dropped), Err);
         }
-        if !self.save_gates(lane, r, s, &mut open, &mut unkept).await? {
-            return unkept.map_or(Ok(true), Err);
-        }
-        // Final synchronous recheck right before dispatch: fresh wide asks were not saved in
-        // `save_gates`, so dropping any here needs no journal write and cannot be outraced.
-        dropped |= self.filter_fresh_wide(lane, &mut open, wide_begun);
-        if open.is_empty() {
-            return unkept.map_or(Ok(dropped), Err);
-        }
-        let batch_order: Vec<String> = open
-            .iter()
-            .map(|asking| asking.ask.request.clone())
-            .collect();
-        let mut batch = Vec::with_capacity(open.len());
-        for asking in open {
-            let fresh_rows = if asking.fresh_wide {
-                let (ask, base) = (&asking.ask, asking.base.as_ref());
-                let mut rows = Vec::with_capacity(asking.requests.len());
-                for request in &asking.requests {
-                    rows.push(plan::asked_on(ask, request, &lane.gates, base)?);
-                }
-                rows
-            } else {
-                Vec::new()
+        let mut any_sent = false;
+        let mut trouble = unkept.take();
+        while !open.is_empty() {
+            // Split right after any run of fresh wide asks so no later ask is saved to
+            // `doc.lander.dispatch.gates` before those fresh wide asks are accepted and
+            // recorded. Every row already in `gates` is then strictly older than any
+            // unsaved fresh wide ask during recovery.
+            let split = match open.iter().position(|asking| asking.fresh_wide) {
+                Some(first_wide) => open[first_wide..]
+                    .iter()
+                    .position(|asking| !asking.fresh_wide)
+                    .map_or(open.len(), |offset| first_wide + offset),
+                None => open.len(),
             };
-            batch.push((asking, fresh_rows));
-        }
-        let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
-        let answers = join_all(batch.into_iter().map(|(asking, fresh_rows)| async move {
-            let each = asking
-                .requests
-                .into_iter()
-                .map(|request| self.send(s, request, until));
-            (asking.ask, asking.held, fresh_rows, join_all(each).await)
-        }));
-        let (mut sent, mut trouble) = (false, unkept);
-        let mut started_wide = Vec::new();
-        for (ask, held, fresh_rows, answers) in answers.await {
-            let mut failed = None;
-            let mut accepted = false;
-            for answer in answers {
-                match answer {
-                    Ok((id, told)) => {
-                        let why = match &told {
-                            Told::Accepted => {
-                                accepted = true;
-                                None
+            let rest = open.split_off(split);
+            let mut batch = open;
+            open = rest;
+            if !self.save_gates(lane, r, s, &mut batch, &mut trouble).await? {
+                if !any_sent && open.is_empty() {
+                    return trouble.map_or(Ok(true), Err);
+                }
+                dropped = true;
+                continue;
+            }
+            // Final synchronous recheck right before dispatch: fresh wide asks were not saved in
+            // `save_gates`, so dropping any here needs no journal write and cannot be outraced.
+            dropped |= self.filter_fresh_wide(lane, &mut batch, wide_begun);
+            if batch.is_empty() {
+                continue;
+            }
+            let mut pairs = Vec::with_capacity(batch.len());
+            for asking in batch {
+                let fresh_rows = if asking.fresh_wide {
+                    let (ask, base) = (&asking.ask, asking.base.as_ref());
+                    let mut rows = Vec::with_capacity(asking.requests.len());
+                    for request in &asking.requests {
+                        rows.push(plan::asked_on(ask, request, &lane.gates, base)?);
+                    }
+                    rows
+                } else {
+                    Vec::new()
+                };
+                pairs.push((asking, fresh_rows));
+            }
+            let until =
+                hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
+            let answers = join_all(pairs.into_iter().map(|(asking, fresh_rows)| async move {
+                let each = asking
+                    .requests
+                    .into_iter()
+                    .map(|request| self.send(s, request, until));
+                (asking.ask, asking.held, fresh_rows, join_all(each).await)
+            }));
+            let mut started_wide = Vec::new();
+            let mut started_count = 0usize;
+            for (ask, held, fresh_rows, answers) in answers.await {
+                let mut failed = None;
+                let mut accepted = false;
+                for answer in answers {
+                    match answer {
+                        Ok((id, told)) => {
+                            let why = match &told {
+                                Told::Accepted => {
+                                    accepted = true;
+                                    None
+                                }
+                                Told::Late { .. } => Some(plan::LATE.to_owned()),
+                                Told::Refused { why, .. } => Some(why.clone()),
+                            };
+                            if why.is_some() {
+                                failed = not_taken(why).err();
                             }
-                            Told::Late { .. } => Some(plan::LATE.to_owned()),
-                            Told::Refused { why, .. } => Some(why.clone()),
-                        };
-                        if why.is_some() {
-                            failed = not_taken(why).err();
+                            lane.asked.insert(id, (ask.request.clone(), told));
                         }
-                        lane.asked.insert(id, (ask.request.clone(), told));
+                        Err(e) => failed = Some(e),
                     }
-                    Err(e) => failed = Some(e),
                 }
-            }
-            if accepted && !fresh_rows.is_empty() {
-                started_wide.extend(fresh_rows);
-            }
-            match failed {
-                Some(e) => {
-                    lane.untaken.insert(ask.request);
-                    trouble.get_or_insert(e.context(format!("{}#{}", ask.repo, ask.pr)));
+                if accepted && !fresh_rows.is_empty() {
+                    started_wide.extend(fresh_rows);
+                    started_count += 1;
                 }
-                None => {
-                    if !held {
-                        lane.untaken.remove(&ask.request);
+                match failed {
+                    Some(e) => {
+                        lane.untaken.insert(ask.request);
+                        trouble.get_or_insert(e.context(format!("{}#{}", ask.repo, ask.pr)));
                     }
-                    sent = true;
+                    None => {
+                        if !held {
+                            lane.untaken.remove(&ask.request);
+                        }
+                        any_sent = true;
+                    }
                 }
             }
-        }
-        if !started_wide.is_empty()
-            && let Err(e) = self
-                .record_started_wide(lane, r, s, &started_wide, &batch_order)
-                .await
-        {
-            lane.pending_wide.push((started_wide, batch_order));
-            return Err(e);
+            if !started_wide.is_empty() {
+                if let Err(e) = self.record_started_wide(lane, r, s, &started_wide).await {
+                    lane.pending_wide.push(started_wide);
+                    return Err(e);
+                }
+                wide_begun += started_count;
+            }
         }
         match trouble {
-            Some(e) if !sent => Err(e),
-            _ => Ok(sent || dropped),
+            Some(e) if !any_sent => Err(e),
+            _ => Ok(any_sent || dropped),
         }
     }
 
     /// Persist `AskedOn` rows for fresh wide asks once a builder has accepted at least one
-    /// request, preserving `batch` order so `in_order` and restart recovery see them as
-    /// started work in their original dispatch position.
+    /// request, appending them after any older saved gates so `in_order` and restart recovery
+    /// preserve dispatch order.
     async fn record_started_wide(
         &self,
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
         gates: &[AskedOn],
-        batch: &[String],
     ) -> Result<()> {
         let mut slot = r.slot.lock().await;
         self.journal(&mut slot, &lane.repo, &s.figures).await?;
@@ -3094,7 +3110,7 @@ impl Lander {
         if gates.is_empty() {
             return Ok(());
         }
-        if let Err(e) = journal.ask_gates_ordered(gates, batch).await {
+        if let Err(e) = journal.ask_gates(gates).await {
             self.let_go(&lane.repo, &mut slot).await;
             return Err(e);
         }

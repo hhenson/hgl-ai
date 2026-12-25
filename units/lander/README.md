@@ -48,8 +48,8 @@ One loop for each repository of the landing settings, beside the kit's service:
    ([below](#what-is-proved)), in queue order, up to `figures.gates_ahead` asks at once
    ([below](#gates-ahead)). The requests of a round leave together, once `main` of each
    non-wide or already-begun gate is saved (fresh wide gates are saved once a builder
-   accepts them, preserving batch order, and reconciled from recorded builds after a
-   stop). The
+   accepts them, before any later ask in the round is saved, and reconciled from recorded
+   builds of that request after a stop). The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
    of adding one. Work is replaced when its own record or that of the work it

@@ -611,9 +611,10 @@ fn build_id_of(ask: &LandAsk, digest: &str) -> String {
     format!("{}-{}", ask.asked_at.format("%Y%m%d-%H%M%S"), &digest[..6])
 }
 
-/// Whether the builder already recorded or stated a build of `(unit, platform)` for `ask`
-/// on `main` in this visit (`visit_after`). Used to reconcile accepted wide gates before
-/// ordering after a crash between acceptance and journal persistence.
+/// Whether the builder already recorded or stated non-replaced work attributable to `ask`'s
+/// own gate request for `(unit, platform)` on `main` in this visit (`visit_after`). Used to
+/// reconcile accepted wide gates before ordering after a crash between acceptance and journal
+/// persistence.
 pub(crate) async fn started_on(
     hub: &dyn Hub,
     originals: &[&Message],
@@ -622,21 +623,54 @@ pub(crate) async fn started_on(
     (unit, platform): (&str, &str),
     visit_after: u64,
 ) -> Result<bool> {
-    let digest = request_digest(ask, main, unit, platform, "", visit_after);
-    let id = build_id_of(ask, &digest);
-    if recorded(hub, &id).await? {
-        return Ok(true);
+    let mut after = String::new();
+    let mut seen = BTreeSet::new();
+    loop {
+        let digest = request_digest(ask, main, unit, platform, &after, visit_after);
+        let id = build_id_of(ask, &digest);
+        if !seen.insert(id.clone()) {
+            return Ok(false);
+        }
+        let of_request = |m: &Message, kind: &str| {
+            is_service(&m.env.sender, "builder")
+                && m.env.kind == kind
+                && m.body["id"] == id
+                && m.body["repo"] == ask.repo
+                && m.body["head"] == ask.head
+                && m.body["unit"] == unit
+                && current_visit(m, originals, visit_after)
+        };
+        if originals
+            .iter()
+            .copied()
+            .any(|m| of_request(m, "evt.builder.not_run"))
+        {
+            return Ok(false);
+        }
+        if let Some(m) = originals
+            .iter()
+            .copied()
+            .find(|m| of_request(m, "evt.builder.built"))
+        {
+            if let Ok(recs) = records(hub, BUILD, &id).await
+                && any_replaced(&recs)
+            {
+                after = id;
+                continue;
+            }
+            return Ok(m.body["status"] == "pass");
+        }
+        if recorded(hub, &id).await? {
+            if let Ok(recs) = records(hub, BUILD, &id).await
+                && any_replaced(&recs)
+            {
+                after = id;
+                continue;
+            }
+            return Ok(true);
+        }
+        return Ok(false);
     }
-    Ok(originals.iter().copied().any(|m| {
-        is_service(&m.env.sender, "builder")
-            && m.env.kind == "evt.builder.built"
-            && m.body["repo"] == ask.repo
-            && m.body["head"] == ask.head
-            && m.body["base_sha"] == main
-            && m.body["unit"] == unit
-            && stated(&m.body) == platform
-            && current_visit(m, originals, visit_after)
-    }))
 }
 
 async fn recorded(hub: &dyn Hub, build: &str) -> Result<bool> {

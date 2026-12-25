@@ -1171,34 +1171,6 @@ impl Journal {
         self.save(kept).await
     }
 
-    /// Like [Self::ask_gates], placing each new row before any existing row whose request
-    /// came after it in `batch`, so splitting a batch across writes preserves its order.
-    pub async fn ask_gates_ordered(&mut self, gates: Vec<AskedOn>, batch: &[String]) -> Result<()> {
-        let mut kept = self.kept.clone();
-        for new in gates {
-            let of = |old: &AskedOn| old.is_of(&new.request, &new.unit, &new.platform);
-            if kept.gates.iter().filter(|old| of(old)).eq([&new]) {
-                continue;
-            }
-            kept.gates.retain(|old| !of(old));
-            let at = batch.iter().position(|r| r == &new.request);
-            let pos = at.and_then(|at| {
-                let later = &batch[at + 1..];
-                kept.gates
-                    .iter()
-                    .position(|row| later.contains(&row.request))
-            });
-            match pos {
-                Some(at) => kept.gates.insert(at, new),
-                None => kept.gates.push(new),
-            }
-        }
-        if kept.gates == self.kept.gates {
-            return Ok(());
-        }
-        self.save(kept).await
-    }
-
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
         let past = self.past(msg).await?;
         let mut kept = self.kept.clone();

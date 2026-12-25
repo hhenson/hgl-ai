@@ -480,14 +480,14 @@ async fn crash_during_save_before_dispatch_preserves_queue_order_with_stack_ahea
     Ok(())
 }
 
-/// Two fresh wide asks (#34, #35) and a normal unit (#36) are batched at `at_once=2`;
-/// right after `save_gates` writes #36's gate row, `wide.at_once` drops to 1 or 0. The
+/// A normal unit (#34) and two fresh wide asks (#35, #36) are batched at `at_once=2`;
+/// right after `save_gates` writes #34's gate row, `wide.at_once` drops to 1 or 0. The
 /// final synchronous check drops excess fresh wide asks with no further journal write and
 /// dispatches only what the live limit allows.
 #[tokio::test]
 async fn fresh_wide_batch_trimmed_synchronously_after_save_gates() -> Result<()> {
     for target in [1u32, 0] {
-        let files = ["kit/src/a.rs", "kit/src/b.rs", "units/demo/src/a"];
+        let files = ["units/demo/src/a", "kit/src/a.rs", "kit/src/b.rs"];
         let wide = "at_once=2\nhours='01:00-07:00'";
         let at = "20261218T020000Z";
         let work = match target {
@@ -495,6 +495,7 @@ async fn fresh_wide_batch_trimmed_synchronously_after_save_gates() -> Result<()>
             _ => Work::Pass,
         };
         let (run, _) = start_wide(at, work, &files, wide, "").await?;
+        let old_main = run.fleet.rig.staged.main.clone();
         let point = format!("wrote:{KEY}");
         let lower_on_save = async {
             loop {
@@ -517,29 +518,34 @@ async fn fresh_wide_batch_trimmed_synchronously_after_save_gates() -> Result<()>
             std::future::pending::<Result<()>>().await
         };
         if target == 1 {
-            let main = run.fleet.rig.staged.main.clone();
-            let wait = "wait for #34 to land (wide.at_once is 1)";
+            let wait = "wait for #35 to land (wide.at_once is 1)";
             tokio::select! {
                 biased;
                 ended = lower_on_save => ended?,
-                ended = run.until(|hub| kit_building(hub, 34, &main) && says_line5(hub, 35, wait)) => ended?,
+                ended = run.until(|hub| landings(hub) == [34] && says_line5(hub, 36, wait)) => ended?,
             }
-            assert_eq!(gates_of(&run.hub, 34), 7);
-            assert_eq!(gates_of(&run.hub, 35), 0);
+            let mut seen = std::collections::BTreeSet::new();
+            let on_old = stated(&run.hub, GATE)
+                .into_iter()
+                .filter(|m| seen.insert(m.env.id.clone()))
+                .filter(|m| m.body["issue"] == 35 && m.body["base"] == json!(old_main))
+                .count();
+            assert_eq!(on_old, 7);
+            assert_eq!(gates_of(&run.hub, 36), 0);
         } else {
             let wait = "wide.at_once is 0";
             tokio::select! {
                 biased;
                 ended = lower_on_save => ended?,
                 ended = run.until(|hub| {
-                    landings(hub) == [36]
-                        && says_line5(hub, 34, wait)
+                    landings(hub) == [34]
                         && says_line5(hub, 35, wait)
+                        && says_line5(hub, 36, wait)
                 }) => ended?,
             }
-            assert_eq!(gates_of(&run.hub, 34), 0);
             assert_eq!(gates_of(&run.hub, 35), 0);
-            assert_eq!(landings(&run.hub), [36]);
+            assert_eq!(gates_of(&run.hub, 36), 0);
+            assert_eq!(landings(&run.hub), [34]);
         }
         assert!(stated(&run.hub, REFUSED).is_empty(), "target={target}");
         run.running.stop().await?;
@@ -775,5 +781,160 @@ async fn failed_record_or_crash_after_accept_keeps_wide_priority_with_stack_ahea
         assert!(stated(&run.hub, REFUSED).is_empty(), "crash={crash}");
         run.running.stop().await?;
     }
+    Ok(())
+}
+
+/// With `stack_ahead > 0` and `wide.at_once = 2`, #35 starts a kit gate while #34 lacks
+/// review and #35's gate rows are saved. Once #34 gets review, #34 starts a second kit gate
+/// and the lander stops after builder acceptance and before recording #34. On restart, #34
+/// is appended after #35's older saved rows so #35 still lands first and is not voided.
+#[tokio::test]
+async fn crash_after_second_wide_accept_keeps_older_saved_wide_first() -> Result<()> {
+    let files = ["kit/src/a.rs", "kit/src/b.rs"];
+    let wide = "at_once=2\nhours='01:00-07:00'";
+    let late = "evt.forge.review";
+    let at = "20261218T020000Z";
+    let (run, facts) = start_wide(at, Work::Slow("kit"), &files, wide, late).await?;
+    let lease = 3 * RETRY;
+    run.fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
+    ))?;
+
+    let build_docs = |hub: &MemoryHub| {
+        hub.writes()
+            .into_iter()
+            .filter(|w| w.name.starts_with("doc.builder.build."))
+            .map(|w| w.name)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    let main = run.fleet.rig.staged.main.clone();
+    run.until(|hub| kit_building(hub, 35, &main)).await?;
+    let before_builds = build_docs(&run.hub);
+    assert_eq!(before_builds, 7);
+
+    let missing: Vec<_> = facts.into_iter().filter(|m| m.env.kind == late).collect();
+    run.fleet.publish(&missing).await?;
+    let point = format!("put:{KEY}");
+    let stop_before_save_34 = async {
+        loop {
+            let put = run.hub.gate(&point);
+            put.reached().await;
+            if build_docs(&run.hub) > before_builds {
+                return Ok::<_, anyhow::Error>(());
+            }
+            put.open();
+        }
+    };
+    tokio::select! {
+        biased;
+        ended = stop_before_save_34 => ended?,
+        ended = run.until(|hub| !landings(hub).is_empty()) => ended?,
+    }
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    let saved_gates = saved["gates"].as_array().unwrap();
+    assert!(saved_gates.iter().any(|row| row["request"] == "land-35"));
+    assert!(!saved_gates.iter().any(|row| row["request"] == "land-34"));
+
+    let run = run.restarted().await?;
+    run.until(|hub| kit_building(hub, 34, &main)).await?;
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    let saved_gates = saved["gates"].as_array().unwrap();
+    let pos_35 = saved_gates
+        .iter()
+        .position(|row| row["request"] == "land-35")
+        .unwrap();
+    let pos_34 = saved_gates
+        .iter()
+        .position(|row| row["request"] == "land-34")
+        .unwrap();
+    assert!(pos_35 < pos_34, "{saved_gates:?}");
+
+    // Even if #34's kit gate finishes first, #35 is ahead so #34 waits and does not void #35.
+    finish_unit(&run, 34, "kit").await?;
+    let held_34 = |hub: &MemoryHub| {
+        told(hub, 34)
+            .iter()
+            .any(|m| row(m, 1).1.contains("#35 is ahead") && row(m, 5).0 == "holds")
+    };
+    run.until(held_34).await?;
+    assert!(landings(&run.hub).is_empty());
+
+    finish_unit(&run, 35, "kit").await?;
+    run.until(|hub| landings(hub) == [35]).await?;
+    let main2 = run.fleet.on(MAIN).await?;
+    run.until(|hub| kit_building(hub, 34, &main2)).await?;
+    finish_unit(&run, 34, "kit").await?;
+    run.until(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [35, 34]);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// With `stack_ahead > 0`, a failed `kit` build ends #35's first ask (`land-35`). Re-asking
+/// #35 at the same head and main under a new request ID (`land-35-again`) behind a newly
+/// ready ordinary ask (#34) must not recover #35's old failure as a live gate or promote #35
+/// ahead of #34.
+#[tokio::test]
+async fn reasked_wide_after_failed_build_does_not_jump_ahead_with_stack_ahead() -> Result<()> {
+    let files = ["units/demo/src/a", "kit/src/b.rs"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let late = "evt.forge.review";
+    let at = "20261218T020000Z";
+    let (run, facts) = start_wide(at, Work::Slow("kit"), &files, wide, late).await?;
+    let lease = 3 * RETRY;
+    run.fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
+    ))?;
+
+    let main = run.fleet.rig.staged.main.clone();
+    run.until(|hub| kit_building(hub, 35, &main)).await?;
+
+    // Fail #35's `kit` build so `land-35` is refused and leaves the queue.
+    let mut seen = std::collections::BTreeSet::new();
+    let kit_reqs: Vec<_> = stated(&run.hub, GATE)
+        .into_iter()
+        .filter(|m| seen.insert(m.env.id.clone()))
+        .filter(|m| {
+            m.body["issue"] == 35 && m.body["unit"] == "kit" && m.body["base"] == json!(main)
+        })
+        .collect();
+    assert!(!kit_reqs.is_empty());
+    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+    let (b, t) = (builder.as_ref(), tester.as_ref());
+    for m in &kit_reqs {
+        let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+        let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
+        answer_gate(b, t, Work::BuildFails, m, id, &tree).await?;
+    }
+    run.until(|hub| {
+        stated(hub, REFUSED).len() == 1
+            && hub
+                .writes()
+                .into_iter()
+                .rfind(|w| w.name == KEY)
+                .is_some_and(|w| w.value["asks"].as_array().is_some_and(|a| a.len() == 1))
+    })
+    .await?;
+
+    // Supply #34's review and re-ask #35 at the same head and main under a new request ID.
+    let missing: Vec<_> = facts.into_iter().filter(|m| m.env.kind == late).collect();
+    run.fleet.publish(&missing).await?;
+    let head_35 = run.fleet.on("refs/pull/35/head").await?;
+    let mut ask_35 = run.fleet.landing_of("land-35-again", 35, &head_35);
+    ask_35.about.as_mut().unwrap().issue = Some(13);
+    let reply = run.fleet.ask("coordinator", ask_35).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+
+    // #34 must land first (while #35's new kit build stays slow).
+    run.until(|hub| landings(hub) == [34]).await?;
+    let main2 = run.fleet.on(MAIN).await?;
+    run.until(|hub| kit_building(hub, 35, &main2)).await?;
+    finish_unit(&run, 35, "kit").await?;
+    run.until(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert_eq!(stated(&run.hub, REFUSED).len(), 1);
+    run.running.stop().await?;
     Ok(())
 }
