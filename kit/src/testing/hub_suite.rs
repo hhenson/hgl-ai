@@ -1420,11 +1420,14 @@ pub async fn fetches_a_message_by_id(f: &dyn Fixture) {
     assert_eq!(hub.fetch("none").await.unwrap(), None);
 }
 
+/// Files, each a name and its text.
+pub type Files = Vec<(String, String)>;
+
 /// The `hub.toml` and the `unit.toml` of each unit of [`fetches_by_the_reads_of_its_unit`],
 /// each a name and its text. `teller` writes events and notes. `sender` writes notes and
 /// reads none; `asker` writes them, and a row gives it their read; `reader` reads one event
 /// and writes no note.
-pub fn units_that_fetch() -> (Vec<(String, String)>, Vec<(String, String)>) {
+pub fn units_that_fetch() -> (Files, Files) {
     let row = |target: &str, access: &str| {
         format!("[[access]]\naccess = \"{access}\"\ntarget = {{ {target} }}\n")
     };
@@ -1473,12 +1476,12 @@ pub async fn fetches_by_the_reads_of_its_unit(connect: impl AsyncFn(&str) -> Arc
         .unwrap();
     assert!(asker.fetch("later").await.unwrap().is_some());
     assert_eq!(asker.fetch("mine").await.unwrap(), None);
-    let mine = asker.send_note("w1", note("mine")).await.unwrap();
+    let mine = asker.send_note("desk_a", note("mine")).await.unwrap();
     let got = asker.fetch("mine").await.unwrap().unwrap();
     assert_eq!(got.place, mine.place);
     // It writes notes and reads none: it is not told that its own note is not there, and an
     // id of nothing may be of one.
-    sender.send_note("w1", note("sent")).await.unwrap();
+    sender.send_note("desk_a", note("sent")).await.unwrap();
     for id in ["sent", "mine", "none"] {
         let refused = sender.fetch(id).await;
         assert!(
