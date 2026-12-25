@@ -9,6 +9,7 @@
 mod files;
 pub mod guard;
 mod launchd;
+pub mod reboot;
 pub mod supervise;
 #[cfg(test)]
 mod tests;
@@ -80,6 +81,9 @@ impl Call {
 trait System {
     /// Run a tool of the system by its absolute path, for at most `most`.
     fn run(&self, program: &str, args: &[&str], most: Duration) -> Result<Output>;
+    /// Have a tool of the system begin what goes on after its own end. What it prints is not
+    /// read: the process that it leaves behind would hold the pipes.
+    fn order(&self, program: &str, args: &[&str]) -> Result<()>;
     /// Since any fixed moment.
     fn now(&self) -> Duration;
     /// Between two looks at launchd, which announces nothing.
@@ -99,6 +103,18 @@ impl System for Mac {
             .bounded_output(PRINTED_BYTES)
             .finish_by(Instant::now() + most);
         Ok(crate::sys::run_alone(&cmd)?)
+    }
+    fn order(&self, program: &str, args: &[&str]) -> Result<()> {
+        use std::process::Stdio;
+        let status = std::process::Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .with_context(|| format!("cannot run {program}"))?;
+        ensure!(status.success(), "{program} failed: {status}");
+        Ok(())
     }
     fn now(&self) -> Duration {
         self.0.elapsed()
@@ -136,8 +152,9 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn privileged(call: Call) -> Result<u8> {
-    use std::os::fd::FromRawFd as _;
+/// Root on a Mac, with nothing of the caller's environment. This program's own file, and
+/// its place, which the caller still has to check.
+fn enter() -> Result<(PathBuf, Place)> {
     ensure!(cfg!(target_os = "macos"), "this helper is for macOS");
     // SAFETY: neither call has a condition.
     let ids = unsafe { (libc::getuid(), libc::geteuid()) };
@@ -158,6 +175,12 @@ fn privileged(call: Call) -> Result<u8> {
         boot: Path::new("/Library").join("LaunchDaemons"),
         owner: 0,
     };
+    Ok((program, place))
+}
+
+fn privileged(call: Call) -> Result<u8> {
+    use std::os::fd::FromRawFd as _;
+    let (program, place) = enter()?;
     place.trusted(&program, false)?;
     let sys = Mac(Instant::now());
     // SAFETY: nothing else in this program uses its standard input.
