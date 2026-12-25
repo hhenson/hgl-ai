@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use futures::FutureExt as _;
-use hgl_ai_deploy::{Boot, Deploy, Options, command, health, override_ways, serve, status, upgrade};
+use hgl_ai_deploy::{
+    Boot, Deploy, Options, command, health, override_ways, serve, status, upgrade,
+};
 use hgl_ai_kit::{
     Check, UtcClock,
     clock::utc_stamp,
