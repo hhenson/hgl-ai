@@ -1,7 +1,7 @@
 //! Command front end. A run returns its accepted id. Results arrive on
 //! the hub, including the note that starts the next turn.
 use crate::{
-    build::{Summary, check_build_id, new_build_id},
+    build::{BuildStatus, Platform, Summary, check_build_id, new_build_id},
     lane::{Lane, Settings},
     service::{
         Builder, CLAIMS, Worker, check_identity, claim_doc, follow_waits, records,
@@ -14,7 +14,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Draft, Hub, HubError, Reply, Running, State, UtcClock,
-    command::{Command, Ctx, Done},
+    command::{Command, Ctx, Done, Usage},
     hub::nats::NatsHub,
     settings::{self, HubSettings},
     testing::player::Contracts,
@@ -136,7 +136,8 @@ hgl-ai build COMMAND
 run --request FILE                     ask for a build
 again BUILD                            ask again for a build that did not run
 status BUILD                           its record, and the command that gets past its state
-list [UNIT]                            the builds
+list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]
+                                       the builds; with --limit the N newest, newest first
 speed [UNIT]                           the times of the builds that passed
 log BUILD [--step STEP] [--bytes FROM-TO]  the log of a step, first of one that failed
 artifact BUILD --step PATH [--bytes FROM-TO]  a part of an artifact
@@ -571,6 +572,83 @@ fn untaken(id: &str, claim: &Value) -> Value {
     }
     row
 }
+const LIST: &str = "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]";
+/// The builds that `list` is to show.
+#[derive(Debug, Default)]
+struct Filter {
+    unit: Option<String>,
+    repo: Option<String>,
+    status: Option<BuildStatus>,
+    platform: Option<Platform>,
+    limit: Option<usize>,
+}
+impl Filter {
+    fn parse(args: &[String]) -> Result<Self, Usage> {
+        fn once<T>(slot: &mut Option<T>, name: &str, value: T) -> Result<(), Usage> {
+            match slot.replace(value) {
+                None => Ok(()),
+                Some(_) => Err(Usage(format!("{name} is given twice; {LIST}"))),
+            }
+        }
+        let mut filter = Self::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            if !arg.starts_with('-') {
+                once(&mut filter.unit, "UNIT", arg.clone())?;
+                continue;
+            }
+            let flag = arg.as_str();
+            if !matches!(flag, "--repo" | "--status" | "--platform" | "--limit") {
+                return Err(Usage(format!("unknown option {flag}; {LIST}")));
+            }
+            let value = args
+                .next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| Usage(format!("{flag} needs a value; {LIST}")))?;
+            let bad = |want: &str| Usage(format!("{flag} {value}: expected {want}"));
+            match flag {
+                "--repo" => once(&mut filter.repo, flag, value.clone())?,
+                "--status" => {
+                    let status = serde_json::from_value::<BuildStatus>(value.as_str().into())
+                        .map_err(|_| {
+                            bad("queued, paused, running, pass, fail, not-run or stopped")
+                        })?;
+                    once(&mut filter.status, flag, status)?;
+                }
+                "--platform" => {
+                    let platform = value
+                        .parse::<Platform>()
+                        .map_err(|_| bad("linux, macos or windows"))?;
+                    once(&mut filter.platform, flag, platform)?;
+                }
+                _ => {
+                    let limit = value.parse::<usize>().ok().filter(|n| *n > 0);
+                    let limit = limit.ok_or_else(|| bad("a whole number from 1"))?;
+                    once(&mut filter.limit, flag, limit)?;
+                }
+            }
+        }
+        Ok(filter)
+    }
+    fn apply(&self, rows: &mut Vec<Value>) {
+        let wanted = [
+            ("unit", self.unit.as_deref()),
+            ("repo", self.repo.as_deref()),
+            ("status", self.status.map(BuildStatus::as_str)),
+            ("platform", self.platform.map(Platform::as_str)),
+        ];
+        rows.retain(|r| {
+            wanted
+                .iter()
+                .all(|(key, want)| want.is_none_or(|want| r[*key] == want))
+        });
+        if let Some(limit) = self.limit {
+            // An ID starts with the time it was made.
+            rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+            rows.truncate(limit);
+        }
+    }
+}
 /// Whether the result in `row` counts no more: its work, maybe another build's, is replaced.
 async fn is_replaced(h: &dyn Hub, row: &Value) -> Result<bool> {
     if row["replaced"].is_object() {
@@ -746,31 +824,32 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
         (cmd, request)
     };
     match cmd {
-        "list" | "speed" => {
+        "list" => {
+            let filter = Filter::parse(args)?;
             let mut rows = records(h).await?;
-            if cmd == "list" {
-                let known: BTreeSet<_> = rows
-                    .iter()
-                    .filter_map(|r| r["id"].as_str().map(str::to_owned))
-                    .collect();
-                for name in h.doc_keys(CLAIMS).await? {
-                    if let Some(id) = name.strip_prefix(CLAIMS)
-                        && !known.contains(id)
-                        && let Some(claim) = h.doc_get(&name).await?
-                    {
-                        rows.push(untaken(id, &claim.value));
-                    }
+            let known: BTreeSet<_> = rows
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                .collect();
+            for name in h.doc_keys(CLAIMS).await? {
+                if let Some(id) = name.strip_prefix(CLAIMS)
+                    && !known.contains(id)
+                    && let Some(claim) = h.doc_get(&name).await?
+                {
+                    rows.push(untaken(id, &claim.value));
                 }
             }
+            filter.apply(&mut rows);
+            // `status` has the texts of an artifact's files.
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                row.remove("files");
+            }
+            display(rows.into())
+        }
+        "speed" => {
+            let mut rows = records(h).await?;
             if let Some(unit) = args.first() {
                 rows.retain(|r| r["unit"] == unit.as_str());
-            }
-            if cmd == "list" {
-                // `status` has the texts of an artifact's files.
-                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
-                    row.remove("files");
-                }
-                return display(rows.into());
             }
             let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
             for r in rows.iter().filter(|r| {
@@ -1118,6 +1197,111 @@ mod tests {
             assert_eq!(second.body, first.body);
             assert_eq!(second.env.v, first.env.v);
             assert_eq!(second.env.seat.as_deref(), Some("desk"));
+        }
+    }
+
+    /// hgl-ai#5379
+    #[tokio::test]
+    async fn list_shows_the_builds_that_every_filter_wants() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(false));
+        let builder = hub.connect("builder");
+        let op = hub.connect("operator");
+        let id = |n: usize| format!("20261218-16000{n}-7a6b5c");
+        // Not in the order of their times.
+        for (n, repo, unit, platform, status) in [
+            (3, "demo", "kit", "linux", "fail"),
+            (0, "demo", "kit", "linux", "pass"),
+            (2, "other", "kit", "macos", "not-run"),
+            (1, "demo", "app", "macos", "fail"),
+        ] {
+            let row = json!({"id":id(n),"repo":repo,"unit":unit,"platform":platform,
+                "status":status,"files":{"unit.toml":""}});
+            let name = format!("doc.builder.build.{}", id(n));
+            builder.doc_create(&name, row).await.unwrap();
+        }
+        // No builder has taken 4 and 5. The claim of 3 has its build.
+        for (n, repo, platform) in [
+            (4, "demo", "linux"),
+            (5, "other", "macos"),
+            (3, "demo", "linux"),
+        ] {
+            let claim = json!({"host":"host-a","asked":{"event":{"body":{
+                "repo":repo,"unit":"release","platform":platform}}}});
+            builder.doc_create(&claim_doc(&id(n)), claim).await.unwrap();
+        }
+        let list = async |line: &str| {
+            let args: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+            let rows = client(&op, "list", &args, None).await.unwrap().value;
+            let rows = rows.as_array().unwrap().clone();
+            assert!(rows.iter().all(|r| r["files"].is_null()), "{line}");
+            let ids = rows.iter().map(|r| r["id"].as_str().unwrap().to_owned());
+            ids.collect::<Vec<_>>()
+        };
+        for (line, want) in [
+            ("", &[0, 1, 2, 3, 4, 5][..]),
+            ("kit", &[0, 2, 3]),
+            ("--repo demo", &[0, 1, 3, 4]),
+            ("--status fail", &[1, 3]),
+            ("--status not-run", &[2]),
+            ("--status queued", &[4, 5]),
+            ("--platform macos", &[1, 2, 5]),
+            ("--platform windows", &[]),
+            ("--repo demo --status queued", &[4]),
+            ("release --platform macos", &[5]),
+            ("--repo demo --status fail --platform linux kit", &[3]),
+        ] {
+            // Without `--limit` the order is the hub's.
+            let mut shown = list(line).await;
+            shown.sort();
+            let want: Vec<_> = want.iter().map(|n| id(*n)).collect();
+            assert_eq!(shown, want, "{line}");
+        }
+        for (line, want) in [
+            ("--limit 1", &[5][..]),
+            ("--limit 3", &[5, 4, 3]),
+            ("--limit 99", &[5, 4, 3, 2, 1, 0]),
+            ("kit --limit 2", &[3, 2]),
+            ("--limit 2 --repo demo --platform linux", &[4, 3]),
+        ] {
+            let want: Vec<_> = want.iter().map(|n| id(*n)).collect();
+            assert_eq!(list(line).await, want, "{line}");
+        }
+    }
+
+    /// hgl-ai#5379
+    #[tokio::test]
+    async fn list_refuses_a_bad_filter_as_usage() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(false));
+        let op = hub.connect("operator");
+        for (args, want) in [
+            (&["--limit", "0"][..], "--limit 0: expected"),
+            (&["--limit", "-1"], "--limit -1: expected"),
+            (&["--limit", "ten"], "--limit ten: expected"),
+            (&["--limit"], "--limit needs a value"),
+            (&["--repo", "--status", "fail"], "--repo needs a value"),
+            (&["--repo", ""], "--repo needs a value"),
+            (&["--status", "not_run"], "--status not_run: expected"),
+            (&["--platform", "amiga"], "--platform amiga: expected"),
+            (&["--repo", "a", "--repo", "a"], "--repo is given twice"),
+            (
+                &["--status", "fail", "--status", "pass"],
+                "--status is given twice",
+            ),
+            (
+                &["--platform", "linux", "--platform", "macos"],
+                "--platform is given twice",
+            ),
+            (&["--limit", "1", "--limit", "2"], "--limit is given twice"),
+            (&["kit", "app"], "UNIT is given twice"),
+            (&["--flaky"], "unknown option --flaky"),
+            (&["-n", "3"], "unknown option -n"),
+        ] {
+            let args: Vec<_> = args.iter().map(|a| a.to_string()).collect();
+            let why = client(&op, "list", &args, None).await.unwrap_err();
+            assert!(why.is::<Usage>(), "{args:?}: {why:#}");
+            assert!(why.to_string().starts_with(want), "{args:?}: {why:#}");
         }
     }
 
