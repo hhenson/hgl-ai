@@ -2614,7 +2614,10 @@ fn a_cap_the_host_can_never_hold_does_not_run() {
     }
     let dir = tempfile::tempdir().unwrap();
     for (lines, why) in [
-        ("total_gib = 1", "all caps together have 1G (cap.total_gib)"),
+        (
+            "total_gib = 1\ncount_percent = 100",
+            "all caps together have 1G (cap.total_gib)",
+        ),
         ("reserve_gib = 4000000", "a cap of 2G never fits this host"),
     ] {
         let file = host_file(dir.path(), "host.toml", lines);
@@ -2652,7 +2655,7 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
         .read_line(&mut line)
         .unwrap();
     assert_eq!(line, "ready\n");
-    let full = "total_gib = 1\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
+    let full = "total_gib = 1\ncount_percent = 100\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
                 recheck = \"1s\"";
     for signal in [true, false] {
         let args = ["1G", "--", "echo", "ran"];
