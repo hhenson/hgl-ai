@@ -31,8 +31,8 @@ use crate::hub::{
 };
 use crate::settings;
 use crate::way::{
-    self, Aside, Changed, Check, Claim, LATE, NO_REASON, Outcome, Override, Part, Record, Reply,
-    SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
+    self, Aside, Changed, Check, Claim, InParts, LATE, NO_REASON, Outcome, Override, Part, Record,
+    Reply, SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
 };
 
 mod alive;
@@ -758,6 +758,20 @@ struct Intake {
     place: Place,
 }
 
+/// `doc.<unit>.override-plan.<id>`: which values of a rewrite are in parts, agreed on by
+/// all attempts before one writes a part. The kit's own document.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Plan {
+    /// The attempt that has it: each one puts another, so that each take is a write.
+    attempt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<InParts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<InParts>,
+    /// Every part is written, and none is written again.
+    written: bool,
+}
+
 /// The major version of the kit's own requests and events.
 const V: u32 = 1;
 
@@ -1301,7 +1315,7 @@ impl<U: Unit> Runner<U> {
             // One id names one override: asked again, it is the one claimed.
             if claim
                 .as_ref()
-                .is_some_and(|(c, _)| c.env != m.env.fixed() || c.body != m.body)
+                .is_some_and(|(c, _)| !same(&c.env, &m.env.fixed()) || !same(&c.body, &m.body))
             {
                 return refused(format!("{} names another override", m.env.id));
             }
@@ -1355,9 +1369,15 @@ impl<U: Unit> Runner<U> {
                 claim: claim.clone(),
                 revision,
             };
+            // A claim that an earlier kit wrote may be over a bound, and not be refused.
+            let over = ov.over().filter(|_| !claim.acts);
             let way = match (&claim.refusal, ov.way.as_str()) {
                 // Refused before it acted, and spent: recorded as any override is.
                 (Some(why), _) => Way::Out(WayOutcome::Refused(why.clone())),
+                // It has not acted, as its claim says, so it is refused now. Of a unit's own
+                // way the claim does not say it: that one runs, and finds its work if it did
+                // any, so that no record says refused of what was done.
+                (None, SKIP | UNSKIP) if let Some(over) = over => Way::Refuse(over.why()),
                 (None, SKIP) => self.skip(&ov, &m.env.id, &at).await?,
                 (None, UNSKIP) => self.unskip(&ov, &m.env.id, &at).await?,
                 (None, w) if self.ways.iter().any(|own| own == w) => {
@@ -1386,19 +1406,20 @@ impl<U: Unit> Runner<U> {
                     }
                 }
             };
-            return self.record(m, ov, outcome, &event).await.map(Some);
+            return self.record(m, ov, outcome, &event).await;
         }
     }
 
     /// Write the record of an override once, commit it, and answer it. A value that it has
-    /// no room for is in parts, written before it.
+    /// no room for is in parts, written before it. `None`: another attempt has them in hand,
+    /// so it is asked again.
     async fn record(
         &self,
         m: &Message,
         ov: Override,
         outcome: WayOutcome,
         event: &str,
-    ) -> Result<Reply> {
+    ) -> Result<Option<Reply>> {
         let over = ov.over();
         let (outcome, refusal, mut changed) = match outcome {
             WayOutcome::Done(changed) => match changed.check() {
@@ -1426,16 +1447,24 @@ impl<U: Unit> Runner<U> {
             changed,
         };
         if record.outcome == Outcome::Refused {
-            record.bound(over);
+            record.bound(over.clone());
         }
         let name = self.record_name(&m.env.id);
         let mut theirs = None;
-        if !self.fits(&record, event) {
-            // Once there is a record, no attempt writes a part.
+        if !self.fits(&record, event) && !self.keep_in_parts(&mut record, event).await? {
             theirs = self.read(&name).await?;
             if theirs.is_none() {
-                self.keep_in_parts(&mut record, event).await?;
+                return Ok(None);
             }
+        }
+        // Only of a claim that an earlier kit wrote, or of a way that gave other values
+        // when it was run again.
+        if theirs.is_none() && !self.fits(&record, event) {
+            let way = &record.way;
+            let why = format!("{way} did its work, but an event has no room for its record");
+            (record.outcome, record.refusal) = (Outcome::Refused, Some(why));
+            record.changed = Changed::default();
+            record.bound(over);
         }
         if theirs.is_none() {
             match self.ctx.hub.doc_create(&name, to_value(&record)).await {
@@ -1451,7 +1480,7 @@ impl<U: Unit> Runner<U> {
         tracing::info!(unit = %self.ctx.unit, request = %record.request, way = %record.way,
             outcome = ?record.outcome, "override");
         let reply = answer_of(&record);
-        Ok(if repeated { reply.repeated() } else { reply })
+        Ok(Some(if repeated { reply.repeated() } else { reply }))
     }
 
     /// `evt.<unit>.override` of `record`, under the id that its claim fixed.
@@ -1460,21 +1489,63 @@ impl<U: Unit> Runner<U> {
         Draft::new(kind, to_value(record)).v(V).id(id)
     }
 
-    /// Whether the event of `record` has room for it. The document has more
-    /// ([`hub::nats::MAX_DOC_BYTES`]).
+    /// Whether the event of `record` has room for it, whichever host's instance publishes
+    /// it: by the longest sender that there is, so that all decide alike. The document has
+    /// more ([`hub::nats::MAX_DOC_BYTES`]).
     fn fits(&self, record: &Record, event: &str) -> bool {
-        let hub = &self.ctx.hub;
-        let (env, body) = self
-            .event(record, event)
-            .stamp(hub.identity(), hub.clock().as_ref());
+        let longest = "x".repeat(hub::MAX_SENDER);
+        let clock = self.ctx.hub.clock();
+        let (env, body) = self.event(record, event).stamp(&longest, clock.as_ref());
         let place = Place::new(hub::EVENTS, 0);
         Message { env, body, place }.encode().len() <= hub::nats::MAX_MESSAGE_BYTES
     }
 
     /// Move the values of `record` that it has no room for into parts, the larger one
-    /// first. A second attempt has the same values, and writes each part again over what
-    /// the first one left.
-    async fn keep_in_parts(&self, record: &mut Record, event: &str) -> Result<()> {
+    /// first, under one plan for all attempts. An attempt takes the plan by its revision,
+    /// also from another, and writes a part only while it holds it, over what is there: a
+    /// write that an attempt before it has under way then fails. Once the plan says
+    /// `written`, no attempt writes a part, and each names the plan's. Values that a way
+    /// gives otherwise the second time can so leave a part that no record names, and never
+    /// change one that a record names. `false`: another has the plan, or there is a record.
+    async fn keep_in_parts(&self, record: &mut Record, event: &str) -> Result<bool> {
+        let (own, parts) = self.plan(record, event);
+        let name = format!("doc.{}.override-plan.{}", self.ctx.unit, record.request);
+        let at = match self.read_at::<Plan>(&name).await? {
+            Some((plan, _)) if plan.written => {
+                for (side, whole) in [(Side::Before, plan.before), (Side::After, plan.after)] {
+                    if whole.is_some() {
+                        let (inline, in_parts) = record.changed.side(side);
+                        (*inline, *in_parts) = (None, whole.map(Box::new));
+                    }
+                }
+                return Ok(true);
+            }
+            Some((_, at)) => self.put_at(&name, &own, at).await?,
+            None => match self.ctx.hub.doc_create(&name, to_value(&own)).await {
+                Ok(at) => Some(at),
+                Err(HubError::Conflict { .. }) => None,
+                Err(e) => return Err(e),
+            },
+        };
+        let Some(at) = at else { return Ok(false) };
+        let recorded = self.record_name(&record.request);
+        if self.ctx.hub.doc_get(&recorded).await?.is_some() {
+            return Ok(false);
+        }
+        for part in &parts {
+            if !self.put_part(&name, at, part).await? {
+                return Ok(false);
+            }
+        }
+        let written = Plan {
+            written: true,
+            ..own
+        };
+        Ok(self.put_at(&name, &written, at).await?.is_some())
+    }
+
+    /// `record` with the values that it has no room for named as parts, and those parts.
+    fn plan(&self, record: &mut Record, event: &str) -> (Plan, Vec<Part>) {
         let text = |v: &Option<Value>| v.as_ref().map(Value::to_string).unwrap_or_default();
         let mut sides = [
             (Side::Before, text(&record.changed.before)),
@@ -1483,32 +1554,42 @@ impl<U: Unit> Runner<U> {
         if sides[1].1.len() > sides[0].1.len() {
             sides.reverse();
         }
+        let mut all = Vec::new();
         for (side, text) in sides.iter().filter(|(_, text)| !text.is_empty()) {
             let (whole, parts) = Part::split(&record.request, *side, text);
-            for part in parts {
-                let name = Part::name(&self.ctx.unit, &record.request, *side, part.part);
-                self.put_over(&name, to_value(&part)).await?;
-            }
+            all.extend(parts);
             let (inline, in_parts) = record.changed.side(*side);
             (*inline, *in_parts) = (None, Some(Box::new(whole)));
             if self.fits(record, event) {
                 break;
             }
         }
-        Ok(())
+        let plan = Plan {
+            attempt: new_id(),
+            before: record.changed.before_parts.as_deref().cloned(),
+            after: record.changed.after_parts.as_deref().cloned(),
+            written: false,
+        };
+        (plan, all)
     }
 
-    /// Write `value` at `name`, whatever is there.
-    async fn put_over(&self, name: &str, value: Value) -> Result<()> {
+    /// Write `part` under the plan `plan` that this attempt took at `at`. The part is read
+    /// before the plan is, so that one written since by the plan's next holder makes this
+    /// write fail. `false`: another attempt has the plan.
+    async fn put_part(&self, plan: &str, at: Revision, part: &Part) -> Result<bool> {
         let hub = &self.ctx.hub;
+        let name = Part::name(&self.ctx.unit, &part.request, part.side, part.part);
         loop {
-            let written = match hub.doc_get(name).await? {
-                Some(doc) if doc.value == value => return Ok(()),
-                Some(doc) => hub.doc_update(name, value.clone(), doc.revision).await,
-                None => hub.doc_create(name, value.clone()).await,
+            let there = hub.doc_get(&name).await?;
+            if hub.doc_get(plan).await?.is_none_or(|p| p.revision != at) {
+                return Ok(false);
+            }
+            let written = match there {
+                Some(doc) => hub.doc_update(&name, to_value(part), doc.revision).await,
+                None => hub.doc_create(&name, to_value(part)).await,
             };
             match written {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(true),
                 Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e),
             }
@@ -1871,10 +1952,12 @@ impl<U: Unit> Runner<U> {
         match &handled {
             Handled::Done => taken.given = true,
             Handled::Stuck(why) => {
-                taken.refused = Some(format!("{unit} still cannot get past it: {why}"));
+                let why = format!("{unit} still cannot get past it: {why}");
+                taken.refused = Some(short_refusal(&why));
             }
             Handled::Refused(why) => {
-                taken.refused = Some(format!("{unit} refuses it, so it stays aside: {why}"));
+                let why = format!("{unit} refuses it, so it stays aside: {why}");
+                taken.refused = Some(short_refusal(&why));
             }
         }
         // At the revision of this attempt's last renewal; one that another attempt took
@@ -2081,6 +2164,12 @@ impl Hub for Fence {
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }
+}
+
+/// The same JSON text, as a request is bound to: `0.0` and `-0.0` are equal values.
+fn same(a: &Value, b: &Value) -> bool {
+    let text = Value::to_string;
+    a == b && text(a) == text(b)
 }
 
 fn answer_of(record: &Record) -> Reply {

@@ -138,9 +138,14 @@ impl Record {
             let name = Part::name(unit, &self.request, side, n);
             let doc = hub.doc_get(&name).await?;
             let doc = doc.ok_or_else(|| unreadable(format!("part {n} is missing")))?;
-            let bytes = serde_json::from_value::<Part>(doc.value)
-                .ok()
-                .and_then(|part| decode(&part.data))
+            let part = serde_json::from_value::<Part>(doc.value).ok();
+            let part = part.filter(|p| {
+                (p.request.as_str(), p.side, p.part) == (self.request.as_str(), side, n)
+            });
+            let part = part.ok_or_else(|| unreadable(format!("{name} holds another part")))?;
+            let bytes = Some(&part.data)
+                .filter(|data| data.len() <= PART_BYTES / 3 * 4)
+                .and_then(|data| decode(data))
                 .ok_or_else(|| unreadable(format!("part {n} does not decode")))?;
             text.extend(bytes);
             if text.len() as u64 > whole.bytes {

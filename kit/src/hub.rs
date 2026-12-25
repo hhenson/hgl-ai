@@ -397,9 +397,12 @@ pub fn is_id(s: &str) -> bool {
     })
 }
 
+/// The characters of the longest hub identity.
+pub(crate) const MAX_SENDER: usize = 63;
+
 /// A hub identity: `^[a-z0-9][a-z0-9._-]{0,62}$`.
 pub fn is_sender(s: &str) -> bool {
-    token(s, 63, |c, first| {
+    token(s, MAX_SENDER, |c, first| {
         c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && "._-".contains(c))
     })
 }
