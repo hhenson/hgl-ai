@@ -165,7 +165,9 @@ async fn a_record_with_a_wrong_target_publishes_nothing_on_restart() {
     let p = Player::new(&e.roots()).unwrap();
     let h = p.connect("tester");
     let (_, bad) = p.contracts.examples(RECORD).unwrap();
-    for (i, e) in bad.iter().enumerate() {
+    for (i, file) in crate::asker::WRONG_ASKER.into_iter().enumerate() {
+        let e = bad.iter().find(|e| e.file.ends_with(file));
+        let e = e.unwrap_or_else(|| panic!("no bad example {file}"));
         let mut r = e.value.clone();
         r["id"] = format!("20261220-130000-cd{i:04}").into();
         r["host"] = "test-a".into();
