@@ -1206,6 +1206,41 @@ mod tests {
         assert_eq!(here(&seat), ["one", "two"]);
     }
 
+    /// The lines of one turn can be of the workers of several repositories.
+    #[test]
+    fn a_turn_is_about_the_repository_that_all_its_notes_name() {
+        let cfg = SeatConfig {
+            name: "architect".into(),
+            role: "architect".into(),
+            binding: json!({"host":"first"}),
+            text: String::new(),
+        };
+        let of = |id: &str, repo: Option<&str>| {
+            let mut msg = lines(id, "2026-12-25T01:00:00Z");
+            msg.env.about = repo.map(|repo| kit::About {
+                repo: Some(repo.into()),
+                ..Default::default()
+            });
+            msg
+        };
+        let demo = Some("demo");
+        for (repos, expected) in [
+            ([demo, demo, demo], json!({"repo":"demo"})),
+            ([demo, Some("other"), demo], Value::Null),
+            ([demo, demo, None], Value::Null),
+            ([None, demo, demo], Value::Null),
+        ] {
+            let [first, second, third] = repos;
+            let now = at("2026-12-25T02:00:00Z");
+            let mut job = Job::new(&cfg, &Value::Null, 1, &of("a", first), 1, now);
+            for (id, repo) in [("b", second), ("c", third)] {
+                let msg = of(id, repo);
+                job.add(&cfg, &msg, completion::note_row(&msg, 1));
+            }
+            assert_eq!(job.turn["about"], expected, "{repos:?}");
+        }
+    }
+
     /// The seat with its document on the hub, as the bridge of the host `first` serves it.
     struct Rig {
         hub: kit::hub::memory::MemoryHub,

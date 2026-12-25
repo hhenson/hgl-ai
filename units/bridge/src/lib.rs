@@ -171,32 +171,36 @@ impl Bus {
         self.publish_about(kind, v, id, body, None).await
     }
 
-    /// The same for an event of an admitted reply, whose envelope keeps the ask.
+    /// The same for an event whose envelope carries `about` (an admitted
+    /// reply's ask on `evt.bridge.note`, or the admitted note's `repo`,
+    /// `issue` and `pr` on `evt.bridge.turn`).
     async fn publish_about(
         &self,
         kind: &str,
         v: u32,
         id: &str,
         body: &Value,
-        ask: Option<&str>,
+        about: Option<&kit::About>,
     ) -> Result<()> {
         self.check(&format!("{kind}.v{v}"), body)?;
+        let empty = kit::About::default();
+        let about = about.filter(|a| **a != empty);
+        if let Some(about) = about {
+            about.check().map_err(anyhow::Error::msg)?;
+        }
         if let Some(stored) = self.hub.fetch(id).await? {
-            let about = stored.env.about.as_ref().and_then(|a| a.ask.as_deref());
+            let kept = stored.env.about.as_ref().filter(|a| **a != empty);
             ensure!(
                 stored.env.kind == kind
                     && same_version(kind, stored.env.v, v)
                     && stored.body == *body
-                    && about == ask,
+                    && kept == about,
                 "event id already used"
             );
         } else {
             let mut draft = Draft::new(kind, body.clone()).v(v).id(id);
-            if let Some(ask) = ask {
-                draft = draft.about(kit::About {
-                    ask: Some(ask.into()),
-                    ..Default::default()
-                });
+            if let Some(about) = about {
+                draft = draft.about(about.clone());
             }
             self.hub.publish(draft).await?;
         }
