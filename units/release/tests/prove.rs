@@ -45,6 +45,8 @@ impl Case {
         let at = bench.now() - Duration::days(1);
         bench.world.publish("hgraph", "0.9.41", &old, at);
         let first = bench.world.land("hgraph", "Keep the order (#3)", &[]);
+        // What GitHub makes of it is in `rehearse.rs`.
+        bench.world.rehearsed("hgraph");
         let forge = bench.adaptor(None).await;
         let (fleet, builder) = Fleet::start(&bench).await;
         let coordinator = bench.coordinator().await;
@@ -2897,11 +2899,11 @@ async fn a_run_that_is_proven_names_the_way_to_its_release() {
     case.prepare().await;
     assert_eq!(states(&case.all_pass().await), DONE);
     let text = case.status().await;
-    let shown = "stop at rehearsal: Every check held at ";
+    let shown = "stop at question: Every check held at ";
     let command = "    hgl-ai release withdraw hgraph\n";
     assert!(text.contains(shown) && text.contains(command), "{text}");
     case.unheard().await;
-    assert_eq!(case.bench.causes(), ["not_served rehearsal"]);
+    assert_eq!(case.bench.causes(), ["not_served question"]);
     let at = case.bench.now();
     let world = &case.bench.world;
     world.publish("hgraph", "0.9.42", &case.first, at);
@@ -2948,7 +2950,7 @@ async fn a_proven_run_does_not_call_old_checks_current() {
         }
         case.look().await;
         case.unheard().await;
-        assert_eq!(case.bench.causes(), ["not_served rehearsal"]);
+        assert_eq!(case.bench.causes(), ["not_served question"]);
         let alert = case.bench.alerts()[0].2["reason"].take();
         let cut = &case.first[..12];
         for said in [case.status().await, alert.as_str().unwrap().to_owned()] {
@@ -2970,6 +2972,31 @@ async fn a_proven_run_does_not_call_old_checks_current() {
             assert!(!said.contains("Every check holds"), "{said}");
         }
     }
+}
+
+/// The reviews are looked at again while a failed rehearsal waits: its issue stays the one.
+#[tokio::test]
+async fn a_failed_rehearsal_keeps_its_issue_while_the_checks_are_looked_at() {
+    let case = Case::new().await;
+    case.bench.world.rehearsals("hgraph", |r| {
+        (r.there, r.ends) = (false, Some("failure"));
+    });
+    case.prepare().await;
+    assert_eq!(states(&case.all_pass().await), DONE);
+    case.look().await;
+    let title = "Release 0.9.42: the rehearsal on GitHub failed";
+    assert_eq!(case.filed(), [title]);
+    let open = json!({ "name": "reviews", "state": "open", "at": "20261224T060000Z" });
+    let again = |run: &mut Value| {
+        let steps = run["steps"].as_array_mut().unwrap();
+        *steps.iter_mut().find(|s| s["name"] == "reviews").unwrap() = open;
+    };
+    case.bench.change("hgraph", again).await;
+    let run = case.look().await;
+    assert_eq!(states(&run), DONE);
+    assert_eq!(step(&run, "rehearsal")["state"], "open");
+    assert_eq!(case.filed(), [title]);
+    assert!(case.bench.issues.comments().is_empty());
 }
 
 /// Change a document of the unit as nothing in it would.
