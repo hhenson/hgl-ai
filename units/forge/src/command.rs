@@ -13,18 +13,23 @@ use hgl_ai_kit::{
     Answer, Clock as _, Draft, Hub, Reply, State, Time, UtcClock,
     clock::{parse_stamp, utc_stamp},
     command::{self, Command, Ctx, Done, Usage, WithValue},
+    hub::relay::RELAY_ENV,
     settings,
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    io::{BufRead, Write},
+};
 
 mod write;
 
 const FIND: &str = "req.forge.find";
 
-const TEXT: &str = "usage: hgl-ai issues find WORDS... [--repo R] [--open] [--from D] [--to D]
-                          [--limit N] [--after NEXT] [--json]
+const TEXT: &str = "usage: hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L]
+                          [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
        hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D]
                           [--to D] [--limit N] [--after NEXT] [--json]
        hgl-ai issues show REPO#N [--after NEXT] [--json]
@@ -35,10 +40,10 @@ const TEXT: &str = "usage: hgl-ai issues find WORDS... [--repo R] [--open] [--fr
 find finds issues and pull requests by their titles, texts and comments, the newest first.
 Each word must be there, in any order, also inside a longer word; words in quotes are one
 phrase. list gives the issues of a repository, the open ones unless --closed is given, by
-their numbers: those with every --label and with no --without. show gives one with its text
-and its comments. --repo, --label and --without can be given more than once, but new takes
-one --repo. D is a day of this machine, YYYY-MM-DD, or a time, YYYYMMDDTHHMMSSZ: --from and --to
-go by the last change, and --to a day has that day too. F can be - for standard input.
+their numbers. Both give those with every --label and with no --without. show gives one with
+its text and its comments. --repo, --label and --without can be given more than once, but new
+takes one --repo. D is a day of this machine, YYYY-MM-DD, or a time, YYYYMMDDTHHMMSSZ: --from
+and --to go by the last change, and --to a day has that day too. F can be - for standard input.
 Each write has a key, by which it is made once. It is printed on standard error before the
 write is sent: where a run is stopped or gets no answer, the same command with that --key
 asks again, and makes nothing twice.
@@ -119,6 +124,16 @@ impl<'a> Given<'a> {
             .ok_or_else(|| usage(format!("{flag} is missing")))
     }
 
+    /// The one state that is asked for.
+    fn state(&self) -> Result<Option<&'static str>> {
+        match (self.one("--open"), self.one("--closed")) {
+            (Some(_), Some(_)) => Err(usage("give one of --open and --closed")),
+            (Some(_), None) => Ok(Some("open")),
+            (None, Some(_)) => Ok(Some("closed")),
+            (None, None) => Ok(None),
+        }
+    }
+
     /// The fields that a search and a list both have.
     fn bounds(&self, zone: &impl TimeZone) -> Result<Value> {
         let mut body = json!({});
@@ -139,6 +154,12 @@ impl<'a> Given<'a> {
         let repos = self.all("--repo");
         if !repos.is_empty() {
             body["repos"] = json!(repos);
+        }
+        for (flag, field) in [("--label", "labels"), ("--without", "without_labels")] {
+            let labels = self.all(flag);
+            if !labels.is_empty() {
+                body[field] = json!(labels);
+            }
         }
         Ok(body)
     }
@@ -188,7 +209,8 @@ pub(crate) fn parse<Z: TimeZone>(args: &[&str], place: &mut Place<'_, Z>) -> Res
 
 fn find(args: &[&str], zone: &impl TimeZone) -> Result<Asked> {
     let one = ["--from", "--to", "--limit", "--after"];
-    let given = Given::read(args, &["--open"], &one, &["--repo"])?;
+    let many = ["--repo", "--label", "--without"];
+    let given = Given::read(args, &["--open", "--closed"], &one, &many)?;
     let words = given.words.iter().map(|word| {
         // An argument of several words came in the quotes of the shell.
         match word.contains(char::is_whitespace) && !word.contains('"') {
@@ -202,10 +224,10 @@ fn find(args: &[&str], zone: &impl TimeZone) -> Result<Asked> {
     }
     let mut body = given.bounds(zone)?;
     body["words"] = json!(words.join(" "));
-    if given.one("--open").is_some() {
-        body["state"] = json!("open");
+    if let Some(state) = given.state()? {
+        body["state"] = json!(state);
     }
-    Asked::new(FIND, 1, body)
+    Asked::new(FIND, 2, body)
 }
 
 fn list(args: &[&str], zone: &impl TimeZone) -> Result<Asked> {
@@ -218,17 +240,7 @@ fn list(args: &[&str], zone: &impl TimeZone) -> Result<Asked> {
     given.need("--repo")?;
     let mut body = given.bounds(zone)?;
     // A list is of one state.
-    body["state"] = match (given.one("--open"), given.one("--closed")) {
-        (Some(_), Some(_)) => return Err(usage("give one of --open and --closed")),
-        (_, None) => json!("open"),
-        (None, Some(_)) => json!("closed"),
-    };
-    for (flag, field) in [("--label", "labels"), ("--without", "without_labels")] {
-        let labels = given.all(flag);
-        if !labels.is_empty() {
-            body[field] = json!(labels);
-        }
-    }
+    body["state"] = json!(given.state()?.unwrap_or("open"));
     Asked::new(FIND, 2, body)
 }
 
@@ -366,13 +378,16 @@ async fn send(hub: &dyn Hub, asked: &Asked, wait: u32, limit: &str) -> Result<Ca
     let draft = Draft::new(asked.kind, asked.body.clone()).v(asked.v);
     let reply = match hub.request(draft, until).await? {
         Answer::Reply(m) => m,
-        Answer::NoAnswer { id } => bail!("no answer to {id} in time ({limit})"),
+        Answer::NoAnswer { id } => {
+            bail!("no answer to {} in time ({limit})", plain(&id, false))
+        }
     };
     let (id, reply) = Reply::of(&reply.body).context("invalid reply")?;
     if reply.state == State::Refused {
         let value = reply.body(&id);
         let reason = reply.with_reason().reason.unwrap_or_default();
-        let why = anyhow!("refused: {} ({id})", plain(&reason, false));
+        let why = plain(&format!("{reason} ({id})"), false);
+        let why = anyhow!("refused: {why}");
         return Ok(Came::Refused(value, why));
     }
     let value = reply.value.context("a reply with no result")?;
@@ -389,10 +404,19 @@ pub(crate) async fn ask(
     if asked.kind == write::KIND {
         return write::ask(hub, asked, caller.write.limit_s, err).await;
     }
+    let mut fields = ["labels", "without_labels"].into_iter();
+    let filtered = fields.any(|field| asked.body.get(field).is_some());
     let wait = caller.find.answer_wait_s;
     let hint = "[forge.find] answer_wait_s: see the health of forge, and ask again";
     match send(hub, &asked, wait, hint).await? {
         Came::Done(value) => {
+            let mut rows = value["issues"].as_array().into_iter().flatten();
+            if filtered && rows.any(|row| row.get("labels").is_none()) {
+                bail!(
+                    "the answer is not filtered by --label and --without: the bridge of this \
+                     turn asks in version 1, which does not have them. Ask without them"
+                );
+            }
             let text = printed(&value);
             Ok(Done::new(value, text))
         }
@@ -406,6 +430,56 @@ pub(crate) async fn ask(
 pub(crate) struct Caller {
     find: FindFigures,
     write: WriteFigures,
+}
+
+/// What `[forge]` can have: the fields of the adaptor's `Settings`.
+const KEYS: [&str; 21] = [
+    "hub",
+    "url",
+    "events",
+    "ready",
+    "refused",
+    "secret_file",
+    "token_file",
+    "api_base",
+    "owner",
+    "repositories",
+    "main_branch",
+    "landing_settings",
+    "review_bot",
+    "risk",
+    "read",
+    "tier",
+    "landed",
+    "decided",
+    "write",
+    "receipt",
+    "find",
+];
+
+impl Caller {
+    /// In a turn there may be no host file, and nobody there can put a wrong one right: the
+    /// defaults hold then. Anywhere else what is wrong with the file is an error.
+    fn read(ctx: &Ctx) -> Result<Self> {
+        let read = || -> Result<Self> {
+            let file = ctx.host_file()?;
+            let text = std::fs::read_to_string(&file);
+            let text = text.with_context(|| format!("reading {}", file.display()))?;
+            let all: BTreeMap<String, IgnoredAny> = settings::parse_at(&text, &file, "forge")?;
+            if let Some(key) = all.keys().find(|key| !KEYS.contains(&key.as_str())) {
+                bail!("[forge] of the host file has the unknown key {key:?}");
+            }
+            let Self { find, write } = settings::parse_at(&text, &file, "forge")?;
+            Ok(Self {
+                find: find.valid()?,
+                write: write.valid()?,
+            })
+        };
+        match ctx.env.contains_key(OsStr::new(RELAY_ENV)) {
+            true => Ok(read().unwrap_or_default()),
+            false => read(),
+        }
+    }
 }
 
 /// The text of a file that a command names.
@@ -451,12 +525,7 @@ impl Command for Issues {
                 read: &mut |file| read_text(file, stdin),
             },
         )?;
-        // There may be no host file in a seat's turn.
-        let caller = ctx
-            .host_file()
-            .ok()
-            .and_then(|file| settings::load_from::<Caller>(&file, "forge").ok());
-        let caller = caller.unwrap_or_default();
+        let caller = Caller::read(ctx)?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?

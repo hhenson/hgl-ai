@@ -1429,6 +1429,125 @@ pub async fn fetches_a_message_by_id(f: &dyn Fixture) {
     assert_eq!(hub.fetch("none").await.unwrap(), None);
 }
 
+/// Files, each a name and its text.
+pub type Files = Vec<(String, String)>;
+
+/// The `hub.toml` and the `unit.toml` of each unit of [`fetches_by_the_reads_of_its_unit`],
+/// each a name and its text. `teller` writes events and notes. `sender` writes notes and
+/// reads none; `asker` writes them, and a row gives it their read, and one that of `teller`'s
+/// documents; `reader` reads one event and writes no note.
+pub fn units_that_fetch() -> (Files, Files) {
+    let row = |target: &str, access: &str| {
+        format!("[[access]]\naccess = \"{access}\"\ntarget = {{ {target} }}\n")
+    };
+    let writes = row("kind = \"subjects\", subject = \"note.>\"", "w");
+    let reads = row("kind = \"stream\", stream = \"NOTE\"", "r")
+        + &row(
+            "kind = \"keys\", bucket = \"doc_teller\", keys = \">\"",
+            "r",
+        );
+    let units = [
+        ("teller", writes.clone(), ""),
+        ("sender", writes.clone(), "\"evt.teller.said.v1\""),
+        ("asker", writes + &reads, "\"evt.teller.said.v1\""),
+        ("reader", String::new(), "\"evt.teller.said.v1\""),
+    ];
+    let hub = |(unit, rows, _): &(&str, String, &str)| {
+        let text = format!("unit = \"{unit}\"\nidentity = \"{unit}\"\n{rows}");
+        (format!("{unit}/hub.toml"), text)
+    };
+    let own = |(unit, _, consumes): &(&str, String, &str)| {
+        let text = format!("name = \"{unit}\"\nconsumes = [{consumes}]\n");
+        (format!("units/{unit}/unit.toml"), text)
+    };
+    (
+        units.iter().map(hub).collect(),
+        units.iter().map(own).collect(),
+    )
+}
+
+/// What a fetch says to each unit of [`units_that_fetch`], on a hub that holds them to both
+/// their files (hgl-ai#5184). `connect` gives the hub as one of them, and `remove` takes the
+/// message at a place out of it, as its age does.
+pub async fn fetches_by_the_reads_of_its_unit(
+    connect: impl AsyncFn(&str) -> Arc<dyn Hub>,
+    remove: impl AsyncFn(&Place),
+) {
+    let teller = connect("teller").await;
+    for (kind, id) in [("evt.teller.said", "said"), ("evt.teller.other", "other")] {
+        teller.publish(event(kind, 1).id(id)).await.unwrap();
+    }
+    let note = |id: &str| Draft::new("note.assign", json!({})).id(id);
+    let asker = connect("asker").await;
+    let sender = connect("sender").await;
+    let reader = connect("reader").await;
+    // The event that each consumes; first, so that each has read the events once.
+    for hub in [&asker, &sender, &reader] {
+        assert!(hub.fetch("said").await.unwrap().is_some());
+    }
+    // It may read the notes: an event not yet out is none, then is there; so is its note.
+    assert_eq!(asker.fetch("later").await.unwrap(), None);
+    asker
+        .publish(event("evt.asker.x", 1).id("later"))
+        .await
+        .unwrap();
+    assert!(asker.fetch("later").await.unwrap().is_some());
+    assert_eq!(asker.fetch("mine").await.unwrap(), None);
+    let mine = asker.send_note("desk_a", note("mine")).await.unwrap();
+    let got = asker.fetch("mine").await.unwrap().unwrap();
+    assert_eq!(got.place, mine.place);
+    // It writes notes and reads none: it is not told that its own note is not there, and an
+    // id of nothing may be of one.
+    sender.send_note("desk_a", note("sent")).await.unwrap();
+    for id in ["sent", "mine", "none"] {
+        let refused = sender.fetch(id).await;
+        assert!(
+            matches!(&refused, Err(HubError::Denied { subject, .. }) if subject == "note.>"),
+            "{id}: {refused:?}"
+        );
+    }
+    // It has sent no note, and is not told of one.
+    for id in ["sent", "none"] {
+        assert_eq!(reader.fetch(id).await.unwrap(), None, "{id}");
+    }
+    // An event that it does not consume is refused, and not passed off as none.
+    let refused = reader.fetch("other").await;
+    assert!(matches!(refused, Err(HubError::Denied { .. })));
+    // An event that the hub no longer holds is as one that it never had, also to who had it.
+    let gone = event("evt.teller.said", 2).id("gone");
+    let gone = teller.publish(gone).await.unwrap().place;
+    for hub in [&asker, &sender, &reader] {
+        assert!(hub.fetch("gone").await.unwrap().is_some());
+    }
+    remove(&gone).await;
+    assert_eq!(asker.fetch("gone").await.unwrap(), None);
+    assert_eq!(reader.fetch("gone").await.unwrap(), None);
+    let refused = sender.fetch("gone").await;
+    assert!(
+        matches!(&refused, Err(HubError::Denied { subject, .. }) if subject == "note.>"),
+        "{refused:?}"
+    );
+    // Nor does it hide a note with its id.
+    let same = asker.send_note("desk_a", note("gone")).await.unwrap();
+    let got = asker.fetch("gone").await.unwrap().unwrap();
+    assert_eq!(got.place, same.place);
+    // A row of every key gives each read of the documents.
+    let name = "doc.teller.a.x";
+    let first = teller.doc_create(name, json!(1)).await.unwrap();
+    let second = teller.doc_update(name, json!(2), first).await.unwrap();
+    let doc = asker.doc_get(name).await.unwrap().unwrap();
+    assert_eq!((doc.value, doc.revision), (json!(2), second));
+    assert!(asker.doc_get_at(name, second).await.unwrap().is_some());
+    assert_eq!(asker.doc_keys("doc.teller.").await.unwrap(), [name]);
+    let mut watch = asker.doc_watch(name).await.unwrap();
+    assert_eq!(watch.next().await.unwrap().unwrap().revision, second);
+    let held = asker.doc_hold("doc.teller.a.").await.unwrap();
+    assert!(held.newest().await.unwrap().contains_key(name));
+    asker.stream_state("doc.teller.>").await.unwrap();
+    let refused = sender.doc_get(name).await;
+    assert!(matches!(refused, Err(HubError::Denied { .. })));
+}
+
 pub async fn reads_a_message_at_its_place(f: &dyn Fixture) {
     let hub = f.connect("fetch").await;
     let one = hub

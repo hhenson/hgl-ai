@@ -25,6 +25,9 @@ If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
+An Agy run gets cap's `--terminal`, since Agy opens a pseudo-terminal for
+each command of its agent. It then reaches every terminal of its account
+(units/cap/README.md), so nobody works by hand in that account's own login.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but

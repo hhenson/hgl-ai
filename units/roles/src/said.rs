@@ -383,12 +383,14 @@ mod tests {
         assert!(!closed(&j));
         assert!(owes(&j, &[]).unwrap().contains("no outcome"));
 
-        // `closed: true` with `by`, or a non-boolean `closed`, is refused.
-        for (key, value) in [
-            ("by", json!("HPH")),
-            ("closed", json!("true")),
-            ("closed", Value::Null),
-        ] {
+        // `closed: true` with `by` (`closed-by-the-owner.json`), or a non-boolean `closed`, is
+        // refused.
+        let mut with_by = closed_in_topic("architect");
+        let mut bad_note = contract("roles/note.answer.v1.examples/bad/closed-by-the-owner.json");
+        bad_note["env"]["to"] = json!("architect");
+        with_by["notes"][0]["note"] = bad_note;
+        assert!(Job::parse(&with_by).is_err());
+        for (key, value) in [("closed", json!("true")), ("closed", Value::Null)] {
             let mut bad = closed_in_topic("architect");
             bad["notes"][0]["note"]["body"][key] = value.clone();
             assert!(Job::parse(&bad).is_err(), "{key} {value}");
