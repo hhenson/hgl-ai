@@ -2383,7 +2383,16 @@ mod tests {
             let (bus, doc) = (bus.clone(), doc.clone());
             async move {
                 let mut job = job;
-                begin(&bus, &doc, &mut job, None, rules.0, None).await
+                begin(
+                    &bus,
+                    &doc,
+                    &mut job,
+                    None,
+                    rules.0,
+                    None,
+                    &Default::default(),
+                )
+                .await
             }
         });
         let mut begun = begun;
