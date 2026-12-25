@@ -654,8 +654,8 @@ async fn a_decision_proposal_event_goes_out_once_also_after_a_day() {
             gate.fleet.check("h-1", "inputs").await;
             gate.up.stop().await.unwrap();
 
-            let tries = || {
-                let all = gate.fleet.bus.sent_calls();
+            let tries = |bus: &MemoryHub| {
+                let all = bus.sent_calls();
                 all.iter().filter(|(subject, _)| subject == kind).count()
             };
             let record = format!("doc.owner.thread.{}", gate.thread);
@@ -702,7 +702,7 @@ async fn a_decision_proposal_event_goes_out_once_also_after_a_day() {
                 let stopped = matches!(res, Err(store::Error::Hub(_)));
                 assert!(stopped, "at_once {cut}: {res:?}");
             }
-            assert_eq!(tries(), usize::from(sent), "{by_tap} {cut}");
+            assert_eq!(tries(&gate.fleet.bus), usize::from(sent), "{by_tap} {cut}");
             assert_eq!(leftovers(&gate.fleet).await.len(), 1, "{by_tap} {cut}");
 
             // Others go on meanwhile.
@@ -716,7 +716,7 @@ async fn a_decision_proposal_event_goes_out_once_also_after_a_day() {
             gate.becomes("p-1", "done").await;
             while !left.next().await.unwrap().unwrap().is_deleted() {}
             // The hub in memory knows an id for ever, so the tries are counted.
-            assert_eq!(tries(), 1, "{by_tap} {cut}");
+            assert_eq!(tries(&gate.fleet.bus), 1, "{by_tap} {cut}");
             assert!(gate.fleet.pending().await.is_empty(), "{by_tap} {cut}");
             let stored = gate.fleet.bus.stored();
             let own = stored.into_iter().rfind(|m| m.subject == kind);
@@ -734,7 +734,7 @@ async fn a_decision_proposal_event_goes_out_once_also_after_a_day() {
                 let got = gate.comes("bridge.host-a", by, "e-p1", body).await;
                 assert_eq!(got, Handled::Done);
             }
-            assert_eq!(tries(), 1, "{by_tap} {cut}");
+            assert_eq!(tries(&gate.fleet.bus), 1, "{by_tap} {cut}");
             assert!(gate.fleet.pending().await.is_empty(), "{by_tap} {cut}");
             gate.up.stop().await.unwrap();
         }
