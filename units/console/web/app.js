@@ -520,7 +520,7 @@ function waysView() {
 
 // ---- The deputy
 
-/** How many days of its turns stand open. */
+/** How many days of its turns, and of what was counted, stand open. */
 const DAYS = 14;
 
 const powerRow = (r) =>
@@ -531,7 +531,7 @@ const powerRow = (r) =>
     cell("last cards", null, r.cards, r.ready ? h("small", { class: "ready" }, "✓ Enough to let it do this by itself") : null));
 
 /** A day of the hub, which is one in UTC. */
-const dayName = (day) => new Date(`${day}T00:00:00Z`).toLocaleDateString([], { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" });
+const dayName = (day) => new Date(`${day}T00:00:00Z`).toLocaleDateString([], { timeZone: "UTC", weekday: "short", day: "numeric", month: "short", year: "numeric" });
 
 const dayRow = (d) =>
   h("tr", { "data-row": d.day },
@@ -559,6 +559,32 @@ const wakeSays = ({ gather, there }) => h("p", { class: "quiet" },
   " Each row that an event matches counts it, but one note at most tells of it: one that already gathers its subject, or else that of the first row here with a note left for the day. A row counts on without a note.",
   there ? "" : " The rules have no deputy, so no note is sent and no event waits.");
 
+const countRow = (day) => (r) =>
+  h("tr", { "data-row": r.key },
+    cell("", { class: "nowrap", title: day }, dayName(day)),
+    cell("", null, h("code", null, r.event), r.when ? ` where ${r.when}` : "", r.note ? h("small", null, r.note) : null),
+    cell("stage", null, h("code", null, r.stage), r.means ? h("small", null, r.means) : null),
+    cell("wakes", null, r.wakes),
+    cell("events", null, r.events),
+    cell("notes", null, r.notes));
+
+const countTable = (days) => table(["Day", "Row", "Stage", "Wakes", "Events", "Notes"], days.flatMap((d) => d.rows.map(countRow(d.day))), "counts");
+
+/** What the notifier counted, also for a row that the rules no longer have. */
+function countsPart() {
+  const { status } = state;
+  const wrong = status.sources[model.COUNTS] || (status.refused.includes(model.COUNTS) && "they are not what their contract says");
+  const days = model.counts(state.docs);
+  return h("section", { "data-part": "counts" }, h("h2", null, "How often each row counted ", h("small", null, "by day in UTC")),
+    wrong ? h("p", { class: "empty card" }, `The counts cannot be shown: ${wrong}`)
+      : !days.length ? h("p", { class: "empty card" }, "No wake is counted yet.") : [
+        h("p", { class: "quiet" }, "A wake is on the day of its first event. Events are how many the wakes gathered, notes how many were sent to the deputy. A row whose stage changed is counted as another row.",
+          days.some((d) => d.rows.some((r) => r.sum)) ? " Where rows were counted together, a single row of that event and stage has at least what it shows, and one that is missing can be in the sum." : "",
+          " An old day can be missing because it is no longer kept."),
+        countTable(days.slice(0, DAYS)),
+        days.length > DAYS ? fold("deputy counts", some(days.length - DAYS, "older day"), countTable(days.slice(DAYS))) : null]);
+}
+
 /** It has no button. To let an act through at once is a change of `powers`, and the plain act of
  *  `req.owner.answer.v2` has no field for the value that the page showed, so unit owner refuses it
  *  for a rule. A card of the deputy's does the same, with the touch of the passkey (tap.js). */
@@ -581,8 +607,8 @@ function deputyView() {
       wrong ? unread() : !wakes.length ? h("p", { class: "empty card" }, "No event does.") : [
         wakeSays(all),
         h("ul", { class: "card list wakes" }, wakes.map((w) =>
-          h("li", { "data-row": w.key }, h("code", null, w.event), w.when ? ` where ${w.when}` : "", h("small", null, w.does)))),
-        h("p", { class: "quiet" }, "How often each row counted is not on this page yet. The command ", h("code", null, "hgl-ai notifier wakes"), " shows it.")]),
+          h("li", { "data-row": w.key }, h("code", null, w.event), w.when ? ` where ${w.when}` : "", h("small", null, w.does))))]),
+    countsPart(),
   ];
 }
 

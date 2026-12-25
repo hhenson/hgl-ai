@@ -154,6 +154,9 @@ const SOURCES: [Source; 14] = [
     },
     // One document: how each act of the deputy did by its cards.
     all("doc.owner.acts", "doc.owner.acts.v1", &["rows"]),
+    // One document: how often each row of the rules' `wakes` counted, by day. The rest of it is
+    // the notifier's own.
+    all("doc.notifier.wakes", "doc.notifier.wakes.v1", &["days"]),
     // The turns of each day. The page shows the deputy's, whose name is in the rules.
     all("doc.usage.seat.", "doc.usage.seat.v1", &["days"]),
     all(

@@ -14,6 +14,7 @@ const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
 const CARDS = "doc.owner.acts";
 const SEAT = "doc.usage.seat.control.";
+export const COUNTS = "doc.notifier.wakes";
 
 /** The documents under a prefix, each with the rest of its name. */
 export const under = (docs, prefix) =>
@@ -592,6 +593,42 @@ const WAKES = {
   instead: (r) => `${notes(r)} Where it sends the note, an event that goes to you waits up to ${Math.min(r.minutes, MOST_MINUTES)} min for the deputy's message, but one of priority P1 never waits.`,
 };
 
+/** The `when` of a row in words. Each value is quoted: one can have " or " in it. */
+const where = (when) => Object.entries(when ?? {}).map(([field, values]) => `${field} is ${values.map((v) => JSON.stringify(v)).join(" or ")}`).join(", and ");
+
+/** The stages of a row in words, in their order. */
+const STAGES = { count: "counts only", beside: "can send a note, beside your event", instead: "can send a note, and your event can wait for the answer" };
+
+/** The rows of one day as the notifier counted them. Two values of `when` are its own and no field
+ *  of an event: `(rows)`, several rows counted together, and `(row)`, one too long to keep whole. */
+function counted(day, rows) {
+  const together = (r) => Boolean(r.when?.["(rows)"]);
+  const sums = new Set(rows.filter(together).map((r) => `${r.event} ${r.stage}`));
+  const order = Object.keys(STAGES);
+  return rows.map((r) => {
+    const [sum, long] = [together(r), r.when?.["(row)"]];
+    // What else this row counted that day is in the sum.
+    const least = !sum && sums.has(`${r.event} ${r.stage}`);
+    const says = (n) => `${least ? "at least " : ""}${n}`;
+    const when = sum || long ? "" : where(r.when);
+    return {
+      key: `${day} ${r.event} ${r.stage} ${JSON.stringify(r.when ?? {})}`,
+      event: r.event, when, sum, stage: r.stage,
+      note: sum ? "Several rows counted together: the figures are their sum." : long ? `A row too long to keep whole: ${long.join(" ").slice(0, 19)}…` : "",
+      means: STAGES[r.stage] ?? "",
+      wakes: says(r.wakes), events: says(r.events), notes: says(r.notes),
+    };
+  }).sort((a, b) => text(a.event, b.event) || order.indexOf(a.stage) - order.indexOf(b.stage) || a.sum - b.sum || text(a.key, b.key));
+}
+
+/** What the notifier counted for each row of `wakes`, by day in UTC, the newest first. A day of the
+ *  document is `YYYYMMDD`. */
+export const counts = (docs) =>
+  Object.entries(docs[COUNTS]?.days ?? {}).filter(([, rows]) => rows.length).sort(([a], [b]) => text(b, a)).map(([name, rows]) => {
+    const day = name.replace(/^(\d{4})(\d\d)(\d\d)$/, "$1-$2-$3");
+    return { day, rows: counted(day, rows) };
+  });
+
 /**
  * What the deputy may do, act by act, with how its cards did; its turns of each day, the newest
  * first; and what wakes it. `powers`: whether there is a table at all. `there`: whether the rules
@@ -633,7 +670,7 @@ export function deputy(docs, locale = []) {
     wakes: (wakes?.rows ?? []).map((r, i) => ({
       key: `${i} ${r.event}`,
       event: r.event,
-      when: Object.entries(r.when ?? {}).map(([field, values]) => `${field} is ${values.join(" or ")}`).join(", and "),
+      when: where(r.when),
       does: WAKES[r.stage]?.(r) ?? r.stage,
     })),
   };

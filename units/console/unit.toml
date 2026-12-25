@@ -11,5 +11,6 @@ consumes = [
   "req.owner.answer.v2",
   "req.owner.find.v1", "find-result.v1",
   "doc.coordinator.accounts.v1",
+  "doc.notifier.wakes.v1",
 ]
 commands = ["console"]
