@@ -1138,7 +1138,12 @@ fn cargo_manifest_paths(text: &str) -> Vec<String> {
             }
         }
     };
-    for key in ["dependencies", "dev-dependencies", "build-dependencies", "replace"] {
+    for key in [
+        "dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+        "replace",
+    ] {
         if let Some(table) = doc.get(key).and_then(toml::Value::as_table) {
             collect_deps(table, &mut paths);
         }
