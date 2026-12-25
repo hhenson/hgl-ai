@@ -458,3 +458,39 @@ async fn the_page_is_not_given_who_answered() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_usual_step_durations() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let name = "doc.state.usual.demo";
+    let mut usual = example("state/doc.state.usual.v1.examples/ok/steps.json");
+    let at = state.doc_create(name, usual.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        assert_eq!(whole["docs"], json!({ name: { "rows": usual["rows"] } }));
+
+        // Only `folded` changed: nothing that the page has changed.
+        usual["folded"]["place"] = json!(130413);
+        let at = state.doc_update(name, usual.clone(), at).await.unwrap();
+        // A change to `rows` reaches the page.
+        usual["rows"][0]["usual_s"] = json!(3000);
+        let at = state.doc_update(name, usual.clone(), at).await.unwrap();
+        let update = reader.until(|u| u["docs"].is_object()).await;
+        assert_eq!(update["docs"], json!({ name: { "rows": usual["rows"] } }));
+
+        // A document that breaks its contract is refused and removed from the page.
+        let bad = example("state/doc.state.usual.v1.examples/bad/waiting-without-for.json");
+        let at = state.doc_update(name, bad, at).await.unwrap();
+        let update = reader.until(|u| u["status"]["refused"] == json!([name])).await;
+        assert_eq!(update["docs"], json!({ name: null }));
+
+        state.doc_update(name, usual, at).await.unwrap();
+        let update = reader.until(|u| u["docs"].get(name).is_some()).await;
+        assert!(update["docs"][name]["rows"].is_array());
+        assert_eq!(update["status"]["refused"], json!([]));
+    })
+    .await;
+}

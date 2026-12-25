@@ -23,9 +23,11 @@ a search of the threads, which changes nothing.
     for an account that also has a hold with no end or a limit of 0, or that no row of the
     mix offers, as one of control seats alone.
   - The active tasks, each with its title, its place on the way (write, build, test, review,
-    land), the step in words, the round from the second on, and since when. First those that
-    wait for a person, then the nearest to landing. A hold or a question does not state the
-    place, so none is marked.
+    land), the step in words, the round from the second on, since when, and the step's usual
+    duration from `doc.state.usual.<repo>` (preferring the unit named in the issue's title,
+    falling back to the repository-wide row), marking tasks running longer than usual as late.
+    First those that wait for a person, then the nearest to landing. A hold or a question does
+    not state the place, so none is marked.
   - Each build and test run that goes on: what it is for, its machine and step, its time
     against the usual one where that is stated. Then those that wait, with the reason.
   - The queue in its order, and what landed that day by project.
@@ -105,7 +107,6 @@ Missing in the documents, asked for on hgl-ai#3825:
   its own, with the issues that it waits for; and the text of a reported block (hgl-ai#4414).
   Until then the page names no such issue and says "Blocked by other work" of no task. A
   timeline has no detail: in a story a reported block that is over is a wait for a person.
-- How long a step usually takes, so no task is marked as late (hgl-ai#3880).
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.

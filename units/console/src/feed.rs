@@ -69,7 +69,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 15] = [
+const SOURCES: [Source; 16] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -101,6 +101,8 @@ const SOURCES: [Source; 15] = [
         &["role", "state", "turn", "held", "activity"],
     ),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
+    // How long each step of a task usually takes, by repository.
+    all("doc.state.usual.", "doc.state.usual.v1", &["rows"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
     live(
         "doc.builder.build.",

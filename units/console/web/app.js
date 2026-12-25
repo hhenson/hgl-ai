@@ -154,13 +154,15 @@ const asksFor = (row) => [
 ];
 
 const taskRow = (row) =>
-  h("li", { class: row.person ? "person" : null, "data-row": row.key },
+  h("li", { class: [row.person && "person", row.late && "overdue"].filter(Boolean).join(" ") || null, "data-row": row.key },
     h("div", null, h("a", { href: `#task/${row.key}` }, prose(row.title)), " ", h("small", null, row.area || row.repo)),
     h("div", null, way(row),
       figure("b", row.person ? "● " : "", row.step, row.says),
       asksFor(row),
       row.detail ? h("small", { title: row.detail }, row.detail) : null),
-    h("span", { title: clock(row.since) }, model.ago(row.since, now(), LEAST)));
+    h("span", { title: clock(row.since) },
+      row.late ? "▲ " : "", model.ago(row.since, now(), LEAST),
+      row.usual ? h("small", null, row.late ? `late, usually ${row.usual}` : `usually ${row.usual}`) : null));
 
 const activeList = (rows, kind) =>
   rows.length
@@ -862,7 +864,7 @@ function storyView(key, { rows, reviews, no_reviews: without }, blocked) {
 }
 
 function taskView(key) {
-  const row = model.task(state.docs, key, state.status);
+  const row = model.task(state.docs, key, state.status, now());
   const { told, why } = state.timeline?.key === key ? state.timeline : {};
   const fact = (name, ...value) => h("div", null, h("dt", null, name), h("dd", null, ...value));
   return [
@@ -871,7 +873,8 @@ function taskView(key) {
       h("h2", { class: "title" }, a(row.issue, prose(row.title)), " ", h("small", null, row.title === row.name ? "" : row.name)),
       h("dl", { class: "facts" },
         fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
-        fact("Since", clock(row.since)),
+        fact("Since", clock(row.since),
+          row.usual ? h("small", { class: row.late ? "warn" : null }, row.late ? `▲ late, usually ${row.usual}` : `usually ${row.usual}`) : null),
         row.workers.length ? fact("Who", workers(row)) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),

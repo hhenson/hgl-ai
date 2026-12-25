@@ -2,6 +2,7 @@
 // here: a row is put in a group by its state, sorted by its own fields, and put in words.
 
 const TASK = "doc.state.task.";
+const USUAL = "doc.state.usual.";
 const RULES = "doc.rules.rules";
 const THREAD = "doc.state.thread.";
 const BUILD = "doc.builder.build.";
@@ -221,8 +222,29 @@ function act(state, asked) {
   return state.detail ? "Read why it stopped and decide" : "Look why it stopped";
 }
 
+/** Whether a task is active: open, in work or waiting on something other than a free place. */
+function activeTask(t, asked) {
+  const { name: state, for: reason } = stateOf(t, asked) ?? {};
+  return Boolean(!t.closed_at && state && state !== "DONE" && state !== "QUEUED" && reason !== "room");
+}
+
+/**
+ * The usual duration in whole seconds for an active task's current step from
+ * `doc.state.usual.<repo>`, preferring its unit's row over the repository-wide row.
+ */
+function usualFor(docs, t, unit, asked = false) {
+  if (!activeTask(t, asked)) return null;
+  const rows = docs[USUAL + token(t.repo)]?.rows;
+  if (!rows?.length) return null;
+  const state = t.state;
+  const same = (r) => r.state === state.name && (r.for ?? null) === (state.for ?? null);
+  const matched = (unit ? rows.find((r) => same(r) && r.unit === unit) : null)
+    ?? rows.find((r) => same(r) && !r.unit);
+  return matched?.usual_s > 0 ? matched.usual_s : null;
+}
+
 /** `title` is the issue's, from the task's thread. `asked`: a question about it is open. */
-export function row(key, t, status, title = "", asked = false) {
+export function row(key, t, status, title = "", asked = false, docs = null, now = null) {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
   const state = stateOf(t, asked);
@@ -230,6 +252,9 @@ export function row(key, t, status, title = "", asked = false) {
   const landed = t.landed && state?.name === "DONE";
   // The title of a fault says what was wrong, so alone it reads as if that had landed.
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
+  const usualSec = docs ? usualFor(docs, t, area, asked) : null;
+  const usualMs = usualSec ? usualSec * 1000 : null;
+  const started = time(t.state?.since);
   return {
     key,
     name,
@@ -245,6 +270,9 @@ export function row(key, t, status, title = "", asked = false) {
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",
     since: t.state?.since ?? null,
+    usual: usualMs ? length(usualMs) : "",
+    usualMs,
+    late: Boolean(usualMs !== null && started !== null && now !== null && now - started > usualMs),
     workers: workers(t),
     round: t.round || null,
     says: rounds(t),
@@ -266,7 +294,7 @@ export function tasks(docs, status, now) {
     const id = group(t, now, status.landed_hours, asked.has(key));
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    named.set(t, row(key, t, status, titled(docs, key), asked.has(key)));
+    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), docs, now));
     of[id].push(t);
   }
   const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
@@ -315,9 +343,9 @@ export function days(rows, now, locale = []) {
   }));
 }
 
-export const task = (docs, key, status) => {
+export const task = (docs, key, status, now = null) => {
   const t = docs[TASK + key];
-  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key)) : null;
+  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), docs, now) : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */
