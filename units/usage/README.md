@@ -143,17 +143,23 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
 - `doc.usage.cost.<repo>.<pr>` (`doc.usage.cost.v1`) records `repo`, `pr`, optional
   `task`, each finished turn (`evt.bridge.turn` v2/v3 joined with `evt.roles.run.v2` by
   turn id), `review_rounds` (`evt.roles.receipt.v2`, single or batch), `escaped`
-  (`evt.roles.escaped.v1`, matched by `about.pr` or commit `about.head`), `landed`
+  (`evt.roles.escaped.v1`, matched by `about.pr` or landed commit `about.head`), `landed`
   (`evt.lander.landed.v1` merge commit and hub timestamp), and `folded`.
 - Private state keeps the fold idempotent across restarts, redeliveries and out-of-order
   delivery: `doc.usage.cost-pr.<repo>.<pr>` holds PR-level state,
-  `doc.usage.cost-task.<repo>.<issue>` holds per-task turns and linked PRs, and
-  `doc.usage.cost-head.<repo>.<sha>` indexes branch heads, merge commits and pending
-  head-only escaped events.
-- Turns join their runs by `turn` id; unknown token readings stay `null`, `account` is
-  taken only from the run's 12-hex fingerprint (never the bridge login), roles absent
-  from `doc.usage.cost.v1` are omitted, and models over 128 characters are cut with a
-  SHA-256 suffix as in `doc.usage.seat.v1`.
+  `doc.usage.cost-task.<repo>.<issue>` holds per-task turns, runs and `round-end-done`
+  completions, `doc.usage.cost-head.<repo>.<sha>` indexes branch heads, landed commits
+  and head-only escaped events, and `doc.usage.cost-control.<seat>.<YYYYMMDD>` joins
+  control-seat runs without `env.about` to PR- or task-attributed turns by turn id.
+- Explicit PR and task bindings take precedence over branch-head inferences; head-only
+  escaped defects resolve against landed PRs only (`evt.lander.landed.v1`), preferring
+  merge commits and the latest landing at or before the escape; `round-end-done` joins
+  `from_turn` to its owing turn and ignores stationary debts; turns join their runs by
+  `turn` id with overflow resolved deterministically in EVT order.
+- Any turn side with an unknown token reading stays `null` (partial readings are never
+  reported as an exact total), `account` is taken only from the run's 12-hex fingerprint
+  (never the bridge login), roles absent from `doc.usage.cost.v1` are omitted, and models
+  over 128 characters are cut with a SHA-256 suffix as in `doc.usage.seat.v1`.
 - The first start counts what the hub still has; `doc.usage.cost-history` marks it done.
 
 ## Behaviour and limits of account availability

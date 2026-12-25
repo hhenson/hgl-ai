@@ -3,14 +3,17 @@
 //! `evt.roles.escaped.v1`, `evt.lander.landed.v1`, and `evt.forge.pr.v1`
 //! (hgl-ai#2398, hgl-ai#2449, hgl-ai#5369).
 //!
-//! Three private document kinds keep the fold idempotent across restarts, redeliveries and
+//! Four private document kinds keep the fold idempotent across restarts, redeliveries and
 //! out-of-order events:
-//! - `doc.usage.cost-pr.<repo>.<pr>`: PR-level state (linked task issues, direct turns,
-//!   review receipts, escaped defects, landing metadata, and folded place).
-//! - `doc.usage.cost-task.<repo>.<issue>`: per-task turns and their runs, plus the PRs
-//!   linked to that task.
+//! - `doc.usage.cost-pr.<repo>.<pr>`: PR-level state (explicit and inferred task links,
+//!   direct turns, review receipts, direct and head-resolved escaped defects, landing
+//!   metadata, and PR events).
+//! - `doc.usage.cost-task.<repo>.<issue>`: per-task turns, runs, pending `round-end-done`
+//!   completions, and linked PRs with their known branch heads.
 //! - `doc.usage.cost-head.<repo>.<sha>`: commit index mapping branch heads to PRs/tasks,
-//!   merge commits to PRs, and head-only `evt.roles.escaped` events awaiting their PR.
+//!   landed heads/merge commits to landed PRs, and head-only `evt.roles.escaped` events.
+//! - `doc.usage.cost-control.<seat>.<YYYYMMDD>`: per-day control-seat turn runs and targets
+//!   so control runs without `env.about` join PR- or task-attributed turns by turn id.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,6 +74,18 @@ fn head_state_name(repo: &str, sha: &str) -> Result<String> {
     Ok(format!("doc.usage.cost-head.{repo}.{sha}"))
 }
 
+fn control_day_name(seat: &str, day: &str) -> Result<String> {
+    let seat = key_token(seat).map_err(anyhow::Error::msg)?;
+    Ok(format!("doc.usage.cost-control.{seat}.{day}"))
+}
+
+fn day_of(turn_id: &str) -> Result<String, String> {
+    turn_id
+        .get(..8)
+        .map(str::to_owned)
+        .ok_or_else(|| "no day in turn id".into())
+}
+
 /// The event with the highest place that was folded.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Folded {
@@ -83,6 +98,7 @@ struct Folded {
 struct TurnEnd {
     /// Earliest EVT place wins if two ends arrive for one turn id.
     place: u64,
+    event_id: String,
     seat: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     role: Option<String>,
@@ -94,6 +110,14 @@ struct TurnEnd {
     model: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     not_started: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    can_write: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    written_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +137,15 @@ struct RunInfo {
     family: String,
     model: String,
     tokens: Tokens,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr: Option<u64>,
+}
+
+/// A resolved non-stationary `round-end-done` attached to its owing turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RoundEndMeta {
+    head: String,
+    folded: Folded,
 }
 
 /// One turn in private state: runs can arrive before or after the turn's end.
@@ -122,15 +155,86 @@ struct TurnEntry {
     end: Option<TurnEnd>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     runs: BTreeMap<String, RunInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    round_end: Option<RoundEndMeta>,
+}
+
+/// Apply one run into `runs` in deterministic EVT `(place, event_id)` order.
+/// Returns `Ok(true)` if the retained map changed, `Ok(false)` if already retained,
+/// or `Err` if the incoming run overflows the sum of earlier EVT runs.
+fn insert_run_ordered(
+    runs: &mut BTreeMap<String, RunInfo>,
+    event_id: &str,
+    run: &RunInfo,
+) -> Result<bool, String> {
+    if runs.contains_key(event_id) {
+        return Ok(false);
+    }
+    let mut ordered: Vec<(String, RunInfo)> =
+        runs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    ordered.push((event_id.to_owned(), run.clone()));
+    ordered.sort_by(|(a_id, a), (b_id, b)| a.place.cmp(&b.place).then_with(|| a_id.cmp(b_id)));
+
+    let mut retained = BTreeMap::new();
+    let mut sum_in: Option<u64> = None;
+    let mut sum_out: Option<u64> = None;
+    let mut kept_incoming = false;
+    for (eid, info) in ordered {
+        let next_in = match (sum_in, info.tokens.0) {
+            (Some(a), Some(b)) => a.checked_add(b).map(Some),
+            (a, b) => Some(a.or(b)),
+        };
+        let next_out = match (sum_out, info.tokens.1) {
+            (Some(a), Some(b)) => a.checked_add(b).map(Some),
+            (a, b) => Some(a.or(b)),
+        };
+        if let (Some(ni), Some(no)) = (next_in, next_out) {
+            sum_in = ni;
+            sum_out = no;
+            if eid == event_id {
+                kept_incoming = true;
+            }
+            retained.insert(eid, info);
+        }
+    }
+    if !kept_incoming {
+        return Err("the tokens are too many to count".into());
+    }
+    *runs = retained;
+    Ok(true)
 }
 
 impl TurnEntry {
+    /// Sum tokens across runs. Because `doc.usage.cost.v1` has no partial-reading flag, a
+    /// side stays `None` (`null`) unless every run of the turn reported a known reading for
+    /// that side (and at least one run exists).
     fn tokens(&self) -> Result<Tokens, String> {
-        let mut sum = Tokens::default();
-        for run in self.runs.values() {
-            sum.add(run.tokens)?;
+        if self.runs.is_empty() {
+            return Ok(Tokens(None, None));
         }
-        Ok(sum)
+        let mut input: Option<u64> = Some(0);
+        let mut output: Option<u64> = Some(0);
+        for run in self.runs.values() {
+            input = match (input, run.tokens.0) {
+                (Some(a), Some(b)) => {
+                    let next = a
+                        .checked_add(b)
+                        .ok_or_else(|| "the tokens are too many to count".to_owned())?;
+                    Some(next)
+                }
+                _ => None,
+            };
+            output = match (output, run.tokens.1) {
+                (Some(a), Some(b)) => {
+                    let next = a
+                        .checked_add(b)
+                        .ok_or_else(|| "the tokens are too many to count".to_owned())?;
+                    Some(next)
+                }
+                _ => None,
+            };
+        }
+        Ok(Tokens(input, output))
     }
 
     fn apply_end(&mut self, end: &TurnEnd) -> bool {
@@ -142,22 +246,75 @@ impl TurnEntry {
     }
 
     fn apply_run(&mut self, event_id: &str, run: &RunInfo) -> Result<bool, String> {
-        if self.runs.contains_key(event_id) {
-            return Ok(false);
+        insert_run_ordered(&mut self.runs, event_id, run)
+    }
+
+    fn apply_round_end(&mut self, meta: &RoundEndMeta) -> bool {
+        let new = self
+            .round_end
+            .as_ref()
+            .is_none_or(|held| meta.folded.place < held.folded.place);
+        if new {
+            self.round_end = Some(meta.clone());
         }
-        let mut sum = self.tokens()?;
-        sum.add(run.tokens)?;
-        self.runs.insert(event_id.to_owned(), run.clone());
-        Ok(true)
+        new
     }
 
     fn merge(&mut self, more: &Self) {
         if let Some(end) = &more.end {
             self.apply_end(end);
         }
-        for (eid, run) in &more.runs {
-            self.runs.entry(eid.clone()).or_insert_with(|| run.clone());
+        if let Some(re) = &more.round_end {
+            self.apply_round_end(re);
         }
+        for (eid, run) in &more.runs {
+            let _ = self.apply_run(eid, run);
+        }
+    }
+
+    fn explicit_pr(&self) -> Option<u64> {
+        self.end.as_ref().and_then(|end| end.pr).or_else(|| {
+            self.runs
+                .iter()
+                .filter_map(|(eid, r)| Some((r.place, eid, r.pr?)))
+                .min_by(|(ap, aid, _), (bp, bid, _)| ap.cmp(bp).then_with(|| aid.cmp(bid)))
+                .map(|(_, _, pr)| pr)
+        })
+    }
+
+    fn written_head(&self) -> Option<&str> {
+        self.end
+            .as_ref()
+            .and_then(|end| end.written_head.as_deref())
+            .or_else(|| self.round_end.as_ref().map(|re| re.head.as_str()))
+    }
+
+    fn max_folded(&self) -> Folded {
+        let mut best = Folded::default();
+        if let Some(end) = &self.end {
+            let f = Folded {
+                place: end.place,
+                id: end.event_id.clone(),
+            };
+            if f > best {
+                best = f;
+            }
+        }
+        for (eid, run) in &self.runs {
+            let f = Folded {
+                place: run.place,
+                id: eid.clone(),
+            };
+            if f > best {
+                best = f;
+            }
+        }
+        if let Some(re) = &self.round_end
+            && re.folded > best
+        {
+            best = re.folded.clone();
+        }
+        best
     }
 
     fn render(&self, id: &str) -> Result<Option<Value>, String> {
@@ -230,6 +387,7 @@ struct LandedInfo {
     merge_commit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<String>,
+    folded: Folded,
 }
 
 /// `doc.usage.cost-pr.<repo>.<pr>`.
@@ -237,47 +395,91 @@ struct LandedInfo {
 struct PrState {
     repo: String,
     pr: u64,
-    /// Linked task issues in `repo`: issue -> earliest link place.
+    /// Explicit task links (`about.issue` or reviewer worker/topic seat): issue -> place.
     #[serde(default)]
-    tasks: BTreeMap<u64, u64>,
+    explicit_tasks: BTreeMap<u64, u64>,
+    /// Branch-head inferred task links: used only when `explicit_tasks` is empty.
+    #[serde(default)]
+    inferred_tasks: BTreeMap<u64, u64>,
+    /// Branch head SHAs observed for this PR.
+    #[serde(default)]
+    heads: BTreeSet<String>,
     /// Turns directly attributed to this PR without a task (e.g. control seat turns).
     #[serde(default)]
     direct_turns: BTreeMap<String, TurnEntry>,
     /// Review receipts folded for this PR, keyed by event id.
     #[serde(default)]
     receipts: BTreeMap<String, Folded>,
-    /// Escaped defects folded for this PR, keyed by event id.
+    /// Direct `evt.roles.escaped` events naming `about.pr`, keyed by event id.
     #[serde(default)]
-    escaped: BTreeMap<String, Folded>,
+    direct_escaped: BTreeMap<String, Folded>,
+    /// Head-only `evt.roles.escaped` events resolved to this landed PR, keyed by event id.
+    #[serde(default)]
+    head_escaped: BTreeMap<String, Folded>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed: Option<LandedInfo>,
-    /// `evt.forge.pr` event ids already folded.
+    /// `evt.forge.pr` events folded for this PR, keyed by event id.
     #[serde(default)]
-    pr_events: BTreeSet<String>,
-    #[serde(default)]
-    folded: Folded,
+    pr_events: BTreeMap<String, Folded>,
 }
 
 impl PrState {
-    fn link_task(&mut self, issue: u64, link_place: u64) {
-        self.tasks
+    fn link_explicit_task(&mut self, issue: u64, place: u64) {
+        self.explicit_tasks
             .entry(issue)
-            .and_modify(|held| *held = (*held).min(link_place))
-            .or_insert(link_place);
+            .and_modify(|held| *held = (*held).min(place))
+            .or_insert(place);
     }
 
-    fn note_folded(&mut self, folded: &Folded) {
-        if *folded > self.folded {
-            self.folded = folded.clone();
+    fn link_inferred_task(&mut self, issue: u64, place: u64) {
+        self.inferred_tasks
+            .entry(issue)
+            .and_modify(|held| *held = (*held).min(place))
+            .or_insert(place);
+    }
+
+    /// Explicit task bindings take precedence over branch-head inferences.
+    fn active_tasks(&self) -> &BTreeMap<u64, u64> {
+        if !self.explicit_tasks.is_empty() {
+            &self.explicit_tasks
+        } else {
+            &self.inferred_tasks
         }
     }
 
-    fn add_escaped(&mut self, event_id: String, folded: Folded) {
-        if !self.escaped.contains_key(&event_id) {
-            self.note_folded(&folded);
-            self.escaped.insert(event_id, folded);
-        }
+    fn escaped_count(&self) -> usize {
+        self.direct_escaped.len()
+            + self
+                .head_escaped
+                .keys()
+                .filter(|k| !self.direct_escaped.contains_key(*k))
+                .count()
     }
+
+    fn own_folded(&self) -> Folded {
+        let mut best = Folded::default();
+        for f in self
+            .pr_events
+            .values()
+            .chain(self.receipts.values())
+            .chain(self.direct_escaped.values())
+            .chain(self.head_escaped.values())
+            .chain(self.landed.iter().map(|l| &l.folded))
+        {
+            if *f > best {
+                best = f.clone();
+            }
+        }
+        best
+    }
+}
+
+/// Pending or joined `round-end-done` record on a task, keyed by `from_turn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RoundEndInfo {
+    turn: String,
+    end_head: String,
+    folded: Folded,
 }
 
 /// `doc.usage.cost-task.<repo>.<issue>`.
@@ -288,19 +490,15 @@ struct TaskCostState {
     /// PRs in `repo` linked to this task.
     #[serde(default)]
     prs: BTreeSet<u64>,
+    /// Branch head SHAs known for each linked PR.
+    #[serde(default)]
+    pr_heads: BTreeMap<u64, BTreeSet<String>>,
     /// Turns of this task, keyed by turn id.
     #[serde(default)]
     turns: BTreeMap<String, TurnEntry>,
+    /// `round-end-done` events keyed by their owing end's envelope id (`from_turn`).
     #[serde(default)]
-    folded: Folded,
-}
-
-impl TaskCostState {
-    fn note_folded(&mut self, folded: &Folded) {
-        if *folded > self.folded {
-            self.folded = folded.clone();
-        }
-    }
+    round_ends: BTreeMap<String, RoundEndInfo>,
 }
 
 /// `doc.usage.cost-head.<repo>.<sha>`.
@@ -309,15 +507,84 @@ struct HeadState {
     /// PRs whose branch head is this commit: pr -> earliest EVT place.
     #[serde(default)]
     branch_prs: BTreeMap<u64, u64>,
-    /// PRs whose merge commit is this commit: pr -> earliest EVT place.
+    /// PRs that landed (`evt.lander.landed`) with this commit as `about.head`: pr -> place.
     #[serde(default)]
-    merged_prs: BTreeMap<u64, u64>,
-    /// Tasks whose writer turn produced this commit: issue -> earliest EVT place.
+    landed_head_prs: BTreeMap<u64, u64>,
+    /// PRs that landed (`evt.lander.landed`) with this commit as `merge.merge_commit`.
+    #[serde(default)]
+    landed_merge_prs: BTreeMap<u64, u64>,
+    /// Tasks whose non-stationary writer turn produced this commit: issue -> place.
     #[serde(default)]
     tasks: BTreeMap<u64, u64>,
-    /// Head-only `evt.roles.escaped` events awaiting a PR naming this commit.
+    /// Head-only `evt.roles.escaped` events naming this commit: event id -> Folded.
     #[serde(default)]
     escaped: BTreeMap<String, Folded>,
+}
+
+impl HeadState {
+    /// Resolve a head-only escape to at most one landed PR. Merge-commit landings take
+    /// precedence over branch-head landings; within a set, the latest landing at or before
+    /// `esc_place` wins, falling back to the earliest landing if all are later.
+    fn resolve_escape(&self, esc_place: u64) -> Option<u64> {
+        let candidates = if !self.landed_merge_prs.is_empty() {
+            &self.landed_merge_prs
+        } else if !self.landed_head_prs.is_empty() {
+            &self.landed_head_prs
+        } else {
+            return None;
+        };
+        let before = candidates
+            .iter()
+            .filter(|&(_, &lp)| lp <= esc_place)
+            .max_by_key(|&(&pr, &lp)| (lp, pr))
+            .map(|(&pr, _)| pr);
+        before.or_else(|| {
+            candidates
+                .iter()
+                .min_by_key(|&(&pr, &lp)| (lp, pr))
+                .map(|(&pr, _)| pr)
+        })
+    }
+
+    fn all_landed_prs(&self) -> BTreeSet<u64> {
+        self.landed_merge_prs
+            .keys()
+            .chain(self.landed_head_prs.keys())
+            .copied()
+            .collect()
+    }
+}
+
+/// Target of a PR- or task-attributed control-seat turn.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum ControlTarget {
+    Task {
+        repo: String,
+        issue: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pr: Option<u64>,
+    },
+    Pr {
+        repo: String,
+        pr: u64,
+    },
+}
+
+/// One control-seat turn's target and runs in `doc.usage.cost-control.<seat>.<YYYYMMDD>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ControlTurnLink {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<(u64, ControlTarget)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    runs: BTreeMap<String, RunInfo>,
+}
+
+/// `doc.usage.cost-control.<seat>.<YYYYMMDD>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ControlDayState {
+    #[serde(default)]
+    turns: BTreeMap<String, ControlTurnLink>,
 }
 
 /// One PR entry from a single or batch `evt.roles.receipt.v2`.
@@ -339,19 +606,22 @@ enum What {
     TaskTurn {
         task: Task,
         pr: Option<u64>,
-        written_head: Option<String>,
+        control_seat: Option<String>,
         turn: String,
         end: Box<TurnEnd>,
         folded: Folded,
     },
     TaskHead {
         task: Task,
+        turn: String,
+        from_turn: String,
         head: String,
         folded: Folded,
     },
     DirectTurn {
         repo: String,
         pr: u64,
+        control_seat: Option<String>,
         turn: String,
         end: Box<TurnEnd>,
         folded: Folded,
@@ -363,9 +633,9 @@ enum What {
         run: Box<RunInfo>,
         folded: Folded,
     },
-    DirectRun {
-        repo: String,
-        pr: u64,
+    ControlRun {
+        seat: String,
+        target: Option<ControlTarget>,
         turn: String,
         run: Box<RunInfo>,
         folded: Folded,
@@ -375,7 +645,6 @@ enum What {
         pr: u64,
         issue: Option<u64>,
         head: Option<String>,
-        merge_commit: Option<String>,
         folded: Folded,
     },
     Receipt {
@@ -529,6 +798,14 @@ fn read_turn(msg: &Message) -> Result<Option<Change>, String> {
         let Some(task) = task else {
             return Ok(None);
         };
+        let turn = body["id"]
+            .as_str()
+            .ok_or("no turn id on round-end-done")?
+            .to_owned();
+        let from_turn = body["from_turn"]
+            .as_str()
+            .ok_or("no from_turn on round-end-done")?
+            .to_owned();
         let head = body["end_head"]
             .as_str()
             .filter(|h| is_head(h))
@@ -536,6 +813,8 @@ fn read_turn(msg: &Message) -> Result<Option<Change>, String> {
             .to_owned();
         let what = What::TaskHead {
             task,
+            turn,
+            from_turn,
             head,
             folded: folded(msg),
         };
@@ -550,18 +829,18 @@ fn read_turn(msg: &Message) -> Result<Option<Change>, String> {
     let outcome = text("outcome").ok_or("no outcome")?;
     let not_started = body["ending"]["kind"] == "start-failed"
         || matches!(outcome.as_str(), "cannot-start" | "prep-failed" | "busy");
-    let end = TurnEnd {
-        place: msg.place.seq,
-        seat: seat_label(&seat),
-        role: text("role").or_else(|| msg.env.role.clone()),
-        runtime: text("runtime"),
-        family: text("family"),
-        model: text("model").filter(|m| !m.is_empty()),
-        not_started,
-        started_at: text("started_at"),
-        ended_at: text("ended_at"),
-        duration_ms: body["duration_ms"].as_u64(),
-        outcome,
+    let can_write = body["can_write"].as_bool().unwrap_or(false);
+    let start_head = body["start_head"]
+        .as_str()
+        .filter(|h| is_head(h))
+        .map(str::to_owned);
+    let written_head = body["end_head"]
+        .as_str()
+        .filter(|eh| can_write && is_head(eh) && start_head.as_deref() != Some(*eh))
+        .map(str::to_owned);
+    let control_seat = match &seat {
+        Seat::Control { name } => Some(name.clone()),
+        _ => None,
     };
 
     if let Some(task) = task {
@@ -569,16 +848,28 @@ fn read_turn(msg: &Message) -> Result<Option<Change>, String> {
             let same_repo = a.repo.as_deref().is_none_or(|r| r == task.repo);
             same_repo.then_some(a.pr).flatten().filter(|&n| n > 0)
         });
-        let can_write = body["can_write"].as_bool().unwrap_or(false);
-        let start_head = body["start_head"].as_str();
-        let written_head = body["end_head"]
-            .as_str()
-            .filter(|end_head| can_write && is_head(end_head) && start_head != Some(*end_head))
-            .map(str::to_owned);
+        let end = TurnEnd {
+            place: msg.place.seq,
+            event_id: msg.env.id.clone(),
+            seat: seat_label(&seat),
+            role: text("role").or_else(|| msg.env.role.clone()),
+            runtime: text("runtime"),
+            family: text("family"),
+            model: text("model").filter(|m| !m.is_empty()),
+            not_started,
+            can_write,
+            start_head,
+            written_head,
+            pr,
+            started_at: text("started_at"),
+            ended_at: text("ended_at"),
+            duration_ms: body["duration_ms"].as_u64(),
+            outcome,
+        };
         let what = What::TaskTurn {
             task,
             pr,
-            written_head,
+            control_seat,
             turn,
             end: Box::new(end),
             folded: folded(msg),
@@ -592,9 +883,28 @@ fn read_turn(msg: &Message) -> Result<Option<Change>, String> {
         if !is_repo(repo) || pr == 0 {
             return Err("invalid about repo or pr".into());
         }
+        let end = TurnEnd {
+            place: msg.place.seq,
+            event_id: msg.env.id.clone(),
+            seat: seat_label(&seat),
+            role: text("role").or_else(|| msg.env.role.clone()),
+            runtime: text("runtime"),
+            family: text("family"),
+            model: text("model").filter(|m| !m.is_empty()),
+            not_started,
+            can_write,
+            start_head,
+            written_head,
+            pr: Some(pr),
+            started_at: text("started_at"),
+            ended_at: text("ended_at"),
+            duration_ms: body["duration_ms"].as_u64(),
+            outcome,
+        };
         let what = What::DirectTurn {
             repo: repo.to_owned(),
             pr,
+            control_seat,
             turn,
             end: Box::new(end),
             folded: folded(msg),
@@ -613,15 +923,6 @@ fn read_run(msg: &Message) -> Result<Option<Change>, String> {
     let Some(turn) = run.turn else {
         return Ok(None);
     };
-    let info = RunInfo {
-        place: msg.place.seq,
-        runtime: run.runtime.as_str().to_owned(),
-        account: run.account,
-        provider: run.provider,
-        family: run.family,
-        model: short_model(run.model, &msg.env.id),
-        tokens: Tokens(run.input_tokens, run.output_tokens),
-    };
     let about = msg.env.about.as_ref();
     match (run.seat, run.task) {
         (
@@ -635,6 +936,16 @@ fn read_run(msg: &Message) -> Result<Option<Change>, String> {
                 let same_repo = a.repo.as_deref().is_none_or(|r| r == task.repo);
                 same_repo.then_some(a.pr).flatten().filter(|&n| n > 0)
             });
+            let info = RunInfo {
+                place: msg.place.seq,
+                runtime: run.runtime.as_str().to_owned(),
+                account: run.account,
+                provider: run.provider,
+                family: run.family,
+                model: short_model(run.model, &msg.env.id),
+                tokens: Tokens(run.input_tokens, run.output_tokens),
+                pr,
+            };
             let what = What::TaskRun {
                 task,
                 pr,
@@ -644,46 +955,54 @@ fn read_run(msg: &Message) -> Result<Option<Change>, String> {
             };
             Ok(Some(Change { what }))
         }
-        (RunSeat::Parts(Seat::Control { .. }), None) => {
-            let Some(about) = about else {
-                return Ok(None);
-            };
-            let Some(repo) = about.repo.as_deref() else {
-                return Ok(None);
-            };
-            if !is_repo(repo) {
-                return Err("invalid about repo".into());
-            }
-            if let Some(issue) = about.issue {
-                if issue == 0 {
-                    return Err("invalid about issue".into());
+        (RunSeat::Parts(Seat::Control { name }), None) => {
+            let mut target = None;
+            let mut pr_opt = None;
+            if let Some(about) = about
+                && let Some(repo) = about.repo.as_deref()
+            {
+                if !is_repo(repo) {
+                    return Err("invalid about repo".into());
                 }
-                let what = What::TaskRun {
-                    task: Task {
+                if let Some(issue) = about.issue {
+                    if issue == 0 {
+                        return Err("invalid about issue".into());
+                    }
+                    pr_opt = about.pr.filter(|&n| n > 0);
+                    target = Some(ControlTarget::Task {
                         repo: repo.to_owned(),
                         issue,
-                    },
-                    pr: about.pr.filter(|&n| n > 0),
-                    turn,
-                    run: Box::new(info),
-                    folded: folded(msg),
-                };
-                return Ok(Some(Change { what }));
-            }
-            if let Some(pr) = about.pr {
-                if pr == 0 {
-                    return Err("invalid about pr".into());
+                        pr: pr_opt,
+                    });
+                } else if let Some(pr) = about.pr {
+                    if pr == 0 {
+                        return Err("invalid about pr".into());
+                    }
+                    pr_opt = Some(pr);
+                    target = Some(ControlTarget::Pr {
+                        repo: repo.to_owned(),
+                        pr,
+                    });
                 }
-                let what = What::DirectRun {
-                    repo: repo.to_owned(),
-                    pr,
-                    turn,
-                    run: Box::new(info),
-                    folded: folded(msg),
-                };
-                return Ok(Some(Change { what }));
             }
-            Ok(None)
+            let info = RunInfo {
+                place: msg.place.seq,
+                runtime: run.runtime.as_str().to_owned(),
+                account: run.account,
+                provider: run.provider,
+                family: run.family,
+                model: short_model(run.model, &msg.env.id),
+                tokens: Tokens(run.input_tokens, run.output_tokens),
+                pr: pr_opt,
+            };
+            let what = What::ControlRun {
+                seat: name,
+                target,
+                turn,
+                run: Box::new(info),
+                folded: folded(msg),
+            };
+            Ok(Some(Change { what }))
         }
         _ => Ok(None),
     }
@@ -710,25 +1029,23 @@ fn read_pr(msg: &Message) -> Result<Option<Change>, String> {
     if kind == "pull-request-synchronized" && head.is_none() {
         return Err("missing about.head on pull-request-synchronized".into());
     }
-    let merge_commit = if kind == "pull-request-merged" {
+    if kind == "pull-request-merged" {
         if !head.is_some_and(nonzero_head) {
             return Err("pull-request-merged requires a non-zero about.head".into());
         }
-        let mc = msg.body["merge"]["merge_commit"]
+        let valid_mc = msg.body["merge"]["merge_commit"]
             .as_str()
-            .filter(|s| nonzero_head(s))
-            .ok_or("invalid merge_commit on pull-request-merged")?;
-        Some(mc.to_owned())
-    } else {
-        None
-    };
+            .is_some_and(nonzero_head);
+        if !valid_mc {
+            return Err("invalid merge_commit on pull-request-merged".into());
+        }
+    }
     let issue = about.issue.filter(|&n| n > 0);
     let what = What::PrEvent {
         repo: repo.to_owned(),
         pr,
         issue,
         head: head.map(str::to_owned),
-        merge_commit,
         folded: folded(msg),
     };
     Ok(Some(Change { what }))
@@ -769,56 +1086,76 @@ fn read_receipt(msg: &Message) -> Result<Option<Change>, String> {
     }
     let single_issue = about_issue.or(reviewer_issue);
 
-    let members = if let Some(pr) = body["pr"].as_u64() {
-        let head = body["head"]
-            .as_str()
-            .filter(|h| is_head(h))
-            .ok_or("missing or invalid head on evt.roles.receipt")?;
-        if let Some(about_pr) = about.and_then(|a| a.pr)
-            && about_pr != pr
-        {
-            return Err("env.about.pr does not match receipt pr".into());
-        }
-        if let Some(about_head) = about.and_then(|a| a.head.as_deref())
-            && about_head != head
-        {
-            return Err("env.about.head does not match receipt head".into());
-        }
-        vec![ReceiptMember {
-            pr,
-            head: head.to_owned(),
-            issue: single_issue,
-        }]
-    } else if let Some(arr) = body["members"].as_array() {
-        let tip = body["tip"]
-            .as_str()
-            .filter(|h| is_head(h))
-            .ok_or("missing or invalid tip on batch receipt")?;
-        if let Some(about_head) = about.and_then(|a| a.head.as_deref())
-            && about_head != tip
-        {
-            return Err("env.about.head does not match batch receipt tip".into());
-        }
-        let mut out = Vec::with_capacity(arr.len());
-        let sole = arr.len() == 1;
-        for member in arr {
-            let pr = member["pr"]
+    // Dispatch by the validated `oneOf` variant rather than presence of `pr` alone,
+    // since a batch receipt may carry extra fields.
+    let single_keys = [
+        "repo", "pr", "head", "main", "reviewer", "family", "model", "verdict", "evidence",
+    ];
+    let batch_keys = [
+        "repo", "batch", "tip", "main", "members", "reviewer", "family", "model",
+    ];
+    let is_single = single_keys.into_iter().all(|k| body.get(k).is_some());
+    let is_batch = batch_keys.into_iter().all(|k| body.get(k).is_some());
+
+    let members = match (is_single, is_batch) {
+        (true, false) => {
+            let pr = body["pr"]
                 .as_u64()
                 .filter(|&n| n > 0)
-                .ok_or("missing or invalid member pr")?;
-            let head = member["head"]
+                .ok_or("missing or invalid pr on evt.roles.receipt")?;
+            let head = body["head"]
                 .as_str()
                 .filter(|h| is_head(h))
-                .ok_or("missing or invalid member head")?;
-            out.push(ReceiptMember {
+                .ok_or("missing or invalid head on evt.roles.receipt")?;
+            if let Some(about_pr) = about.and_then(|a| a.pr)
+                && about_pr != pr
+            {
+                return Err("env.about.pr does not match receipt pr".into());
+            }
+            if let Some(about_head) = about.and_then(|a| a.head.as_deref())
+                && about_head != head
+            {
+                return Err("env.about.head does not match receipt head".into());
+            }
+            vec![ReceiptMember {
                 pr,
                 head: head.to_owned(),
-                issue: sole.then_some(single_issue).flatten(),
-            });
+                issue: single_issue,
+            }]
         }
-        out
-    } else {
-        return Err("receipt has neither pr nor members".into());
+        (false, true) => {
+            let arr = body["members"]
+                .as_array()
+                .ok_or("missing members on batch receipt")?;
+            let tip = body["tip"]
+                .as_str()
+                .filter(|h| is_head(h))
+                .ok_or("missing or invalid tip on batch receipt")?;
+            if let Some(about_head) = about.and_then(|a| a.head.as_deref())
+                && about_head != tip
+            {
+                return Err("env.about.head does not match batch receipt tip".into());
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            let sole = arr.len() == 1;
+            for member in arr {
+                let pr = member["pr"]
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or("missing or invalid member pr")?;
+                let head = member["head"]
+                    .as_str()
+                    .filter(|h| is_head(h))
+                    .ok_or("missing or invalid member head")?;
+                out.push(ReceiptMember {
+                    pr,
+                    head: head.to_owned(),
+                    issue: sole.then_some(single_issue).flatten(),
+                });
+            }
+            out
+        }
+        _ => return Err("receipt does not match one receipt variant".into()),
     };
     if members.is_empty() {
         return Ok(None);
@@ -882,6 +1219,7 @@ fn read_landed(msg: &Message) -> Result<Option<Change>, String> {
         .ok_or("invalid merge_commit on evt.lander.landed")?;
     let at = msg.accepted_at().map(utc_stamp);
     let issue = about.issue.filter(|&n| n > 0);
+    let event_folded = folded(msg);
     let what = What::Landed {
         repo: repo.to_owned(),
         pr,
@@ -891,8 +1229,9 @@ fn read_landed(msg: &Message) -> Result<Option<Change>, String> {
             place: msg.place.seq,
             merge_commit: merge_commit.to_owned(),
             at,
+            folded: event_folded.clone(),
         },
-        folded: folded(msg),
+        folded: event_folded,
     };
     Ok(Some(Change { what }))
 }
@@ -930,7 +1269,7 @@ async fn record_branch_head(
     sha: &str,
     pr: u64,
     place: u64,
-) -> Result<(BTreeMap<u64, u64>, BTreeMap<String, Folded>)> {
+) -> Result<BTreeMap<u64, u64>> {
     let name = head_state_name(repo, sha)?;
     loop {
         let (doc, mut state) = load::<HeadState>(hub, &name).await?;
@@ -940,28 +1279,42 @@ async fn record_branch_head(
             .and_modify(|p| *p = (*p).min(place))
             .or_insert(place);
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
-            return Ok((state.tasks, state.escaped));
+            return Ok(state.tasks);
         }
     }
 }
 
-async fn record_merged_head(
+async fn record_landed_head(
     hub: &dyn Hub,
     repo: &str,
     sha: &str,
     pr: u64,
     place: u64,
-) -> Result<BTreeMap<String, Folded>> {
+    is_merge_commit: bool,
+) -> Result<HeadState> {
     let name = head_state_name(repo, sha)?;
     loop {
         let (doc, mut state) = load::<HeadState>(hub, &name).await?;
-        state
-            .merged_prs
-            .entry(pr)
-            .and_modify(|p| *p = (*p).min(place))
-            .or_insert(place);
+        if is_merge_commit {
+            state
+                .landed_merge_prs
+                .entry(pr)
+                .and_modify(|p| *p = (*p).min(place))
+                .or_insert(place);
+        } else {
+            state
+                .branch_prs
+                .entry(pr)
+                .and_modify(|p| *p = (*p).min(place))
+                .or_insert(place);
+            state
+                .landed_head_prs
+                .entry(pr)
+                .and_modify(|p| *p = (*p).min(place))
+                .or_insert(place);
+        }
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
-            return Ok(state.escaped);
+            return Ok(state);
         }
     }
 }
@@ -991,7 +1344,7 @@ async fn record_escaped_head(
     repo: &str,
     sha: &str,
     esc: &Folded,
-) -> Result<BTreeSet<u64>> {
+) -> Result<HeadState> {
     let name = head_state_name(repo, sha)?;
     loop {
         let (doc, mut state) = load::<HeadState>(hub, &name).await?;
@@ -1000,26 +1353,73 @@ async fn record_escaped_head(
             .entry(esc.id.clone())
             .or_insert_with(|| esc.clone());
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
-            let prs: BTreeSet<u64> = state
-                .branch_prs
-                .keys()
-                .chain(state.merged_prs.keys())
-                .copied()
-                .collect();
-            return Ok(prs);
+            return Ok(state);
         }
     }
 }
 
-async fn link_task_pr(hub: &dyn Hub, repo: &str, issue: u64, pr: u64) -> Result<()> {
+async fn sync_head_escapes(
+    hub: &dyn Hub,
+    repo: &str,
+    head_state: &HeadState,
+) -> Result<Result<(), String>> {
+    if head_state.escaped.is_empty() {
+        return Ok(Ok(()));
+    }
+    let winners: BTreeMap<&String, Option<u64>> = head_state
+        .escaped
+        .iter()
+        .map(|(eid, f)| (eid, head_state.resolve_escape(f.place)))
+        .collect();
+    for pr in head_state.all_landed_prs() {
+        let res = apply_pr_update(hub, repo, pr, |state| {
+            for (eid, esc_folded) in &head_state.escaped {
+                if winners[eid] == Some(pr) {
+                    state
+                        .head_escaped
+                        .entry(eid.clone())
+                        .or_insert_with(|| esc_folded.clone());
+                } else {
+                    state.head_escaped.remove(eid);
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        if let Err(why) = res {
+            return Ok(Err(why));
+        }
+    }
+    Ok(Ok(()))
+}
+
+async fn link_task_pr(
+    hub: &dyn Hub,
+    repo: &str,
+    issue: u64,
+    pr: u64,
+    heads: &BTreeSet<String>,
+) -> Result<BTreeSet<u64>> {
     let name = task_state_name(repo, issue)?;
     loop {
         let (doc, mut state) = load::<TaskCostState>(hub, &name).await?;
+        let mut changed = state.repo != repo || state.issue != issue;
         state.repo = repo.to_owned();
         state.issue = issue;
-        state.prs.insert(pr);
+        changed |= state.prs.insert(pr);
+        if !heads.is_empty() {
+            let entry = state.pr_heads.entry(pr).or_default();
+            for sha in heads {
+                changed |= entry.insert(sha.clone());
+            }
+        }
+        let siblings: BTreeSet<u64> = if changed {
+            state.prs.iter().copied().filter(|&p| p != pr).collect()
+        } else {
+            BTreeSet::new()
+        };
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
-            return Ok(());
+            return Ok(siblings);
         }
     }
 }
@@ -1030,27 +1430,146 @@ async fn link_pr_task(
     pr: u64,
     issue: u64,
     link_place: u64,
+    explicit: bool,
 ) -> Result<()> {
     let name = pr_state_name(repo, pr)?;
     loop {
         let (doc, mut state) = load::<PrState>(hub, &name).await?;
         state.repo = repo.to_owned();
         state.pr = pr;
-        state.link_task(issue, link_place);
+        if explicit {
+            state.link_explicit_task(issue, link_place);
+        } else {
+            state.link_inferred_task(issue, link_place);
+        }
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
             return Ok(());
         }
     }
 }
 
-fn render_pr(pr_state: &PrState, task_states: &[TaskCostState]) -> Result<Option<Value>, String> {
-    let mut folded = pr_state.folded.clone();
-    let mut merged: BTreeMap<String, TurnEntry> = pr_state.direct_turns.clone();
-    for task_state in task_states {
-        if task_state.folded > folded {
-            folded = task_state.folded.clone();
+async fn set_control_target(
+    hub: &dyn Hub,
+    seat: &str,
+    turn: &str,
+    place: u64,
+    target: &ControlTarget,
+) -> Result<Result<BTreeMap<String, RunInfo>, String>> {
+    let day = match day_of(turn) {
+        Ok(day) => day,
+        Err(why) => return Ok(Err(why)),
+    };
+    let name = control_day_name(seat, &day)?;
+    loop {
+        let (doc, mut state) = load::<ControlDayState>(hub, &name).await?;
+        let link = state.turns.entry(turn.to_owned()).or_default();
+        let replace = link
+            .target
+            .as_ref()
+            .is_none_or(|(held_place, _)| place < *held_place);
+        if replace {
+            link.target = Some((place, target.clone()));
         }
+        let runs = link.runs.clone();
+        if put(hub, &name, doc.as_ref(), json!(state)).await? {
+            return Ok(Ok(runs));
+        }
+    }
+}
+
+async fn record_control_run(
+    hub: &dyn Hub,
+    seat: &str,
+    turn: &str,
+    event_id: &str,
+    run: &RunInfo,
+    target: Option<&ControlTarget>,
+) -> Result<Result<Option<(ControlTarget, BTreeMap<String, RunInfo>)>, String>> {
+    let day = match day_of(turn) {
+        Ok(day) => day,
+        Err(why) => return Ok(Err(why)),
+    };
+    let name = control_day_name(seat, &day)?;
+    loop {
+        let (doc, mut state) = load::<ControlDayState>(hub, &name).await?;
+        let link = state.turns.entry(turn.to_owned()).or_default();
+        if let Err(why) = insert_run_ordered(&mut link.runs, event_id, run) {
+            return Ok(Err(why));
+        }
+        if let Some(t) = target {
+            let replace = link
+                .target
+                .as_ref()
+                .is_none_or(|(held_place, _)| run.place < *held_place);
+            if replace {
+                link.target = Some((run.place, t.clone()));
+            }
+        }
+        let resolved = link
+            .target
+            .as_ref()
+            .map(|(_, t)| (t.clone(), link.runs.clone()));
+        if put(hub, &name, doc.as_ref(), json!(state)).await? {
+            return Ok(Ok(resolved));
+        }
+    }
+}
+
+fn turn_applies_to_pr(entry: &TurnEntry, pr_state: &PrState, task_state: &TaskCostState) -> bool {
+    // 1. Explicit per-turn PR attribution scopes the turn to that PR alone.
+    if let Some(target_pr) = entry.explicit_pr() {
+        return target_pr == pr_state.pr;
+    }
+    // 2. A turn whose committed head is known on specific PR(s) of the task belongs there.
+    if let Some(sha) = entry.written_head() {
+        let matched: Vec<u64> = task_state
+            .pr_heads
+            .iter()
+            .filter(|(_, heads)| heads.contains(sha))
+            .map(|(&pr, _)| pr)
+            .collect();
+        if !matched.is_empty() {
+            return matched.contains(&pr_state.pr);
+        }
+    }
+    // 3. Unassigned fallback: once a PR lands and the task has another PR, post-landing
+    //    turns do not leak back onto the already-landed PR.
+    if let Some(landed) = &pr_state.landed
+        && task_state.prs.len() > 1
+    {
+        if let Some(end) = &entry.end
+            && end.place > landed.place
+        {
+            return false;
+        }
+        if entry.end.is_none()
+            && !entry.runs.is_empty()
+            && entry.runs.values().all(|r| r.place > landed.place)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn render_pr(pr_state: &PrState, task_states: &[TaskCostState]) -> Result<Option<Value>, String> {
+    let mut folded = pr_state.own_folded();
+    let mut merged: BTreeMap<String, TurnEntry> = pr_state.direct_turns.clone();
+    for entry in pr_state.direct_turns.values() {
+        let f = entry.max_folded();
+        if f > folded {
+            folded = f;
+        }
+    }
+    for task_state in task_states {
         for (turn_id, entry) in &task_state.turns {
+            if !turn_applies_to_pr(entry, pr_state, task_state) {
+                continue;
+            }
+            let f = entry.max_folded();
+            if f > folded {
+                folded = f;
+            }
             merged
                 .entry(turn_id.clone())
                 .and_modify(|held| held.merge(entry))
@@ -1072,18 +1591,17 @@ fn render_pr(pr_state: &PrState, task_states: &[TaskCostState]) -> Result<Option
         "turns": turns,
         "folded": folded,
     });
-    let primary = pr_state
-        .tasks
-        .iter()
-        .min_by_key(|&(&issue, &place)| (place, issue));
+    let active = pr_state.active_tasks();
+    let primary = active.iter().min_by_key(|&(&i, &p)| (p, i));
     if let Some((&issue, _)) = primary {
         body["task"] = json!({"repo": pr_state.repo, "issue": issue});
     }
     if !pr_state.receipts.is_empty() {
         body["review_rounds"] = json!(pr_state.receipts.len());
     }
-    if !pr_state.escaped.is_empty() {
-        body["escaped"] = json!(pr_state.escaped.len());
+    let escaped = pr_state.escaped_count();
+    if escaped > 0 {
+        body["escaped"] = json!(escaped);
     }
     if let Some(landed) = &pr_state.landed {
         let mut val = json!({"merge_commit": landed.merge_commit});
@@ -1105,12 +1623,16 @@ async fn publish_pr(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Result<(), Str
     let pr_key = pr_state_name(repo, pr)?;
     let out_key = cost_doc_name(repo, pr)?;
     loop {
+        // Read output revision before private inputs so a concurrent update forces a retry
+        // with a fresh snapshot rather than overwriting newer state.
+        let held = hub.doc_get(&out_key).await?;
         let (_, pr_state) = load::<PrState>(hub, &pr_key).await?;
         if pr_state.repo.is_empty() {
             return Ok(Ok(()));
         }
-        let mut task_states = Vec::with_capacity(pr_state.tasks.len());
-        for &issue in pr_state.tasks.keys() {
+        let active = pr_state.active_tasks();
+        let mut task_states = Vec::with_capacity(active.len());
+        for &issue in active.keys() {
             let tkey = task_state_name(repo, issue)?;
             let (_, tstate) = load::<TaskCostState>(hub, &tkey).await?;
             task_states.push(tstate);
@@ -1120,7 +1642,6 @@ async fn publish_pr(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Result<(), Str
             Ok(None) => return Ok(Ok(())),
             Err(why) => return Ok(Err(why)),
         };
-        let held = hub.doc_get(&out_key).await?;
         if put(hub, &out_key, held.as_ref(), body).await? {
             return Ok(Ok(()));
         }
@@ -1137,52 +1658,87 @@ where
     F: FnMut(&mut PrState) -> Result<(), String>,
 {
     let pr_key = pr_state_name(repo, pr)?;
-    let issues: Vec<u64> = loop {
+    let (issues, heads): (Vec<u64>, BTreeSet<String>) = loop {
         let (doc, mut state) = load::<PrState>(hub, &pr_key).await?;
         state.repo = repo.to_owned();
         state.pr = pr;
         if let Err(why) = update(&mut state) {
             return Ok(Err(why));
         }
-        let issues: Vec<u64> = state.tasks.keys().copied().collect();
+        let issues: Vec<u64> = state.active_tasks().keys().copied().collect();
+        let heads = state.heads.clone();
         if put(hub, &pr_key, doc.as_ref(), json!(state)).await? {
-            break issues;
+            break (issues, heads);
         }
     };
+    let mut siblings = BTreeSet::new();
     for issue in issues {
-        link_task_pr(hub, repo, issue, pr).await?;
+        let more = link_task_pr(hub, repo, issue, pr, &heads).await?;
+        siblings.extend(more);
     }
-    publish_pr(hub, repo, pr).await
+    if let Err(why) = publish_pr(hub, repo, pr).await? {
+        return Ok(Err(why));
+    }
+    for other_pr in siblings {
+        if let Err(why) = publish_pr(hub, repo, other_pr).await? {
+            return Ok(Err(why));
+        }
+    }
+    Ok(Ok(()))
+}
+
+async fn link_writer_heads(
+    hub: &dyn Hub,
+    task: &Task,
+    writer_heads: &[(String, u64)],
+) -> Result<BTreeSet<u64>> {
+    let mut linked = BTreeSet::new();
+    for (sha, place) in writer_heads {
+        let head_prs = record_task_head(hub, task, sha, *place).await?;
+        for (head_pr, pr_place) in head_prs {
+            let link_place = (*place).max(pr_place);
+            link_pr_task(hub, &task.repo, head_pr, task.issue, link_place, false).await?;
+            let mut single = BTreeSet::new();
+            single.insert(sha.clone());
+            let siblings = link_task_pr(hub, &task.repo, task.issue, head_pr, &single).await?;
+            linked.insert(head_pr);
+            linked.extend(siblings);
+        }
+    }
+    Ok(linked)
 }
 
 async fn apply_task_update<F>(
     hub: &dyn Hub,
     task: &Task,
-    linked_prs: &[(u64, u64)],
+    explicit_pr: Option<(u64, u64)>,
     mut update: F,
 ) -> Result<Result<(), String>>
 where
-    F: FnMut(&mut TaskCostState) -> Result<(), String>,
+    F: FnMut(&mut TaskCostState) -> Result<Vec<(String, u64)>, String>,
 {
     let tkey = task_state_name(&task.repo, task.issue)?;
-    let all_prs: BTreeSet<u64> = loop {
+    let (mut all_prs, writer_heads) = loop {
         let (doc, mut state) = load::<TaskCostState>(hub, &tkey).await?;
         state.repo = task.repo.clone();
         state.issue = task.issue;
-        for &(pr, _) in linked_prs {
+        if let Some((pr, _)) = explicit_pr {
             state.prs.insert(pr);
         }
-        if let Err(why) = update(&mut state) {
-            return Ok(Err(why));
-        }
+        let writer_heads = match update(&mut state) {
+            Ok(heads) => heads,
+            Err(why) => return Ok(Err(why)),
+        };
         let prs = state.prs.clone();
         if put(hub, &tkey, doc.as_ref(), json!(state)).await? {
-            break prs;
+            break (prs, writer_heads);
         }
     };
-    for &(pr, link_place) in linked_prs {
-        link_pr_task(hub, &task.repo, pr, task.issue, link_place).await?;
+    if let Some((pr, link_place)) = explicit_pr {
+        link_pr_task(hub, &task.repo, pr, task.issue, link_place, true).await?;
     }
+    let head_linked = link_writer_heads(hub, task, &writer_heads).await?;
+    all_prs.extend(head_linked);
     for pr in all_prs {
         if let Err(why) = publish_pr(hub, &task.repo, pr).await? {
             return Ok(Err(why));
@@ -1199,52 +1755,116 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
         What::TaskTurn {
             task,
             pr,
-            written_head,
+            control_seat,
             turn,
             end,
             folded,
         } => {
-            let mut linked_prs = Vec::new();
-            if let Some(pr) = *pr {
-                linked_prs.push((pr, folded.place));
-            }
-            if let Some(sha) = written_head {
-                let prs = record_task_head(hub, task, sha, folded.place).await?;
-                for (head_pr, pr_place) in prs {
-                    linked_prs.push((head_pr, folded.place.max(pr_place)));
+            let pending_runs = if let Some(seat) = control_seat {
+                let target = ControlTarget::Task {
+                    repo: task.repo.clone(),
+                    issue: task.issue,
+                    pr: *pr,
+                };
+                match set_control_target(hub, seat, turn, folded.place, &target).await? {
+                    Ok(runs) => runs,
+                    Err(why) => return Ok(Err(why)),
                 }
-            }
-            apply_task_update(hub, task, &linked_prs, |state| {
+            } else {
+                BTreeMap::new()
+            };
+            let explicit_pr = pr.map(|pr| (pr, folded.place));
+            apply_task_update(hub, task, explicit_pr, |state| {
+                let mut writer_heads = Vec::new();
+                if let Some(sha) = &end.written_head {
+                    writer_heads.push((sha.clone(), end.place));
+                }
+                let matched = state.round_ends.get(&end.event_id).cloned();
                 let entry = state.turns.entry(turn.clone()).or_default();
-                if entry.apply_end(end) {
-                    state.note_folded(folded);
+                entry.apply_end(end);
+                for (eid, run) in &pending_runs {
+                    let _ = entry.apply_run(eid, run);
                 }
-                Ok(())
+                if let Some(re) = matched
+                    && end.can_write
+                    && end.start_head.as_deref() != Some(re.end_head.as_str())
+                {
+                    let meta = RoundEndMeta {
+                        head: re.end_head.clone(),
+                        folded: re.folded.clone(),
+                    };
+                    entry.apply_round_end(&meta);
+                    writer_heads.push((re.end_head, re.folded.place));
+                }
+                Ok(writer_heads)
             })
             .await
         }
-        What::TaskHead { task, head, folded } => {
-            let head_prs = record_task_head(hub, task, head, folded.place).await?;
-            let linked_prs: Vec<(u64, u64)> = head_prs
-                .into_iter()
-                .map(|(pr, pr_place)| (pr, folded.place.max(pr_place)))
-                .collect();
-            if linked_prs.is_empty() {
-                return Ok(Ok(()));
-            }
-            apply_task_update(hub, task, &linked_prs, |_| Ok(())).await
+        What::TaskHead {
+            task,
+            turn,
+            from_turn,
+            head,
+            folded,
+        } => {
+            apply_task_update(hub, task, None, |state| {
+                let info = RoundEndInfo {
+                    turn: turn.clone(),
+                    end_head: head.clone(),
+                    folded: folded.clone(),
+                };
+                state
+                    .round_ends
+                    .entry(from_turn.clone())
+                    .and_modify(|held| {
+                        if info.folded.place < held.folded.place {
+                            *held = info.clone();
+                        }
+                    })
+                    .or_insert(info);
+                let mut writer_heads = Vec::new();
+                if let Some(entry) = state.turns.get_mut(turn)
+                    && let Some(end) = &entry.end
+                    && end.event_id == *from_turn
+                    && end.can_write
+                    && end.start_head.as_deref() != Some(head.as_str())
+                {
+                    let meta = RoundEndMeta {
+                        head: head.clone(),
+                        folded: folded.clone(),
+                    };
+                    entry.apply_round_end(&meta);
+                    writer_heads.push((head.clone(), folded.place));
+                }
+                Ok(writer_heads)
+            })
+            .await
         }
         What::DirectTurn {
             repo,
             pr,
+            control_seat,
             turn,
             end,
             folded,
         } => {
+            let pending_runs = if let Some(seat) = control_seat {
+                let target = ControlTarget::Pr {
+                    repo: repo.clone(),
+                    pr: *pr,
+                };
+                match set_control_target(hub, seat, turn, folded.place, &target).await? {
+                    Ok(runs) => runs,
+                    Err(why) => return Ok(Err(why)),
+                }
+            } else {
+                BTreeMap::new()
+            };
             apply_pr_update(hub, repo, *pr, |state| {
                 let entry = state.direct_turns.entry(turn.clone()).or_default();
-                if entry.apply_end(end) {
-                    state.note_folded(folded);
+                entry.apply_end(end);
+                for (eid, run) in &pending_runs {
+                    let _ = entry.apply_run(eid, run);
                 }
                 Ok(())
             })
@@ -1257,64 +1877,75 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
             run,
             folded,
         } => {
-            let linked_prs: Vec<(u64, u64)> = pr.iter().map(|&pr| (pr, folded.place)).collect();
-            apply_task_update(hub, task, &linked_prs, |state| {
+            let explicit_pr = pr.map(|pr| (pr, folded.place));
+            apply_task_update(hub, task, explicit_pr, |state| {
                 let entry = state.turns.entry(turn.clone()).or_default();
-                if entry.apply_run(&folded.id, run)? {
-                    state.note_folded(folded);
-                }
-                Ok(())
+                entry.apply_run(&folded.id, run)?;
+                Ok(Vec::new())
             })
             .await
         }
-        What::DirectRun {
-            repo,
-            pr,
+        What::ControlRun {
+            seat,
+            target,
             turn,
             run,
             folded,
         } => {
-            apply_pr_update(hub, repo, *pr, |state| {
-                let entry = state.direct_turns.entry(turn.clone()).or_default();
-                if entry.apply_run(&folded.id, run)? {
-                    state.note_folded(folded);
+            let tgt = target.as_ref();
+            let res = record_control_run(hub, seat, turn, &folded.id, run, tgt).await?;
+            let resolved = match res {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => return Ok(Ok(())),
+                Err(why) => return Ok(Err(why)),
+            };
+            match resolved {
+                (ControlTarget::Pr { repo, pr }, runs) => {
+                    apply_pr_update(hub, &repo, pr, |state| {
+                        let entry = state.direct_turns.entry(turn.clone()).or_default();
+                        entry.runs = runs.clone();
+                        Ok(())
+                    })
+                    .await
                 }
-                Ok(())
-            })
-            .await
+                (ControlTarget::Task { repo, issue, pr }, runs) => {
+                    let task = Task { repo, issue };
+                    let explicit_pr = pr.map(|pr| (pr, folded.place));
+                    apply_task_update(hub, &task, explicit_pr, |state| {
+                        let entry = state.turns.entry(turn.clone()).or_default();
+                        entry.runs = runs.clone();
+                        Ok(Vec::new())
+                    })
+                    .await
+                }
+            }
         }
         What::PrEvent {
             repo,
             pr,
             issue,
             head,
-            merge_commit,
             folded,
         } => {
-            let mut head_tasks = BTreeMap::new();
-            let mut pending_escaped = BTreeMap::new();
-            if let Some(sha) = head {
-                let found = record_branch_head(hub, repo, sha, *pr, folded.place).await?;
-                head_tasks = found.0;
-                pending_escaped.extend(found.1);
-            }
-            if let Some(mc) = merge_commit {
-                let escaped = record_merged_head(hub, repo, mc, *pr, folded.place).await?;
-                pending_escaped.extend(escaped);
-            }
+            let head_tasks = if let Some(sha) = head {
+                record_branch_head(hub, repo, sha, *pr, folded.place).await?
+            } else {
+                BTreeMap::new()
+            };
             apply_pr_update(hub, repo, *pr, |state| {
+                if let Some(sha) = head {
+                    state.heads.insert(sha.clone());
+                }
                 if let Some(issue) = *issue {
-                    state.link_task(issue, folded.place);
+                    state.link_explicit_task(issue, folded.place);
                 }
                 for (&task_issue, &task_place) in &head_tasks {
-                    state.link_task(task_issue, folded.place.max(task_place));
+                    state.link_inferred_task(task_issue, folded.place.max(task_place));
                 }
-                for (eid, esc_folded) in &pending_escaped {
-                    state.add_escaped(eid.clone(), esc_folded.clone());
-                }
-                if state.pr_events.insert(folded.id.clone()) {
-                    state.note_folded(folded);
-                }
+                state
+                    .pr_events
+                    .entry(folded.id.clone())
+                    .or_insert_with(|| folded.clone());
                 Ok(())
             })
             .await
@@ -1325,22 +1956,20 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
             folded,
         } => {
             for member in members {
-                let (head_tasks, pending_escaped) =
+                let head_tasks =
                     record_branch_head(hub, repo, &member.head, member.pr, folded.place).await?;
                 let applied = apply_pr_update(hub, repo, member.pr, |state| {
+                    state.heads.insert(member.head.clone());
                     if let Some(issue) = member.issue {
-                        state.link_task(issue, folded.place);
+                        state.link_explicit_task(issue, folded.place);
                     }
                     for (&task_issue, &task_place) in &head_tasks {
-                        state.link_task(task_issue, folded.place.max(task_place));
+                        state.link_inferred_task(task_issue, folded.place.max(task_place));
                     }
-                    for (eid, esc_folded) in &pending_escaped {
-                        state.add_escaped(eid.clone(), esc_folded.clone());
-                    }
-                    if !state.receipts.contains_key(&folded.id) {
-                        state.note_folded(folded);
-                        state.receipts.insert(folded.id.clone(), folded.clone());
-                    }
+                    state
+                        .receipts
+                        .entry(folded.id.clone())
+                        .or_insert_with(|| folded.clone());
                     Ok(())
                 })
                 .await?;
@@ -1358,23 +1987,17 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
         } => {
             if let Some(pr) = *pr {
                 return apply_pr_update(hub, repo, pr, |state| {
-                    state.add_escaped(folded.id.clone(), folded.clone());
+                    state
+                        .direct_escaped
+                        .entry(folded.id.clone())
+                        .or_insert_with(|| folded.clone());
                     Ok(())
                 })
                 .await;
             }
             if let Some(sha) = head {
-                let prs = record_escaped_head(hub, repo, sha, folded).await?;
-                for pr in prs {
-                    let applied = apply_pr_update(hub, repo, pr, |state| {
-                        state.add_escaped(folded.id.clone(), folded.clone());
-                        Ok(())
-                    })
-                    .await?;
-                    if let Err(why) = applied {
-                        return Ok(Err(why));
-                    }
-                }
+                let head_state = record_escaped_head(hub, repo, sha, folded).await?;
+                return sync_head_escapes(hub, repo, &head_state).await;
             }
             Ok(Ok(()))
         }
@@ -1386,20 +2009,17 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
             landed,
             folded,
         } => {
-            let (head_tasks, mut pending_escaped) =
-                record_branch_head(hub, repo, head, *pr, folded.place).await?;
-            let merged_escaped =
-                record_merged_head(hub, repo, &landed.merge_commit, *pr, folded.place).await?;
-            pending_escaped.extend(merged_escaped);
-            apply_pr_update(hub, repo, *pr, |state| {
+            let head_state = record_landed_head(hub, repo, head, *pr, folded.place, false).await?;
+            let mc = &landed.merge_commit;
+            let merge_state = record_landed_head(hub, repo, mc, *pr, folded.place, true).await?;
+            let head_tasks = head_state.tasks.clone();
+            let applied = apply_pr_update(hub, repo, *pr, |state| {
+                state.heads.insert(head.clone());
                 if let Some(issue) = *issue {
-                    state.link_task(issue, folded.place);
+                    state.link_explicit_task(issue, folded.place);
                 }
                 for (&task_issue, &task_place) in &head_tasks {
-                    state.link_task(task_issue, folded.place.max(task_place));
-                }
-                for (eid, esc_folded) in &pending_escaped {
-                    state.add_escaped(eid.clone(), esc_folded.clone());
+                    state.link_inferred_task(task_issue, folded.place.max(task_place));
                 }
                 let new = state
                     .landed
@@ -1407,11 +2027,17 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
                     .is_none_or(|held| landed.place < held.place);
                 if new {
                     state.landed = Some(landed.clone());
-                    state.note_folded(folded);
                 }
                 Ok(())
             })
-            .await
+            .await?;
+            if let Err(why) = applied {
+                return Ok(Err(why));
+            }
+            if let Err(why) = sync_head_escapes(hub, repo, &head_state).await? {
+                return Ok(Err(why));
+            }
+            sync_head_escapes(hub, repo, &merge_state).await
         }
     }
 }

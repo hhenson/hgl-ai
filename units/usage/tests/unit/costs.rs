@@ -16,6 +16,7 @@ use super::tasks::inputs;
 const HEAD_1: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
 const HEAD_2: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
 const MERGE_1: &str = "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f";
+const MERGE_2: &str = "5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80";
 
 struct Bench {
     bus: MemoryHub,
@@ -57,6 +58,10 @@ fn about(repo: &str, issue: Option<u64>, pr: Option<u64>, head: Option<&str>) ->
 
 fn event(kind: &str, v: u32, id: &str, about: About, body: Value) -> Draft {
     Draft::new(kind, body).v(v).id(id).about(about)
+}
+
+fn bare_event(kind: &str, v: u32, id: &str, body: Value) -> Draft {
+    Draft::new(kind, body).v(v).id(id)
 }
 
 impl Bench {
@@ -126,8 +131,9 @@ fn landed_body(merge_commit: &str) -> Value {
 }
 
 /// Full lifecycle: turns (implementor, refused v3 reviewer, clean reviewer, deputy),
-/// summed runs with 12-hex account fingerprint and provider, unknown tokens, two review
-/// rounds, landing metadata, escaped defect, zero-write replay, and reverse-order replay.
+/// summed runs with 12-hex account fingerprint and provider, a control run without `about`
+/// joining its deputy turn by turn ID, unknown tokens, two review rounds, landing metadata,
+/// escaped defect, zero-write replay, and reverse-order replay.
 #[tokio::test]
 async fn full_pr_lifecycle_folds_turns_reviews_landing_escaped_and_is_order_independent() {
     let b = bench();
@@ -182,10 +188,10 @@ async fn full_pr_lifecycle_folds_turns_reviews_landing_escaped_and_is_order_inde
     let d = event("evt.roles.run", 2, "run-rev-unknown", task12(), rev_run);
     given.push(b.give("bridge.host-a", "20261219T114400Z", d).await);
 
-    // Direct deputy turn and run attributed to PR 40 via about.pr.
+    // Direct deputy turn (about.pr = 40) and deputy run WITHOUT env.about (real roles/bridge).
     let d = event("evt.bridge.turn", 2, "turn-deputy", pr40(), deputy_turn);
     given.push(b.give("bridge.host-a", "20261219T120500Z", d).await);
-    let d = event("evt.roles.run", 2, "run-deputy", pr40(), deputy_run);
+    let d = bare_event("evt.roles.run", 2, "run-deputy", deputy_run);
     given.push(b.give("bridge.host-a", "20261219T120400Z", d).await);
 
     // Two review rounds.
@@ -223,7 +229,6 @@ async fn full_pr_lifecycle_folds_turns_reviews_landing_escaped_and_is_order_inde
 
     let turns = whole["turns"].as_array().unwrap();
     assert_eq!(turns.len(), 4);
-    // 1. Implementor turn with summed runs, 12-hex account fingerprint (not login), provider.
     assert_eq!(turns[0]["id"], t_impl);
     assert_eq!(turns[0]["seat"], "impl");
     assert_eq!(turns[0]["role"], "implementor");
@@ -238,7 +243,6 @@ async fn full_pr_lifecycle_folds_turns_reviews_landing_escaped_and_is_order_inde
     assert_eq!(turns[0]["outcome"], "clean");
     assert_eq!(turns[0]["input_tokens"], 120_000);
     assert_eq!(turns[0]["output_tokens"], 6_400);
-    // 2. Refused v3 reviewer turn without runs -> null tokens, no bridge login in account.
     assert_eq!(turns[1]["id"], t_rev_fail);
     assert_eq!(turns[1]["seat"], "review-final");
     assert_eq!(turns[1]["outcome"], "failed");
@@ -246,15 +250,16 @@ async fn full_pr_lifecycle_folds_turns_reviews_landing_escaped_and_is_order_inde
     assert!(turns[1].get("duration_ms").is_none());
     assert_eq!(turns[1]["input_tokens"], Value::Null);
     assert_eq!(turns[1]["output_tokens"], Value::Null);
-    // 3. Clean reviewer turn with unknown token run -> null tokens, fingerprint present.
     assert_eq!(turns[2]["id"], t_rev_ok);
     assert_eq!(turns[2]["account"], "5e1f0c2a9b77");
     assert_eq!(turns[2]["input_tokens"], Value::Null);
     assert_eq!(turns[2]["output_tokens"], Value::Null);
-    // 4. Direct deputy turn with its run.
+    // Deputy turn joined with its about-less control run by turn ID.
     assert_eq!(turns[3]["id"], t_deputy);
     assert_eq!(turns[3]["seat"], "deputy");
     assert_eq!(turns[3]["role"], "deputy");
+    assert_eq!(turns[3]["account"], "5e1f0c2a9b77");
+    assert_eq!(turns[3]["provider"], "claude");
     assert_eq!(turns[3]["input_tokens"], 500);
     assert_eq!(turns[3]["output_tokens"], 80);
 
@@ -275,10 +280,10 @@ async fn full_pr_lifecycle_folds_turns_reviews_landing_escaped_and_is_order_inde
     assert_eq!(other.cost("demo", 40).await.unwrap(), whole);
 }
 
-/// Unknown token readings stay null; partial readings sum known sides and keep the unknown
-/// side null until a known reading arrives.
+/// Unknown token readings stay null: any side with an unknown reading in a multi-run turn
+/// stays null rather than reporting an incomplete sum as an exact total.
 #[tokio::test]
-async fn unknown_token_readings_stay_null_and_partial_readings_preserve_null() {
+async fn unknown_token_readings_stay_null_and_incomplete_sides_stay_null() {
     let b = bench();
     let at = "20261219T090000Z";
     let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
@@ -291,6 +296,7 @@ async fn unknown_token_readings_stay_null_and_partial_readings_preserve_null() {
         "20261219T090100Z-host-a-impl-demo-12-1-2",
         "20261219T090200Z-host-a-impl-demo-12-1-3",
         "20261219T090300Z-host-a-impl-demo-12-1-4",
+        "20261219T090400Z-host-a-impl-demo-12-1-5",
     ];
     let task12 = || about("demo", Some(12), None, None);
     for (n, id) in ids.iter().enumerate() {
@@ -298,12 +304,15 @@ async fn unknown_token_readings_stay_null_and_partial_readings_preserve_null() {
         let d = event("evt.bridge.turn", 2, &format!("t-{n}"), task12(), body);
         b.give("bridge.host-a", at, d).await;
     }
-    // Turn 1: no runs. Turn 2: null/null. Turn 3: 100/null. Turn 4: 100/null + 50/12.
+    // Turn 1: no runs. Turn 2: null/null. Turn 3: 100/null.
+    // Turn 4: 100/null + 50/12 -> 150/null. Turn 5: 100/8 + 50/12 -> 150/20.
     for (eid, turn, input, output) in [
         ("r-2", ids[1], Value::Null, Value::Null),
         ("r-3", ids[2], json!(100), Value::Null),
         ("r-4a", ids[3], json!(100), Value::Null),
         ("r-4b", ids[3], json!(50), json!(12)),
+        ("r-5a", ids[4], json!(100), json!(8)),
+        ("r-5b", ids[4], json!(50), json!(12)),
     ] {
         let body = worker_run(turn, "impl", 12, input, output);
         let d = event("evt.roles.run", 2, eid, task12(), body);
@@ -322,16 +331,19 @@ async fn unknown_token_readings_stay_null_and_partial_readings_preserve_null() {
             (Value::Null, Value::Null),
             (Value::Null, Value::Null),
             (json!(100), Value::Null),
-            (json!(150), json!(12)),
+            (json!(150), Value::Null),
+            (json!(150), json!(20)),
         ]
     );
 }
 
-/// A batch review receipt increments `review_rounds` on each member PR once.
+/// A batch review receipt increments `review_rounds` on each member PR once, including when
+/// the batch carries an extra top-level `pr` field allowed by the schema.
 #[tokio::test]
 async fn batch_receipt_counts_one_review_round_per_member_pr() {
     let b = bench();
     let mut body = example("roles/evt.roles.receipt.v2.examples/ok/batch.json");
+    body["pr"] = json!(41);
     body["members"] = json!([
         {"pr": 41, "head": HEAD_1, "verdict": "clean", "evidence": "ok"},
         {"pr": 42, "head": HEAD_2, "verdict": "clean", "evidence": "ok"},
@@ -340,7 +352,6 @@ async fn batch_receipt_counts_one_review_round_per_member_pr() {
     let batch_about = about("demo", None, None, Some(HEAD_2));
     let d = event("evt.roles.receipt", 2, "batch-1", batch_about, body);
     let msg = b.give("bridge.host-a", "20261219T120000Z", d).await;
-    // Duplicate delivery is idempotent.
     assert_eq!(b.svc.handle(&b.ctx, &msg).await, Handled::Done);
 
     for pr in [41, 42] {
@@ -350,10 +361,155 @@ async fn batch_receipt_counts_one_review_round_per_member_pr() {
     }
 }
 
-/// Head-only `evt.roles.escaped` (without `about.pr`) resolves against branch head or
-/// merge commit regardless of whether it arrives before or after `evt.lander.landed`.
+/// When a task has multiple linked PRs, turns explicitly about PR 41 and unassigned turns
+/// after PR 40 lands are not leaked onto PR 40.
 #[tokio::test]
-async fn head_only_escaped_resolves_before_and_after_landing_and_by_merge_commit() {
+async fn per_turn_pr_scoping_and_post_landing_isolation() {
+    let b = bench();
+    let t40 = "20261219T090000Z-host-a-impl-demo-12-1-1";
+    let t41_explicit = "20261219T093000Z-host-a-impl-demo-12-1-2";
+    let t41_post_land = "20261219T110000Z-host-a-review-demo-12-1-3";
+
+    let opened = || example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let mut events = Vec::new();
+    let d = event(
+        "evt.forge.pr",
+        1,
+        "open-40",
+        about("demo", Some(12), Some(40), Some(HEAD_1)),
+        opened(),
+    );
+    events.push(b.give("forge", "20261219T085000Z", d).await);
+    let d = event(
+        "evt.forge.pr",
+        1,
+        "open-41",
+        about("demo", Some(12), Some(41), Some(HEAD_2)),
+        opened(),
+    );
+    events.push(b.give("forge", "20261219T085500Z", d).await);
+
+    // Turn 1 writes HEAD_1 (belongs to PR 40).
+    let body = worker_turn(t40, "implementor", "impl", 12, Some(HEAD_1));
+    let d = event("evt.bridge.turn", 2, "t-40", about("demo", Some(12), None, None), body);
+    events.push(b.give("bridge.host-a", "20261219T090500Z", d).await);
+
+    // Turn 2 is explicitly about PR 41 before PR 40 lands -> must NOT appear on PR 40.
+    let body = worker_turn(t41_explicit, "implementor", "impl", 12, None);
+    let d = event(
+        "evt.bridge.turn",
+        2,
+        "t-41-exp",
+        about("demo", Some(12), Some(41), None),
+        body,
+    );
+    events.push(b.give("bridge.host-a", "20261219T093500Z", d).await);
+
+    // PR 40 lands.
+    let body = landed_body(MERGE_1);
+    let d = event(
+        "evt.lander.landed",
+        1,
+        "land-40",
+        about("demo", Some(12), Some(40), Some(HEAD_1)),
+        body,
+    );
+    events.push(b.give("lander", "20261219T100000Z", d).await);
+
+    // Turn 3 is unassigned and ends after PR 40 landed -> must go to PR 41, NOT PR 40.
+    let body = worker_turn(t41_post_land, "reviewer", "review", 12, None);
+    let d = event(
+        "evt.bridge.turn",
+        2,
+        "t-41-post",
+        about("demo", Some(12), None, None),
+        body,
+    );
+    events.push(b.give("bridge.host-a", "20261219T110500Z", d).await);
+
+    let doc40 = b.cost("demo", 40).await.unwrap();
+    let doc41 = b.cost("demo", 41).await.unwrap();
+    let ids40: Vec<_> = doc40["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    let ids41: Vec<_> = doc41["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids40, [t40]);
+    assert_eq!(doc40["folded"]["id"], "land-40");
+    assert_eq!(ids41, [t41_explicit, t41_post_land]);
+    assert_eq!(doc41["folded"]["id"], "t-41-post");
+
+    // Reverse order yields identical documents for both PRs.
+    let other = bench();
+    for msg in events.iter().rev() {
+        assert_eq!(other.svc.handle(&other.ctx, msg).await, Handled::Done);
+    }
+    assert_eq!(other.cost("demo", 40).await.unwrap(), doc40);
+    assert_eq!(other.cost("demo", 41).await.unwrap(), doc41);
+}
+
+/// Two PRs sharing the same branch SHA with explicit issue bindings keep their own tasks
+/// and do not cross-pollinate turns.
+#[tokio::test]
+async fn explicit_issue_overrides_shared_branch_sha() {
+    let b = bench();
+    let at = "20261219T100000Z";
+    let t12 = "20261219T090000Z-host-a-impl-demo-12-1-1";
+    let t13 = "20261219T091000Z-host-a-impl-demo-13-1-1";
+    let opened = || example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+
+    let mut events = Vec::new();
+    let body = worker_turn(t12, "implementor", "impl", 12, Some(HEAD_1));
+    let d = event("evt.bridge.turn", 2, "turn-12", about("demo", Some(12), None, None), body);
+    events.push(b.give("bridge.host-a", at, d).await);
+    let body = worker_turn(t13, "implementor", "impl", 13, Some(HEAD_1));
+    let d = event("evt.bridge.turn", 2, "turn-13", about("demo", Some(13), None, None), body);
+    events.push(b.give("bridge.host-a", at, d).await);
+    let d = event(
+        "evt.forge.pr",
+        1,
+        "pr-40",
+        about("demo", Some(12), Some(40), Some(HEAD_1)),
+        opened(),
+    );
+    events.push(b.give("forge", at, d).await);
+    let d = event(
+        "evt.forge.pr",
+        1,
+        "pr-41",
+        about("demo", Some(13), Some(41), Some(HEAD_1)),
+        opened(),
+    );
+    events.push(b.give("forge", at, d).await);
+
+    let doc40 = b.cost("demo", 40).await.unwrap();
+    let doc41 = b.cost("demo", 41).await.unwrap();
+    assert_eq!(doc40["task"], json!({"repo": "demo", "issue": 12}));
+    assert_eq!(doc40["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(doc40["turns"][0]["id"], t12);
+    assert_eq!(doc41["task"], json!({"repo": "demo", "issue": 13}));
+    assert_eq!(doc41["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(doc41["turns"][0]["id"], t13);
+
+    let other = bench();
+    for msg in events.iter().rev() {
+        assert_eq!(other.svc.handle(&other.ctx, msg).await, Handled::Done);
+    }
+    assert_eq!(other.cost("demo", 40).await.unwrap(), doc40);
+    assert_eq!(other.cost("demo", 41).await.unwrap(), doc41);
+}
+
+/// Head-only `evt.roles.escaped` resolves ONLY against landed PRs (never unlanded PRs
+/// sharing a commit) and picks a single deterministic landing when two PRs land at a head.
+#[tokio::test]
+async fn head_only_escaped_resolves_against_landed_prs_only() {
     for (label, target_sha) in [("branch-head", HEAD_1), ("merge-commit", MERGE_1)] {
         let mut docs = Vec::new();
         for escaped_first in [false, true] {
@@ -362,36 +518,51 @@ async fn head_only_escaped_resolves_before_and_after_landing_and_by_merge_commit
             let body = landed_body(MERGE_1);
             let d = event("evt.lander.landed", 1, "land-1", land_about, body);
             let land_msg = b.publish("lander", "20261219T120000Z", d).await;
+
+            // Another PR opens at HEAD_1 (unlanded) -> must NEVER receive the escape.
+            let open_about = about("demo", Some(13), Some(41), Some(HEAD_1));
+            let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+            let d = event("evt.forge.pr", 1, "open-41", open_about, opened);
+            let open_msg = b.publish("forge", "20261219T123000Z", d).await;
+
             let esc_about = about("demo", Some(99), None, Some(target_sha));
             let esc_body = json!({"text": "traced by commit"});
             let d = event("evt.roles.escaped", 1, "esc-1", esc_about, esc_body);
             let esc_msg = b.publish("bridge.host-a", "20261220T120000Z", d).await;
+
+            // Later PR 42 also lands at HEAD_1 after the escape -> escape stays on PR 40.
+            let land2_about = about("demo", Some(14), Some(42), Some(HEAD_1));
+            let body = landed_body(MERGE_2);
+            let d = event("evt.lander.landed", 1, "land-2", land2_about, body);
+            let land2_msg = b.publish("lander", "20261221T120000Z", d).await;
+
             let order = if escaped_first {
-                [&esc_msg, &land_msg]
+                [&land2_msg, &esc_msg, &open_msg, &land_msg]
             } else {
-                [&land_msg, &esc_msg]
+                [&land_msg, &open_msg, &esc_msg, &land2_msg]
             };
             for msg in order {
                 let handled = b.svc.handle(&b.ctx, msg).await;
                 assert_eq!(handled, Handled::Done, "{label}");
             }
-            let doc = b.cost("demo", 40).await.unwrap();
-            assert_eq!(doc["escaped"], 1, "{label} ({escaped_first})");
-            assert_eq!(doc["task"], json!({"repo": "demo", "issue": 12}));
-            docs.push(doc);
+            let doc40 = b.cost("demo", 40).await.unwrap();
+            let doc41 = b.cost("demo", 41).await.unwrap();
+            let doc42 = b.cost("demo", 42).await.unwrap();
+            assert_eq!(doc40["escaped"], 1, "{label} ({escaped_first})");
+            assert!(doc41.get("escaped").is_none(), "{label} ({escaped_first})");
+            assert!(doc42.get("escaped").is_none(), "{label} ({escaped_first})");
+            docs.push((doc40, doc41, doc42));
         }
         assert_eq!(docs[0], docs[1], "{label}");
     }
 }
 
-/// Unchanged `start_head == end_head` and landed `merge_commit` do not falsely link an
-/// unrelated task to a previously landed PR, and `evt.forge.pr` `pull-request-merged` does
-/// not set `landed`.
+/// Unchanged `start_head == end_head` and `evt.forge.pr` `pull-request-merged` do not
+/// falsely link an unrelated task or set `landed`.
 #[tokio::test]
 async fn unchanged_head_and_merge_commit_do_not_falsely_link_another_task() {
     let b = bench();
     let at = "20261219T120000Z";
-    // PR 34 merged via forge (does not set `landed` yet).
     let mut merged = example("forge/evt.forge.pr.v1.examples/ok/merged.json");
     merged["merge"]["merge_commit"] = json!(MERGE_1);
     merged["merge"]["resulting_main"] = json!(MERGE_1);
@@ -401,7 +572,6 @@ async fn unchanged_head_and_merge_commit_do_not_falsely_link_another_task() {
     let doc = b.cost("demo", 34).await.unwrap();
     assert!(doc.get("landed").is_none());
 
-    // Task 11 starts from MERGE_1 (main) and ends with no new commit (start_head == end_head).
     let mut idle = worker_turn(
         "20261219T130000Z-host-a-impl-demo-11-1-1",
         "implementor",
@@ -419,25 +589,92 @@ async fn unchanged_head_and_merge_commit_do_not_falsely_link_another_task() {
     assert_eq!(doc["turns"], json!([]));
 }
 
-/// `round-end-done` links a task to its PR, `designer` role is omitted, `start-failed`
-/// omits `model`, a run model over 128 chars is cut with a SHA-256 suffix, and repo names
-/// with underscores use `key_token` encoding.
+/// `round-end-done` joins `from_turn` to its owing turn, advances `folded` even when
+/// completion arrives after PR open, and ignores stationary debts (`end_head == start_head`).
+/// Also checks `designer` role omission, `start-failed` model omission, long model cutting,
+/// and `key_token` repo encoding.
 #[tokio::test]
-async fn round_end_done_special_roles_long_models_and_key_tokens_fit_schema() {
-    let b = bench();
+async fn round_end_done_join_folded_stationary_guard_and_schema_edge_cases() {
     let at = "20261219T100000Z";
     let task12 = || about("demo", Some(12), None, None);
 
-    // `round-end-done` links task 12 to PR 40 via HEAD_2.
+    // Owing turn (no end_head yet, start_head = HEAD_1), PR open at HEAD_2, then round-end-done.
+    let mut owed = example("bridge/evt.bridge.turn.v2.examples/ok/failed-round-end-owed.json");
+    owed.as_object_mut().unwrap().remove("end_head");
     let red = example("bridge/evt.bridge.turn.v2.examples/ok/round-end-done.json");
-    let d = event("evt.bridge.turn", 2, "red-1", task12(), red);
-    b.give("bridge.host-a", at, d).await;
     let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
-    let pr_about = about("demo", None, Some(40), Some(HEAD_2));
-    let d = event("evt.forge.pr", 1, "pr-40", pr_about, opened);
+
+    let mut docs = Vec::new();
+    for reverse in [false, true] {
+        let b = bench();
+        let b1 = owed.clone();
+        let d1 = event("evt.bridge.turn", 2, "evt-0111-7c1e", task12(), b1);
+        let m1 = b.publish("bridge.host-a", at, d1).await;
+        let open_about = about("demo", None, Some(40), Some(HEAD_2));
+        let b2 = opened.clone();
+        let d2 = event("evt.forge.pr", 1, "pr-40", open_about, b2);
+        let m2 = b.publish("forge", at, d2).await;
+        let b3 = red.clone();
+        let d3 = event("evt.bridge.turn", 2, "evt-0112-7c1e", task12(), b3);
+        let m3 = b.publish("bridge.host-a", at, d3).await;
+        let order = if reverse {
+            [&m3, &m2, &m1]
+        } else {
+            [&m1, &m2, &m3]
+        };
+        for msg in order {
+            assert_eq!(b.svc.handle(&b.ctx, msg).await, Handled::Done);
+        }
+        let doc = b.cost("demo", 40).await.unwrap();
+        assert_eq!(doc["task"], json!({"repo": "demo", "issue": 12}));
+        assert_eq!(doc["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["folded"]["id"], "evt-0112-7c1e");
+        docs.push(doc);
+    }
+    assert_eq!(docs[0], docs[1]);
+
+    // Stationary round-end-done (end_head == start_head == HEAD_2) must NOT attach task 15.
+    let b = bench();
+    let d = event(
+        "evt.forge.pr",
+        1,
+        "pr-40",
+        about("demo", None, Some(40), Some(HEAD_2)),
+        opened.clone(),
+    );
+    b.give("forge", at, d).await;
+    let mut stat_owed = owed.clone();
+    stat_owed["id"] = json!("20261219T090000Z-host-a-impl-demo-15-1-1");
+    stat_owed["seat"] = json!({"kind": "worker", "role": "impl", "repo": "demo", "issue": 15});
+    stat_owed["task"] = json!({"repo": "demo", "issue": 15});
+    stat_owed["target"] = json!({"kind": "tree", "repo": "demo", "issue": 15});
+    stat_owed["start_head"] = json!(HEAD_2);
+    let mut stat_red = red.clone();
+    stat_red["id"] = json!("20261219T090000Z-host-a-impl-demo-15-1-1");
+    stat_red["seat"] = json!({"kind": "worker", "role": "impl", "repo": "demo", "issue": 15});
+    stat_red["task"] = json!({"repo": "demo", "issue": 15});
+    stat_red["from_turn"] = json!("stat-owed");
+    stat_red["end_head"] = json!(HEAD_2);
+    let task15 = || about("demo", Some(15), None, None);
+    let d = event("evt.bridge.turn", 2, "stat-owed", task15(), stat_owed);
+    b.give("bridge.host-a", at, d).await;
+    let d = event("evt.bridge.turn", 2, "stat-red", task15(), stat_red);
+    b.give("bridge.host-a", at, d).await;
+    let doc = b.cost("demo", 40).await.unwrap();
+    assert!(doc.get("task").is_none());
+    assert_eq!(doc["turns"], json!([]));
+
+    // Designer role omitted, start-failed omits model, 129-char model cut, underscore repo key.
+    let b = bench();
+    let d = event(
+        "evt.forge.pr",
+        1,
+        "pr-40",
+        about("demo", Some(12), Some(40), Some(HEAD_2)),
+        opened,
+    );
     b.give("forge", at, d).await;
 
-    // 1. Designer topic turn -> role omitted.
     let t_design = "20261219T100100Z-host-a-designer-demo-12-1-1";
     let mut design = example("bridge/evt.bridge.turn.v2.examples/ok/ended-escalate-by-topic.json");
     design["id"] = json!(t_design);
@@ -446,7 +683,6 @@ async fn round_end_done_special_roles_long_models_and_key_tokens_fit_schema() {
     let d = event("evt.bridge.turn", 2, "t-design", task12(), design);
     b.give("bridge.host-a", at, d).await;
 
-    // 2. start-failed turn -> model omitted.
     let t_unstarted = "20261219T100200Z-host-a-impl-demo-12-1-2";
     let mut unstarted = worker_turn(t_unstarted, "implementor", "impl", 12, None);
     unstarted["phase"] = json!("failed");
@@ -455,7 +691,6 @@ async fn round_end_done_special_roles_long_models_and_key_tokens_fit_schema() {
     let d = event("evt.bridge.turn", 2, "t-unstarted", task12(), unstarted);
     b.give("bridge.host-a", at, d).await;
 
-    // 3. Turn without model + run with 129-char model -> cut to 128 chars.
     let t_long = "20261219T100300Z-host-a-impl-demo-12-1-3";
     let mut silent = worker_turn(t_long, "implementor", "impl", 12, None);
     silent.as_object_mut().unwrap().remove("model");
@@ -468,7 +703,6 @@ async fn round_end_done_special_roles_long_models_and_key_tokens_fit_schema() {
     b.give("bridge.host-a", at, d).await;
 
     let doc = b.cost("demo", 40).await.unwrap();
-    assert_eq!(doc["task"], json!({"repo": "demo", "issue": 12}));
     let turns = doc["turns"].as_array().unwrap();
     assert_eq!(turns.len(), 3);
     assert_eq!(turns[0]["seat"], "designer");
@@ -478,7 +712,6 @@ async fn round_end_done_special_roles_long_models_and_key_tokens_fit_schema() {
     let expected_model = format!("{}…{}", &raw_model[..111], &digest[..16]);
     assert_eq!(turns[2]["model"], expected_model);
 
-    // Underscore repo name encodes with key_token.
     let std_about = about("hgl_std", Some(56), Some(61), Some(HEAD_1));
     let body = landed_body(MERGE_1);
     let d = event("evt.lander.landed", 1, "land-std", std_about, body);
@@ -487,6 +720,99 @@ async fn round_end_done_special_roles_long_models_and_key_tokens_fit_schema() {
     let raw = b.ctx.hub.doc_get(key).await.unwrap().unwrap();
     assert_eq!(raw.value["repo"], "hgl_std");
     assert_eq!(raw.value["pr"], 61);
+}
+
+/// Token overflow is resolved deterministically by EVT order regardless of delivery order.
+#[tokio::test]
+async fn overflow_is_resolved_deterministically_by_evt_order() {
+    let at = "20261219T120000Z";
+    let t_id = "20261219T083000Z-host-a-impl-demo-12-1-1";
+    let task12 = || about("demo", Some(12), None, None);
+    let mut docs = Vec::new();
+    for reverse in [false, true] {
+        let b = bench();
+        let turn_about = about("demo", Some(12), Some(40), None);
+        let body = worker_turn(t_id, "implementor", "impl", 12, None);
+        let d = event("evt.bridge.turn", 2, "ovf-turn", turn_about, body);
+        b.give("bridge.host-a", at, d).await;
+
+        let b1 = worker_run(t_id, "impl", 12, json!(u64::MAX), json!(1));
+        let d1 = event("evt.roles.run", 2, "ovf-r1", task12(), b1);
+        let m1 = b.publish("bridge.host-a", at, d1).await;
+        let b2 = worker_run(t_id, "impl", 12, json!(1), json!(1));
+        let d2 = event("evt.roles.run", 2, "ovf-r2", task12(), b2);
+        let m2 = b.publish("bridge.host-a", at, d2).await;
+
+        if reverse {
+            assert_eq!(b.svc.handle(&b.ctx, &m2).await, Handled::Done);
+            assert_eq!(b.svc.handle(&b.ctx, &m1).await, Handled::Done);
+        } else {
+            assert_eq!(b.svc.handle(&b.ctx, &m1).await, Handled::Done);
+            let h = b.svc.handle(&b.ctx, &m2).await;
+            assert!(matches!(h, Handled::Refused(_)));
+        }
+        let doc = b.cost("demo", 40).await.unwrap();
+        assert_eq!(doc["turns"][0]["input_tokens"], u64::MAX);
+        assert_eq!(doc["turns"][0]["output_tokens"], 1);
+        assert_eq!(doc["folded"]["id"], "ovf-r1");
+        docs.push(doc);
+    }
+    assert_eq!(docs[0], docs[1]);
+}
+
+/// Concurrent publisher advancing `doc.usage.cost.<repo>.<pr>` forces the slow publisher
+/// to retry with a fresh snapshot instead of overwriting newer state.
+#[tokio::test]
+async fn publish_pr_retries_when_output_advances_concurrently() {
+    let b = bench();
+    let at = "20261219T120000Z";
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let d = event(
+        "evt.forge.pr",
+        1,
+        "pr-open",
+        about("demo", Some(12), Some(40), Some(HEAD_1)),
+        opened,
+    );
+    b.give("forge", at, d).await;
+
+    let r1_body = receipt_body(40, HEAD_1, "findings");
+    let d1 = event(
+        "evt.roles.receipt",
+        2,
+        "rcpt-1",
+        about("demo", Some(12), Some(40), Some(HEAD_1)),
+        r1_body,
+    );
+    let m1 = b.publish("bridge.host-a", at, d1).await;
+    let r2_body = receipt_body(40, HEAD_2, "clean");
+    let d2 = event(
+        "evt.roles.receipt",
+        2,
+        "rcpt-2",
+        about("demo", Some(12), Some(40), Some(HEAD_2)),
+        r2_body,
+    );
+    let m2 = b.publish("bridge.host-a", at, d2).await;
+
+    // Hold the first instance right before writing the output document.
+    let gate = b.bus.gate("put:doc.usage.cost.demo.40");
+    let ctx1 = b.ctx.clone();
+    let slow = tokio::spawn(async move {
+        let svc1 = UsageService::default();
+        svc1.handle(&ctx1, &m1).await
+    });
+    gate.reached().await;
+
+    // Second instance folds rcpt-2 and advances the output document to review_rounds = 2.
+    let svc2 = UsageService::default();
+    assert_eq!(svc2.handle(&b.ctx, &m2).await, Handled::Done);
+    assert_eq!(b.cost("demo", 40).await.unwrap()["review_rounds"], 2);
+
+    // Release the slow publisher: CAS conflict retries and preserves review_rounds = 2.
+    gate.open();
+    assert_eq!(slow.await.unwrap(), Handled::Done);
+    assert_eq!(b.cost("demo", 40).await.unwrap()["review_rounds"], 2);
 }
 
 /// A stop before any private or public write recovers cleanly on redelivery.
@@ -557,8 +883,8 @@ async fn first_start_counts_earlier_pr_cost_events_once() {
     assert!(marker.is_some());
 }
 
-/// Invalid versions, wrong senders, zero merge heads, missing about targets, mismatched
-/// receipt PRs, and token overflows are refused with nothing published.
+/// Invalid versions, wrong senders, zero merge heads, missing about targets, and
+/// mismatched receipt PRs are refused with nothing published.
 #[tokio::test]
 async fn invalid_cost_events_are_refused() {
     let b = bench();
@@ -568,7 +894,6 @@ async fn invalid_cost_events_are_refused() {
     let zero_about = || about("demo", None, Some(40), Some(&zero));
     let mut bad_cases = Vec::new();
 
-    // Unsupported versions.
     let body = landed_body(MERGE_1);
     let d = event("evt.lander.landed", 2, "bad-land-v2", ok_about(), body);
     bad_cases.push(("landed-v2", b.publish("lander", at, d).await));
@@ -576,7 +901,6 @@ async fn invalid_cost_events_are_refused() {
     let d = event("evt.forge.pr", 2, "bad-pr-v2", ok_about(), opened);
     bad_cases.push(("pr-v2", b.publish("forge", at, d).await));
 
-    // All-zero about.head on landed and pull-request-merged.
     let body = landed_body(MERGE_1);
     let d = event("evt.lander.landed", 1, "bad-land-zero", zero_about(), body);
     bad_cases.push(("landed-zero-head", b.publish("lander", at, d).await));
@@ -584,13 +908,11 @@ async fn invalid_cost_events_are_refused() {
     let d = event("evt.forge.pr", 1, "bad-merge-zero", zero_about(), merged);
     bad_cases.push(("merged-zero-head", b.publish("forge", at, d).await));
 
-    // Escaped without pr or head.
     let esc_about = about("demo", Some(50), None, None);
     let body = json!({"text": "x"});
     let d = event("evt.roles.escaped", 1, "bad-esc-none", esc_about, body);
     bad_cases.push(("escaped-no-target", b.publish("bridge.host-a", at, d).await));
 
-    // Receipt with mismatched about.pr.
     let mismatch = about("demo", None, Some(41), Some(HEAD_1));
     let body = receipt_body(40, HEAD_1, "clean");
     let d = event("evt.roles.receipt", 2, "bad-rcpt-pr", mismatch, body);
@@ -599,7 +921,6 @@ async fn invalid_cost_events_are_refused() {
         b.publish("bridge.host-a", at, d).await,
     ));
 
-    // Wrong sender (mutated envelope).
     let body = landed_body(MERGE_1);
     let d = event("evt.lander.landed", 1, "bad-land-sender", ok_about(), body);
     let mut wrong_sender = b.publish("lander", at, d).await;
@@ -614,22 +935,4 @@ async fn invalid_cost_events_are_refused() {
         );
     }
     assert!(b.cost("demo", 40).await.is_none());
-
-    // Token overflow across two runs on the same turn is refused.
-    let t_id = "20261219T083000Z-host-a-impl-demo-12-1-1";
-    let task12 = || about("demo", Some(12), None, None);
-    let turn_about = about("demo", Some(12), Some(40), None);
-    let body = worker_turn(t_id, "implementor", "impl", 12, None);
-    let d = event("evt.bridge.turn", 2, "ovf-turn", turn_about, body);
-    b.give("bridge.host-a", at, d).await;
-    let body = worker_run(t_id, "impl", 12, json!(u64::MAX), json!(1));
-    let d = event("evt.roles.run", 2, "ovf-r1", task12(), body);
-    b.give("bridge.host-a", at, d).await;
-    let body = worker_run(t_id, "impl", 12, json!(1), json!(1));
-    let d = event("evt.roles.run", 2, "ovf-r2", task12(), body);
-    let overflow = b.publish("bridge.host-a", at, d).await;
-    let handled = b.svc.handle(&b.ctx, &overflow).await;
-    assert!(matches!(handled, Handled::Refused(_)));
-    let doc = b.cost("demo", 40).await.unwrap();
-    assert_eq!(doc["turns"][0]["input_tokens"], u64::MAX);
 }

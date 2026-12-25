@@ -442,7 +442,7 @@ async fn live_pr_cost_over_a_restart() {
         .id("pr-open-40")
         .about(about(None, Some(40), Some(head1)));
     forge.publish(draft).await.unwrap();
-    let draft = Draft::new("evt.bridge.turn", impl_turn)
+    let draft = Draft::new("evt.bridge.turn", impl_turn.clone())
         .v(2)
         .id("turn-impl-1")
         .about(about(Some(12), None, None));
@@ -480,7 +480,7 @@ async fn live_pr_cost_over_a_restart() {
         .id("rcpt-2")
         .about(about(Some(12), Some(40), Some(head2)));
     bridge.publish(draft).await.unwrap();
-    let draft = Draft::new("evt.lander.landed", landed)
+    let draft = Draft::new("evt.lander.landed", landed.clone())
         .id("land-40")
         .about(about(Some(12), Some(40), Some(head2)));
     lander.publish(draft).await.unwrap();
@@ -493,18 +493,18 @@ async fn live_pr_cost_over_a_restart() {
     let last = loop {
         let doc = writes.next().await.unwrap().unwrap();
         if doc.value["folded"]["id"] == "esc-1" {
-            break doc.value;
+            break doc;
         }
     };
 
-    assert_eq!(last["repo"], "demo");
-    assert_eq!(last["pr"], 40);
-    assert_eq!(last["task"], json!({"repo": "demo", "issue": 12}));
-    assert_eq!(last["review_rounds"], 2);
-    assert_eq!(last["escaped"], 1);
-    assert_eq!(last["landed"]["merge_commit"], merge_commit);
-    assert!(last["landed"]["at"].as_str().is_some());
-    let turns = last["turns"].as_array().unwrap();
+    assert_eq!(last.value["repo"], "demo");
+    assert_eq!(last.value["pr"], 40);
+    assert_eq!(last.value["task"], json!({"repo": "demo", "issue": 12}));
+    assert_eq!(last.value["review_rounds"], 2);
+    assert_eq!(last.value["escaped"], 1);
+    assert_eq!(last.value["landed"]["merge_commit"], merge_commit);
+    assert!(last.value["landed"]["at"].as_str().is_some());
+    let turns = last.value["turns"].as_array().unwrap();
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[0]["id"], t_impl);
     assert_eq!(turns[0]["account"], "5e1f0c2a9b77");
@@ -514,4 +514,32 @@ async fn live_pr_cost_over_a_restart() {
     assert_eq!(turns[1]["id"], t_rev);
     assert_eq!(turns[1]["input_tokens"], Value::Null);
     assert_eq!(turns[1]["output_tokens"], Value::Null);
+
+    // Replay previously folded turn and landing events after restart and synchronize on a
+    // sentinel PR: doc.usage.cost.demo.40 must keep the exact same value and revision.
+    let mut sentinel = usage.doc_watch("doc.usage.cost.demo.99").await.unwrap();
+    let draft = Draft::new("evt.bridge.turn", impl_turn)
+        .v(2)
+        .id("turn-impl-replay")
+        .about(about(Some(12), None, None));
+    bridge.publish(draft).await.unwrap();
+    let draft = Draft::new("evt.lander.landed", landed)
+        .id("land-40-replay")
+        .about(about(Some(12), Some(40), Some(head2)));
+    lander.publish(draft).await.unwrap();
+    let opened = body("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let sentinel_head = "1111111111111111111111111111111111111111";
+    let draft = Draft::new("evt.forge.pr", opened)
+        .id("pr-open-99")
+        .about(about(None, Some(99), Some(sentinel_head)));
+    forge.publish(draft).await.unwrap();
+    let _ = sentinel.next().await.unwrap().unwrap();
+
+    let after = usage
+        .doc_get("doc.usage.cost.demo.40")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.value, last.value);
+    assert_eq!(after.revision, last.revision);
 }
