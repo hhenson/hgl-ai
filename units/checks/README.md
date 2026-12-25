@@ -77,8 +77,8 @@ on every run, including a passing one (1 token = 4 bytes of the whole file, roun
   records in brackets (`[WRK-12, hgl-ai#305, docs/roles.md]`): a rule id, an issue
   (`REPO#N`) or an existing repository path.
 - `layer-line`: an item's text without its record must be at most 400 Unicode characters.
-- `layer-glossary`: under `## Glossary`, each item is `Term: meaning` (no record needed)
-  and no term may appear twice in any letter case.
+- `layer-glossary`: under `## Glossary`, each item is `Term: meaning` with no record in
+  brackets, and no term may appear twice in any letter case.
 - `layer-cap`: refuses a file whose token count exceeds its cap.
 - `layer-near-cap` (advisory): reported without failing the run when a file is at or under
   its cap and over three quarters of it (where the back-test is due).

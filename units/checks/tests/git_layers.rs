@@ -163,3 +163,60 @@ fn symlinks_to_host_files_are_never_followed() {
         &["layer-record"],
     );
 }
+
+#[test]
+fn git_metadata_is_not_a_repository_record() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(
+        "context/core.md",
+        "<!-- hgl-ai:layer core; cap 6000; keeper architect -->\n- Meta. [.git/HEAD]\n",
+    );
+    assert_output(
+        repo.check(COMMAND, &["context/core.md"]),
+        3,
+        &["layer-record"],
+    );
+}
+
+#[test]
+fn invalid_utf8_layer_file_is_refused_without_inflating_tokens() {
+    let repo = Fixture::new();
+    repo.init();
+    let prefix = b"<!-- hgl-ai:layer core; cap 100; keeper architect -->\n- ";
+    let suffix = b" [WRK-1]\n";
+    let mut bytes = Vec::with_capacity(400);
+    bytes.extend_from_slice(prefix);
+    bytes.push(0xff);
+    bytes.resize(400 - suffix.len(), b'a');
+    bytes.extend_from_slice(suffix);
+    assert_eq!(bytes.len(), 400);
+    let path = repo.root().join("context/core.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    assert_output(
+        repo.check(COMMAND, &["context/core.md"]),
+        1,
+        &["not valid UTF-8"],
+    );
+}
+
+#[test]
+fn rev_exists_checks_committed_files_and_dirs_without_git_metadata() {
+    use hgl_ai_checks::source::{Rev, Source};
+
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("docs/roles.md", "# Roles\n");
+    repo.commit();
+    let rev = Rev {
+        root: repo.root().to_path_buf(),
+        commit: repo.rev("HEAD"),
+    };
+    assert!(rev.exists("docs/roles.md").unwrap());
+    assert!(rev.exists("docs").unwrap());
+    assert!(rev.exists("docs/").unwrap());
+    assert!(!rev.exists("docs/roles.md/").unwrap());
+    assert!(!rev.exists("docs/missing.md").unwrap());
+    assert!(!rev.exists(".git/HEAD").unwrap());
+}

@@ -109,12 +109,14 @@ pub fn check(source: &dyn Source, files: &[String]) -> Result<Report> {
     let mut seen_layers: BTreeMap<String, String> = BTreeMap::new();
 
     for file in files {
-        let Some(text) = source.read(file)? else {
+        let Some(bytes) = source.read_bytes(file)? else {
             report.push(Finding::new("layer-head", file, "file not found"));
             continue;
         };
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| anyhow::anyhow!("{file}: not valid UTF-8"))?;
         checked += 1;
-        if let Some(row) = check_file(source, file, &text, &mut seen_layers, &mut report)? {
+        if let Some(row) = check_file(source, file, text, &mut seen_layers, &mut report)? {
             report.note(row.text());
             rows.push(row);
         }
@@ -150,9 +152,11 @@ fn check_file(
     let row = match parse_head(first) {
         Ok(head) => {
             if let Some(earlier) = seen_layers.get(&head.layer) {
-                let layer = &head.layer;
-                let msg = format!("layer `{layer}` is already named by {earlier}");
-                report.push(Finding::new("layer-head", file, msg).at(1));
+                if earlier != file {
+                    let layer = &head.layer;
+                    let msg = format!("layer `{layer}` is already named by {earlier}");
+                    report.push(Finding::new("layer-head", file, msg).at(1));
+                }
             } else {
                 seen_layers.insert(head.layer.clone(), file.to_owned());
             }
@@ -215,6 +219,11 @@ fn check_file(
         if let Some(item) = line.strip_prefix("- ") {
             if item.trim().is_empty() {
                 report.push(Finding::new("layer-form", file, "empty list item").at(line_no));
+                continue;
+            }
+            if nested_block(item) {
+                let msg = "nested block syntax in list item is not allowed";
+                report.push(Finding::new("layer-form", file, msg).at(line_no));
                 continue;
             }
             if in_glossary {
@@ -285,7 +294,7 @@ fn parse_head(line: &str) -> std::result::Result<Head, String> {
     let Some(cap_str) = cap_part.strip_prefix("cap ") else {
         return Err(format!("expected `cap N`, found `{cap_part}`"));
     };
-    if !re!(r"^[1-9][0-9]*$").is_match(cap_str) {
+    if !re!(r"^[0-9]+$").is_match(cap_str) {
         return Err(format!(
             "invalid cap `{cap_str}`: expected a whole number above 0"
         ));
@@ -293,6 +302,11 @@ fn parse_head(line: &str) -> std::result::Result<Head, String> {
     let cap: u64 = cap_str
         .parse()
         .map_err(|_| format!("invalid cap `{cap_str}`: out of range"))?;
+    if cap == 0 {
+        return Err(format!(
+            "invalid cap `{cap_str}`: expected a whole number above 0"
+        ));
+    }
     let Some(keeper) = keeper_part.strip_prefix("keeper ") else {
         return Err(format!("expected `keeper ROLE`, found `{keeper_part}`"));
     };
@@ -340,6 +354,52 @@ fn fence_close(line: &str, ch: u8, min_len: usize) -> bool {
     len >= min_len && trimmed[len..].trim().is_empty()
 }
 
+fn nested_block(item: &str) -> bool {
+    if item.starts_with('\t') || item.starts_with("    ") {
+        return true;
+    }
+    let rest = item.trim_start_matches(' ');
+    if rest.starts_with('>') || fence_open(rest).is_some() || is_thematic_break(rest) {
+        return true;
+    }
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && matches!(rest.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
+    {
+        return true;
+    }
+    if matches!(rest.as_bytes().first(), Some(b'-' | b'*' | b'+'))
+        && matches!(rest.as_bytes().get(1), None | Some(b' ' | b'\t'))
+    {
+        return true;
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=9).contains(&digits)
+        && matches!(rest.as_bytes().get(digits), Some(b'.' | b')'))
+        && matches!(rest.as_bytes().get(digits + 1), None | Some(b' ' | b'\t'))
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' | b'\t' => {}
+            b'-' | b'*' | b'_' => {
+                if let Some(m) = marker {
+                    if m != b {
+                        return false;
+                    }
+                } else {
+                    marker = Some(b);
+                }
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
 fn valid_rule_id(record: &str) -> bool {
     re!(r"^[A-Z]{2,}-[1-9][0-9]*[a-z]?$").is_match(record)
 }
@@ -352,18 +412,14 @@ fn valid_issue(record: &str) -> bool {
 }
 
 fn split_record(item: &str) -> Option<(&str, &str)> {
-    let trimmed = item.trim_end();
-    let without_close = trimmed.strip_suffix(']')?;
+    let without_close = item.strip_suffix(']')?;
     let open = without_close.rfind('[')?;
     let inside = &without_close[open + 1..];
     if inside.contains(']') {
         return None;
     }
-    let before = &without_close[..open];
-    if !before.ends_with(' ') {
-        return None;
-    }
-    Some((before.trim_end(), inside))
+    let body = without_close[..open].strip_suffix(' ')?;
+    Some((body, inside))
 }
 
 fn check_record_item(
@@ -375,9 +431,9 @@ fn check_record_item(
 ) -> Result<()> {
     let (body, records) = match split_record(item) {
         Some((body, records)) => (body, Some(records)),
-        None => (item.trim_end(), None),
+        None => (item, None),
     };
-    if body.is_empty() {
+    if body.trim().is_empty() {
         report.push(Finding::new("layer-form", file, "list item has no text").at(line_no));
     } else {
         let chars = body.chars().count();
@@ -412,6 +468,16 @@ fn check_record_item(
     Ok(())
 }
 
+/// Unicode case folding using `char` case mappings (lower -> upper -> lower) so
+/// case-equivalent forms such as `Σ`/`σ`/`ς` and `ß`/`ẞ`/`ss` share a key.
+fn case_fold(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 fn check_glossary_item(
     file: &str,
     line_no: usize,
@@ -419,13 +485,16 @@ fn check_glossary_item(
     terms: &mut BTreeMap<String, usize>,
     report: &mut Report,
 ) {
-    let text = item.trim_end();
-    let chars = text.chars().count();
+    let chars = item.chars().count();
     if chars > MAX_LINE_CHARS {
         let msg = format!("item is {chars} characters, over the {MAX_LINE_CHARS} limit");
         report.push(Finding::new("layer-line", file, msg).at(line_no));
     }
-    let Some((term, meaning)) = text.split_once(": ") else {
+    if split_record(item).is_some() {
+        let msg = "glossary item must not have a record";
+        report.push(Finding::new("layer-glossary", file, msg).at(line_no));
+    }
+    let Some((term, meaning)) = item.split_once(": ") else {
         let msg = "glossary item must be `Term: meaning`";
         report.push(Finding::new("layer-glossary", file, msg).at(line_no));
         return;
@@ -436,7 +505,7 @@ fn check_glossary_item(
         report.push(Finding::new("layer-glossary", file, msg).at(line_no));
         return;
     }
-    let key = term.to_lowercase();
+    let key = case_fold(term);
     if let Some(first) = terms.get(&key) {
         let msg = format!("glossary term `{term}` already defined on line {first}");
         report.push(Finding::new("layer-glossary", file, msg).at(line_no));
@@ -523,6 +592,7 @@ mod tests {
             "<!-- hgl-ai:layer project .bad; cap 100; keeper architect -->\n",
             "<!-- hgl-ai:layer role BadRole; cap 100; keeper architect -->\n",
             "<!-- hgl-ai:layer core; cap 0; keeper architect -->\n",
+            "<!-- hgl-ai:layer core; cap 00; keeper architect -->\n",
             "<!-- hgl-ai:layer core; cap -5; keeper architect -->\n",
             "<!-- hgl-ai:layer core; cap 100; keeper Bad -->\n",
             "<!-- hgl-ai:layer core; cap 100 -->\n",
@@ -532,14 +602,20 @@ mod tests {
             assert_eq!(rules_of(&err), ["layer-head"], "{bad:?}");
         }
 
-        // Valid project and role heads pass.
+        // Leading zeros in a positive cap are accepted.
+        let padded = "<!-- hgl-ai:layer core; cap 0600; keeper architect -->\n- Rule. [WRK-1]\n";
+        let done = run_mem(&[("a.md", padded)], &["a.md"]).unwrap();
+        assert_eq!(done.value["layers"][0]["cap"], json!(600));
+
+        // Valid project and role heads pass; naming the same file twice is not a duplicate.
         let proj =
             "<!-- hgl-ai:layer project hgl-ai; cap 200; keeper architect -->\n- Rule. [WRK-1]\n";
         let role =
             "<!-- hgl-ai:layer role reviewer; cap 200; keeper designer -->\n- Rule. [GEN-5d]\n";
         assert!(run_mem(&[("a.md", proj), ("b.md", role)], &["a.md", "b.md"]).is_ok());
+        assert!(run_mem(&[("a.md", proj)], &["a.md", "a.md"]).is_ok());
 
-        // Two files naming the same layer are refused.
+        // Two distinct files naming the same layer are refused.
         let err = run_mem(&[("a.md", proj), ("b.md", proj)], &["a.md", "b.md"]).unwrap_err();
         assert_eq!(exit_code_for(&err), EXIT_NOT_READY);
         assert_eq!(rules_of(&err), ["layer-head"]);
@@ -576,6 +652,27 @@ mod tests {
             "second head line",
             "<!-- hgl-ai:layer core; cap 500; keeper architect -->\n",
         );
+        check_form("nested bullet -", "- - Nested. [WRK-1]\n");
+        check_form("nested bullet *", "- * Nested. [WRK-1]\n");
+        check_form("nested bullet +", "- + Nested. [WRK-1]\n");
+        check_form("nested ordered", "- 1. Nested. [WRK-1]\n");
+        check_form("nested heading", "- # Title [WRK-1]\n");
+        check_form("nested quote", "- > Quote. [WRK-1]\n");
+        check_form("nested fence", "- ```rust\n");
+        check_form("nested indented code", "-     indented. [WRK-1]\n");
+        check_form("nested thematic break", "- ---\n");
+
+        // Ordinary items that start with inline punctuation still pass.
+        let ok = format!(
+            "{head}\
+- 400 chars max. [WRK-1]
+- *Bold* note. [WRK-1]
+- -O2 flag. [WRK-1]
+- #5107 tracked. [WRK-1]
+- 1.5 seconds. [WRK-1]
+"
+        );
+        assert!(run_mem(&[("a.md", &ok)], &["a.md"]).is_ok());
     }
 
     #[test]
@@ -655,6 +752,12 @@ mod tests {
         assert_eq!(rules_of(&err), ["layer-line"]);
         let value = &err.downcast_ref::<WithValue>().unwrap().value;
         assert_eq!(value["findings"][0]["line"], json!(4));
+
+        // Extra spaces before `[record]` count as part of the item text (only one space separates).
+        let extra_space = format!("{head}- {body_400}  [WRK-1]\n");
+        let err = run_mem(&[("a.md", &extra_space)], &["a.md"]).unwrap_err();
+        assert_eq!(exit_code_for(&err), EXIT_NOT_READY);
+        assert_eq!(rules_of(&err), ["layer-line"]);
     }
 
     #[test]
@@ -674,6 +777,7 @@ mod tests {
             "- MissingSpace:meaning",
             "- EmptyMeaning: ",
             "- : missing term",
+            "- Ready: a passed head. [WRK-1]",
         ] {
             let text = format!("{head}## Glossary\n\n{bad_item}\n");
             let err = run_mem(&[("a.md", &text)], &["a.md"]).unwrap_err();
@@ -681,17 +785,19 @@ mod tests {
             assert_eq!(rules_of(&err), ["layer-glossary"], "{bad_item}");
         }
 
-        // Duplicate term in different case.
-        let dup = format!(
-            "{head}## Glossary\n\n\
-- Ready: first meaning.\n\
-- rEaDy: second meaning.\n"
-        );
-        let err = run_mem(&[("a.md", &dup)], &["a.md"]).unwrap_err();
-        assert_eq!(exit_code_for(&err), EXIT_NOT_READY);
-        assert_eq!(rules_of(&err), ["layer-glossary"]);
-        let value = &err.downcast_ref::<WithValue>().unwrap().value;
-        assert_eq!(value["findings"][0]["line"], json!(7));
+        // Duplicate terms in different case, including Unicode case-equivalent forms.
+        for dup in [
+            "- Ready: first meaning.\n- rEaDy: second meaning.\n",
+            "- Σ: first.\n- ς: second.\n",
+            "- ß: first.\n- SS: second.\n",
+        ] {
+            let text = format!("{head}## Glossary\n\n{dup}");
+            let err = run_mem(&[("a.md", &text)], &["a.md"]).unwrap_err();
+            assert_eq!(exit_code_for(&err), EXIT_NOT_READY, "{dup}");
+            assert_eq!(rules_of(&err), ["layer-glossary"], "{dup}");
+            let value = &err.downcast_ref::<WithValue>().unwrap().value;
+            assert_eq!(value["findings"][0]["line"], json!(7), "{dup}");
+        }
 
         // Leaving glossary re-enables record requirement.
         let after = format!("{head}## Glossary\n\n- Ready: ok.\n\n## After\n\n- Missing record.\n");

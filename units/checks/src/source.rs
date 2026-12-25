@@ -27,17 +27,26 @@ use crate::{
 pub trait Source {
     /// Every file of the tree, sorted.
     fn paths(&self) -> Result<Vec<String>>;
+    /// A file as raw bytes, or `None` where the tree has none.
+    fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>>;
     /// A file as text (invalid UTF-8 read lossily), or `None` where the tree has none.
-    fn read(&self, path: &str) -> Result<Option<String>>;
-    /// Whether `path` exists in the tree (as a file or a directory), without reading any
-    /// file's content or following a link.
-    fn exists(&self, path: &str) -> Result<bool> {
-        Ok(self.read(path)?.is_some())
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        Ok(self
+            .read_bytes(path)?
+            .map(|data| String::from_utf8_lossy(&data).into_owned()))
     }
+    /// Whether `path` exists in the tree (as a file or a directory), without reading any
+    /// file's content, following a link, or exposing Git metadata.
+    fn exists(&self, path: &str) -> Result<bool>;
     /// The names of the directories under `units/` that hold a path of the tree.
     fn units(&self) -> Result<BTreeSet<String>> {
         Ok(self.paths()?.iter().filter_map(|p| unit_of(p)).collect())
     }
+}
+
+/// Whether `path` names Git repository metadata (`.git`, case-insensitively on any segment).
+fn has_git_metadata(path: &str) -> bool {
+    path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
 }
 
 fn unit_of(path: &str) -> Option<String> {
@@ -118,10 +127,10 @@ impl<'a> Replay<'a> {
     }
 }
 
-/// A file at a commit, or `None` where the commit has none. Absence is git's word, from
-/// `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot be
-/// listed, is an error (the check could not judge), never an absence.
-pub fn at(root: &Path, commit: &str, path: &str) -> Result<Option<String>> {
+/// A file at a commit as raw bytes, or `None` where the commit has none. Absence is git's
+/// word, from `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot
+/// be listed, is an error (the check could not judge), never an absence.
+fn at_bytes(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
     let listed = git(root, &["ls-tree", "-z", commit, "--", path])?;
     let Some(entry) = nul_fields(&listed).next() else {
         return Ok(None);
@@ -148,7 +157,14 @@ pub fn at(root: &Path, commit: &str, path: &str) -> Result<Option<String>> {
             String::from_utf8_lossy(&out.stderr).trim_end()
         );
     }
-    Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+    Ok(Some(out.stdout))
+}
+
+/// A file at a commit, or `None` where the commit has none. Absence is git's word, from
+/// `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot be
+/// listed, is an error (the check could not judge), never an absence.
+pub fn at(root: &Path, commit: &str, path: &str) -> Result<Option<String>> {
+    Ok(at_bytes(root, commit, path)?.map(|b| String::from_utf8_lossy(&b).into_owned()))
 }
 
 pub fn nul_fields(output: &str) -> impl Iterator<Item = &str> {
@@ -171,8 +187,8 @@ impl Source for Checkout {
     /// A symlink is read as git stores it, its target's text (a 120000 blob), and never
     /// followed: a link to a host file shows none of the host. A path that is not a plain
     /// repository path, or that runs through a link, is none.
-    fn read(&self, path: &str) -> Result<Option<String>> {
-        if !usable(path) {
+    fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        if !usable(path) || has_git_metadata(path) {
             return Ok(None);
         }
         let mut here = self.0.clone();
@@ -190,7 +206,7 @@ impl Source for Checkout {
                     return Ok(None);
                 }
                 let target = fs::read_link(&here).with_context(|| format!("read {path}"))?;
-                return Ok(Some(target.to_string_lossy().into_owned()));
+                return Ok(Some(target.to_string_lossy().into_owned().into_bytes()));
             }
             if last && !meta.is_file() {
                 // A tracked directory (a submodule) is no file.
@@ -201,13 +217,13 @@ impl Source for Checkout {
             }
         }
         let data = fs::read(&here).with_context(|| format!("read {path}"))?;
-        Ok(Some(String::from_utf8_lossy(&data).into_owned()))
+        Ok(Some(data))
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
         let want_dir = path.ends_with('/');
         let path = path.strip_suffix('/').unwrap_or(path);
-        if !usable(path) {
+        if !usable(path) || has_git_metadata(path) {
             return Ok(false);
         }
         let mut here = self.0.clone();
@@ -274,8 +290,38 @@ impl Source for Rev {
         Ok(paths)
     }
 
-    fn read(&self, path: &str) -> Result<Option<String>> {
-        at(&self.root, &self.commit, path)
+    fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        if !usable(path) || has_git_metadata(path) {
+            return Ok(None);
+        }
+        at_bytes(&self.root, &self.commit, path)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        let want_dir = path.ends_with('/');
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if !usable(path) || has_git_metadata(path) {
+            return Ok(false);
+        }
+        let listed = git(&self.root, &["ls-tree", "-z", &self.commit, "--", path])?;
+        let Some(entry) = nul_fields(&listed).next() else {
+            return Ok(false);
+        };
+        let Some((meta, name)) = entry.split_once('\t') else {
+            bail!("git ls-tree {} {path}: unreadable entry", self.commit);
+        };
+        if name != path {
+            return Ok(false);
+        }
+        let mut parts = meta.split(' ');
+        let (Some(mode), Some(kind)) = (parts.next(), parts.next()) else {
+            bail!("git ls-tree {} {path}: unreadable entry", self.commit);
+        };
+        Ok(match kind {
+            "tree" => true,
+            "blob" => !want_dir && mode != "120000",
+            _ => false,
+        })
     }
 }
 
@@ -314,6 +360,10 @@ impl Source for Mem {
         Ok(self.0.keys().cloned().collect())
     }
 
+    fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.get(path).map(|s| s.as_bytes().to_vec()))
+    }
+
     fn read(&self, path: &str) -> Result<Option<String>> {
         Ok(self.0.get(path).cloned())
     }
@@ -321,7 +371,7 @@ impl Source for Mem {
     fn exists(&self, path: &str) -> Result<bool> {
         let want_dir = path.ends_with('/');
         let path = path.strip_suffix('/').unwrap_or(path);
-        if !usable(path) {
+        if !usable(path) || has_git_metadata(path) {
             return Ok(false);
         }
         if !want_dir && self.0.contains_key(path) {

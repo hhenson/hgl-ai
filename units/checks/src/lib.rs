@@ -33,8 +33,10 @@ use hgl_ai_kit::command::{Command, Ctx, Done};
 /// The checks command.
 pub struct Checks;
 
-const USAGE: &str =
-    "usage: hgl-ai checks change|contracts|units|literals|layers [--root DIR] [--base REV]";
+const USAGE: &str = concat!(
+    "usage: hgl-ai checks change|contracts|units|literals [--root DIR] [--base REV]\n",
+    "       hgl-ai checks layers [--root DIR] FILE...",
+);
 
 impl Command for Checks {
     fn unit(&self) -> &str {
