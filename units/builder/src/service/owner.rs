@@ -386,8 +386,8 @@ impl Worker {
         tokio::task::spawn_blocking(move || lane.build_users()).await?
     }
 
-    /// Hold and free checkouts of ended builds from `users`, removing those settled here.
-    async fn free_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<()> {
+    /// Hold checkouts of ended builds from `users`, removing those settled here.
+    async fn hold_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<bool> {
         let mut handled = Vec::new();
         let mut held = false;
         for id in users.iter() {
@@ -409,7 +409,11 @@ impl Worker {
         for id in handled {
             users.remove(&id);
         }
-        if held {
+        Ok(held)
+    }
+
+    async fn free_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<()> {
+        if self.hold_listed(h, users).await? {
             self.free_kept(h, None).await;
         }
         Ok(())
@@ -419,7 +423,7 @@ impl Worker {
     /// after this one had read the record, and could not give it back.
     pub(super) async fn free_left(&self, h: &dyn Hub) -> Result<()> {
         let mut users = self.list_build_users().await?;
-        self.free_listed(h, &mut users).await?;
+        let _ = self.hold_listed(h, &mut users).await?;
         self.free_kept(h, None).await;
         Ok(())
     }

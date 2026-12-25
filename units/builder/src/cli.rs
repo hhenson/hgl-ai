@@ -1543,7 +1543,7 @@ mod tests {
     /// hgl-ai#5257: a tree list that takes 5 minutes on virtual time reports starting
     /// health at once, takes no work until it ends, and does not fail the start.
     #[cfg(feature = "integration")]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_five_minute_tree_list_reports_starting_health_and_takes_work_after() {
         use hgl_ai_kit::hub::memory::Ev;
         use std::io::{BufRead as _, Write as _};
@@ -1641,13 +1641,13 @@ mod tests {
 
         let health = async || {
             let draft = Draft::new("req.builder.health", json!({})).host("host-a");
-            let limit = std::time::Duration::from_secs(90);
+            let guard = std::time::Duration::from_secs(10);
             let until = operator.clock().now() + chrono::Duration::seconds(90);
             let asked = operator.request(draft, until);
-            // test-sleeps: exception: hang guard on paused time if health goes unanswered
-            let answer = tokio::time::timeout(limit, asked)
+            // test-sleeps: exception: hang guard around health reply while tree list blocks in spawn_blocking
+            let answer = tokio::time::timeout(guard, asked)
                 .await
-                .expect("builder gave no health report within 90s")
+                .expect("builder gave no health report while tree list was blocked")
                 .unwrap();
             let Answer::Reply(reply) = answer else {
                 panic!("builder gave no health report within 90s");
@@ -1716,7 +1716,6 @@ mod tests {
         // Five virtual minutes pass while `tree list` is still running: start does not fail,
         // health still reports starting, queued work still waits, and new work is returned.
         clock.advance(chrono::Duration::minutes(5));
-        tokio::time::advance(std::time::Duration::from_secs(300)).await;
         tokio::select! {
             ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
             () = hub.until(|h| h.events(&place).len() == 2) => {}
