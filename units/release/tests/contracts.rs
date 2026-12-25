@@ -21,6 +21,7 @@ use hgl_ai_release::{
     service,
     sources::Absent,
     sync::Syncer,
+    way,
 };
 use serde_json::Value;
 
@@ -133,6 +134,15 @@ fn every_example_of_the_list_is_read_as_the_contract_says() {
 fn every_example_of_a_run_is_read_as_the_contract_says() {
     examples("doc.release.run.v1", |value| {
         Run::read(value.clone()).map(drop)
+    });
+}
+
+#[test]
+fn every_example_of_an_override_is_read_as_the_contract_says() {
+    let id = format!("override.release.v{}", way::VERSION);
+    examples(&id, |value| {
+        anyhow::ensure!(way::accepts(&value["body"]), "refused");
+        Ok(())
     });
 }
 
