@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod closing;
 mod held;
+mod helper;
 mod landing;
 mod reading;
 mod routing;
@@ -919,6 +920,32 @@ impl std::fmt::Display for Unanswered {
 
 impl std::error::Error for Unanswered {}
 
+/// The mix gives a helper's role no account for the task's class, so no wait ends
+/// with the ask served (#4333). The asker is told at once (`helper.rs`). Any other
+/// error of [`Dispatch::reserve_ask`] is no such refusal.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotInMix {
+    pub role: String,
+    /// The role has a row with an account, but none for this class.
+    pub class: Option<Complexity>,
+}
+
+impl std::fmt::Display for NotInMix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the mix has no row with an account for the role {}",
+            self.role
+        )?;
+        match self.class {
+            Some(class) => write!(f, " and the class {class:?}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for NotInMix {}
+
 /// A seat document of the task cannot be read. The task waits until it can,
 /// and no other task waits for it (#4394).
 #[derive(Debug)]
@@ -1007,6 +1034,7 @@ impl Dispatch {
                         "evt.bridge.account",
                         "evt.bridge.note",
                         "evt.scheduler.tick",
+                        "evt.roles.asked",
                     ],
                 ]
                 .concat(),
@@ -1551,9 +1579,14 @@ impl Handling<'_> {
         {
             return Ok(r.binding.clone());
         }
+        // Before anything that a later event can change, such as a full account.
+        let class = journal.row.work.class;
+        if let Some(why) = rules(hub).await?.not_in_mix(worker, class) {
+            return Err(why.into());
+        }
         let mut s = journal.snapshot(hub).await?;
         let work = &journal.row.work;
-        let class = work.class.context("missing task class")?;
+        let class = class.context("missing task class")?;
         s.tasks.insert(worker.task.clone(), work.clone());
         let pick = self
             .recommend(hub, worker, class, &mut s)
@@ -2138,6 +2171,10 @@ impl Handling<'_> {
             Box::pin(self.route(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
         }
+        if let Fact::HelperAsked(ask) = &fact {
+            Box::pin(self.helper_asked(hub, m.place.seq, ask)).await?;
+            return Ok(Handled::Done);
+        }
         // A review that waits for the login alone is not listed, so the sign-in
         // itself offers the room. What usage still holds back is listed then.
         let back = match &fact {
@@ -2657,6 +2694,7 @@ impl Handling<'_> {
             Fact::Rules
             | Fact::Allowance
             | Fact::Reading(_)
+            | Fact::HelperAsked(_)
             | Fact::Other
             | Fact::Landed(_)
             | Fact::Bound(..)
