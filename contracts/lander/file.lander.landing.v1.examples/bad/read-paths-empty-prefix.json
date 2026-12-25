@@ -1,0 +1,29 @@
+{
+  "github": {
+    "gate": {
+      "hgl-project": {
+        "review_receipt": true,
+        "owner_bar": true,
+        "signoff_paths": [
+          "context/roles/designer.md"
+        ],
+        "read_paths": [
+          "context/core.md",
+          ""
+        ],
+        "units": {
+          "repository": {
+            "verdicts": [
+              "linux-x86_64"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "landing": {
+    "overriders": [
+      "operator"
+    ]
+  }
+}
