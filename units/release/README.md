@@ -234,12 +234,14 @@ Once all three hold, the run goes to GitHub, where it publishes nothing.
 - **The newest run counts,** of that workflow, started by hand on that branch at the cut, whoever
   started it. One that had failed before the unit first looked does not.
 - **It is started once.** That is written down before, so one whose answer was lost is waited for;
-  if GitHub shows none after `start_wait`, it is started again.
+  if GitHub shows none after `start_wait`, it is started again. One that GitHub refused, also by
+  its limit of requests, was not started, and is tried again until `retry_for`.
 - **One that fails gets one issue,** by the key `rehearsal:WORKFLOW:REPO:START:N`, and the run
   waits. Where its failed jobs are run again on GitHub and it passes, the run goes on. Where the
   issue is closed by a landing after the cut, that is a new cut, proven from the start; with no
   change, the workflow is started again at the same commit.
-- **One that is not over** after `timeout.REPO` stops the run; `again` waits for as long once more.
+- **One that is not over** after `timeout.REPO` stops the run; `again` waits for as long once
+  more, from then on.
 - **A sync that stops** tells of its own stop, and the run waits until one passes.
 - **The branch stays.** A new cut of the same version moves it forward, never back.
 
