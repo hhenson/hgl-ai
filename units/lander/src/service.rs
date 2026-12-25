@@ -947,17 +947,7 @@ impl Lander {
                 return self.saved_drop(repo, id, &s, no).await;
             }
             // So can one that an earlier run or another instance allowed.
-            let hub = self.hub.as_ref();
-            // Before the drop is looked for: a renewal can come between.
-            let unread = Journal::is_unread(hub, repo).await;
-            return match Journal::dropped(hub, repo, id).await {
-                Ok(Some((ask, after))) => {
-                    self.poke(Some(repo));
-                    Ok(Some(dropped(&ask, after)))
-                }
-                Err(e) if lease_lost(&e) => Ok(None),
-                _ => refused_unless(unread, no),
-            };
+            return self.dropped_before(repo, id, no).await;
         }
         let repo = ov.item.repo.as_deref().context("missing repository")?;
         let later = |e: &anyhow::Error| self.drop_later(repo, id, e);
@@ -970,7 +960,8 @@ impl Lander {
                     later(&e);
                     return Ok(None);
                 }
-                Err(e) => return Err(e),
+                // An earlier run can have saved it.
+                Err(e) => return self.dropped_before(repo, id, e).await,
             },
         };
         let r = self.repo(repo);
@@ -1099,6 +1090,27 @@ impl Lander {
                 Ok(None)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// The answer to a `drop` or `set-aside` that cannot be done now, for the reason `no`:
+    /// what an earlier run or another instance did of it, read without the lease.
+    async fn dropped_before(
+        &self,
+        repo: &str,
+        id: &str,
+        no: anyhow::Error,
+    ) -> Result<Option<Changed>> {
+        let hub = self.hub.as_ref();
+        // Before the drop is looked for: a renewal can come between.
+        let unread = Journal::is_unread(hub, repo).await;
+        match Journal::dropped(hub, repo, id).await {
+            Ok(Some((ask, after))) => {
+                self.poke(Some(repo));
+                Ok(Some(dropped(&ask, after)))
+            }
+            Err(e) if lease_lost(&e) => Ok(None),
+            _ => refused_unless(unread, no),
         }
     }
 

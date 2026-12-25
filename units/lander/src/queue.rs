@@ -295,6 +295,12 @@ pub(crate) fn spent_key(repo: &str, id: &str) -> Result<String> {
     Ok(format!("doc.lander.spent.{}.{id}", token(repo)?))
 }
 
+/// Says that a `queue-renew` refused this ask, whose request no other document has to know.
+pub(crate) fn lost_key(repo: &str, id: &str) -> Result<String> {
+    ensure!(hub::is_id(id), "invalid Land id");
+    Ok(format!("doc.lander.lost.{}.{id}", token(repo)?))
+}
+
 pub(crate) fn place_key(repo: &str, seq: u64) -> Result<String> {
     Ok(format!("doc.lander.place.{}.{seq}", token(repo)?))
 }
@@ -843,9 +849,9 @@ impl Queue {
         }
     }
 
-    /// The active entry's drop is pending no more.
-    pub(crate) fn undrop(&mut self) {
-        self.dropping = None;
+    /// The entry whose drop waits for its push to be settled.
+    pub(crate) fn dropping(&self) -> Option<&LandAsk> {
+        self.dropping.as_ref()
     }
 
     /// Match before reconciliation, while the revision is still the one

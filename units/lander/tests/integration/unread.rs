@@ -258,3 +258,26 @@ async fn a_document_beside_the_queue_that_cannot_be_read_burns_no_ask() -> Resul
     }
     Ok(())
 }
+
+/// The document of the ask's own place names no request.
+#[tokio::test]
+async fn a_place_that_names_no_request_burns_no_ask() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let all = hub.stored();
+    let requests = all.iter().filter(|s| s.place.stream == "REQ");
+    let next = requests.map(|s| s.place.seq).max().unwrap_or(0) + 1;
+    let name = format!("doc.lander.place.demo.{next}");
+    let own = fleet.hub("lander");
+    let bad = own.doc_create(&name, json!({"request":""})).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Refused, "{reply:?}");
+    assert_eq!(reply.value, Some(json!({"again":true})), "{reply:?}");
+    assert!(reply.reason.unwrap().contains(&name));
+    own.doc_delete(&name, bad).await?;
+    let again = fleet.landing().id("land-again");
+    let reply = fleet.ask("coordinator", again).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    running.stop().await?;
+    Ok(())
+}

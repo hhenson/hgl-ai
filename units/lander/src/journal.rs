@@ -663,6 +663,13 @@ impl Journal {
                 .into_iter()
                 .collect(),
         };
+        let untold: Option<String> = part(value, "untold")?;
+        let pending = queue.dropping().map(|ask| &ask.request);
+        let named = match untold.is_none() || untold.as_ref() == pending {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("no drop of it is pending")),
+        };
+        in_part("untold", named)?;
         Ok(Kept {
             queue,
             attempt,
@@ -673,7 +680,7 @@ impl Journal {
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
             renewed: part(value, "renewed")?.unwrap_or_default(),
-            untold: part(value, "untold")?,
+            untold,
         })
     }
 
@@ -853,9 +860,15 @@ impl Journal {
         hub.doc_get(&key).await?.map(beside).transpose()
     }
 
-    /// Whether the refusal of this ask is stated. After a `queue-renew` no document can know
-    /// the ask, and the hub can still give it again (hgl-ai#5258).
+    /// Whether this ask was refused, where neither the queue nor a [Spent] document knows it:
+    /// a `queue-renew` can have lost both. The hub gives an ask again until it is taken,
+    /// however old, and keeps events for a time only, so the document counts first
+    /// (hgl-ai#5258).
     async fn was_refused(&self, id: &str) -> Result<bool> {
+        let lost = queue::lost_key(&self.repo, id)?;
+        if self.hub.doc_get(&lost).await?.is_some() {
+            return Ok(true);
+        }
         let told = self.hub.fetch(&crate::standing::refused_id(id)).await?;
         Ok(told.is_some_and(|m| {
             m.place.stream == hub::EVENTS
@@ -879,7 +892,7 @@ impl Journal {
         past.newest = self.hub.doc_get(&key).await?.map(beside).transpose()?;
         let place = queue::place_key(&self.repo, msg.place.seq)?;
         if let Some(doc) = self.hub.doc_get(&place).await? {
-            let id = doc.value["request"].as_str();
+            let id = doc.value["request"].as_str().filter(|id| hub::is_id(id));
             let id = id.with_context(|| format!("{place} names no request"));
             past.place = Some(id.context(BESIDE)?.into());
         }
@@ -1027,8 +1040,8 @@ impl Journal {
         let asks = kept.queue.asks();
         kept.gates
             .retain(|gate| asks.iter().any(|ask| ask.request == gate.request));
-        let active = kept.queue.active().map(|ask| &ask.request);
-        if kept.untold.as_ref() != active {
+        let pending = kept.queue.dropping().map(|ask| &ask.request);
+        if kept.untold.as_ref() != pending {
             kept.untold = None;
         }
         kept.value()
@@ -1627,10 +1640,6 @@ impl Journal {
         };
         match record.state {
             State::Dispatched => {
-                if self.kept.untold.is_some() {
-                    // A miss can need the one place of a saved refusal.
-                    self.state_refusal().await?;
-                }
                 let (_, landed) = remote
                     .resume(&record.staged, &record.mark, &record.primary)
                     .await?;
@@ -1647,20 +1656,12 @@ impl Journal {
                     record.state = State::Landed;
                 } else {
                     if record.over.is_none() {
-                        let request = &record.ask.request;
-                        let untold = kept.untold.as_ref() == Some(request);
-                        if untold {
-                            kept.queue.undrop();
+                        if kept.untold.as_ref() == Some(&record.ask.request) {
+                            // The fence made the miss final, so a repeat states the same. The
+                            // saved refusal can be another ask's, which holds up nothing here.
+                            state_once(self.hub.as_ref(), renew::lost_event(&record.ask)).await?;
                         }
                         kept.queue.settle(&record.ask, false)?;
-                        if untold {
-                            // It ends all the same, by a refusal.
-                            let mut asks = kept.queue.asks().iter();
-                            let ask = asks.find(|a| a.request == *request);
-                            let ask = ask.context("attempt changed")?.clone();
-                            let body = renew::lost_body(&ask);
-                            kept.refusal = Some(Refusal { ask, body });
-                        }
                     }
                     record.state = State::Missed;
                 }

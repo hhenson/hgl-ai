@@ -20,8 +20,8 @@ One loop for each repository of the landing settings, beside the kit's service:
    it is not known whether the ask was saved, as long as waiting can help. Where the
    queue cannot be read for want of a right or as it is damaged, this refusal names
    the fault, and the ask can be in the queue all the same. So too where a document beside
-   the queue cannot be read, which can be of another pull request. An ask whose
-   `evt.lander.refused` is stated is not taken again under its ID.
+   the queue cannot be read, which can be of another pull request. An ask that a
+   [`queue-renew`](#a-saved-queue-that-cannot-be-read) refused is not taken again under its ID.
    Only `coordinator`, `owner` and `operator` may ask. An ask from `owner` or
    `operator` is at the owner's word: line 8 of the status names the sender and the
    thread. It goes through the same gate. An ask that `console` or `slack` made
@@ -95,7 +95,8 @@ moves to `doc.lander.spent.<repo>.<id>`: its place, its intake time, the entry t
 it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
 `doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
 head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`, and what an override dropped or set
-aside to `doc.lander.dropped.<repo>.<override id>`. Each write moves at most 32 of
+aside to `doc.lander.dropped.<repo>.<override id>`. `doc.lander.lost.<repo>.<id>` says for good
+that a `queue-renew` refused the ask. Each write moves at most 32 of
 each, so the document of an earlier lander gets smaller step by step (#3776).
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
@@ -423,8 +424,8 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   on the forge that states a landing says what landed last. If `main` holds that merge and it is
   not stated, the lander states it: mark `rules` with the units from git and no review, or of an
   override `override`, and `owner` where what was saved of the override does not read. In every
-  other case the attempt missed. So too where what reads of the attempt names another one than
-  that mark, or an operator set the marked one aside as missed: no landing is stated then.
+  other case the attempt missed. So too where any part that reads of the attempt names another
+  one than that mark, or an operator set the marked one aside as missed: no landing is stated then.
 - **The asks** stay if they read, and are judged as always. The attempt's own waits again, unless
   it landed or its drop waited. If `dropping` cannot be read, it does not wait again: ask again.
   Where no operator's drop of it is saved, it is refused as lost: at once, or where the attempt
@@ -575,7 +576,8 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   `tree` that the build states.
 - **No input of a unit** are `design/`, `docs/` and `units/<other>/`, but not
   `units/checks/` and not a unit that this one reads: `install` reads `rules`, `release`, `deploy`
-  and `seat-agy` (`reads` in `src/past.rs`; a new read of another unit needs its row there).
+  and `seat-agy`, and `tester` reads `builder` (`reads` in `src/past.rs`; a new read of another
+  unit needs its row there).
   Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,
   can be one, so the gate no longer counts.
   So can `units/builder/plans/<repo>/<unit>/`, the plan that the builder holds a first unit to.

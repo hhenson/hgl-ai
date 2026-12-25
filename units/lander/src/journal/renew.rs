@@ -132,6 +132,8 @@ struct Known {
     ask: Option<LandAsk>,
     /// It is the ask of the last attempt.
     own: bool,
+    /// The pull request that something names, also where nothing names a head.
+    pr: Option<u64>,
     /// The old queue has it as open.
     open: bool,
     /// It was refused, by whatever way.
@@ -250,12 +252,15 @@ async fn read_pages<T: DeserializeOwned>(hub: &dyn Hub, names: &[String]) -> Res
     Ok(all)
 }
 
-pub(super) fn lost_body(ask: &LandAsk) -> Value {
+/// The refusal of an ask that is lost.
+pub(super) fn lost_event(ask: &LandAsk) -> Draft {
     let end = End {
         failure: "blocked",
         kind: "BLOCKED",
     };
-    refused(ask, end, LOST, None)
+    Draft::new("evt.lander.refused", refused(ask, end, LOST, None))
+        .id(refused_id(&ask.request))
+        .about(ask.about())
 }
 
 /// The rows of a queue that name their request.
@@ -722,12 +727,16 @@ impl Sorter<'_> {
             }
         }
         for ask in read_pages::<LandAsk>(hub, &plan.lost).await? {
-            let event = Draft::new("evt.lander.refused", lost_body(&ask))
-                .id(refused_id(&ask.request))
-                .about(ask.about());
-            state_once(hub, event).await?;
+            self.mark_lost(&ask.request).await?;
+            state_once(hub, lost_event(&ask)).await?;
         }
         Ok(())
+    }
+
+    /// Keep for good that this ask was refused, so that it is not taken when it comes again.
+    async fn mark_lost(&self, id: &str) -> Result<()> {
+        let key = queue::lost_key(self.repo, id)?;
+        write_once(self.hub.as_ref(), &key, json!({"request": id})).await
     }
 
     /// What stays, what landed and what is lost. `whole`: as much as reads. Else no ask and
@@ -751,9 +760,17 @@ impl Sorter<'_> {
         {
             parts.push("through: it is not the last place of accepted".into());
         }
-        if let Err(e) = Queue::drop_target(raw, &read.asks) {
+        let target = Queue::drop_target(raw, &read.asks);
+        if let Err(e) = &target {
             parts.push(format!("dropping: {e:#}"));
         }
+        let target = target.ok().flatten().map(|ask| ask.request);
+        let untold = raw.get("untold");
+        if untold.is_some_and(|id| target.as_ref().is_none_or(|target| id != target)) {
+            parts.push("untold: no drop of it is pending".into());
+        }
+        // Where an earlier renewal wrote the drop, it does not show that of an operator.
+        let proven = target.filter(|_| untold.is_none());
 
         // A saved refusal is a decision: from then on its ask only ends. Where the decision
         // does not read, the ask is lost.
@@ -831,13 +848,13 @@ impl Sorter<'_> {
         let active = active.filter(|r| r.over.is_none()).map(|r| r.ask.clone());
         let is_active = |id: &str| active.as_ref().is_some_and(|a| a.request == id);
         let any_own = known.values().any(|k| k.own);
-        let names_drop = |id: &str| raw["dropping"]["request"] == id && raw["untold"] != id;
-        let of_lost = |k: &Known| record.is_none() && k.own && !no_drop;
-        let is_dropped = |id: &str, k: &Known| {
+        let is_known_drop = |id: &str| proven.as_deref() == Some(id) || recorded(id);
+        let may_be_dropped = |id: &str, k: &Known| {
             // Only the ask of an attempt can have a pending drop.
-            let named = names_drop(id) && (k.own || !any_own || recorded(id));
-            whole && !is_active(id) && (named || of_lost(k) && recorded(id))
+            let named = raw["dropping"]["request"] == id && (!any_own || is_known_drop(id));
+            !no_drop && !is_active(id) && (named || record.is_none() && k.own)
         };
+        let is_dropped = |id: &str, k: &Known| whole && may_be_dropped(id, k) && is_known_drop(id);
         // One that is decided ends by its own refusal, also where an override landed the head.
         let has_landed = |id: &str, k: &Known| {
             let ask = k.ask.as_ref().filter(|_| !is_decided(id));
@@ -850,7 +867,7 @@ impl Sorter<'_> {
         for ask in &read.asks {
             let id = ask.request.as_str();
             let Some(k) = known.get(id) else { continue };
-            if has_landed(id, k) || is_dropped(id, k) || of_lost(k) || !stays(ask) {
+            if has_landed(id, k) || may_be_dropped(id, k) || !stays(ask) {
                 continue;
             }
             // Its attempt is lost, also where its row does not show one under way.
@@ -919,7 +936,7 @@ impl Sorter<'_> {
         };
         let dropping = active.clone().filter(|_| !no_drop);
         let untold = dropping.as_ref().map(|ask| ask.request.clone());
-        kept.untold = untold.filter(|id| !names_drop(id) && !recorded(id));
+        kept.untold = untold.filter(|id| !is_known_drop(id));
         if refusal.is_some() {
             // The row can have another revision than the decision.
             kept.refusal = decided.as_ref().and_then(|decided| {
@@ -1030,6 +1047,8 @@ impl Sorter<'_> {
         }
         for (id, k) in &mut all {
             k.ask = ask_of(self.repo, id, raw, public, read);
+            let mut abouts = abouts(id, raw, public).into_iter();
+            k.pr = abouts.find_map(|about| about["pr"].as_u64());
         }
         if all.values().any(|k| k.ask.is_none()) {
             self.find(&mut all, raw, public).await?;
@@ -1038,6 +1057,9 @@ impl Sorter<'_> {
             let told = self.hub.fetch(&refused_id(id)).await?;
             let told = told.filter(|m| m.place.stream == hub::EVENTS);
             k.refused = told.is_some();
+            if k.refused {
+                self.mark_lost(id).await?;
+            }
         }
         Ok(all)
     }
@@ -1216,18 +1238,31 @@ impl Sorter<'_> {
         let named = attempt["ask"]["pr"] == land.pr && attempt["ask"]["head"] == land.head;
         let of_land = |a: &&LandAsk| a.pr == land.pr && a.head == land.head;
         // Any one part of the attempt can be the damaged one.
-        let same = named || attempt["nonce"] == made.nonce || attempt["staged"]["merge"] == merge;
+        let staged = &attempt["staged"];
+        let same = named
+            || attempt["nonce"] == made.nonce
+            || staged["merge"] == merge
+            || staged["pr"] == land.pr && staged["head"] == land.head;
         let owned = || known.values().filter(|k| k.own);
         let own = owned().filter_map(|k| k.ask.as_ref()).any(|a| of_land(&a));
         // Whether what is left names another attempt than the one that landed.
-        let full = |head: &Value| head.as_str().is_some_and(crate::git::full_head);
+        // Each part counts alone, as the others can be the damaged ones.
+        let other_pr = |pr: Option<u64>| pr.is_some_and(|pr| pr != land.pr);
+        let other_commit = |commit: &Value, landed: &str| {
+            let commit = commit.as_str().filter(|c| crate::git::full_head(c));
+            commit.is_some_and(|commit| commit != landed)
+        };
         let other = attempt["nonce"].as_str().is_some_and(hub::is_id)
-            || full(&attempt["staged"]["merge"])
-            || attempt["ask"]["pr"].is_u64() && full(&attempt["ask"]["head"])
-            || owned().any(|k| {
+            || other_pr(attempt["ask"]["pr"].as_u64())
+            || other_pr(staged["pr"].as_u64())
+            || other_commit(&attempt["ask"]["head"], &land.head)
+            || other_commit(&staged["head"], &land.head)
+            || other_commit(&staged["main"], &land.base)
+            || other_commit(&staged["merge"], &merge)
+            || owned().any(|k| match &k.ask {
                 // A head that is a guess names none.
-                let ask = k.ask.as_ref();
-                ask.is_some_and(|a| a.pr != land.pr || !k.latest)
+                Some(ask) => ask.pr != land.pr || !k.latest,
+                None => other_pr(k.pr),
             });
         if !same && !own && (stated || other) {
             return Ok(None);

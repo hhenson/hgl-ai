@@ -165,8 +165,8 @@ impl Lander {
         })
     }
 
-    /// The settings do not allow this request now, for this reason. What it did before
-    /// that is its answer all the same.
+    /// This request cannot be done now, for this reason: the settings do not allow it, or
+    /// there is no Git workspace. What it did before that is its answer all the same.
     async fn barred(
         &self,
         req: &Message,
@@ -296,7 +296,11 @@ impl Lander {
         // In a workspace of its own: the repository's loop can be at work.
         let again = earlier.is_some();
         let mut lane = Lane::new(repo.to_owned());
-        lane.remotes = Some(self.own_remotes(repo, &s, earlier).await?);
+        lane.remotes = match self.own_remotes(repo, &s, earlier).await {
+            Ok(remotes) => Some(remotes),
+            // An earlier run can have landed it, or left its push open.
+            Err(e) => return self.barred(req, ov, e).await,
+        };
         // It can have landed before the lander stopped.
         if let Some(settled) = self.settled(&s, &lane, &named).await? {
             keep(held, lane, &settled);

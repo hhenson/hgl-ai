@@ -748,6 +748,7 @@ async fn an_unreadable_dispatch_document_stays_as_it_is_and_its_bad_part_is_name
         ("fences", json!([{"pr":"36"}])),
         ("counted", json!({})),
         ("renewed", json!(7)),
+        ("untold", json!("other")),
         ("_lease", json!(7)),
     ] {
         let mut value = good.clone();
