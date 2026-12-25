@@ -1,0 +1,2 @@
+- Read the whole assigned diff. Hold it against the contract cards of the design, the rules of `contracts/README.md` and what the task says is to differ. A reviewer checks it for other defects apart from this. An earlier read covers its own head only.
+- Look at what each new or changed field means, who writes it and who reads it, whether every reader of the old form still works, whether a changed contract needs a new version, and whether good and bad examples show the change.
