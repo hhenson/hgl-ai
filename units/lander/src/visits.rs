@@ -189,7 +189,8 @@ impl Visits {
 
     /// Whether `pr` could have had a row lost when the visits document was rebuilt.
     fn is_unsure(&self, pr: u64) -> bool {
-        self.unsure.is_some_and(|at| at.above.is_none_or(|n| pr <= n))
+        self.unsure
+            .is_some_and(|at| at.above.is_none_or(|n| pr <= n))
     }
 
     /// Keep that the receiver does not answer about this pull request.
