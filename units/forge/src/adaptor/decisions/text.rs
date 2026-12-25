@@ -27,7 +27,7 @@ pub(super) fn comment(
     let mut page = Page {
         parts: Vec::new(),
         whole: match &figures.console_url {
-            Some(url) => format!("[thread {id}](<{url}/t/{id}>)"),
+            Some(url) => format!("[thread {id}](<{url}/#thread/{id}>)"),
             None => format!("thread {id}"),
         },
         quoted: figures.quoted,

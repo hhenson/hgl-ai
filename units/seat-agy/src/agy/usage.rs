@@ -205,30 +205,123 @@ fn agy_signed_in(success: bool, result: &serde_json::Value) -> Option<bool> {
     }
 }
 
-fn agy_login(home: &Path) -> Result<String, String> {
+/// Snapshot existing `cli-*.log` sizes by `(dev, ino)` right before `/usage` so
+/// usage attribution only reads account lines written by the current `/usage` call.
+fn snapshot_logs(home: &Path) -> Result<std::collections::HashMap<(u64, u64), u64>, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = home.join("log");
+    if dir.is_symlink() {
+        return Err("unsafe login log directory".into());
+    }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::HashMap::new());
+        }
+        Err(e) => return Err(format!("agy's logs at {}: {e}", dir.display())),
+    };
+    let mut sizes = std::collections::HashMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("agy's logs at {}: {e}", dir.display()))?;
+        let ok = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("cli-") && n.ends_with(".log"));
+        if !ok {
+            continue;
+        }
+        match std::fs::symlink_metadata(entry.path()) {
+            Ok(meta) if meta.is_file() => {
+                sizes.insert((meta.dev(), meta.ino()), meta.len());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("agy's logs at {}: {e}", dir.display())),
+        }
+    }
+    Ok(sizes)
+}
+
+fn agy_login(
+    home: &Path,
+    before: &std::collections::HashMap<(u64, u64), u64>,
+) -> Result<String, String> {
+    agy_login_with(home, before, MAX_FILE_BYTES)
+}
+
+fn agy_login_with(
+    home: &Path,
+    before: &std::collections::HashMap<(u64, u64), u64>,
+    max_bytes: u64,
+) -> Result<String, String> {
     let dir = home.join("log");
     if dir.is_symlink() {
         return Err("unsafe login log directory".into());
     }
     let logs = newest(&dir, |n| n.starts_with("cli-") && n.ends_with(".log"))
         .map_err(|e| format!("agy's logs at {}: {e}", dir.display()))?;
-    logs.iter()
+    logs.into_iter()
+        .filter_map(|(_, p)| read_new_tail(&p, before, max_bytes).ok().flatten())
         .take(AGY_LOGS_TRIED)
-        .find_map(|p| read_bounded(p).ok().and_then(|t| agy_account(&t)))
+        .find_map(|t| agy_account(&t))
         .ok_or_else(|| "agy's newest logs name no signed-in account".to_string())
 }
 
-fn read_bounded(p: &Path) -> std::io::Result<String> {
-    use std::io::Read as _;
+/// Read only bytes written since `before`, bounded to at most `max_bytes` from the end.
+/// Returns `Ok(None)` when the file has not grown since `before`.
+fn read_new_tail(
+    p: &Path,
+    before: &std::collections::HashMap<(u64, u64), u64>,
+    max_bytes: u64,
+) -> std::io::Result<Option<String>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(p)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("log is not a regular file"));
+    }
+    let len = meta.len();
+    let start = match before.get(&(meta.dev(), meta.ino())).copied() {
+        Some(prev) if len <= prev => return Ok(None),
+        Some(prev) => prev,
+        None => 0,
+    };
+    let available = len - start;
+    if available == 0 {
+        return Ok(None);
+    }
     let mut buf = Vec::new();
-    std::fs::File::open(p)?
-        .take(MAX_FILE_BYTES)
-        .read_to_end(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let drop_partial = if available > max_bytes {
+        let win_start = len - max_bytes;
+        let mut prev_byte = [0u8; 1];
+        file.seek(SeekFrom::Start(win_start - 1))?;
+        file.read_exact(&mut prev_byte)?;
+        file.take(max_bytes).read_to_end(&mut buf)?;
+        prev_byte[0] != b'\n'
+    } else {
+        if start > 0 {
+            file.seek(SeekFrom::Start(start))?;
+        }
+        file.take(max_bytes).read_to_end(&mut buf)?;
+        false
+    };
+    let slice = if drop_partial {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => &buf[i + 1..],
+            None => &[],
+        }
+    } else {
+        &buf[..]
+    };
+    Ok(Some(String::from_utf8_lossy(slice).into_owned()))
 }
 
 /// Files of `dir` whose names pass `keep`, newest first (by modification time).
-fn newest(dir: &Path, keep: impl Fn(&str) -> bool) -> std::io::Result<Vec<PathBuf>> {
+fn newest(dir: &Path, keep: impl Fn(&str) -> bool) -> std::io::Result<Vec<(SystemTime, PathBuf)>> {
     let mut found = Vec::new();
     for e in std::fs::read_dir(dir)? {
         let e = e?;
@@ -237,11 +330,11 @@ fn newest(dir: &Path, keep: impl Fn(&str) -> bool) -> std::io::Result<Vec<PathBu
             found.push((mtime(&e.path()), e.path()));
         }
     }
-    Ok(sorted(found).into_iter().map(|(_, p)| p).collect())
+    Ok(sorted(found))
 }
 
 fn mtime(p: &Path) -> SystemTime {
-    std::fs::metadata(p)
+    std::fs::symlink_metadata(p)
         .and_then(|m| m.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
@@ -303,14 +396,16 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
     {
         return Err(Skipped::new("not signed in"));
     }
+    let dir = cfg.home.join(super::auth::NATIVE);
     let src = &Sources {
         agy: &cfg.program,
         env: &cfg.env,
-        dir: &cfg.home.join(super::auth::NATIVE),
+        dir: &dir,
         timeout: cfg.usage_timeout,
         cleanup: cfg.cleanup(),
     };
     probe(src).await?;
+    let before = snapshot_logs(src.dir).map_err(|why| Skipped::new(&why))?;
     let usage = cli_output(src, &AGY_USAGE_ARGS, src.timeout).await?;
     let result: serde_json::Value = serde_json::from_slice(&usage.stdout)
         .map_err(|_| Skipped::new("agy returned an invalid usage result"))?;
@@ -323,7 +418,7 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
         .as_str()
         .ok_or_else(|| Skipped::new("agy returned no usage table"))?;
     let now = Utc::now();
-    let account = agy_login(src.dir).map_err(|why| Skipped::new(&why))?;
+    let account = agy_login(src.dir, &before).map_err(|why| Skipped::new(&why))?;
     let parsed = agy_usage(text);
     Ok(UsageRecord {
         runtime: "agy",
@@ -458,5 +553,89 @@ mod tests {
             );
             assert_eq!(agy_account(fragment), None, "{fragment}");
         }
+    }
+
+    /// #2816: read a bounded tail of newly written log bytes, keep an exact newline
+    /// boundary intact, and never attribute usage to prior-account entries even when
+    /// an old log receives a later diagnostic append.
+    #[test]
+    fn agy_login_reads_bounded_tail_and_ignores_stale_logs() {
+        use std::fs;
+        use std::io::Write as _;
+        let d = tempfile::tempdir().unwrap();
+        let log_dir = d.path().join("log");
+        fs::create_dir(&log_dir).unwrap();
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs);
+        let write_at = |name: &str, body: &str, secs: u64| {
+            let mut f = fs::File::create(log_dir.join(name)).unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.set_modified(at(secs)).unwrap();
+        };
+
+        // Account A wrote an auth line at t10, and another log has A's auth line
+        // followed by trailing diagnostics.
+        let prior = "applyAuthResult: email=prior@a.example, authMethod=consumer\n";
+        let shrink_body = format!("{prior}trailing diagnostic\n");
+        write_at("cli-old.log", prior, 10);
+        write_at("cli-shrink.log", &shrink_body, 15);
+        // Snapshot right before `/usage` (after any prior login or `models` probe).
+        let before = snapshot_logs(d.path()).unwrap();
+        // A metadata error while snapshotting fails closed instead of omitting an existing log.
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o400)).unwrap();
+            let snap = snapshot_logs(d.path());
+            fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(snap.is_err());
+        }
+        // Appending a diagnostic to A's log, or truncating only the diagnostics from
+        // an existing inode, must never attribute usage to A's earlier auth line.
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(log_dir.join("cli-old.log"))
+                .unwrap();
+            f.write_all(b"I1225 diagnostic line without auth\n")
+                .unwrap();
+            f.set_modified(at(30)).unwrap();
+        }
+        {
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(log_dir.join("cli-shrink.log"))
+                .unwrap();
+            f.set_len(prior.len() as u64).unwrap();
+            f.set_modified(at(32)).unwrap();
+        }
+        assert!(agy_login_with(d.path(), &before, 256).is_err());
+
+        // Exact boundary: prefix ending in `\n` followed by exactly `max_bytes` of a
+        // complete auth line must preserve that first complete line.
+        let exact_line = "applyAuthResult: email=exact@a.example, authMethod=consumer\n";
+        let exact_len = exact_line.len() as u64;
+        let exact_body = format!("prefix line\n{exact_line}");
+        write_at("cli-exact.log", &exact_body, 35);
+        let got = agy_login_with(d.path(), &before, exact_len).unwrap();
+        assert_eq!(got, "exact@a.example");
+        // One byte shorter cuts into the line and drops the partial first line.
+        assert!(agy_login_with(d.path(), &before, exact_len - 1).is_err());
+
+        // A large newly written log whose current sign-in appears only in the tail is read.
+        let filler = "x".repeat(200);
+        let large = format!(
+            "applyAuthResult: email=head@a.example, authMethod=consumer\n\
+             {filler}\n\
+             applyAuthResult: email=tail@a.example, authMethod=consumer\n"
+        );
+        write_at("cli-large.log", &large, 40);
+        let got = agy_login_with(d.path(), &before, 128).unwrap();
+        assert_eq!(got, "tail@a.example");
+
+        // Lines before the bounded tail window are not read.
+        let head_only =
+            format!("applyAuthResult: email=head@a.example, authMethod=consumer\n{filler}\n");
+        write_at("cli-large.log", &head_only, 40);
+        fs::remove_file(log_dir.join("cli-exact.log")).unwrap();
+        assert!(agy_login_with(d.path(), &before, 128).is_err());
     }
 }
