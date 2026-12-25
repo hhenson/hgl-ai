@@ -106,9 +106,11 @@ async fn the_service() {
     let raw = &CONTRACTS["state/doc.state.unit.v1.examples/ok/one-aside.json"];
     let one_aside: Value = serde_json::from_str(raw).unwrap();
     let prepare = |player: &mut hgl_ai_kit::testing::player::Player| {
-        player.fixtures = Fixtures::new()
-            .doc("doc.rules.v2", "rules", rules)
-            .doc("doc.state.unit.v1", "forge", one_aside);
+        player.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules).doc(
+            "doc.state.unit.v1",
+            "forge",
+            one_aside,
+        );
     };
     let start = |hub| async move {
         let channels = Box::new(|_: &_| Ok(Box::new(Taken) as Box<dyn Deliver>));

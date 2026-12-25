@@ -501,7 +501,9 @@ async fn read_unit_asides(hub: &dyn Hub, root: &str) -> hub::Result<Vec<Aside>> 
             return Ok(Vec::new());
         }
         if !schema::accepts("doc.state.unit.v1", &doc.value) || doc.value.get("part").is_some() {
-            return Err(HubError::Invalid(format!("{root} is not doc.state.unit.v1")));
+            return Err(HubError::Invalid(format!(
+                "{root} is not doc.state.unit.v1"
+            )));
         }
         let unit = doc.value["unit"].as_str().unwrap_or_default().to_owned();
         let mut items = Vec::new();
@@ -536,7 +538,9 @@ async fn read_unit_asides(hub: &dyn Hub, root: &str) -> hub::Result<Vec<Aside>> 
             return Ok(items);
         }
     }
-    Err(HubError::Invalid(format!("parts of {root} do not fit together")))
+    Err(HubError::Invalid(format!(
+        "parts of {root} do not fit together"
+    )))
 }
 
 fn push_asides(unit: &str, doc: &Value, out: &mut Vec<Aside>) {
@@ -673,7 +677,10 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {
         lines.push("Overrides:".into());
         for ov in summary.overrides.iter().take(limits.listed) {
             let line = if ov.refused > 0 {
-                format!("{} {}: {} ({} refused)", ov.unit, ov.way, ov.count, ov.refused)
+                format!(
+                    "{} {}: {} ({} refused)",
+                    ov.unit, ov.way, ov.count, ov.refused
+                )
             } else {
                 format!("{} {}: {}", ov.unit, ov.way, ov.count)
             };

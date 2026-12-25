@@ -175,7 +175,10 @@ async fn a_scheduled_digest_combines_p2_landings_overrides_and_set_aside() {
         .override_event("lander", "ov-u", "merge", "done", "now")
         .await;
     let urgent = fleet.attempts.recv().await.unwrap();
-    assert!(urgent.title.starts_with("override lander merge"), "{urgent:?}");
+    assert!(
+        urgent.title.starts_with("override lander merge"),
+        "{urgent:?}"
+    );
     fleet.settled("ov-u", "sent", "").await;
 
     // Multi-part `doc.state.unit.forge` and a withdrawn `doc.state.unit.old`.
@@ -282,7 +285,10 @@ async fn a_digest_reads_events_by_place_and_does_not_repeat_them() {
     let second = fleet.attempts.recv().await.unwrap();
     assert_eq!(second.priority, Priority::Normal);
     assert_eq!(second.link, "https://console.example/");
-    assert_eq!(second.title, "Digest: 1 landed\nLanded:\n- demo#8 (rules; owner)");
+    assert_eq!(
+        second.title,
+        "Digest: 1 landed\nLanded:\n- demo#8 (rules; owner)"
+    );
     fleet.settled("tick-digest-2", "sent", "").await;
     fleet
         .once(digest::RECORD, |v| {
@@ -350,7 +356,10 @@ async fn a_restart_before_or_after_digest_delivery_neither_loses_nor_duplicates(
     pending_gate.open();
     assert_eq!(handled(&mut up, "tick-digest-3").await, Handled::Done);
     let third = fleet.attempts.recv().await.unwrap();
-    assert_eq!(third.title, "Digest: 1 landed\nLanded:\n- demo#9 (notifier)");
+    assert_eq!(
+        third.title,
+        "Digest: 1 landed\nLanded:\n- demo#9 (notifier)"
+    );
     fleet.settled("tick-digest-3", "sent", "").await;
     settle_gate.reached().await;
     // Kill before cursor advances!
@@ -514,7 +523,10 @@ async fn invalid_landed_head_and_wrong_senders_are_refused() {
     fleet
         .publish("lander", kind, "land-zero", zero_about, body)
         .await;
-    assert!(matches!(handled(&mut up, "land-zero").await, Handled::Refused(_)));
+    assert!(matches!(
+        handled(&mut up, "land-zero").await,
+        Handled::Refused(_)
+    ));
 
     // Spoofed `evt.scheduler.tick` sender.
     let now = fleet.clock.now();
@@ -535,7 +547,10 @@ async fn invalid_landed_head_and_wrong_senders_are_refused() {
     });
     let bytes = serde_json::to_vec(&tick).unwrap();
     fleet.bus.inject("evt.scheduler.tick", bytes);
-    assert!(matches!(handled(&mut up, "spoof-tick").await, Handled::Refused(_)));
+    assert!(matches!(
+        handled(&mut up, "spoof-tick").await,
+        Handled::Refused(_)
+    ));
 
     // Spoofed `evt.owner.answer` sender.
     let ans = json!({
@@ -554,5 +569,8 @@ async fn invalid_landed_head_and_wrong_senders_are_refused() {
     });
     let bytes = serde_json::to_vec(&ans).unwrap();
     fleet.bus.inject("evt.owner.answer", bytes);
-    assert!(matches!(handled(&mut up, "spoof-ans").await, Handled::Refused(_)));
+    assert!(matches!(
+        handled(&mut up, "spoof-ans").await,
+        Handled::Refused(_)
+    ));
 }
