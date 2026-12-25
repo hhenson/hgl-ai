@@ -14,7 +14,7 @@ use crate::{
     risk::{Issues, short},
     settings::Figures,
     unread,
-    visits::{Name, Pull, Unsure},
+    visits::{Name, Pull},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{EventStep, Hub, HubError, Message, Place, Revision, Time, hub};
@@ -857,22 +857,6 @@ impl History {
         &self.head.missing
     }
 
-    /// The EVT and the highest place up to which this copy has every place from 1,
-    /// with no earlier EVT lost and no gap.
-    pub fn whole_through(&self) -> Option<(Time, u64)> {
-        self.head.before.is_none().then(|| {
-            let through = self
-                .head
-                .missing
-                .iter()
-                .map(|&(a, _)| a.saturating_sub(1))
-                .min()
-                .unwrap_or(self.head.through)
-                .min(self.head.through);
-            (self.head.made, through)
-        })
-    }
-
     /// What of EVT this copy will never have, unless it is delivered yet.
     pub(crate) fn lost(&self) -> Option<Lost> {
         let head = &self.head;
@@ -880,36 +864,6 @@ impl History {
             ranges: head.missing.iter().map(|&(a, b)| a..=b).collect(),
             remade: head.before.map(|_| head.made),
             seats: head.seats(),
-        })
-    }
-
-    /// What of EVT can have held a visit lost at `at`, if the bridge's seat
-    /// documents can still prove that a change began later (`loss.rs`).
-    pub(crate) fn unsure_lost(&self, at: Unsure) -> Option<Lost> {
-        let head = &self.head;
-        if head.made < at.made {
-            return None;
-        }
-        let seats = head.seats()?;
-        if head.made == at.made {
-            let mut ranges = Vec::new();
-            if at.after > 0 {
-                ranges.push(1..=at.after);
-            }
-            return Some(Lost {
-                ranges,
-                remade: head.before.map(|_| head.made),
-                seats: Some(seats),
-            });
-        }
-        // EVT was made again since `at`. The bridge's stream has to reach back
-        // past `at`'s EVT, not only the current one.
-        let before = head.before;
-        let covers = before.is_some_and(|b| b.made == at.made || seats <= at.made);
-        covers.then(|| Lost {
-            ranges: Vec::new(),
-            remade: Some(head.made),
-            seats: Some(seats),
         })
     }
 

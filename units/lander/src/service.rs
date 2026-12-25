@@ -1756,10 +1756,10 @@ impl Lander {
         figures: &Figures,
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
-        let (pulls, whole) = {
+        let (pulls, through) = {
             let mut history = self.history.lock().await;
             history.configure(figures);
-            (history.told(repo, &known).await?, history.whole_through())
+            (history.told(repo, &known).await?, history.through())
         };
         let known = self.visits(seen, repo).await?;
         if let Err(e) = known.forget(|pr| pulls.get(&pr) == Some(&None)).await {
@@ -1798,7 +1798,7 @@ impl Lander {
             }
         }
         unseen?;
-        if let Err(e) = self.visits(seen, repo).await?.sure(whole).await {
+        if let Err(e) = self.visits(seen, repo).await?.sure(through).await {
             *seen = None;
             return Err(e);
         }
@@ -1869,7 +1869,7 @@ impl Lander {
         let full = s.full(&ask.repo);
         let (issues, own) = risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?;
         let named: Vec<_> = own.into_iter().collect();
-        let mut asked = match self
+        let asked = match self
             .asked(&mut lane.visits, &lane.repo, remotes, (ask.pr, &named), 0)
             .await
         {
@@ -1877,50 +1877,20 @@ impl Lander {
             Ok((head, _)) => Err(format!("the source branch is at {head}")),
             Err(e) => Err(format!("{e:#}")),
         };
-        let unsure = match (&asked, &lane.visits) {
-            (Ok(_), Some(visits)) => visits.unsure_of(ask.pr),
-            _ => None,
-        };
-        let (lost, visit_lost) = {
-            let history = self.history.lock().await;
-            (
-                history.lost(),
-                unsure.and_then(|at| history.unsure_lost(at)),
-            )
-        };
-        let turns = match &lost {
+        let lost = self.history.lock().await.lost();
+        let turns = match lost {
             Some(lost) => {
-                let turns = loss::turns(self.hub.as_ref(), lost, &ask.repo, ask.task()).await?;
-                Some((lost.clone(), turns))
+                let turns = loss::turns(self.hub.as_ref(), &lost, &ask.repo, ask.task()).await?;
+                Some((lost, turns))
             }
             None => None,
         };
-        let visit_turns = match (&visit_lost, &turns) {
-            (Some(visit), Some((of, _))) if of.seats == visit.seats => None,
-            (Some(visit), _) => {
-                Some(loss::turns(self.hub.as_ref(), visit, &ask.repo, ask.task()).await?)
-            }
-            (None, _) => None,
-        };
-        let (view, task, same_visit) = {
+        let (view, task) = {
             let mut history = self.history.lock().await;
             history.configure(&s.figures);
             let view = history.view_past(target, issues, turns.as_ref()).await?;
-            let task = history.task_of(&ask.repo, ask.pr).await?;
-            let same =
-                visit_lost.is_some() && unsure.and_then(|at| history.unsure_lost(at)) == visit_lost;
-            (view, task, same)
+            (view, history.task_of(&ask.repo, ask.pr).await?)
         };
-        let proved = match (&visit_turns, &turns) {
-            (Some(t), _) | (None, Some((_, t))) => Some(t),
-            (None, None) => None,
-        };
-        if same_visit
-            && let (Ok(asked), Some(visit), Some(turns)) = (&mut asked, &visit_lost, proved)
-            && loss::proved_after(visit, turns, &view.events, &ask.repo, ask.task(), ask.pr)
-        {
-            asked.began = 0;
-        }
         let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
         Box::pin(read).await?;
         lane.unread |= !lane.mains.whole();

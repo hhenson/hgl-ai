@@ -580,7 +580,7 @@ mod tests {
         let keys = own.doc_keys(ENDED).await.unwrap();
         assert!(keys.last().unwrap()[ENDED.len()..].starts_with(LEFT));
 
-        let found = earlier(&own).await.unwrap();
+        let found = earlier(&own, &Figures::default()).await.unwrap();
         assert_eq!(
             found.before,
             Some(Before {
@@ -596,7 +596,7 @@ mod tests {
             through: 700,
         };
         leave(own.as_ref(), &[], Some(newer), t3).await.unwrap();
-        let found = earlier(&own).await.unwrap();
+        let found = earlier(&own, &Figures::default()).await.unwrap();
         assert_eq!(found.before, Some(newer));
     }
 

@@ -202,11 +202,9 @@ async fn of_unreadable_visits_the_rows_that_read_stay_and_the_others_are_noted_a
     assert_eq!(visits.note(13, "a", 2).await?, 3);
     assert_eq!(visits.began(13), Some(4));
     // One from after all those were looked at is new.
-    visits.sure(None).await?;
+    visits.sure(2).await?;
     assert_eq!(visits.unsure.unwrap().after, 3);
-    visits.sure(Some((evt.created, 2))).await?;
-    assert_eq!(visits.unsure.unwrap().after, 3);
-    visits.sure(Some((evt.created, 3))).await?;
+    visits.sure(3).await?;
     let mut visits = Visits::load(lander, "demo").await?;
     let place = event(&hub, 14, "pull-request-opened").await?.place.seq;
     visits.note(14, "a", place).await?;
@@ -214,11 +212,9 @@ async fn of_unreadable_visits_the_rows_that_read_stay_and_the_others_are_noted_a
     Ok(())
 }
 
-/// hgl-ai#5254: across an EVT remake, `sure` keeps `unsure` active so pre-existing pull
-/// requests stay uncertain, while each first-seen pull request records the rebuild point
-/// so judgement can still prove a genuinely new task began after it.
+/// Its places are lower ones, so the old place says nothing.
 #[tokio::test(start_paused = true)]
-async fn lost_visits_stay_unsure_across_an_evt_remake() -> Result<()> {
+async fn lost_visits_hold_up_no_new_pull_request_in_an_evt_made_again() -> Result<()> {
     let name = "doc.lander.visits.demo";
     let (hub, _) = MemoryHub::scripted();
     let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
@@ -227,104 +223,17 @@ async fn lost_visits_stay_unsure_across_an_evt_remake() -> Result<()> {
     }
     lander.doc_create(name, json!({"seen":1})).await?;
     let mut visits = Visits::load(lander.clone(), "demo").await?;
-    let rebuilt = visits.unsure.unwrap();
-    assert_eq!(rebuilt.after, 5);
+    assert_eq!(visits.unsure.unwrap().after, 5);
     hub.remake_stream("EVT");
     event(&hub, 12, "pull-request-read").await?;
-    let now = visits.evt().await?.created;
-    for whole in [None, Some((now, 1)), Some((rebuilt.made, 5))] {
-        visits.sure(whole).await?;
-        assert_eq!(visits.unsure, Some(rebuilt));
-    }
-    let mut visits = Visits::load(lander.clone(), "demo").await?;
-    assert_eq!(visits.unsure, Some(rebuilt));
-    visits.note(12, "a", 1).await?;
-    visits.sure(None).await?;
-    visits.sure(Some((now, 1))).await?;
-    assert_eq!(visits.unsure, Some(rebuilt));
-    assert_eq!(visits.unsure_of(12), Some(rebuilt));
-    // Re-noting the same visit keeps `unsure_of`; a second visit clears it.
-    event(&hub, 12, "pull-request-edited").await?;
-    visits.note(12, "a", 2).await?;
-    assert_eq!(visits.unsure_of(12), Some(rebuilt));
-    visits.note(12, "b", 2).await?;
-    assert_eq!(visits.began(12), Some(3));
-    assert_eq!(visits.unsure_of(12), None);
-    // Silent and newly opened pull requests both record the rebuild point on first note.
-    visits.note(50, "a", 0).await?;
-    assert_eq!(visits.began(50), Some(3));
-    assert_eq!(visits.unsure_of(50), Some(rebuilt));
-    // A refused pull request carries the rebuild point across to its first note.
-    event(&hub, 52, "pull-request-opened").await?;
-    let evt = visits.evt().await?;
-    visits.refuse(52, 3, &evt).await?;
-    let mut visits = Visits::load(lander.clone(), "demo").await?;
-    visits.note(52, "a", 3).await?;
-    assert_eq!(visits.began(52), Some(4));
-    assert_eq!(visits.unsure_of(52), Some(rebuilt));
-    // A second rebuild records the newer rebuild point for pull requests whose rows were lost.
-    let doc = lander.doc_get(name).await?.unwrap();
-    lander
-        .doc_update(name, json!({"seen":1}), doc.revision)
-        .await?;
+    visits.sure(1).await?;
     let mut visits = Visits::load(lander, "demo").await?;
-    let rebuilt_again = visits.unsure.unwrap();
-    assert_eq!(rebuilt_again.made, now);
-    assert_eq!(rebuilt_again.after, 3);
-    visits.note(52, "a", 3).await?;
-    assert_eq!(visits.unsure_of(52), Some(rebuilt_again));
-    Ok(())
-}
-
-/// hgl-ai#5254: a missing range before `unsure.after` keeps `unsure` active until filled,
-/// while recording the rebuild point on first-seen and refused pull requests.
-#[tokio::test(start_paused = true)]
-async fn lost_visits_stay_unsure_while_a_missing_range_holds_earlier_events() -> Result<()> {
-    let name = "doc.lander.visits.demo";
-    let (hub, _) = MemoryHub::scripted();
-    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
-    let mut history = crate::history::History::open(lander.clone()).await?;
-    let mut events = Vec::new();
-    for (pr, kind) in [
-        (12, "pull-request-opened"),
-        (50, "pull-request-opened"),
-        (12, "pull-request-edited"),
-    ] {
-        events.push(event(&hub, pr, kind).await?);
-    }
-    lander.doc_create(name, json!({"seen":1})).await?;
-    let mut visits = Visits::load(lander.clone(), "demo").await?;
-    let rebuilt = visits.unsure.unwrap();
-    assert_eq!(rebuilt.after, 3);
-    // EVT 2 (PR #50) is missing from history.
-    history.take(&events[0], 1 << 20).await?;
-    history.take(&events[2], 1 << 20).await?;
-    assert_eq!(history.through(), 3);
-    visits.note(12, "a", 3).await?;
-    assert_eq!(visits.began(12), Some(4));
-    assert_eq!(visits.unsure_of(12), Some(rebuilt));
-    visits.sure(history.whole_through()).await?;
-    assert_eq!(visits.unsure, Some(rebuilt));
-    // A refused PR retains the rebuild point even after `sure` clears `visits.unsure`.
-    let opened_51 = event(&hub, 51, "pull-request-opened").await?;
-    history.take(&opened_51, 1 << 20).await?;
-    let evt = visits.evt().await?;
-    visits.refuse(51, 4, &evt).await?;
-    // When PR #50 is judged without its event in history, it is not treated as first.
-    visits.note(50, "a", 0).await?;
-    assert_eq!(visits.began(50), Some(5));
-    assert_eq!(visits.unsure_of(50), Some(rebuilt));
-    // Once the missing place is delivered, sure clears unsure for later pull requests.
-    history.take(&events[1], 1 << 20).await?;
-    visits.sure(history.whole_through()).await?;
-    assert!(visits.unsure.is_none());
-    visits.note(51, "a", 4).await?;
-    assert_eq!(visits.began(51), Some(5));
-    assert_eq!(visits.unsure_of(51), Some(rebuilt));
-    let place = event(&hub, 52, "pull-request-opened").await?.place.seq;
-    visits.note(52, "a", place).await?;
-    assert_eq!(visits.began(52), Some(0));
-    assert_eq!(visits.unsure_of(52), None);
+    assert_eq!(visits.unsure.unwrap().after, 1);
+    visits.note(12, "a", 1).await?;
+    visits.sure(1).await?;
+    event(&hub, 13, "pull-request-opened").await?;
+    visits.note(13, "a", 2).await?;
+    assert_eq!((visits.began(12), visits.began(13)), (Some(2), Some(0)));
     Ok(())
 }
 
@@ -368,7 +277,7 @@ async fn a_refusal_does_not_hide_that_visits_were_lost() -> Result<()> {
     let mut visits = Visits::load(lander, "demo").await?;
     let evt = visits.evt().await?;
     visits.refuse(12, 1, &evt).await?;
-    visits.sure(Some((evt.created, 1))).await?;
+    visits.sure(1).await?;
     assert!(visits.unsure.is_none());
     visits.note(12, "a", 2).await?;
     assert_eq!(visits.began(12), Some(2));

@@ -1372,7 +1372,7 @@ async fn a_page_with_conflicting_rows_is_not_reused_when_mended() {
     let mut h = load(&hub).await;
     for _ in 0..3 {
         let m = event(&hub, "evt.forge.pr", 1).await;
-        h.take(&m, BIG).await.unwrap();
+        h.take(&m, &page(BIG)).await.unwrap();
     }
     let page = format!("{PAGES}{}", h.head.pages[0]);
     put_away_all(&hub, &mut h).await;
@@ -1395,36 +1395,6 @@ async fn a_page_with_conflicting_rows_is_not_reused_when_mended() {
     put_away_all(&hub, &mut h).await;
     let mut h = load(&hub).await;
     assert_eq!(seen(&mut h, 1).await, (vec![2, 3], vec![(4, h.through())]));
-}
-
-/// hgl-ai#5254.
-#[tokio::test]
-async fn whole_through_stops_at_missing_ranges_and_is_none_after_remake() {
-    let (hub, _) = MemoryHub::scripted();
-    let mut all = Vec::new();
-    for _ in 0..5 {
-        all.push(event(&hub, "evt.forge.pr", 1).await);
-    }
-    let mut h = load(&hub).await;
-    let made = h.made();
-    assert_eq!(h.whole_through(), Some((made, 0)));
-    h.take(&all[0], BIG).await.unwrap();
-    h.take(&all[4], BIG).await.unwrap();
-    assert_eq!(h.missing(), [(2, 4)]);
-    assert_eq!(h.whole_through(), Some((made, 1)));
-    h.take(&all[2], BIG).await.unwrap();
-    assert_eq!(h.whole_through(), Some((made, 1)));
-    h.take(&all[1], BIG).await.unwrap();
-    assert_eq!(h.whole_through(), Some((made, 3)));
-    h.take(&all[3], BIG).await.unwrap();
-    assert_eq!(h.whole_through(), Some((made, 5)));
-
-    hub.remake_stream("EVT");
-    let mut h = load(&hub).await;
-    let after = event(&hub, "evt.forge.pr", 2).await;
-    h.take(&after, BIG).await.unwrap();
-    assert_eq!(h.through(), 1);
-    assert_eq!(h.whole_through(), None);
 }
 
 /// hgl-ai#5259. The hub has none of the places that the lander acknowledged.
