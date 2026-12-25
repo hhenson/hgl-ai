@@ -2870,7 +2870,10 @@ mod tests {
         let nonce = new_nonce().unwrap();
         // The kernel hides the environment of a program that its user may not read.
         let helper = dir.path().join("cat");
-        std::fs::copy("/bin/cat", &helper).unwrap();
+        // Not copied here: a child that another test forks meanwhile would hold the file open
+        // for writing until its `exec`, and the helper could not start (ETXTBSY).
+        let copied = Command::new("cp").arg("/bin/cat").arg(&helper).status();
+        assert!(copied.unwrap().success());
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o111)).unwrap();
         let (hello, end) = (dir.path().join("hello"), dir.path().join("end"));
         std::fs::write(&hello, "x").unwrap();

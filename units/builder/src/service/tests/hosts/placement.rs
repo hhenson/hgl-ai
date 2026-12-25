@@ -544,7 +544,7 @@ async fn fewer_packages_of_the_same_commit_do_not_take_a_passed_request() {
     }
 }
 
-/// `worker` beside a command that may still write anywhere, so it can make no new checkout.
+/// `worker` beside a command that may still write, which keeps it from a new checkout.
 async fn refusing(worker: &Worker) -> Worker {
     use crate::exec::record::{Container, Record, Records};
     let mut lane = Lane::for_shell(worker.lane.cfg.clone()).await.unwrap();
@@ -569,7 +569,8 @@ async fn refusing(worker: &Worker) -> Worker {
     );
     lane.exec = Arc::new(local.on_platform(Platform::Linux).beside_service());
     lane.arch = "x86_64".into();
-    lane.look_new();
+    // The look itself needs a tree (`hosts/away.rs` has one).
+    lane.refuse_new();
     assert!(lane.refuses());
     Worker::new(lane)
 }

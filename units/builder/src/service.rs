@@ -986,7 +986,8 @@ impl Worker {
             // Recovery may have finished a build without waking its peers.
             owner::replace(h.as_ref(), landing::WAKE, json!({})).await?;
         }
-        self.resume_landings(h.as_ref()).await
+        self.look_at_landings(h.as_ref()).await;
+        Ok(())
     }
     /// One record that cannot be settled must not keep the others waiting.
     async fn pass_over(&self, h: &dyn Hub, id: &str, error: anyhow::Error) -> Result<()> {
@@ -1120,6 +1121,12 @@ impl Worker {
                     // again (`waits.kept_retry`).
                     Err(error) => tracing::warn!(%id, %error, "cannot free a checkout yet"),
                 }
+            }
+            // The hub may not have taken the last progress of the build.
+            if let Some(crate::lane::Unsupervised(last)) = error.and_then(|e| e.downcast_ref())
+                && !last.steps.is_empty()
+            {
+                d.value["steps"] = json!(crate::summary::portable(last).steps);
             }
             cut_short(&mut d.value);
             // Checkout can be the first time we see the requested steps.

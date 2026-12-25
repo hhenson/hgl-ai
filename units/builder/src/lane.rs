@@ -246,6 +246,12 @@ pub(crate) fn task_issue(r: &Value) -> Option<u64> {
 #[error("{0}")]
 pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 
+/// The build has no verdict. The summary has what is known of its steps, such as a failure
+/// whose retry could not start.
+#[derive(Debug, thiserror::Error)]
+#[error("executor lost supervision")]
+pub(crate) struct Unsupervised(pub Box<Summary>);
+
 pub struct Prepared {
     pub checked_base: String,
     pub work_key: String,
@@ -718,6 +724,12 @@ impl Lane {
     /// Its `changed` returns when a look found otherwise than the one before.
     pub(crate) fn refusal_changes(&self) -> tokio::sync::watch::Receiver<bool> {
         self.refuses.subscribe()
+    }
+
+    /// As after a look that found that no new checkout can be made.
+    #[cfg(test)]
+    pub(crate) fn refuse_new(&self) {
+        self.refuses.send_replace(true);
     }
 
     /// This lane as the proxy of an executor that is not connected.
@@ -1353,7 +1365,10 @@ impl Lane {
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
-            bail!("executor lost supervision")
+            let last = counted(&summary);
+            // For the readers of its logs. The record can miss this one: the error has it too.
+            progress(&last);
+            return Err(Unsupervised(Box::new(last)).into());
         }
         summary.total_steps = Some(total);
         let running = |s: &Summary| Summary {
