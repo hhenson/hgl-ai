@@ -262,6 +262,104 @@ async fn state_priority_and_cost_are_read_from_the_producers() {
 }
 
 #[tokio::test]
+async fn status_lists_the_tasks_of_a_repository_and_a_state() {
+    use hgl_ai_kit::command::{EXIT_USAGE, exit_code_for};
+    let (_, c) = context();
+    let p = Projector::default();
+    let closed = example("evt.forge.issue.v1", "closed");
+    let mut other = closed.clone();
+    other["env"]["about"]["repo"] = json!("demo");
+    apply(&p, &c, closed, 1).await;
+    apply(&p, &c, other, 2).await;
+    apply(&p, &c, example("evt.builder.progress.v1", "step-starts"), 3).await;
+    apply(&p, &c, example("evt.bridge.host.v1", "host"), 4).await;
+    let all = command::run(c.hub.as_ref(), &args(&["status"]))
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(all["tasks"].as_array().unwrap().len(), 3);
+    let (done, building) = ("hgl-ai#2385", "hgl-ai#2448");
+    let cases: [(&[&str], &[&str]); 7] = [
+        (&["--repo", "hgl-ai"], &[done, building]),
+        (&["--repo", "demo"], &["demo#2385"]),
+        (&["--repo", "none"], &[]),
+        (&["--state", "DONE"], &["demo#2385", done]),
+        (&["--state", "building"], &[building]),
+        (&["--repo", "hgl-ai", "--state", "DONE"], &[done]),
+        (&["--state", "BUILDING", "--repo", "demo"], &[]),
+    ];
+    for (options, wanted) in cases {
+        let line = args(&[&["status"][..], options].concat());
+        let shown = command::run(c.hub.as_ref(), &line).await.unwrap();
+        let mut names: Vec<_> = shown.value["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| format!("{}#{}", t["repo"].as_str().unwrap(), t["issue"]))
+            .collect();
+        names.sort();
+        assert_eq!(names, wanted, "{options:?}");
+        for name in ["demo#2385", done, building] {
+            let listed = shown.text.lines().any(|l| l.starts_with(name));
+            assert_eq!(listed, wanted.contains(&name), "{options:?}: {name}");
+        }
+        // Only the tasks are filtered.
+        for rest in ["hosts", "seats", "aside", "overrides"] {
+            assert_eq!(shown.value[rest], all[rest], "{options:?}");
+        }
+    }
+    let refused: [&[&str]; 11] = [
+        &["--repo"],
+        &["--state"],
+        &["--other"],
+        &["--other", "x"],
+        &["--repo", "--state"],
+        &["--repo", "demo#2385"],
+        &["--repo", ""],
+        &["--state", "LOST"],
+        &["--repo", "demo", "--repo", "hgl-ai"],
+        &["--state", "DONE", "--state", "DONE"],
+        &["demo#2385", "--repo", "demo"],
+    ];
+    for options in refused {
+        let line = args(&[&["status"][..], options].concat());
+        let why = command::run(c.hub.as_ref(), &line).await.unwrap_err();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{options:?}: {why}");
+    }
+}
+
+#[tokio::test]
+async fn status_of_a_task_starts_with_its_state_and_cost() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let line = args(&["status", "hgl-ai#2448"]);
+    apply(&p, &c, example("evt.builder.progress.v1", "step-starts"), 1).await;
+    let shown = command::run(c.hub.as_ref(), &line).await.unwrap();
+    let first = shown.text.lines().next().unwrap();
+    assert!(first.starts_with("hgl-ai#2448 BUILDING "), "{first}");
+    assert!(!first.contains("cost"), "{first}");
+
+    let mut cost = example("evt.usage.cost.v1", "two-workers-one-bound-again");
+    apply(&p, &c, cost.clone(), 2).await;
+    let shown = command::run(c.hub.as_ref(), &line).await.unwrap();
+    let first = shown.text.lines().next().unwrap();
+    let stated = " cost 5.31 USD, 222100 tokens in, 29200 out";
+    assert!(first.ends_with(stated), "{first}");
+    // The value is still the list of rows, and each has its line.
+    let rows = get(&c, "timeline.hgl-ai.2448").await["rows"].clone();
+    assert_eq!(shown.value, rows);
+    let lines = shown.text.lines().count();
+    assert_eq!(lines, rows.as_array().unwrap().len() + 1);
+
+    cost["body"]["cost"] = json!({"input_tokens":222100,"output_tokens":29200});
+    apply(&p, &c, cost, 3).await;
+    let shown = command::run(c.hub.as_ref(), &line).await.unwrap();
+    let first = shown.text.lines().next().unwrap();
+    let stated = " cost 222100 tokens in, 29200 out";
+    assert!(first.ends_with(stated), "{first}");
+}
+
+#[tokio::test]
 async fn zero_head_cannot_end_a_task() {
     let (_, c) = context();
     let mut v = example("evt.lander.landed.v1", "by-rules");
