@@ -3,7 +3,7 @@
 //! that the next cut has to hold. The run's document says what is proven; this one keeps a
 //! restart from asking twice. No other unit reads it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use hgl_ai_kit::{Hub, hub::Revision, key_token};
@@ -40,6 +40,14 @@ pub struct Waits {
     /// same id and withdraws it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<AskedQuestion>,
+    /// Issues seen during this run with the label `release-blocker`, `bug`, or a P1 title, so
+    /// an edit or reopen followed by a hand close between looks still leaves a blocker cause.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub known_blockers: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub known_bugs: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub known_p1: BTreeSet<u64>,
 }
 
 /// The question that this run asked, written before its event goes out and after it.
@@ -48,6 +56,8 @@ pub struct AskedQuestion {
     pub id: String,
     pub ask_event: String,
     pub sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdraw: Option<WithdrawEvent>,
 }

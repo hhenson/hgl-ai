@@ -99,11 +99,14 @@ impl Case {
 
     /// The proofs, the reviews and the blockers hold at the run's cut, and it waits for nothing.
     async fn proven(&self) {
-        let run = loop {
-            let run = self.bench.run("hgraph").await;
-            let proofs = run["proofs"].as_array().cloned().unwrap_or_default();
-            let mut missing = proofs.is_empty();
-            for proof in &proofs {
+        let builds_ready = async |run: &Value| {
+            let Some(proofs) = run["proofs"].as_array() else {
+                return false;
+            };
+            if proofs.is_empty() {
+                return false;
+            }
+            for proof in proofs {
                 if let Some(id) = proof["build"].as_str()
                     && self
                         .bench
@@ -113,14 +116,21 @@ impl Case {
                         .unwrap()
                         .is_none()
                 {
-                    missing = true;
+                    return false;
                 }
             }
-            if !missing {
-                break run;
-            }
-            self.look().await;
+            true
         };
+        let mut run = self.bench.run("hgraph").await;
+        if !builds_ready(&run).await {
+            // `Fleet::request` writes each build document before replying; a one-shot hub cut
+            // during `prove` can interrupt at most one look.
+            run = self.look().await;
+            if !builds_ready(&run).await {
+                run = self.look().await;
+            }
+        }
+        assert!(builds_ready(&run).await, "{run}");
         let commit = run["commit"].as_str().unwrap().to_owned();
         let status = json!({
             "context": "windows",

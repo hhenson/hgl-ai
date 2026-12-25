@@ -347,7 +347,7 @@ No look, tick or restart repeats it. The notifier's part is not here.
 | `need` | Repository and version or commit | After `stop_wait` | It is there |
 | `setting`, `unread` | The setting, label or read | After `stop_wait` | A look finds it there |
 | `unread` | `run`, `waits` | At once | The run is ended, or it can be read |
-| `not_served` | `question`; the reason says when every check held, and what to see to before a release by hand | After `stop_wait` | The run is ended, or a later version goes on |
+| `not_served` | `tag`; the reason says when the recheck held (or waivers were approved) and that this version does not tag or publish yet | After `stop_wait` | The run is ended, or a later version goes on |
 | `foreign_commit`, `other_tree`, `no_main`, `pin`, `submodule`, `limit`, `wrong` | The commit, the repository, the path, or what was done and the status | When the sync stops | A sync passes, or comes past the check that stopped it |
 
 - **A stop that comes back is new** once the unit has found it gone, also if it looks the same.
@@ -472,7 +472,7 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
 | A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository; `withdraw` where the list does not send it there |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |
 | A proof failed or its commit status is missing, a landing has no review, a blocker is open, the rehearsal failed; each with its issue | `hgl-ai release override publish REPO COMMIT` |
-| Every check held, which is as far as this version goes. The proofs and the blockers are not looked at again before hgl-ai#4354, so it says when that was and what to see to first | The owner's own release command (hgl-ai#4340), then `hgl-ai release withdraw REPO` |
+| Every check held at the recheck (or the owner approved waived items), and the run is in `publishing` before the tag, which is as far as this version goes | Release by hand (hgl-ai#4340), then `hgl-ai release withdraw REPO` |
 | The run cannot be read | `hgl-ai release withdraw REPO`, or `abandon REPO VERSION` |
 | No run could be started | `hgl-ai release prepare REPO`, once the reason is mended |
 | It is not known which landing GitHub's last tag stands for | `hgl-ai release override base REPO COMMIT TAG` |

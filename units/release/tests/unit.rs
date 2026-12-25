@@ -463,7 +463,7 @@ fn the_plan_has_the_steps_of_each_repository() {
         let entry = list.release(repo).unwrap();
         let mut before = first.to_vec();
         before.extend(rehearsed.then_some("rehearsal"));
-        before.push("question");
+        before.extend(["recheck", "question"]);
         assert_eq!(names(&plan::before(entry)), before, "{repo}");
         let after = [&["recheck", "tag"][..], &published, &last].concat();
         assert_eq!(names(&plan::after(entry)), after, "{repo}");
@@ -482,7 +482,9 @@ fn the_plan_names_what_the_list_names() {
         "after each release of hgraph",
         "before publishing; nothing is published:",
         "publishing:",
+        "no open P1 bug or issue with the label release-blocker",
         "only where approval is owner",
+        "checked again before the tag:",
     ] {
         assert!(compiler.text.contains(part), "{part}: {}", compiler.text);
     }

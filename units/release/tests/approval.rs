@@ -2,8 +2,13 @@
 //! (hgl-ai#4354; the design on hgl-ai#4341, sections 3, 6 and 7). Time is the scripted
 //! clock's, and nothing here sleeps or starts a program.
 
-use std::{cell::Cell, fs, sync::Arc};
+use std::{
+    cell::Cell,
+    fs,
+    sync::{Arc, Mutex},
+};
 
+use async_trait::async_trait;
 use chrono::Duration;
 use futures::StreamExt as _;
 use hgl_ai_kit::{
@@ -14,9 +19,11 @@ use hgl_ai_kit::{
 use hgl_ai_release::{
     figures::Live,
     installed::Installed,
-    prepare::{Act, Asked, Started},
+    prepare::{Act, Asked, Preparer, Started},
     revoked::Rules,
-    schema, service, status,
+    schema, service,
+    sources::{Github, Tagged, WorkflowRun},
+    status,
 };
 use serde_json::{Value, json};
 
@@ -27,7 +34,7 @@ mod inputs;
 #[path = "support/world.rs"]
 mod world;
 use fleet::{Fleet, event, example, head, landed, receipt};
-use world::{Bench, step};
+use world::{Bench, World, step};
 
 const BASE_SETTINGS: &str = "status_by = [\"windows-check\"]\n\
      [release.prepare.gate]\nhgraph = [\"linux-x86_64\"]\n";
@@ -132,6 +139,7 @@ impl Case {
         let path = match kind {
             "issue-closed" => "forge/evt.forge.issue.v1.examples/ok/closed.json",
             "issue-labelled" => "forge/evt.forge.issue.v1.examples/ok/labelled.json",
+            "issue-edited" => "forge/evt.forge.issue.v1.examples/ok/edited.json",
             _ => "forge/evt.forge.issue.v1.examples/ok/opened.json",
         };
         let mut whole = example(path);
@@ -461,7 +469,8 @@ async fn row_4_override_publish_asks_with_missing_whatever_the_setting() {
             case.bench.board.lock().unwrap().no_label = vec!["bug".into()];
         }
         case.prepare().await;
-        // Simulate R10 (`override publish`) setting `proof` and `blockers` aside with `missing`.
+        // Simulate R10 (`override publish`) setting `proof` and `blockers` aside with `missing`,
+        // while `reviews`, `sync`, and `rehearsal` are genuinely done.
         let override_id = new_id();
         case.bench
             .change("hgraph", |run| {
@@ -472,10 +481,13 @@ async fn row_4_override_publish_asks_with_missing_whatever_the_setting() {
                         "name": "proof", "state": "set_aside",
                         "at": "20261224T060000Z", "override": override_id,
                     },
+                    { "name": "reviews", "state": "done", "at": "20261224T060000Z" },
                     {
                         "name": "blockers", "state": "set_aside",
                         "at": "20261224T060000Z", "override": override_id,
                     },
+                    { "name": "sync", "state": "done", "at": "20261224T060000Z" },
+                    { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
                 ]);
                 run["missing"] = json!(["The proof on windows-x86_64 failed."]);
                 run["override"] = json!(override_id);
@@ -509,6 +521,14 @@ async fn row_4_override_publish_asks_with_missing_whatever_the_setting() {
                     .iter()
                     .any(|m| m == "The known open P1 bugs could not be read."),
                 "{missing:?}"
+            );
+            // Persisted in `doc.release.run.missing` as well as on the question card.
+            let stored = run["missing"].as_array().unwrap();
+            assert!(
+                stored
+                    .iter()
+                    .any(|m| m == "The known open P1 bugs could not be read."),
+                "{stored:?}"
             );
         }
 
@@ -681,7 +701,8 @@ async fn setting_changed_to_owner_before_tag_asks_and_after_tag_does_not() {
     assert_eq!(run["state"], "publishing");
     assert_eq!(run["approval"], "owner");
 
-    // Once `tag` step is present, changing approval does not re-ask.
+    // A restart after writing `tag = open` but before the tag exists on GitHub still
+    // enforces a new `approval = owner` requirement (and clears the unmade `tag` step).
     let case = Case::new(Some("none")).await;
     case.prepare().await;
     case.all_pass().await;
@@ -695,9 +716,43 @@ async fn setting_changed_to_owner_before_tag_asks_and_after_tag_does_not() {
         .await;
     case.set_approval(Some("owner"));
     let run = case.look().await;
-    assert_eq!(run["state"], "publishing");
-    assert_eq!(run["approval"], "none");
-    assert!(case.questions().is_empty());
+    assert_eq!(run["state"], "asked");
+    assert!(run.get("approval").is_none());
+    assert!(
+        !run["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "tag")
+    );
+    assert_eq!(case.questions().len(), 1);
+
+    // Once the tag is actually made on GitHub (even with `tag = open` before `done` is
+    // written) or `tag = done`, changing approval does not re-ask.
+    for tag_state in ["open", "done"] {
+        let case = Case::new(Some("none")).await;
+        case.prepare().await;
+        let run = case.all_pass().await;
+        let commit = run["commit"].as_str().unwrap().to_owned();
+        if tag_state == "open" {
+            case.bench
+                .world
+                .publish("hgraph", "0.9.42", &commit, case.bench.now());
+        }
+        case.bench
+            .change("hgraph", |run| {
+                run["steps"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({ "name": "tag", "state": tag_state, "at": "20261224T060000Z" }));
+            })
+            .await;
+        case.set_approval(Some("owner"));
+        let run = case.look().await;
+        assert_eq!(run["state"], "publishing", "{tag_state}");
+        assert_eq!(run["approval"], "none", "{tag_state}");
+        assert!(case.questions().is_empty(), "{tag_state}");
+    }
 }
 
 // --- Invalidation: P1 bug, release-blocker (#4524 point A), proof replaced, review revoked
@@ -1057,4 +1112,610 @@ async fn service_handles_evt_owner_answer_end_to_end() {
             break;
         }
     }
+}
+
+// --- Review regressions: fresh settings, proof replacement, blockers, overrides, crash safety
+
+struct HookGithub {
+    inner: World,
+    on_tags: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[async_trait]
+impl Github for HookGithub {
+    async fn tags(&self, repo: &str) -> anyhow::Result<Vec<String>> {
+        if let Some(hook) = self.on_tags.lock().unwrap().take() {
+            hook();
+        }
+        self.inner.tags(repo).await
+    }
+
+    async fn tagged(&self, repo: &str, tag: &str) -> anyhow::Result<Tagged> {
+        self.inner.tagged(repo, tag).await
+    }
+
+    async fn on_main(&self, repo: &str, commit: &str) -> anyhow::Result<bool> {
+        self.inner.on_main(repo, commit).await
+    }
+
+    async fn is_synced(&self, repo: &str, main: &str) -> anyhow::Result<bool> {
+        self.inner.is_synced(repo, main).await
+    }
+
+    async fn bring_up(&self, repo: &str, main: &str, by: &str) -> anyhow::Result<String> {
+        self.inner.bring_up(repo, main, by).await
+    }
+
+    async fn take_main(&self, repo: &str) -> anyhow::Result<String> {
+        self.inner.take_main(repo).await
+    }
+
+    async fn branch(&self, repo: &str, branch: &str, commit: &str) -> anyhow::Result<()> {
+        self.inner.branch(repo, branch, commit).await
+    }
+
+    async fn rehearsal(
+        &self,
+        repo: &str,
+        workflow: &str,
+        branch: &str,
+        commit: &str,
+    ) -> anyhow::Result<Option<WorkflowRun>> {
+        self.inner.rehearsal(repo, workflow, branch, commit).await
+    }
+
+    async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> anyhow::Result<()> {
+        self.inner.rehearse(repo, workflow, branch).await
+    }
+}
+
+/// Changing `approval` while `recheck` is in flight takes effect before the decision is saved,
+/// in both directions (`none -> owner` and `owner -> none`).
+#[tokio::test]
+async fn setting_changed_mid_recheck_takes_effect_immediately() {
+    for (initial, changed, expected_state, expected_questions) in [
+        ("none", "owner", "asked", 1usize),
+        ("owner", "none", "publishing", 0usize),
+    ] {
+        let case = Case::new(Some(initial)).await;
+        case.bench.world.rehearsals("hgraph", |r| {
+            r.there = false;
+            r.ends = None;
+        });
+        case.bench.world.push("hgraph", &case.first);
+        case.prepare().await;
+        let run = case.all_pass().await;
+        assert_eq!(step(&run, "rehearsal")["state"], "open");
+        case.bench
+            .world
+            .rehearsals("hgraph", |r| r.runs[0].3 = Some("success"));
+
+        let file = case.bench.file();
+        let next_settings = format!(
+            "[release.prepare]\nserves = [\"hgraph\"]\n{}",
+            settings_for(Some(changed))
+        );
+        let hooked = Arc::new(HookGithub {
+            inner: case.bench.world.clone(),
+            on_tags: Mutex::new(Some(Box::new(move || {
+                fs::write(&file, &next_settings).unwrap();
+            }))),
+        });
+        let preparer = Preparer::new(
+            Arc::new(case.bench.unit()),
+            case.bench.list.clone(),
+            Arc::new(Live::new(Some(case.bench.file()))),
+            Arc::new(case.bench.world.clone()),
+            hooked,
+            Rules::new(Some(case.bench.file())),
+        );
+        preparer.advance_all().await;
+
+        let run = case.bench.run("hgraph").await;
+        assert_eq!(run["state"], expected_state, "{initial} -> {changed}");
+        assert_eq!(
+            case.questions().len(),
+            expected_questions,
+            "{initial} -> {changed}"
+        );
+    }
+}
+
+/// Replacing a proof's build or test run with a *passing* successor before `yes` still
+/// withdraws the original question and asks anew with the new proof ids.
+#[tokio::test]
+async fn proof_replaced_by_passing_successor_before_yes_withdraws_and_asks_anew() {
+    for kind in ["build", "run"] {
+        let case = Case::new(Some("owner")).await;
+        case.prepare().await;
+        let run = case.all_pass().await;
+        assert_eq!(run["state"], "asked", "{kind}");
+        let old_qid = run["question"]["id"].as_str().unwrap().to_owned();
+        let old_build = row(&run, "linux-x86_64")["build"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let old_run = row(&run, "linux-x86_64")["run"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (expected_build, expected_run) = if kind == "build" {
+            let new_build = case.fleet.fresh(&case.bench, &old_build).await;
+            case.fleet.built(&new_build, |_| {}).await;
+            let new_run = case.fleet.tested(&case.bench, &new_build, |_| {}).await;
+            (new_build, new_run)
+        } else {
+            let new_run = case.fleet.tested(&case.bench, &old_build, |_| {}).await;
+            let by = json!({ "by": new_run, "override": "fresh" });
+            case.fleet
+                .change_run(&old_run, |r| r["replaced"] = by)
+                .await;
+            (old_build.clone(), new_run)
+        };
+
+        let run = case.look().await;
+        assert_eq!(run["state"], "asked", "{kind}");
+        let new_qid = run["question"]["id"].as_str().unwrap().to_owned();
+        assert_ne!(new_qid, old_qid, "{kind}");
+        assert_eq!(row(&run, "linux-x86_64")["build"], expected_build, "{kind}");
+        assert_eq!(row(&run, "linux-x86_64")["run"], expected_run, "{kind}");
+
+        let qs = case.questions();
+        assert_eq!(qs.len(), 3, "{kind}: {qs:?}");
+        assert_eq!(qs[1].1, old_qid);
+        assert_eq!(qs[1].2["type"], "withdraw");
+        assert_eq!(qs[2].1, new_qid);
+        assert_eq!(qs[2].2["type"], "ask");
+        let proofs = qs[2].2["release"]["proofs"].as_array().unwrap();
+        let linux = proofs
+            .iter()
+            .find(|p| p["platform"] == "linux-x86_64")
+            .unwrap();
+        assert!(
+            linux["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("build {expected_build}, run {expected_run}")),
+            "{linux}"
+        );
+    }
+}
+
+/// Blocker events between looks: (1) a `bug` retitled P1 and closed by hand between looks,
+/// and (2) a previously closed blocker reopened and closed again between looks, both move
+/// the cut to present `main` (#4524 point A).
+#[tokio::test]
+async fn blocker_retitled_p1_or_reopened_and_closed_between_looks_moves_cut() {
+    // 1. An open `bug` is retitled P1 and closed by hand between looks while `asked`.
+    let case = Case::new(Some("owner")).await;
+    case.open_issue(710, "Minor glitch", &["bug"]);
+    case.prepare().await;
+    let run = case.all_pass().await;
+    assert_eq!(run["state"], "asked");
+    let newer = case.fix(4, None).await;
+    case.open_issue(710, "[P1] Crash on startup", &["bug"]);
+    case.issue_event("issue-edited", 710, Some("[P1] Crash on startup"), &[])
+        .await;
+    case.remove_issue(710);
+    case.issue_event("issue-closed", 710, None, &[]).await;
+
+    let run = case.look().await;
+    assert_eq!(run["state"], "preparing");
+    assert_eq!(run["commit"], newer);
+
+    // 2. A blocker that was closed earlier (no landings then, so its cause was cleared) is
+    //    reopened and closed again between looks after a newer landing.
+    let case = Case::new(Some("owner")).await;
+    case.open_issue(711, "Initial blocker", &["release-blocker"]);
+    case.prepare().await;
+    let _ = case.all_pass().await;
+    // Close #711 while nothing has landed -> cut stays and blocker cause is cleared.
+    case.remove_issue(711);
+    case.issue_event("issue-closed", 711, None, &[]).await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    assert_eq!(run["commit"], case.first);
+
+    // Now land PR #4, reopen #711, and close it again between looks.
+    let newer = case.fix(4, None).await;
+    case.open_issue(711, "Initial blocker", &["release-blocker"]);
+    case.issue_event("issue-opened", 711, Some("Initial blocker"), &[])
+        .await;
+    case.remove_issue(711);
+    case.issue_event("issue-closed", 711, None, &[]).await;
+
+    let run = case.look().await;
+    assert_eq!(run["state"], "preparing");
+    assert_eq!(run["commit"], newer);
+}
+
+/// Under `override publish` with `blockers` set aside, a new `release-blocker` or P1 bug
+/// appearing while `asked` (or after `yes` before `tag`) withdraws/drops the old question
+/// and asks anew naming the new blocker/P1, persisting `missing` in `doc.release.run`.
+#[tokio::test]
+async fn override_publish_reasks_when_bugs_or_blockers_change_before_tag() {
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    let override_id = new_id();
+    case.bench
+        .change("hgraph", |run| {
+            run["steps"] = json!([
+                { "name": "version", "state": "done", "at": "20261224T060000Z" },
+                { "name": "needs", "state": "done", "at": "20261224T060000Z" },
+                {
+                    "name": "proof", "state": "set_aside",
+                    "at": "20261224T060000Z", "override": override_id,
+                },
+                { "name": "reviews", "state": "done", "at": "20261224T060000Z" },
+                {
+                    "name": "blockers", "state": "set_aside",
+                    "at": "20261224T060000Z", "override": override_id,
+                },
+                { "name": "sync", "state": "done", "at": "20261224T060000Z" },
+                { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
+            ]);
+            run["missing"] = json!(["The proof on windows-x86_64 failed."]);
+            run["override"] = json!(override_id);
+        })
+        .await;
+
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qid1 = run["question"]["id"].as_str().unwrap().to_owned();
+
+    // A new `release-blocker` appears while `asked`: old question is withdrawn and a new one
+    // names the blocker both on the card and in `doc.release.run.missing`.
+    case.open_issue(720, "Hold the release", &["release-blocker"]);
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qid2 = run["question"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(qid2, qid1);
+    assert!(
+        run["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().is_some_and(|s| s.contains("hgraph#720"))),
+        "{run}"
+    );
+    let qs = case.questions();
+    assert_eq!(qs.len(), 3, "{qs:?}");
+    assert_eq!(qs[1].1, qid1);
+    assert_eq!(qs[1].2["type"], "withdraw");
+    assert_eq!(qs[2].1, qid2);
+    assert!(
+        qs[2].2["release"]["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().is_some_and(|s| s.contains("hgraph#720")))
+    );
+
+    // Owner approves `qid2`, then a new P1 bug appears before `tag`: the old `yes` does not
+    // stand and a fresh question is asked naming the P1 bug.
+    case.say_yes(&qid2).await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "publishing");
+
+    case.open_issue(721, "[P1] Memory corruption", &["bug"]);
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    let qid3 = run["question"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(qid3, qid2);
+    let qs = case.questions();
+    assert_eq!(qs.len(), 4);
+    assert_eq!(
+        qs[3].2["release"]["known_bugs"],
+        json!([{ "repo": "hgraph", "issue": 721, "title": "[P1] Memory corruption" }])
+    );
+}
+
+/// Removing the landing row for a previously reviewed change while `asked` withdraws the
+/// question and reopens `reviews`.
+#[tokio::test]
+async fn removing_landing_row_while_asked_withdraws_and_reopens_reviews() {
+    let case = Case::new(Some("owner")).await;
+    case.prepare().await;
+    let run = case.all_pass().await;
+    assert_eq!(run["state"], "asked");
+    let qid = run["question"]["id"].as_str().unwrap().to_owned();
+
+    let key = "doc.release.landing.hgraph.3";
+    let doc = case.bench.unit().doc_get(key).await.unwrap().unwrap();
+    case.bench.unit().doc_delete(key, doc.revision).await.unwrap();
+
+    let run = case.look().await;
+    assert_eq!(run["state"], "preparing");
+    assert_eq!(step(&run, "reviews")["state"], "open");
+    let qs = case.questions();
+    assert_eq!(qs.len(), 2);
+    assert_eq!(qs[1].1, qid);
+    assert_eq!(qs[1].2["type"], "withdraw");
+}
+
+/// A partial override waiving only `proof` does not skip `reviews`, `sync`, or `rehearsal`,
+/// names each missing item, and repairs a reopened non-waived step instead of looping.
+#[tokio::test]
+async fn partial_override_does_not_skip_unwaived_steps_and_repairs_reopened_steps() {
+    let case = Case::new(Some("none")).await;
+    case.bench.world.rehearsals("hgraph", |r| {
+        r.there = false;
+        r.ends = None;
+    });
+    case.bench.world.push("hgraph", &case.first);
+    case.prepare().await;
+    let override_id = new_id();
+    // Set aside ONLY `proof` (with a failed windows proof); leave `reviews`, `blockers`,
+    // `sync`, and `rehearsal` NOT done and NOT waived.
+    case.bench
+        .change("hgraph", |run| {
+            run["proofs"] = json!([
+                {
+                    "platform": "windows-x86_64",
+                    "state": "failed",
+                    "status": "windows",
+                }
+            ]);
+            run["steps"] = json!([
+                { "name": "version", "state": "done", "at": "20261224T060000Z" },
+                { "name": "needs", "state": "done", "at": "20261224T060000Z" },
+                {
+                    "name": "proof", "state": "set_aside",
+                    "at": "20261224T060000Z", "override": override_id,
+                },
+            ]);
+            run["override"] = json!(override_id);
+        })
+        .await;
+
+    // Must run reviews, blockers, sync, and start rehearsal — NOT jump to `asked`/`publishing`.
+    let run = case.look().await;
+    assert_eq!(run["state"], "preparing");
+    assert_eq!(step(&run, "proof")["state"], "set_aside");
+    assert_eq!(step(&run, "reviews")["state"], "done");
+    assert_eq!(step(&run, "blockers")["state"], "done");
+    assert_eq!(step(&run, "sync")["state"], "done");
+    assert_eq!(step(&run, "rehearsal")["state"], "open");
+    assert!(case.questions().is_empty());
+
+    // Once rehearsal finishes, `decide` asks and names the failed proof in `missing`.
+    case.bench
+        .world
+        .rehearsals("hgraph", |r| r.runs[0].3 = Some("success"));
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    assert!(
+        run["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().is_some_and(|s| s.contains("windows-x86_64"))),
+        "{run}"
+    );
+
+    // If a non-waived step (`blockers`) fails during recheck, it reopens and `prove` repairs
+    // it without clobbering `proof = set_aside` or looping back to recheck.
+    case.open_issue(730, "Late blocker", &["release-blocker"]);
+    let run = case.look().await;
+    assert_eq!(run["state"], "preparing");
+    assert_eq!(step(&run, "proof")["state"], "set_aside");
+    assert_eq!(step(&run, "blockers")["state"], "open");
+    case.remove_issue(730);
+    case.issue_event("issue-closed", 730, None, &[]).await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    assert_eq!(step(&run, "proof")["state"], "set_aside");
+    assert_eq!(step(&run, "blockers")["state"], "done");
+}
+
+/// `withdraw` on an `asked` run followed immediately by `prepare` (even after a hub cut or
+/// restart without `advance_all` in between) flushes `evt.release.question` `type: "withdraw"`
+/// before replacing the run.
+#[tokio::test]
+async fn withdraw_followed_immediately_by_prepare_flushes_question_withdrawal() {
+    let case = Case::new(Some("owner")).await;
+    case.prepare().await;
+    let run = case.all_pass().await;
+    assert_eq!(run["state"], "asked");
+    let qid = run["question"]["id"].as_str().unwrap().to_owned();
+
+    // Cut `waits` during `act(Withdraw)` so `act` cannot flush the withdrawal itself;
+    // then immediately call `prepare` (simulating a restart + new prepare before `drive`).
+    case.bench.bus.cut(WAITS, 0);
+    let asked = Asked {
+        id: "w-fast",
+        repo: "hgraph",
+        run: None,
+        version: None,
+        reason: Some("hold off"),
+        act: Act::Withdraw,
+    };
+    assert_eq!(case.bench.preparer().act(&asked).await.unwrap(), Started::Yes);
+    assert_eq!(case.questions().len(), 1, "withdrawal was cut off in act");
+
+    // `prepare` must flush the withdrawal BEFORE clearing waits and creating the new run.
+    let next = case.bench.prepare("hgraph", "ask-2").await;
+    assert_eq!(next["id"], "ask-2");
+    let qs = case.questions();
+    assert_eq!(qs.len(), 2, "{qs:?}");
+    assert_eq!(qs[1].1, qid);
+    assert_eq!(qs[1].2["type"], "withdraw");
+}
+
+/// A `Wrong` error during recheck persists `stop` and `question.withdrawn` atomically in one
+/// write, so a hub cut cannot leave `asked` with a withdrawn question and no stop.
+#[tokio::test]
+async fn wrong_stop_persists_withdrawal_and_stop_atomically() {
+    let case = Case::new(Some("owner")).await;
+    case.prepare().await;
+    let run = case.all_pass().await;
+    assert_eq!(run["state"], "asked");
+    let qid = run["question"]["id"].as_str().unwrap().to_owned();
+
+    // Version 0.9.42 is taken on GitHub -> `Wrong` stop.
+    let other = case.bench.world.land("hgraph", "Other (#4)", &[]);
+    case.bench
+        .world
+        .publish("hgraph", "0.9.42", &other, case.bench.now());
+
+    // Cut the `waits` write (after `run` is saved with stop + withdrawn): the run MUST already
+    // have its `stop` persisted and a subsequent `look()` flushes the withdrawal without ever
+    // issuing a second question.
+    case.bench.bus.cut(WAITS, 0);
+    case.look().await;
+    let run = case.bench.run("hgraph").await;
+    assert_eq!(run["stop"]["step"], "recheck");
+    assert!(run["question"]["withdrawn"].is_object());
+    assert_eq!(case.questions().len(), 1);
+
+    case.look().await;
+    let qs = case.questions();
+    assert_eq!(qs.len(), 2);
+    assert_eq!(qs[1].1, qid);
+    assert_eq!(qs[1].2["type"], "withdraw");
+}
+
+/// The question card uses the freshly rechecked proof rows (updated status URL, dropped gate
+/// platform) and restores `reviews` after a transient error before asking.
+#[tokio::test]
+async fn question_card_uses_rechecked_proof_urls_and_current_gate_platforms() {
+    let case = Case::new(Some("owner")).await;
+    case.bench.settings(
+        "status_by = [\"windows-check\"]\n\
+         [release.prepare.gate]\nhgraph = [\"linux-x86_64\", \"macos-arm64\"]\n\
+         [release.prepare.approval]\nhgraph = \"owner\"\n",
+    );
+    case.prepare().await;
+    let run = case.all_pass().await;
+    assert_eq!(run["state"], "asked");
+    let qid1 = run["question"]["id"].as_str().unwrap().to_owned();
+
+    // Remove `macos-arm64` from the gate and change the `windows` status URL while `asked`.
+    case.set_approval(Some("owner"));
+    let updated_status = json!({
+        "context": "windows",
+        "state": "success",
+        "by": "windows-check",
+        "at": "20261224T060500Z",
+        "text": "",
+        "url": "https://builds.example/updated-2",
+    });
+    case.bench
+        .board
+        .lock()
+        .unwrap()
+        .statuses
+        .insert(case.first.clone(), vec![updated_status]);
+    // Also simulate `reviews` left open by a transient read failure on an earlier attempt.
+    case.bench
+        .change("hgraph", |run| {
+            for s in run["steps"].as_array_mut().unwrap() {
+                if s["name"] == "reviews" {
+                    s["state"] = json!("open");
+                    s["tries"] = json!(1);
+                }
+            }
+        })
+        .await;
+
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+    assert_eq!(step(&run, "reviews")["state"], "done");
+    let qid2 = run["question"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(qid2, qid1);
+    let qs = case.questions();
+    assert_eq!(qs.len(), 3);
+    assert_eq!(qs[1].1, qid1);
+    assert_eq!(qs[1].2["type"], "withdraw");
+    let proofs = qs[2].2["release"]["proofs"].as_array().unwrap();
+    assert!(!proofs.iter().any(|p| p["platform"] == "macos-arm64"));
+    let win = proofs
+        .iter()
+        .find(|p| p["platform"] == "windows-x86_64")
+        .unwrap();
+    assert_eq!(win["url"], "https://builds.example/updated-2");
+    let rev = proofs.iter().find(|p| p["name"] == "reviews").unwrap();
+    assert_eq!(rev["state"], "passed");
+}
+
+/// `status` hides ready-to-publish during a transient `recheck` retry, describes waivers for
+/// overrides, and offers `hgl-ai release withdraw` which succeeds on pre-tag `publishing`.
+#[tokio::test]
+async fn status_hides_ready_during_recheck_retry_describes_waivers_and_allows_pre_tag_withdraw() {
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    let run = case.all_pass().await;
+    assert_eq!(run["state"], "publishing");
+
+    // Pre-tag `publishing` shows `withdraw` as its command, and `withdraw` succeeds.
+    let (_, text) = case.status().await;
+    assert!(text.contains("stop at tag: Every check held at "), "{text}");
+    assert!(text.contains("hgl-ai release withdraw hgraph"), "{text}");
+
+    // During a transient `recheck` retry (`recheck` is `open`), `status` does NOT claim ready.
+    case.bench
+        .change("hgraph", |run| {
+            for s in run["steps"].as_array_mut().unwrap() {
+                if s["name"] == "recheck" {
+                    s["state"] = json!("open");
+                    s["tries"] = json!(1);
+                    s["until"] = json!("20261224T070000Z");
+                }
+            }
+        })
+        .await;
+    let (_, retrying) = case.status().await;
+    assert!(!retrying.contains("ready to publish"), "{retrying}");
+    assert!(retrying.contains("at step recheck, try 1"), "{retrying}");
+
+    // Withdraw succeeds on pre-tag `publishing` (no `tag` step).
+    let asked = Asked {
+        id: "w-pretag",
+        repo: "hgraph",
+        run: None,
+        version: None,
+        reason: Some("released by hand"),
+        act: Act::Withdraw,
+    };
+    assert_eq!(case.bench.preparer().act(&asked).await.unwrap(), Started::Yes);
+    assert_eq!(case.bench.run("hgraph").await["state"], "withdrawn");
+
+    // An override run that passed with waivers describes waived items, not "Every check held".
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    let override_id = new_id();
+    case.bench
+        .change("hgraph", |run| {
+            run["steps"] = json!([
+                { "name": "version", "state": "done", "at": "20261224T060000Z" },
+                { "name": "needs", "state": "done", "at": "20261224T060000Z" },
+                {
+                    "name": "proof", "state": "set_aside",
+                    "at": "20261224T060000Z", "override": override_id,
+                },
+                { "name": "reviews", "state": "done", "at": "20261224T060000Z" },
+                { "name": "blockers", "state": "done", "at": "20261224T060000Z" },
+                { "name": "sync", "state": "done", "at": "20261224T060000Z" },
+                { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
+            ]);
+            run["missing"] = json!(["The proof on windows-x86_64 failed."]);
+            run["override"] = json!(override_id);
+        })
+        .await;
+    let run = case.look().await;
+    let qid = run["question"]["id"].as_str().unwrap().to_owned();
+    case.say_yes(&qid).await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "publishing");
+    let (_, waived_text) = case.status().await;
+    assert!(!waived_text.contains("Every check held"), "{waived_text}");
+    assert!(
+        waived_text.contains("passed with waived items"),
+        "{waived_text}"
+    );
+    assert!(
+        waived_text.contains("hgl-ai release withdraw hgraph"),
+        "{waived_text}"
+    );
 }

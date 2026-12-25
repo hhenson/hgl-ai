@@ -21,8 +21,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    Held, Preparer,
-    prove::{BUG, is_p1},
+    Held, Preparer, on_github,
+    prove::{BLOCKER, BUG, is_p1, remember_blockers},
     set_step,
 };
 use crate::{
@@ -31,9 +31,9 @@ use crate::{
     list::{Entry, Rehearsal},
     proof,
     redact::line,
-    reviews,
+    reviews::{self, Review},
     revoked::Revoked,
-    run::{self, Choice, ProofState, Run, State, StepState},
+    run::{self, Choice, Proof, ProofState, Run, State, StepState},
     schema,
     sources::wrong,
     waits::{self, AskedQuestion, WithdrawEvent},
@@ -43,13 +43,16 @@ pub(super) const QUESTION: &str = "question";
 pub(super) const RECHECK: &str = "recheck";
 const QUESTION_KIND: &str = "evt.release.question";
 const QUESTION_CONTRACT: &str = "evt.release.question.v1";
+const UNREAD_BUGS: &str = "The known open P1 bugs could not be read.";
+const UNREAD_BLOCKERS: &str = "The open release-blockers could not be read.";
+const OPEN_BLOCKER_PREFIX: &str = "Open release-blocker: ";
 
 /// What the decision step did.
 pub(super) enum Decided {
     /// The run is in its state (`asked` or `publishing`) and waits for the next event or step.
     Done,
     /// A check no longer held or a question did not match the cut: the run went back to
-    /// `preparing` and the loop runs `prove` at once.
+    /// `preparing` and the loop runs `prove` or `on_github` at once.
     Reopened,
 }
 
@@ -62,9 +65,12 @@ struct Bug {
 
 enum Recheck {
     Ready {
+        proofs: Vec<Proof>,
         known_bugs: Option<Vec<Bug>>,
         missing: Vec<String>,
     },
+    /// The tag is already on GitHub at the cut; the cutoff has been crossed.
+    Tagged,
     Reopen {
         step: &'static str,
         reason: String,
@@ -72,9 +78,10 @@ enum Recheck {
     Wrong(String),
 }
 
-/// Whether the run was sent here under `override publish` with something missing.
+/// Whether the run was sent here under `override publish` with something missing or waived.
 pub(super) fn is_overridden(run: &Run) -> bool {
-    run.override_id.is_some() && !run.missing.is_empty()
+    run.override_id.is_some()
+        && (!run.missing.is_empty() || run.steps.iter().any(|s| s.state == StepState::SetAside))
 }
 
 /// Whether the run has a `yes` that counts for its current version and commit.
@@ -107,7 +114,7 @@ pub(super) fn withdraw_in_doc(doc: &mut Value, at: &str, reason: &str) -> bool {
     true
 }
 
-fn remove_step(doc: &mut Value, name: &str) {
+pub(super) fn remove_step(doc: &mut Value, name: &str) {
     if let Some(steps) = doc["steps"].as_array_mut() {
         steps.retain(|step| step["name"] != name);
     }
@@ -122,6 +129,36 @@ fn restore_reviews(held: &mut Held, at: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Apply rechecked proof rows, restored reviews, and persisted missing items onto `held.value`.
+fn apply_rechecked(
+    held: &mut Held,
+    proofs: &[Proof],
+    missing: &[String],
+    overridden: bool,
+    at: &str,
+) -> bool {
+    let mut changed = restore_reviews(held, at);
+    let proof_aside = held
+        .run
+        .step("proof")
+        .is_some_and(|s| s.state == StepState::SetAside);
+    if !proof_aside && held.run.proofs != proofs {
+        held.value["proofs"] = json!(proofs);
+        changed = true;
+    }
+    if overridden && held.run.missing != missing {
+        if missing.is_empty() {
+            if let Some(obj) = held.value.as_object_mut() {
+                obj.remove("missing");
+            }
+        } else {
+            held.value["missing"] = json!(missing);
+        }
+        changed = true;
+    }
+    changed
 }
 
 /// A fresh thread id matching `^q-[0-9a-f]{8}$`, distinct from `previous`.
@@ -154,9 +191,26 @@ fn short(commit: &str) -> &str {
     commit.get(..8).unwrap_or(commit)
 }
 
+fn proof_state_word(state: ProofState) -> &'static str {
+    match state {
+        ProofState::Open => "open",
+        ProofState::Passed => "passed",
+        ProofState::Failed => "failed",
+        ProofState::NotRun => "not run",
+        ProofState::Replaced => "replaced",
+    }
+}
+
+fn add_missing(missing: &mut Vec<String>, item: String) {
+    if !missing.iter().any(|existing| existing == &item) {
+        missing.push(item);
+    }
+}
+
 fn question_body(
     r: &Entry,
     run: &Run,
+    checked_proofs: &[Proof],
     known_bugs: Option<Vec<Bug>>,
     missing: &[String],
 ) -> Result<Value> {
@@ -168,7 +222,7 @@ fn question_body(
         title.push('…');
     }
     let mut proofs = Vec::new();
-    for p in &run.proofs {
+    for p in checked_proofs {
         let state = match p.state {
             ProofState::Passed => "passed",
             ProofState::Failed => "failed",
@@ -194,7 +248,8 @@ fn question_body(
         proofs.push(row);
     }
     let (reviews_state, reviews_text) = match run.step("reviews").map(|s| s.state) {
-        Some(StepState::Done) => {
+        Some(StepState::SetAside) => ("missing", "set aside by override".to_owned()),
+        _ => {
             let text = match (run.since.is_none(), run.changes.len()) {
                 (true, _) => "first release".to_owned(),
                 (false, 1) => "1 landing, reviewed".to_owned(),
@@ -202,8 +257,6 @@ fn question_body(
             };
             ("passed", text)
         }
-        Some(StepState::SetAside) => ("missing", "set aside by override".to_owned()),
-        _ => ("missing", "not reviewed".to_owned()),
     };
     proofs.push(json!({
         "name": "reviews",
@@ -211,9 +264,8 @@ fn question_body(
         "text": reviews_text,
     }));
     let (blockers_state, blockers_text) = match run.step("blockers").map(|s| s.state) {
-        Some(StepState::Done) => ("passed", "no open P1 bug or release-blocker"),
         Some(StepState::SetAside) => ("missing", "set aside by override"),
-        _ => ("missing", "not checked"),
+        _ => ("passed", "no open P1 bug or release-blocker"),
     };
     proofs.push(json!({
         "name": "blockers",
@@ -222,8 +274,8 @@ fn question_body(
     }));
     if r.rehearsal == Rehearsal::Branch {
         let state = match run.step("rehearsal").map(|s| s.state) {
-            Some(StepState::Done) => "passed",
-            _ => "missing",
+            Some(StepState::SetAside) => "missing",
+            _ => "passed",
         };
         let mut row = json!({ "name": "rehearsal", "state": state });
         if let Some(url) = run.step("rehearsal").and_then(|s| s.url.as_deref()) {
@@ -267,7 +319,7 @@ fn question_body(
 
 impl Preparer {
     /// Whether `doc.release.waits.REPO` holds any blocker cause from after the proofs passed
-    /// (for example a `release-blocker` that was labelled and closed by hand).
+    /// (for example a `release-blocker` or P1 bug that appeared and was closed by hand).
     pub(super) async fn has_blocker_cause(&self, run: &Run) -> Result<bool> {
         let w = waits::of(self.hub.as_ref(), run).await?;
         Ok(w.waits.causes.iter().any(|c| c.step == "blockers"))
@@ -340,14 +392,8 @@ impl Preparer {
     }
 
     /// Publish `evt.release.question` (`type: "ask"`) for the question already stored on `run`,
-    /// once, under its saved event id.
-    async fn ensure_asked(
-        &self,
-        r: &Entry,
-        run: &Run,
-        known_bugs: Option<Vec<Bug>>,
-        missing: &[String],
-    ) -> Result<()> {
+    /// once, under its saved event id and body.
+    async fn ensure_asked(&self, run: &Run, body: Value) -> Result<()> {
         let hub = self.hub.as_ref();
         let q = run.question.as_ref().context("the run has no question")?;
         let mut w = waits::of(hub, run).await?;
@@ -358,23 +404,30 @@ impl Preparer {
         {
             return Ok(());
         }
-        let ask_event = match &w.waits.question {
-            Some(asked) if asked.id == q.id => asked.ask_event.clone(),
+        let (ask_event, to_send) = match &w.waits.question {
+            Some(asked) if asked.id == q.id => (
+                asked.ask_event.clone(),
+                asked.body.clone().unwrap_or(body),
+            ),
             _ => {
+                ensure!(
+                    schema::accepts(QUESTION_CONTRACT, &body),
+                    "the question does not match its contract"
+                );
                 let ask_event = new_id();
                 w.waits.question = Some(AskedQuestion {
                     id: q.id.clone(),
                     ask_event: ask_event.clone(),
                     sent: false,
+                    body: Some(body.clone()),
                     withdraw: None,
                 });
                 w.save(hub).await?;
-                ask_event
+                (ask_event, body)
             }
         };
-        let body = question_body(r, run, known_bugs, missing)?;
         ensure!(
-            schema::accepts(QUESTION_CONTRACT, &body),
+            schema::accepts(QUESTION_CONTRACT, &to_send),
             "the question does not match its contract"
         );
         let about = About {
@@ -382,7 +435,9 @@ impl Preparer {
             ask: Some(q.id.clone()),
             ..About::default()
         };
-        let event = Draft::new(QUESTION_KIND, body).id(&ask_event).about(about);
+        let event = Draft::new(QUESTION_KIND, to_send)
+            .id(&ask_event)
+            .about(about);
         hub.publish(event).await?;
         if let Some(asked) = &mut w.waits.question
             && asked.id == q.id
@@ -394,15 +449,15 @@ impl Preparer {
     }
 
     /// Recheck the cut, the version, the proofs, the reviews and the blockers, then act by the
-    /// `approval` setting and any `override publish`.
+    /// current `approval` setting and any `override publish`.
     pub(super) async fn decide(
         &self,
         r: &Entry,
         held: &mut Held,
-        figures: &Figures,
         step: &mut &'static str,
     ) -> Result<Decided> {
         *step = RECHECK;
+        let figures = self.figures();
         if !self.figures.taken() {
             return Ok(Decided::Done);
         }
@@ -427,27 +482,13 @@ impl Preparer {
             return Ok(Decided::Reopened);
         }
 
-        let checked = self.recheck(r, &held.run, figures, step).await?;
+        let checked = self.recheck(r, &held.run, &figures, step).await?;
         *step = RECHECK;
         match checked {
+            Recheck::Tagged => Ok(Decided::Done),
             Recheck::Wrong(reason) => {
-                let at = utc_stamp(self.now());
-                let mut changed = withdraw_in_doc(&mut held.value, &at, &reason);
-                if changed {
-                    remove_step(&mut held.value, QUESTION);
-                }
-                if held.run.state == State::Publishing {
-                    // No tag was made yet, so the run is withdrawable.
-                    held.value["state"] = json!("preparing");
-                    if let Some(obj) = held.value.as_object_mut() {
-                        obj.remove("approval");
-                    }
-                    changed = true;
-                }
-                if changed {
-                    self.save(held).await?;
-                    self.flush_withdraw(&held.run).await?;
-                }
+                // Let `Preparer::failed` persist both the withdrawal and the stop in one write,
+                // then flush the withdrawal.
                 Err(wrong(reason))
             }
             Recheck::Reopen {
@@ -471,6 +512,8 @@ impl Preparer {
                 }
                 remove_step(&mut held.value, QUESTION);
                 remove_step(&mut held.value, RECHECK);
+                // Recheck confirmed the tag is not on GitHub yet.
+                remove_step(&mut held.value, "tag");
                 set_step(
                     &mut held.value,
                     reopen,
@@ -482,21 +525,27 @@ impl Preparer {
                 Ok(Decided::Reopened)
             }
             Recheck::Ready {
+                proofs,
                 known_bugs,
                 missing,
             } => {
+                // Re-read the setting after the remote recheck reads so any change made while
+                // recheck was in flight takes effect before the decision is saved.
+                let figures = self.figures();
+                if !self.figures.taken() {
+                    return Ok(Decided::Done);
+                }
                 let approval = figures.approval(&r.repo);
                 let overridden = is_overridden(&held.run);
                 let needs_yes = overridden || approval == Approval::Owner;
                 let has_yes = valid_yes(&held.run);
                 let at = utc_stamp(self.now());
                 if !needs_yes {
-                    let reviews = held.run.step("reviews");
-                    let reviews_open = reviews.is_some_and(|s| s.state == StepState::Open);
+                    let changed = apply_rechecked(held, &proofs, &missing, overridden, &at);
                     if held.run.state == State::Publishing
                         && held.run.approval == Some(Approval::None)
                         && held.run.done(RECHECK)
-                        && !reviews_open
+                        && !changed
                     {
                         return Ok(Decided::Done);
                     }
@@ -504,7 +553,6 @@ impl Preparer {
                     if held.run.answer.is_none() && withdraw_in_doc(&mut held.value, &at, reason) {
                         remove_step(&mut held.value, QUESTION);
                     }
-                    restore_reviews(held, &at);
                     held.value["state"] = json!("publishing");
                     held.value["approval"] = json!(Approval::None.word());
                     let done = json!({ "state": "done", "at": at });
@@ -519,17 +567,27 @@ impl Preparer {
                     );
                     return Ok(Decided::Done);
                 }
-                if has_yes {
-                    let reviews = held.run.step("reviews");
-                    let reviews_open = reviews.is_some_and(|s| s.state == StepState::Open);
+
+                let body = question_body(r, &held.run, &proofs, known_bugs, &missing)?;
+                let w = waits::of(self.hub.as_ref(), &held.run).await?;
+                let current_qid = held.run.question.as_ref().map(|q| q.id.as_str());
+                let sent_body = w
+                    .waits
+                    .question
+                    .as_ref()
+                    .filter(|a| Some(a.id.as_str()) == current_qid && a.sent)
+                    .and_then(|a| a.body.as_ref());
+                let card_changed = sent_body.is_some_and(|prev| prev != &body);
+
+                if has_yes && !card_changed {
+                    let changed = apply_rechecked(held, &proofs, &missing, overridden, &at);
                     if held.run.state == State::Publishing
                         && held.run.approval == Some(approval)
                         && held.run.done(RECHECK)
-                        && !reviews_open
+                        && !changed
                     {
                         return Ok(Decided::Done);
                     }
-                    restore_reviews(held, &at);
                     held.value["state"] = json!("publishing");
                     held.value["approval"] = json!(approval.word());
                     let done = json!({ "state": "done", "at": at });
@@ -543,14 +601,16 @@ impl Preparer {
                     );
                     return Ok(Decided::Done);
                 }
+
                 if held.run.state == State::Asked
                     && held
                         .run
                         .question
                         .as_ref()
                         .is_some_and(|q| q.withdrawn.is_none())
+                    && !card_changed
                 {
-                    let mut changed = restore_reviews(held, &at);
+                    let mut changed = apply_rechecked(held, &proofs, &missing, overridden, &at);
                     if held.run.step(RECHECK).is_some() {
                         remove_step(&mut held.value, RECHECK);
                         changed = true;
@@ -558,21 +618,30 @@ impl Preparer {
                     if changed {
                         self.save(held).await?;
                     }
-                    self.ensure_asked(r, &held.run, known_bugs, &missing)
-                        .await?;
+                    self.ensure_asked(&held.run, body).await?;
                     return Ok(Decided::Done);
+                }
+
+                if card_changed
+                    && held.run.answer.is_none()
+                    && withdraw_in_doc(&mut held.value, &at, "what the question shows has changed")
+                {
+                    remove_step(&mut held.value, QUESTION);
+                    self.save(held).await?;
                 }
                 self.flush_withdraw(&held.run).await?;
                 let version = held.run.version.clone().context("the run has no version")?;
                 let commit = held.run.commit.clone().context("the run has no cut")?;
                 let previous = held.run.question.as_ref().map(|q| q.id.as_str());
                 let qid = new_question_id(self.now(), &r.repo, &version, &commit, previous);
+                apply_rechecked(held, &proofs, &missing, overridden, &at);
                 held.value["state"] = json!("asked");
                 if let Some(obj) = held.value.as_object_mut() {
                     obj.remove("approval");
                     obj.remove("answer");
                 }
                 remove_step(&mut held.value, RECHECK);
+                remove_step(&mut held.value, "tag");
                 held.value["question"] = json!({
                     "id": qid,
                     "version": version,
@@ -582,8 +651,7 @@ impl Preparer {
                 let open = json!({ "state": "open", "at": at });
                 set_step(&mut held.value, QUESTION, open);
                 self.save(held).await?;
-                self.ensure_asked(r, &held.run, known_bugs, &missing)
-                    .await?;
+                self.ensure_asked(&held.run, body).await?;
                 tracing::info!(repo = %r.repo, %qid, "asked the owner");
                 Ok(Decided::Done)
             }
@@ -612,9 +680,31 @@ impl Preparer {
         }
         let public = self.github.tags(repo).await;
         let public = public.context("GitHub's tags cannot be read")?;
-        let taken = public
+        if let Some(tag_name) = public
             .iter()
-            .chain(&seen.tags)
+            .find(|tag| r.how.version_of(tag) == Some(version))
+        {
+            if run.step("tag").is_some() {
+                let tagged = self
+                    .github
+                    .tagged(repo, tag_name)
+                    .await
+                    .context("the tag on GitHub cannot be read")?;
+                if tagged.commit == cut {
+                    return Ok(Recheck::Tagged);
+                }
+                return Ok(Recheck::Wrong(format!(
+                    "the tag {tag_name} on GitHub is at {}, not the cut {cut}",
+                    tagged.commit
+                )));
+            }
+            return Ok(Recheck::Wrong(format!(
+                "the version {version} is no longer free"
+            )));
+        }
+        let taken = seen
+            .tags
+            .iter()
             .any(|tag| r.how.version_of(tag) == Some(version))
             || run.abandoned.iter().any(|a| a.version == version);
         if taken {
@@ -623,27 +713,35 @@ impl Preparer {
             )));
         }
 
-        let overridden = is_overridden(run);
-        let check_step = |name: &str| match run.step(name).map(|s| s.state) {
-            Some(StepState::SetAside) => false,
-            None if overridden => false,
-            _ => true,
-        };
+        let check_step = |name: &str| run.step(name).map(|s| s.state) != Some(StepState::SetAside);
 
         if check_step("reviews") {
             *step = "reviews";
             let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
-            let stand = reviews::stand(hub, repo, &run.changes, &revoked).await?;
-            *step = RECHECK;
-            if !stand {
+            for change in &run.changes {
+                let Some(landing) = main.iter().find(|l| l.commit == change.commit) else {
+                    *step = RECHECK;
+                    return Ok(Recheck::Wrong("a landing is not on the forge's main".into()));
+                };
+                let of = reviews::review(hub, repo, change.pr, landing, &revoked).await?;
+                if of.review == Review::Clean {
+                    continue;
+                }
+                if let (Review::Findings(_, at), Some(issue)) = (&of.review, of.issue)
+                    && reviews::mended(hub, repo, &run.changes, issue, *at).await?
+                {
+                    continue;
+                }
+                *step = RECHECK;
                 return Ok(Recheck::Reopen {
                     step: "reviews",
-                    reason: "a review no longer counts, by the revoked bridges".into(),
+                    reason: "a landing no longer has a clean review".into(),
                 });
             }
+            *step = RECHECK;
         }
 
-        if check_step("proof") {
+        let proofs = if check_step("proof") {
             let Some(gate) = figures.gate(r) else {
                 return Ok(Recheck::Reopen {
                     step: "proof",
@@ -674,8 +772,9 @@ impl Preparer {
                     }
                 },
             };
+            let mut checked = Vec::with_capacity(wanted.len());
             for row in wanted {
-                let same = |p: &&run::Proof| p.platform == row.platform && p.status == row.status;
+                let same = |p: &&Proof| p.platform == row.platform && p.status == row.status;
                 let Some(existing) = run.proofs.iter().find(same) else {
                     return Ok(Recheck::Reopen {
                         step: "proof",
@@ -703,6 +802,12 @@ impl Preparer {
                             reason: why,
                         });
                     }
+                    if current.build != existing.build || current.run != existing.run {
+                        return Ok(Recheck::Reopen {
+                            step: "proof",
+                            reason: format!("the proof on {} was replaced", current.platform),
+                        });
+                    }
                 } else {
                     let why = proof::by_status(&mut current, &statuses, &figures.status_by, false);
                     if current.state != ProofState::Passed {
@@ -716,10 +821,75 @@ impl Preparer {
                         });
                     }
                 }
+                checked.push(current);
+            }
+            checked
+        } else {
+            run.proofs.clone()
+        };
+
+        for gh_step in on_github(r) {
+            if !run.done(gh_step) {
+                return Ok(Recheck::Reopen {
+                    step: gh_step,
+                    reason: format!("the step {gh_step} is not done"),
+                });
             }
         }
 
-        let mut missing = run.missing.clone();
+        let overridden = is_overridden(run);
+        let mut missing: Vec<String> = run
+            .missing
+            .iter()
+            .filter(|m| {
+                m.as_str() != UNREAD_BUGS
+                    && m.as_str() != UNREAD_BLOCKERS
+                    && !m.starts_with(OPEN_BLOCKER_PREFIX)
+            })
+            .cloned()
+            .collect();
+
+        if overridden {
+            if !check_step("proof") {
+                for p in &proofs {
+                    if p.state != ProofState::Passed
+                        && !missing.iter().any(|m| m.contains(&p.platform))
+                    {
+                        add_missing(
+                            &mut missing,
+                            format!(
+                                "The proof on {} is {}.",
+                                p.platform,
+                                proof_state_word(p.state)
+                            ),
+                        );
+                    }
+                }
+                if proofs.is_empty()
+                    && !missing.iter().any(|m| m.to_lowercase().contains("proof"))
+                {
+                    add_missing(&mut missing, "Proofs were set aside by override.".into());
+                }
+            }
+            if !check_step("reviews")
+                && !missing.iter().any(|m| m.to_lowercase().contains("review"))
+            {
+                add_missing(&mut missing, "Reviews were set aside by override.".into());
+            }
+            for gh_step in on_github(r) {
+                if !check_step(gh_step)
+                    && !missing.iter().any(|m| m.to_lowercase().contains(gh_step))
+                {
+                    let label = match *gh_step {
+                        "sync" => "Sync was set aside by override.",
+                        "rehearsal" => "Rehearsal was set aside by override.",
+                        _ => "A GitHub step was set aside by override.",
+                    };
+                    add_missing(&mut missing, label.into());
+                }
+            }
+        }
+
         let known_bugs = if check_step("blockers") {
             if self.has_blocker_cause(run).await? {
                 return Ok(Recheck::Reopen {
@@ -735,6 +905,15 @@ impl Preparer {
                     reason: "the open blockers could not be read".into(),
                 });
             };
+            if !open.blocker_label.is_empty()
+                || !open.bug_label.is_empty()
+                || !open.p1_title.is_empty()
+                || !open.other.is_empty()
+            {
+                let mut w = waits::of(hub, run).await?;
+                remember_blockers(&mut w.waits, &open);
+                w.save(hub).await?;
+            }
             if let Some((number, title)) = open.holding.iter().next() {
                 return Ok(Recheck::Reopen {
                     step: "blockers",
@@ -746,8 +925,24 @@ impl Preparer {
             }
             Some(Vec::new())
         } else {
+            match ask::open_issues(hub, repo, BLOCKER, figures.ask_wait).await {
+                Ok(mut issues) => {
+                    issues.sort_by_key(|i| i.issue);
+                    for i in issues {
+                        add_missing(
+                            &mut missing,
+                            format!("{OPEN_BLOCKER_PREFIX}{repo}#{} ({})", i.issue, line(&i.title)),
+                        );
+                    }
+                }
+                Err(e) => {
+                    let Refused(_) = e.downcast()?;
+                    add_missing(&mut missing, UNREAD_BLOCKERS.into());
+                }
+            }
             match ask::open_issues(hub, repo, BUG, figures.ask_wait).await {
-                Ok(issues) => {
+                Ok(mut issues) => {
+                    issues.sort_by_key(|i| i.issue);
                     let bugs = issues
                         .into_iter()
                         .filter(|i| is_p1(&i.title))
@@ -761,16 +956,14 @@ impl Preparer {
                 }
                 Err(e) => {
                     let Refused(_) = e.downcast()?;
-                    let note = "The known open P1 bugs could not be read.";
-                    if !missing.iter().any(|m| m == note) {
-                        missing.push(note.into());
-                    }
+                    add_missing(&mut missing, UNREAD_BUGS.into());
                     None
                 }
             }
         };
 
         Ok(Recheck::Ready {
+            proofs,
             known_bugs,
             missing,
         })

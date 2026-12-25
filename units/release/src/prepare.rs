@@ -52,7 +52,7 @@ pub use base::{Stands, Word};
 pub use past::{Act, Asked};
 pub use prove::waits_of;
 use prove::{Looked, STEPS};
-use question::{Decided, RECHECK, is_overridden};
+use question::{Decided, RECHECK, remove_step, withdraw_in_doc};
 pub use rehearse::steps as on_github;
 use rehearse::{Late, SYNC};
 
@@ -315,6 +315,9 @@ impl Preparer {
         Run::read(doc.clone()).context("the new run")?;
         let key = run::key(repo)?;
         if let Some(earlier) = &earlier {
+            if let Ok(run) = &earlier.run {
+                self.flush_withdraw(run).await?;
+            }
             past::settle(self.hub.as_ref(), repo, earlier).await?;
         }
         // The earlier run is over. What it left that cannot be read would stop this one too.
@@ -587,7 +590,7 @@ impl Preparer {
         if held.run.state.over() || held.run.stop.is_some() {
             return Ok(None);
         }
-        if held.run.state == State::Publishing && held.run.step("tag").is_some() {
+        if held.run.state == State::Publishing && held.run.done("tag") {
             return Ok(None);
         }
         if !self.figures.taken() {
@@ -613,16 +616,14 @@ impl Preparer {
             if held.run.state.over() || held.run.stop.is_some() {
                 return Ok(None);
             }
-            if held.run.state == State::Publishing && held.run.step("tag").is_some() {
+            if held.run.state == State::Publishing && held.run.done("tag") {
                 return Ok(None);
             }
-            let overridden = is_overridden(&held.run);
             let (step, went) = if held.run.state == State::Preparing && !held.run.done("version") {
                 ("version", self.version(r, &mut held, figures).await)
             } else if held.run.state == State::Preparing && !held.run.done("needs") {
                 ("needs", self.needs(r, &mut held).await)
             } else if held.run.state == State::Preparing
-                && !overridden
                 && !STEPS.iter().all(|step| held.run.done(step))
             {
                 let mut step = STEPS[0];
@@ -632,7 +633,6 @@ impl Preparer {
                     Err(e) => (step, Err(e)),
                 }
             } else if held.run.state == State::Preparing
-                && !overridden
                 && !again
                 && !match self.reviews_stand(&held.run).await {
                     Ok(stand) => stand,
@@ -647,7 +647,6 @@ impl Preparer {
                 self.save(&mut held).await?;
                 continue;
             } else if held.run.state == State::Preparing
-                && !overridden
                 && !again
                 && held
                     .run
@@ -665,7 +664,6 @@ impl Preparer {
                 self.save(&mut held).await?;
                 continue;
             } else if held.run.state == State::Preparing
-                && !overridden
                 && let Some(step) = on_github(r).iter().find(|step| !held.run.done(step))
             {
                 let looked = match *step {
@@ -679,7 +677,7 @@ impl Preparer {
                 }
             } else {
                 let mut step = RECHECK;
-                match self.decide(r, &mut held, figures, &mut step).await {
+                match self.decide(r, &mut held, &mut step).await {
                     Ok(Decided::Done) => return Ok(None),
                     Ok(Decided::Reopened) => {
                         if again {
@@ -1001,11 +999,15 @@ impl Preparer {
         let until = until.and_then(|s| parse_stamp(s.until.as_deref()?));
         let until = until.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
         let mut reason = line(&format!("{error:#}"));
+        let at = utc_stamp(now);
         let command = match error.is::<Wrong>() {
             true => {
                 let entry = self.list.release(&repo).filter(|_| name == "needs");
                 if let Some(then) = entry.and_then(cut::moves) {
                     write!(reason, ". Land the mend{then}").unwrap();
+                }
+                if withdraw_in_doc(&mut held.value, &at, &reason) {
+                    remove_step(&mut held.value, question::QUESTION);
                 }
                 if held.run.state == State::Publishing && held.run.step("tag").is_none() {
                     held.value["state"] = json!("preparing");
@@ -1032,7 +1034,6 @@ impl Preparer {
             }
         };
         tracing::warn!(%repo, step = name, why = %reason, "the run stops");
-        let at = utc_stamp(now);
         set_step(
             &mut held.value,
             name,
@@ -1043,6 +1044,7 @@ impl Preparer {
             "command": command,
         });
         self.save(held).await?;
+        self.flush_withdraw(&held.run).await?;
         Ok(None)
     }
 

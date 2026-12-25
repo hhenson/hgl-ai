@@ -160,12 +160,12 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
     }
     if run.state != State::Preparing {
         if let Err(why) = waits {
-            let ends = match run.state {
-                State::Publishing => {
+            let ends = match run.step("tag").is_some() {
+                true => {
                     let version = run.version.as_deref().unwrap_or("VERSION");
                     format!("hgl-ai release abandon {} {version}", run.repo)
                 }
-                _ => format!("hgl-ai release withdraw {}", run.repo),
+                false => format!("hgl-ai release withdraw {}", run.repo),
             };
             if run.stop.as_ref().and_then(|stop| stop.command.as_ref()) != Some(&ends) {
                 let what = format!(
@@ -177,24 +177,41 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
             }
             return out;
         }
-        if run.state == State::Publishing && run.step("tag").is_none() && out.is_empty() {
-            let looked = run.step("recheck").and_then(|s| s.at.as_deref());
-            let how = match run.approval {
-                Some(Approval::None) => " (with `approval` `none`)",
-                Some(Approval::Owner) => " (after the owner's yes)",
-                None => "",
+        if run.state == State::Publishing
+            && run.step("tag").is_none()
+            && let Some(recheck) = run.step("recheck").filter(|s| s.state == StepState::Done)
+            && out.is_empty()
+        {
+            let looked = recheck.at.as_deref().unwrap_or("a time that is not known");
+            let waived = run.override_id.is_some()
+                || !run.missing.is_empty()
+                || run.steps.iter().any(|s| s.state == StepState::SetAside);
+            let has_yes = run
+                .answer
+                .as_ref()
+                .is_some_and(|a| a.choice == crate::run::Choice::Yes);
+            let lead = if waived {
+                format!("The recheck passed with waived items at {looked} (after the owner's yes)")
+            } else {
+                let how = match (has_yes, run.approval) {
+                    (true, _) | (false, Some(Approval::Owner)) => " (after the owner's yes)",
+                    (false, Some(Approval::None)) => " (with `approval` `none`)",
+                    (false, None) => "",
+                };
+                format!("Every check held at {looked}{how}")
             };
             let what = format!(
-                "Every check held at {}{how}, and the run is ready to publish. This version does \
-                 not tag or publish yet (hgl-ai#4355 to hgl-ai#4356).",
-                looked.unwrap_or("a time that is not known"),
+                "{lead}, and the run is ready to publish. This version does not tag or publish yet \
+                 (hgl-ai#4355 to hgl-ai#4356); release by hand (hgl-ai#4340) and then end the run \
+                 with the command."
             );
             let alert = Alert::Other {
                 cause: "not_served".into(),
                 of: "tag".into(),
                 kept: false,
             };
-            out.push(Stall::new("tag", what, None).alert(Some(alert)));
+            let ends = format!("hgl-ai release withdraw {}", run.repo);
+            out.push(Stall::new("tag", what, Some(ends)).alert(Some(alert)));
         }
         return out;
     }

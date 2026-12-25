@@ -48,7 +48,10 @@ pub fn before(r: &Entry) -> Vec<Step> {
             "reviews",
             "every landing since the last release has its review",
         ),
-        step("blockers", "no open issue has the label release-blocker"),
+        step(
+            "blockers",
+            "no open P1 bug or issue with the label release-blocker",
+        ),
         step("sync", "GitHub's main is brought up to the cut"),
     ];
     if r.rehearsal == Rehearsal::Branch {
@@ -58,6 +61,12 @@ pub fn before(r: &Entry) -> Vec<Step> {
         );
         steps.push(step("rehearsal", what));
     }
+    steps.push(step(
+        "recheck",
+        "the cut is on main, the proofs and reviews are in force, no open P1 bug or \
+         release-blocker, the version is free; with approval none and nothing missing, \
+         publishing starts here",
+    ));
     steps.push(step(
         "question",
         "asked of the owner once, for this version and this commit, only where approval is owner \
@@ -73,7 +82,8 @@ pub fn after(r: &Entry) -> Vec<Step> {
     let mut steps = vec![
         step(
             "recheck",
-            "the cut is on main, the proofs are in force, nothing blocks, the version is free",
+            "checked again before the tag: the cut is on main, the proofs and reviews are in \
+             force, no open P1 bug or release-blocker, the version is free",
         ),
         step("tag", format!("{} on GitHub, on the cut", r.how.tag())),
     ];

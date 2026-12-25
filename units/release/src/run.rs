@@ -218,9 +218,15 @@ impl Run {
 
 /// Whether the tag of the run can be there, by its document as it is, also where that cannot be
 /// read. Such a run is abandoned and not withdrawn.
+///
+/// A readable run in `publishing` without a `tag` step has not attempted tagging yet, so it can
+/// still be withdrawn.
 pub fn may_have_tag(value: &Value) -> bool {
     let mut steps = value["steps"].as_array().into_iter().flatten();
-    value["state"] == "publishing" || steps.any(|step| step["name"] == "tag")
+    if steps.any(|step| step["name"] == "tag") {
+        return true;
+    }
+    value["state"] == "publishing" && Run::read(value.clone()).is_err()
 }
 
 /// The command that ends a run whose document cannot be read, or that cannot be withdrawn.
