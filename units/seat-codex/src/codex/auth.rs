@@ -5,11 +5,14 @@
 //! A run is always under a login: only that directory's saved login counts, never a
 //! credential in the adaptor's environment (v2 `ProbeCredentials::login`).
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Read as _;
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+use rustix::io::Errno;
 use serde_json::Value;
 
 /// Whether the login's directory holds a saved Codex login.
@@ -50,50 +53,56 @@ pub enum Status {
     Malformed(String),
 }
 
-/// Inspect `<dir>/auth.json` without spawning the CLI, touching a keyring, or following
-/// symlinks.
-pub fn inspect(dir: &Path) -> Status {
-    let path = dir.join("auth.json");
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Status::Missing,
+/// Inspect `auth.json` inside an already-verified account directory descriptor without
+/// spawning the CLI, touching a keyring, or following symlinks.
+pub fn inspect_at(dir: BorrowedFd<'_>) -> Status {
+    let st = match statat(dir, "auth.json", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Status::Missing,
         Err(e) => return Status::Unreadable(format!("cannot inspect auth.json: {e}")),
     };
-    if meta.file_type().is_symlink() {
-        return Status::Unsafe {
-            detail: "auth.json is a symlink".into(),
-            fix: "remove the symlink and sign in again with seat-codex login".into(),
-        };
-    }
-    if !meta.is_file() {
-        return Status::Unsafe {
-            detail: "auth.json is not a regular file".into(),
-            fix: "remove the invalid auth.json and sign in again with seat-codex login".into(),
-        };
+    match FileType::from_raw_mode(st.st_mode as _) {
+        FileType::Symlink => {
+            return Status::Unsafe {
+                detail: "auth.json is a symlink".into(),
+                fix: "remove the symlink and sign in again with seat-codex login".into(),
+            };
+        }
+        FileType::RegularFile => {}
+        _ => {
+            return Status::Unsafe {
+                detail: "auth.json is not a regular file".into(),
+                fix: "remove the invalid auth.json and sign in again with seat-codex login".into(),
+            };
+        }
     }
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    if meta.uid() != uid {
+    if st.st_uid != uid {
         return Status::Unsafe {
             detail: "auth.json is not owned by this user".into(),
             fix: "fix ownership and set mode 0600 on auth.json".into(),
         };
     }
-    let mode = meta.mode() & 0o7777;
+    let mode = st.st_mode & 0o7777;
     if mode & 0o077 != 0 {
         return Status::Unsafe {
             detail: format!("auth.json is accessible to group or others (mode {mode:04o})"),
             fix: "chmod 600 on auth.json".into(),
         };
     }
-    if meta.len() > LIMIT {
+    if u64::try_from(st.st_size).unwrap_or(u64::MAX) > LIMIT {
         return Status::Unreadable(format!("auth.json exceeds {LIMIT} bytes"));
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    let file = match opts.open(&path) {
-        Ok(f) => f,
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(dir, "auth.json", flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::LOOP) => {
+            return Status::Unsafe {
+                detail: "auth.json is a symlink".into(),
+                fix: "remove the symlink and sign in again with seat-codex login".into(),
+            };
+        }
         Err(e) => return Status::Unreadable(format!("cannot read auth.json: {e}")),
     };
     let fmeta = match file.metadata() {

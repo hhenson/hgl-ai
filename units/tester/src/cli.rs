@@ -32,7 +32,8 @@ status RUN                                  a run, and the command that gets pas
 list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]
                                             the runs
 speed [UNIT] [--platform PLATFORM]          the times of the runs that passed
-flakes [UNIT]                               how often each test gives another result
+flakes [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--step STEP] [--limit N]
+                                            how often each test gives another result
 log RUN [--step STEP] [--bytes START-END]   the output of a step, at most 64 KiB, by default
                                             the end of the first step that did not pass.
                                             STEP@first: its first attempt
@@ -108,6 +109,10 @@ impl Command for Test {
             parse_list_args(args)?;
         } else if cmd == "speed" {
             parse_speed_args(args)?;
+        } else if cmd == "flakes" {
+            parse_flakes_args(args)?;
+        } else if cmd == "resources" {
+            parse_resources_args(args)?;
         }
         tokio::runtime::Runtime::new()?.block_on(async {
             if cmd != "serve" {
@@ -513,6 +518,74 @@ fn parse_speed_args(args: &[String]) -> Result<SpeedFilter<'_>> {
     Ok(filter)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FlakesFilter<'a> {
+    unit: Option<&'a str>,
+    repo: Option<&'a str>,
+    platform: Option<PlatformFilter>,
+    step: Option<&'a str>,
+    limit: Option<usize>,
+}
+
+/// A unit as the run document has it: `^[a-z][a-z0-9-]{0,31}$`.
+fn unit_ok(unit: &str) -> bool {
+    hgl_ai_kit::hub::is_host(unit) && unit.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
+fn parse_flakes_args(args: &[String]) -> Result<FlakesFilter<'_>> {
+    fn once<T>(slot: &mut Option<T>, flag: &str, value: T) -> Result<()> {
+        match slot.replace(value) {
+            Some(_) => Err(usage(format!("duplicate {flag}"))),
+            None => Ok(()),
+        }
+    }
+    let mut filter = FlakesFilter::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        // The unit alone may come without its flag.
+        let (flag, inline) = if !arg.starts_with('-') {
+            if filter.unit.is_some() {
+                return Err(usage(format!("unexpected argument {arg:?}")));
+            }
+            ("--unit", Some(arg.as_str()))
+        } else {
+            arg.split_once('=')
+                .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)))
+        };
+        if !["--repo", "--unit", "--platform", "--step", "--limit"].contains(&flag) {
+            return Err(usage(format!("unknown option {flag:?}")));
+        }
+        let value = next_value(flag, inline, &mut iter)?;
+        let bad = || usage(format!("invalid {flag} {value:?}"));
+        match flag {
+            "--repo" => {
+                check_repo(value).map_err(|_| bad())?;
+                once(&mut filter.repo, flag, value)?;
+            }
+            "--unit" if unit_ok(value) => once(&mut filter.unit, flag, value)?,
+            "--platform" => once(&mut filter.platform, flag, PlatformFilter::parse(value)?)?,
+            "--step" if crate::recipe::name_ok(value) => once(&mut filter.step, flag, value)?,
+            "--limit" => {
+                let n = value.parse::<usize>().map_err(|_| bad())?;
+                if n == 0 {
+                    return Err(usage("--limit must be at least 1"));
+                }
+                once(&mut filter.limit, flag, n)?;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(filter)
+}
+
+fn parse_resources_args(args: &[String]) -> Result<Option<&str>> {
+    match args {
+        [] => Ok(None),
+        [host] if hgl_ai_kit::hub::is_host(host) => Ok(Some(host)),
+        _ => Err(usage("resources [HOST]")),
+    }
+}
+
 #[derive(Debug, Default, Serialize)]
 struct StepStats {
     count: usize,
@@ -659,25 +732,34 @@ pub(crate) async fn client(
             display(speed_report(&rows, &filter)?)
         }
         "flakes" => {
+            let filter = parse_flakes_args(args)?;
             let mut rows = records(h).await?;
-            if let Some(unit) = args.first() {
-                rows.retain(|r| r["unit"] == unit.as_str())
+            rows.retain(|r| {
+                filter.unit.is_none_or(|u| r["unit"] == u)
+                    && filter.repo.is_none_or(|v| r["repo"] == v)
+            });
+            let mut rates = crate::flakes::rates(rows, h.clock().now(), |r| {
+                filter.platform.is_none_or(|p| p.matches(r))
+            })?;
+            if filter.platform.is_some() || filter.step.is_some() || filter.limit.is_some() {
+                rates = crate::flakes::narrow(rates, filter.step, filter.limit);
             }
-            display(crate::flakes::rates(rows, h.clock().now())?)
+            let text = crate::render::flakes(&rates);
+            Ok(Done::new(serde_json::to_value(rates)?, text))
         }
         // By host: each tester writes its own.
         "resources" => {
-            let names = match args {
-                [] => h.doc_keys(IN_FORCE).await?,
-                [host] if hgl_ai_kit::hub::is_host(host) => vec![format!("{IN_FORCE}{host}")],
-                _ => bail!("resources [HOST]"),
+            let names = match parse_resources_args(args)? {
+                None => h.doc_keys(IN_FORCE).await?,
+                Some(host) => vec![format!("{IN_FORCE}{host}")],
             };
             let mut rows = Vec::new();
             for name in names {
                 let doc = h.doc_get(&name).await?;
                 rows.push(doc.with_context(|| format!("no {name}"))?.value);
             }
-            display(rows.into())
+            let text = crate::render::resources(&rows);
+            Ok(Done::new(rows.into(), text))
         }
         "status" => {
             let id = args.first().context("status RUN")?;
@@ -824,6 +906,8 @@ fn help_reads_no_host_file_and_no_relay() {
             "status RUN",
             "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]",
             "speed [UNIT] [--platform PLATFORM]",
+            "flakes [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--step STEP]",
+            "resources [HOST]",
             "log RUN [--step STEP]",
             "again RUN",
         ] {
@@ -1658,5 +1742,218 @@ mod list_and_speed {
                 }
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod flakes_and_resources {
+    use super::*;
+    use hgl_ai_kit::{
+        clock::utc_stamp,
+        hub::memory::{MemoryClient, MemoryHub},
+    };
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    async fn ask(h: &MemoryClient, cmd: &str, args: &[&str]) -> Done {
+        client(h, cmd, &words(args), None).await.unwrap()
+    }
+
+    /// Runs of now. A step with `true` was flaky.
+    async fn with_runs(h: &MemoryClient) {
+        let now = utc_stamp(h.clock().now());
+        let runs = [
+            (
+                "demo",
+                "alpha",
+                "linux",
+                "x86_64",
+                json!({"unit":true,"lint":false}),
+            ),
+            (
+                "demo",
+                "alpha",
+                "linux",
+                "x86_64",
+                json!({"unit":false,"lint":false}),
+            ),
+            ("demo", "alpha", "linux", "aarch64", json!({"unit":false})),
+            ("demo", "alpha", "macos", "aarch64", json!({"unit":true})),
+            (
+                "demo",
+                "beta",
+                "linux",
+                "x86_64",
+                json!({"unit":true,"lint":false}),
+            ),
+            ("other", "alpha", "linux", "x86_64", json!({"suite":false})),
+        ];
+        for (n, (repo, unit, platform, arch, steps)) in runs.into_iter().enumerate() {
+            let id = format!("20261218-100000-00000{n}");
+            let steps = steps.as_object().unwrap().iter();
+            let steps: Vec<_> = steps
+                .map(|(name, flaky)| json!({"name":name,"status":"pass","flaky":flaky}))
+                .collect();
+            let row = json!({
+                "v":1,"id":id,"repo":repo,"unit":unit,"host":"test-a","platform":platform,
+                "arch":arch,"executor":"local","status":"pass","started_at":now,"ended_at":now,
+                "log_dir":"","steps":steps,"flakes":{"percent":50,"min_runs":1}
+            });
+            let name = format!("doc.tester.run.{id}");
+            h.doc_create(&name, row).await.unwrap();
+        }
+    }
+
+    /// The lines below the table's head, each with one space between its cells.
+    fn cells(text: &str) -> Vec<String> {
+        let line = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+        text.lines().skip(1).map(line).collect()
+    }
+
+    const ALPHA_MACOS: &str = "demo alpha macos unit 1/1 100.0% move to integration";
+    const BETA_UNIT: &str = "demo beta linux unit 1/1 100.0% move to integration";
+    const ALPHA_UNIT: &str = "demo alpha linux unit 1/3 33.3%";
+    const ALPHA_ARM: &str = "demo alpha linux unit 0/1 0.0%";
+    const ALPHA_LINT: &str = "demo alpha linux lint 0/2 0.0%";
+    const BETA_LINT: &str = "demo beta linux lint 0/1 0.0%";
+    const OTHER: &str = "other alpha linux suite 0/1 0.0%";
+
+    #[tokio::test]
+    async fn each_flakes_filter_narrows_the_table_and_the_json() {
+        let (hub, _) = MemoryHub::scripted();
+        let h = hub.connect("tester");
+        with_runs(&h).await;
+        let all = [
+            ALPHA_MACOS,
+            BETA_UNIT,
+            ALPHA_UNIT,
+            ALPHA_LINT,
+            BETA_LINT,
+            OTHER,
+        ];
+        let combined = [
+            "alpha",
+            "--repo=demo",
+            "--platform=linux",
+            "--step=unit",
+            "--limit=1",
+        ];
+        let cases: [(&[&str], &[&str]); 9] = [
+            (&[], &all),
+            (&["beta"], &[BETA_UNIT, BETA_LINT]),
+            (&["--unit", "beta"], &[BETA_UNIT, BETA_LINT]),
+            (&["--repo", "other"], &[OTHER]),
+            (&["--platform", "macos"], &[ALPHA_MACOS]),
+            (&["--platform=linux-arm64"], &[ALPHA_ARM]),
+            (&["--step", "lint"], &[ALPHA_LINT, BETA_LINT]),
+            (&["--limit", "2"], &[ALPHA_MACOS, BETA_UNIT]),
+            (&combined, &[ALPHA_UNIT]),
+        ];
+        for (args, want) in cases {
+            let done = ask(&h, "flakes", args).await;
+            assert_eq!(cells(&done.text), want, "{args:?}");
+            let groups = done.value.as_object().unwrap();
+            let sizes = groups.values().map(|g| g.as_array().unwrap().len());
+            let sizes: Vec<_> = sizes.collect();
+            assert_eq!(sizes.iter().sum::<usize>(), want.len(), "{args:?}");
+            assert!(!sizes.contains(&0), "{args:?}: {}", done.value);
+        }
+        let done = ask(&h, "flakes", &[]).await;
+        let head = "REPO   UNIT   PLATFORM  STEP   FLAKES/RUNS  7-DAY RATE";
+        assert_eq!(done.text.lines().next(), Some(head));
+        let first = ask(&h, "flakes", &["--limit", "1"]).await;
+        assert_eq!(
+            first.value,
+            json!({"demo/alpha":[{"repo":"demo","platform":"macos","step":"unit","flakes":1,
+                "runs":1,"move_to_integration":true}]})
+        );
+    }
+
+    #[tokio::test]
+    async fn no_flakes_is_said_and_stays_an_empty_object() {
+        let (hub, _) = MemoryHub::scripted();
+        let h = hub.connect("tester");
+        let none = "no matching test ran in the last 7 days";
+        let done = ask(&h, "flakes", &[]).await;
+        assert_eq!((done.value, done.text.as_str()), (json!({}), none));
+        with_runs(&h).await;
+        for arg in ["--platform=windows", "--step=none", "--unit=none"] {
+            let done = ask(&h, "flakes", &[arg]).await;
+            assert_eq!((done.value, done.text.as_str()), (json!({}), none), "{arg}");
+        }
+    }
+
+    #[test]
+    fn invalid_flakes_and_resources_arguments_return_usage() {
+        for case in [
+            "flakes --unknown",
+            "flakes --status pass",
+            "flakes -x",
+            "flakes a b",
+            "flakes a --unit b",
+            "flakes --unit a b",
+            "flakes Bad",
+            "flakes --unit",
+            "flakes --unit=",
+            "flakes --unit 1a",
+            "flakes --repo",
+            "flakes --repo --step",
+            "flakes --repo .bad",
+            "flakes --repo a --repo b",
+            "flakes --platform bsd",
+            "flakes --platform linux --platform macos",
+            "flakes --step No",
+            "flakes --step a --step b",
+            "flakes --limit 0",
+            "flakes --limit -1",
+            "flakes --limit many",
+            "flakes --limit 1 --limit 2",
+            "resources --unknown",
+            "resources Bad",
+            "resources a b",
+        ] {
+            let args: Vec<_> = std::iter::once("test").chain(case.split(' ')).collect();
+            let args = words(&args);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = command::run(&Test, &args, &mut std::io::empty(), &mut out, &mut err);
+            let stderr = String::from_utf8_lossy(&err);
+            assert_eq!(code, command::EXIT_USAGE, "{case}: {stderr}");
+            assert!(out.is_empty(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resources_are_a_table_with_what_was_refused_and_the_rows_in_json() {
+        let (hub, _) = MemoryHub::scripted();
+        let h = hub.connect("tester");
+        let none = ask(&h, "resources", &[]).await;
+        assert_eq!(none.value, json!([]));
+        assert_eq!(none.text, "no tester has shown its figures");
+
+        let a = json!({"host":"test-a","in_force":{"figures":{"step_pool_gib":96,
+            "step_reserve_gib":24,"step_backfill_seconds":120,"step_min_jobs":4,
+            "step_peak_runs":10,"step_peak_margin_percent":10,"step_peak_margin_mib":256,
+            "step_unmeasured_gib":32,"step_poll_ms":1000},"pool_bytes":64u64 << 30,
+            "since":"20261218T100000Z","rules_revision":3,"set":{"step_min_jobs":4}},
+            "refused":{"rules_revision":5,"error":"too many"},"unknown":[]});
+        let b = json!({"host":"test-b","in_force":null,"refused":null,"unknown":["later"]});
+        for row in [&a, &b] {
+            let name = format!("{IN_FORCE}{}", row["host"].as_str().unwrap());
+            h.doc_create(&name, row.clone()).await.unwrap();
+        }
+        let all = ask(&h, "resources", &[]).await;
+        assert_eq!(all.value, json!([a, b]));
+        let head = "HOST    FOR STEPS  POOL GIB";
+        assert!(all.text.starts_with(head), "{}", all.text);
+        let line_a = "test-a 64G 96 24 120 4 10 10 256 32 20261218T100000Z";
+        let line_b = "test-b - - - - - - - - - -";
+        let refused = "test-a: refused rules revision 5: too many";
+        let unknown = "test-b: unknown in the rules: later";
+        assert_eq!(cells(&all.text), [line_a, line_b, refused, unknown]);
+        let one = ask(&h, "resources", &["test-a"]).await;
+        assert_eq!(one.value, json!([a]));
+        assert_eq!(cells(&one.text), [line_a, refused]);
     }
 }

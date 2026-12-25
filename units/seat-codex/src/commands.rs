@@ -2,20 +2,22 @@
 
 use std::ffi::OsStr;
 use std::io::{self, BufRead, Read as _, Write};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use hgl_ai_kit::command::{self, Command, Ctx, Done, WithValue};
 use hgl_ai_kit::way::Check;
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, openat, statat};
+use rustix::io::Errno;
 use serde_json::{Value, json};
 
 use crate::codex::auth::{self, Status};
-use crate::codex::session::{self, Level};
+use crate::codex::session::{self, Ending, Level};
 use crate::codex::{Config, RUNTIME, UNIT, VARIABLE, login, run};
 
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
-use hgl_ai_kit::adaptor::login::{LoginError, binding_dir};
+use hgl_ai_kit::adaptor::login::{LoginError, Logins, binding_dir, plain_absolute};
 use hgl_ai_kit::adaptor::proc;
 
 /// The levels of a handover that this adaptor's own tests prove on the real CLI, each
@@ -575,17 +577,68 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             format!("correct keep_transcripts in [{UNIT}] of the host file"),
         ),
     });
-    login_checks(&cfg.logins.root, &mut out);
+    login_checks(&cfg.logins, &mut out);
     out
 }
 
-fn login_checks(root: &Path, out: &mut Vec<Check>) {
-    let meta = match std::fs::symlink_metadata(root) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            out.push(Check::warn("logins", "no login yet", "seat-codex login"));
+const DIR: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+fn login_checks(logins: &Logins, out: &mut Vec<Check>) {
+    if !plain_absolute(&logins.root) {
+        out.push(Check::fail(
+            "logins",
+            "the logins' path must be an absolute path without `..`",
+            "set logins to an absolute path",
+        ));
+        return;
+    }
+    // Strip trailing `/` and `/.` so the final component is checked without following symlinks.
+    let root: PathBuf = logins.root.components().collect();
+    let root_fd = match openat(CWD, &root, DIR, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            if let Err(LoginError::Unusable(why)) = logins.placeable("a") {
+                out.push(Check::fail(
+                    "logins",
+                    why,
+                    "set logins to a directory apart from the native Codex directory",
+                ));
+            } else {
+                out.push(Check::warn("logins", "no login yet", "seat-codex login"));
+            }
             return;
         }
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            let meta = std::fs::symlink_metadata(&root);
+            if meta.is_ok_and(|m| m.file_type().is_symlink()) {
+                out.push(Check::fail(
+                    "logins",
+                    "the logins' path is a symlink",
+                    "set logins to a real directory",
+                ));
+            } else {
+                out.push(Check::fail(
+                    "logins",
+                    "the logins' path is not a directory",
+                    "set logins to a directory",
+                ));
+            }
+            return;
+        }
+        Err(e) => {
+            out.push(Check::fail(
+                "logins",
+                format!("cannot open the logins' directory: {e}"),
+                "check permissions on the logins path",
+            ));
+            return;
+        }
+    };
+    let st = match fstat(&root_fd) {
+        Ok(st) => st,
         Err(e) => {
             out.push(Check::fail(
                 "logins",
@@ -595,25 +648,9 @@ fn login_checks(root: &Path, out: &mut Vec<Check>) {
             return;
         }
     };
-    if meta.file_type().is_symlink() {
-        out.push(Check::fail(
-            "logins",
-            "the logins' path is a symlink",
-            "set logins to a real directory",
-        ));
-        return;
-    }
-    if !meta.is_dir() {
-        out.push(Check::fail(
-            "logins",
-            "the logins' path is not a directory",
-            "set logins to a directory",
-        ));
-        return;
-    }
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    if meta.uid() != uid {
+    if st.st_uid != uid {
         out.push(Check::fail(
             "logins",
             "the logins' directory is not owned by this user",
@@ -621,7 +658,7 @@ fn login_checks(root: &Path, out: &mut Vec<Check>) {
         ));
         return;
     }
-    let mode = meta.mode() & 0o7777;
+    let mode = st.st_mode & 0o7777;
     if mode & 0o022 != 0 {
         out.push(Check::fail(
             "logins",
@@ -630,8 +667,16 @@ fn login_checks(root: &Path, out: &mut Vec<Check>) {
         ));
         return;
     }
-    let rd = match std::fs::read_dir(root) {
-        Ok(rd) => rd,
+    if let Err(LoginError::Unusable(why)) = logins.placeable("a") {
+        out.push(Check::fail(
+            "logins",
+            why,
+            "set logins to a directory apart from the native Codex directory",
+        ));
+        return;
+    }
+    let dir = match Dir::read_from(&root_fd) {
+        Ok(dir) => dir,
         Err(e) => {
             out.push(Check::fail(
                 "logins",
@@ -641,15 +686,16 @@ fn login_checks(root: &Path, out: &mut Vec<Check>) {
             return;
         }
     };
-    let mut entries = Vec::new();
-    for entry in rd {
+    let mut accounts = Vec::new();
+    for entry in dir {
         match entry {
             Ok(e) => {
-                let name = e.file_name();
-                if name.as_encoded_bytes().starts_with(b".") {
+                let Ok(name) = e.file_name().to_str() else {
                     continue;
+                };
+                if account_ok(name) {
+                    accounts.push(name.to_owned());
                 }
-                entries.push((name.to_string_lossy().into_owned(), e.path()));
             }
             Err(e) => {
                 out.push(Check::fail(
@@ -661,19 +707,25 @@ fn login_checks(root: &Path, out: &mut Vec<Check>) {
             }
         }
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    accounts.sort();
 
     out.push(Check::ok("logins", "the logins' directory is there"));
 
-    for (account, path) in entries {
-        account_checks(&account, &path, uid, out);
+    for account in &accounts {
+        account_checks(logins, root_fd.as_fd(), account, uid, out);
     }
 }
 
-fn account_checks(account: &str, dir: &Path, uid: u32, out: &mut Vec<Check>) {
+fn account_checks(
+    logins: &Logins,
+    root_fd: BorrowedFd<'_>,
+    account: &str,
+    uid: u32,
+    out: &mut Vec<Check>,
+) {
     let name = format!("login {account}");
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(m) => m,
+    let st = match statat(root_fd, account, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
         Err(e) => {
             out.push(Check::fail(
                 name,
@@ -683,23 +735,26 @@ fn account_checks(account: &str, dir: &Path, uid: u32, out: &mut Vec<Check>) {
             return;
         }
     };
-    if meta.file_type().is_symlink() {
-        out.push(Check::fail(
-            name,
-            "account directory is a symlink",
-            "replace the symlink with a private directory (mode 0700)",
-        ));
-        return;
+    match FileType::from_raw_mode(st.st_mode as _) {
+        FileType::Symlink => {
+            out.push(Check::fail(
+                name,
+                "account directory is a symlink",
+                "replace the symlink with a private directory (mode 0700)",
+            ));
+            return;
+        }
+        FileType::Directory => {}
+        _ => {
+            out.push(Check::fail(
+                name,
+                "account path is not a directory",
+                "remove it or replace with a private directory (mode 0700)",
+            ));
+            return;
+        }
     }
-    if !meta.is_dir() {
-        out.push(Check::fail(
-            name,
-            "account path is not a directory",
-            "remove it or replace with a private directory (mode 0700)",
-        ));
-        return;
-    }
-    if meta.uid() != uid {
+    if st.st_uid != uid {
         out.push(Check::fail(
             name,
             "account directory is not owned by this user",
@@ -707,45 +762,103 @@ fn account_checks(account: &str, dir: &Path, uid: u32, out: &mut Vec<Check>) {
         ));
         return;
     }
-    let mode = meta.mode() & 0o7777;
-    if mode != 0o700 {
+    let dir_fd = match openat(root_fd, account, DIR, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => {
+            out.push(Check::fail(
+                name,
+                "account directory is a symlink",
+                "replace the symlink with a private directory (mode 0700)",
+            ));
+            return;
+        }
+        Err(Errno::NOTDIR) => {
+            out.push(Check::fail(
+                name,
+                "account path is not a directory",
+                "remove it or replace with a private directory (mode 0700)",
+            ));
+            return;
+        }
+        Err(e) => {
+            out.push(Check::fail(
+                name,
+                format!("cannot open account directory: {e}"),
+                "check permissions on the account directory",
+            ));
+            return;
+        }
+    };
+    let st = match fstat(&dir_fd) {
+        Ok(st) => st,
+        Err(e) => {
+            out.push(Check::fail(
+                name,
+                format!("cannot inspect account directory: {e}"),
+                "check permissions on the account directory",
+            ));
+            return;
+        }
+    };
+    if st.st_uid != uid {
+        out.push(Check::fail(
+            name,
+            "account directory is not owned by this user",
+            "fix ownership of the account directory",
+        ));
+        return;
+    }
+    let mode = st.st_mode & 0o7777;
+    if let Err(LoginError::Unusable(why)) = logins.placeable(account) {
+        out.push(Check::fail(
+            name,
+            why,
+            "set logins to a directory apart from the native Codex directory",
+        ));
+    } else if mode != 0o700 {
         out.push(Check::fail(
             name,
             format!("account directory must be private (mode {mode:04o})"),
             "chmod 700 on the account directory",
         ));
-        return;
+    } else {
+        out.push(match auth::inspect_at(dir_fd.as_fd()) {
+            Status::SignedIn => Check::ok(name, "signed in"),
+            Status::Missing => Check::warn(
+                name,
+                "not signed in (missing auth.json)",
+                format!("sign in with seat-codex login for account {account}"),
+            ),
+            Status::Unsigned => Check::warn(
+                name,
+                "not signed in (auth.json holds no credentials)",
+                format!("sign in with seat-codex login for account {account}"),
+            ),
+            Status::Unsafe { detail, fix } => Check::fail(name, detail, fix),
+            Status::Unreadable(why) => Check::fail(
+                name,
+                why,
+                format!("check auth.json or sign in again for account {account}"),
+            ),
+            Status::Malformed(why) => Check::fail(
+                name,
+                why,
+                format!("replace corrupt auth.json by signing in again for account {account}"),
+            ),
+        });
     }
 
-    out.push(match auth::inspect(dir) {
-        Status::SignedIn => Check::ok(name, "signed in"),
-        Status::Missing => Check::warn(
-            name,
-            "not signed in (missing auth.json)",
-            format!("sign in with seat-codex login for account {account}"),
-        ),
-        Status::Unsigned => Check::warn(
-            name,
-            "not signed in (auth.json holds no credentials)",
-            format!("sign in with seat-codex login for account {account}"),
-        ),
-        Status::Unsafe { detail, fix } => Check::fail(name, detail, fix),
-        Status::Unreadable(why) => Check::fail(
-            name,
-            why,
-            format!("check auth.json or sign in again for account {account}"),
-        ),
-        Status::Malformed(why) => Check::fail(
-            name,
-            why,
-            format!("replace corrupt auth.json by signing in again for account {account}"),
-        ),
-    });
+    // Inspect staging independently when the directory is owned and not group/other writable.
+    if mode & 0o022 == 0 {
+        ending_checks(dir_fd.as_fd(), account, uid, out);
+    }
+}
 
+fn ending_checks(dir: BorrowedFd<'_>, account: &str, uid: u32, out: &mut Vec<Check>) {
     let ending_name = format!("login {account} ending");
-    match session::ending_entries(dir) {
-        Ok(0) => {}
-        Ok(n) => {
+    match session::ending_at(dir, uid) {
+        Ok(Ending::Clean | Ending::Busy) => {}
+        Ok(Ending::Leftover(n)) => {
             let noun = if n == 1 { "entry" } else { "entries" };
             out.push(Check::warn(
                 ending_name,
@@ -974,14 +1087,36 @@ mod tests {
         assert_eq!(level_of(&initial, "logins"), CheckLevel::Warn);
         assert!(!any_fail(&initial));
 
-        // Symlinked logins root fails.
+        // Symlinked logins root fails, including with trailing `/` or `/.`.
         let real = d.path().join("real-logins");
         std::fs::create_dir(&real).unwrap();
+        set_mode(&real, 0o700);
         symlink(&real, &cfg.logins.root).unwrap();
-        let linked = checks(Ok(cfg.clone()));
-        assert_eq!(level_of(&linked, "logins"), CheckLevel::Fail);
-        assert!(any_fail(&linked));
+        let base = cfg.logins.root.display();
+        for spelling in [base.to_string(), format!("{base}/"), format!("{base}/.")] {
+            let mut c = cfg.clone();
+            c.logins.root = PathBuf::from(spelling);
+            let linked = checks(Ok(c));
+            assert_eq!(level_of(&linked, "logins"), CheckLevel::Fail);
+            assert!(any_fail(&linked));
+        }
         std::fs::remove_file(&cfg.logins.root).unwrap();
+
+        // Logins inside the native Codex directory fail placement even with a signed-in child.
+        let native = d.path().join(".codex");
+        let mut inside = cfg.clone();
+        inside.logins.root = native.clone();
+        inside.logins.native = Some(native);
+        let child = inside.logins.create("codex-a").unwrap();
+        write_auth(&child, r#"{"OPENAI_API_KEY":"fixture"}"#, 0o600);
+        let placed = checks(Ok(inside));
+        assert_eq!(level_of(&placed, "logins"), CheckLevel::Fail);
+        assert!(any_fail(&placed));
+
+        // Relative logins path fails placement.
+        let mut rel = cfg.clone();
+        rel.logins.root = PathBuf::from("relative-logins");
+        assert_eq!(level_of(&checks(Ok(rel)), "logins"), CheckLevel::Fail);
 
         // Non-directory logins root fails.
         std::fs::write(&cfg.logins.root, "not a dir").unwrap();
@@ -996,23 +1131,24 @@ mod tests {
         let writable = checks(Ok(cfg.clone()));
         assert_eq!(level_of(&writable, "logins"), CheckLevel::Fail);
 
-        // Clean logins root, dotfile ignored, signed-in account, and empty .ending/ pass.
+        // Clean logins root, non-account entries ignored, signed-in account, and empty .ending/.
         set_mode(&cfg.logins.root, 0o700);
         std::fs::write(cfg.logins.root.join(".keep_transcripts"), "1209600s").unwrap();
+        std::fs::write(cfg.logins.root.join("README"), "notes").unwrap();
+        std::fs::create_dir(cfg.logins.root.join("codex-a ending")).unwrap();
+        std::fs::create_dir(cfg.logins.root.join("bad\nname")).unwrap();
         std::fs::create_dir_all(dir.join("sessions/.ending")).unwrap();
         let clean = checks(Ok(cfg.clone()));
         assert!(!any_fail(&clean), "{clean:?}");
         assert_eq!(level_of(&clean, "logins"), CheckLevel::Ok);
         assert_eq!(level_of(&clean, "login codex-a"), CheckLevel::Ok);
-        assert!(
-            !clean.iter().any(|c| c.name == "login codex-a ending"),
-            "empty .ending/ must not warn: {clean:?}"
-        );
+        assert_eq!(clean.len(), 6, "only core checks plus codex-a: {clean:?}");
     }
 
     #[test]
     fn health_checks_report_unsafe_corrupt_unsigned_and_leftover_ending() {
         use hgl_ai_kit::way::{Level as CheckLevel, any_fail};
+        use rustix::fs::{FlockOperation, flock};
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let d = tempfile::tempdir().unwrap();
@@ -1030,12 +1166,23 @@ mod tests {
         assert!(!any_fail(&got), "{got:?}");
         assert_eq!(level_of(&got, "login codex-unsigned"), CheckLevel::Warn);
 
-        // Leftover sessions/.ending/ entry from an interrupted forget: warns with fix hint.
+        // Active forget lock suppresses leftover warning; unlocked leftover warns with fix hint.
         let leftover = cfg.logins.create("codex-ending").unwrap();
         let refresh = r#"{"tokens":{"refresh_token":"fixture"}}"#;
         write_auth(&leftover, refresh, 0o600);
-        let ending_dir = leftover.join("sessions/.ending/worker.impl.demo.12.1.deadbeef");
-        std::fs::create_dir_all(&ending_dir).unwrap();
+        let ending_root = leftover.join("sessions/.ending");
+        let entry = ending_root.join("worker.impl.demo.12.1.deadbeef");
+        std::fs::create_dir_all(&entry).unwrap();
+        let hold = openat(CWD, &ending_root, DIR, Mode::empty()).unwrap();
+        flock(&hold, FlockOperation::LockExclusive).unwrap();
+        let busy = checks(Ok(cfg.clone()));
+        assert!(!any_fail(&busy), "{busy:?}");
+        assert_eq!(level_of(&busy, "login codex-ending"), CheckLevel::Ok);
+        assert!(
+            !busy.iter().any(|c| c.name == "login codex-ending ending"),
+            "active forget lock must not warn: {busy:?}"
+        );
+        drop(hold);
         let got = checks(Ok(cfg.clone()));
         assert!(!any_fail(&got), "{got:?}");
         assert_eq!(level_of(&got, "login codex-ending"), CheckLevel::Ok);
@@ -1054,12 +1201,14 @@ mod tests {
         assert!(any_fail(&got));
         assert_eq!(level_of(&got, "login codex-link"), CheckLevel::Fail);
 
-        // Non-private account directory fails.
+        // Owned 0755 account dir fails mode AND still reports leftover sessions/.ending/.
         let open = cfg.logins.create("codex-open").unwrap();
         write_auth(&open, r#"{"OPENAI_API_KEY":"fixture"}"#, 0o600);
+        std::fs::create_dir_all(open.join("sessions/.ending/stale")).unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
         let got = checks(Ok(cfg.clone()));
         assert_eq!(level_of(&got, "login codex-open"), CheckLevel::Fail);
+        assert_eq!(level_of(&got, "login codex-open ending"), CheckLevel::Warn);
 
         // World-readable, group-readable, and symlinked auth.json fail.
         let world = cfg.logins.create("codex-world").unwrap();
