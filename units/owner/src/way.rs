@@ -18,6 +18,11 @@ use crate::schema;
 pub const CLOSE: &str = "close";
 const WAYS: [&str; 3] = [CLOSE, SKIP, UNSKIP];
 
+/// The command that ends the thread `id`, for the texts that name it.
+pub(crate) fn close(id: &str) -> String {
+    format!("`hgl-ai thread override close {id} --reason TEXT`")
+}
+
 const TEXT: &str = "usage: hgl-ai thread override close THREAD --reason REASON [--thread ID] \
 [--id ID]
        hgl-ai thread override <skip|unskip> MESSAGE --reason REASON [--thread ID] [--id ID]";
