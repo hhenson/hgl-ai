@@ -547,6 +547,7 @@ impl Bridge {
     }
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
+        let _pass = self.waiting.pass().await;
         let bus = self.bus.waiting();
         self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;

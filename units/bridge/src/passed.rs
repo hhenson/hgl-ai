@@ -340,6 +340,8 @@ pub(super) struct Waiting(
     Arc<Mutex<Vec<String>>>,
     Arc<Mutex<Vec<seat::Unread>>>,
     Arc<Mutex<Runs>>,
+    /// Held by the seat loop while it starts turns, until it has listed them.
+    Arc<tokio::sync::Mutex<()>>,
 );
 
 /// The seats whose turns run: a topic by its record, any other by its name.
@@ -354,9 +356,16 @@ impl Waiting {
         *self.0.lock().unwrap() = rows;
     }
 
-    /// Whether a turn of the seat `name` ran as the seat loop last looked. A turn starts
-    /// from a document that can be read, so none starts after one that cannot.
-    pub fn runs(&self, bus: &Bus, name: &str) -> bool {
+    /// The seat loop starts turns: nobody asks what runs until it has listed them.
+    pub async fn pass(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.3.clone().lock_owned().await
+    }
+
+    /// Whether a turn of the seat `name` runs. Ask it after the read of a document that
+    /// cannot be read: a turn starts by a write on one that can, so each that began before
+    /// that read is listed once the loop's pass is over, and none begins after it.
+    pub async fn runs(&self, bus: &Bus, name: &str) -> bool {
+        let _pass = self.3.lock().await;
         let runs = self.2.lock().unwrap();
         let doc = bus.bound.open(name);
         runs.names.contains(name) || runs.topics.iter().any(|run| Arc::ptr_eq(run, &doc))

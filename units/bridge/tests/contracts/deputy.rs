@@ -532,6 +532,42 @@ async fn a_restart_before_the_turn_spoke_runs_it_again() {
     w.check();
 }
 
+/// The same where the turn's record cannot be read either: the operator's `seat-renew` gives
+/// the turn its end, and its note is still owed.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_before_the_turn_spoke_runs_its_note_again() {
+    let w = chat(chat_rules()).await;
+    w.roles.hold(1);
+    let running = w.start().await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    running.stop().await.unwrap();
+    std::fs::write(w.roles.0.join("run.1"), "{}").unwrap();
+    std::fs::remove_file(w.roles.0.join("hold.1")).unwrap();
+    w.amend(PLAYED_HOST, DEPUTY, |d| d["turn"]["started_at"] = json!(5))
+        .await;
+    let bad = w.h.p.connect(&w.h.p.identity("bridge"));
+    let bad = bad.doc_get(DEPUTY).await.unwrap().unwrap().revision;
+    let running = w.start().await;
+    let item = json!({"id":"control.deputy","at":bad.0,"host":PLAYED_HOST});
+    let record = ways::done(&w.h, "r1", ways::override_of("seat-renew", item)).await;
+    assert_eq!(record["after"]["renewed"]["lost"], json!(["turn"]));
+    assert_eq!(record["after"]["renewed"]["turns_whole"], true);
+    w.beats(1).await;
+    w.h.ack(&first).await;
+    let failed = w.turns("failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].body["ending"], json!({"kind":"restart"}));
+    let ended = w.turns("ended");
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].body["notes"][0]["id"], "first");
+    assert!(w.unanswered().is_empty());
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_restart_after_the_turn_spoke_ends_its_note() {
     let mut w = chat(chat_rules()).await;

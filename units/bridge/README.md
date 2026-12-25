@@ -357,18 +357,26 @@ without its group is one of these.
   The raw document is kept first in `doc.bridge.before.<request>`, the record's `before`; one
   too large for the record is only there, and the record says so. Then each part that the
   contract and `seat::check` take alone stays as it was, and the document's `renewed` names
-  the others, as do the record's `set_aside` and the command. Where the result still cannot be
+  the others, as do the record's `set_aside` and the command. A field whose name the contract
+  does not take is `other_<digest>` there. Where the result still cannot be
   read, or is too large, only the seat, its binding numbers and `renewed` are written.
-  - `voided` gets each number that no kept binding has. The highest is read from
-    `evt.coordinator.decision` and `evt.bridge.turn` where the raw document does not have
-    every number up to its highest.
+  - `voided` gets each number that no kept binding has. The highest is the greatest of the raw
+    document, `evt.coordinator.decision` and `evt.bridge.turn`. Where the raw document lacks a
+    number, each place that the hub does not show after the last known one counts as one more,
+    so a number can be left out and none is given twice. More than 10,000 are not listed: one
+    void binding has the highest.
   - Without all of `bindings`, `voided`, `ended`, `closing` and `cleared` each kept binding is
     void, and the coordinator binds the worker again. A turn of such a binding gets its end
     too, as no bridge would end it and a bind waits for it.
-  - A turn that cannot be read gets its end from its published start, `failed` by `restart`. A
-    writer's then owes its round end on its host, as after a restart.
-  - It is refused where a turn of the seat runs here, as the seat loop last looked, and for a
-    control seat that another host may have written within the lease's two minutes.
+  - A turn that cannot be read is known by its published start, by its ids or as the last one
+    with no end. It gets the end that the hub has, else one that is `failed` by `restart`. What
+    else that takes (the asks that its note ended, a closure, the deputy's words) is read from
+    the hub too. A writer's then owes its round end on its host, as after a restart.
+  - The request is done once those ends are out; until then it is asked again. The row in
+    `renewed` counts as its own only with the raw copy.
+  - A control seat's topics are those whose documents are not cleared.
+  - It is refused where a turn of the seat runs here, and for a control seat that another host
+    may have written within the lease's two minutes.
 
 ## Notes that wait
 

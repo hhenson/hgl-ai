@@ -9,15 +9,18 @@ use std::collections::BTreeSet;
 const ROWED: [&str; 5] = ["bindings", "turns", "asks", "topics", "events"];
 /// Without one of these it is not known which binding is in force.
 const FORCE: [&str; 5] = ["bindings", "voided", "ended", "closing", "cleared"];
-/// No seat comes near this many bindings: a higher number is a damaged one, and every
-/// number below the highest is written out.
-const MOST_BINDINGS: u64 = 10_000;
+/// The most numbers that `voided` lists one by one. For more, one void binding has the highest.
+const LISTED: u64 = 10_000;
+/// The most bytes of the names of what was dropped, where little else is written.
+const NAMES: usize = 256 << 10;
 /// The bounds that `override-record.v1` gives for what a way set aside.
 const ENTRIES: usize = 64;
 const ENTRY: usize = 256;
 
 const TURN: &str = "evt.bridge.turn";
 const DECISION: &str = "evt.coordinator.decision";
+/// What the deputy says to a person.
+const SAID: &str = "evt.roles.question";
 
 /// The seat that the override names, by its key or its parts.
 fn named(ov: &Override) -> std::result::Result<Seat, String> {
@@ -36,19 +39,23 @@ fn dropped(lost: &[String], field: &str) -> bool {
     })
 }
 
-/// The name of a dropped field, as the contract takes it.
+/// The name of a dropped field, as the contract takes it. One that it does not take has a
+/// name of its own all the same: [`lines`] says which field that is.
 fn part(field: &str) -> String {
     let word = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
     let named = field.len() <= 64
         && field.starts_with(|c: char| c.is_ascii_lowercase())
         && field.chars().all(word);
-    let name = if named { field } else { "other" };
-    name.into()
+    if named {
+        return field.into();
+    }
+    let digest = format!("{:x}", Sha256::digest(field));
+    format!("other_{}", &digest[..16])
 }
 
+/// A binding's number. The last of all is none: no bind could follow it.
 fn number(value: &Value) -> Option<u64> {
-    let within = |n: &u64| (1..=MOST_BINDINGS).contains(n);
-    value.as_u64().filter(within)
+    value.as_u64().filter(|n| (1..u64::MAX).contains(n))
 }
 
 /// Whether the bridge's readers can use a part that the contract leaves open.
@@ -66,14 +73,14 @@ fn usable(field: &str, value: &Value) -> bool {
     }
 }
 
-/// The highest binding number that the raw document has, and whether that is certain: each
-/// number up to it is there.
+/// The highest binding number that the raw document has, and whether it seems whole: each
+/// number up to it is there. Rows at its end can be gone all the same.
 fn numbers(raw: &Value) -> (u64, bool) {
     let mut all = BTreeSet::new();
-    let mut shown = raw.is_object();
+    let mut whole = raw.is_object();
     for field in ["bindings", "voided"] {
         match raw.get(field) {
-            None => shown &= field == "voided",
+            None => whole &= field == "voided",
             Some(Value::Array(rows)) => {
                 for row in rows {
                     let own = if field == "bindings" {
@@ -81,80 +88,144 @@ fn numbers(raw: &Value) -> (u64, bool) {
                     } else {
                         row
                     };
-                    shown &= number(own).is_some();
+                    whole &= number(own).is_some();
                     all.extend(number(own));
                 }
             }
-            Some(_) => shown = false,
+            Some(_) => whole = false,
         }
     }
     all.extend(number(&raw["turn"]["binding"]));
     let ends = list(raw, "turns").iter();
     all.extend(ends.filter_map(|end| number(&end["body"]["binding"])));
     let highest = all.last().copied().unwrap_or(0);
-    (highest, shown && highest == all.len() as u64)
+    (highest, whole && highest == all.len() as u64)
 }
 
-/// `what` and these parts, on as many lines as they need.
-fn packed(what: &str, parts: &[&str]) -> Vec<String> {
+/// How many places after `place` the hub does not show. Each can have had one number.
+fn hidden(gaps: &[(u64, u64)], place: u64) -> u64 {
+    let after = gaps.iter().filter(|(_, last)| *last > place);
+    after
+        .map(|(first, last)| last - (*first).max(place + 1) + 1)
+        .fold(0, u64::saturating_add)
+}
+
+/// `what` and these parts, on as many lines as they need, but at most `room`. How many
+/// parts are not there.
+fn packed(what: &str, parts: &[String], room: usize) -> (Vec<String>, usize) {
     let mut lines: Vec<String> = Vec::new();
-    for part in parts {
-        match lines.last_mut() {
-            Some(line) if line.chars().count() + part.len() + 2 <= ENTRY => {
-                line.push_str(", ");
-                line.push_str(part);
-            }
-            _ => lines.push(format!("{what}: {part}")),
+    for (i, part) in parts.iter().enumerate() {
+        if let Some(line) = lines.last_mut()
+            && line.chars().count() + part.chars().count() + 2 <= ENTRY
+        {
+            line.push_str(", ");
+            line.push_str(part);
+            continue;
         }
+        if lines.len() == room {
+            return (lines, parts.len() - i);
+        }
+        lines.push(format!("{what}: {part}"));
     }
-    lines
+    (lines, 0)
 }
 
-/// What the rewrite set aside, for the record.
+/// The dropped parts for a reader: rows that follow each other as one stretch, and a field
+/// whose name the contract does not take with that name.
+fn shown(lost: &[&str], raw: &Value) -> Vec<String> {
+    let row = |part: &str| {
+        let (field, row) = part.strip_suffix(']')?.split_once('[')?;
+        Some((field.to_owned(), row.parse::<usize>().ok()?))
+    };
+    let mut shown = Vec::new();
+    let mut i = 0;
+    while i < lost.len() {
+        let first = lost[i];
+        let mut last = i;
+        if let Some((field, n)) = row(first) {
+            let next = |at: usize| Some((field.clone(), n + at - i));
+            while last + 1 < lost.len() && row(lost[last + 1]) == next(last + 1) {
+                last += 1;
+            }
+        }
+        if last > i + 1 {
+            shown.push(format!("{first} to {}", lost[last]));
+            i = last + 1;
+            continue;
+        }
+        let mut names = raw.as_object().into_iter().flatten().map(|(name, _)| name);
+        let named = names.find(|name| first.starts_with("other_") && part(name) == first);
+        shown.push(match named {
+            Some(name) if name != first => {
+                let name: String = name.chars().take(64).collect();
+                let name: String = json!(name).to_string().chars().take(160).collect();
+                format!("{first} (the field {name})")
+            }
+            _ if first == "other" => "more fields, which the old document names".into(),
+            _ => first.into(),
+        });
+        i += 1;
+    }
+    shown
+}
+
+/// What the rewrite set aside, for the record: what somebody has to act on is first. There
+/// is room for one line more.
 fn lines(seat: &Seat, lost: &[&str], raw: &Value) -> Vec<String> {
-    let mut lines = Vec::new();
-    let bound = !matches!(seat, Seat::Control { .. });
-    if bound {
-        // The host of each dropped end, where the row still says it.
-        let mut hosts: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for part in lost {
-            let Some(row) = part.strip_prefix("turns") else {
-                continue;
-            };
-            let at = row
-                .trim_matches(|c: char| matches!(c, '[' | ']'))
-                .parse::<usize>()
-                .ok();
-            let host = at.and_then(|at| raw["turns"][at]["body"]["host"].as_str());
-            let host = host.filter(|host| is_host(host)).unwrap_or("its host");
-            hosts.entry(host).or_default().push(part);
-        }
-        let task = seat::task(seat);
-        let task = format!(
-            "{}#{}",
-            task["repo"].as_str().unwrap_or_default(),
-            task["issue"]
-        );
-        for (host, parts) in hosts {
-            let what = format!("the tree of {task} on {host} may hold work that was not pushed");
-            lines.extend(packed(&what, &parts));
-        }
-        let lost: Vec<String> = lost.iter().map(|part| (*part).to_owned()).collect();
-        if FORCE.iter().any(|field| dropped(&lost, field)) {
-            lines.push(match seat {
-                Seat::Worker { .. } => "the binding in force: the coordinator binds the worker \
-                     again, or `hgl-ai coordinator override step` does"
+    const UNNAMED: &str = "a host that its row does not name";
+    let mut lines: Vec<String> = Vec::new();
+    let names: Vec<String> = lost.iter().map(|part| (*part).to_owned()).collect();
+    if FORCE.iter().any(|field| dropped(&names, field)) {
+        match seat {
+            Seat::Worker { .. } => lines.push(
+                "the binding in force: the coordinator binds the worker again, or \
+                 `hgl-ai coordinator override step` does"
                     .into(),
-                _ => "the binding in force: the bridge of its control seat binds it again".into(),
-            });
+            ),
+            Seat::Topic { .. } => lines
+                .push("the binding in force: the bridge of its control seat binds it again".into()),
+            Seat::Control { .. } => {}
         }
     }
-    lines.extend(packed("dropped", lost));
-    if lines.len() > ENTRIES {
-        let more = lines.len() - (ENTRIES - 1);
-        lines.truncate(ENTRIES - 1);
+    // The host of each dropped end, where the row still says it.
+    let ends = list(raw, "turns");
+    let mut hosts = BTreeSet::new();
+    for part in lost {
+        let Some(row) = part.strip_prefix("turns") else {
+            continue;
+        };
+        let row = row.trim_matches(|c: char| matches!(c, '[' | ']'));
+        let rows = match row.parse::<usize>() {
+            Ok(at) => ends.get(at..=at).unwrap_or_default(),
+            Err(_) => ends,
+        };
+        let host = |row: &Value| {
+            let host = row["body"]["host"].as_str().filter(|host| is_host(host));
+            host.unwrap_or(UNNAMED).to_owned()
+        };
+        hosts.extend(rows.iter().map(host));
+        if rows.is_empty() {
+            hosts.insert(UNNAMED.to_owned());
+        }
+    }
+    let task = seat::task(seat);
+    let tree = match (task["repo"].as_str(), task["issue"].as_u64()) {
+        (Some(repo), Some(issue)) => format!("the tree of {repo}#{issue}"),
+        _ => "a tree".into(),
+    };
+    let hosts: Vec<_> = hosts.into_iter().collect();
+    let what = format!("{tree} may hold work that was not pushed, on");
+    let (trees, more) = packed(&what, &hosts, ENTRIES / 2);
+    lines.extend(trees);
+    if more > 0 {
+        lines.push(format!("{tree} may hold such work on {more} more hosts"));
+    }
+    let room = ENTRIES - 2 - lines.len();
+    let (parts, more) = packed("dropped", &shown(lost, raw), room);
+    lines.extend(parts);
+    if more > 0 {
         lines.push(format!(
-            "{more} more lines: `renewed` in the seat's document names every part"
+            "dropped: {more} more parts, each named by `after.renewed.lost` of this record"
         ));
     }
     lines
@@ -170,7 +241,7 @@ struct Draw<'a> {
     base: Value,
     next: Value,
     lost: Vec<String>,
-    /// The hub's events on turns and bindings, read once where they are needed.
+    /// The hub's events on turns and bindings, and the deputy's words, read once.
     feed: Option<feed::Feed>,
 }
 
@@ -261,7 +332,7 @@ impl<'a> Draw<'a> {
 
     async fn read_events(&mut self) -> Result<()> {
         if self.feed.is_none() {
-            let kinds = [TURN.to_owned(), DECISION.to_owned()];
+            let kinds = [TURN, DECISION, SAID].map(str::to_owned);
             self.feed = Some(feed::read(&*self.bus.hub, &kinds).await?);
         }
         Ok(())
@@ -277,164 +348,275 @@ impl<'a> Draw<'a> {
             && self.bus.check("evt.bridge.turn.v2", &msg.body).is_ok()
     }
 
-    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+    /// Whether the hub has a message under this id, or the document an end.
+    async fn taken(&self, id: &str) -> Result<bool> {
+        if list(&self.next, "turns").iter().any(|end| end["id"] == id) {
+            return Ok(true);
+        }
         match self.bus.hub.fetch(id).await {
-            // Another unit's message, so none of a turn.
-            Err(HubError::Denied { .. }) => Ok(None),
-            found => Ok(found?),
+            // Another unit's message.
+            Err(HubError::Denied { .. }) => Ok(true),
+            found => Ok(found?.is_some()),
         }
     }
 
-    /// The published start of the document's turn, which cannot be read. Where it does not
-    /// say its id, that is the seat's last start, if no end of it is known.
-    async fn started(&mut self) -> Result<Option<Value>> {
-        let raw = self.raw;
-        if let Some(id) = raw["turn"]["id"].as_str().filter(|id| is_id(id)) {
-            let found = self.fetch(id).await?.filter(|msg| {
-                self.of_turn(msg) && msg.body["phase"] == "started" && msg.body["id"] == id
-            });
-            return Ok(found.map(|msg| msg.body));
+    async fn note(&self, id: &str) -> Result<Option<Message>> {
+        match self.bus.hub.fetch(id).await {
+            Err(HubError::Denied { .. }) => Ok(None),
+            found => Ok(found?.filter(|msg| msg.env.kind.starts_with("note."))),
         }
-        self.read_events().await?;
-        let feed = self.feed.as_ref().context("no events")?;
-        let mut last: Option<&Value> = None;
-        for msg in feed.events.iter().filter(|msg| self.of_turn(msg)) {
-            match msg.body["phase"].as_str() {
-                Some("started") => last = Some(&msg.body),
-                Some("ended" | "failed") if last.is_some_and(|s| s["id"] == msg.body["id"]) => {
-                    last = None;
+    }
+
+    /// The published events on this seat's turns that are of one of these phases.
+    fn stated(&self, phases: &'static [&'static str]) -> impl Iterator<Item = &Message> {
+        let events = self.feed.iter().flat_map(|feed| &feed.events);
+        events.filter(move |msg| {
+            let phase = msg.body["phase"].as_str();
+            phase.is_some_and(|phase| phases.contains(&phase)) && self.of_turn(msg)
+        })
+    }
+
+    /// The published end of the turn `id`, under whatever id it went out.
+    fn end_of(&self, id: &Value) -> Option<&Message> {
+        self.stated(&["ended", "failed"])
+            .find(|msg| msg.body["id"] == *id)
+    }
+
+    /// Whether the new document has the end of the turn `id`.
+    fn has_end(&self, id: &Value) -> bool {
+        let mut ends = list(&self.next, "turns").iter();
+        ends.any(|end| end["body"]["id"] == *id)
+    }
+
+    /// The published start of the document's turn, which cannot be read. Its ids can be
+    /// damaged too, so one with no end counts first: one that they name, else the last.
+    fn started(&self) -> Option<&Message> {
+        let turn = &self.raw["turn"];
+        let named = |msg: &&Message| {
+            let id = &msg.body["id"];
+            *id == turn["id"] || *id == turn["start"]["id"]
+        };
+        let starts: Vec<_> = self.stated(&["started"]).collect();
+        let open = |msg: &&Message| {
+            let id = &msg.body["id"];
+            !self.has_end(id) && self.end_of(id).is_none()
+        };
+        // One that nothing names can have its end where the hub shows nothing.
+        let sure = |msg: &&Message| {
+            let gaps = self
+                .feed
+                .as_ref()
+                .map_or(&[][..], |feed| feed.gaps.as_slice());
+            open(msg) && hidden(gaps, msg.place.seq) == 0
+        };
+        let all = || starts.iter().copied();
+        all()
+            .find(|msg| named(msg) && open(msg))
+            .or_else(|| all().rev().find(sure))
+            .or_else(|| all().find(named))
+    }
+
+    /// The turn that the event `began` states, with what else its end needs. The raw one is
+    /// not to be trusted, so all of that is from what the hub has.
+    async fn turn_of(&self, began: &Message) -> Result<Value> {
+        let start = &began.body;
+        let id = start["id"].as_str().context("no turn id")?;
+        let notes = list(start, "notes").iter();
+        let notes: Vec<_> = notes.map(|note| note["id"].clone()).collect();
+        let mut turn = json!({"id":id,"started_at":start["started_at"],"notes":notes,
+            "end_id":self.raw["turn"]["end_id"],"retained":true,"round":work::round(start),
+            "start":start});
+        for key in ["binding", "override"] {
+            if let Some(value) = start.get(key) {
+                turn[key] = value.clone();
+            }
+        }
+        let Some(note) = notes.first().and_then(Value::as_str) else {
+            return Ok(turn);
+        };
+        let msg = self.note(note).await?;
+        // What the note ended: as its statement says, and by the rule for a turn that has
+        // only its note.
+        let mut answers = match &msg {
+            Some(msg) => dispatch::admitted_before(&self.next, msg),
+            None => json!([]),
+        };
+        let said = self.bus.hub.fetch(&completion::notice_id(id)).await?;
+        let said = said.filter(|m| m.env.kind == "evt.bridge.note" && m.body["turn"] == id);
+        let ask = said.and_then(|m| m.env.about).and_then(|about| about.ask);
+        if let (Some(ask), Some(answers)) = (ask, answers.as_array_mut()) {
+            answers.push(json!(ask));
+        }
+        turn["answers"] = answers;
+        if self.bound() {
+            let first = &start["notes"][0];
+            let closure = matches!(first["kind"].as_str(), Some("landed" | "closed"));
+            match &msg {
+                Some(msg) if work::ends_task(msg, self.seat) => {
+                    turn["ends_task"] = json!(msg.place.seq);
+                    turn["closing_note"] = msg.to_json();
+                }
+                None if closure && first["from"] == "coordinator" && first["seq"].is_u64() => {
+                    turn["ends_task"] = first["seq"].clone();
                 }
                 _ => {}
             }
         }
-        let decided = |start: &&Value| {
-            let mut ends = list(raw, "turns").iter();
-            !ends.any(|end| end["body"]["id"] == start["id"])
-        };
-        Ok(last.filter(decided).cloned())
-    }
-
-    /// The turn that `start` states, with what else its end needs of the raw one.
-    fn turn_of(&self, start: Value) -> Result<Value> {
-        let id = start["id"].as_str().context("no turn id")?;
-        let old = &self.raw["turn"];
-        let end = old["end_id"]
-            .as_str()
-            .filter(|end| is_id(end) && *end != id);
-        let end = end.map_or_else(
-            || format!("end-{:x}", Sha256::digest(id)),
-            ToOwned::to_owned,
-        );
-        let notes: Vec<_> = list(&start, "notes")
-            .iter()
-            .map(|n| n["id"].clone())
-            .collect();
-        let mut turn = json!({"id":id,"started_at":start["started_at"],"notes":notes,
-            "end_id":end,"retained":true,"round":work::round(&start)});
-        if let Some(binding) = start.get("binding") {
-            turn["binding"] = binding.clone();
+        if start["role"] == deputy::ROLE {
+            self.deputys(&mut turn, note, msg.as_ref(), began.place.seq)
+                .await?;
         }
-        for (key, fits) in [
-            ("answers", old["answers"].is_array()),
-            ("ends_task", old["ends_task"].is_u64()),
-            ("closing_note", old["closing_note"].is_object()),
-            ("override", old["override"].is_string()),
-        ] {
-            if fits {
-                turn[key] = old[key].clone();
-            }
-        }
-        turn["start"] = start;
         Ok(turn)
     }
 
-    /// The document with the end of `turn`: failed, by a restart. None: it cannot be read so.
-    async fn ended(&self, turn: Value) -> Result<Option<Value>> {
-        let now = self.bus.hub.clock().now();
-        let out = TurnOut::failed("restart");
-        let end_id = turn["end_id"].as_str().context("no end id")?;
-        // Only one that was in the document before this is out already.
-        let stated = self.fetch(end_id).await?;
-        let mut next = self.next.clone();
-        next["turn"] = turn.clone();
-        replies::commit(&seat::document(&self.name), &mut next);
-        let decided = if let Some(stated) = stated {
-            let own = self.of_turn(&stated)
-                && matches!(stated.body["phase"].as_str(), Some("ended" | "failed"))
-                && stated.body["id"] == turn["id"];
-            if !own {
-                return Ok(None);
-            }
-            let mut end = work::row(&turn, stated.body, false);
-            end["published"] = json!(true);
-            let fields = end.as_object_mut().context("no end")?;
-            fields.remove("began");
-            Self::add(&mut next, end)
-        } else if self.bound() {
-            work::ended(&next, &out, None, true, now)
-        } else {
-            out.end_event(&turn, now).and_then(|body| {
-                let end = json!({"id":end_id,"body":body,"model_ran":false,"published":false});
-                Self::add(&mut next, end)
-            })
+    /// What decides whether the note of a turn of the deputy runs again: whether that turn
+    /// spoke, and whether it was the note's second.
+    async fn deputys(
+        &self,
+        turn: &mut Value,
+        note: &str,
+        msg: Option<&Message>,
+        began: u64,
+    ) -> Result<()> {
+        turn["notice"] = match msg {
+            Some(msg) => completion::notice(&json!(self.seat), msg),
+            None => json!({"note":note,"seat":self.seat,"state":"taken"}),
         };
-        Ok(decided.ok().filter(|next| self.reads(next)))
+        let key = dispatch::note_key(note);
+        if let Some(doc) = self.bus.hub.doc_get(&key).await?
+            && doc.value["end"]["kind"] == "turn"
+            && doc.value["end"]["turn"] != turn["id"]
+        {
+            turn["again"] = json!({"note":note,"turn":doc.value["end"]["turn"]});
+        }
+        // The bridge names the note in each message of the deputy.
+        let events = self.feed.iter().flat_map(|feed| &feed.events);
+        let out =
+            events.filter(|m| m.env.kind == SAID && m.place.seq > began && m.body["note"] == note);
+        let mut spoke: Vec<_> = out.map(|m| json!(m.env.id)).collect();
+        for draft in list(&self.next, "events") {
+            if draft["turn"] == turn["id"] && !spoke.contains(&draft["id"]) {
+                spoke.push(draft["id"].clone());
+            }
+        }
+        turn["spoke"] = json!(spoke);
+        Ok(())
     }
 
-    fn add(next: &mut Value, end: Value) -> Result<Value> {
-        let fields = next.as_object_mut().context("invalid seat")?;
-        fields.remove("turn");
-        push(next, "turns", end)?;
-        Ok(next.clone())
+    /// The row of an end that the hub has already, and of its round end where that is done.
+    fn row_of(&self, turn: &Value, stated: &Message) -> Result<Value> {
+        let (id, body) = (&stated.env.id, stated.body.clone());
+        let mut end = if self.bound() {
+            let mut turn = turn.clone();
+            turn["end_id"] = json!(id);
+            work::row(&turn, body, false)
+        } else {
+            json!({"id":id,"body":body,"model_ran":false})
+        };
+        end["published"] = json!(true);
+        end.as_object_mut().context("no end")?.remove("began");
+        let done = self
+            .stated(&["round-end-done"])
+            .find(|msg| msg.body["from_turn"] == *id);
+        if let (true, Some(done)) = (end["owed"].is_object(), done) {
+            end["owed"]["done"] = json!({"id":done.env.id,"body":done.body,"published":true});
+        }
+        Ok(end)
     }
 
-    /// Keep the turn, or give it its end. False: it could have neither.
+    /// Give `turn` its end: the one that the hub has, else that it failed by a restart.
+    /// False: the document cannot be read with it.
+    async fn end(&mut self, mut turn: Value) -> Result<bool> {
+        if self.has_end(&turn["id"]) {
+            return Ok(true);
+        }
+        let mut next = self.next.clone();
+        let decided = if let Some(stated) = self.end_of(&turn["id"]) {
+            let row = self.row_of(&turn, stated)?;
+            push(&mut next, "turns", row).map(|()| next)
+        } else {
+            let id = turn["id"].as_str().context("no turn id")?.to_owned();
+            let named = turn["end_id"].as_str().filter(|end| is_id(end));
+            let named = named.map(str::to_owned);
+            let own = format!("end-{:x}", Sha256::digest(&id));
+            let mut end_id = new_id();
+            for free in named.into_iter().chain([own]) {
+                if free != id && !self.taken(&free).await? {
+                    end_id = free;
+                    break;
+                }
+            }
+            turn["end_id"] = json!(end_id);
+            next["turn"] = turn;
+            replies::commit(&seat::document(&self.name), &mut next);
+            let out = TurnOut::failed("restart");
+            if self.bound() {
+                work::ended(&next, &out, None, true, self.bus.hub.clock().now())
+            } else {
+                completion::decided(self.bus, next, &out)
+            }
+        };
+        let decided = decided.ok().filter(|next| self.reads(next));
+        let done = decided.is_some();
+        if let Some(next) = decided {
+            self.next = next;
+        }
+        Ok(done)
+    }
+
+    /// Keep the turn, or give it its end. False: not every turn of the seat is in the new
+    /// document as the hub or the old one has it.
     async fn settle_turn(&mut self, forced: bool) -> Result<bool> {
         let Some(turn) = self.raw.get("turn") else {
             return Ok(true);
         };
         let mut with = self.next.clone();
         with["turn"] = turn.clone();
-        if self.reads(&with) {
-            if !forced {
-                self.next = with;
-                return Ok(true);
-            }
+        let reads = self.reads(&with);
+        if reads && !forced {
+            self.next = with;
+            return Ok(true);
+        }
+        self.read_events().await?;
+        if reads {
             // Its binding is void, so no bridge would end it, and a bind waits for its end.
             let rules = self.bus.hub.doc_get(RULES).await?;
             let rules = rules.map_or(Value::Null, |rules| rules.value);
             match work::cut(self.bus, &with, &rules).await {
                 Err(error) if outage::away(&error) => return Err(error),
                 // It never ran, and its note starts another.
-                Ok(Some(work::Cut::Not)) => return Ok(true),
+                Ok(Some(work::Cut::Not)) => {
+                    self.lose("turn".into());
+                    return Ok(false);
+                }
                 Ok(Some(work::Cut::Admitted(turn))) => {
-                    if let Some(next) = self.ended(turn).await? {
-                        self.next = next;
-                        return Ok(true);
+                    // One that prepared nothing had no published start.
+                    let whole = work::accepted(&turn);
+                    if self.end(turn).await? {
+                        if !whole {
+                            self.lose("turn".into());
+                        }
+                        return Ok(whole);
                     }
                 }
                 Ok(None) | Err(_) => {}
             }
         }
         self.lose("turn".into());
-        let Some(start) = self.started().await? else {
+        let Some(began) = self.started() else {
             return Ok(false);
         };
-        let turn = self.turn_of(start)?;
-        let ended = self.ended(turn).await?;
-        let done = ended.is_some();
-        self.next = ended.unwrap_or_else(|| self.next.clone());
-        Ok(done)
+        let turn = self.turn_of(began).await?;
+        self.end(turn).await
     }
 
-    /// The highest binding number that was used.
+    /// The highest binding number that was used, or one above it. The events count in every
+    /// case: a list that was cut short looks whole.
     async fn highest(&mut self) -> Result<u64> {
-        let (mut highest, shown) = numbers(self.raw);
-        if shown {
-            return Ok(highest);
-        }
+        let (mut highest, whole) = numbers(self.raw);
         self.read_events().await?;
         let feed = self.feed.as_ref().context("no events")?;
+        let mut last = 0;
         for msg in &feed.events {
             let binding = &msg.body["binding"];
             let used = if msg.env.kind == DECISION {
@@ -444,41 +626,61 @@ impl<'a> Draw<'a> {
             } else {
                 self.of_turn(msg).then(|| number(binding))
             };
-            highest = highest.max(used.flatten().unwrap_or(0));
-        }
-        Ok(highest)
-    }
-
-    /// No number up to `highest` is given again.
-    fn void_unbound(next: &mut Value, highest: u64) {
-        let kept: BTreeSet<_> = list(next, "bindings")
-            .iter()
-            .filter_map(|b| b["number"].as_u64())
-            .collect();
-        let mut voided = list(next, "voided").to_vec();
-        for n in (1..=highest).filter(|n| !kept.contains(n)) {
-            if !voided.iter().any(|v| *v == n) {
-                voided.push(json!(n));
+            if let Some(used) = used.flatten() {
+                highest = highest.max(used);
+                last = msg.place.seq;
             }
         }
+        // Numbers only rise, so what is hidden before the last one that shows is below it.
+        // After it each hidden place can have had one more, and a number may be left out.
+        if !whole {
+            highest = highest.saturating_add(hidden(&feed.gaps, last));
+        }
+        Ok(highest.min(u64::MAX - 1))
+    }
+
+    /// No number up to `highest` is given again. `host`: where the binding is that stands
+    /// for them all, where they are too many to list.
+    fn void_unbound(next: &mut Value, highest: u64, host: &str) -> Result<()> {
+        let numbers = |rows: &[Value], field: Option<&str>| -> BTreeSet<u64> {
+            let own = rows
+                .iter()
+                .map(|row| field.map_or(row, |field| &row[field]));
+            own.filter_map(Value::as_u64).collect()
+        };
+        let kept = numbers(list(next, "bindings"), Some("number"));
+        let mut voided = list(next, "voided").to_vec();
+        let mut known = numbers(&voided, None);
+        known.extend(&kept);
+        let there = known.range(..=highest).count() as u64;
+        if highest - there > LISTED {
+            if kept.last().is_none_or(|last| *last < highest) {
+                let row = json!({"number":highest,"host":host,"void":true});
+                push(next, "bindings", row)?;
+            }
+            return Ok(());
+        }
+        voided.extend(
+            (1..=highest)
+                .filter(|n| !known.contains(n))
+                .map(|n| json!(n)),
+        );
         if !voided.is_empty() {
             next["voided"] = json!(voided);
         }
+        Ok(())
     }
 
-    /// List every topic of the control seat whose document is not cleared.
+    /// The topics of a control seat are those whose documents are not cleared. The old list
+    /// can have others.
     async fn list_topics(&mut self) -> Result<()> {
         let Seat::Control { name } = self.seat else {
             return Ok(());
         };
         let token = key_token(name).map_err(anyhow::Error::msg)?;
-        let mut topics = list(&self.next, "topics").to_vec();
-        for key in self
-            .bus
-            .hub
-            .doc_keys(&format!("{}topic.{token}.", seat::SEATS))
-            .await?
-        {
+        let of = format!("{}topic.{token}.", seat::SEATS);
+        let mut topics = Vec::new();
+        for key in self.bus.hub.doc_keys(&of).await? {
             let Ok(topic) = seat::parts(seat::name_of(&key)) else {
                 continue;
             };
@@ -487,12 +689,11 @@ impl<'a> Draw<'a> {
                 Err(HubError::Invalid(_)) => false,
                 doc => doc?.is_none_or(|doc| doc.value["cleared"] == true),
             };
-            let topic = json!(topic);
-            if !cleared && !topics.contains(&topic) {
-                topics.push(topic);
+            if !cleared {
+                topics.push(json!(topic));
             }
         }
-        if !topics.is_empty() {
+        if !topics.is_empty() || self.next.get("topics").is_some() {
             self.next["topics"] = json!(topics);
         }
         Ok(())
@@ -518,7 +719,8 @@ impl<'a> Draw<'a> {
             && !dropped(&self.lost, "renewed");
         let renewed = |whole: bool, lost: &[String]| json!({"request":request,"revision":at.0,"turns_whole":whole,"lost":lost});
         let mut next = self.next.clone();
-        Self::void_unbound(&mut next, highest);
+        let host = self.bus.host()?;
+        Self::void_unbound(&mut next, highest, host)?;
         push(&mut next, "renewed", renewed(whole, &self.lost))?;
         if self.reads(&next) && recovery::seat_write_fits(&next, at)? {
             return Ok(next);
@@ -532,7 +734,16 @@ impl<'a> Draw<'a> {
         }
         // A field that is lost whole is named once, without its rows.
         self.lost.retain(|part| !part.contains('['));
-        Self::void_unbound(&mut least, highest);
+        let mut room = NAMES;
+        let all = self.lost.len();
+        self.lost.retain(|part| {
+            room = room.saturating_sub(part.len() + 3);
+            room > 0
+        });
+        if self.lost.len() < all {
+            self.lost.push("other".into());
+        }
+        Self::void_unbound(&mut least, highest, host)?;
         push(&mut least, "renewed", renewed(false, &self.lost))?;
         Ok(least)
     }
@@ -556,6 +767,7 @@ impl Ways {
                 host.unwrap_or("no host")
             ));
         }
+        let copy = format!("{BEFORE}{request}");
         let mut wrote = None;
         loop {
             let live = match self.bus.hub.doc_get(&key).await {
@@ -570,8 +782,17 @@ impl Ways {
             };
             let at = doc.revision;
             let mut rows = list(&doc.value, "renewed").iter();
-            if let Some(row) = rows.find(|row| row["request"] == request) {
-                return self.renewed(req, ov, &seat, row, wrote).await;
+            let row = rows.find(|row| {
+                let asked = row["revision"].as_u64().map(At::Revision);
+                row["request"] == request && asked == ov.item.at
+            });
+            // Only with the copy that went before it is the row this request's own.
+            if let Some(row) = row
+                && let Some(kept) = self.bus.hub.doc_get(&copy).await?
+            {
+                return self
+                    .renewed(req, &doc, &seat, (row, kept.value), wrote)
+                    .await;
             }
             if seat::check(&self.bus, &name, Some(at), &doc.value).is_ok() {
                 return refused(format!(
@@ -585,7 +806,7 @@ impl Ways {
                     at.0
                 ));
             }
-            if self.waiting.runs(&self.bus, &name) {
+            if self.waiting.runs(&self.bus, &name).await {
                 return refused(format!(
                     "a turn of {name} runs here: ask again after its end"
                 ));
@@ -606,8 +827,7 @@ impl Ways {
                 }
             }
             // A try before this can have kept it: it had the same revision, so one value.
-            self.keep(&format!("{BEFORE}{request}"), doc.value.clone())
-                .await?;
+            self.keep(&copy, doc.value.clone()).await?;
             let draw = Draw::new(&self.bus, &seat, &doc.value)?;
             let next = draw.finish(at, request).await?;
             self.bus.check("doc.bridge.seat.v2", &next)?;
@@ -620,31 +840,32 @@ impl Ways {
         }
     }
 
-    /// The document has the rewrite of this request, by its `row`.
+    /// The document `doc` has the rewrite of this request, by its `row`. It is done once the
+    /// ends that it has are out: with a void binding, or no lease, no bridge may state them.
     async fn renewed(
         &self,
         req: &Message,
-        ov: &Override,
+        doc: &Doc,
         seat: &Seat,
-        row: &Value,
+        (row, before): (&Value, Value),
         wrote: Option<Revision>,
     ) -> Result<Option<WayOutcome>> {
         let name = seat::key(seat)?;
         if seat::is_bound(&name) {
-            // A binding that is void has no bridge that states the end of its turn.
             let record = self.bus.bound.open(&name);
             let mut record = record.lock().await;
-            let stated = match seat::read(&self.bus, &mut record).await {
-                Ok(()) => work::publish_ends(&self.bus, &mut record).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = stated {
-                tracing::warn!("the next bridge of {name} states its ends: {error:#}");
+            seat::read(&self.bus, &mut record).await?;
+            work::publish_ends(&self.bus, &mut record).await?;
+        } else {
+            // The bridge with the lease is the one writer, so it marks them.
+            for end in list(&doc.value, "turns") {
+                if end["published"] == false {
+                    let id = end["id"].as_str().context("no end id")?;
+                    self.bus.publish_once(TURN, 2, id, &end["body"]).await?;
+                }
             }
         }
         let copy = format!("{BEFORE}{}", req.env.id);
-        let kept = self.bus.hub.doc_get(&copy).await?;
-        let before = kept.map_or_else(|| json!(ov.item), |kept| kept.value);
         let lost: Vec<_> = list(row, "lost").iter().filter_map(Value::as_str).collect();
         let mut changed = Changed {
             set_aside: lines(seat, &lost, &before),
@@ -657,7 +878,6 @@ impl Ways {
         let size = json!([changed, req.body]).to_string().len() + 2048;
         if size > MAX_MESSAGE_BYTES {
             changed.before = None;
-            changed.set_aside.truncate(ENTRIES - 1);
             changed.set_aside.push(format!(
                 "the old document is too large for this record: {copy} has it whole"
             ));
@@ -675,113 +895,388 @@ mod tests {
         Seat::from_key("worker.impl.demo.12").unwrap()
     }
 
+    const KEY: &str = "doc.bridge.seat.worker.impl.demo.12";
+    const T1: &str = "20261219T120000Z-one-1";
+    const T2: &str = "20261219T120000Z-one-2";
+
+    /// One bridge with a worker's document, and the coordinator.
+    struct R {
+        p: kit::testing::player::Player,
+        ways: Ways,
+    }
+
+    impl R {
+        fn new() -> Self {
+            let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+            let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
+            let bus = Bus {
+                hub: Arc::new(p.hub.connect("bridge.one")),
+                contracts: Arc::new(Mutex::new(contracts)),
+                publications: Default::default(),
+                bound: Default::default(),
+                senders: Default::default(),
+                link: None,
+            };
+            let ways = Ways {
+                bus,
+                tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+                shown: Default::default(),
+                waiting: Default::default(),
+            };
+            Self { p, ways }
+        }
+
+        async fn state(&self, id: &str, body: Value) -> kit::Place {
+            let draft = Draft::new(TURN, body).v(2).id(id);
+            self.ways.bus.hub.publish(draft).await.unwrap().place
+        }
+
+        async fn decide(&self, number: u64) -> kit::Place {
+            let body = json!({"binding":{"worker":worker(),"number":number,"host":"one"}});
+            let hub = self.p.hub.connect("coordinator");
+            let draft = Draft::new(DECISION, body).v(2);
+            hub.publish(draft).await.unwrap().place
+        }
+
+        async fn write(&self, raw: &Value) -> Revision {
+            let hub = &self.ways.bus.hub;
+            hub.doc_create(KEY, raw.clone()).await.unwrap()
+        }
+
+        async fn go(&self, at: Revision) -> Option<WayOutcome> {
+            let body = json!({"way":SEAT_RENEW,"reason":"it stands still",
+                "item":{"id":"worker.impl.demo.12","at":at.0,"host":"one"}});
+            let ov: Override = serde_json::from_value(body.clone()).unwrap();
+            let draft = Draft::new("req.bridge.override", body).v(2).id("r1");
+            let (env, body) = draft.stamp("operator", &kit::ScriptedClock::at_epoch());
+            let place = kit::Place::new("requests", 1);
+            self.ways.go(&Message { env, body, place }, &ov).await
+        }
+
+        async fn doc(&self) -> Value {
+            self.ways.bus.hub.doc_get(KEY).await.unwrap().unwrap().value
+        }
+
+        /// The document that takes the place of `raw`.
+        async fn renews(&self, raw: Value) -> Value {
+            let at = self.write(&raw).await;
+            let outcome = self.go(at).await;
+            assert!(matches!(outcome, Some(WayOutcome::Done(_))), "{outcome:?}");
+            self.doc().await
+        }
+
+        /// The published ends of the turn `id`.
+        fn ends(&self, id: &str) -> Vec<Message> {
+            let stored = self
+                .p
+                .hub
+                .stored()
+                .into_iter()
+                .filter(|s| s.subject == TURN);
+            let mut events: Vec<_> = stored.map(|s| s.decode().unwrap()).collect();
+            events.retain(|m| m.body["id"] == id && m.body["phase"] != "started");
+            events
+        }
+    }
+
+    fn worker() -> Seat {
+        Seat::from_key("worker.impl.demo.12").unwrap()
+    }
+
+    /// A worker's document with an ask that its contract refuses.
+    fn bad() -> Value {
+        json!({"seat":worker(),"repo":"demo","issue":12,"asks":[{"id":"q"}],
+            "bindings":[{"number":1,"host":"one"}]})
+    }
+
+    fn began(id: &str) -> Value {
+        json!({"id":id,"started_at":"20261219T120000Z","seat":worker(),"phase":"started",
+            "task":{"repo":"demo","issue":12},"notes":[{"id":"gone"}],"can_write":false,
+            "host":"one","family":null,"binding":1})
+    }
+
+    fn ended(id: &str) -> Value {
+        let mut end = began(id);
+        end["phase"] = json!("ended");
+        end["ended_at"] = json!("20261219T120100Z");
+        end["duration_ms"] = json!(60000);
+        end["outcome"] = json!("clean");
+        end
+    }
+
     #[test]
-    fn the_highest_number_is_certain_only_where_each_one_is_there() {
-        for (raw, highest, shown) in [
+    fn a_list_of_numbers_seems_whole_only_where_each_one_is_there() {
+        for (raw, highest, whole) in [
             (json!({"bindings":[]}), 0, true),
             (json!({"bindings":[{"number":1}],"voided":[2]}), 2, true),
             // The row is bad, and still says its number.
             (json!({"bindings":[{"number":1},{"number":2}]}), 2, true),
             (json!({"bindings":[{"number":1},{"number":"2"}]}), 1, false),
-            (json!({"bindings":[{"number":3}]}), 3, false),
+            (json!({"bindings":[{"number":10_001}]}), 10_001, false),
             (json!({"bindings":[{"number":1}],"voided":"2"}), 1, false),
             (json!({"voided":[1]}), 1, false),
             (json!({"bindings":[{"number":u64::MAX}]}), 0, false),
-            (
-                json!({"bindings":[{"number":1}],"turn":{"binding":2}}),
-                2,
-                true,
-            ),
             (json!("text"), 0, false),
         ] {
-            assert_eq!(numbers(&raw), (highest, shown), "{raw}");
+            assert_eq!(numbers(&raw), (highest, whole), "{raw}");
+        }
+    }
+
+    #[test]
+    fn only_the_hidden_places_after_the_last_number_count() {
+        let gaps = [(1, 4), (6, 9), (12, 12)];
+        for (place, places) in [(0, 9), (5, 5), (7, 3), (9, 1), (12, 0)] {
+            assert_eq!(hidden(&gaps, place), places, "{place}");
         }
     }
 
     #[test]
     fn each_dropped_part_is_named_within_the_bounds_of_a_record() {
-        let raw =
-            json!({"turns":[{"body":{"host":"host-a"}},{"body":{}},{"body":{"host":"host-a"}}]});
-        let said = lines(&worker(), &["turns[0]", "turns[1]", "turns[2]"], &raw);
-        let tree =
-            |host: &str| format!("the tree of demo#12 on {host} may hold work that was not pushed");
+        let end = |host: &str| json!({"body":{"host":host}});
+        let raw = json!({"turns":[end("host-b"),{"body":{}},end("host-a")],"Bad":1,"bad-key":2});
+        let (first, second) = (part("Bad"), part("bad-key"));
+        assert_ne!(first, second);
+        let lost = ["turns[0]", "turns[1]", "turns[2]", &first, &second];
+        let tree = "may hold work that was not pushed, on: a host that its row does not name, \
+                    host-a, host-b";
+        let dropped = format!(
+            "dropped: turns[0] to turns[2], {first} (the field \"Bad\"), \
+             {second} (the field \"bad-key\")"
+        );
+        let said = lines(&worker(), &lost, &raw);
         assert_eq!(
             said,
-            [
-                format!("{}: turns[0], turns[2]", tree("host-a")),
-                format!("{}: turns[1]", tree("its host")),
-                "dropped: turns[0], turns[1], turns[2]".into(),
-            ]
+            [format!("the tree of demo#12 {tree}"), dropped.clone()]
         );
-        let many: Vec<_> = (0..5000).map(|n| format!("asks[{n}]")).collect();
-        let many: Vec<_> = many.iter().map(String::as_str).collect();
-        let said = lines(&worker(), &many, &Value::Null);
-        assert_eq!(said.len(), ENTRIES);
+        let desk = Seat::from_key("control.desk").unwrap();
+        let said = lines(&desk, &lost, &raw);
+        assert_eq!(said, [format!("a tree {tree}"), dropped]);
+
+        // Many hosts and parts: each kind has its lines, and the rest is counted.
+        let ends: Vec<_> = (0..4000).map(|n| end(&format!("host-{n}"))).collect();
+        let lost: Vec<_> = (0..2000)
+            .flat_map(|n| [format!("turns[{n}]"), format!("asks[{}]", 2 * n)])
+            .collect();
+        let lost: Vec<_> = lost.iter().map(String::as_str).collect();
+        let said = lines(&worker(), &lost, &json!({ "turns": ends }));
+        assert!(said.len() < ENTRIES, "{}", said.len());
         assert!(said.iter().all(|line| line.chars().count() <= ENTRY));
-        assert!(said[ENTRIES - 1].contains("more lines"));
+        assert!(said.iter().any(|line| line.contains("more hosts")));
+        assert!(said.last().unwrap().contains("`after.renewed.lost`"));
     }
 
     #[test]
     fn a_dropped_field_has_a_name_that_the_contract_takes() {
-        for (field, name) in [
-            ("handoff", "handoff"),
-            ("cleared_by", "cleared_by"),
-            ("Odd", "other"),
-            ("a-b", "other"),
-            ("", "other"),
-        ] {
-            assert_eq!(part(field), name);
+        for field in ["handoff", "cleared_by"] {
+            assert_eq!(part(field), field);
+        }
+        for field in ["Odd", "a-b", ""] {
+            let name = part(field);
+            assert!(name.starts_with("other_") && part(&name) == name, "{name}");
         }
         let lost = ["turns[2]".to_owned(), "turn".to_owned()];
         assert!(dropped(&lost, "turns") && dropped(&lost, "turn"));
         assert!(!dropped(&["turns[2]".into()], "turn"));
     }
 
+    /// Who asks what runs waits until the seat loop has listed what it starts.
+    #[tokio::test(start_paused = true)]
+    async fn what_runs_is_said_only_after_the_pass_that_starts_it() {
+        let r = R::new();
+        let waiting = passed::Waiting::default();
+        let pass = waiting.pass().await;
+        let mut asked = std::pin::pin!(waiting.runs(&r.ways.bus, "worker.impl.demo.12"));
+        assert!(futures::poll!(asked.as_mut()).is_pending());
+        drop(pass);
+        assert!(!asked.await);
+    }
+
+    /// The end of the list is gone, and what is left looks whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_number_that_only_a_decision_has_is_not_given_again() {
+        let r = R::new();
+        r.decide(2).await;
+        let doc = r.renews(bad()).await;
+        assert_eq!(doc["voided"], json!([2]));
+        assert!(doc["bindings"][0].get("void").is_none());
+        assert_eq!(bindings::next_number(&doc), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hidden_event_can_have_had_a_number() {
+        let r = R::new();
+        r.decide(1).await;
+        let gone = r.decide(2).await;
+        r.p.hub.remove(&gone);
+        let mut raw = bad();
+        raw["bindings"][0]["number"] = json!("1");
+        let doc = r.renews(raw).await;
+        assert_eq!(doc["voided"], json!([1, 2]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn numbers_that_are_too_many_to_list_are_behind_one_void_binding() {
+        let r = R::new();
+        let mut raw = bad();
+        raw["bindings"] = json!([{"number":1,"host":"one"},{"number":4_000_000_000_u64}]);
+        let doc = r.renews(raw).await;
+        assert!(doc.get("voided").is_none());
+        let last = json!({"number":4_000_000_000_u64,"host":"one","void":true});
+        assert_eq!(doc["bindings"][1], last);
+        assert_eq!(bindings::next_number(&doc), 4_000_000_001);
+        assert!(bindings::in_force(&doc).is_none());
+    }
+
+    /// The row names this request, and no copy went before it.
+    #[tokio::test(start_paused = true)]
+    async fn a_row_alone_is_no_proof_of_a_rewrite() {
+        let r = R::new();
+        let mut raw = bad();
+        raw["asks"] = json!([]);
+        raw["renewed"] = json!([{"request":"r1","revision":1,"turns_whole":true,"lost":[]}]);
+        let at = r.write(&raw).await;
+        let outcome = r.go(at).await;
+        let Some(WayOutcome::Refused(why)) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert!(why.contains("can read"), "{why}");
+    }
+
+    /// The turn's own fields are damaged in some way, and the hub has its start.
+    #[tokio::test(start_paused = true)]
+    async fn a_damaged_turn_is_known_by_its_published_start() {
+        for turn in [
+            json!({"id":"broken","start":{"id":T1}}),
+            // The other turn started later, and has its end.
+            json!({}),
+            json!({"id":T1,"end_id":"end-2"}),
+        ] {
+            let r = R::new();
+            r.state(T1, began(T1)).await;
+            r.state(T2, began(T2)).await;
+            r.state("end-2", ended(T2)).await;
+            let mut raw = bad();
+            raw["asks"] = json!([]);
+            raw["turn"] = turn;
+            // A row that says no more than an id is no end.
+            raw["turns"] = json!([{"body":{"id":T1}}]);
+            let doc = r.renews(raw).await;
+            assert!(doc.get("turn").is_none());
+            let ends = r.ends(T1);
+            assert_eq!(ends.len(), 1);
+            assert_eq!(ends[0].body["ending"], json!({"kind":"restart"}));
+            assert_eq!(doc["turns"][0]["id"], ends[0].env.id);
+            assert_eq!(doc["turns"][0]["published"], true);
+            assert_eq!(doc["renewed"][0]["turns_whole"], false);
+        }
+    }
+
+    /// The document is older than the end of its turn, which went out.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_whose_end_is_out_has_no_second_one() {
+        let r = R::new();
+        r.state(T1, began(T1)).await;
+        r.state("end-1", ended(T1)).await;
+        let mut raw = bad();
+        raw["asks"] = json!([]);
+        raw["turn"] = json!({ "id": T1 });
+        let doc = r.renews(raw).await;
+        assert_eq!(r.ends(T1).len(), 1);
+        assert_eq!(doc["turns"][0]["id"], "end-1");
+        assert_eq!(doc["turns"][0]["body"]["phase"], "ended");
+        assert_eq!(doc["renewed"][0]["turns_whole"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_damaged_turn_ends_no_ask_by_its_own_word() {
+        let r = R::new();
+        r.state(T1, began(T1)).await;
+        let mut raw = bad();
+        raw["asks"] = json!([{"id":"req-1","kind":"build","turn":T2}]);
+        raw["turn"] = json!({"id":T1,"started_at":5,"answers":["req-1"]});
+        let doc = r.renews(raw.clone()).await;
+        assert_eq!(doc["asks"], raw["asks"]);
+        assert_eq!(r.ends(T1).len(), 1);
+    }
+
+    /// Another part makes the bindings void, and no note was admitted to the turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_is_taken_back_is_said_to_be_lost() {
+        let r = R::new();
+        let mut raw = bad();
+        raw["asks"] = json!([]);
+        raw["voided"] = json!("bad");
+        raw["turn"] = json!({"id":T1,"started_at":"20261219T120000Z","notes":["gone"],
+            "end_id":"end-1","binding":1});
+        let doc = r.renews(raw).await;
+        assert!(doc.get("turn").is_none() && doc.get("turns").is_none());
+        assert_eq!(doc["bindings"][0]["void"], true);
+        let renewed = &doc["renewed"][0];
+        assert_eq!(renewed["lost"], json!(["voided", "turn"]));
+        assert_eq!(renewed["turns_whole"], false);
+    }
+
+    /// The hub goes away between the rewrite and the end that it decided.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_is_done_only_once_its_end_is_out() {
+        let r = R::new();
+        r.state(T1, began(T1)).await;
+        let mut raw = bad();
+        raw["turn"] = json!({ "id": T1 });
+        let at = r.write(&raw).await;
+        r.p.hub.cut(TURN, 0);
+        assert!(r.go(at).await.is_none());
+        assert_eq!(list(&r.doc().await, "renewed").len(), 1);
+        assert!(r.ends(T1).is_empty());
+        let outcome = r.go(at).await;
+        assert!(matches!(outcome, Some(WayOutcome::Done(_))), "{outcome:?}");
+        assert_eq!(r.ends(T1).len(), 1);
+        assert_eq!(list(&r.doc().await, "renewed").len(), 1);
+    }
+
     /// What reads of it has no room for the word on what was lost.
     #[tokio::test(start_paused = true)]
     async fn a_document_that_is_too_large_leaves_the_seat_and_its_numbers() {
-        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
-        let bus = Bus {
-            hub: Arc::new(p.hub.connect("bridge.one")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
-        let mut raw = json!({"seat":worker(),"repo":"demo","issue":12,"asks":[{"id":"q"}],
-            "bindings":[{"number":1,"host":"one"}],"voided":[2],"pad":""});
+        let r = R::new();
+        let mut raw = bad();
+        raw["voided"] = json!([2]);
+        raw["pad"] = json!("");
         let room = MAX_DOC_BYTES - 100 - raw.to_string().len();
         raw["pad"] = json!("x".repeat(room));
-        let key = "doc.bridge.seat.worker.impl.demo.12";
-        let at = bus.hub.doc_create(key, raw.clone()).await.unwrap();
-        let ways = Ways {
-            bus: bus.clone(),
-            tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
-            shown: Default::default(),
-            waiting: Default::default(),
-        };
-        let body = json!({"way":SEAT_RENEW,"reason":"it stands still",
-            "item":{"id":"worker.impl.demo.12","at":at.0,"host":"one"}});
-        let ov: Override = serde_json::from_value(body.clone()).unwrap();
-        let draft = Draft::new("req.bridge.override", body).v(2).id("r1");
-        let (env, body) = draft.stamp("operator", &kit::ScriptedClock::at_epoch());
-        let place = kit::Place::new("requests", 1);
-        let outcome = ways.go(&Message { env, body, place }, &ov).await;
+        let at = r.write(&raw).await;
+        let outcome = r.go(at).await;
         let Some(WayOutcome::Done(changed)) = outcome else {
             panic!("{outcome:?}")
         };
         assert!(changed.before.is_none());
         let said = changed.set_aside.last().unwrap();
         assert!(said.contains("too large"), "{said}");
-        let doc = bus.hub.doc_get(key).await.unwrap().unwrap();
         assert_eq!(
-            doc.value,
+            r.doc().await,
             json!({"seat":worker(),"repo":"demo","issue":12,"bindings":[],"voided":[1,2],
                 "renewed":[{"request":"r1","revision":at.0,"turns_whole":false,
                     "lost":["asks","bindings","pad","voided"]}]})
         );
-        let copy = bus.hub.doc_get("doc.bridge.before.r1").await.unwrap();
+        let hub = &r.ways.bus.hub;
+        let copy = hub.doc_get("doc.bridge.before.r1").await.unwrap();
         assert_eq!(copy.unwrap().value, raw);
+    }
+
+    /// Every name of what was lost would be as large as the document was.
+    #[tokio::test(start_paused = true)]
+    async fn the_least_document_fits_whatever_the_old_one_had() {
+        let r = R::new();
+        let mut raw = bad();
+        raw["bindings"] = json!([{"number":LISTED}]);
+        let fields = raw.as_object_mut().unwrap();
+        for n in 0..18_500 {
+            fields.insert(format!("f{n:054}"), json!(0));
+        }
+        assert!(raw.to_string().len() < MAX_DOC_BYTES);
+        let doc = r.renews(raw).await;
+        assert!(recovery::seat_write_fits(&doc, Revision(u64::MAX)).unwrap());
+        assert_eq!(list(&doc, "voided").len() as u64, LISTED);
+        let lost = list(&doc["renewed"][0], "lost");
+        assert_eq!(lost.last().unwrap(), "other");
     }
 }

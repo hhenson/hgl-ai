@@ -240,6 +240,7 @@ impl Order {
                         text += &format!("  {}\n", line.as_str().unwrap_or_default());
                     }
                     value["set_aside"] = json!(bindings::list(&doc.value, "set_aside"));
+                    value["renewed"] = doc.value["after"]["renewed"].clone();
                 }
                 _ => text += &format!("  what it dropped could not be read: {record} has it\n"),
             }
