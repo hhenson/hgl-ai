@@ -86,7 +86,7 @@ impl Login {
             home,
             root,
             uid: unsafe { libc::geteuid() },
-            daemons: "/Library/LaunchDaemons".into(),
+            daemons: Path::new("/Library").join("LaunchDaemons"),
         }
     }
 
