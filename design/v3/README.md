@@ -103,7 +103,7 @@ From hgl-ai#2356, 2026-12-18.
 | The operator lands what the rules have cleared and deploys at the owner's word. | The coordinator asks the lander; deploy rolls. The operator relays the owner's words, and asks for a landing at the owner's word through the same gate. It may also override: one named head lands though the rules have not cleared it, on the record. Every unit that can hold work back has such a way out, in one shape. | The owner's priority of 2026-12-18: the operator only interacts. The override and the way out are the owner's words of the same day, for faults and cases that no rule foresaw. |
 | On a spent allowance the controller moves the work. | The coordinator binds the task's worker again on another account, by the rules document, and the bridges hand its state over. What was pushed is kept. The session is carried where the model stays the same and the runtime can carry it. | No model turn for a rule. The owner approved cutting hgl-ai#1028 on 2026-12-18, and decided the rest on 2026-12-19. |
 | A seat stands: a model set by configuration, under a name, which waits for work. A review starts fresh each round, in a fresh worktree. | A worker is bound to one task and cleared with it. The coordinator chooses its account and model for that task, inside the account's limit, and starts a task only inside the fleet's one count of tasks in hand. One reviewer keeps its context for a pull request, and reads the task's one tree in its turn. The control seats still stand. | The owner's decision of 2026-12-19 (hgl-ai#2445): no seat is tied to an account "just in case". |
-| A release is a landing: the version change goes through the gate. | A release publishes a landed commit, once every unit's whole recipe has passed there. No version is bumped by hand. | A unit's version is its commit. |
+| A release is a landing: the version change goes through the gate. | A release publishes a landed commit, once every unit's whole recipe has passed there. | A unit's version is its commit, so a roll has no version change. Only what is published has a number. Where a repository keeps that in a file, its change lands first, as any other. |
 | An owner's decision is not a rule until it is recorded on the forge. | A change to the rules document takes effect at once and is recorded on the forge just after. A record that fails is tried again and reported. | A hold must work in one step, also when the forge is slow or down. |
 | Slack equals the console. What the owner says that is not about design reaches the controller. | Both show the same threads, but what changes something is tapped on the page only. The deputy, a role of its own, answers the owner. | The owner's decision of 2026-12-23 (hgl-ai#3857). Slack has no passkey, so a tap there does not prove who tapped. |
 
@@ -153,8 +153,8 @@ architecture as a whole later that day.
 Agreed by the owner:
 
 1. **"The release is good to land"** is read as the change that is to land: one pull
-   request at one head. Publishing to GitHub is not changed, and still needs the owner's
-   tag.
+   request at one head. Publishing to GitHub is apart from it. What lets a release out is
+   on the card of [release](3-contracts.md#release) (the owner, 2026-12-24, hgl-ai#4341).
 2. **An override sets aside every prerequisite,** the owner's bar, an open question to
    the owner and the check of one change, one unit among them. It is the operator's alone, it names one head, and it changes no
    setting. The root-owned landing settings name the operator as the one that may
