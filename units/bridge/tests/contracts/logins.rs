@@ -394,18 +394,32 @@ async fn a_distilling_close_waits_for_its_login_and_so_does_its_second_run() {
 }
 
 impl W {
-    /// Wait until the latest reading of `login` shows `account` signed in.
+    /// Advance the injected clock to the next reading of `login` and wait on
+    /// the hub event showing `account` signed in.
     async fn read_account(&self, account: &str) {
-        while !self
+        let seen = self
             .h
             .events("evt.bridge.account")
             .into_iter()
-            .rev()
-            .find(|m| m.body["login"] == "login")
-            .is_some_and(|m| m.body["signed_in"] == true && m.body["account"] == account)
-        {
-            self.beats(1).await;
-        }
+            .filter(|m| m.body["login"] == "login")
+            .count();
+        self.h.p.clock.advance(chrono::Duration::seconds(
+            self.h.opts.tuning.usage_every_s.into(),
+        ));
+        self.h
+            .p
+            .hub
+            .until(|hub| {
+                let all: Vec<_> = messages(hub, "evt.bridge.account")
+                    .into_iter()
+                    .filter(|m| m.body["login"] == "login")
+                    .collect();
+                all.len() > seen
+                    && all.last().is_some_and(|m| {
+                        m.body["signed_in"] == true && m.body["account"] == account
+                    })
+            })
+            .await;
     }
 }
 
@@ -538,6 +552,14 @@ async fn real_admission_keeps_the_admitted_account_across_mid_turn_changes_and_r
     assert_eq!(doc["turn"]["account"], GUARDED);
     says(&w, figures(OTHER, w.h.p.clock.now()));
     w.read_account(OTHER).await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.seat")
+                .iter()
+                .any(|m| m.body["seat"] == control_seat && m.body["state"] == "busy")
+        })
+        .await;
     w.roles.release(3).await;
     w.h.ack(&p3).await;
 
