@@ -461,7 +461,11 @@ impl Unit for Notify {
                 Err(e) => return Handled::Stuck(e.to_string()),
             }
         } else {
-            (release || (urgent && !wake::is_for_thread(msg)), false, None)
+            (
+                release || (urgent && !wake::is_for_thread(msg)),
+                false,
+                None,
+            )
         };
         let waits = item && wake::may_wait(&rules, msg);
         // The owner first: a wake holds nothing back, unless a row at `instead` says so.
