@@ -48,7 +48,16 @@ fn the_arguments_become_the_request() {
     assert_eq!(body(&args).unwrap(), expected);
     let stamp = body(&["x", "--from", "20261222T090000Z"]).unwrap();
     assert_eq!(stamp["from"], "20261222T090000Z");
-    let labels = ["x", "--closed", "--label", "a", "--label", "b", "--without", "c"];
+    let labels = [
+        "x",
+        "--closed",
+        "--label",
+        "a",
+        "--label",
+        "b",
+        "--without",
+        "c",
+    ];
     assert_eq!(
         body(&labels).unwrap(),
         json!({"words":"x","state":"closed","labels":["a","b"],"without_labels":["c"]})
