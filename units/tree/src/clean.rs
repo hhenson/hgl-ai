@@ -215,6 +215,50 @@ pub(super) const IN_PROGRESS: [&str; 7] = [
     "sequencer",
 ];
 
+/// Why a checkout is not known to be clean, or where it should be.
+#[derive(Debug)]
+pub(crate) enum Unclean {
+    /// Its own state, which was read.
+    Found(String),
+    /// It could not be read: nothing is known of it.
+    Unread(String),
+}
+
+pub(crate) type Judged<T> = std::result::Result<T, Unclean>;
+
+impl Unclean {
+    pub(crate) fn why(self) -> String {
+        match self {
+            Self::Found(why) | Self::Unread(why) => why,
+        }
+    }
+
+    /// Of the submodule `label`.
+    pub(crate) fn within(self, label: &str) -> Self {
+        let named = |why| format!("submodule {label}: {why}");
+        match self {
+            Self::Found(why) => Self::Found(named(why)),
+            Self::Unread(why) => Self::Unread(named(why)),
+        }
+    }
+}
+
+impl From<TreeError> for Unclean {
+    fn from(e: TreeError) -> Self {
+        Self::Unread(e.to_string())
+    }
+}
+
+impl From<Unclean> for TreeError {
+    fn from(e: Unclean) -> Self {
+        Self::BranchBlocked(e.why())
+    }
+}
+
+pub(crate) fn in_progress(state: &str) -> String {
+    format!("an operation is in progress ({state})")
+}
+
 impl Trees {
     /// Remove the tree `listed` (its `task.json` when the trees were listed) when nothing in
     /// it can be lost (the module's rules), else keep it and say why. `locked` is the
@@ -253,7 +297,7 @@ impl Trees {
         // 2. Its HEAD, and nothing in progress.
         let head = match self.head_and_state(&src) {
             Ok(h) => h,
-            Err(why) => return kept(why),
+            Err(e) => return kept(e.why()),
         };
         let start = f.start.trim();
         if check_head(start).is_err() {
@@ -285,8 +329,8 @@ impl Trees {
             }
         }
         // 4. The checkout last.
-        if let Err(why) = self.checkout_is_clean(&src, &head) {
-            return kept(why);
+        if let Err(e) = self.checkout_is_clean(&src, &head) {
+            return kept(e.why());
         }
         // Measured while the checkout and its build output are there.
         let freed_bytes = crate::dir_size(&dir);
@@ -579,47 +623,70 @@ impl Trees {
             .filter(|c| c.join("HEAD").is_file())
     }
 
-    /// The checkout's `HEAD`, and that no operation is in progress. `Err` is why not.
-    pub(super) fn head_and_state(&self, src: &Path) -> std::result::Result<String, String> {
+    /// The operation in progress in the checkout, by its name in [`IN_PROGRESS`].
+    pub(super) fn operation(&self, src: &Path) -> Judged<Option<&'static str>> {
         let git_dir = self.pinned(src, &["rev-parse", "--absolute-git-dir"])?;
         let git_dir = Path::new(git_dir.strip_suffix('\n').unwrap_or(&git_dir));
         for state in IN_PROGRESS {
-            if git_dir.join(state).exists() {
-                return Err(format!("an operation is in progress ({state})"));
+            let there = git_dir.join(state).try_exists();
+            if there.map_err(|_| Unclean::Unread(format!("{state} cannot be read")))? {
+                return Ok(Some(state));
             }
         }
+        Ok(None)
+    }
+
+    /// The checkout's `HEAD`, and that no operation is in progress. `Err` is why not.
+    pub(super) fn head_and_state(&self, src: &Path) -> Judged<String> {
+        if let Some(state) = self.operation(src)? {
+            return Err(Unclean::Found(in_progress(state)));
+        }
         let head = self.pinned(src, &["rev-parse", "HEAD"])?.trim().to_string();
-        check_head(&head).map_err(|_| "HEAD cannot be read".to_string())?;
+        check_head(&head).map_err(|_| Unclean::Unread("HEAD cannot be read".into()))?;
         Ok(head)
     }
 
-    fn pinned(&self, src: &Path, args: &[&str]) -> std::result::Result<String, String> {
+    fn pinned(&self, src: &Path, args: &[&str]) -> Judged<String> {
         let mut all: Vec<&str> = PINNED.to_vec();
         all.extend_from_slice(args);
-        self.git
+        let why = || format!("git {} cannot be read", args.join(" "));
+        let out = self
+            .git
             .output(src, all)
             .ok()
             // A warning (a directory it could not read, say) is an incomplete answer.
             .filter(|o| o.ok && o.stderr.trim().is_empty())
-            // Bytes that were not UTF-8 were decoded lossily: its paths are not the ones on
-            // disk.
-            .filter(|o| !o.stdout.contains(char::REPLACEMENT_CHARACTER))
-            .map(|o| o.stdout)
-            .ok_or_else(|| format!("git {} cannot be read", args.join(" ")))
+            .ok_or_else(|| Unclean::Unread(why()))?;
+        // Bytes that were not UTF-8 were decoded lossily: its paths are not the ones on
+        // disk. That is no failure, and asking again changes nothing.
+        if out.stdout.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(Unclean::Found(why()));
+        }
+        Ok(out.stdout)
     }
 
     /// Rule 4: the checkout read with pinned flags, at `head`. `Err` is why it is not clean.
-    pub(super) fn checkout_is_clean(
-        &self,
-        src: &Path,
-        head: &str,
-    ) -> std::result::Result<(), String> {
+    pub(super) fn checkout_is_clean(&self, src: &Path, head: &str) -> Judged<()> {
         self.check_changes(src, head, false).map(|_| ())
     }
 
-    /// A sample of the paths that keep the checkout from being clean, for display. Empty where
-    /// they cannot be read.
-    pub(super) fn edits(&self, src: &Path) -> Vec<String> {
+    /// The tracked paths that Git was told not to look at.
+    fn marked(&self, src: &Path) -> Judged<Vec<String>> {
+        let listed = self.pinned(src, &["ls-files", "-v", "-z"])?;
+        Ok(listed
+            .split_terminator('\0')
+            // `S`: skip-worktree; a lower-case tag: assume-unchanged.
+            .filter(|entry| entry.starts_with(|tag: char| tag == 'S' || tag.is_ascii_lowercase()))
+            .filter_map(|entry| entry.get(2..))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// A sample of the paths that keep the checkout from being clean, for display, and the
+    /// number omitted.
+    pub(super) fn edits(&self, src: &Path) -> Judged<(Vec<String>, usize)> {
+        let mut paths = self.marked(src)?;
+        let marked = paths.len();
         let args = [
             "status",
             "--porcelain",
@@ -629,38 +696,37 @@ impl Trees {
             "--ignored=matching",
             "--ignore-submodules=none",
         ];
-        let Ok(status) = self.pinned(src, &args) else {
-            return Vec::new();
-        };
-        let modules = self.has_modules(src).unwrap_or(true);
-        status
-            .split_terminator('\0')
-            .filter_map(|entry| Some((entry.get(..2)?, entry.get(3..)?)))
-            .filter(|(state, path)| *state != "!!" || !is_build_output(src, path))
-            .filter(|(_, path)| !(modules && self.untouched(src, path.trim_end_matches('/'))))
-            .map(|(_, path)| crate::refresh_label(path))
-            .take(crate::MAX_FILES)
-            .collect()
+        let status = self.pinned(src, &args)?;
+        let modules = self.has_modules(src)?;
+        for entry in status.split_terminator('\0') {
+            let (Some(state), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+                continue;
+            };
+            let clean = if state == "!!" {
+                is_build_output(src, path)
+            } else {
+                // A staged pin is an edit, wherever the submodule itself stands.
+                modules
+                    && (state == "??" || state.starts_with(' '))
+                    && self.left_alone(src, path.trim_end_matches('/'))?
+            };
+            if !clean && !paths[..marked].iter().any(|p| p == path) {
+                paths.push(path.to_owned());
+            }
+        }
+        let omitted = paths.len().saturating_sub(crate::MAX_FILES);
+        paths.truncate(crate::MAX_FILES);
+        let files = paths.iter().map(|path| crate::refresh_label(path));
+        Ok((files.collect(), omitted))
     }
 
     /// For override salvage, permit only changes the patch can capture. Keep
     /// checking later paths even after the first patchable edit.
-    pub(super) fn check_changes(
-        &self,
-        src: &Path,
-        head: &str,
-        salvage: bool,
-    ) -> std::result::Result<bool, String> {
+    pub(super) fn check_changes(&self, src: &Path, head: &str, salvage: bool) -> Judged<bool> {
+        let found = |why: String| Err(Unclean::Found(why));
         let mut edits = false;
-        // `S`: skip-worktree; a lower-case tag: assume-unchanged.
-        for entry in self
-            .pinned(src, &["ls-files", "-v", "-z"])?
-            .split_terminator('\0')
-        {
-            let tag = entry.chars().next().unwrap_or(' ');
-            if tag == 'S' || tag.is_ascii_lowercase() {
-                return Err("an index entry is marked skip-worktree or assume-unchanged".into());
-            }
+        if !self.marked(src)?.is_empty() {
+            return found("an index entry is marked skip-worktree or assume-unchanged".into());
         }
         let status = self.pinned(
             src,
@@ -678,13 +744,18 @@ impl Trees {
         for entry in status.split_terminator('\0') {
             match entry.split_once(' ') {
                 Some(("!", path)) if is_build_output(src, path) => {}
-                Some(("!", path)) => return Err(format!("ignored {path} is not build output")),
+                Some(("!", path)) => return found(format!("ignored {path} is not build output")),
                 Some(("?", path)) if salvage && !path.ends_with('/') => edits = true,
-                // Of a submodule that the present commit no longer has.
-                Some(("?", path))
-                    if path
-                        .strip_suffix('/')
-                        .is_some_and(|path| self.untouched(src, path)) => {}
+                Some(("?", path)) => {
+                    // Of a submodule that the present commit no longer has.
+                    let clean = match path.strip_suffix('/') {
+                        Some(path) => self.left_alone(src, path)?,
+                        None => false,
+                    };
+                    if !clean {
+                        return found(format!("untracked {path}"));
+                    }
+                }
                 // An unstaged change of a submodule: judged below.
                 Some(("1", fields))
                     if fields.starts_with('.')
@@ -694,17 +765,16 @@ impl Trees {
                 {
                     edits = true
                 }
-                Some(("?", path)) => return Err(format!("untracked {path}")),
                 // A header, which `status.showStash` adds.
                 Some(("#", _)) => {}
-                _ => return Err("uncommitted changes".into()),
+                _ => return found("uncommitted changes".into()),
             }
         }
         self.submodules_clean(src)?;
         // Unchanged since it was read before checking the files.
         let now = self.head_and_state(src)?;
         if !now.eq_ignore_ascii_case(head) {
-            return Err("HEAD moved".into());
+            return Err(Unclean::Unread("HEAD moved".into()));
         }
         Ok(edits)
     }

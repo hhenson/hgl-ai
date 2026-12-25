@@ -273,6 +273,25 @@ fn a_detached_checkout_without_the_forge_is_an_error() {
     still_owed(&f, recovery(), "not-clean");
 }
 
+/// The owed turn stopped in a rebase. The forge is asked first.
+#[test]
+fn a_rebase_that_has_not_ended_waits_for_the_forge() {
+    let f = Fixture::new();
+    let tree = f.topic();
+    let src = tree.join("src");
+    commit(&f.git, &src, "base", "own", "own");
+    let mut rebase = testing::IDENTITY.to_vec();
+    rebase.extend(["rebase", "origin/main"]);
+    assert!(!f.git.output(&src, rebase).unwrap().ok);
+    let offline = f.root.join("offline");
+    f.disconnect();
+    still_owed(&f, recovery(), "not-clean");
+    fs::rename(offline, f.root.join("demo.git")).unwrap();
+    let refresh = blocked(&f, &tree, recovery());
+    let why = "detached checkout: an operation is in progress (rebase-merge)";
+    assert_eq!(refresh, json!({"blocked":why,"files":[]}));
+}
+
 /// The verdict is of a head that a push replaced: the request is stale, not the checkout.
 #[test]
 fn a_stale_verdict_is_an_error() {

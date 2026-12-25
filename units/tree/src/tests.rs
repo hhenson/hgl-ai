@@ -3077,6 +3077,12 @@ fn detached_recovery_verifies_the_verdict_and_rolls_back_ref_failures() {
         "fetch",
         "show-ref",
         "rev-list",
+        "symbolic-ref",
+        // Of the local branch alone.
+        "-q",
+        "--absolute-git-dir",
+        "ls-files",
+        "status",
         "read-tree",
         "update-ref",
     ] {
@@ -3091,12 +3097,37 @@ fn detached_recovery_verifies_the_verdict_and_rolls_back_ref_failures() {
             );
         } else {
             assert!(
-                matches!(refreshed, Err(TreeError::BranchBlocked(_))),
+                matches!(
+                    refreshed,
+                    Err(TreeError::BranchBlocked(_) | TreeError::Git { .. })
+                ),
                 "{command}: {refreshed:?}"
             );
         }
         check_preserved();
     }
+    std::fs::write(&marker, "symbolic-ref").unwrap();
+    let made = faulty.create(&seat("w1"), &task(231), &verdict(&pushed));
+    assert!(matches!(made, Err(TreeError::Invalid(_))), "{made:?}");
+    check_preserved();
+    let edits: Vec<_> = (0..9).map(|n| src.join(format!("edit-{n}"))).collect();
+    for edit in &edits {
+        std::fs::write(edit, "edit").unwrap();
+    }
+    let refreshed = e.trees.refresh_branch(&c.dir, &c.file).unwrap();
+    let Refresh::Blocked {
+        files,
+        omitted_files,
+        ..
+    } = refreshed
+    else {
+        panic!("{refreshed:?}");
+    };
+    assert_eq!((files.len(), omitted_files), (8, 1));
+    for edit in &edits {
+        std::fs::remove_file(edit).unwrap();
+    }
+    check_preserved();
     // Git refuses the final attachment after the local branch and index moved.
     let lock = git_dir(&src).unwrap().join("HEAD.lock");
     std::fs::write(&lock, "").unwrap();

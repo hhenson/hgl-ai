@@ -300,7 +300,7 @@ impl Trees {
                 }
                 let recovers = ask.recover.is_some() && reused && !p.file(task)?.review;
                 match self.worker(p, task, &ask, request, delivery) {
-                    Err(TreeError::RefreshBlocked { why, files }) if recovers => {
+                    Err(TreeError::RefreshBlocked { why, files, .. }) if recovers => {
                         // Its submodules stay as they are too.
                         let _guard = self.lock_clone(&p.repo)?;
                         self.guard_place(p)?;
@@ -575,13 +575,10 @@ impl Trees {
                 && f.branch.as_deref() != Some(&branch)
             {
                 if ask.recover.is_some() {
-                    return Err(TreeError::RefreshBlocked {
-                        why: format!(
-                            "requested branch {} is not the tree's own",
-                            refresh_label(&branch)
-                        ),
-                        files: Vec::new(),
-                    });
+                    return Err(TreeError::refresh_blocked(format!(
+                        "requested branch {} is not the tree's own",
+                        refresh_label(&branch)
+                    )));
                 }
                 return Err(TreeError::BranchBlocked(format!(
                     "requested branch differs from the working tree: where the checkout is \
@@ -601,8 +598,11 @@ impl Trees {
         )?;
         if made.reused
             && matches!(what, Create::Implement { .. })
-            && let Refresh::Blocked { why, files, .. } =
-                self.refresh_branch(&made.dir, &made.file)?
+            && let Refresh::Blocked {
+                why,
+                files,
+                omitted_files,
+            } = self.refresh_branch(&made.dir, &made.file)?
         {
             // A turn that recovers gets the tree, and its reason names no override.
             if ask.recover.is_none() && why.starts_with("HEAD is on branch") {
@@ -612,7 +612,11 @@ impl Trees {
                     p.key
                 )));
             }
-            return Err(TreeError::RefreshBlocked { why, files });
+            return Err(TreeError::RefreshBlocked {
+                why,
+                files,
+                omitted_files,
+            });
         }
         Ok(made)
     }
@@ -648,11 +652,8 @@ impl Trees {
     pub(crate) fn clean_head(&self, dir: &Path, repo: &str) -> Result<String> {
         self.verify_checkout(dir, repo)?;
         let src = dir.join("src");
-        let head = self
-            .head_and_state(&src)
-            .map_err(TreeError::BranchBlocked)?;
-        self.checkout_is_clean(&src, &head)
-            .map_err(TreeError::BranchBlocked)?;
+        let head = self.head_and_state(&src)?;
+        self.checkout_is_clean(&src, &head)?;
         Ok(head)
     }
     pub(crate) fn safe_to_move(
