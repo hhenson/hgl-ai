@@ -781,6 +781,9 @@ pub(crate) struct Resent {
     /// After a failed turn: which try in a row this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<usize>,
+    /// That turn ended `busy` (#5040).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
     /// The send-back of a refused commit, and no repeat of a request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
