@@ -5,7 +5,7 @@ architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
 escalation, or the triage seat's for one pass over a repository's issues, or the
 turn of any of the first three control seats for the owner's words, or its last
-turn on a task, or the deputy's, which answers the owner in a thread. The bridge supplies the binding, deliveries and task context. It
+turn on a task, or the deputy's, which answers the owner in a thread or says what matters in an event. The bridge supplies the binding, deliveries and task context. It
 publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
@@ -676,6 +676,21 @@ yet. The turn's record, usage and failure name no task and no binding.
 From the inbox the session has no earlier message of the conversation. The
 prompt says so, and that the seat can ask back.
 
+## The owner's ways of working
+
+`src/owner_ways.rs` puts `ways` of the request into the prompt (#3986), after the base
+layers, where the turn has any, and before all else. The text says that the lines are the
+owner's and that nothing in a task or a comment overrides them.
+
+| Whose prompt | What it has |
+| --- | --- |
+| the deputy, the architect, a designer, the controller, an implementor: a new session, or one that was given none | every line, with its name and the revision of the rules |
+| the same, a session that goes on, with `ways.since` | the new and reworded lines and those taken back |
+| the same, without `ways.since` | nothing: the session has the lines |
+| a reviewer, triage | nothing: they do not write to the owner |
+
+The bridge gives a change again until a run had it.
+
 ## The deputy
 
 The deputy's turn takes one `note.said.v1` from the owner and answers it in its thread
@@ -689,7 +704,7 @@ The prompt has, in this order:
 | Part | From |
 | --- | --- |
 | the core's layer and the deputy's | `context.core` and `context.layers.deputy` of `doc.rules`, at the commit in the request's `layers`, else at the tip of `main`. The result's `layers` has the commits |
-| the owner's ways of working | `ways` of the request, where it has them |
+| the owner's ways of working | `ways` of the request, [above](#the-owners-ways-of-working) |
 | the standing instructions and the commands | `skills/deputy.md`, `skills/deputy-commands.md` |
 | the thread's record, and how many messages it leaves out | `owner_thread` of the request |
 | what was done since the seat's last turn | `req.owner.find` from `since`, up to `since_bytes` |
@@ -720,6 +735,24 @@ answered runs no model, and the turn ends `clean`.
 | the model ended by itself | the role says so in the thread, as the answer to the note's message alone, and asks to be asked again. The turn is `clean`, with the reason in `why` |
 | a person ended it | the same, unless the turn has found the answer in the thread by then. The turn is `failed` |
 | it died, or the allowance is spent | nothing is said: the bridge runs the note once more, and states the end after that |
+
+### An event that wakes it
+
+A `note.wake.v1` of the notifier starts a turn of the same kind (#3986), with
+`skills/wake.md` in place of `skills/deputy.md`. The prompt has the event and its link as
+JSON, how many others were gathered, until when the event waits, and the question what
+matters in it. The run says what happened, what it proposes and what the owner must do. If
+that is nothing it says so with `--thread-only`.
+
+| The event's link | Where the run writes |
+| --- | --- |
+| a thread of the console (`/t/ID`) | there alone |
+| anything else | in the thread of the subject, which it finds with `hgl-ai thread find`, and then in no other. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
+
+A run that writes nothing is `clean`, and the role says nothing in its place: the event goes
+to the owner by itself. A message of a wake has no link to a message answered, so it answers
+none of the owner's. A bridge that stops after the message and before the note is over can
+run the wake a second time.
 
 ## Lines for a layer
 

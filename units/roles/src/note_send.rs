@@ -291,7 +291,7 @@ impl TurnHandler<'_> {
             anyhow::bail!(why);
         }
         ensure!(!j.escalated(), crate::escalate::NO_NOTE);
-        ensure!(!j.owners_words(), crate::said::NO_NOTE);
+        ensure!(!j.owners_words() && !j.woken(), crate::said::NO_NOTE);
         if j.triage.is_some() {
             return self.count(d);
         }

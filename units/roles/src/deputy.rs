@@ -1,7 +1,8 @@
 //! The deputy's turn for the owner's words in a thread (hgl-ai#3961; design/v3/9-chat.md,
 //! "The deputy"). No session is kept: each turn starts from the base layers, the thread's
 //! record and what was done since the seat's last turn. It has no tree, no round end and no
-//! handoff, and it can only answer, in that thread.
+//! handoff, and it can only answer, in that thread. An event that wakes it has a turn of the
+//! same kind (hgl-ai#3986), in which it writes in the thread of the event's subject.
 use crate::{
     Env,
     ask::{self, KIND},
@@ -13,13 +14,16 @@ use crate::{
     relay::{self, THREADS},
     soft_limit::Control,
 };
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use hgl_ai_kit::clock::parse_stamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Write;
 
 pub const ROLE: &str = "deputy";
+
+/// The notifier's note that an event wants the deputy (`wakes` in the rules).
+pub const WAKE: &str = "note.wake";
 
 /// The thread that the note's words are in, as the bridge read it when the turn started.
 #[derive(Deserialize)]
@@ -28,23 +32,41 @@ pub struct Thread {
     pub record: Value,
 }
 
-/// The owner's ways of working that are for the role.
-#[derive(Deserialize)]
-pub struct Ways {
-    pub revision: u64,
-    pub lines: Vec<Way>,
+/// The thread that the turn writes in: that of the owner's words, or the one that the event is
+/// of. `None`: the event's link is of no thread.
+pub fn thread(j: &Job) -> Option<&str> {
+    if !j.woken() {
+        return crate::said::thread(j);
+    }
+    // As the notifier links a thread of the console.
+    let link = j.items()[0].note["body"]["event"]["link"].as_str()?;
+    let (_, id) = link.rsplit_once("/t/")?;
+    ask::names_thread(id).then_some(id)
 }
 
-#[derive(Deserialize)]
-pub struct Way {
-    pub id: String,
-    pub text: String,
+/// Whether `body` is a wake's: an event with its link, at a stage that sends a note.
+fn wakes(body: &Value) -> bool {
+    let text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let event = &body["event"];
+    let until = body.get("until");
+    ["kind", "title", "link"]
+        .iter()
+        .all(|key| text(&event[*key]))
+        && event["id"].as_str().is_some_and(id)
+        && body.get("more").is_none_or(Value::is_u64)
+        && match body["stage"].as_str() {
+            Some("beside") => until.is_none(),
+            Some("instead") => {
+                until.is_some_and(|t| t.as_str().is_some_and(|t| parse_stamp(t).is_some()))
+            }
+            _ => false,
+        }
 }
 
 /// The one note of the turn. [`Job::parse`] has checked the seat and the binding.
 pub fn check(j: &Job) -> Result<()> {
     let [item] = j.items() else {
-        anyhow::bail!("expected one note of the owner")
+        anyhow::bail!("expected one note")
     };
     let (env, body) = (&item.note["env"], &item.note["body"]);
     let addressed = match (env.get("to"), env.get("to_parts")) {
@@ -52,6 +74,15 @@ pub fn check(j: &Job) -> Result<()> {
         (None, Some(parts)) => *parts == j.seat,
         _ => false,
     };
+    let words = || {
+        env["kind"] == "note.said"
+            && env["sender"] == "owner"
+            && body["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+            && body
+                .get("message")
+                .is_none_or(|m| m.as_str().is_some_and(id))
+    };
+    let wake = || env["kind"] == WAKE && env["sender"] == "notifier" && wakes(body);
     ensure!(
         j.create.is_none()
             && j.owed.is_none()
@@ -60,43 +91,40 @@ pub fn check(j: &Job) -> Result<()> {
             && item.delivery > 0
             && item.seq > 0
             && env["id"].as_str().is_some_and(id)
-            && env["kind"] == "note.said"
             && env["v"] == 1
-            && env["sender"] == "owner"
             && addressed
-            && body["text"].as_str().is_some_and(|s| !s.trim().is_empty())
-            && body
-                .get("message")
-                .is_none_or(|m| m.as_str().is_some_and(id)),
-        "the deputy's turn takes one note.said of the owner, in a new session"
+            && (words() || wake()),
+        "the deputy's turn takes one note.said of the owner or one note.wake of the notifier, \
+         in a new session"
     );
-    let thread = crate::said::thread(j).filter(|id| ask::names_thread(id));
-    let thread = thread.context("the owner's words name no thread to answer in")?;
+    let thread = thread(j).filter(|id| ask::names_thread(id));
+    ensure!(
+        thread.is_some() || j.woken(),
+        "the owner's words name no thread to answer in"
+    );
     ensure!(
         j.owner_thread
             .as_ref()
-            .is_none_or(|t| t.record["id"] == thread),
+            .is_none_or(|t| t.record["id"].as_str() == thread),
         "the record is not of the thread that the note names"
     );
     ensure!(
         j.since.as_deref().is_none_or(|s| parse_stamp(s).is_some()),
         "`since` is no time"
     );
-    let line = |w: &Way| {
-        !w.id.is_empty() && !w.text.trim().is_empty() && !w.text.contains(char::is_control)
-    };
-    ensure!(
-        j.ways
-            .as_ref()
-            .is_none_or(|w| w.revision > 0 && w.lines.iter().all(line)),
-        "a way of working is one line with its id"
-    );
     Ok(())
 }
 
-/// Why the deputy may not say `body` in `thread`, if it may not.
-pub fn refusal(j: &Job, thread: Option<&str>, body: &Value) -> Option<String> {
-    let own = crate::said::thread(j).unwrap_or_default();
+/// Why the deputy may not say `body` in `thread`, if it may not. `sent`: what the run gave to
+/// send before.
+pub fn refusal(j: &Job, sent: &[Value], thread: Option<&str>, body: &Value) -> Option<String> {
+    let before = || {
+        let mut words = sent.iter().filter(|m| ask::is_words(m));
+        words.find_map(|m| m["about"]["ask"].as_str())
+    };
+    // An event of no thread leaves it to the run to find the one of its subject.
+    let own = self::thread(j).or_else(before).or(thread);
+    let own = own.unwrap_or("ID");
     if body["type"] != "message" {
         return Some(format!(
             "the deputy opens and withdraws no question. Ask back in the thread: `hgl-ai ask \
@@ -104,9 +132,7 @@ pub fn refusal(j: &Job, thread: Option<&str>, body: &Value) -> Option<String> {
         ));
     }
     if thread != Some(own) {
-        return Some(format!(
-            "this turn answers in {own} alone, whose words it was given"
-        ));
+        return Some(format!("this turn writes in {own} alone"));
     }
     if body.get("outcome").is_some() {
         let why = "the deputy changes nothing, so it has no outcome to state. Say what you \
@@ -140,7 +166,7 @@ fn mark(thread: &str, message: &str) -> String {
 /// Put before the links of `body` one for each of `answered`. A record at its bound keeps
 /// the first links.
 fn link(j: &Job, answered: &[&str], body: &mut Value) {
-    let thread = crate::said::thread(j).unwrap_or_default();
+    let thread = thread(j).unwrap_or_default();
     let mut links: Vec<_> = answered
         .iter()
         .map(|m| json!({"to":mark(thread, m),"text":"the message answered"}))
@@ -176,8 +202,11 @@ fn covered(j: &Job, message: &str) -> bool {
     answers(j, messages(j).iter().chain(whole), message)
 }
 
-/// The owner's message that the note is of.
+/// The owner's message that the note is of. A wake is of none.
 fn own(j: &Job) -> Option<&str> {
+    if j.woken() {
+        return None;
+    }
     j.items()[0].note["body"]["message"].as_str()
 }
 
@@ -334,7 +363,11 @@ const ENDED: &str = "I have no answer: my run was ended before I gave one. Pleas
 
 /// Say in the thread that no answer comes, where nothing else does. A run that died is not
 /// this turn's to state: its note runs once more, and then the bridge says that it is over.
+/// Nobody waits for a word on an event, which goes to the owner by itself.
 fn tell(j: &Job, result: &mut Value) {
+    if j.woken() {
+        return;
+    }
     let thread = crate::said::thread(j).unwrap_or_default();
     let sent = result["messages"].as_array().map_or(&[][..], Vec::as_slice);
     if ask::replied(sent, thread, false) {

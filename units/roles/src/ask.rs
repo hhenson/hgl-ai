@@ -436,7 +436,8 @@ impl TurnHandler<'_> {
         );
         let Words { thread, mut body } = words;
         if j.deputy()
-            && let Some(why) = crate::deputy::refusal(j, thread.as_deref(), &body)
+            && let Some(why) =
+                crate::deputy::refusal(j, &self.out.borrow().messages, thread.as_deref(), &body)
         {
             bail!(why);
         }

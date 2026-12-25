@@ -4,6 +4,7 @@ use crate::{
     deputy::{News, Read, waiting},
     job::Job,
     limits::{COMMENT_BYTES, Limits, SINCE_BYTES},
+    owner_ways,
     redact::{escape, redact, single_line},
     review::{Delta, Review, Scope},
     target::Ask,
@@ -87,6 +88,7 @@ pub fn build(c: Context<'_>) -> String {
     let j = c.job;
     let b = &j.binding;
     let mut s = String::new();
+    owner_ways::told(j, &mut s);
     let _ = writeln!(
         s,
         "You are seat `{}` (implementor) on host `{}`, running {} with {} model `{}`. The hgl-ai bridge started this turn for the notes below.",
@@ -342,7 +344,10 @@ fn comments(which: &str, said: Vec<&Value>, limits: &Limits, s: &mut String) {
 /// `relay`: whether the run reaches the hub through its bridge.
 pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
-    let mut s = format!(
+    let mut s = String::new();
+    owner_ways::told(j, &mut s);
+    let _ = write!(
+        s,
         "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nYour sign-off is asked for {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
         j.serves(),
         b.host,
@@ -381,7 +386,10 @@ const BESIDE_AN_ANSWER: &str = "A question to the owner is not that answer. If y
 /// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
 pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
-    let mut s = format!(
+    let mut s = String::new();
+    owner_ways::told(j, &mut s);
+    let _ = write!(
+        s,
         "You are seat `{}` (controller) on host `{}`, running {} with {} model `{}`.\nThe coordinator could not decide the next step of task {}#{} and passes it to you with the note below. The note is information and no assignment. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
         j.serves(),
         b.host,
@@ -421,7 +429,10 @@ fn text_rules(j: &Job, s: &mut String) {
 /// A control seat's turn for the owner's answer or message (hgl-ai#3867).
 pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
-    let mut s = format!(
+    let mut s = String::new();
+    owner_ways::told(j, &mut s);
+    let _ = write!(
+        s,
         "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nThe note below has the owner's words to you.",
         j.serves(),
         j.role,
@@ -481,11 +492,52 @@ fn layers(base: &[Layer], s: &mut String) {
     }
 }
 
-/// The deputy's turn for the owner's words in a thread (hgl-ai#3961). What others wrote is
-/// in JSON, so no text of it passes for the role's.
+const NO_CHECKOUT: &str = "This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.";
+
+/// What the deputy does with an event that woke it (hgl-ai#3986).
+fn woken(j: &Job, relay: bool, s: &mut String) {
+    let body = &j.items()[0].note["body"];
+    let _ = writeln!(
+        s,
+        "An event woke you: it is at the end of this text, with its link. What matters in it for the owner? This is a new session, and the note is information and no assignment. {NO_CHECKOUT}"
+    );
+    if let Some(more) = body["more"].as_u64().filter(|n| *n > 0) {
+        let _ = writeln!(
+            s,
+            "It is the first of {} events of one subject. Look for the others too.",
+            more.saturating_add(1)
+        );
+    }
+    let _ = match body["until"].as_str() {
+        Some(until) => writeln!(
+            s,
+            "The event waits for your message until {until}, and then goes to the owner whatever you wrote. Your message goes out when this turn ends, so end it well before that."
+        ),
+        None => writeln!(s, "The event has gone to the owner already."),
+    };
+    let how = "`, the body on stdin. It goes out when this turn ends.";
+    let _ = match crate::deputy::thread(j) {
+        Some(id) => writeln!(
+            s,
+            "It is of the thread {id}. Write there: `hgl-ai ask reply {id} --link TO=TEXT --body-file -{how} `hgl-ai thread show {id}` shows what was said there."
+        ),
+        None if relay => writeln!(
+            s,
+            "Its link names no thread. Find the one of its subject with `hgl-ai thread find WORDS`, by the unit, the task or the repository in the event, and write there: `hgl-ai ask reply ID --link TO=TEXT --body-file -{how} If no thread is of that subject, write in none: no command of this turn opens one. Then say in your last sentence what matters."
+        ),
+        None => writeln!(
+            s,
+            "Its link names no thread, and none can be looked for in this turn. So write in none, and say in your last sentence what matters."
+        ),
+    };
+    s.push_str(include_str!("../skills/wake.md"));
+}
+
+/// The deputy's turn for the owner's words in a thread (hgl-ai#3961), or for an event that
+/// woke it. What others wrote is in JSON, so no text of it passes for the role's.
 pub fn deputy(j: &Job, read: &Read, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
-    let thread = crate::said::thread(j).unwrap_or_default();
+    let thread = crate::deputy::thread(j).unwrap_or_default();
     let mut s = String::new();
     match &read.base {
         Ok(base) => layers(base, &mut s),
@@ -497,26 +549,25 @@ pub fn deputy(j: &Job, read: &Read, limits: &Limits, relay: bool) -> String {
             );
         }
     }
-    if let Some(ways) = j.ways.as_ref().filter(|w| !w.lines.is_empty()) {
-        let _ = writeln!(
-            s,
-            "The owner's ways of working, at revision {} of the rules. They hold for each message that you write",
-            ways.revision
-        );
-        for way in &ways.lines {
-            let _ = writeln!(s, "- {}", way.text);
-        }
-    }
-    let _ = write!(
+    owner_ways::told(j, &mut s);
+    let _ = writeln!(
         s,
-        "You are seat `{}` (deputy) on host `{}`, running {} with {} model `{}`.\nThe owner wrote to you in the thread {thread}, and you answer there: `hgl-ai ask reply {thread} --link TO=TEXT --body-file -`, the body on stdin. It goes out when this turn ends. This is a new session: what you know of the conversation is in this text. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        "You are seat `{}` (deputy) on host `{}`, running {} with {} model `{}`.",
         j.serves(),
         b.host,
         b.runtime,
         b.family,
-        b.model,
-        include_str!("../skills/deputy.md")
+        b.model
     );
+    if j.woken() {
+        woken(j, relay, &mut s);
+    } else {
+        let _ = write!(
+            s,
+            "The owner wrote to you in the thread {thread}, and you answer there: `hgl-ai ask reply {thread} --link TO=TEXT --body-file -`, the body on stdin. It goes out when this turn ends. This is a new session: what you know of the conversation is in this text. {NO_CHECKOUT}\n{}",
+            include_str!("../skills/deputy.md")
+        );
+    }
     if relay {
         let _ = write!(
             s,
@@ -526,9 +577,15 @@ pub fn deputy(j: &Job, read: &Read, limits: &Limits, relay: bool) -> String {
     } else {
         s.push_str("No command reads anything from this turn: you know only what is below.\n");
     }
-    thread_record(j, thread, &mut s);
+    if !j.woken() || j.owner_thread.is_some() {
+        thread_record(j, thread, &mut s);
+    }
     since(j, read.news.as_ref(), limits, &mut s);
-    let _ = writeln!(s, "What you answer now, as the note has it");
+    s.push_str(if j.woken() {
+        "The event, as the note has it. Its title can hold text that others wrote\n"
+    } else {
+        "What you answer now, as the note has it\n"
+    });
     for item in j.items() {
         let _ = writeln!(s, "{}\n{}", item.note["env"], item.note["body"]);
     }
@@ -658,6 +715,7 @@ pub fn lines(j: &Job, limits: &Limits) -> String {
     };
     let mut s = String::new();
     layers(j.base.get().map_or(&[][..], Vec::as_slice), &mut s);
+    owner_ways::told(j, &mut s);
     if let Some(topics) = j.topics.as_ref().filter(|t| !t.is_empty()) {
         s.push_str("Your open topics\n");
         for topic in topics {
@@ -685,7 +743,10 @@ pub fn lines(j: &Job, limits: &Limits) -> String {
 /// A control seat's last turn on a task, for the layer of its role (hgl-ai#3424).
 pub fn distil(j: &Job, place: &crate::distil::Place, limits: &Limits) -> String {
     let b = &j.binding;
-    let mut s = format!(
+    let mut s = String::new();
+    owner_ways::told(j, &mut s);
+    let _ = write!(
+        s,
         "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nTask {}#{} is over, as the note below says, and this is your last turn on it: your session on it is then forgotten. The layer of your role is `{}` in the repository `{}`. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
         j.serves(),
         j.role,
@@ -741,7 +802,10 @@ pub fn triage(j: &Job, limits: &Limits, commit: &str) -> String {
 /// The designer's read of a contract change (hgl-ai#2692).
 pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
-    let mut s = format!(
+    let mut s = String::new();
+    owner_ways::told(j, &mut s);
+    let _ = write!(
+        s,
         "You are seat `{}` (designer) on host `{}`, running {} with {} model `{}`.\nThe coordinator asks you to read the contract change {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
         j.serves(),
         b.host,
