@@ -390,7 +390,12 @@ async fn an_outcome_that_does_not_read_hides_no_landing() -> Result<()> {
         (json!("missed"), "Dispatched", "", 0),
         (Value::Null, "Missed", "", 0),
         (json!("missed"), "Dispatched", "merge", 1),
+        (json!("missed"), "Dispatched", "row", 1),
+        (json!("missed"), "Dispatched", "own", 0),
         (json!("missed"), "Dispatched", "by", 1),
+        (json!("missed"), "Dispatched", "no by", 1),
+        (json!("missed"), "Dispatched", "by 7", 1),
+        (json!("missed"), "Dispatched", "bad.id", 1),
     ] {
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         left_open(&fleet, &hub, true).await?;
@@ -403,17 +408,27 @@ async fn an_outcome_that_does_not_read_hides_no_landing() -> Result<()> {
             }
             let ask = value["asks"][0].clone();
             value["attempt"]["mark"] = json!(7);
-            if other == "by" {
-                archived = Some(json!({"by":"another","ask":ask,"aside":aside}));
-            } else {
-                value["drops"] = json!([{"by":"aside","ask":ask,"aside":aside}]);
+            let mut drop = json!({"by":"aside","ask":ask,"aside":aside});
+            match other {
+                "" | "merge" => {}
+                "row" | "bad.id" => drop["by"] = json!("bad.id"),
+                "by" => drop["by"] = json!("another"),
+                "by 7" => drop["by"] = json!(7),
+                "no by" => _ = drop.as_object_mut().unwrap().remove("by"),
+                // An ask that does not read hides no decision.
+                _ => drop["ask"] = json!(7),
+            }
+            match other {
+                "" | "merge" | "row" => value["drops"] = json!([drop]),
+                _ => archived = Some(drop),
             }
         })
         .await?;
         if let Some(archived) = archived {
             let own = fleet.hub("lander");
-            own.doc_create("doc.lander.dropped.demo.aside", archived)
-                .await?;
+            let by = if other == "bad.id" { other } else { "aside" };
+            let key = format!("doc.lander.dropped.demo.{by}");
+            own.doc_create(&key, archived).await?;
         }
         let (_lander, running) = fleet.start(fleet.site()).await?;
         done(renewal(&fleet, at).await?);

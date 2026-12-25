@@ -1283,8 +1283,8 @@ impl Sorter<'_> {
     }
 
     /// What operators dropped, and what each `set-aside` answered. A document that does not
-    /// read shows no drop: it stays, and `unread` names it. Its answer counts all the same, as
-    /// that names the attempt and needs nothing of the ask.
+    /// read shows no drop: it stays, and `unread` names it. Its answer counts all the same where
+    /// the override is named, as that names the attempt and needs nothing of the ask.
     async fn drops(
         &self,
         raw: &Value,
@@ -1294,6 +1294,7 @@ impl Sorter<'_> {
         let mut drops = kept.drops.clone();
         let rows = raw["drops"].as_array().into_iter().flatten();
         let rows = rows.chain([&raw["dropped"]]);
+        let rows = rows.filter(|row| row["by"].as_str().is_some_and(hub::is_id));
         let mut asides: Vec<_> = rows.map(|row| row["aside"].clone()).collect();
         let under = format!("doc.lander.dropped.{}.", queue::token(self.repo)?);
         for key in self.hub.doc_keys(&under).await? {
@@ -1301,8 +1302,8 @@ impl Sorter<'_> {
             let read = match self.hub.doc_get(&key).await {
                 Ok(None) => continue,
                 Ok(Some(doc)) => {
-                    // One that names another override is not known to be of this key.
-                    let own = doc.value["by"].as_str().is_none_or(|own| own == by);
+                    // Only the override that the key names can have written it.
+                    let own = hub::is_id(by) && doc.value["by"] == by;
                     asides.extend(own.then(|| doc.value["aside"].clone()));
                     Dropped::read(&doc.value, self.repo, by)
                 }
