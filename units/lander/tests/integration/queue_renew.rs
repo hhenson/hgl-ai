@@ -1104,7 +1104,9 @@ impl Site for NoGit {
 #[tokio::test]
 async fn an_override_that_acted_is_not_refused_for_want_of_a_workspace() -> Result<()> {
     for merges in [true, false] {
-        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        // An attempt is left open only once its gate has passed.
+        let work = if merges { Work::Silent } else { Work::Pass };
+        let (fleet, hub) = Fleet::on_memory(work).await?;
         if !merges {
             left_open(&fleet, &hub, false).await?;
         }
