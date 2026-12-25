@@ -557,6 +557,15 @@ pub struct Alive {
 }
 
 impl Alive {
+    /// The beats after which a service with no newer sign is silent.
+    const BEATS: u64 = 3;
+
+    /// Until when a sign written at `written` holds. `None`: past the end of the calendar.
+    pub(crate) fn holds_until(&self, written: Time) -> Option<Time> {
+        let secs = i64::try_from(self.every_s.checked_mul(Self::BEATS)?).ok()?;
+        written.checked_add_signed(chrono::Duration::try_seconds(secs)?)
+    }
+
     /// The document of `unit` on `host`, whose name stands there as a key token.
     pub fn name(unit: &str, host: &str) -> Result<String, String> {
         Ok(format!("doc.{unit}.alive.{}", key_token(host)?))

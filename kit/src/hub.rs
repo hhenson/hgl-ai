@@ -169,6 +169,10 @@ pub struct Envelope {
     /// Set only by the hub on delivery from the unit's private pass subject.
     #[serde(skip)]
     pub(crate) passed: bool,
+    /// Of a request that is passed: how often its choice of host was changed. Each choice
+    /// has a copy of its own at the hub, which stores one pass once. Never sent.
+    #[serde(skip)]
+    pub(crate) moves: u32,
     /// A request: the time until which its sender waits. One received later is refused.
     #[serde(
         default,
@@ -774,6 +778,7 @@ impl Draft {
             role: self.role,
             host: self.host,
             passed: false,
+            moves: 0,
             until: None,
             reply: None,
             extra: Map::new(),
@@ -1067,7 +1072,8 @@ pub trait Hub: Send + Sync {
     async fn requests(&self, unit: &str) -> Result<Deliveries>;
 
     /// Give an unaddressed request to one instance of this same unit, once for
-    /// its kind and id. The caller acknowledges the original after this succeeds.
+    /// its kind and id, and again where the kit moved it from an instance that is away.
+    /// The caller settles the original after this succeeds.
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt>;
 
     /// Answer a request on its envelope's `reply`, with the kind [`reply_kind`]; `body`

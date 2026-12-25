@@ -402,6 +402,7 @@ impl MemoryHub {
     /// The write of the document, subject, reply kind or `ack:<place>` after `after`
     /// more of them fails, as
     /// the hub's going away would: where a test stops a unit between two of its writes.
+    /// `ack:<place>` is of a delivery given back (`nak`) too.
     /// `stream:<stream>` is a read of [`Hub::stream_state`], as `stream:KV_doc_rules`, and
     /// `newest:<prefix>` one of a held set, as `newest:doc.state.task.`.
     pub fn cut(&self, name: &str, after: usize) {
@@ -881,6 +882,7 @@ impl Acker for MemoryAck {
     }
 
     async fn nak(&self, delay: Duration) -> Result<()> {
+        self.hub.take_cut(&format!("ack:{}", self.place))?;
         self.record(Ev::Nak(delay));
         if !self.first() {
             return Ok(());
@@ -986,7 +988,10 @@ impl MemoryClient {
             let mut state = self.hub.lock();
             state.sent_calls.push((subject.to_owned(), id.clone()));
             let key = match stream {
-                REQUESTS if msg.env.passed => (stream, format!("pass\0{}\0{id}", msg.env.kind)),
+                REQUESTS if msg.env.passed => {
+                    let (kind, moves) = (&msg.env.kind, msg.env.moves);
+                    (stream, format!("pass\0{kind}\0{id}\0{moves}"))
+                }
                 REQUESTS => (stream, format!("{}\0{id}", msg.env.kind)),
                 _ => (stream, id.clone()),
             };

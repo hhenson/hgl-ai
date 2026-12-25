@@ -122,6 +122,7 @@ pub async fn run(f: &dyn Fixture) {
     answers_first_only_where_none(f).await;
     Box::pin(keeps_request_intake(f)).await;
     Box::pin(requests_by_host(f)).await;
+    Box::pin(moves_a_request_from_a_host_that_is_away(f)).await;
     Box::pin(answers_what_it_did_when_given_again_late(f)).await;
     a_request_with_no_answer_is_asked_again(f).await;
     fetches_a_message_by_id(f).await;
@@ -1265,6 +1266,298 @@ pub async fn requests_by_host(f: &dyn Fixture) {
     a.stop().await.unwrap();
     b.stop().await.unwrap();
     c.stop().await.unwrap();
+}
+
+/// A unit on each host that chooses by a list, one entry for each choice, and stays with the
+/// last. It says which host did what.
+#[derive(Clone, Default)]
+struct Chooser {
+    choices: Arc<std::sync::Mutex<Vec<Option<&'static str>>>>,
+    did: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Where set, a request that is begun does not end.
+    stuck: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl Chooser {
+    /// The next request is for `choices`, in turn.
+    fn next(&self, choices: &[Option<&'static str>]) {
+        *self.choices.lock().unwrap() = choices.to_vec();
+        self.did.lock().unwrap().clear();
+    }
+
+    fn did(&self) -> Vec<String> {
+        self.did.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Unit for Chooser {
+    async fn request_host(&self, _: &Ctx, _: &Message) -> crate::hub::Result<Option<String>> {
+        let mut choices = self.choices.lock().unwrap();
+        let choice = match choices.len() {
+            1 => choices[0],
+            _ => choices.remove(0),
+        };
+        Ok(choice.map(str::to_owned))
+    }
+
+    async fn request(&self, ctx: &Ctx, _: &Message) -> Reply {
+        let here = ctx.hub.host().unwrap().to_owned();
+        self.did.lock().unwrap().push(here);
+        if let Some(begun) = &self.stuck {
+            begun.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Reply::done()
+    }
+}
+
+/// The service of `host`, known by that name, once it has given its sign of life.
+async fn start_chooser(
+    f: &dyn Fixture,
+    host: &str,
+    unit: &Chooser,
+    retry: chrono::Duration,
+) -> Running {
+    let hub = f.connect(&format!("per-host.{host}")).await;
+    let sign = crate::Alive::name("per-host", host).unwrap();
+    let before = hub.doc_get(&sign).await.unwrap().map(|d| d.revision);
+    let mut signs = hub.doc_watch(&sign).await.unwrap();
+    let running = Service::new("per-host", "v1", hub)
+        .boot(f.clock().now(), Some(host))
+        .started(f.clock().now())
+        .retry(retry)
+        .start(unit.clone())
+        .await
+        .unwrap();
+    loop {
+        let sign = signs.next().await.unwrap().unwrap();
+        if Some(sign.revision) != before {
+            return running;
+        }
+    }
+}
+
+/// The last sign of life of `host` holds no longer than until the next one of another.
+async fn silence(f: &dyn Fixture, host: &str) {
+    let hub = f.connect(&format!("per-host.{host}")).await;
+    let sign = crate::Alive::name("per-host", host).unwrap();
+    let value = serde_json::to_value(crate::Alive {
+        unit: "per-host".into(),
+        host: host.into(),
+        version: "v1".into(),
+        id: "gone".into(),
+        started_at: utc_stamp(f.clock().now()),
+        at: utc_stamp(f.clock().now()),
+        every_s: 0,
+    })
+    .unwrap();
+    match hub.doc_get(&sign).await.unwrap() {
+        Some(doc) => hub.doc_update(&sign, value, doc.revision).await.unwrap(),
+        None => hub.doc_create(&sign, value).await.unwrap(),
+    };
+    // By the hub's time, which on the hub in memory is this clock's.
+    f.clock().advance(chrono::Duration::seconds(1));
+}
+
+/// A request was passed to A, which goes down before it takes its copy: the request goes to
+/// the host that the unit chooses now, or is refused where that is A again, and A drops the
+/// copy that it finds when it is back. One that A had taken stays A's (hgl-ai#3122).
+pub async fn moves_a_request_from_a_host_that_is_away(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let unit = Chooser::default();
+    let retry = chrono::Duration::seconds(1);
+    let mut last = 0;
+    let until = || f.clock().now() + chrono::Duration::hours(1);
+    let work = |id: &str| Draft::new("req.per-host.work.item", json!({})).id(id);
+    let mut c = start_chooser(f, "host-c", &unit, retry).await;
+    for (id, then, by) in [
+        ("away-here", None, "host-b"),
+        ("away-other", Some("host-c"), "host-c"),
+        ("away-same", Some("host-a"), ""),
+    ] {
+        // The others give a sign after the last one of A.
+        silence(f, "host-a").await;
+        let mut b = start_chooser(f, "host-b", &unit, retry).await;
+        // C may get the shared request too: one service has the first look at it.
+        c.stop().await.unwrap();
+        unit.next(&[Some("host-a"), then]);
+        let ask = asker.request(work(id), until());
+        tokio::pin!(ask);
+        // An earlier original may come again too, whose copy is taken.
+        let passed = tokio::select! {
+            s = b.wait(|s| s.passed.iter().any(|p| p.0.seq > last)) => {
+                let new = s.passed.iter().find(|p| p.0.seq > last);
+                new.unwrap().1.clone()
+            }
+            r = &mut ask => panic!("answered before it was passed: {r:?}"),
+        };
+        // The next look at it.
+        f.clock().advance(retry);
+        c = start_chooser(f, "host-c", &unit, retry).await;
+        let answer = reply(ask.await);
+        match by {
+            "" => {
+                assert_eq!(answer.body["state"], "refused");
+                let why = answer.body["reason"].as_str().unwrap();
+                assert!(
+                    why.starts_with("per-host on host-a is away: last seen"),
+                    "{why}"
+                );
+            }
+            by => {
+                assert_eq!(answer.body["state"], "done", "{}", answer.body);
+                assert_eq!(answer.env.sender, format!("per-host.{by}"));
+            }
+        }
+        // A is back, with its copy still queued.
+        let mut a = start_chooser(f, "host-a", &unit, retry).await;
+        let status = a.wait(|s| s.settled.contains(&passed)).await;
+        assert!(status.answered.is_empty(), "{id}: {status:?}");
+        assert_eq!(
+            unit.did(),
+            by.split_terminator(' ').collect::<Vec<_>>(),
+            "{id}"
+        );
+        assert_eq!(reply(asker.request(work(id), until()).await), answer);
+        a.stop().await.unwrap();
+        let places = b
+            .status()
+            .passed
+            .into_iter()
+            .flat_map(|p| [p.0.seq, p.1.seq]);
+        last = places.max().unwrap();
+        b.stop().await.unwrap();
+    }
+    c.stop().await.unwrap();
+
+    // A took its copy, and goes down at work.
+    let b = f.connect("per-host.host-b").await;
+    let mut shared = b.requests("per-host").await.unwrap();
+    unit.next(&[None]);
+    let ask = asker.request(work("away-taken"), until());
+    tokio::pin!(ask);
+    let original = tokio::select! {
+        got = next(&mut shared) => got,
+        r = &mut ask => panic!("ended before delivery: {r:?}"),
+    };
+    drop(shared);
+    let m = original.message.as_ref().unwrap();
+    let copy = b.pass(m, "host-a").await.unwrap().place;
+    let begun = Arc::new(tokio::sync::Notify::new());
+    let busy = Chooser {
+        stuck: Some(begun.clone()),
+        ..unit.clone()
+    };
+    let a = start_chooser(f, "host-a", &busy, retry).await;
+    begun.notified().await;
+    assert!(a.stop_unless(async {}).await.is_none());
+    silence(f, "host-a").await;
+    let mut b = start_chooser(f, "host-b", &unit, retry).await;
+    original.nak(Duration::ZERO).await.unwrap();
+    let status = b.wait(|s| s.settled.contains(original.place())).await;
+    let same = (original.place().clone(), copy.clone());
+    assert!(status.passed.contains(&same), "{status:?}");
+    assert!(status.answered.is_empty());
+    assert_eq!(unit.did(), ["host-a"]);
+    let mut a = start_chooser(f, "host-a", &unit, retry).await;
+    a.wait(|s| s.settled.contains(&copy)).await;
+    let answer = reply(ask.await);
+    assert_eq!(answer.env.sender, "per-host.host-a");
+    assert_eq!(unit.did(), ["host-a", "host-a"]);
+    a.stop().await.unwrap();
+    b.stop().await.unwrap();
+}
+
+/// By the beats of the services themselves: a request passed to A stays A's while its last
+/// sign of life holds, three beats, and is then B's; late by then, it is refused with the
+/// reason.
+#[cfg(test)]
+#[tokio::test]
+async fn a_request_stays_with_its_host_until_that_is_silent() {
+    for (wait, late) in [(3600, false), (30, true)] {
+        let f = Memory::default();
+        let unit = Chooser::default();
+        unit.next(&[Some("host-a"), None]);
+        let retry = chrono::Duration::seconds(30);
+        start_chooser(&f, "host-a", &unit, retry)
+            .await
+            .stop()
+            .await
+            .unwrap();
+        let mut b = start_chooser(&f, "host-b", &unit, retry).await;
+        let asker = f.connect("asker").await;
+        let work = || Draft::new("req.per-host.work.item", json!({})).id("beats");
+        let until = |secs| f.clock.now() + chrono::Duration::seconds(secs);
+        let ask = asker.request(work(), until(wait));
+        tokio::pin!(ask);
+        tokio::select! {
+            _ = b.wait(|s| s.passed.len() == 1) => {}
+            r = &mut ask => panic!("answered before it was passed: {r:?}"),
+        }
+        let sign = crate::Alive::name("per-host", "host-b").unwrap();
+        for beats in 2..=5 {
+            assert!(b.status().answered.is_empty(), "after {beats} beats");
+            f.clock.advance(chrono::Duration::seconds(60));
+            let signs = |h: &MemoryHub| h.writes().iter().filter(|w| w.name == sign).count();
+            f.hub.until(|h| signs(h) == beats).await;
+        }
+        f.clock.advance(retry);
+        b.wait(|s| s.answered == ["beats"]).await;
+        // Under its id, also once the first wait is over.
+        let answer = asker.request(work(), until(30)).await;
+        let body = reply(answer).body.clone();
+        match late {
+            false => assert_eq!(
+                (body["state"].as_str(), unit.did()),
+                (Some("done"), vec!["host-b".to_owned()])
+            ),
+            true => {
+                let why = body["reason"].as_str().unwrap();
+                assert!(why.starts_with("late: per-host on host-a is away"), "{why}");
+                assert!(unit.did().is_empty());
+            }
+        }
+        b.stop().await.unwrap();
+    }
+}
+
+/// What an earlier kit left does not say whether A took its copy. Its choice stays, and so
+/// does one where A's claim is there.
+#[cfg(test)]
+#[tokio::test]
+async fn a_request_that_an_earlier_kit_passed_or_took_is_not_moved() {
+    for claimed in [false, true] {
+        let f = Memory::default();
+        let unit = Chooser::default();
+        unit.next(&[None]);
+        silence(&f, "host-a").await;
+        let a = f.connect("per-host.host-a").await;
+        let mut route = json!({ "host": "host-a", "passed": true });
+        if claimed {
+            route["taken"] = json!(false);
+            let place = Place::new("REQ", 2);
+            let claim = json!({ "late": false, "bound": "", "place": place });
+            let name = "doc.per-host.request-claim.req.per-host.work.item.old";
+            a.doc_create(name, claim).await.unwrap();
+        }
+        let name = "doc.per-host.request-host.req.per-host.work.item.old";
+        a.doc_create(name, route).await.unwrap();
+        let mut b = start_chooser(&f, "host-b", &unit, chrono::Duration::seconds(30)).await;
+        let asker = f.connect("asker").await;
+        let work = Draft::new("req.per-host.work.item", json!({})).id("old");
+        let ask = asker.request(work, f.clock.now() + chrono::Duration::seconds(30));
+        tokio::pin!(ask);
+        tokio::select! {
+            _ = b.wait(|s| s.passed.len() == 1) => {}
+            r = &mut ask => panic!("{r:?}"),
+        }
+        assert!(unit.did().is_empty());
+        b.stop().await.unwrap();
+        // Taken, so the original is not looked at again.
+        let route = a.doc_get(name).await.unwrap().unwrap().value;
+        assert_ne!(route["taken"], json!(false), "{route}");
+    }
 }
 
 /// Cut the service itself at the first delivery's acknowledgement. The
