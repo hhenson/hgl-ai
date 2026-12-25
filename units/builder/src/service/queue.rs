@@ -301,7 +301,7 @@ impl Places {
     }
 
     /// Wait until a build is in the line.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration"))]
     pub(super) async fn asked(&self) {
         let mut changes = self.0.subscribe();
         let asked = changes.wait_for(|held| !held.line.is_empty()).await;
