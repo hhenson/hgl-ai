@@ -43,23 +43,31 @@ pub(super) async fn lock(
     };
     let service = service::of_kit(Arc::new(link), boot, &opts.host);
     let mut running = tokio::select! {
-        started = service.start(unit) => started?,
+        biased;
         () = &mut stop => return Ok(None),
+        started = service.start(unit) => started?,
     };
     let lock = tokio::select! {
-        lock = FileLock::wait(path) => Some(lock?),
-        () = &mut stop => None,
+        biased;
+        () = &mut stop => {
+            // Not once it is idle: that waits for a reply and for the hub's last pull.
+            running.stop_unless(std::future::ready(())).await;
+            return Ok(None);
+        }
+        lock = FileLock::wait(path) => lock?,
         // The service's end closes its status channel, which ends this wait.
         _ = running.wait(|_| false) => {
             running.join().await.context("the standby stopped")?;
             anyhow::bail!("the standby stopped")
         }
     };
-    running.stop().await?;
-    if lock.is_some() {
-        tracing::info!("the other bridge has ended: starting");
+    // The next service of this process starts once this one is idle, or a stop ends both.
+    match running.stop_unless(&mut stop).await {
+        Some(ended) => ended?,
+        None => return Ok(None),
     }
-    Ok(lock)
+    tracing::info!("the other bridge has ended: starting");
+    Ok(Some(lock))
 }
 
 /// Both bridges read one consumer, so either can be given a request. A standby

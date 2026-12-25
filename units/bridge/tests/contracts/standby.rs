@@ -22,12 +22,29 @@ fn naks(hub: &MemoryHub, place: &Place) -> usize {
 }
 
 impl H {
+    fn serve_until(
+        &self,
+        hub: Arc<dyn Hub>,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> Served {
+        let (boot, id) = (self.p.clock.now(), Some(BOOT_ID.into()));
+        tokio::spawn(Bridge::serve(hub, self.opts.clone(), boot, id, stop))
+    }
     fn serve_on(&self, hub: Arc<dyn Hub>) -> (oneshot::Sender<()>, Served) {
         let (stop, stopped) = oneshot::channel::<()>();
-        let stop_ = async { stopped.await.unwrap() };
-        let (boot, id) = (self.p.clock.now(), Some(BOOT_ID.into()));
-        let bridge = Bridge::serve(hub, self.opts.clone(), boot, id, stop_);
-        (stop, tokio::spawn(bridge))
+        let served = self.serve_until(hub, async { stopped.await.unwrap() });
+        (stop, served)
+    }
+    /// A standby is at its answer to a health request, which the hub does not take.
+    async fn answering(&mut self) -> String {
+        let (id, _) = self.request("health", json!({}));
+        let stored = self.p.hub.stored().into_iter();
+        let mut asked = stored.filter_map(|s| s.decode().ok());
+        let asked = asked.find(|m| m.env.id == id).unwrap();
+        let reply = asked.env.reply.unwrap();
+        let answer = self.p.hub.gate(&format!("answer:{reply}"));
+        answer.reached().await;
+        id
     }
     fn serve(&self) -> (oneshot::Sender<()>, Served) {
         self.serve_on(self.p.connect(&self.p.identity("bridge")))
@@ -151,15 +168,44 @@ async fn the_first_bridge_serves_beside_a_standby_which_serves_after_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stop_ends_a_standby_and_leaves_the_lock_where_it_is() {
-    let h = H::new(json!([hold()])).await;
+async fn a_stop_ends_a_standby_at_once_and_leaves_the_lock_where_it_is() {
+    let mut h = H::new(json!([hold()])).await;
     let _other = h.locked();
     let (stop, served) = h.serve();
     h.ups(1).await;
+    let health = h.answering().await;
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
+    assert!(h.p.reply(&health).is_none());
     assert_eq!(h.inboxes(), 0);
     assert_eq!(h.events("evt.bridge.up").len(), 1);
+}
+
+/// It has the lock, and its standby's service still waits for the hub.
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_a_standby_at_once_while_it_takes_over() {
+    let mut h = H::new(json!([hold()])).await;
+    let other = h.locked();
+    let path = h.opts.data_dir.join("bridge.lock");
+    // The first look after the lock is taken is that of the wait for it, which then ends.
+    let (file, mut looks) = (path.clone(), 0);
+    let stop = std::future::poll_fn(move |_| {
+        let taken = !std::fs::read_to_string(&file).unwrap().is_empty();
+        looks += usize::from(taken);
+        match looks {
+            0 | 1 => std::task::Poll::Pending,
+            _ => std::task::Poll::Ready(()),
+        }
+    });
+    let served = h.serve_until(h.p.connect(&h.p.identity("bridge")), stop);
+    h.ups(1).await;
+    let health = h.answering().await;
+    drop(other);
+    served.await.unwrap().unwrap();
+    assert!(h.p.reply(&health).is_none());
+    assert_eq!(h.inboxes(), 0);
+    assert_eq!(h.events("evt.bridge.up").len(), 1);
+    File::open(path).unwrap().try_lock().unwrap();
 }
 
 #[tokio::test(start_paused = true)]

@@ -32,7 +32,9 @@ sends its `up`, tells the service manager that it is ready and answers `health`,
 record, and gives any other request back, which comes again after `return_after_s`.
 Once the other has ended, however it ended, the standby takes the lock and starts as
 any bridge does, with an `up` of its own again. A signal ends a standby at once with
-exit 0, and a start that then fails ends it with the error.
+exit 0, also while it answers `health` or takes over, and a start that then fails ends
+it with the error. It does not wait for its last pull, as a kill does not: a request
+that the hub gives to that pull comes again only after the hub's acknowledgement wait.
 
 The boot that a bridge states is the machine's, so a restart of the program is not a
 new boot, and a stopped drain stays stopped, also where the clock was set in between:
