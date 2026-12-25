@@ -31,18 +31,24 @@ macro_rules! blank {
 
 /// The name of a field with a secret value, up to where the value starts, or the scheme of
 /// a credential without a name. A name may have a prefix, as an environment variable has.
-/// `seed` takes none: a failing test's `random_seed=42` is evidence.
+/// `seed` takes none: a failing test's `random_seed=42` is evidence. The white space after a
+/// scheme is left to [`BLANK`]: the next name can start with a tab that an escape writes.
 static NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)(?:\\[nrt]|\b)(?:(?:Bearer|Basic)[ \t]+",
-        r"|(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|api[_-]?key|(?:access[_-]?)?token",
+        r"(?i)(?:\\[nrt]|\b)(?:",
+        r"(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|api[_-]?key|(?:access[_-]?)?token",
         r"|secret(?:[_-]access[_-]key)?|authorization)|seed)",
         r#"\\*["']?"#,
         blank!(),
-        r"*[:=]{1,2}>?[ \t]*)",
+        r"*[:=]{1,2}>?[ \t]*",
+        r"|(?:Bearer|Basic)\b)",
     ))
     .expect("name pattern")
 });
+
+/// The white space between a scheme without a name and its credential.
+static BLANK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(concat!("^", blank!(), "+")).expect("blank pattern"));
 
 /// Whether a value under this name, as of an environment variable, is masked as a credential.
 pub fn is_credential(name: &str) -> bool {
@@ -486,13 +492,22 @@ fn fields(s: &str) -> Vec<Range<usize>> {
     let mut shared = Shared::default();
     let mut found = Vec::new();
     for name in NAME.find_iter(s) {
+        let named = name.as_str().contains([':', '=']);
+        // Where the text starts that a credential without a name must be long enough in.
+        let mut text = name.end();
+        if !named {
+            let Some(blank) = BLANK.find(&s[text..]) else {
+                continue;
+            };
+            read(blank.len());
+            text += blank.len();
+        }
         if name.start() >= line.end {
             line = Line::new(s, line.end, name.start());
             read(shared.room());
             shared = Shared::default();
         }
         shared.pass(s, &line, name.end());
-        let named = name.as_str().contains([':', '=']);
         let mut after_scheme = |at: usize| {
             if let Some((run, digest)) = runs.iter().find(|(run, _)| run.contains(&at)) {
                 return (run.end, *digest);
@@ -650,7 +665,7 @@ fn fields(s: &str) -> Vec<Range<usize>> {
         };
         // A scheme with no name is a common word: a short word after it stays.
         let least = if named { 1 } else { 12 };
-        if end - name.end() >= least {
+        if end.saturating_sub(text) >= least {
             found.push(name.start()..end);
         }
     }
