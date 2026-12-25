@@ -1198,16 +1198,29 @@ async fn late_then_lost_recorded_contracts_gate_clears_untaken_ahead_of_release(
             .iter()
             .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
     };
-    let enqueue_35 = async {
-        run.hub.until(|hub| gates_of(hub, 34) == 2).await;
-        let reply = run.fleet.ask("coordinator", ask_35).await?;
-        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
-        std::future::pending::<Result<()>>().await
+    let act = async {
+        let mut asked_35 = Some(ask_35);
+        for _ in 0..50 {
+            tokio::select! {
+                biased;
+                () = run.hub.until(held_35) => return Ok::<_, anyhow::Error>(()),
+                () = run.idle.notified() => {
+                    run.fleet.clock.advance(seconds(RETRY));
+                    if gates_of(&run.hub, 34) == 2
+                        && let Some(ask) = asked_35.take()
+                    {
+                        let reply = run.fleet.ask("coordinator", ask).await?;
+                        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+                    }
+                }
+            }
+        }
+        anyhow::bail!("not done: landings={:?}", landings(&run.hub))
     };
     tokio::select! {
         biased;
-        ended = enqueue_35 => ended?,
-        ended = run.until(held_35) => ended?,
+        ended = act => ended?,
+        ended = run.lander.work() => panic!("{ended:?}"),
     }
     assert!(landings(&run.hub).is_empty());
     let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
