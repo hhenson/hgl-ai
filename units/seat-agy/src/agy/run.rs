@@ -138,6 +138,14 @@ async fn check_with_policy(
     if !model_ok(model) {
         return Err(format!("--model {model}: not a model's name"));
     }
+    if let Some(effort) = a.effort.as_deref()
+        && !super::command::EFFORTS.contains(&effort)
+    {
+        return Err(format!(
+            "--effort {effort}: expected one of {}",
+            super::command::EFFORTS.join(", ")
+        ));
+    }
     let cwd = a.cwd.as_deref().ok_or("run needs --cwd")?;
     let cwd = cwd
         .canonicalize()
@@ -639,8 +647,9 @@ mod tests {
     #[tokio::test]
     async fn a_seatbelt_scratch_home_finds_the_login_where_prepared() {
         let d = tempfile::tempdir().unwrap();
-        let user = d.path().join("user");
-        let scratch = d.path().join("seatbelt-x/home");
+        let root = d.path().canonicalize().unwrap();
+        let user = root.join("user");
+        let scratch = root.join("seatbelt-x/home");
         private_dir(&user).unwrap();
         private_dir(&scratch).unwrap();
         let (_, file) = setup(&user);
@@ -995,6 +1004,29 @@ mod tests {
             let error = parsed.error.unwrap();
             assert!(error.starts_with("a process of the run may still be running"));
             assert!(error.chars().count() <= 500);
+        }
+    }
+
+    /// #2815: `--effort` must be one of `EFFORTS`.
+    #[tokio::test]
+    async fn an_invalid_effort_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (cfg, binding) = setup(d.path());
+        for good in super::super::command::EFFORTS {
+            let mut a = full(d.path(), &binding);
+            a.extend(["--effort".into(), good.into()]);
+            let ready = fixture_check(&cfg, &Args::parse(&a).unwrap())
+                .await
+                .expect(good);
+            assert_eq!(ready.effort.as_deref(), Some(good));
+        }
+        for bad in ["", "HIGH", "ultra", "--flag", "low high"] {
+            let mut a = full(d.path(), &binding);
+            a.extend(["--effort".into(), bad.into()]);
+            let err = fixture_check(&cfg, &Args::parse(&a).unwrap())
+                .await
+                .unwrap_err();
+            assert!(err.contains("--effort"), "{bad:?}: {err}");
         }
     }
 }

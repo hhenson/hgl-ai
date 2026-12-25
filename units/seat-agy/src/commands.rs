@@ -382,7 +382,24 @@ pub fn describe_value(version: Option<&str>, proven: &[(&str, &str, &str)]) -> V
 }
 
 fn describe(cfg: &Config) -> anyhow::Result<Value> {
-    let version = runtime(async { crate::agy::version(cfg).await })?;
+    describe_with(cfg, |confined| {
+        runtime(async { crate::agy::version(confined).await })
+    })
+}
+
+fn describe_with(
+    cfg: &Config,
+    probe: impl FnOnce(&Config) -> anyhow::Result<Result<String, crate::agy::NoVersion>>,
+) -> anyhow::Result<Value> {
+    // Run with a disposable empty HOME so Seatbelt does not fail on an ungranted
+    // `[seat-agy] home` (#2847).
+    let empty =
+        tempfile::tempdir().map_err(|e| refuse(None, format!("version probe directory: {e}")))?;
+    let mut confined = cfg.clone();
+    confined.home = empty.path().to_path_buf();
+    confined.env.retain(|(key, _)| key != "HOME");
+    confined.env.push(("HOME".into(), empty.path().into()));
+    let version = probe(&confined)?;
     let version = version.map_err(|e| {
         // `not-installed` only where it is so; any other failure has no code.
         refuse(e.not_installed.then_some("not-installed"), e.why)
@@ -578,7 +595,16 @@ fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 
 fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(p)
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    let meta = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", p.display()));
+    }
     let mut buf = Vec::new();
     f.take(session::MAX_BUNDLE + 1)
         .read_to_end(&mut buf)
@@ -701,17 +727,23 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             "set account in [seat-agy]",
         )
     });
-    out.push(
-        match std::fs::symlink_metadata(cfg.home.join(crate::agy::auth::NATIVE)) {
-            Ok(m) if m.is_dir() => Check::ok("logins", "the logins' directory is there"),
-            Ok(_) => Check::fail(
-                "logins",
-                "the logins' path is not a directory",
-                "check the native login",
-            ),
-            Err(_) => Check::warn("logins", "no login yet", "seat-agy login"),
-        },
-    );
+    let native = cfg.home.join(crate::agy::auth::NATIVE);
+    out.push(match crate::agy::auth::check_dirs(&native) {
+        Ok(()) if crate::agy::auth::safe_login(&native) => {
+            Check::ok("logins", "the logins' directory is there")
+        }
+        Ok(()) => Check::fail(
+            "logins",
+            "the native login is unsafe",
+            "check permissions, ownership and symlinks in the native login",
+        ),
+        Err(LoginError::Missing(_)) => Check::warn("logins", "no login yet", "seat-agy login"),
+        Err(LoginError::Unusable(_)) => Check::fail(
+            "logins",
+            "the native login directory is unsafe",
+            "check the native login",
+        ),
+    });
     out
 }
 
@@ -911,5 +943,121 @@ mod tests {
         assert_eq!(code(&import(&cfg, &req).unwrap_err()), "not-accepted");
         req["tags"]["runtime"] = "agy".into();
         assert_eq!(code(&import(&cfg, &req).unwrap_err()), "bad-bundle");
+    }
+
+    /// #2816: `read_bundle` refuses FIFOs, symlinks and directories immediately.
+    #[test]
+    fn read_bundle_refuses_fifo_symlink_and_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        hgl_ai_kit::adaptor::login::private_dir(&cfg.home.join(crate::agy::auth::NATIVE)).unwrap();
+        let regular = d.path().join("bundle.bin");
+        std::fs::write(&regular, b"C1\ndata").unwrap();
+        assert_eq!(read_bundle(&regular).unwrap(), b"C1\ndata");
+
+        let fifo = d.path().join("bundle.fifo");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: the name is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let link = d.path().join("bundle.link");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        for bad in [fifo.as_path(), link.as_path(), d.path()] {
+            assert!(read_bundle(bad).is_err(), "{}", bad.display());
+            let req = json!({
+                "account": "agy-a",
+                "binding": worker(),
+                "level": "full",
+                "in": bad.to_string_lossy(),
+                "tags": {
+                    "runtime": "agy",
+                    "runtime_version": "1.6.1",
+                    "model": "gemini-4-neon",
+                    "account": "agy-a"
+                }
+            });
+            let err = import(&cfg, &req).unwrap_err();
+            assert_eq!(code(&err), "bad-bundle", "{}", bad.display());
+        }
+    }
+
+    /// #2816: `health` runs `auth::safe_login` when the native login directory exists.
+    #[test]
+    fn health_checks_validate_native_login_safety() {
+        use hgl_ai_kit::way::Level as CheckLevel;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let native = cfg.home.join(crate::agy::auth::NATIVE);
+        let login_level = || {
+            checks(Ok(cfg.clone()))
+                .into_iter()
+                .find(|c| c.name == "logins")
+                .unwrap()
+                .level
+        };
+        assert_eq!(login_level(), CheckLevel::Warn);
+
+        hgl_ai_kit::adaptor::login::private_dir(&native).unwrap();
+        assert_eq!(login_level(), CheckLevel::Ok);
+
+        let token = native.join(crate::agy::auth::UNIFIED);
+        std::fs::write(&token, "fixture").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(login_level(), CheckLevel::Ok);
+
+        // Unsafe token permissions fail the check.
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(login_level(), CheckLevel::Fail);
+        std::fs::remove_file(&token).unwrap();
+
+        // A foreign token symlink fails the check.
+        let outside = d.path().join("outside");
+        std::fs::write(&outside, "secret").unwrap();
+        symlink(&outside, &token).unwrap();
+        assert_eq!(login_level(), CheckLevel::Fail);
+        std::fs::remove_file(&token).unwrap();
+
+        // Unsafe directory permissions fail the check.
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(login_level(), CheckLevel::Fail);
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(login_level(), CheckLevel::Ok);
+    }
+
+    /// #2847: `describe` probes the CLI with a disposable empty HOME rather than `cfg.home`.
+    #[test]
+    fn describe_uses_an_empty_disposable_home() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let unreadable = d.path().join("unreadable");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let cfg = cfg(&unreadable);
+        let mut seen_home = None;
+        let result = describe_with(&cfg, |confined| {
+            assert_ne!(confined.home, cfg.home);
+            assert_eq!(std::fs::read_dir(&confined.home).unwrap().count(), 0);
+            let homes: Vec<_> = confined
+                .env
+                .iter()
+                .filter(|(k, _)| k == "HOME")
+                .map(|(_, v)| PathBuf::from(v))
+                .collect();
+            assert_eq!(homes, vec![confined.home.clone()]);
+            seen_home = Some(confined.home.clone());
+            Ok(Ok("1.6.4".into()))
+        });
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap(), describe_value(Some("1.6.4"), PROVEN));
+        assert!(!seen_home.unwrap().exists());
+
+        let missing = describe_with(&cfg, |_| {
+            Ok(Err(crate::agy::NoVersion {
+                not_installed: true,
+                why: "the CLI is not installed".into(),
+            }))
+        })
+        .unwrap_err();
+        assert_eq!(code(&missing), "not-installed");
     }
 }

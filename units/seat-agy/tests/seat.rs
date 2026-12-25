@@ -421,6 +421,26 @@ fn describe_and_health_read_the_cli() {
     assert_eq!(health.result()["unit"], "seat-agy");
 }
 
+/// #2847: `describe` runs `agy --version` with a disposable empty HOME so an
+/// ungranted or unreadable `[seat-agy] home` does not break it.
+#[test]
+fn describe_succeeds_with_an_unreadable_home() {
+    let h = Host::new();
+    let locked = h.root.join("locked-home");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let text = fs::read_to_string(&h.host_file).unwrap();
+    fs::write(
+        &h.host_file,
+        format!("{text}home = \"{}\"\n", locked.display()),
+    )
+    .unwrap();
+    let out = h.call(&["describe", "--json"], b"");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.result()["version"], "1.6.1");
+}
+
 #[test]
 fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
     let h = Host::new();
@@ -1311,6 +1331,11 @@ fn where_and_run_select_the_same_layout_as_the_installed_cli() {
         fs::write(native.join(selected), "disposable").unwrap();
         fs::write(native.join(stale), "stale").unwrap();
         fs::set_permissions(native.join(LEGACY), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            native.join("log/cli-20261127_214126.log"),
+            include_bytes!("../fixtures/agy-cli.log"),
+        )
+        .unwrap();
         let usage = h.call(&["usage", "--account", "agy-a"], b"");
         assert_eq!(usage.code, 0, "{}", usage.stdout);
         let dir = h.where_("agy-a", 1).join(NATIVE);

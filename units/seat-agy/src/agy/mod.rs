@@ -183,13 +183,16 @@ impl Config {
             Some(h) => {
                 let h = PathBuf::from(h);
                 // Cap compares login link targets byte for byte with the service
-                // HOME, so `/.`, `//` or a trailing `/` would grant no token read.
+                // HOME and opens them without following symlinks, so `/`, `/.`,
+                // `//`, a trailing `/` or a symlinked component grants no token read.
                 anyhow::ensure!(
                     hgl_ai_kit::adaptor::login::plain_absolute(&h)
+                        && h.parent().is_some()
                         && h.components().collect::<PathBuf>().as_os_str() == h.as_os_str(),
-                    "[{UNIT}] home: expected an absolute path with no `.`, `..`, \
+                    "[{UNIT}] home: expected a non-root absolute path with no `.`, `..`, \
                      repeated or trailing `/`"
                 );
+                check_home_components(&h)?;
                 Some(h)
             }
             None => ctx
@@ -226,9 +229,20 @@ impl Config {
         }
         let home = expand("~")?;
         anyhow::ensure!(
-            hgl_ai_kit::adaptor::login::plain_absolute(&home),
-            "expected an absolute HOME"
+            hgl_ai_kit::adaptor::login::plain_absolute(&home) && home.parent().is_some(),
+            "expected a non-root absolute HOME"
         );
+        let program = match &s.program {
+            Some(p) => {
+                let program = expand(p)?;
+                anyhow::ensure!(
+                    valid_program(&program),
+                    "[{UNIT}] program: expected a bare command name or an absolute path: {p}"
+                );
+                program
+            }
+            None => PathBuf::from("agy"),
+        };
         anyhow::ensure!(
             s.account
                 .as_deref()
@@ -248,10 +262,7 @@ impl Config {
                 root: logins,
                 native: Some(home.join(auth::NATIVE)),
             },
-            program: match &s.program {
-                Some(p) => expand(p)?,
-                None => PathBuf::from("agy"),
-            },
+            program,
             host: match &s.host {
                 // A usage record's `host` has at least one character.
                 Some(h) if h.trim().is_empty() => {
@@ -373,6 +384,45 @@ pub fn version_of(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn check_home_components(h: &std::path::Path) -> anyhow::Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in h.components() {
+        prefix.push(component);
+        if matches!(component, std::path::Component::RootDir) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(m) if m.is_symlink() => {
+                anyhow::bail!(
+                    "[{UNIT}] home: `{}` is a symlink; use the canonical path",
+                    prefix.display()
+                );
+            }
+            Ok(m) if !m.is_dir() => {
+                anyhow::bail!("[{UNIT}] home: `{}` is not a directory", prefix.display());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            Err(e) => {
+                anyhow::bail!("[{UNIT}] home: inspecting `{}`: {e}", prefix.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_program(p: &std::path::Path) -> bool {
+    if p.is_absolute() {
+        return hgl_ai_kit::adaptor::login::plain_absolute(p) && p.file_name().is_some();
+    }
+    let mut components = p.components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == p.as_os_str()
+    )
+}
+
 fn host_name() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for its length; gethostname writes at most that.
@@ -445,7 +495,7 @@ mod tests {
         std::fs::write(&host, "[seat-agy]\nhost = \"\"\n").unwrap();
         assert!(Config::load(&host, &ctx).is_err(), "an empty host");
         for bad in [
-            "~", "~/u", "u", "/u/../v", "", "/u/.", "/u/./v", "/u/", "//u", "/u//v",
+            "/", "~", "~/u", "u", "/u/../v", "", "/u/.", "/u/./v", "/u/", "//u", "/u//v",
         ] {
             std::fs::write(&host, format!("[seat-agy]\nhome = \"{bad}\"\n")).unwrap();
             assert!(Config::load(&host, &ctx).is_err(), "home {bad:?}");
@@ -640,8 +690,9 @@ mod tests {
     #[test]
     fn the_home_setting_replaces_a_scratch_home_everywhere() {
         let d = tempfile::tempdir().unwrap();
-        let user = d.path().join("user");
-        let scratch = d.path().join("seatbelt-x/home");
+        let root = d.path().canonicalize().unwrap();
+        let user = root.join("user");
+        let scratch = root.join("seatbelt-x/home");
         let at = |home: &std::path::Path, setting: Option<&std::path::Path>| {
             let mut ctx = Ctx::default();
             ctx.env.insert("HOME".into(), home.into());
@@ -671,5 +722,63 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(Config::resolve(&s, &Ctx::default()).unwrap().home, user);
+    }
+
+    /// #2846: cap opens login paths without following symlinks, so a root or
+    /// symlinked `[seat-agy] home` would grant no login files.
+    #[test]
+    fn home_refuses_root_and_symlinked_components() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dangling = root.join("dangling");
+        std::os::unix::fs::symlink(root.join("missing"), &dangling).unwrap();
+        let nested = link.join("nested");
+
+        let resolve = |home: &std::path::Path| {
+            Config::resolve(
+                &Settings {
+                    home: Some(home.to_string_lossy().into_owned()),
+                    host: Some("h".into()),
+                    ..Settings::default()
+                },
+                &Ctx::default(),
+            )
+        };
+        assert!(resolve(std::path::Path::new("/")).is_err());
+        assert!(resolve(&link).is_err());
+        assert!(resolve(&nested).is_err());
+        assert!(resolve(&dangling).is_err());
+        assert_eq!(resolve(&real).unwrap().home, real);
+    }
+
+    /// #2816: `[seat-agy] program` allows a bare command name or an absolute path,
+    /// never a relative multi-component path.
+    #[test]
+    fn program_refuses_relative_multi_component_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), d.path().into());
+        let resolve = |program: &str| {
+            Config::resolve(
+                &Settings {
+                    program: Some(program.into()),
+                    host: Some("h".into()),
+                    ..Settings::default()
+                },
+                &ctx,
+            )
+        };
+        for good in ["agy", "my-agy", "/usr/bin/agy", "~/bin/agy"] {
+            assert!(resolve(good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            "", ".", "..", "./agy", "../agy", "bin/agy", "a/b/agy", "agy/", "/", "/bin/../agy",
+        ] {
+            assert!(resolve(bad).is_err(), "{bad:?}");
+        }
     }
 }
