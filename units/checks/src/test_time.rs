@@ -926,52 +926,57 @@ type Tree = BTreeMap<String, String>;
 
 fn sites(files: &Tree, manifests: &Tree) -> Sites {
     let mut found = Sites::new();
-    for (path, (test, active_full)) in unit_test_code(files, manifests) {
+    for (path, views) in unit_test_code(files, manifests) {
         let raw = &files[&path];
-        let (_, full_code) = strip_comments(&active_full);
-        let (_, code) = strip_comments(&test);
-        let imports = Imports::parse(&full_code);
-        let lines = |offsets: Vec<usize>| -> Vec<usize> {
-            offsets.into_iter().map(|at| line_of(&code, at)).collect()
+        let mut clock_offsets = BTreeSet::new();
+        let mut process_offsets = BTreeSet::new();
+        let mut hub_offsets = BTreeSet::new();
+
+        for (test, active_full) in views {
+            let (_, full_code) = strip_comments(&active_full);
+            let (_, code) = strip_comments(&test);
+            let imports = Imports::parse(&full_code);
+
+            for m in re!(r"::\s*now\s*\(").find_iter(&code) {
+                if let Some((start, raw_path)) = extract_path_before(&code, m.start())
+                    && is_wall_clock(&imports.resolve(start, raw_path))
+                {
+                    clock_offsets.insert(start);
+                }
+            }
+
+            for m in re!(r"::\s*new\s*\(").find_iter(&code) {
+                if let Some((start, raw_path)) = extract_path_before(&code, m.start())
+                    && is_process_spawn(&imports.resolve(start, raw_path))
+                {
+                    process_offsets.insert(start);
+                }
+            }
+
+            for m in re!(r"::\s*(?:start|try_start)\s*\(").find_iter(&code) {
+                if let Some((start, raw_path)) = extract_path_before(&code, m.start())
+                    && is_real_hub_type(&imports.resolve(start, raw_path))
+                {
+                    hub_offsets.insert(start);
+                }
+            }
+            for m in re!(r"\.\s*(?:start|try_start)\s*\(").find_iter(&code) {
+                let is_hub = match extract_receiver(&code, m.start()) {
+                    Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
+                    Some(Receiver::Var(pos, var)) => {
+                        is_hub_options_var(&code, pos, var, &imports, 0)
+                    }
+                    None => false,
+                };
+                if is_hub {
+                    hub_offsets.insert(m.start());
+                }
+            }
+        }
+
+        let lines = |offsets: BTreeSet<usize>| -> Vec<usize> {
+            offsets.into_iter().map(|at| line_of(raw, at)).collect()
         };
-
-        let mut clock_offsets = Vec::new();
-        for m in re!(r"::\s*now\s*\(").find_iter(&code) {
-            if let Some((start, raw_path)) = extract_path_before(&code, m.start())
-                && is_wall_clock(&imports.resolve(start, raw_path))
-            {
-                clock_offsets.push(start);
-            }
-        }
-
-        let mut process_offsets = Vec::new();
-        for m in re!(r"::\s*new\s*\(").find_iter(&code) {
-            if let Some((start, raw_path)) = extract_path_before(&code, m.start())
-                && is_process_spawn(&imports.resolve(start, raw_path))
-            {
-                process_offsets.push(start);
-            }
-        }
-
-        let mut hub_offsets = Vec::new();
-        for m in re!(r"::\s*(?:start|try_start)\s*\(").find_iter(&code) {
-            if let Some((start, raw_path)) = extract_path_before(&code, m.start())
-                && is_real_hub_type(&imports.resolve(start, raw_path))
-            {
-                hub_offsets.push(start);
-            }
-        }
-        for m in re!(r"\.\s*(?:start|try_start)\s*\(").find_iter(&code) {
-            let is_hub = match extract_receiver(&code, m.start()) {
-                Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
-                Some(Receiver::Var(pos, var)) => is_hub_options_var(&code, pos, var, &imports, 0),
-                None => false,
-            };
-            if is_hub {
-                hub_offsets.push(m.start());
-            }
-        }
-
         let mut at = [
             lines(clock_offsets),
             lines(process_offsets),
@@ -1678,5 +1683,143 @@ name = "live"
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].0, live.0);
         assert!(found[0].2.starts_with("hub: 1 in this file, 0 at the base"));
+    }
+
+    #[test]
+    fn mutually_exclusive_target_arch_and_os_imports_do_not_mask_each_other() {
+        let arch_std_first = r#"
+#[cfg(target_arch = "x86_64")]
+use std::time::Instant;
+#[cfg(target_arch = "aarch64")]
+use tokio::time::Instant;
+#[test]
+fn f() {
+    let _ = Instant::now();
+}
+"#;
+        let arch_tokio_first = r#"
+#[cfg(target_arch = "aarch64")]
+use tokio::time::Instant;
+#[cfg(target_arch = "x86_64")]
+use std::time::Instant;
+#[test]
+fn f() {
+    let _ = Instant::now();
+}
+"#;
+        let os_linux_std_super = r#"
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+#[cfg(target_os = "macos")]
+use tokio::time::Instant;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn f() {
+        let _ = Instant::now();
+    }
+}
+"#;
+        let os_macos_std = r#"
+#[cfg(target_os = "linux")]
+use tokio::time::Instant;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
+#[test]
+fn f() {
+    let _ = Instant::now();
+}
+"#;
+        let os_all_tokio = r#"
+#[cfg(target_os = "windows")]
+use std::time::Instant;
+#[cfg(target_os = "linux")]
+use tokio::time::Instant;
+#[cfg(target_os = "macos")]
+use tokio::time::Instant;
+#[tokio::test(start_paused = true)]
+async fn paused() {
+    let _ = Instant::now();
+}
+"#;
+        let matching_platform_test = r#"
+#[cfg(target_os = "linux")]
+use tokio::time::Instant;
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn linux_paused() {
+    let _ = Instant::now();
+}
+"#;
+        let same_line_and_dedup = r#"
+#[cfg(target_arch = "x86_64")]
+use std::time::Instant;
+#[cfg(target_arch = "aarch64")]
+use tokio::time::Instant;
+#[test]
+fn both() {
+    let _ = (Instant::now(), Instant::now());
+    let _ = std::time::Instant::now();
+}
+"#;
+        let glob_vs_explicit = r#"
+#[cfg(target_arch = "x86_64")]
+use std::time::*;
+#[cfg(target_arch = "aarch64")]
+use tokio::time::Instant;
+#[test]
+fn f() {
+    let _ = Instant::now();
+}
+"#;
+        let unsupported_target_pair = r#"
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+use std::time::Instant;
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+use tokio::time::Instant;
+#[tokio::test(start_paused = true)]
+async fn paused() {
+    let _ = Instant::now();
+}
+"#;
+        let gated_mod_lib = "#[cfg(target_os = \"linux\")]\nmod imp;\n";
+        let gated_mod_imp = r#"
+#[cfg(target_os = "macos")]
+use std::time::Instant;
+#[cfg(target_os = "linux")]
+use tokio::time::Instant;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn paused() {
+        let _ = Instant::now();
+    }
+}
+"#;
+        assert_eq!(
+            counted(&[
+                ("units/arch1/src/lib.rs", arch_std_first),
+                ("units/arch2/src/lib.rs", arch_tokio_first),
+                ("units/os1/src/lib.rs", os_linux_std_super),
+                ("units/os2/src/lib.rs", os_macos_std),
+                ("units/ostok/src/lib.rs", os_all_tokio),
+                ("units/matched/src/lib.rs", matching_platform_test),
+                ("units/dedup/src/lib.rs", same_line_and_dedup),
+                ("units/glob/src/lib.rs", glob_vs_explicit),
+                ("units/unsup/src/lib.rs", unsupported_target_pair),
+                ("units/modgate/src/lib.rs", gated_mod_lib),
+                ("units/modgate/src/imp.rs", gated_mod_imp),
+            ]),
+            [
+                "clock units/arch1/src/lib.rs 1",
+                "clock units/arch2/src/lib.rs 1",
+                "clock units/dedup/src/lib.rs 3",
+                "clock units/glob/src/lib.rs 1",
+                "clock units/os1/src/lib.rs 1",
+                "clock units/os2/src/lib.rs 1",
+            ]
+        );
     }
 }
