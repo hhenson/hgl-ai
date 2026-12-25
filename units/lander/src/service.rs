@@ -3066,10 +3066,7 @@ impl Lander {
                                 };
                                 match recorded {
                                     Ok(true) => accepted = true,
-                                    Ok(false) => {
-                                        untaken = true;
-                                        uncertain_wide = true;
-                                    }
+                                    Ok(false) => untaken = true,
                                     Err(check_err) => {
                                         untaken = true;
                                         uncertain_wide = true;
@@ -3092,6 +3089,8 @@ impl Lander {
                     Some(e) => {
                         if untaken {
                             lane.untaken.insert(ask.request);
+                        } else if !held {
+                            lane.untaken.remove(&ask.request);
                         }
                         trouble.get_or_insert(e.context(format!("{}#{}", ask.repo, ask.pr)));
                     }

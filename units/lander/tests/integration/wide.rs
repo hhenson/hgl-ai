@@ -1082,14 +1082,23 @@ async fn crash_after_retried_contracts_gate_preserves_priority_with_stack_ahead(
 
     let missing: Vec<_> = facts.into_iter().filter(|m| m.env.kind == late).collect();
     run.fleet.publish(&missing).await?;
+    // Close `wide.hours` before restarting: both retry builds already passed and await tests,
+    // so live gate judgment must recover the retry IDs (not treat #35 as fresh or resend #0).
+    run.fleet.clock.set(stamp("20261218T073000Z"));
     let run = run.restarted().await?;
     let waiting_34 = |hub: &MemoryHub| {
         told(hub, 34).iter().any(|m| {
             row(m, 5).1.contains("passed on top of #35") || row(m, 1).1.contains("#35 is ahead")
         })
     };
-    run.until(waiting_34).await?;
+    let testing_35 = |hub: &MemoryHub| {
+        told(hub, 35)
+            .iter()
+            .any(|m| row(m, 5).1.contains("tests of "))
+    };
+    run.until(|hub| waiting_34(hub) && testing_35(hub)).await?;
     assert!(landings(&run.hub).is_empty());
+    assert_eq!(gates_of(&run.hub, 35), 4);
 
     let main = run.fleet.rig.staged.main.clone();
     let built: std::collections::BTreeSet<String> = stated(&run.hub, "evt.builder.built")
@@ -1107,7 +1116,7 @@ async fn crash_after_retried_contracts_gate_preserves_priority_with_stack_ahead(
                 && m.body["id"].as_str().is_some_and(|id| built.contains(id))
         })
         .collect();
-    assert!(!retries.is_empty());
+    assert_eq!(retries.len(), 2);
     let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
     let (b, t) = (builder.as_ref(), tester.as_ref());
     for m in &retries {
@@ -1117,6 +1126,156 @@ async fn crash_after_retried_contracts_gate_preserves_priority_with_stack_ahead(
     }
     run.until(|hub| landings(hub).len() == 2).await?;
     assert_eq!(landings(&run.hub), [35, 34]);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// With `stack_ahead > 0`, #34 (`contracts`) first receives late replies on both platforms
+/// (setting `lane.untaken`). #35 (`release`, no packed inputs) is then queued before #34's
+/// retry round, where both retries are recorded but lose their replies. Confirming every
+/// retry build clears the stale `untaken` marker so #34 stays live ahead of #35.
+#[tokio::test]
+async fn late_then_lost_recorded_contracts_gate_clears_untaken_ahead_of_release() -> Result<()> {
+    let release_files = [
+        (
+            "units/release/unit.toml",
+            "name='release'\nplatforms=['linux-x86_64']\n",
+        ),
+        ("units/release/recipe.toml", TESTS),
+        ("units/release/tests.toml", TESTS),
+        ("units/release/release.toml", "[[release]]\nrepo='demo'\n"),
+    ];
+    let rig = rig_with(&release_files, &[("contracts/a.json", "2\n")]).await?;
+    let clock = ScriptedClock::new(stamp("20261218T020000Z"));
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let units = format!(
+        "{}[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n",
+        waived_rows()
+    );
+    let work = Work::LateThenLost("contracts");
+    let fleet = Fleet::of(connect, clock, work, rig, &units).await?;
+    install_checks(&fleet)?;
+    fleet.wide("at_once=1\nhours='01:00-07:00'")?;
+    let lease = 3 * RETRY;
+    fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead=6\nstack_ahead=3"
+    ))?;
+
+    let s = &fleet.rig.staged;
+    let ws = &fleet.rig.primary;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let head_35 = with_text(ws, &s.main, "units/release/src/a", "35\n").await?;
+    ws.run_checked(&["update-ref", "refs/pull/35/head", &head_35], None, None)
+        .await?;
+    fleet
+        .publish(&for_other(&facts, &s.head, &head_35, 1))
+        .await?;
+    let mut ask_35 = fleet.landing_of("land-35", 35, &head_35);
+    ask_35.about.as_mut().unwrap().issue = Some(13);
+
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let run = Run {
+        fleet,
+        hub,
+        idle,
+        lander,
+        running,
+    };
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
+
+    let held_35 = |hub: &MemoryHub| {
+        told(hub, 35)
+            .iter()
+            .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
+    };
+    let enqueue_35 = async {
+        run.hub.until(|hub| gates_of(hub, 34) == 2).await;
+        let reply = run.fleet.ask("coordinator", ask_35).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+        std::future::pending::<Result<()>>().await
+    };
+    tokio::select! {
+        biased;
+        ended = enqueue_35 => ended?,
+        ended = run.until(held_35) => ended?,
+    }
+    assert!(landings(&run.hub).is_empty());
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    let saved_gates = saved["gates"].as_array().unwrap();
+    let pos_34 = saved_gates
+        .iter()
+        .position(|row| row["request"] == "land-34")
+        .unwrap();
+    let pos_35 = saved_gates
+        .iter()
+        .position(|row| row["request"] == "land-35")
+        .unwrap();
+    assert!(pos_34 < pos_35, "{saved_gates:?}");
+
+    let recorded: std::collections::BTreeSet<String> = run
+        .hub
+        .writes()
+        .into_iter()
+        .filter_map(|w| w.name.strip_prefix("doc.builder.build.").map(str::to_owned))
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let retries: Vec<_> = stated(&run.hub, GATE)
+        .into_iter()
+        .filter(|m| seen.insert(m.env.id.clone()))
+        .filter(|m| {
+            m.body["issue"] == 34
+                && m.body["unit"] == "contracts"
+                && m.body["id"]
+                    .as_str()
+                    .is_some_and(|id| recorded.contains(id))
+        })
+        .collect();
+    assert_eq!(retries.len(), 2);
+    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+    let (b, t) = (builder.as_ref(), tester.as_ref());
+    for m in &retries {
+        let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+        let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
+        answer_gate(b, t, Work::Pass, m, id, &tree).await?;
+    }
+    run.until(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// When #34's wide (`contracts`) gate requests time out with no build records, #34 is marked
+/// untaken and the remaining segment for #35 (`demo`) still dispatches and lands.
+#[tokio::test]
+async fn silent_unrecorded_wide_gate_does_not_block_later_ordinary_ask() -> Result<()> {
+    let files = ["contracts/a.json", "units/demo/src/a"];
+    let wide = "at_once=1\nhours='01:00-07:00'";
+    let at = "20261218T020000Z";
+    let work = Work::SilentUnit("contracts");
+    let (run, _) = start_wide(at, work, &files, wide, "").await?;
+    let lease = 3 * RETRY;
+    run.fleet.figures(&format!(
+        "retry_seconds={RETRY}\nask_seconds={RETRY}\nlease_seconds={lease}\n\
+         gates_ahead=6\nstack_ahead=3"
+    ))?;
+    designers(&run.fleet, &["designer"]).await?;
+    let trigger = run.fleet.hub("lander").events_tail().await?.seq;
+    ask_read(&run.fleet, trigger).await?;
+    read(&run.fleet).await?;
+
+    run.until(|hub| landings(hub) == [35]).await?;
+    assert_eq!(landings(&run.hub), [35]);
     assert!(stated(&run.hub, REFUSED).is_empty());
     run.running.stop().await?;
     Ok(())

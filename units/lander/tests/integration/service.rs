@@ -165,6 +165,11 @@ pub(super) enum Work {
     /// First two requests for this unit are late; later retries record and emit a passing
     /// build event without tests.
     LateThenBuilt(&'static str),
+    /// First two requests for this unit are late; later retries record a queued build and
+    /// lose their replies.
+    LateThenLost(&'static str),
+    /// Requests for this unit receive no reply and record no build; other units pass.
+    SilentUnit(&'static str),
     /// Passes all but this target. Its build is recorded, no reply about it can be read,
     /// and it has no verdict. `true`: the build passes.
     Lost(&'static str, bool),
@@ -480,6 +485,10 @@ async fn play_gate(
             gates.push(m.clone());
             gates.len()
         };
+        if matches!(work, Work::SilentUnit(unit) if m.body["unit"] == unit) {
+            delivery.ack().await?;
+            continue;
+        }
         let refusal = match work {
             Work::Refused => Some("no builder of the platform"),
             Work::Once(why) if nth == 1 => Some(why),
@@ -489,7 +498,9 @@ async fn play_gate(
             Work::LateAndLost(unit) if m.body["unit"] == unit && m.body["platform"] != "linux" => {
                 Some("late: received after its until")
             }
-            Work::LateThenBuilt(unit) if m.body["unit"] == unit && nth <= 2 => {
+            Work::LateThenBuilt(unit) | Work::LateThenLost(unit)
+                if m.body["unit"] == unit && nth <= 2 =>
+            {
                 Some("late: received after its until")
             }
             _ => None,
@@ -511,18 +522,22 @@ async fn play_gate(
             Work::Slow(unit)
             | Work::LateAndSlow(_, unit)
             | Work::Lost(unit, _)
-            | Work::LateAndLost(unit) => m.body["unit"] == unit,
+            | Work::LateAndLost(unit)
+            | Work::LateThenLost(unit) => m.body["unit"] == unit,
             _ => false,
         };
         // As the builder does, before its answer.
         if slow && !known {
-            let queued = json!({"id":id,"status":"queued"});
+            let queued = json!({"id":id,"status":"queued","asked":{"request":m.to_json()}});
             let key = format!("doc.builder.build.{id}");
             builder.doc_create(&key, queued).await?;
         }
         let silent = match work {
             Work::Silent => true,
-            Work::Slow(_) | Work::LateAndSlow(..) | Work::LateAndLost(_) => slow,
+            Work::Slow(_)
+            | Work::LateAndSlow(..)
+            | Work::LateAndLost(_)
+            | Work::LateThenLost(_) => slow,
             Work::Lost(_, built) => slow && !built,
             Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
             Work::LinuxAsX86 => m.body["platform"] != "linux",
@@ -538,7 +553,7 @@ async fn play_gate(
         };
         let body = match work {
             // It states no outcome, so the lander knows as much as without a reply.
-            Work::Lost(..) if slow => json!({"id":m.env.id}),
+            Work::Lost(..) | Work::LateThenLost(_) if slow => json!({"id":m.env.id}),
             Work::LateAndLost(_) if slow && !known => json!({"id":m.env.id}),
             _ => reply.body(&m.env.id),
         };

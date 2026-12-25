@@ -315,10 +315,12 @@ impl Gate<'_> {
             "platform":os,
             "arch":arch
         });
+        let mut about = self.ask.about();
+        about.ask = Some(self.ask.request.clone());
         Ok(Draft::new("req.builder.run", body)
             .v(2)
             .id(format!("gate-{}", &digest[..24]))
-            .about(self.ask.about()))
+            .about(about))
     }
 
     fn statements<'a>(&'a self, unit: &'a str, kind: &'a str) -> impl Iterator<Item = &'a Value> {
@@ -502,10 +504,37 @@ impl Gate<'_> {
         let mut seen = BTreeSet::new();
         let mut refused = false;
         let mut held = None;
+        let mut no_more_retries = false;
         loop {
-            let request = self.request(main, platform, &after)?;
-            let id = request.body["id"].as_str().expect("build id").to_owned();
+            let mut request = self.request(main, platform, &after)?;
+            let mut id = request.body["id"].as_str().expect("build id").to_owned();
             ensure!(seen.insert(id.clone()), "gate work replaced in a circle");
+            let has_event = |id: &str| {
+                let mut not_run = self.statements("builder", "evt.builder.not_run");
+                let mut built = self.statements("builder", "evt.builder.built");
+                not_run.any(|b| b["id"] == id) || built.any(|b| b["id"] == id)
+            };
+            let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
+            if sent.is_none() && !has_event(&id) && !recorded(hub, &id).await? && !no_more_retries {
+                let recorded_ids = recorded_for(hub, self.ask).await?;
+                let found = find_recorded_retry(
+                    hub,
+                    (self.originals, &recorded_ids),
+                    self.ask,
+                    main,
+                    (self.unit, platform),
+                    (self.after, &seen),
+                )
+                .await?;
+                match found {
+                    Some((retry_id, retry_req)) => {
+                        ensure!(seen.insert(retry_id.clone()), "gate work replaced in a circle");
+                        id = retry_id;
+                        request = retry_req;
+                    }
+                    None => no_more_retries = true,
+                }
+            }
             if let Some(b) = self
                 .statements("builder", "evt.builder.not_run")
                 .find(|b| b["id"] == id)
@@ -611,8 +640,6 @@ fn build_id_of(ask: &LandAsk, digest: &str) -> String {
     format!("{}-{}", ask.asked_at.format("%Y%m%d-%H%M%S"), &digest[..6])
 }
 
-const MAX_RETRY_CHAIN: usize = 1024;
-
 /// Build IDs recorded on the hub with `ask`'s `asked_at` timestamp prefix.
 pub(crate) async fn recorded_for(hub: &dyn Hub, ask: &LandAsk) -> Result<BTreeSet<String>> {
     let stem = format!("{BUILD}.");
@@ -624,10 +651,90 @@ pub(crate) async fn recorded_for(hub: &dyn Hub, ask: &LandAsk) -> Result<BTreeSe
         .collect())
 }
 
+async fn doc_replaced(hub: &dyn Hub, value: &Value) -> Result<bool> {
+    if !value["replaced"].is_null() {
+        return Ok(true);
+    }
+    if let Some(from) = value["reused"]["from"].as_str()
+        && let Some(old) = hub.doc_get(&format!("{BUILD}.{from}")).await?
+    {
+        return Ok(!old.value["replaced"].is_null());
+    }
+    Ok(false)
+}
+
+async fn is_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
+    match hub.doc_get(&format!("{BUILD}.{id}")).await? {
+        Some(doc) => doc_replaced(hub, &doc.value).await,
+        None => Ok(false),
+    }
+}
+
+/// Find a recorded non-replaced build of `(ask, main, unit, platform)` from a retry request
+/// whose earlier attempt was late or refused and left no build record. Matches the recorded
+/// request identity (`asked.request.env.about.ask == ask.request`) directly with no retry
+/// count cap.
+async fn find_recorded_retry(
+    hub: &dyn Hub,
+    (originals, recorded_ids): (&[&Message], &BTreeSet<String>),
+    ask: &LandAsk,
+    main: &str,
+    (unit, platform): (&str, &str),
+    (visit_after, skip): (u64, &BTreeSet<String>),
+) -> Result<Option<(String, Draft)>> {
+    for id in recorded_ids {
+        if skip.contains(id) {
+            continue;
+        }
+        let Some(doc) = hub.doc_get(&format!("{BUILD}.{id}")).await? else {
+            continue;
+        };
+        let req = &doc.value["asked"]["request"];
+        let env = &req["env"];
+        let body = &req["body"];
+        if env["about"]["ask"] != ask.request
+            || body["id"] != *id
+            || body["repo"] != ask.repo
+            || body["head"] != ask.head
+            || body["base"] != main
+            || body["unit"] != unit
+            || stated(body) != platform
+        {
+            continue;
+        }
+        if doc_replaced(hub, &doc.value).await? {
+            continue;
+        }
+        let earlier_visit = originals.iter().copied().any(|m| {
+            is_service(&m.env.sender, "builder")
+                && matches!(
+                    m.env.kind.as_str(),
+                    "evt.builder.built" | "evt.builder.not_run"
+                )
+                && m.body["id"] == *id
+                && !current_visit(m, originals, visit_after)
+        });
+        if earlier_visit {
+            continue;
+        }
+        let Some(req_id) = env["id"].as_str() else {
+            continue;
+        };
+        let mut about = ask.about();
+        about.ask = Some(ask.request.clone());
+        let draft = Draft::new("req.builder.run", body.clone())
+            .v(2)
+            .id(req_id)
+            .about(about);
+        return Ok(Some((id.clone(), draft)));
+    }
+    Ok(None)
+}
+
 /// Whether the builder already recorded or stated non-replaced work attributable to `ask`'s
-/// own gate request chain (including retries after late or refused replies) for
-/// `(unit, platform)` on `main` in this visit (`visit_after`). Used to reconcile accepted
-/// wide gates before ordering after a crash between acceptance and journal persistence.
+/// own gate request (including retries after late or refused replies) for `(unit, platform)`
+/// on `main` in this visit (`visit_after`). Used to reconcile accepted wide gates before
+/// ordering after a crash between acceptance and journal persistence.
 pub(crate) async fn started_on(
     hub: &dyn Hub,
     (originals, recorded_ids): (&[&Message], &BTreeSet<String>),
@@ -636,60 +743,62 @@ pub(crate) async fn started_on(
     (unit, platform): (&str, &str),
     visit_after: u64,
 ) -> Result<bool> {
-    let stamp = format!("{}-", ask.asked_at.format("%Y%m%d-%H%M%S"));
-    let mut events: BTreeMap<&str, &Message> = BTreeMap::new();
-    for m in originals.iter().copied() {
-        if !is_service(&m.env.sender, "builder")
-            || !matches!(
-                m.env.kind.as_str(),
-                "evt.builder.built" | "evt.builder.not_run"
-            )
-            || m.body["repo"] != ask.repo
-            || m.body["head"] != ask.head
-            || m.body["unit"] != unit
-            || !current_visit(m, originals, visit_after)
-        {
-            continue;
-        }
-        if let Some(id) = m.body["id"].as_str().filter(|id| id.starts_with(&stamp)) {
-            events.insert(id, m);
-        }
-    }
-    if recorded_ids.is_empty() && events.is_empty() {
-        return Ok(false);
-    }
+    let event_for = |id: &str| {
+        originals.iter().copied().find(|m| {
+            is_service(&m.env.sender, "builder")
+                && matches!(
+                    m.env.kind.as_str(),
+                    "evt.builder.built" | "evt.builder.not_run"
+                )
+                && m.body["id"] == id
+                && m.body["repo"] == ask.repo
+                && m.body["head"] == ask.head
+                && m.body["unit"] == unit
+                && current_visit(m, originals, visit_after)
+        })
+    };
     let mut after = String::new();
     let mut seen = BTreeSet::new();
-    for _ in 0..MAX_RETRY_CHAIN {
+    loop {
         let digest = request_digest(ask, main, unit, platform, &after, visit_after);
-        let id = build_id_of(ask, &digest);
+        let mut id = build_id_of(ask, &digest);
         if !seen.insert(id.clone()) {
             return Ok(false);
         }
-        if let Some(m) = events.get(id.as_str()) {
+        if event_for(&id).is_none() && !recorded_ids.contains(&id) {
+            let found = find_recorded_retry(
+                hub,
+                (originals, recorded_ids),
+                ask,
+                main,
+                (unit, platform),
+                (visit_after, &seen),
+            )
+            .await?;
+            let Some((retry_id, _)) = found else {
+                return Ok(false);
+            };
+            if !seen.insert(retry_id.clone()) {
+                return Ok(false);
+            }
+            id = retry_id;
+        }
+        if let Some(m) = event_for(&id) {
             if m.env.kind == "evt.builder.not_run" {
                 return Ok(false);
             }
-            if let Ok(recs) = records(hub, BUILD, &id).await
-                && any_replaced(&recs)
-            {
+            if is_replaced(hub, &id).await? {
                 after = id;
                 continue;
             }
             return Ok(m.body["status"] == "pass");
         }
-        if recorded_ids.contains(&id) {
-            if let Ok(recs) = records(hub, BUILD, &id).await
-                && any_replaced(&recs)
-            {
-                after = id;
-                continue;
-            }
-            return Ok(true);
+        if is_replaced(hub, &id).await? {
+            after = id;
+            continue;
         }
-        after = id;
+        return Ok(true);
     }
-    Ok(false)
 }
 
 pub(crate) async fn recorded(hub: &dyn Hub, build: &str) -> Result<bool> {
