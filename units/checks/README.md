@@ -158,15 +158,16 @@ type's own function of that name is not one. A loop that checks `SystemTime::now
 polling loop, as with `Instant::now()` (hgl-ai#5350).
 
 `test-time` (hgl-ai#5409, hgl-ai#2389, hgl-ai#1941): the unit-tier test code of a unit or
-of the kit gains no wall-clock read (`std::time::Instant::now`, `SystemTime::now`), child
-process spawn (`Command::new(`) or real hub start (`TestHub::start`/`try_start`,
-`HubOptions` `.start`/`try_start`, `LaidOut::start`/`try_start`), also by a renamed import.
-Like `test-sleeps`, counts are compared per target against `--base` with no baseline file.
-Integration-tier test code — items or files under `#[cfg(feature = "integration")]` or
-`"integration-tests"`, and `[[test]]` targets whose `required-features` are not enabled by
-default in `Cargo.toml` — is excluded. Paused Tokio time (`tokio::time::Instant::now`) is
-allowed. An approved exception is marked `// test-time: exception: <why>` on its line or
-above it, and is not counted.
+of the kit gains no wall-clock read (`std::time::Instant::now()`, `SystemTime::now()`),
+child process spawn (`Command::new(`) or real hub start (`TestHub::start`/`try_start`,
+`HubOptions` `.start`/`try_start`, `LaidOut::start`/`try_start`), also through grouped or
+renamed imports. Like `test-sleeps`, counts are compared per target against `--base` with
+no baseline file. Integration-tier test code — items or files gated by `#[cfg(...)]` or
+`#![cfg(...)]` predicates (such as `feature = "integration"` or `"integration-tests"`) that
+are not active under the package's default features in `Cargo.toml`, and `[[test]]` targets
+whose `required-features` are not enabled by default — is excluded. Paused Tokio time
+(`tokio::time::Instant::now()`) is allowed. An approved exception is marked
+`// test-time: exception: <why>` on its line or above it, and is not counted.
 
 ## The native selection
 

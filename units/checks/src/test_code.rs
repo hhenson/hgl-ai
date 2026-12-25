@@ -19,40 +19,76 @@ use crate::rust_source::{
 
 /// The `target_os` values the units support; both are `unix`.
 const PLATFORMS: &[&str] = &["linux", "macos"];
+/// Supported `(target_os, target_arch)` pairs for v3 units (all `unix`).
+const TARGETS: &[(&str, &str)] = &[
+    ("linux", "x86_64"),
+    ("linux", "aarch64"),
+    ("macos", "aarch64"),
+];
 /// The features that only a test build turns on: v3's, and two that copied code names.
 const FEATURES: [&str; 3] = ["integration", "integration-tests", "test-util"];
 
-fn holds(expression: &str, test: bool, features: &[&str], os: &str) -> bool {
-    let expression = expression.trim();
-    if expression == "test" {
-        return test;
+/// 3-valued evaluation of a `cfg(...)` predicate on `(test, features, os, arch)`:
+/// `Some(true)` = enabled, `Some(false)` = disabled, `None` = depends on an unmodeled
+/// condition (such as `debug_assertions`).
+fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> Option<bool> {
+    let expr = expr.trim();
+    if expr == "test" {
+        return Some(test);
     }
-    if let Some(feature) = re!(r#"^feature\s*=\s*"([^"]*)"$"#).captures(expression) {
-        return features.contains(&&feature[1]);
+    if let Some(feature) = re!(r#"^feature\s*=\s*"([^"]*)"$"#).captures(expr) {
+        return Some(features.contains(&&feature[1]));
     }
-    if expression == "unix" {
-        return true;
+    if expr == "unix" {
+        return Some(true);
     }
-    if let Some(family) = re!(r#"^target_family\s*=\s*"([^"]*)"$"#).captures(expression) {
-        return &family[1] == "unix";
+    if expr == "windows" {
+        return Some(false);
     }
-    if let Some(target) = re!(r#"^target_os\s*=\s*"([^"]*)"$"#).captures(expression) {
-        return &target[1] == os;
+    if let Some(family) = re!(r#"^target_family\s*=\s*"([^"]*)"$"#).captures(expr) {
+        return Some(&family[1] == "unix");
     }
-    let Some(call) = re!(r"^(not|all|any)\s*\(").captures(expression) else {
-        return false;
-    };
-    let Some(args) = predicate_args(expression, &call) else {
-        return false;
-    };
-    let mut parts = split_predicates(args).into_iter();
+    if let Some(target) = re!(r#"^target_os\s*=\s*"([^"]*)"$"#).captures(expr) {
+        return Some(&target[1] == os);
+    }
+    if let Some(target) = re!(r#"^target_arch\s*=\s*"([^"]*)"$"#).captures(expr) {
+        return Some(&target[1] == arch);
+    }
+    let call = re!(r"^(not|all|any)\s*\(").captures(expr)?;
+    let args = predicate_args(expr, &call)?;
+    let parts = split_predicates(args);
     match &call[1] {
         "not" => parts
-            .next()
-            .is_some_and(|part| !holds(part, test, features, os)),
-        "all" => parts.all(|part| holds(part, test, features, os)),
-        _ => parts.any(|part| holds(part, test, features, os)),
+            .first()
+            .and_then(|part| eval_cfg(part, test, features, os, arch))
+            .map(|value| !value),
+        "all" => {
+            let mut unknown = false;
+            for part in parts {
+                match eval_cfg(part, test, features, os, arch) {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            (!unknown).then_some(true)
+        }
+        _ => {
+            let mut unknown = false;
+            for part in parts {
+                match eval_cfg(part, test, features, os, arch) {
+                    Some(true) => return Some(true),
+                    None => unknown = true,
+                    Some(false) => {}
+                }
+            }
+            (!unknown).then_some(false)
+        }
     }
+}
+
+fn holds(expression: &str, test: bool, features: &[&str], os: &str) -> bool {
+    eval_cfg(expression, test, features, os, "x86_64") == Some(true)
 }
 
 /// Whether the predicate needs `test` or a test feature, whatever its other
@@ -79,31 +115,26 @@ fn requires_test(expression: &str) -> bool {
     }
 }
 
-/// Whether some supported platform compiles the item only for its tests.
+/// Whether some supported target may compile the item under `test` and never without `test`.
 fn compiled_under_test(expr: &str, features: &[&str]) -> bool {
-    PLATFORMS
-        .iter()
-        .any(|os| holds(expr, true, features, os) && !holds(expr, false, features, os))
+    TARGETS.iter().any(|&(os, arch)| {
+        eval_cfg(expr, true, features, os, arch) != Some(false)
+            && eval_cfg(expr, false, features, os, arch) == Some(false)
+    })
 }
 
-/// Whether the predicate requires an integration-tier feature.
-fn integration_only(expr: &str) -> bool {
-    let expr = expr.trim();
-    if re!(r#"^feature\s*=\s*"(?:integration|integration-tests)"$"#).is_match(expr) {
-        return true;
-    }
-    let Some(call) = re!(r"^(all|any)\s*\(").captures(expr) else {
-        return false;
-    };
-    let Some(args) = predicate_args(expr, &call) else {
-        return false;
-    };
-    let mut parts = split_predicates(args).into_iter();
-    if &call[1] == "all" {
-        parts.any(integration_only)
-    } else {
-        parts.all(integration_only)
-    }
+/// Whether `expr` disables the item in default unit tests across all supported targets.
+fn excluded_in_unit_tests(expr: &str, defaults: &[&str]) -> bool {
+    TARGETS
+        .iter()
+        .all(|&(os, arch)| eval_cfg(expr, true, defaults, os, arch) == Some(false))
+}
+
+/// Whether `expr` disables the item in default non-test builds across all supported targets.
+fn excluded_in_production(expr: &str, defaults: &[&str]) -> bool {
+    TARGETS
+        .iter()
+        .all(|&(os, arch)| eval_cfg(expr, false, defaults, os, arch) == Some(false))
 }
 
 /// Whether the item is test code: it needs a test configuration, or some platform
@@ -140,21 +171,20 @@ fn file_cfg(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> bool {
     false
 }
 
-fn integration_spans(code: &str, text: &str) -> Vec<Span> {
-    if file_cfg(code, text, integration_only) {
+fn excluded_unit_spans(code: &str, text: &str, defaults: &[&str]) -> Vec<Span> {
+    if file_cfg(code, text, |expr| excluded_in_unit_tests(expr, defaults)) {
         return vec![(0, code.len())];
     }
-    cfg_spans_in(code, text, integration_only)
+    cfg_spans_in(code, text, |expr| excluded_in_unit_tests(expr, defaults))
 }
 
 fn test_fn_spans(code: &str) -> Vec<Span> {
-    re!(r"(?m)^[ \t]*#\s*\[\s*(?:tokio\s*::\s*)?test\b")
+    re!(r"#\s*\[\s*(?:tokio\s*::\s*)?test\b")
         .find_iter(code)
         .filter_map(|attr| {
             let bracket = attr.start() + attr.as_str().find('[')?;
             let end = matching_delimiter(code, bracket, b'[', b']')? + 1;
-            let hash = attr.start() + attr.as_str().find('#')?;
-            Some((hash, rust_construct_end(code, end)?))
+            Some((attr.start(), rust_construct_end(code, end)?))
         })
         .collect()
 }
@@ -201,7 +231,12 @@ fn module_dir(path: &str) -> &str {
 }
 
 fn module_decls(text: &str) -> impl Iterator<Item = Captures<'_>> {
-    re!(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;").captures_iter(text)
+    re!(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;")
+        .captures_iter(text)
+        .filter(|m| {
+            let start = m.get(0).map_or(0, |m| m.start());
+            !text[..start].ends_with('#')
+        })
 }
 
 /// The unit or the kit that holds a Rust file.
@@ -223,9 +258,8 @@ fn path_attr(line: &str) -> Option<&str> {
 
 /// A `#[path = "..."]` attribute in the contiguous outer attributes before `offset`.
 fn preceding_path_attr<'a>(text: &'a str, code: &str, offset: usize) -> Option<&'a str> {
-    let line_start = code[..offset].rfind('\n').map_or(0, |at| at + 1);
     let bytes = code.as_bytes();
-    let mut end = code[..line_start].trim_end().len();
+    let mut end = code[..offset].trim_end().len();
     while end > 0 && bytes[end - 1] == b']' {
         let mut depth = 0usize;
         let mut i = end;
@@ -256,10 +290,13 @@ fn preceding_path_attr<'a>(text: &'a str, code: &str, offset: usize) -> Option<&
 }
 
 fn inline_modules(raw_text: &str, raw_code: &str) -> Vec<(usize, usize, String)> {
-    re!(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*\{")
+    re!(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*\{")
         .captures_iter(raw_code)
         .filter_map(|m| {
             let attr = m.get(0)?;
+            if raw_code[..attr.start()].ends_with('#') {
+                return None;
+            }
             let opening = attr.end() - 1;
             let closing = matching_delimiter(raw_code, opening, b'{', b'}')?;
             let path = preceding_path_attr(raw_text, raw_code, attr.start());
@@ -557,8 +594,6 @@ fn unit_test_code_for_target(
 ) -> BTreeMap<String, String> {
     let cfg = target_config(target, manifest, files);
     let defaults: Vec<&str> = cfg.default_features.iter().map(String::as_str).collect();
-    let integration_enabled =
-        defaults.contains(&"integration") || defaults.contains(&"integration-tests");
 
     let mut production = BTreeSet::new();
     let mut prod_pending: Vec<String> = cfg.prod_roots.iter().cloned().collect();
@@ -570,14 +605,11 @@ fn unit_test_code_for_target(
             continue;
         }
         let (text, code) = strip_comments(raw);
-        if !integration_enabled && file_cfg(&code, &text, integration_only) {
+        if file_cfg(&code, &text, |expr| excluded_in_production(expr, &defaults)) {
             continue;
         }
-        let mut non_prod = cfg_spans_in(&code, &text, |expr| {
-            compiled_under_test(expr, &[])
-                || compiled_under_test(expr, &defaults)
-                || (!integration_enabled && integration_only(expr))
-        });
+        let non_prod_cfg = |expr: &str| excluded_in_production(expr, &defaults);
+        let mut non_prod = cfg_spans_in(&code, &text, non_prod_cfg);
         non_prod.extend(test_fn_spans(&code));
         let prod_only = mask(&code, &non_prod);
         for child in modules(&path, &prod_only, raw, cfg.prod_roots.contains(&path)) {
@@ -604,12 +636,8 @@ fn unit_test_code_for_target(
             spans.extend(test_fn_spans(&code));
             retain_spans(raw, spans)
         };
-        // Mask integration spans from the original so stacked attributes stay intact.
-        let test = if integration_enabled {
-            selected
-        } else {
-            mask(&selected, &integration_spans(&code, &text))
-        };
+        // Mask inactive gates from the original so stacked attributes stay intact.
+        let test = mask(&selected, &excluded_unit_spans(&code, &text, &defaults));
         if !test.trim().is_empty() {
             whole.extend(modules(path, &test, raw, cfg.prod_roots.contains(path)));
             found.insert(path.clone(), test);
@@ -625,11 +653,7 @@ fn unit_test_code_for_target(
             continue;
         }
         let (text, code) = strip_comments(raw);
-        let test = if integration_enabled {
-            raw.clone()
-        } else {
-            mask(raw, &integration_spans(&code, &text))
-        };
+        let test = mask(raw, &excluded_unit_spans(&code, &text, &defaults));
         if !test.trim().is_empty() {
             let is_root = cfg.enabled_tests.contains(&path) || cfg.prod_roots.contains(&path);
             whole.extend(modules(&path, &test, raw, is_root));
