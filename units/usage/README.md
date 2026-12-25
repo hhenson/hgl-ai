@@ -17,11 +17,17 @@ allowance-spent turns.
   `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`,
   `show [--all] [--runtime RUNTIME] [--host HOST]`, `seats [SEAT]`,
-  `task REPO#N`, `label ACCOUNT LABEL`, `forget ACCOUNT` (`collect` belongs to
+  `task REPO#N`, `pr REPO#PR`, `costs [--repo REPO] [--limit N]`,
+  `label ACCOUNT LABEL`, `forget ACCOUNT` (`collect` belongs to
   the bridge and seat adaptors), and `override` (below). Each read command
   supports `--json`: `show` filters account records by runtime and host, `seats`
-  summarizes `doc.usage.seat.*` (with per-day rows when one seat is named), and
-  `task` shows per-worker and per-binding totals from `doc.usage.task.*`.
+  summarizes `doc.usage.seat.*` (with per-day rows when one seat is named),
+  `task` shows per-worker and per-binding totals from `doc.usage.task.*`, `pr`
+  summarizes `doc.usage.cost.<repo>.<pr>` (status/landing, review rounds,
+  escaped defects, turns, and per-role/model tokens; the document JSON under
+  `--json`), and `costs` lists `doc.usage.cost.*` records most recently updated
+  first (`folded.place` descending), filtered by `--repo` and capped by
+  `--limit`, skipping unreadable records with a warning line.
   `hgl-ai usage` alone prints the usage text and exits 2; the program with no
   words at all serves.
 

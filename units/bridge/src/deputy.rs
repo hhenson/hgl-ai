@@ -526,7 +526,7 @@ impl SeatRt {
     /// Whether the note is not over though its turn is: that died, and the note runs again
     /// or may.
     pub(super) async fn runs_again(&mut self, note: &str) -> bool {
-        is(&self.cfg) && keeps(&self.doc.lock().await.value, note)
+        keeps(&self.doc.lock().await.value, note)
     }
 
     /// Settle what follows the turns that died in doubt, as far as their drafts are settled.
@@ -560,9 +560,15 @@ async fn coordinated(bus: &Bus) -> Result<Value> {
     Ok(read.map_or(Value::Null, |doc| doc.value))
 }
 
+/// Whether a row of `again` is of the note. That of a turn on workers' lines has a list
+/// ([`gather::died`]).
+fn is_of(row: &Value, note: &str) -> bool {
+    row["note"] == note || list(row, "notes").iter().any(|id| id == note)
+}
+
 /// The row of a note whose first turn died, in the seat's document `value`.
 pub(super) fn owed<'a>(value: &'a Value, note: &str) -> Option<&'a Value> {
-    list(value, "again").iter().find(|row| row["note"] == note)
+    list(value, "again").iter().find(|row| is_of(row, note))
 }
 
 /// Keep the row of a note that is to run again. The ones of other notes stay.
@@ -577,7 +583,7 @@ pub(super) fn owe(next: &mut Value, row: Value) {
 pub(super) fn pay(next: &mut Value, note: &str) -> bool {
     let had = owed(next, note).is_some();
     let mut rows = list(next, "again").to_vec();
-    rows.retain(|row| row["note"] != note);
+    rows.retain(|row| !is_of(row, note));
     if !rows.is_empty() {
         next["again"] = json!(rows);
     } else if let Some(fields) = next.as_object_mut() {

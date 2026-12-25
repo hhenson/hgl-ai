@@ -34,7 +34,7 @@ impl Job {
         turn["start"] = start_event(cfg, &turn, Some(msg));
         turn["notice"] = notice(&cfg.seat(), msg);
         let mut request = json!({"turn_id":id,"seat":cfg.seat(),"role":cfg.role,"binding":cfg.binding,
-            "target":{"kind":"inbox"},"notes":[{"seq":msg.place.seq,"delivery":delivered,"note":msg.to_json()}]});
+            "target":{"kind":"inbox"},"notes":[note_row(msg, delivered)]});
         if !topics.is_null() {
             request["topics"] = topics.clone();
         }
@@ -48,6 +48,47 @@ impl Job {
             delivered: false,
             ready: false,
             read: None,
+        }
+    }
+
+    /// The same with the owner's ways of working, as the rules have them now.
+    pub fn by_rules(
+        cfg: &SeatConfig,
+        topics: &Value,
+        state: &RunState,
+        msg: &Message,
+        delivered: u64,
+        now: Time,
+    ) -> Self {
+        let mut job = Self::new(cfg, topics, state.revision, msg, delivered, now);
+        // No session goes on here: roles starts one for each turn with no topic.
+        let ways = &state.rules["ways"];
+        if let Some(ways) = owner_ways::given(ways, state.revision, &cfg.role, None) {
+            job.request["ways"] = ways;
+        }
+        job
+    }
+
+    /// Add a note to the turn, after those that it has. `row`: as the request has it.
+    pub fn add(&mut self, cfg: &SeatConfig, msg: &Message, row: Value) {
+        let id = json!(msg.env.id);
+        push(&mut self.request, "notes", row);
+        let start = start_note(&id, Some(msg));
+        push(&mut self.turn["start"], "notes", start);
+        push(&mut self.turn, "notes", id);
+        push(&mut self.turn, "more", notice(&cfg.seat(), msg));
+        let about = json!(turn_about(msg, &self.turn["task"]));
+        gather::add_about(&mut self.turn, &msg.env.id, about);
+    }
+
+    /// Take the notes `gone` out of the turn, which has others.
+    pub fn trim(&mut self, gone: &[String]) {
+        gather::trim(&mut self.turn, gone);
+        if let Some(notes) = self.request["notes"].as_array_mut() {
+            notes.retain(|row| {
+                let id = &row["note"]["env"]["id"];
+                !gone.iter().any(|gone| id == gone.as_str())
+            });
         }
     }
 
@@ -177,12 +218,29 @@ fn start_event(cfg: &SeatConfig, turn: &Value, msg: Option<&Message>) -> Value {
     event
 }
 
-fn start_body(seat: &Value, turn: &Value, msg: Option<&Message>) -> Value {
-    let mut note = json!({"id":turn["notes"][0]});
+/// A note as a turn's request has it.
+pub(super) fn note_row(msg: &Message, delivered: u64) -> Value {
+    json!({"seq":msg.place.seq,"delivery":delivered,"note":msg.to_json()})
+}
+
+fn push(of: &mut Value, key: &str, row: Value) {
+    match of.get_mut(key).and_then(Value::as_array_mut) {
+        Some(rows) => rows.push(row),
+        None => of[key] = json!([row]),
+    }
+}
+
+fn start_note(id: &Value, msg: Option<&Message>) -> Value {
+    let mut note = json!({ "id": id });
     if let Some(m) = msg {
         note["kind"] = json!(m.env.kind.trim_start_matches("note."));
         note["seq"] = json!(m.place.seq);
     }
+    note
+}
+
+fn start_body(seat: &Value, turn: &Value, msg: Option<&Message>) -> Value {
+    let note = start_note(&turn["notes"][0], msg);
     let mut event = json!({"id":turn["id"],"seat":seat,"started_at":turn["started_at"],
         "phase":"started","can_write":false,"notes":[note]});
     if let Some(task) = turn.get("task") {
@@ -195,8 +253,13 @@ fn start_body(seat: &Value, turn: &Value, msg: Option<&Message>) -> Value {
 fn own_start(turn: &Value) -> Result<&str> {
     let id = turn["id"].as_str().context("missing turn id")?;
     let start = &turn["start"];
+    let others = |of: &Value| -> Vec<Value> {
+        let notes = list(of, "notes").iter().skip(1);
+        notes.map(|n| n.get("id").unwrap_or(n).clone()).collect()
+    };
     ensure!(
         start["id"] == id
+            && others(turn) == others(start)
             && start["notes"][0]["id"] == turn["notes"][0]
             && start["phase"] == "started"
             && start.get("binding") == turn.get("binding")
@@ -212,7 +275,11 @@ pub(super) fn noticed(bus: &Bus, turn: &Value) -> bool {
         Some(end) => bus.check("evt.bridge.note.v1", &end),
         None => Ok(()),
     });
-    notice.is_ok()
+    let more = other_notices(turn).and_then(|ends| {
+        let mut ends = ends.iter();
+        ends.try_for_each(|(_, end)| bus.check("evt.bridge.note.v1", end))
+    });
+    notice.is_ok() && more.is_ok()
 }
 
 /// Whether the turn began at a time that there is: its end counts from it, and the
@@ -286,18 +353,47 @@ pub(super) fn ended_notice(turn: &Value) -> Result<Option<Value>> {
             && body["state"] == "taken",
         "wrong notice"
     );
-    let mut end = body.clone();
-    end["state"] = json!("ended");
-    end["end"] = json!("turn");
-    end["turn"] = json!(id);
-    Ok(Some(end))
+    Ok(Some(by_turn(body, id)))
 }
 
-/// State that the turn's note is over: this turn has it.
+fn by_turn(notice: &Value, turn: &str) -> Value {
+    let mut end = notice.clone();
+    end["state"] = json!("ended");
+    end["end"] = json!("turn");
+    end["turn"] = json!(turn);
+    end
+}
+
+/// The same for each other note of a turn on workers' lines, with the id of its event.
+fn other_notices(turn: &Value) -> Result<Vec<(String, Value)>> {
+    let id = turn["id"].as_str().context("missing turn id")?;
+    let (notes, more) = (list(turn, "notes"), list(turn, "more"));
+    ensure!(
+        more.len() == notes.len().saturating_sub(1),
+        "a note has no notice"
+    );
+    let ends = more.iter().zip(notes.iter().skip(1)).map(|(body, note)| {
+        ensure!(
+            body["note"] == *note
+                && body["seat"] == turn["start"]["seat"]
+                && body["state"] == "taken",
+            "wrong notice"
+        );
+        let note = note.as_str().context("missing note")?;
+        let digest = Sha256::digest(format!("{id}\0{note}"));
+        Ok((format!("note-{digest:x}"), by_turn(body, id)))
+    });
+    ends.collect()
+}
+
+/// State that each note of the turn is over: this turn has it.
 pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
     let Some(end) = ended_notice(turn)? else {
         return Ok(());
     };
+    if gather::ended_before(turn) {
+        return Ok(());
+    }
     let id = turn["id"].as_str().context("missing turn id")?;
     // The reply's ask stays on its note's admission, from the claim on.
     let note = turn["notes"][0].as_str().context("missing note")?;
@@ -311,7 +407,11 @@ pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
         ..Default::default()
     });
     bus.publish_about("evt.bridge.note", 1, &notice_id(id), &end, about.as_ref())
-        .await
+        .await?;
+    for (id, end) in other_notices(turn)? {
+        bus.publish_once("evt.bridge.note", 1, &id, &end).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn admission(bus: &Bus, value: &Value) -> Result<Option<Doc>> {
@@ -385,8 +485,15 @@ pub(super) async fn recover(
             }
         }
     } else {
-        if admission(bus, &doc.value).await?.is_none() {
+        let Some(own) = gather::claimed(bus, &doc.value).await? else {
             return undo(bus, doc).await;
+        };
+        if own != turn {
+            // Before anything is stated of it: the next look finds the same notes.
+            let mut next = doc.value.clone();
+            next["turn"] = own.clone();
+            doc.save(bus, next).await?;
+            turn = own;
         }
         let msg = bus.hub.fetch(turn["notes"][0].as_str().unwrap()).await?;
         publish_start(bus, &turn).await?;
@@ -410,8 +517,13 @@ async fn undo(bus: &Bus, doc: &mut Record) -> Result<bool> {
     // Interrupted between the seat write and the note write. That claim may
     // still land: fence it before the reservation goes, and look again where
     // it has.
-    work::admitted(bus, &doc.value).await?;
-    if admission(bus, &doc.value).await?.is_some() {
+    let landed = if list(&doc.value["turn"], "notes").len() == 1 {
+        work::admitted(bus, &doc.value).await?;
+        admission(bus, &doc.value).await?.is_some()
+    } else {
+        gather::fence(bus, &doc.value).await?
+    };
+    if landed {
         return Ok(false);
     }
     let mut next = doc.value.clone();
@@ -455,19 +567,24 @@ impl SeatRt {
             publish_owed(bus, &mut doc).await?;
         }
         let sends = doc.value.get("events").is_some();
-        let note = run.delivery.as_ref().and_then(|d| d.message.as_ref().ok());
-        let kept = note.is_some_and(|msg| deputy::keeps(&doc.value, &msg.env.id));
+        let keeps = |d: &Delivery| {
+            let msg = d.message.as_ref();
+            msg.is_ok_and(|msg| deputy::keeps(&doc.value, &msg.env.id))
+        };
+        let kept: Vec<bool> = run.deliveries().map(keeps).collect();
         drop(doc);
         self.done = None;
         self.renewed = false;
         let run = self.running.take().context("no running turn")?;
         self.activity.turn_ended(bus.hub.clock().now());
         self.desk.running = None;
-        let delivery = run.delivery.context("no note")?;
-        if kept {
-            held::queue(&mut self.pending, delivery);
-        } else {
-            delivery.ack().await?;
+        let first = run.delivery.context("no note")?;
+        for (delivery, kept) in std::iter::once(first).chain(run.more).zip(kept) {
+            if kept {
+                held::queue(&mut self.pending, delivery);
+            } else {
+                delivery.ack().await?;
+            }
         }
         if !sends {
             return Ok(());
@@ -532,6 +649,9 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> 
     if let Some(about) = turn.get("about") {
         end["about"] = about.clone();
     }
+    if let Some(row) = gather::died(&turn, out) {
+        deputy::owe(&mut next, row);
+    }
     match deputy::died(&next, &turn, out)? {
         Some(deputy::Died::Again(row)) => deputy::owe(&mut next, row),
         Some(deputy::Died::Unsure(row)) => {
@@ -587,12 +707,13 @@ pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
     };
     owed.all(|end| stated(end) && told(end))
         && value.get("turn").is_none_or(|turn| {
-            list(turn, "notes").len() == 1
+            let notes = list(turn, "notes").len();
+            notes > 0
                 && dated(turn)
                 && stored_about(turn).is_ok()
                 && match turn.get("start") {
                     Some(start) => own(value, start) && startable(bus, turn),
-                    None => missing::noticed(bus, value).is_ok(),
+                    None => notes == 1 && missing::noticed(bus, value).is_ok(),
                 }
         })
 }

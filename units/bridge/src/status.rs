@@ -559,6 +559,10 @@ impl View {
             let text = format!("its document cannot be read, and only a drop gets past it: {drop}");
             return Ok(Why::new("held", text));
         }
+        if let Some(waits) = self.gathers(open, &served) {
+            let text = format!("{waits}. {} takes it alone now", way(ways::DELIVER));
+            return Ok(Why::new("busy", text));
+        }
         let by = open.by(&self.rules)?;
         let docs = BTreeSet::from([by.as_str(), served.as_str()]);
         for name in &docs {
@@ -634,6 +638,27 @@ impl View {
                 "nothing on the hub keeps it: its turn is about to start, or the check `notes` \
                  of `hgl-ai doctor` on {host} says why not"
             ),
+        ))
+    }
+
+    /// That a worker's lines wait for the tick after which one turn takes them ([`gather`]).
+    /// The contract has no word of its own for that. It is no stall, so the row is `busy`.
+    fn gathers(&self, open: &Open, served: &str) -> Option<String> {
+        let msg = open.msg.as_ref().filter(|_| !open.delivers)?;
+        let role = bound::control_role(&self.rules, served);
+        let role = role.as_str().unwrap_or_default();
+        if !gather::Due::of(role, &self.rules, self.value(served)).waits(msg) {
+            return None;
+        }
+        let name = gather::SCHEDULE;
+        let next = match cadence::next(&self.rules, name, self.now) {
+            Some(at) => format!(", due at {}", utc_stamp(at)),
+            None => String::new(),
+        };
+        let id = &msg.env.id;
+        Some(format!(
+            "{id} waits at {served} for the next tick of the schedule {name}{next}, and goes \
+             into one turn with the others then"
         ))
     }
 
@@ -784,6 +809,8 @@ struct Open {
     unread: bool,
     /// The close of its task has begun with it, so no override drops it ([`topics`]).
     begun: bool,
+    /// A `deliver` waits for its turn.
+    delivers: bool,
     msg: Option<Message>,
 }
 
@@ -806,6 +833,7 @@ impl Open {
             revision: doc.as_ref().map(|doc| doc.revision.0),
             unread,
             begun: read.is_some_and(|doc| topics::close_begun(&doc.value)),
+            delivers: read.is_some_and(|doc| ways::delivers(&doc.value)),
             msg: bus.hub.fetch(&note.id).await?,
             note,
         }))
@@ -1607,5 +1635,50 @@ mod tests {
                 assert!(text.contains("`hgl-ai hold clear 12`"), "{login}: {text}");
             }
         }
+    }
+
+    /// A worker's lines wait for the tick, whatever the seat does. Once that has come, or a
+    /// `deliver` was asked for, something else keeps them.
+    #[tokio::test(start_paused = true)]
+    async fn a_workers_lines_name_the_tick_that_they_wait_for() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let desk = rig.desk(json!([])).await;
+        let hub = rig.p.connect("rules");
+        let live = hub.doc_get(RULES).await.unwrap().unwrap();
+        let mut rules = live.value;
+        rules["schedules"]["distil"]["spec"]["schedule"] =
+            json!({"every":{"period":86400,"offset":7200}});
+        let now = rig.p.clock.now();
+        let due = utc_stamp(cadence::next(&rules, "distil", now).unwrap());
+        hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        for id in ["lines", "asked"] {
+            let note = Draft::new("note.distil", json!({})).id(id);
+            rig.bridge.send_note("desk", note).await.unwrap();
+            rig.taken(id, &desk).await;
+        }
+        let asked = json!({"note":"asked","seat":desk,
+            "overrides":[{"request":"r1","way":"deliver"}]});
+        rig.doc("doc.bridge.note.asked", asked).await;
+
+        let done = rig.look().await;
+        assert_eq!(note(&done, "lines")["waits"], "busy");
+        let text = text_of(&done, "lines").to_owned();
+        for part in [
+            format!("the next tick of the schedule distil, due at {due}"),
+            "`hgl-ai bridge override deliver lines --at none --reason REASON`".into(),
+        ] {
+            assert!(text.contains(&part), "{text}");
+        }
+        assert!(!text_of(&done, "asked").contains("next tick"));
+
+        let name = "doc.bridge.seat.control.desk";
+        let live = rig.bridge.doc_get(name).await.unwrap().unwrap();
+        let mut value = live.value;
+        value["gathered"] = json!({"tick":"t","at":"2099-01-01T00:00:00Z"});
+        let at = live.revision;
+        rig.bridge.doc_update(name, value, at).await.unwrap();
+        let done = rig.look().await;
+        assert!(!text_of(&done, "lines").contains("next tick"));
     }
 }

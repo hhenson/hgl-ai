@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 #[path = "deputy.rs"]
 mod deputy;
 #[cfg(feature = "integration")]
+#[path = "gather.rs"]
+mod gather;
+#[cfg(feature = "integration")]
 #[path = "given_up.rs"]
 mod given_up;
 #[path = "handover.rs"]
@@ -39,7 +42,7 @@ const H2: &str = "2222222222222222222222222222222222222222";
 const H3: &str = "3333333333333333333333333333333333333333";
 
 /// Keeps each request in its run's slot, and answers run N from `answer.N`,
-/// else from `answer`. As roles does, it prepares before it acts
+/// else from `answer`, and the desk's from `answer.desk` where that is there. As roles does, it prepares before it acts
 /// (cmd.bridge.prepared.v1) and goes on only where the reply accepts that:
 /// with `stops.N` it says nothing. The line's reply is kept in `reply.N`. With `hold.N` it then waits
 /// for a decision on its stdin.
@@ -76,6 +79,8 @@ forge=$(cat "HEAD.forge" 2>/dev/null || echo "H0")
 last=$(cat "HEAD.last" 2>/dev/null)
 from=answer
 if [ -f "answer.$n" ]; then from="answer.$n"; fi
+# A turn of the desk can have an answer of its own: a worker's messages are not its to send.
+if [ -f answer.desk ] && [[ $request == *'"role":"designer"'* ]]; then from=answer.desk; fi
 answer=$(cat "$from")
 owed_end=$(of "$answer" '"owed_end":\{([^}]*)\}')
 committed=$(of "$owed_end" '"committed":"([0-9a-f]*)"')
@@ -199,6 +204,10 @@ impl Script {
     }
     fn answer(&self, run: usize, answer: Value) {
         std::fs::write(self.0.join(format!("answer.{run}")), format!("{answer}\n")).unwrap();
+    }
+    /// What each run of the desk answers, whatever its number.
+    fn desk_answers(&self, answer: Value) {
+        std::fs::write(self.0.join("answer.desk"), format!("{answer}\n")).unwrap();
     }
     /// Run N stops before it prepares.
     fn stops(&self, run: usize) {
@@ -1487,6 +1496,7 @@ async fn a_worker_is_cleared_after_its_landed_turn() {
         "body":{"layer":"project","repo":"demo",
             "lines":[{"line":"Drain once.","rests_on":"demo#12"}]}}]);
     w.roles.answers(last);
+    w.roles.desk_answers(quiet());
     let landed = w
         .note("impl", "landed", "note.landed", json!({"text":"Landed"}))
         .await;
@@ -3893,6 +3903,7 @@ async fn a_close_whose_notes_did_not_all_go_runs_again_and_sends_each_once() {
         json!({"kind":"note.distil","to":{"kind":"control","name":"desk"},
             "body":example["body"]})
     };
+    w.roles.desk_answers(quiet());
     // The second layer of the first close cannot go.
     let mut lost = layer("role");
     lost["to"] = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});

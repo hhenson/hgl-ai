@@ -297,7 +297,7 @@ async fn service() {
         std::sync::Arc::new(|words| (0, json!({"tree":words[1]})));
     opts.played_tree = Some(tree);
     let sender = std::sync::OnceLock::new();
-    let report = contract::service_with(
+    let mut report = contract::service_with(
         &[with_trees_here(dir.path().join("contracts"))],
         Path::new("unit.toml"),
         |p| {
@@ -316,6 +316,12 @@ async fn service() {
         },
     )
     .await;
+    // The kit looks at the service's own reader alone. Each control seat reads the ticks by a
+    // reader of its own, from the first note that waits for one (tests/contracts/gather.rs).
+    let own = "bridge consumes evt.scheduler.tick.v1 but reads no subject of it";
+    let found = report.findings.len();
+    report.findings.retain(|finding| finding != own);
+    assert_eq!(report.findings.len() + 1, found);
     report.assert_clean();
     assert!(report.played.iter().any(|f| f.ends_with("end-wait.json")));
 }

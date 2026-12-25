@@ -515,6 +515,50 @@ A control seat's note that names no issue opens no topic, as `note.triage`, whic
 a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
 no `binding.number`, it claims no tree, and `evt.bridge.turn` names the note and no task.
 
+### The workers' lines
+
+`src/gather.rs` (hgl-ai#5111). A `note.distil` has a cleared worker's lines for a context layer.
+It names no task, and its turn is the seat's own.
+
+- **It waits for the next tick** of the schedule `distil` of the rules. The seat's document has
+  the newest one in `gathered`, and a note is due when that is later than the note, both by the
+  hub's time with its fraction. Without the schedule each note has a turn of its own at once.
+- **Each seat reads `evt.scheduler.tick` by a durable of its own,** `distil-<seat>`, from the first
+  note that waits for a tick. The tick is written before it is acknowledged. So a stop, or a
+  tick that came while no bridge or another host had the seat, loses nothing.
+- **One turn takes all that are due,** the oldest first, 50 at most, and fewer where the request
+  would pass the kit's `MAX_REQUEST_BYTES`. After a start and after each new tick it begins once
+  the inbox gave no note for a beat and the note stream was read by place past the tick, from
+  the last note that the inbox gave. What it has for the seat there and the inbox has not given
+  is taken in from it. Only a note from after the tick, for any seat, shows that it was read past
+  it, since empty places can be a hole. Where none comes, the turn begins an acknowledgement wait
+  (five minutes) after the first tick whose turn is still to come, however many follow, or after
+  the start for a tick from before it. A note that is found later goes into the next turn.
+  A turn takes the notes from before that first tick alone. Those from between it and a later one
+  have the next turn, once the stream was read past that one too.
+- **A note that roles would refuse goes alone,** as it refuses the whole request for one: a note
+  that was moved here keeps its first address, and one can have no valid line. One whose request
+  would be over the limit by itself starts no turn. The check `notes` lists it with the reason.
+- **Each note's document names the turn as its end.** Those writes follow the one that starts
+  the turn. After a stop between them the next bridge writes the ones that are missing. A note
+  that was dropped or moved first is taken out of the turn. `more` in the turn has the notices of
+  the notes after the first one. The turn's events are about a repository only where all its notes
+  name that one. `abouts` has what each is about, for when one is taken out.
+- **No other note waits behind it,** and it is no stall: it is not counted in `held.queued`, and
+  `notes` does not list it. `bridge status` has it as `busy`, with the time of the next tick
+  where the rules' schedule gives one (`src/cadence.rs`). `deliver` lets one note go alone.
+- **A turn that died** has any outcome but `clean`, unless a person ended it. Before its first
+  `req.forge.write` its notes have one more turn, by the row in `again` of the document. Each
+  such request is in `spoke` of the turn before it goes out, and is taken out only where no unit
+  answered at all. The notes of the row are fetched from the hub where the inbox has not given
+  them, and one that the hub holds no longer leaves the row. They keep the end by the first turn,
+  which is stated once. A person's end is in `ended_by` of the turn before it is answered, so a
+  restart runs no such turn again. While the seat is held by its document the end is refused, as
+  it could not be kept. Where the hub leaves open whether it is, the turn goes on, and each beat
+  tries again: the turn hears of its end once that is kept. A second turn whose request has grown over the limit, with all its notes,
+  goes without the list of topics. Where the owner's ways alone are too much it waits, and `notes` says so. After a second death, or a write, the notes are over, and the
+  end of the turn names them.
+
 ### The owner's ways of working
 
 `src/owner_ways.rs`, `design/v3/9-chat.md` (hgl-ai#3985). The request of a turn that can run a

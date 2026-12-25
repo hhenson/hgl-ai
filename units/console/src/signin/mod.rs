@@ -5,6 +5,7 @@ pub mod auth;
 mod jwt;
 pub mod keep;
 mod pages;
+pub mod sessions;
 pub mod settings;
 mod store;
 

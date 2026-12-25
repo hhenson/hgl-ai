@@ -6,6 +6,7 @@ mod activity;
 mod aside;
 mod bindings;
 mod bound;
+mod cadence;
 mod chores;
 mod command;
 mod completion;
@@ -15,6 +16,7 @@ mod dispatch_hold;
 mod ending;
 mod events;
 mod feed;
+mod gather;
 mod held;
 mod host;
 mod leaving;
@@ -411,6 +413,8 @@ struct RunningTurn {
     job: String,
     /// None for an owed round end that runs alone.
     delivery: Option<Delivery>,
+    /// The other notes of a turn on workers' lines ([`gather`]).
+    more: Vec<Delivery>,
     /// The topic whose session runs, for a control seat's turn on a task.
     topic: Option<Document>,
     /// The task tree that a topic's turn has to itself, as a worker's has.
@@ -420,6 +424,16 @@ struct RunningTurn {
     decision: mpsc::Sender<Value>,
     warning: Arc<Mutex<Option<String>>>,
     ending: bool,
+}
+
+impl RunningTurn {
+    fn deliveries(&self) -> impl Iterator<Item = &Delivery> {
+        self.delivery.iter().chain(&self.more)
+    }
+
+    fn deliveries_mut(&mut self) -> impl Iterator<Item = &mut Delivery> {
+        self.delivery.iter_mut().chain(&mut self.more)
+    }
 }
 
 struct SeatRt {
@@ -439,6 +453,7 @@ struct SeatRt {
     inbox: kit::Deliveries,
     replays: requests::Replays,
     owed: held::Owed,
+    gather: gather::Gather,
     pending: VecDeque<Delivery>,
     known: passed::Known,
     /// The deputy's alone ([`deputy`]).
@@ -657,7 +672,7 @@ impl Bridge {
                             self.take_seats(waiting).await?;
                         }
                         self.recover_retired().await?;
-                        self.list_waiting();
+                        self.list_waiting().await;
                     }
                     // Before anything that lets a note start.
                     next = last_turns.next() => {
@@ -666,7 +681,7 @@ impl Bridge {
                     next = rules.next() => {
                         self.reload(next.context("rules watch ended")??).await?;
                         self.recover_retired().await?;
-                        self.list_waiting();
+                        self.list_waiting().await;
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         self.turn_over(&bus, completed?).await?;
@@ -847,6 +862,7 @@ async fn next_delivery(seats: &mut BTreeMap<String, SeatRt>) -> (String, Result<
                 done = s.replays.join_next(), if !s.replays.is_empty() => {
                     done.context("replay ended").and_then(|result| result?).map(|()| None)
                 }
+                tick = s.gather.next() => tick,
             };
             (name.clone(), event)
         })
