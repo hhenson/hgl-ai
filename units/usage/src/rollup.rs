@@ -180,9 +180,9 @@ fn plus(a: u64, b: u64) -> Result<u64, String> {
 fn is_role(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 32
-        && s.bytes().enumerate().all(|(i, b)| {
-            b.is_ascii_lowercase() || (i > 0 && (b.is_ascii_digit() || b == b'-'))
-        })
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_lowercase() || (i > 0 && (b.is_ascii_digit() || b == b'-')))
 }
 
 fn hub_stamp(msg: &Message) -> Result<String, String> {
@@ -679,9 +679,7 @@ fn read_receipt(msg: &Message) -> Result<Option<Event>, String> {
                 })
             })
             .or_else(|| match &reviewer_seat {
-                Some(Seat::Worker {
-                    repo: r, issue, ..
-                }) if *r == repo => Some(Task {
+                Some(Seat::Worker { repo: r, issue, .. }) if *r == repo => Some(Task {
                     repo: repo.clone(),
                     issue: *issue,
                 }),
