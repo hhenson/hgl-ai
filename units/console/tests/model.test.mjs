@@ -540,8 +540,151 @@ test("an account in short has its even pace, its workers and whether it is spent
     ["e", "Week", null, 0, false, null, null],
   ]);
   assert.deepEqual(rows[1].others.map((w) => w.name), ["5 hours", "Week, opus"]);
+  // Without doc.coordinator.accounts, eligibility is not stated.
+  assert.ok(rows.every((x) => x.work === null));
+  assert.ok(model.accounts(all).every((x) => x.work === null));
   // A second later the mark is where it was.
   assert.deepEqual(model.allowances(all, NOW + 1000), rows);
+});
+
+test("each account has its work eligibility and refusal cause from doc.coordinator.accounts", () => {
+  const usage = (id, runtime, login, more = {}) => [
+    `doc.usage.account.${id}`,
+    {
+      runtime, account: id.split(".").at(-1), login, host: "build-1",
+      observed_at: "20261223T115900Z",
+      buckets: [{ scope: "all", window: "week", used_pct: 40, resets_at: "20261225T060000Z" }],
+      ...more,
+    },
+  ];
+  const all = {
+    ...Object.fromEntries([
+      usage("claude.111111111111", "claude", "claude-ok"),
+      usage("claude.0123456789ab", "claude", "claude-a"),
+      usage("claude.3456789abcde", "claude", "claude-b", { host: "build-2" }),
+      usage("claude.999999999999", "claude", "claude-unlisted"),
+      usage("codex.123456789abc", "codex", "codex-a", { host: "build-2" }),
+      usage("codex.456789abcdef", "codex", "codex-b", { label: "Second" }),
+      usage("codex.56789abcdef0", "codex", "codex-c", { host: "build-2" }),
+      usage("agy.23456789abcd", "agy", "agy-a"),
+      usage("kimi.6789abcdef01", "kimi", "kimi-b", { host: "build-2" }),
+    ]),
+    "doc.coordinator.accounts": {
+      accounts: {
+        "claude-ok": {
+          host: "build-1", runtime: "claude", usage: "claude.111111111111", open: true, workers: 1, limit: 4,
+          models: { "claude-haiku-5-5": { open: true, workers: 1, limit: 2, stops: [{ scope: "all", window: "week", stop_at_pct: 80 }] } },
+        },
+        "claude-a": {
+          host: "build-1", runtime: "claude", usage: "claude.0123456789ab", open: true, workers: 3, limit: 5,
+          models: {
+            "claude-opus-5-6": {
+              open: false, cause: "stop", until: "20261225T060000Z", detail: "all week is 66% used (rotation limit 65%)",
+              scope: "all", window: "week", stop_at_pct: 65, workers: 2,
+              stops: [{ scope: "all", window: "5h", stop_at_pct: 90 }, { scope: "all", window: "week", stop_at_pct: 65 }],
+            },
+            "claude-haiku-5-5": { open: true, workers: 1, limit: 2, stops: [{ scope: "all", window: "week", stop_at_pct: 80 }] },
+          },
+        },
+        "claude-b": {
+          host: "build-2", runtime: "claude", usage: "claude.3456789abcde", open: false, cause: "off",
+          detail: "no row of the mix offers it", workers: 1, models: {},
+        },
+        "codex-a": {
+          host: "build-2", runtime: "codex", usage: "codex.123456789abc", open: false, cause: "full",
+          detail: "account limit", workers: 4, limit: 4,
+          models: { "gpt-6.2-sol": { open: false, cause: "full", detail: "account limit", workers: 4 } },
+        },
+        "codex-b": {
+          host: "build-1", runtime: "codex", usage: "codex.456789abcdef", open: false, cause: "hold",
+          until: "20261223T200000Z", detail: "disk check", workers: 1,
+          models: { "gpt-6.2-sol": { open: false, cause: "hold", until: "20261223T200000Z", detail: "disk check", workers: 1 } },
+        },
+        "codex-c": {
+          host: "build-2", runtime: "codex", usage: "codex.56789abcdef0", open: false, cause: "reserved",
+          until: "20261224T000000Z", detail: "account reserved", workers: 0, models: {},
+        },
+        "agy-a": {
+          host: "build-1", runtime: "agy", usage: "agy.23456789abcd", open: false, cause: "spent",
+          until: "20261223T180000Z", detail: "account spent", scope: "gemini", window: "5h", workers: 0,
+          models: { "gemini-4-neon": { open: false, cause: "spent", until: "20261223T180000Z", detail: "account spent", scope: "gemini", window: "5h", workers: 0 } },
+        },
+        "kimi-a": {
+          host: "build-1", runtime: "kimi", open: false, cause: "unread", detail: "no collected usage", workers: 0,
+          models: { "kimi-code/k3.1-pro": { open: false, cause: "unread", detail: "no collected usage", workers: 0 } },
+        },
+        "kimi-b": {
+          host: "build-2", runtime: "kimi", usage: "kimi.6789abcdef01", open: false, cause: "signed-out",
+          detail: "signed-out", workers: 0,
+          models: { "kimi-code/k3.1-pro": { open: false, cause: "signed-out", detail: "signed-out", workers: 0 } },
+        },
+      },
+    },
+  };
+  const by = Object.fromEntries(model.accounts(all).map((x) => [x.name, x]));
+  const summary = (name) => {
+    const w = by[name].work;
+    return [w.open, w.cause, w.says, w.mark, w.until, w.reason, w.workers, w.limit];
+  };
+  assert.deepEqual(summary("claude-ok"), [true, null, "Takes work", "good", null, "", 1, 4]);
+  assert.deepEqual(summary("claude-a"), [true, null, "Takes work (1 of 2 models)", "good", null, "claude-opus-5-6: stopped by rules", 3, 5]);
+  assert.deepEqual(by["claude-a"].work.models.map((m) => [m.name, m.open, m.says, m.mark, m.until, m.reason, m.workers, m.limit, m.stops]), [
+    ["claude-haiku-5-5", true, "Takes work", "good", null, "", 1, 2, [{ name: "Week", stop: 80 }]],
+    ["claude-opus-5-6", false, "Stopped by rules", "warn", "20261225T060000Z", "all week is 66% used (rotation limit 65%)", 2, null, [{ name: "5 hours", stop: 90 }, { name: "Week", stop: 65 }]],
+  ]);
+  assert.deepEqual(summary("claude-b"), [false, "off", "Off", "", null, "no row of the mix offers it", 1, null]);
+  assert.deepEqual(summary("codex-a"), [false, "full", "Full", "", null, "account limit", 4, 4]);
+  // Label stays on the card while login is preserved on `work`.
+  assert.equal(by.Second.login, "codex-b");
+  assert.equal(by.Second.work.name, "codex-b");
+  assert.deepEqual(summary("Second"), [false, "hold", "Held", "warn", "20261223T200000Z", "disk check", 1, null]);
+  assert.deepEqual(summary("codex-c"), [false, "reserved", "Reserved", "warn", "20261224T000000Z", "account reserved", 0, null]);
+  assert.deepEqual(summary("agy-a"), [false, "spent", "Spent", "bad", "20261223T180000Z", "5 hours, gemini: account spent", 0, null]);
+  // An account in doc.coordinator.accounts with no usage reading yet is still surfaced.
+  assert.deepEqual([by["kimi-a"].runtime, by["kimi-a"].host, by["kimi-a"].read, by["kimi-a"].windows], ["kimi", "build-1", null, []]);
+  assert.deepEqual(summary("kimi-a"), [false, "unread", "No current reading", "warn", null, "no collected usage", 0, null]);
+  assert.deepEqual(summary("kimi-b"), [false, "signed-out", "Signed out", "bad", null, "Sign kimi-b in again on build-2", 0, null]);
+  assert.equal(by["kimi-b"].work.models[0].reason, "");
+  assert.equal(by["claude-unlisted"].work, null);
+  // Lost sign-ins remain in the top "For a person" section.
+  assert.deepEqual(forPerson(all).signIns, [{ name: "kimi-b", act: "Sign kimi-b in again on build-2" }]);
+
+  // Allowances carries eligibility, uses coordinator worker counts, and includes accounts with no reading yet.
+  const short = Object.fromEntries(model.allowances(all, NOW).map((x) => [x.name, x]));
+  assert.deepEqual([short["claude-a"].workers, short["claude-a"].work.limit, short["claude-a"].work.says], [3, 5, "Takes work (1 of 2 models)"]);
+  assert.deepEqual([short["codex-a"].workers, short["codex-a"].work.limit, short["codex-a"].work.says], [4, 4, "Full"]);
+  assert.deepEqual([short["agy-a"].work.until, short["agy-a"].work.says], ["20261223T180000Z", "Spent"]);
+  assert.deepEqual([short["kimi-a"].main, short["kimi-a"].read, short["kimi-a"].workers, short["kimi-a"].work.cause], [null, null, 0, "unread"]);
+});
+
+test("account eligibility matches by login, drops past end times on Now, and shows unknown causes as stated", () => {
+  const all = {
+    "doc.usage.account.codex.1": {
+      runtime: "codex", account: "aaaaaaaaaaaa", login: "codex-z", label: "Label Z", host: "build-2",
+      observed_at: "20261223T115900Z", buckets: [],
+    },
+    // Replaced usage doc whose key matches a coordinator account name must not leak into it.
+    "doc.usage.account.kimi-a": {
+      runtime: "kimi", account: "000000000000", login: "kimi-a", host: "build-1",
+      observed_at: "20261223T115900Z", replaced_by: "111111111111",
+      buckets: [{ scope: "all", window: "week", used_pct: 99 }],
+    },
+    "doc.coordinator.accounts": {
+      accounts: {
+        "codex-z": { host: "build-2", runtime: "codex", open: false, cause: "signed-out", workers: 0, models: {} },
+        "kimi-a": { host: "build-1", runtime: "kimi", open: false, cause: "stop", until: "20261223T110000Z", scope: "all", window: "week", stop_at_pct: 65, workers: 0, models: {} },
+        "other-a": { host: "build-1", runtime: "claude", open: false, cause: "cooldown", detail: "cooling down", workers: 0, models: {} },
+      },
+    },
+  };
+  const by = Object.fromEntries(model.accounts(all).map((x) => [x.name, x]));
+  assert.equal(by["Label Z"].work.reason, "Sign codex-z in again on build-2");
+  assert.deepEqual([by["kimi-a"].read, by["kimi-a"].windows, by["kimi-a"].work.until, by["kimi-a"].work.reason], [null, [], "20261223T110000Z", "Week, stop at 65%"]);
+  assert.deepEqual([by["other-a"].work.says, by["other-a"].work.mark, by["other-a"].work.reason], ["cooldown", "", "cooling down"]);
+
+  const short = Object.fromEntries(model.allowances(all, NOW).map((x) => [x.name, x]));
+  // End time that has already passed is not shown on Now, and replaced usage buckets are ignored.
+  assert.deepEqual([short["kimi-a"].main, short["kimi-a"].work.until], [null, null]);
 });
 
 test("a machine has its last figures, and none once it is silent", () => {
