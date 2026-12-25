@@ -382,14 +382,29 @@ impl StepContext<'_> {
         cancel: &Cancel,
         started: Instant,
     ) -> Result<(), Box<StepRun>> {
-        if !cancel.is_cancelled() && self.exec.verify_retry() && started.elapsed() < spec.time {
-            Ok(())
-        } else {
-            Err(Box::new(StepRun {
-                stopped: cancel.is_cancelled(),
+        if cancel.is_cancelled() {
+            return Err(Box::new(StepRun {
+                stopped: true,
                 ..Default::default()
-            }))
+            }));
         }
+        let verified = self.exec.verify_retry();
+        if cancel.is_cancelled() {
+            return Err(Box::new(StepRun {
+                stopped: true,
+                ..Default::default()
+            }));
+        }
+        if !verified {
+            return Err(Box::new(StepRun::default()));
+        }
+        if started.elapsed() >= spec.time {
+            return Err(Box::new(StepRun {
+                limit: Some("time"),
+                ..Default::default()
+            }));
+        }
+        Ok(())
     }
 
     pub fn execute(
@@ -616,6 +631,9 @@ impl StepContext<'_> {
         if let Err(check) = self.verify_retry(spec, cancel, started) {
             if check.stopped && !check.unreachable {
                 first.retry_stopped(self.build_stop.is_cancelled());
+                self.append_retry_stop(step, spec, &check, &mut first);
+            } else if check.limit.is_some() && !check.unreachable {
+                first.summary.limit = check.limit.map(String::from);
                 self.append_retry_stop(step, spec, &check, &mut first);
             } else {
                 first.verification_failed(*check);
