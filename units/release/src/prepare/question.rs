@@ -31,6 +31,8 @@ use crate::{
     list::{Entry, Rehearsal},
     proof,
     redact::line,
+    reviews,
+    revoked::Revoked,
     run::{self, Choice, ProofState, Run, State, StepState},
     schema,
     sources::wrong,
@@ -109,6 +111,17 @@ fn remove_step(doc: &mut Value, name: &str) {
     if let Some(steps) = doc["steps"].as_array_mut() {
         steps.retain(|step| step["name"] != name);
     }
+}
+
+/// If a transient error during recheck left `reviews` open with retry state, mark it done again.
+fn restore_reviews(held: &mut Held, at: &str) -> bool {
+    let reviews = held.run.step("reviews");
+    if reviews.is_some_and(|s| s.state == StepState::Open) {
+        let done = json!({ "state": "done", "at": at });
+        set_step(&mut held.value, "reviews", done);
+        return true;
+    }
+    false
 }
 
 /// A fresh thread id matching `^q-[0-9a-f]{8}$`, distinct from `previous`.
@@ -478,9 +491,12 @@ impl Preparer {
                 let has_yes = valid_yes(&held.run);
                 let at = utc_stamp(self.now());
                 if !needs_yes {
+                    let reviews = held.run.step("reviews");
+                    let reviews_open = reviews.is_some_and(|s| s.state == StepState::Open);
                     if held.run.state == State::Publishing
                         && held.run.approval == Some(Approval::None)
                         && held.run.done(RECHECK)
+                        && !reviews_open
                     {
                         return Ok(Decided::Done);
                     }
@@ -488,6 +504,7 @@ impl Preparer {
                     if held.run.answer.is_none() && withdraw_in_doc(&mut held.value, &at, reason) {
                         remove_step(&mut held.value, QUESTION);
                     }
+                    restore_reviews(held, &at);
                     held.value["state"] = json!("publishing");
                     held.value["approval"] = json!(Approval::None.word());
                     let done = json!({ "state": "done", "at": at });
@@ -503,12 +520,16 @@ impl Preparer {
                     return Ok(Decided::Done);
                 }
                 if has_yes {
+                    let reviews = held.run.step("reviews");
+                    let reviews_open = reviews.is_some_and(|s| s.state == StepState::Open);
                     if held.run.state == State::Publishing
                         && held.run.approval == Some(approval)
                         && held.run.done(RECHECK)
+                        && !reviews_open
                     {
                         return Ok(Decided::Done);
                     }
+                    restore_reviews(held, &at);
                     held.value["state"] = json!("publishing");
                     held.value["approval"] = json!(approval.word());
                     let done = json!({ "state": "done", "at": at });
@@ -529,8 +550,12 @@ impl Preparer {
                         .as_ref()
                         .is_some_and(|q| q.withdrawn.is_none())
                 {
+                    let mut changed = restore_reviews(held, &at);
                     if held.run.step(RECHECK).is_some() {
                         remove_step(&mut held.value, RECHECK);
+                        changed = true;
+                    }
+                    if changed {
                         self.save(held).await?;
                     }
                     self.ensure_asked(r, &held.run, known_bugs, &missing)
@@ -607,7 +632,8 @@ impl Preparer {
 
         if check_step("reviews") {
             *step = "reviews";
-            let stand = self.reviews_stand(run).await?;
+            let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
+            let stand = reviews::stand(hub, repo, &run.changes, &revoked).await?;
             *step = RECHECK;
             if !stand {
                 return Ok(Recheck::Reopen {

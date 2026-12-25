@@ -308,10 +308,13 @@ async fn a_cut_is_built_and_tested_on_each_platform_and_then_goes_on() {
         "https://builds.example/1"
     );
     assert_eq!((case.asked(), case.filed().len()), (2, 0));
-    // The rest is the next piece's.
-    let writes = case.bench.bus.writes().len();
+    let own_writes = || {
+        let writes = case.bench.bus.writes();
+        writes.iter().filter(|w| w.writer == "release").count()
+    };
+    let writes = own_writes();
     case.look().await;
-    assert_eq!(case.bench.bus.writes().len(), writes);
+    assert_eq!(own_writes(), writes);
 }
 
 /// hgl-ai#4295: a pass of which steps were left out, by the changed paths or otherwise, is

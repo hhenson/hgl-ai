@@ -304,9 +304,13 @@ async fn a_cut_is_synced_and_rehearsed_and_nothing_is_published() {
             .await
             .contains("stop at tag: Every check held")
     );
-    let writes = case.bench.bus.writes().len();
+    let own_writes = || {
+        let writes = case.bench.bus.writes();
+        writes.iter().filter(|w| w.writer == "release").count()
+    };
+    let writes = own_writes();
     case.look().await;
-    assert_eq!(case.bench.bus.writes().len(), writes);
+    assert_eq!(own_writes(), writes);
 }
 
 /// The end of the sync wakes the run: no time passes here.

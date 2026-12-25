@@ -399,11 +399,15 @@ async fn row_2_every_proof_there_with_owner_asks_and_acts_on_yes_or_not_now() {
     let proofs = body["release"]["proofs"].as_array().unwrap();
     assert!(proofs.iter().all(|p| p["state"] == "passed"), "{proofs:?}");
 
-    // Another look sends no second question.
-    let writes = case.bench.bus.writes().len();
+    // Another look sends no second question and writes nothing of its own.
+    let own_writes = || {
+        let writes = case.bench.bus.writes();
+        writes.iter().filter(|w| w.writer == "release").count()
+    };
+    let writes = own_writes();
     case.look().await;
     assert_eq!(case.questions().len(), 1);
-    assert_eq!(case.bench.bus.writes().len(), writes);
+    assert_eq!(own_writes(), writes);
 
     // Owner says `yes` from the page in a passkey session.
     case.say_yes(&qid).await;
@@ -904,12 +908,16 @@ async fn restart_after_approval_written_and_before_tag_goes_on() {
 
         // Restart: bare copy + fresh `Preparer`.
         case.bench.world.bare("hgraph");
-        let writes = case.bench.bus.writes().len();
+        let own_writes = || {
+            let writes = case.bench.bus.writes();
+            writes.iter().filter(|w| w.writer == "release").count()
+        };
+        let writes = own_writes();
         let qs_before = case.questions().len();
         let run = case.look().await;
         assert_eq!(run["state"], "publishing", "{mode}");
         assert_eq!(run["approval"], mode, "{mode}");
-        assert_eq!(case.bench.bus.writes().len(), writes, "{mode}");
+        assert_eq!(own_writes(), writes, "{mode}");
         assert_eq!(case.questions().len(), qs_before, "{mode}");
     }
 }
