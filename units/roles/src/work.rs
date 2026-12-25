@@ -1973,57 +1973,58 @@ impl Trees {
         self.git.run_bytes_env(src, blob, &[]).map(Some)
     }
 
-    /// The object of each stage that the index has of the unmerged `path`: 1 the common base,
+    /// The object of each stage that the index has of each unmerged path: 1 the common base,
     /// 2 this branch, 3 main.
-    fn stages(&self, src: &Path, path: &[u8]) -> Result<BTreeMap<String, String>> {
-        let mut list = os_args(&["--literal-pathspecs", "ls-files", "-u", "-z", "--"]);
-        list.push(os_path(path).into_os_string());
+    fn stages(&self, src: &Path) -> Result<Stages> {
+        let list = args(&["ls-files", "-u", "-z"]);
         let listed = self.git.run_bytes_env(src, list, &[])?;
-        let mut stages = BTreeMap::new();
-        // `<mode> <object> <stage>\t<path>`. A directory's name lists what is in it.
+        let mut stages = Stages::new();
+        // `<mode> <object> <stage>\t<path>`
         for entry in crate::nul_paths(&listed) {
             let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
                 continue;
             };
             let meta = String::from_utf8_lossy(&entry[..tab]);
             let mut meta = meta.split(' ').skip(1);
-            if let (Some(object), Some(stage)) = (meta.next(), meta.next())
-                && entry[tab + 1..] == *path
-            {
-                stages.insert(stage.to_string(), object.to_string());
+            if let (Some(object), Some(stage)) = (meta.next(), meta.next()) {
+                let of = stages.entry(entry[tab + 1..].to_vec()).or_default();
+                of.insert(stage.to_string(), object.to_string());
             }
         }
         Ok(stages)
     }
 
-    /// The objects of the common base and of main that the conflicts of `file` were made
-    /// from, where they are known. The base has none where both sides added the file.
+    /// The objects of the common base and of main that the conflicts in `text`, which is
+    /// `file`, were made from; none where they are not known. The base has none where both
+    /// sides added the file.
     fn merged_sides(
         &self,
         src: &Path,
         base: &str,
         file: &Written,
-        (common, theirs): (Option<&[u8]>, Option<&[u8]>),
-    ) -> Result<Option<(Option<String>, String)>> {
-        let mut stages = self.stages(src, &file.path)?;
-        if let (Some(_), Some(theirs)) = (stages.get("2"), stages.get("3")) {
-            let theirs = theirs.clone();
-            return Ok(Some((stages.remove("1"), theirs)));
+        text: &[u8],
+        labels: &Labels,
+        stages: &Stages,
+    ) -> Option<(Option<String>, String)> {
+        let own = stages.get(&file.path)?;
+        if let (Some(_), Some(theirs)) = (own.get("2"), own.get("3")) {
+            return Some((own.get("1").cloned(), theirs.clone()));
         }
         // Both sides renamed the file: each new path has one stage, with the merged text. The
-        // markers name the paths of the sides, and the old one keeps the base's stage.
-        let (Some(common), Some(theirs)) = (common, theirs) else {
-            return Ok(None);
-        };
-        let mut name = std::ffi::OsString::from(format!("{base}:"));
-        name.push(os_path(theirs));
-        let mut find = os_args(&["rev-parse", "--verify", "--quiet"]);
-        find.push(name);
-        let theirs = self.git.output(src, find)?;
-        let common = self.stages(src, common)?.remove("1");
-        Ok(common
-            .filter(|_| theirs.ok)
-            .map(|common| (Some(common), theirs.stdout.trim().to_string())))
+        // markers name the paths of the sides, and the old one keeps the base's stage. A
+        // side's text can quote a marker, so each path is only looked for.
+        let (common, theirs) = labels.paths(text, &file.sizes);
+        let common = common.iter().find_map(|p| stages.get(*p)?.get("1"))?;
+        let theirs = theirs?;
+        let mut list = os_args(&["--literal-pathspecs", "ls-tree", "-z", base, "--"]);
+        list.push(os_path(theirs).into_os_string());
+        let listed = self.git.run_bytes_env(src, list, &[]).ok()?;
+        crate::nul_paths(&listed).find_map(|entry| {
+            let tab = entry.iter().position(|b| *b == b'\t')?;
+            let meta = String::from_utf8_lossy(&entry[..tab]);
+            let object = meta.split_once(" blob ")?.1;
+            (entry[tab + 1..] == *theirs).then(|| (Some(common.clone()), object.to_string()))
+        })
     }
 
     /// Write `base` behind the separator of each conflict in `files`, in the checkout: a
@@ -2041,14 +2042,14 @@ impl Trees {
             return Ok(Labeled::None);
         }
         let labels = self.labels(src, "HEAD", &[base.to_string()], None)?;
+        let stages = self.stages(src)?;
         let mut changed = vec![];
         for file in files {
             let too_large = || Ok(Labeled::TooLarge(whole(&file.path)));
             let Some(text) = self.small_blob(src, &file.object)? else {
                 return too_large();
             };
-            let paths = labels.paths(&text, &file.sizes);
-            let sides = match self.merged_sides(src, base, file, paths)? {
+            let sides = match self.merged_sides(src, base, file, &text, &labels, &stages) {
                 None => None,
                 Some((common, theirs)) => {
                     let common = match common {
@@ -3281,6 +3282,9 @@ fn is_marker(text: &str, size: usize) -> bool {
     })
 }
 
+/// The objects of the unmerged paths, by path and stage.
+type Stages = BTreeMap<Vec<u8>, BTreeMap<String, String>>;
+
 /// A file in which the merge left conflicts, as Git holds it.
 struct Written {
     path: Vec<u8>,
@@ -3377,25 +3381,39 @@ impl Labels {
         sizes.contains(&size).then_some((sign, size))
     }
 
-    /// The paths that the markers in `text` name for the common base and for main. Git writes
-    /// them where the sides have the file at different paths.
+    /// The paths that the markers of the conflicts in `text` name: each one for the common
+    /// base, as a side's text in a conflict can have such a line too, and the one for main.
+    /// Git writes them where the sides have the file at different paths.
     fn paths<'a>(
         &self,
         text: &'a [u8],
         sizes: &std::collections::BTreeSet<usize>,
-    ) -> (Option<&'a [u8]>, Option<&'a [u8]>) {
-        let (mut common, mut theirs) = (None, None);
+    ) -> (Vec<&'a [u8]>, Option<&'a [u8]>) {
+        /// More than a path that Git can check out.
+        const LONGEST: usize = 4096;
+        let path = |line: &'a [u8]| {
+            let at = line.iter().position(|b| *b == b':')?;
+            Some(&line[at + 1..]).filter(|p| p.len() <= LONGEST && !p.contains(&0))
+        };
+        let (mut common, mut theirs) = (vec![], None);
+        let mut open = BTreeMap::<usize, Vec<&'a [u8]>>::new();
         for line in lines_of(text) {
-            let named = match self.sign(line, sizes) {
-                Some((b'|', _)) => &mut common,
-                Some((b'>', _)) => &mut theirs,
-                _ => continue,
-            };
-            if named.is_none() {
-                *named = line
-                    .iter()
-                    .position(|b| *b == b':')
-                    .map(|at| &line[at + 1..]);
+            match self.sign(line, sizes) {
+                Some((b'<', size)) => {
+                    open.entry(size).or_default();
+                }
+                Some((b'|', size)) => {
+                    if let Some(named) = open.get_mut(&size) {
+                        named.extend(path(line));
+                    }
+                }
+                Some((_, size)) => {
+                    if let Some(named) = open.remove(&size) {
+                        common.extend(named);
+                        theirs = theirs.or(path(line));
+                    }
+                }
+                None => {}
             }
         }
         (common, theirs)

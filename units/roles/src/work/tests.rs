@@ -1095,6 +1095,41 @@ fn the_separator_is_found_in_a_long_text_of_one_line() {
     );
 }
 
+/// hgl-ai#5056: a quoted marker names no path outside a conflict, and none that no command
+/// can take.
+#[test]
+fn the_paths_of_the_sides_are_those_that_a_conflict_names() {
+    let main = "a1".repeat(20);
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![],
+        sizes: None,
+    };
+    let paths = |text: &str| {
+        let (common, theirs) = labels.paths(text.as_bytes(), &[7].into());
+        let text = |p: &[u8]| String::from_utf8(p.to_vec()).unwrap();
+        (
+            common.into_iter().map(text).collect::<Vec<_>>(),
+            theirs.map(text),
+        )
+    };
+    let base = "||||||| empty tree";
+    let conflict = |common: &str, theirs: &str| {
+        format!("<<<<<<< HEAD:o\n{base}{common}\n=======\n>>>>>>> {main}{theirs}\n")
+    };
+    let quoted = format!("{base}:../quote\n>>>>>>> {main}:quote\n");
+    let real = conflict(":b: c", ":t");
+    let wanted = (vec!["b: c".to_string()], Some("t".to_string()));
+    assert_eq!(paths(&format!("{quoted}{real}{quoted}")), wanted);
+    for none in [
+        "".to_string(),
+        ":a\0b".into(),
+        format!(":{}", "x".repeat(4097)),
+    ] {
+        assert_eq!(paths(&conflict(&none, &none)), (vec![], None));
+    }
+}
+
 /// hgl-ai#5056: a conflict in the merged text of another one, each with its own size.
 #[test]
 fn a_conflict_in_another_one_leaves_no_separator_without_a_label() {
