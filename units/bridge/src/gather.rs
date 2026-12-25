@@ -764,7 +764,7 @@ pub(super) async fn unwritten(bus: &Bus, doc: &Document, turn: &str, id: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kit::testing::player::Player;
+    use kit::{Clock, testing::player::Player};
 
     fn at(text: &str) -> Time {
         DateTime::parse_from_rfc3339(text).unwrap().to_utc()

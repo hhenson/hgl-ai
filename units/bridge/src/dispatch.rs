@@ -660,7 +660,12 @@ impl SeatRt {
 
     /// Queue a note for this seat, or settle it by what its document says.
     /// `moved`: the place of the note that brought it from another seat.
-    async fn take_in(&mut self, bus: &Bus, d: Delivery, moved: Option<kit::Place>) -> Result<()> {
+    pub(super) async fn take_in(
+        &mut self,
+        bus: &Bus,
+        d: Delivery,
+        moved: Option<kit::Place>,
+    ) -> Result<()> {
         let msg = d.message.as_ref().ok().context("no message")?;
         let to = ways::addressee(&self.cfg.name, msg)?;
         // Redelivery replaces the handle, even while the command is out.
