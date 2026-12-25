@@ -2615,20 +2615,15 @@ mod tests {
     async fn other_work_goes_on_while_a_long_history_is_compared() {
         let names: Vec<String> = (0..10 * PART).map(|n| format!("{n:06}")).collect();
         let given = names[1..].iter().cloned().collect();
-        let turns = Cell::new(0);
-        let other = async {
-            for turn in 1.. {
-                turns.set(turn);
-                tokio::task::yield_now().await;
-            }
-        };
-        let missing = tokio::select! {
-            biased;
-            missing = missing_of(names.clone(), &given) => missing,
-            () = other => unreachable!(),
-        };
-        assert_eq!(missing, BTreeSet::from([names[0].clone()]));
-        assert!(turns.get() >= 10, "{}", turns.get());
+        let mut look = std::pin::pin!(missing_of(names.clone(), &given));
+        // The thread is free for other work after each of these.
+        let mut turns = 0;
+        let missing = std::future::poll_fn(|cx| {
+            turns += 1;
+            look.as_mut().poll(cx)
+        });
+        assert_eq!(missing.await, BTreeSet::from([names[0].clone()]));
+        assert_eq!(turns, 11, "ten parts, and the end");
     }
 
     /// Another asker's `fresh` replaced the run, and was replaced in turn by the run for
