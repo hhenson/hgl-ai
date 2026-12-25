@@ -2543,11 +2543,16 @@ impl FlowScanner<'_> {
         }
         let windows = self.env.windows_at(pos);
         if allow_literal
-            && let Some(lit) =
-                single_literal(self.env.code, self.env.no_comments, self.env.literals, pos, end)
+            && let Some(lit) = single_literal(
+                self.env.code,
+                self.env.no_comments,
+                self.env.literals,
+                pos,
+                end,
+            )
         {
-            let val = PathVal::from_relative(lit, windows)
-                .map(|v| (v, ends_with_sep(lit, windows)));
+            let val =
+                PathVal::from_relative(lit, windows).map(|v| (v, ends_with_sep(lit, windows)));
             return Some((CandidateSet::singleton(val), true));
         }
         if let Some((after, val, dir_ok)) = parse_path_root(self.env, pos) {
@@ -2597,7 +2602,13 @@ impl FlowScanner<'_> {
                 && let Some(parts) = val.resolve(base)
             {
                 let raw = parts.join("/");
-                self.hits.parts(off, &parts, &raw, self.is_build_rs || *dir_ok, !self.is_build_rs);
+                self.hits.parts(
+                    off,
+                    &parts,
+                    &raw,
+                    self.is_build_rs || *dir_ok,
+                    !self.is_build_rs,
+                );
             }
         }
         if set.overflow {
@@ -3050,7 +3061,11 @@ impl FlowScanner<'_> {
                     q += 1;
                 }
                 self.scan_expr(body_start, body_end, &mut arm);
-                cur = if body_end < close { body_end + 1 } else { close };
+                cur = if body_end < close {
+                    body_end + 1
+                } else {
+                    close
+                };
             }
             self.pop_scope(&mut arm);
             arm_states.push(arm);
@@ -3352,8 +3367,10 @@ impl FlowScanner<'_> {
         let bytes = self.env.code.as_bytes();
         let oo_re = re!(r"^(?:(?:std::)?fs::)?OpenOptions::new\s*\(\s*\)");
         let cmd_re = re!(r"^(?:(?:std::)?process::)?Command::new\s*\(");
-        let qual_fs_re = re!("^(?:(?:std::)?fs::(?:File::open|(read|read_to_string|read_dir\
-             |canonicalize|metadata|symlink_metadata|copy))|File::open)\\s*\\(");
+        let qual_fs_re = re!(
+            "^(?:(?:std::)?fs::(?:File::open|(read|read_to_string|read_dir\
+             |canonicalize|metadata|symlink_metadata|copy))|File::open)\\s*\\("
+        );
         let mut pos = start;
         while pos < end {
             pos = rust_source::skip_space(self.env.no_comments, pos);
@@ -3483,14 +3500,9 @@ impl FlowScanner<'_> {
                             continue;
                         }
                         "match" => {
-                            if let Some((b'{', open)) =
-                                find_expr_end(self.env.code, word_end, end)
-                                && let Some(close) = rust_source::matching_delimiter(
-                                    self.env.code,
-                                    open,
-                                    b'{',
-                                    b'}',
-                                )
+                            if let Some((b'{', open)) = find_expr_end(self.env.code, word_end, end)
+                                && let Some(close) =
+                                    rust_source::matching_delimiter(self.env.code, open, b'{', b'}')
                             {
                                 let close = close.min(end);
                                 self.scan_expr(word_end, open, state);
@@ -5195,7 +5207,11 @@ mod tests {
         for (file, body, needle) in [
             ("units/tree/build.rs", overflow_first.as_str(), "`cap`"),
             ("units/tree/build.rs", overflow_last.as_str(), "limit"),
-            ("units/tree/tests/integration.rs", cmd_overflow.as_str(), "limit"),
+            (
+                "units/tree/tests/integration.rs",
+                cmd_overflow.as_str(),
+                "limit",
+            ),
         ] {
             let mut mem = with_unit_reads(None);
             set(&mut mem, file, body);
