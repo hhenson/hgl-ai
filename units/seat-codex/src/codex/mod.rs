@@ -515,7 +515,10 @@ mod tests {
         let root = home.join("logins");
         // The waits in force, and how many of the file's values are bad.
         let load = |settings: &str| {
-            let text = format!("[seat-codex]\nlogins = \"{}\"\n{settings}\n", root.display());
+            let text = format!(
+                "[seat-codex]\nlogins = \"{}\"\n{settings}\n",
+                root.display()
+            );
             std::fs::write(&host, text).unwrap();
             let c = Config::load(&host, &ctx).unwrap();
             let cleanup = c.cleanup();

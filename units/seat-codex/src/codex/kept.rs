@@ -44,7 +44,8 @@ impl Kept {
         match parsed {
             Some(d) if d.is_zero() => {
                 let v = value.map(Value::to_string).unwrap_or_default();
-                self.bad.insert(name, format!("must be greater than 0s: {v}"));
+                self.bad
+                    .insert(name, format!("must be greater than 0s: {v}"));
             }
             Some(d) if usable(&d) => {
                 self.good.insert(name.into(), d);

@@ -1361,7 +1361,11 @@ mod tests {
             "drain_timeout: not a duration",
             "In force: usage_timeout 120s, cleanup_timeout 9s, drain_timeout 4s",
         ] {
-            assert!(settings.detail.contains(part), "{}: {part}", settings.detail);
+            assert!(
+                settings.detail.contains(part),
+                "{}: {part}",
+                settings.detail
+            );
         }
     }
 }
