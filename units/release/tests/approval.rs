@@ -1170,7 +1170,7 @@ impl Github for HookGithub {
     }
 
     async fn opened(&self, repo: &str, from: Time) -> anyhow::Result<Vec<Opened>> {
-        self.inner.opened(repo, from).await
+        Github::opened(&self.inner, repo, from).await
     }
 }
 
@@ -1971,23 +1971,16 @@ async fn waived_proof_and_reviews_name_every_missing_platform_and_landing() {
 #[tokio::test]
 async fn reviews_set_aside_is_preserved_when_receipt_is_revoked() {
     let case = Case::new(Some("none")).await;
+    let _unrev = case.bench.world.land("hgraph", "By hand (#4)", &[]);
+    case.bench.world.merged("hgraph", &head(4));
     case.prepare().await;
+    case.bench.clock.advance(Duration::minutes(15));
+    case.look().await;
+    let msg = case.event(receipt(4, 800, "clean"), "evt.roles.receipt.v2");
+    let place = msg.place.seq;
+    case.bench.preparer().receipt(&msg).await.unwrap();
     let run = case.all_pass().await;
     assert_eq!(run["state"], "publishing");
-
-    // Replace PR #3's landing row with a receipt from `bridge-a`, then revoke `bridge-a`.
-    let key = "doc.release.landing.hgraph.3";
-    let doc = case.bench.unit().doc_get(key).await.unwrap().unwrap();
-    case.bench
-        .unit()
-        .doc_delete(key, doc.revision)
-        .await
-        .unwrap();
-    let msg = case.event(
-        receipt(3, &head(&case.first), "bridge-a", true),
-        "evt.roles.receipt.v2",
-    );
-    case.bench.preparer().receipt(&msg).await.unwrap();
 
     let override_id = new_id();
     case.bench
@@ -2005,18 +1998,11 @@ async fn reviews_set_aside_is_preserved_when_receipt_is_revoked() {
             run["override"] = json!(override_id);
         })
         .await;
-    fs::write(
-        case.bench.file(),
-        format!(
-            "[release.prepare]\nserves = [\"hgraph\"]\n{}\
-             [[landing.revoked]]\nbridge = \"bridge-a\"\nthrough = 999\n",
-            settings_for(Some("none"))
-        ),
-    )
-    .unwrap();
+    let rule = format!("{{ identity = \"bridge.host-b\", through_seq = {place} }}");
+    case.bench.revoked(&rule);
 
     // `reviews` must remain `set_aside` (never overwritten to `open`), and the override
-    // question goes out naming `hgraph#3`.
+    // question goes out naming `hgraph#4`.
     let run = case.look().await;
     assert_eq!(step(&run, "reviews")["state"], "set_aside");
     assert_eq!(run["state"], "asked");
@@ -2025,7 +2011,7 @@ async fn reviews_set_aside_is_preserved_when_receipt_is_revoked() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m.as_str().is_some_and(|s| s.contains("hgraph#3"))),
+            .any(|m| m.as_str().is_some_and(|s| s.contains("hgraph#4"))),
         "{run}"
     );
 }
