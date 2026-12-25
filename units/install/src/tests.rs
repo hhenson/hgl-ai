@@ -59,6 +59,8 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         reload_check_ms: 100,
         other_hosts: vec![],
         remove_hosts: vec![],
+        deploy_agents: vec![],
+        remove_deploy_agents: vec![],
     };
     let paths = Paths::open(&p)?;
     Ok((dir, p, paths, nats_server(true).unwrap()))

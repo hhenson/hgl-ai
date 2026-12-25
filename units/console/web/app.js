@@ -309,11 +309,11 @@ function questionCard(q, alone = false) {
 const cards = () => model.proposals(state.docs, state.status, now());
 const taps = tapping({
   send, touch, signedIn, now, draw: () => draw(true),
-  find: (row) => { const { open, doing, over } = cards(); return [...open, ...doing, ...over].find((p) => p.row === row); },
+  find: (row) => cards().all.find((p) => p.row === row),
 });
 
 const factView = (f) => [h("dt", null, f.name),
-  h("dd", null, f.long ? h("div", { class: "long", tabindex: "0" }, rich(f.says)) : f.block ? h("pre", null, f.says)
+  h("dd", null, f.line ? lineView(f.line) : f.long ? h("div", { class: "long", tabindex: "0" }, rich(f.says)) : f.block ? h("pre", null, f.says)
     : f.code ? h("code", null, f.says) : f.url ? a(f.url, f.says) : prose(f.says))];
 
 /** The end of a proposal's card: its buttons, or how one gets them. */
@@ -332,15 +332,16 @@ function deciding(p, { busy, off, why }) {
     p.touch ? h("small", null, "It changes what the deputy may do, so you touch your passkey again first.") : null, failed);
 }
 
-/** What the deputy proposed or did, as a card. A signed-in reader decides one that waits. */
-function proposalCard(p) {
+/** What the deputy proposed or did, as a card. A signed-in reader decides one that waits. `row`:
+ *  the mark of its row. In a thread the row is the item of the list, which the card is in. */
+function proposalCard(p, row = { "data-row": p.row }) {
   const waits = p.state === "waiting";
   // Also without a sign-in: a card that changes under the reader says so.
   taps.face(p);
   const tap = taps.of(p);
   const head = waits ? "● Proposal for you" : p.by === "table" && p.state === "done" ? "Done by the deputy itself" : p.deputy ? "Proposal of the deputy" : "Your change";
   const tags = [p.act, waits && p.deputy && "by the deputy", `${p.deputy ? "proposed" : "asked"} ${model.when(p.since, now())}`].filter(Boolean).join(", ");
-  return h("article", { class: `card ask${waits ? " open" : ""}`, "data-row": p.row, "data-whole": "" },
+  return h("article", { class: `card ask${waits ? " open" : ""}`, ...row, "data-whole": "" },
     h("p", { class: "tags" }, h("b", null, head), " ", h("small", null, tags)),
     h("h3", null, prose(p.sentence)),
     p.facts.length ? h("dl", { class: "shows" }, p.facts.map(factView)) : null,
@@ -476,6 +477,9 @@ const wayFacts = ({ roles, thread, at }) => h("p", { class: "quiet" }, `For ${li
   thread ? ["Said in ", h("a", { href: threads.address(thread.id) }, prose(thread.title || thread.id)), thread.title ? h("small", null, ` ${thread.id}`) : "", at === null ? "" : `, ${clock(at)}`, "."]
     : `The thread is not stated${at === null ? "" : `, said ${clock(at)}`}.`);
 
+/** A line, on its own card and on the card of a proposal to change it. */
+const lineView = ({ text, ...facts }) => [h("h3", null, prose(text)), wayFacts(facts)];
+
 /** The earlier versions of a line. Each can be put back with a tap, unless `off`. */
 const versions = (id, all, busy, off = false) => h("ol", { class: "versions" }, all.map((v, i) =>
   h("li", null, h("b", null, prose(v.text)), wayFacts(v), v.from === null ? null : h("small", null, `Held from ${clock(v.from)}`),
@@ -483,10 +487,10 @@ const versions = (id, all, busy, off = false) => h("ol", { class: "versions" }, 
 
 const shownAs = (id, line) => ({ "data-id": id, "data-shown": JSON.stringify(line) });
 
-function wayCard({ id, line, text, earlier, ...facts }) {
+function wayCard({ id, line, earlier, ...says }) {
   const { busy } = tries.get(draftOf(id)) ?? {};
   return h("li", { class: "card ask", "data-row": id, ...shownAs(id, line) },
-    h("h3", null, prose(text)), wayFacts(facts),
+    lineView(says),
     wayEnd(id, wayButton(id, "edit", "Correct it", { busy }), " ", wayButton(id, "out", "Take it out", { busy })),
     earlier.length ? fold(`way ${id}`, some(earlier.length, "earlier version"), versions(id, earlier, busy)) : null);
 }
@@ -754,8 +758,8 @@ function tasksView() {
     h("div", { class: open.length || shown.length ? "beside even" : null, "data-part": "status" }, status, open.length || shown.length ? h("section", null,
       open.length ? questionCard(open[0]) : null,
       open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null,
-      h("div", { "data-part": "proposals" }, shown.map(proposalCard)),
-      older.length ? fold("proposals", `${some(older.length, "more proposal")} of the last day`, older.map(proposalCard)) : null) : null),
+      h("div", { "data-part": "proposals" }, shown.map((p) => proposalCard(p))),
+      older.length ? fold("proposals", `${some(older.length, "more proposal")} of the last day`, older.map((p) => proposalCard(p))) : null) : null),
     h("div", { class: "beside", "data-part": "work" },
       h("section", null, h("h2", null, "Active tasks ", h("small", null, active.length ? `${active.length}, ${active[0].person ? "those that wait for a person, then " : ""}the nearest to landing first` : "")),
         activeList(active, "short"),
@@ -1340,6 +1344,9 @@ const messageView = (m, goal) =>
     m.left_out ? h("small", null, "Pasted text was left out here.") : null,
     m.links?.length ? h("small", null, "From: ", m.links.map((x, i) => [i ? ", " : "", recordLink(x.to, x.text || x.to)])) : null);
 
+/** A proposal's card between the messages. As a message it holds no list under the pointer. */
+const cardInThread = (p) => h("li", { class: "act", "data-row": p.row }, proposalCard(p, { "data-free": "" }));
+
 const further = (t, shown, way) => {
   if (!shown[way]) return null;
   if (!threads.edge(shown, way)) return h("p", { class: "quiet", "data-part": way }, `${shown[way]} ${way} not shown.`);
@@ -1351,6 +1358,7 @@ function threadView({ thread: id, message: goal }) {
   const { open, over } = model.questions(state.docs, state.status);
   const q = [...open, ...over].find((x) => x.id === id);
   const decisions = doc?.decisions ?? [];
+  const rows = threads.placed(shown, cards().all.filter((p) => p.thread === id));
   return [
     h("p", null, h("a", { href: "#threads" }, "← Threads")),
     q ? h("div", { class: "cards" }, questionCard(q, true)) : h("h2", { class: "title" }, doc ? prose(doc.title) : id, " ", h("small", null, doc ? about(doc) : "")),
@@ -1359,7 +1367,7 @@ function threadView({ thread: id, message: goal }) {
     h("section", { class: "cards", "data-part": "messages" }, h("h2", null, "Messages"),
       t.why ? h("p", { class: "failed", role: "alert", "data-part": "why" }, "▲ ", t.why, " ", t.failed ? h("button", { type: "button", "data-retry": "" }, "Try again") : null) : null,
       further(t, shown, "older"),
-      shown.messages.length ? h("ol", { class: "thread", id: "messages" }, shown.messages.map((m) => messageView(m, goal)))
+      rows.length ? h("ol", { class: "thread", id: "messages" }, rows.map((r) => (r.card ? cardInThread(r.card) : messageView(r.message, goal))))
         : h("p", { class: "empty card" }, noMessage(t, doc)),
       further(t, shown, "newer"),
       doc ? chatEnd(doc) : null),

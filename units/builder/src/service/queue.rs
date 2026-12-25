@@ -293,7 +293,32 @@ impl Worker {
         }
     }
 
+    /// Start no queued build from now on. Those that run go on, and requests are answered
+    /// until the service has stopped.
+    pub(crate) fn close(&self) {
+        self.closing.cancel();
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.is_cancelled()
+    }
+
+    pub(crate) async fn closed(&self) {
+        cancelled(&self.closing).await;
+    }
+
+    /// End the builds that run as not run.
+    pub(crate) fn end_running(&self) {
+        self.close();
+        self.ending.cancel();
+    }
+
+    pub(crate) async fn ended_running(&self) {
+        cancelled(&self.ending).await;
+    }
+
     pub fn quiesce(&self) {
+        self.close();
         self.shutdown.cancel();
     }
 
@@ -323,7 +348,7 @@ impl Worker {
         let wake = stop.clone();
         let _end = cancel.hook(move || wake.notify_one());
         let wake = stop.clone();
-        let _shutdown = self.shutdown.hook(move || wake.notify_one());
+        let _closing = self.closing.hook(move || wake.notify_one());
         let host = self.lane.cfg.host.clone();
         let (tree, turn) = (tree(&d.value), turn(&d.value));
         let in_tree = match &tree {
@@ -354,7 +379,7 @@ impl Worker {
         let mut row = Row::of(d);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
-            if self.shutdown.is_cancelled() {
+            if self.closing.is_cancelled() {
                 return Ok(None);
             }
             if let Some(gate) = h.doc_get(&control).await? {
@@ -387,21 +412,9 @@ impl Worker {
             if row.doc.value["unit"] == "release"
                 && let Some(input) = self.replaced_input(h, &row.doc.value).await?
             {
-                let mut updates = h.doc_watch(&key(&input)).await?;
-                let ended = async {
-                    loop {
-                        tokio::select! {
-                            () = stop.notified() => return Ok(()),
-                            row = updates.next() => {
-                                if !pending(&row.context("build stream ended")??.value) {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                };
+                let ended = self.replacement_changed(h, &input, &stop);
                 let asker = self.slots.ask(asked, turn, Ask::Inputs);
-                let why = |what| why(what, &input);
+                let why = |what| why(what, &input.id);
                 self.wait_for(h, &mut row, &asker, why, ended).await?;
                 continue;
             }
@@ -412,7 +425,7 @@ impl Worker {
             let (tree, slot) = self
                 .wait_for(h, &mut row, &asker, |what| why(what, ""), taken)
                 .await?;
-            if self.shutdown.is_cancelled() {
+            if self.closing.is_cancelled() {
                 return Ok(None);
             }
             // An input can have been replaced while this waited, and its new build needs
@@ -424,16 +437,19 @@ impl Worker {
                 continue;
             }
             self.settle(h, &mut row).await?;
+            // The hub's answers above can have taken long enough for a stop to come.
+            if self.closing.is_cancelled() {
+                return Ok(None);
+            }
             waits_no_more(&mut row.doc.value);
             row.doc.value["status"] = "running".into();
             self.save(h, row.doc).await?;
-            if h.doc_get(&control)
-                .await?
-                .is_none_or(|v| v.value["state"] == "active")
-            {
+            let control = h.doc_get(&control).await?;
+            let active = control.is_none_or(|v| v.value["state"] == "active");
+            if active && !self.closing.is_cancelled() {
                 return Ok(Some((tree, slot)));
             }
-            // Drain may have arrived while the claim was in flight.
+            // A drain or a stop may have arrived while the claim was in flight.
             // No tree or execution has started. Restore the queued job.
             row.doc.value["status"] = "queued".into();
             self.save(h, row.doc).await?;

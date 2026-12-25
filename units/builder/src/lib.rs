@@ -20,6 +20,9 @@ pub mod log;
 pub mod parse;
 pub mod placement;
 pub mod procs;
+#[cfg(all(test, feature = "integration"))]
+#[path = "../tests/support/program.rs"]
+mod program;
 pub mod recipe;
 pub mod render;
 pub mod request;

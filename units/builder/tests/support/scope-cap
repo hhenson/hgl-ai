@@ -1,0 +1,19 @@
+#!/bin/sh
+# The cap of the built program (tests/serve.rs). It says that it ran the command in a
+# scope: on Linux only that, with an empty slice, proves that a former command has ended.
+if [ "$1" = health ]; then
+  printf '%s\n' '{"unit":"cap","version":"1","checks":[]}'
+  exit 0
+fi
+while [ "$1" != -- ]; do shift; done
+shift
+result() {
+  trap '' TERM
+  printf '{"cap":"result","started":true,"method":"scope","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":%s,"peak_bytes":67108864}\n' "$1" "$1" "$2" >&2
+  exit "$1"
+}
+trap 'kill "$child" 2>/dev/null; wait "$child"; result 143 true' TERM
+"$@" &
+child=$!
+wait "$child"
+result "$?" false

@@ -51,18 +51,22 @@ exec run/program "$@"
         let work = self.root.join("layers").join(repo);
         fs::create_dir_all(work.join(file).parent().unwrap()).unwrap();
         self.git.run(&work, ["init", "-q", "-b", "main"]).unwrap();
-        let commits = texts.map(|text| {
-            fs::write(work.join(file), text).unwrap();
-            self.git.run(&work, ["add", "."]).unwrap();
-            self.git
-                .run(&work, ["commit", "-q", "-m", "layer"])
-                .unwrap();
-            let head = self.git.run(&work, ["rev-parse", "HEAD"]).unwrap();
-            head.trim().to_owned()
-        });
+        let commits = texts.map(|text| self.lands(repo, file, text));
         let url = format!("{}/layers/{{repo}}", self.root.display());
         self.host_file(&format!("[roles]\nclone_url = '{url}'\n"));
         commits
+    }
+
+    /// Land `file` with `text` on that repository's `main`.
+    pub fn lands(&self, repo: &str, file: &str, text: &str) -> String {
+        let work = self.root.join("layers").join(repo);
+        fs::write(work.join(file), text).unwrap();
+        self.git.run(&work, ["add", "."]).unwrap();
+        self.git
+            .run(&work, ["commit", "-q", "-m", "layer"])
+            .unwrap();
+        let head = self.git.run(&work, ["rev-parse", "HEAD"]).unwrap();
+        head.trim().to_owned()
     }
 
     pub fn host_file(&self, text: &str) {

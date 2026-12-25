@@ -75,8 +75,9 @@ pub struct Job {
     pub layer: std::cell::OnceCell<crate::lines::Place>,
     /// The layers that its session starts from.
     #[serde(skip)]
-    pub base: std::cell::OnceCell<Vec<crate::base::Layer>>,
-    /// The versions of the base layers to read. Without one it is `main`'s.
+    pub base: std::cell::OnceCell<crate::base::Base>,
+    /// The versions of the base layers that the session has. A new session reads them at
+    /// these, and without one at `main`'s.
     #[serde(default)]
     pub layers: Value,
     /// A control seat's open topics.
@@ -104,6 +105,9 @@ pub struct Job {
     /// The deputy's messages, whole, that the turn read beside that record.
     #[serde(skip)]
     pub whole: std::cell::OnceCell<Vec<Value>>,
+    /// What the deputy's message may link.
+    #[serde(skip)]
+    pub reads: crate::links::Reads,
     /// When the seat's last turn started.
     pub since: Option<String>,
     pub ways: Option<crate::deputy::Ways>,

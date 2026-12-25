@@ -1,4 +1,4 @@
-//! An answer from the real program over the real hub: the console's own key may send it.
+//! An answer from the unit's program over the real hub: the console's own key may send it.
 
 use std::{fs, sync::Arc};
 

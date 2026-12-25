@@ -338,7 +338,7 @@ mod unreadable {
 /// A service as its own process under a service manager (hgl-ai#4068).
 #[cfg(target_os = "linux")]
 mod ready {
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::sync::Arc;
 
     use hgl_ai_kit::command::{self, Command, Done};
@@ -386,10 +386,16 @@ mod ready {
     #[tokio::test]
     async fn a_service_tells_the_socket_of_its_environment_and_hands_it_to_no_child() {
         let dir = OwnedDir::new("kit-ready").unwrap();
-        // By a descriptor of the directory: a socket's address holds about 100 bytes.
+        // By a descriptor of the directory: a socket's address holds about 100 bytes. The
+        // tester's sandbox takes only a process's own `self/fd`, so the service inherits this
+        // descriptor: a duplicate stays open across exec.
         let open = std::fs::File::open(dir.path()).unwrap();
-        let (pid, fd) = (std::process::id(), open.as_raw_fd());
-        let name = format!("/proc/{pid}/fd/{fd}/notify");
+        // SAFETY: `dup` takes a descriptor that `open` holds.
+        let fd = unsafe { libc::dup(open.as_raw_fd()) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `fd` is open and nothing else owns it.
+        let open = unsafe { OwnedFd::from_raw_fd(fd) };
+        let name = format!("/proc/self/fd/{}/notify", open.as_raw_fd());
         let manager = tokio::net::UnixDatagram::bind(&name).unwrap();
         let mut service = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["ready::kit_ready_service", "--exact", "--nocapture"])

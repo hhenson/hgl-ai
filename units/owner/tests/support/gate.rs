@@ -144,7 +144,7 @@ impl Gate {
     }
 
     /// [`Gate::forge`], which gives no reply where there is none.
-    fn forge_or_not(&self, reply: impl Fn(&Message) -> Option<Reply> + Send + 'static) {
+    pub(super) fn forge_or_not(&self, reply: impl Fn(&Message) -> Option<Reply> + Send + 'static) {
         self.answers("forge", reply);
     }
 
@@ -176,7 +176,7 @@ impl Gate {
         });
     }
 
-    async fn writes(&self, n: usize) -> Vec<(String, Value, Value)> {
+    pub(super) async fn writes(&self, n: usize) -> Vec<(String, Value, Value)> {
         self.asked(WRITE, n).await
     }
 
@@ -1114,7 +1114,7 @@ impl Gate {
     }
 
     /// The owner's request `id` once more, as after a stop before its reply.
-    async fn again(&self, id: &str) -> store::Result<store::Outcome> {
+    pub(super) async fn again(&self, id: &str) -> store::Result<store::Outcome> {
         let all = self.fleet.sent_requests();
         let msg = all.iter().find(|m| m.env.id == id).unwrap();
         let limits = Live::default().refresh().limits();
