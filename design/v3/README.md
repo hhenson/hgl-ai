@@ -364,8 +364,9 @@ the owner any that should be the owner's.
     changes. Which control roles distil when a topic closes is a row of the rules
     document: the architect and the designer first (hgl-ai#2451, question 7). For the
     others the closing note clears the topic with no model run.
-21. **"With the role"** is read as one file for each role, in a repository. A row of the
-    rules document names the place. No layer's text is in the code of hgl-ai.
+21. **"With the role"** is read as one file for each role, beside the core in the wrapper.
+    A row of the rules document names the place. No layer's text is in hgl-ai, but for its
+    own project's: hgl-ai is a tool for any project, and these texts are about ours.
 22. **The index of open topics is not written in a layer.** Decision 12 puts it in the
     base. A list that changes with every topic would change the layer with no reviewed
     change, and would break the order that the cache needs. So the seat's own document
@@ -374,17 +375,18 @@ the owner any that should be the owner's.
     would add to a layer. Its clearing sends that on as a `distil` note, with no model
     run, and the architect proposes the change or not. No note is sent where the worker
     had no line. The note names the layer and no task, so it opens no topic: its turn
-    has a session of its own, which is forgotten at its end. How the notes are gathered
-    is open (hgl-ai#2451, question 8). A proposal, the architect's here or a seat's at
+    has a session of its own, which is forgotten at its end. The notes of a day go into
+    one turn (hgl-ai#2451, question 8). A proposal, the architect's here or a seat's at
     a topic's close, pushes nothing: it opens a task for the change, and the turn that
     writes the change is a turn of that task, so its writer is on record.
-24. **A layer's cap and owner are stated at the head of its file.** So `checks layers`
+24. **A layer's cap and keeper are stated at the head of its file.** So `checks layers`
     needs the file only, and raising a cap is a reviewed change. It counts tokens in one
-    stated way, which is no vendor's. The first caps are the owner's to set.
-25. **Two things are not drawn.** How the operator's check of a change to the
-    architect's layer reaches the lander: the operator is no seat and states no
-    sign-off. And which unit owns `hgl-ai backtest`: neither `design/` nor v3 has it.
-    Each is an open point on a task that follows.
+    stated way, which is no vendor's: 4 bytes are one, rounded up. The first caps are the
+    owner's to set.
+25. **One thing is not drawn:** how the operator's check of a change to the architect's
+    layer reaches the lander. The operator is no seat and states no sign-off. It is with
+    the owner (hgl-ai#2451, question 1). The back-test is **roles**', and is built when a
+    layer passes three quarters of its cap. v2 has the command for two other roles.
 26. **The task's text is a document.** A new session needs the issue, its thread and the
     findings, and a note expires. **state** keeps them as `doc.state.thread.<repo>.<n>`,
     and the bridge gives them with the turn request, with the handoff record.
