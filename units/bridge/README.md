@@ -273,7 +273,9 @@ No host file can set `played`, which answers a test's readings of a login in pla
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
-`late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
+`late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30),
+`seat_lease_s` (120, at least that: how long another host's control seat is left alone after
+its last write), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
@@ -971,6 +973,9 @@ whether a helper is bound to the task. It ends the wait and starts the asker's t
 An ask that is still a draft, or whose report is already queued here, is left alone.
 A report that comes later starts a turn as any other note does.
 The coordinator's `note.report.v3`, its refusal of the ask, ends the wait at once.
+Either word may state no work. A build or a run that it does state has to be the one
+that was asked about, as roles checks too: by the ask's row, or for an older row by the
+event that asked. Otherwise the word is held as a report that is not proven (#5190).
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).
