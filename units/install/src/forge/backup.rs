@@ -9,7 +9,7 @@ use crate::{
     sys::{Cmd, RealSystem, System},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::Check;
+use hgl_ai_kit::{Check, clock::parse_stamp};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -62,9 +62,19 @@ struct LatestDump {
     /// Absent in a manifest of a backup that has no repositories.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     directories: BTreeSet<PathBuf>,
+    /// The files of `repos/` that their owner may run, such as hooks.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    executables: BTreeSet<PathBuf>,
 }
 
 impl LatestDump {
+    /// The same but for the time, which a copy has of its own.
+    fn same_contents(&self, other: &Self) -> bool {
+        self.files == other.files
+            && self.directories == other.directories
+            && self.executables == other.executables
+    }
+
     fn repositories(&self) -> impl Iterator<Item = &PathBuf> {
         self.directories.iter().filter(|d| d.iter().count() == 3)
     }
@@ -120,6 +130,9 @@ impl LatestDump {
                 name.display()
             );
             let sum = sha256_file(&root.join(&name))?;
+            if m.mode() & 0o100 != 0 {
+                self.executables.insert(name.clone());
+            }
             self.files.insert(name, sum);
         }
         Ok(())
@@ -187,6 +200,7 @@ fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
         unix_secs,
         files,
         directories: BTreeSet::new(),
+        executables: BTreeSet::new(),
     };
     if present(&root.join(REPOS))? {
         dump.add_repositories(root, Path::new(REPOS), root.metadata()?.dev())?;
@@ -242,14 +256,16 @@ fn verify_repositories(system: &impl System, root: &Path, dump: &LatestDump) -> 
         let cmd = sqlite(
             root,
             "PRAGMA trusted_schema=OFF;
-              SELECT lower(owner_name) || '/' || lower_name || '.git' FROM repository;",
+              SELECT coalesce(lower(owner_name), '') || '/' || coalesce(lower_name, '')
+              || '.git' FROM repository;",
         )
         .bounded_output(LIMIT);
         let named = system.run(&cmd).context("cannot list the repositories")?;
         ensure!(named.ok(), "cannot list the repositories");
+        let held: BTreeSet<_> = dump.repositories().map(PathBuf::as_path).collect();
         for name in named.stdout.lines() {
             ensure!(
-                dump.directories.contains(&Path::new(REPOS).join(name)),
+                held.contains(Path::new(REPOS).join(name).as_path()),
                 "repos/ has no {name}, which the database names"
             );
         }
@@ -313,7 +329,7 @@ fn verify(from: &File, dump: &LatestDump, pin: &str) -> Result<Verified> {
     } else {
         let latest: LatestDump = serde_json::from_slice(&bytes)?;
         ensure!(
-            latest.files == dump.files && latest.directories == dump.directories,
+            latest.same_contents(dump),
             "backup contents differ from manifest"
         );
         Some(latest.unix_secs)
@@ -411,16 +427,14 @@ fn make(to: &File, dir: &Path) -> Result<File> {
 }
 
 // Capture and recovery share the same no-overwrite copy.
-fn copy(from: &Path, to: &File, name: &Path) -> Result<()> {
+fn copy(from: &Path, to: &File, name: &Path, executable: bool) -> Result<()> {
     let parent = make(to, name.parent().context("no parent")?)?;
     let mut input = source(&from.join(name))?;
-    // A repository's hooks stay executable.
-    let hook = name.starts_with(REPOS) && input.metadata()?.mode() & 0o100 != 0;
     let mut out = File::from(openat(
         &parent,
         name.file_name().context("missing file name")?,
         OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
-        if hook {
+        if executable {
             Mode::RWXU
         } else {
             Mode::RUSR | Mode::WUSR
@@ -535,16 +549,6 @@ fn carry(
         !src.starts_with(&dst) && !dst.starts_with(&src),
         "need a separate destination"
     );
-    if expected.is_some() {
-        // The lock is held, so the stage of another restore is one that was cut off.
-        for entry in fs::read_dir(&dst)? {
-            let entry = entry?;
-            let stage = entry.file_name().to_string_lossy().starts_with(STAGE);
-            if stage && entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            }
-        }
-    }
     ensure!(
         replace || fs::read_dir(&dst)?.next().is_none(),
         "need a separate empty private destination"
@@ -572,15 +576,12 @@ fn carry(
         make(&into, dir)?;
     }
     for name in dump.files.keys() {
-        copy(&src, &into, name)?;
+        copy(&src, &into, name, dump.executables.contains(name))?;
     }
     for (step, dir) in [("copy", target), ("source", src.as_path())] {
         let (after, seen) = capture(dir)?;
         inventory.verify_capture(step, &seen)?;
-        ensure!(
-            dump.files == after.files && dump.directories == after.directories,
-            "snapshot changed during copy"
-        );
+        ensure!(dump.same_contents(&after), "snapshot changed during copy");
     }
     if let Some(pin) = expected {
         verify(&from, &dump, pin)?;
@@ -595,54 +596,52 @@ fn carry(
     Ok((digest(&bytes), aside))
 }
 
-/// `YYYYMMDDTHHMMSSZ`, in UTC. The order of these names is that of their times.
-fn timestamped(name: &str) -> bool {
-    name.len() == 16
-        && name.bytes().enumerate().all(|(i, b)| match i {
-            8 => b == b'T',
-            15 => b == b'Z',
-            _ => b.is_ascii_digit(),
-        })
-}
-
-/// Remove all but the newest `keep` complete backups that `dir` holds under a time as
-/// their name. Anything else there stays.
+/// Remove the backups that `dir` holds under a time as their name, `YYYYMMDDTHHMMSSZ`
+/// in UTC, but for the newest `keep`. Each that counts or goes is first checked against
+/// its own manifest, under its lock. Anything else there stays, and takes no other's
+/// place.
 pub fn prune(dir: &Path, keep: usize) -> Result<()> {
     ensure!(keep > 0, "keep at least one backup");
     let held = files::DirectoryLock::acquire(files::directory(dir, false)?)?;
-    let mut whole = vec![];
+    let mut names = vec![];
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !timestamped(&name) || !entry.file_type()?.is_dir() {
-            continue;
-        }
-        if present(&entry.path().join(MANIFEST))? {
-            whole.push(name);
-        } else {
-            report!("left {name}, which has no manifest");
+        if let Ok(name) = entry.file_name().into_string()
+            && parse_stamp(&name).is_some()
+            && entry.file_type()?.is_dir()
+        {
+            names.push(name);
         }
     }
-    whole.sort();
-    let Some(old) = whole.len().checked_sub(keep).filter(|n| *n > 0) else {
-        return Ok(());
+    // The order of these names is that of their times.
+    names.sort();
+    // Its own manifest is no pin, but shows what was lost, changed or added since.
+    let check = |path: &Path| -> Result<files::DirectoryLock> {
+        let lock = files::DirectoryLock::acquire(files::directory(path, false)?)?;
+        let pin = digest(&files::read_at(&lock, MANIFEST, LIMIT)?);
+        verify(&lock, &capture(path)?.0, &pin)?;
+        // The one file that an inventory of a store leaves out.
+        ensure!(
+            !present(&path.join("store/nats.pid"))?,
+            "unexpected snapshot entry"
+        );
+        Ok(lock)
     };
-    // Its own manifest is no pin, but shows a backup that lost files since.
-    let check = |name: &str| -> Result<()> {
+    let mut kept = 0;
+    for name in names.iter().rev() {
         let path = dir.join(name);
-        let from = files::DirectoryLock::acquire(files::directory(&path, false)?)?;
-        let pin = digest(&files::read_at(&from, MANIFEST, LIMIT)?);
-        verify(&from, &capture(&path)?.0, &pin)?;
-        Ok(())
-    };
-    let newest = &whole[whole.len() - 1];
-    check(newest).with_context(|| format!("{newest} is not whole, so nothing is removed"))?;
-    for name in &whole[..old] {
+        let lock = match check(&path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                report!("left {name}, which is no whole backup or is in use: {e:#}");
+                continue;
+            }
+        };
+        if kept < keep {
+            kept += 1;
+            continue;
+        }
         let remove = || -> Result<()> {
-            let path = dir.join(name);
-            let lock = files::DirectoryLock::acquire(files::directory(&path, false)?)?;
             // Cut off after this, it no longer counts as a backup.
             unlinkat(&*lock, MANIFEST, AtFlags::empty())?;
             lock.sync_all()?;
@@ -677,22 +676,8 @@ mod tests {
     fn a_manifest_without_repositories_reads_and_writes_as_before() {
         let old = r#"{"unix_secs":7,"files":{"forge.db":"00"}}"#;
         let dump: LatestDump = serde_json::from_str(old).unwrap();
-        assert!(dump.directories.is_empty());
+        assert!(dump.directories.is_empty() && dump.executables.is_empty());
         assert_eq!(serde_json::to_string(&dump).unwrap(), old);
-    }
-
-    #[test]
-    fn only_a_time_names_a_backup_that_may_go() {
-        assert!(timestamped("20261225T112037Z"));
-        for name in [
-            "",
-            "20261225",
-            "20261225T112037",
-            "20261225t112037Z",
-            "store",
-        ] {
-            assert!(!timestamped(name), "{name}");
-        }
     }
 
     #[test]
@@ -826,7 +811,16 @@ mod fixtures {
         assert_eq!(mode & 0o777, 0o700);
         let log = |root: &Path| git(&root.join(REPO), &["log", "--format=%H %s", "main"]);
         assert_eq!(log(&back), log(&src));
-        // A directory with no file in it is part of the backup.
+        // Whether a hook runs is part of the backup, and not taken from the mount.
+        let hook = off.join(REPO).join("hooks/update");
+        assert!(manifest.executables.contains(hook.strip_prefix(&off)?));
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o600))?;
+        let unset = private(root.join("unset"));
+        assert!(transfer(&off, &unset, Some(&pin)).is_err());
+        assert_eq!(practise(&off, &pin, root).level, Level::Fail);
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+        transfer(&off, &unset, Some(&pin))?;
+        // So is a directory with no file in it.
         fs::remove_dir(off.join(REPO).join("refs/heads"))?;
         assert!(transfer(&off, &private(root.join("cut")), Some(&pin)).is_err());
 
@@ -885,7 +879,13 @@ mod fixtures {
              INSERT INTO repository VALUES ('Example','active',0),('Example','other',0);",
         );
         refused("no example/other.git");
-        run("DELETE FROM repository WHERE lower_name = 'other'");
+        let only = "DELETE FROM repository
+                    WHERE owner_name IS NOT 'Example' OR lower_name IS NOT 'active';";
+        for row in ["(NULL,'active',0)", "('Example',NULL,0)", "('','',0)"] {
+            run(&format!("{only} INSERT INTO repository VALUES {row};"));
+            refused("which the database names");
+        }
+        run(only);
         transfer(&src, &none, None)
     }
 
@@ -951,14 +951,15 @@ mod fixtures {
         after.retain(|path, _| !path.starts_with(&aside));
         assert!(after == tree(&off));
 
-        // The stage of a restore that was killed does not stand in the way.
+        // Nothing says whose a directory like a stage is, so none is removed.
         let back = private(root.join("back"));
-        put(
-            &private(back.join(".restore-dead")).join("forge.zip"),
-            "half",
-        );
-        transfer(&off, &back, Some(&pin))?;
-        assert!(tree(&back) == tree(&off));
+        put(&private(back.join(".restore-notes")).join("mine"), "notes");
+        let before = tree(&back);
+        assert!(transfer(&off, &back, Some(&pin)).is_err());
+        assert!(replace(&off, &back, &"0".repeat(64)).is_err());
+        assert!(tree(&back) == before);
+        replace(&off, &back, &pin)?;
+        assert_eq!(fs::read(back.join(".restore-notes/mine"))?, b"notes");
         Ok(())
     }
 
@@ -1009,6 +1010,8 @@ mod fixtures {
         put(&private(day(5)).join("forge.zip"), "half");
         back_up(&src, all.join("by-hand"));
         symlink(day(4), day(6))?;
+        // No such time.
+        back_up(&src, all.join("20261332T250000Z"));
         let held = || -> BTreeSet<PathBuf> {
             let entries = all.read_dir().unwrap();
             entries.map(|e| e.unwrap().path()).collect()
@@ -1017,19 +1020,31 @@ mod fixtures {
         assert!(prune(&all, 0).is_err());
         prune(&all, 4)?;
         assert_eq!(held(), before);
-        // The newest has to be good before an older one goes.
-        put(&day(4).join("forge.zip"), "lost");
-        assert!(prune(&all, 2).is_err());
+        // One that is not whole takes no place of one that is: 4, 2 and 1 are three.
+        put(&day(3).join("forge.zip"), "lost");
+        prune(&all, 3)?;
         assert_eq!(held(), before);
-        put(&day(4).join("forge.zip"), "one");
+        put(&day(3).join("forge.zip"), "one");
+        // What is no backup, or holds more than one, stays as it is.
+        let manifest = fs::read_to_string(day(1).join(MANIFEST))?;
+        put(&day(1).join(MANIFEST), "{bad");
+        put(&day(2).join("notes"), "mine");
+        let trees = [tree(&day(1)), tree(&day(2))];
+        prune(&all, 1)?;
+        assert!(trees == [tree(&day(1)), tree(&day(2))]);
+        let mut left = before.clone();
+        left.remove(&day(3));
+        assert_eq!(held(), left);
+        put(&day(1).join(MANIFEST), &manifest);
+        fs::remove_file(day(2).join("notes"))?;
         // One that is being read stays.
         let lock = files::DirectoryLock::acquire(File::open(day(1))?)?;
-        assert!(prune(&all, 2).is_err());
-        drop(lock);
-        assert_eq!(held(), before);
         prune(&all, 2)?;
-        let gone: BTreeSet<_> = before.difference(&held()).cloned().collect();
-        assert_eq!(gone, BTreeSet::from([day(1), day(2)]));
+        assert_eq!(held(), left);
+        drop(lock);
+        prune(&all, 2)?;
+        left.remove(&day(1));
+        assert_eq!(held(), left);
         Ok(())
     }
 

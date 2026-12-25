@@ -50,6 +50,7 @@ fn main() -> io::Result<()> {
         "scheduler",
         "owner",
         "notifier",
+        "seat",
     ] {
         let dir = root.join(owner);
         println!("cargo:rerun-if-changed={}", dir.display());

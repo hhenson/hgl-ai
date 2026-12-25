@@ -1724,9 +1724,10 @@ mirror borrows nothing: no alternates, no shallow or partial clone. Each
 passes `git fsck` and has refs if it has objects. With `forge.db`, every
 repository that the database names must be there. If old history has a flaw
 that `git fsck` refuses, set `fsck.<msg-id>` in that mirror's `config`, which
-the backup keeps. The manifest records each file's SHA-256 and each directory
-of `repos/`. A backup without `repos/` has the same manifest as before, and
-older backups still restore. An older `install` refuses a backup with `repos/`.
+the backup keeps. The manifest records each file's SHA-256 and, of `repos/`,
+each directory and which files are executable. A backup without `repos/` has
+the same manifest as before, and older backups still restore. An older
+`install` refuses a backup with `repos/`.
 
 1. Run `install backup SRC DEST` with an empty private destination on an
    operator-mounted off-host volume. Keep the printed manifest SHA-256
@@ -1749,8 +1750,9 @@ older backups still restore. An older `install` refuses a backup with `repos/`.
    into an empty private recovery directory. Age never prevents recovery.
    Older file-map manifests remain restorable but cannot prove freshness.
    The whole backup is copied to `.restore-ID` in DEST and checked there
-   (digests, hub store, SQLite, Git) before anything is moved into place. The
-   next restore removes a stage that was cut off.
+   (digests, hub store, SQLite, Git) before anything is moved into place. If the
+   command is killed, remove that stage by hand: no restore removes a
+   directory that it did not make.
    With `--replace`, DEST may hold live data in the layout of a backup. Stop
    its servers first. What the backup replaces, with the old database's
    journals, moves to `.replaced-ID` in DEST and is never deleted. Other
@@ -1760,9 +1762,10 @@ older backups still restore. An older `install` refuses a backup with `repos/`.
    is then spread over the `.replaced-ID` directories.
 4. To limit how many are kept, name each DEST by its UTC time,
    `YYYYMMDDTHHMMSSZ`, in one private (0700) directory, and run
-   `install prune-backups DIR --keep COUNT`. It removes the oldest complete
-   backups. It first checks the newest against its own manifest and removes
-   nothing if that fails. Backups without a manifest and other names stay.
+   `install prune-backups DIR --keep COUNT`. It keeps the newest
+   COUNT and removes the older ones. It first checks each whole against its own
+   manifest, so a run reads them all. One that is damaged, in use or holds
+   anything else is reported, stays and does not count. Other names stay.
 
 The commands never provision, stop or import a server. The integration
 fixture restores a disposable SQLite repository table and restarts an
