@@ -367,7 +367,8 @@ the command that gets past it.
 - `--host HOST` keeps only that host and the seats and notes served by it; `--seat SEAT`
   keeps only matching seats and waiting notes (control, worker, or topic seat key);
   `--waiting` keeps only waiting notes and hosts that are away or have a waiting note or
-  non-idle seat. Each option takes `--flag VALUE` or `--flag=VALUE`.
+  non-idle seat. `--host` and `--seat` take either `--flag VALUE` or `--flag=VALUE`;
+  `--waiting` is a bare flag.
 
 A note's way acts on its document at the revision `--at` (`none`: it has no document
 yet), and a refusal states the one that it has now. `notes` is the health check of that

@@ -1005,6 +1005,20 @@ fn filter_results(
             view.host_of(&seat).map(str::to_owned)
         })
         .collect();
+    let active_hosts: BTreeSet<String> = view
+        .seats
+        .iter()
+        .filter_map(|(name, (value, _))| {
+            if is_over(value) || (!value["turn"].is_object() && asks(value).next().is_none()) {
+                return None;
+            }
+            let seat = seat::parts(name).ok()?;
+            if !matches_seat(view, filter, &seat) {
+                return None;
+            }
+            view.host_of(&seat).map(str::to_owned)
+        })
+        .collect();
     let topic_host = filter
         .seat
         .as_ref()
@@ -1038,10 +1052,11 @@ fn filter_results(
             if filter.waiting {
                 let away = view.away(&name).is_some();
                 let has_note = note_hosts.contains(&name);
+                let has_active = active_hosts.contains(&name);
                 let non_idle = list(&host, "seats")
                     .iter()
                     .any(|row| row["state"].as_str() != Some("idle"));
-                if !away && !has_note && !non_idle {
+                if !away && !has_note && !has_active && !non_idle {
                     return None;
                 }
             }
@@ -2068,5 +2083,38 @@ mod tests {
             .await;
         assert!(host_names(&mismatched).is_empty());
         assert!(note_ids(&mismatched).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_filter_keeps_host_of_topic_with_outstanding_ask() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        rig.desk(json!([])).await;
+        rig.topic(23, json!([{"id":"a-10","kind":"test"}])).await;
+        rig.topic(24, json!([])).await;
+
+        let waiting_topic = rig
+            .look_args(&["--seat=topic.desk.demo.23", "--waiting"])
+            .await;
+        assert_eq!(host_names(&waiting_topic), ["one"]);
+        assert!(seat_names(&waiting_topic, "one").is_empty());
+        assert!(note_ids(&waiting_topic).is_empty());
+        assert!(waiting_topic.text.contains("one: its bridge runs"));
+        assert!(waiting_topic.text.contains("a-10"), "{}", waiting_topic.text);
+
+        let idle_topic = rig
+            .look_args(&["--seat=topic.desk.demo.24", "--waiting"])
+            .await;
+        assert!(host_names(&idle_topic).is_empty());
+        assert!(note_ids(&idle_topic).is_empty());
+
+        let all_topic = rig.look_args(&["--seat=topic.desk.demo.24"]).await;
+        assert_eq!(host_names(&all_topic), ["one"]);
+        assert!(seat_names(&all_topic, "one").is_empty());
+
+        let fleet_waiting = rig.look_args(&["--waiting"]).await;
+        assert_eq!(host_names(&fleet_waiting), ["one"]);
+        assert_eq!(seat_names(&fleet_waiting, "one"), ["desk"]);
+        assert!(fleet_waiting.text.contains("a-10"), "{}", fleet_waiting.text);
     }
 }
