@@ -595,8 +595,8 @@ impl GitWorkspace {
     }
 
     /// Direct directories under `units/` in `commit`, and which of `manifests` exist as
-    /// non-directory entries in each. `which` names the tree if the inventory exceeds
-    /// [MOST_TREE].
+    /// non-directory entries in each. `which` names the tree if the combined inventory
+    /// reads exceed [MOST_TREE].
     pub(crate) async fn unit_manifests(
         &self,
         commit: &str,
@@ -604,8 +604,11 @@ impl GitWorkspace {
         manifests: &[&str],
     ) -> Result<BTreeMap<String, BTreeSet<String>>> {
         check_head(commit)?;
+        let mut left = MOST_TREE;
         let args = ["ls-tree", "-z", "--full-tree", commit, "--", "units/"];
-        let listing = self.run_checked_limited(&args, which, MOST_TREE).await?;
+        let listing = self
+            .run_budget(&args, None, which, MOST_TREE, &mut left)
+            .await?;
         let mut units = BTreeMap::<String, BTreeSet<String>>::new();
         let mut queries = Vec::new();
         for (kind, oid, path) in parse_tree_entries(&listing)? {
@@ -621,7 +624,9 @@ impl GitWorkspace {
             units.entry(unit.to_owned()).or_default();
             if unit.contains('\n') {
                 let args = ["ls-tree", "-z", oid];
-                let entries = self.run_checked_limited(&args, which, MOST_TREE).await?;
+                let entries = self
+                    .run_budget(&args, None, which, MOST_TREE, &mut left)
+                    .await?;
                 let found = units.get_mut(unit).expect("inserted");
                 for (kind, _, name) in parse_tree_entries(&entries)? {
                     if kind != "tree" && manifests.contains(&name) {
@@ -639,37 +644,47 @@ impl GitWorkspace {
             return Ok(units);
         }
         let asked: String = queries.iter().map(|(_, _, q)| format!("{q}\n")).collect();
-        let mut cmd = self.base_command(None)?;
-        cmd.args(["cat-file", "--batch-check=%(objecttype)"]);
-        let out = self
-            .exec_limited(
-                cmd,
-                Some(asked.as_bytes()),
-                "cat-file",
-                StdoutLimit::Exact(MOST_TREE),
-            )
-            .await
-            .map_err(|e| {
-                if e.is::<TooLarge>() {
-                    too_large(which, MOST_TREE)
-                } else {
-                    e
-                }
-            })?;
-        if !out.status.success() {
-            return Err(invalid("git cat-file failed"));
-        }
-        let types =
-            String::from_utf8(out.stdout).map_err(|_| invalid("git produced non-UTF-8 output"))?;
+        let args = ["cat-file", "--batch-check=%(objecttype)"];
+        let types = self
+            .run_budget(&args, Some(asked.as_bytes()), which, MOST_TREE, &mut left)
+            .await?;
         let lines: Vec<_> = types.split_terminator('\n').collect();
         anyhow::ensure!(lines.len() == queries.len(), "incomplete Git object types");
-        for (line, (unit, manifest, _)) in lines.into_iter().zip(queries) {
-            if matches!(line, "blob" | "commit") {
+        for (line, (unit, manifest, spec)) in lines.into_iter().zip(queries) {
+            if is_manifest_type(line, &spec) {
                 let found = units.get_mut(&unit).expect("inserted");
                 found.insert(manifest.to_owned());
             }
         }
         Ok(units)
+    }
+
+    async fn run_budget(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        which: &str,
+        cap: usize,
+        left: &mut usize,
+    ) -> Result<String> {
+        let mut cmd = self.base_command(None)?;
+        cmd.args(args);
+        let name = args.first().copied().unwrap_or("command");
+        let out = self
+            .exec_limited(cmd, stdin, name, StdoutLimit::Exact(*left))
+            .await
+            .map_err(|e| {
+                if e.is::<TooLarge>() {
+                    too_large(which, cap)
+                } else {
+                    e
+                }
+            })?;
+        if !out.status.success() {
+            return Err(invalid(format!("git {name} failed")));
+        }
+        *left -= out.stdout.len();
+        String::from_utf8(out.stdout).map_err(|_| invalid("git produced non-UTF-8 output"))
     }
 
     /// The text of each `COMMIT:PATH`, in this order. `None`: there is no such file. All
@@ -893,6 +908,16 @@ fn parse_tree_entries(out: &str) -> Result<Vec<(&str, &str, &str)>> {
     Ok(entries)
 }
 
+/// Whether a `cat-file --batch-check=%(objecttype)` line names an existing non-tree entry
+/// (including a gitlink whose target commit is absent locally, which git reports as
+/// `<object> submodule`).
+fn is_manifest_type(line: &str, spec: &str) -> bool {
+    matches!(line, "blob" | "commit")
+        || line
+            .strip_suffix(" submodule")
+            .is_some_and(|head| head == spec || full_head(head))
+}
+
 #[cfg(test)]
 #[test]
 fn tree_entries_are_parsed_from_nul_delimited_ls_tree() {
@@ -909,6 +934,16 @@ fn tree_entries_are_parsed_from_nul_delimited_ls_tree() {
     assert!(parse_tree_entries("").unwrap().is_empty());
     assert!(parse_tree_entries("bad").is_err());
     assert!(parse_tree_entries("040000 tree short\tunits/x\0").is_err());
+
+    let spec = format!("{oid}:units/demo/unit.toml");
+    assert!(is_manifest_type("blob", &spec));
+    assert!(is_manifest_type("commit", &spec));
+    assert!(is_manifest_type(&format!("{spec} submodule"), &spec));
+    assert!(is_manifest_type(&format!("{oid} submodule"), &spec));
+    assert!(!is_manifest_type("tree", &spec));
+    assert!(!is_manifest_type(&format!("{spec} missing"), &spec));
+    assert!(!is_manifest_type(&format!("{spec} ambiguous"), &spec));
+    assert!(!is_manifest_type("short submodule", &spec));
 }
 
 /// The answer of `cat-file --batch-check` with a type and a size in each line. What is no

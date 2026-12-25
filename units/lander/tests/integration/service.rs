@@ -22,6 +22,7 @@ mod loss;
 mod matrix;
 mod merge;
 mod queue_renew;
+mod read_paths;
 mod renew;
 mod repository;
 mod skip;
@@ -1740,6 +1741,37 @@ async fn large_nested_units_directory_does_not_trip_inventory_limit() -> Result<
     assert_eq!(
         ws.first_unit(&commit).await?.as_deref(),
         Some("units/demo/unit.toml")
+    );
+
+    // A gitlink named unit.toml whose target commit is absent locally is still detected.
+    let absent = "1".repeat(40);
+    let sub = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("160000 commit {absent}\tunit.toml\n").as_bytes()),
+        )
+        .await?;
+    let units = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tsub\n", sub.trim()).as_bytes()),
+        )
+        .await?;
+    let root = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {}\tunits\n", units.trim()).as_bytes()),
+        )
+        .await?;
+    let commit = ws
+        .commit_tree(root.trim(), &[&commit], "sub", &who, Time::UNIX_EPOCH)
+        .await?;
+    assert_eq!(
+        ws.first_unit(&commit).await?.as_deref(),
+        Some("units/sub/unit.toml")
     );
     Ok(())
 }

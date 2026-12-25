@@ -1,4 +1,5 @@
-//! The designer's read of a contract change (hgl-ai#2693), judged again here.
+//! The designer's read of a contract change (hgl-ai#2693), and of one that touches
+//! the owner's `read_paths` (hgl-ai#5145), judged again here.
 //! The coordinator's decision asks one designer for it, by a note. It holds by two
 //! statements of one bridge: that designer's done for that step at this head, which
 //! answers that note, and the clean end of the read-only turn that took the note in
@@ -169,14 +170,17 @@ fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'
 }
 
 /// `originals` in the order of their places. `designer`: the only one that the
-/// rules of now name.
+/// rules of now name. `contract`: the change is one of the contracts, which only the
+/// texts tell.
 pub(crate) fn check(
     t: Target<'_>,
     originals: &[&Message],
     Present { after, began }: Present,
     designer: Option<&str>,
+    contract: bool,
     revoked: impl Fn(&str, u64) -> bool,
 ) -> Result<Read> {
+    let what = if contract { "contract" } else { "change" };
     // The newest: a later request of this visit replaces the earlier. One whose
     // note went out in an earlier visit can be put on record in this one, so its
     // trigger has to be proved of this one. `after` is too late for that: the lander
@@ -188,9 +192,9 @@ pub(crate) fn check(
     let requests = || present().filter_map(move |m| request(m, t));
     let asked = requests().rfind(|asked| asked.trigger >= began);
     let asked = asked.with_context(|| {
-        let mut why = "missing: the coordinator's request for the designer's read of the \
-                       contract at this head"
-            .to_owned();
+        let mut why = format!(
+            "missing: the coordinator's request for the designer's read of the {what} at this head"
+        );
         if let Some(old) = requests().next_back() {
             why += &format!(
                 ": the one at EVT {} answers EVT {}, and this visit is proved only from EVT {began}",
@@ -218,11 +222,12 @@ pub(crate) fn check(
     let word = present()
         .filter_map(|m| word(m, t, &asked))
         .rfind(|word| word.objects || counts(word.m));
-    let word = word.context("missing: the designer's read of the contract at this head")?;
+    let word =
+        word.with_context(|| format!("missing: the designer's read of the {what} at this head"))?;
     let done = word.m.place.seq;
     ensure!(
         !word.objects,
-        "the designer does not pass this contract: EVT {done}"
+        "the designer does not pass this {what}: EVT {done}"
     );
     let wrote = |m: &&Message| {
         let of = serde_json::from_value::<Seat>(m.body["seat"].clone()).ok();
@@ -230,7 +235,8 @@ pub(crate) fn check(
     };
     ensure!(
         !originals.iter().any(wrote),
-        "the designer wrote this contract change and cannot read it alone"
+        "the designer wrote this {} and cannot read it alone",
+        if contract { "contract change" } else { what }
     );
     let ended = counted.iter().find(|m| {
         m.place.seq > done
@@ -472,7 +478,8 @@ mod tests {
         let (head, main) = ("a".repeat(40), "b".repeat(40));
         let originals = sorted(events);
         let present = Present { after, began: 0 };
-        check(target(&head, &main), &originals, present, designer, revoked)
+        let t = target(&head, &main);
+        check(t, &originals, present, designer, true, revoked)
     }
 
     /// Whether the receipt at EVT 14 can be the final review.
@@ -719,6 +726,47 @@ mod tests {
         judged(&objects, 5).unwrap();
     }
 
+    /// Of a change that `read_paths` names, the same is asked in other words.
+    #[test]
+    fn the_texts_name_a_contract_only_where_there_is_one() {
+        let (head, main) = ("a".repeat(40), "b".repeat(40));
+        let without = |seq: u64| {
+            let mut events = read(&head);
+            events.retain(|m| m.place.seq != seq);
+            events
+        };
+        let mut objects = read(&head);
+        objects.push(said(15, "evt.roles.blocked", 1, &head));
+        let mut wrote = read(&head);
+        wrote[1].body["can_write"] = json!(true);
+        for (events, contract, change) in [
+            (
+                without(7),
+                "read of the contract at",
+                "read of the change at",
+            ),
+            (
+                without(10),
+                "read of the contract at",
+                "read of the change at",
+            ),
+            (objects, "pass this contract:", "pass this change:"),
+            (
+                wrote,
+                "wrote this contract change and",
+                "wrote this change and",
+            ),
+        ] {
+            for (of, why) in [(true, contract), (false, change)] {
+                let present = Present { after: 5, began: 0 };
+                let (t, originals) = (target(&head, &main), sorted(&events));
+                let e = check(t, &originals, present, Some("designer"), of, |_, _| false);
+                let e = e.unwrap_err().to_string();
+                assert!(e.contains(why), "{why}: {e}");
+            }
+        }
+    }
+
     /// The done has to answer the note, in the turn that took the note in.
     #[test]
     fn a_done_of_another_ask_or_turn_is_not_the_read() {
@@ -789,7 +837,7 @@ mod tests {
             events[4].body["trigger"] = json!(trigger);
             let present = Present { after: 6, began: 6 };
             let (t, originals) = (target(&head, &main), sorted(&events));
-            match check(t, &originals, present, Some("designer"), |_, _| false) {
+            match check(t, &originals, present, Some("designer"), true, |_, _| false) {
                 Ok(_) => assert!(holds, "{trigger}"),
                 Err(e) => {
                     let e = e.to_string();
