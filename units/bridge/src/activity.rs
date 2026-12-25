@@ -14,7 +14,9 @@ use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 
 /// Longest unobserved interval a restart may bridge: beyond the host record's expiry
-/// (`HOSTS_TTL`, 2 minutes), another bridge could have taken the seat's lease.
+/// (`HOSTS_TTL`, 2 minutes), another bridge could have taken the seat's lease. A bridge
+/// that relies on its own lease goes by this. How long one waits for another's lease is
+/// its setting `seat_lease_s`, which is never under this, so hosts may differ in it.
 pub const GAP: TimeDelta = TimeDelta::minutes(2);
 /// How often serving refreshes `seen_at` on disk; well inside [`GAP`].
 const REFRESH: TimeDelta = TimeDelta::seconds(30);

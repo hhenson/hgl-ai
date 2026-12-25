@@ -957,7 +957,8 @@ impl Ways {
         // The bridge that holds the lease is the one writer. It ends the wait as
         // it finds the note moved ([`SeatRt::released`]).
         let now = self.bus.hub.clock().now();
-        if doc.value.get("serving").is_some() && now - doc.created < activity::GAP {
+        let lease = self.shown.tuning().seat_lease();
+        if doc.value.get("serving").is_some() && now - doc.created < lease {
             return Ok(false);
         }
         self.bus.check("doc.bridge.seat.v2", &next)?;
