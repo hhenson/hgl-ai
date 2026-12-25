@@ -5,6 +5,21 @@ task transitions. Run the service with `serve` and the kit's `[state.hub]`
 settings. Read the fleet with `hgl-ai status`, a timeline with
 `hgl-ai status REPO#N`, or a document with `hgl-ai state get KEY`.
 The key may omit `doc.state.`. Use `--json` for structured output.
+`hgl-ai state list KIND [--prefix PREFIX]` prints the keys of one kind, one a
+line, as `state get` takes them. KIND is `host`, `seat`, `unit`, `task`, `pr`,
+`timeline`, `thread`, `usual` or `day`. PREFIX is the start of what follows the
+kind in the key: `state list pr --prefix hgl-ai.` lists the pull requests of one
+repository. With `--json` it is an array of `key`, `revision` and `value`, which
+can be large for `thread` and `timeline`. Withdrawn documents and expired
+timelines are left out. A document in several parts is listed once, and `parts`
+in its value counts them.
+`hgl-ai status --repo REPO --state STATE` lists only the tasks of that repository
+and in that state, such as `WAITING`. Each option also works alone. Hosts,
+seats, set-aside messages and overrides are always all shown.
+`status REPO#N` begins with a line on the task: its state, pull request, landing
+and what it has cost so far, as usage stated it: the tokens, and the amount where
+one is known. With `--json` the rows stay a list without that line; the figure is
+`cost` in `hgl-ai state get task.REPO.N`.
 Status lists set-aside message IDs and places without their bodies.
 JSON output masks secrets and otherwise keeps every value whole.
 In a control seat's turn a command goes by the turn's relay and reads no host
@@ -375,7 +390,7 @@ version wrote keeps the time of its index write.
 The CLI applies timeline retention using the hub clock. Expired documents
 remain in storage because the kit has no delete operation. The rule
 `timeline_kept` counts from the task's end; without it a timeline expires as
-the task ends. `status REPO#N` then gives the task's state and landing and
+the task ends. `status REPO#N` then gives the line on the task and
 says why its timeline is not shown (hgl-ai#3665). With `--json` that is an
 object with `task`, `timeline` (null) and `why`, in place of the rows.
 

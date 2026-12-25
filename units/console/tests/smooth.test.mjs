@@ -332,9 +332,14 @@ test("a reader without a sign-in sees the card and no button", options, async (t
 });
 
 test("each page takes a burst and keeps its rows", options, async (t) => {
-  for (const address of ["#questions", "#active", "#queue", "#landed", "#health", "#accounts", "#ways"]) {
+  for (const address of ["#questions", "#active", "#queue", "#landed", "#health", "#accounts", "#rules", "#ways"]) {
     const page = await shown(t, { draw_ms: 0 });
-    page.say(update(question("q-1", 9), question("q-3", 8), ways({ short: { text: "Short.", roles: ["all"] } })));
+    page.say(update(question("q-1", 9), question("q-3", 8), {
+      "doc.rules.rules": {
+        ways: { short: { text: "Short.", roles: ["all"] } },
+        tasks_in_hand: 4,
+      },
+    }));
     await page.run(async (to) => {
       location.hash = to;
       await until(() => document.querySelector('nav [href="#"]').getAttribute("aria-current") === (["#active", "#queue"].includes(to) ? "page" : null));

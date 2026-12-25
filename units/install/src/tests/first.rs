@@ -8,7 +8,7 @@ use crate::{
 use futures::StreamExt;
 use hgl_ai_kit::{About, Deliveries, Level, Reply, Seat};
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, os::fd::AsRawFd as _, sync::Arc, time::Duration};
 
 const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
     [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
@@ -56,7 +56,12 @@ fn a_held_port_is_its_servers_alone() -> Result<()> {
     assert!(other.bind(([127, 0, 0, 1], held).into()).is_err());
     // Twice, as a server that starts again. The standard library sets it too.
     for _ in 0..2 {
-        std::net::TcpListener::bind(("127.0.0.1", held))?;
+        let server = std::net::TcpListener::bind(("127.0.0.1", held))?;
+        // Another test may be starting a process, which has a copy of this socket until
+        // its exec. End the listening itself, not only this descriptor.
+        // SAFETY: the descriptor is open for the whole call.
+        let ended = unsafe { libc::shutdown(server.as_raw_fd(), libc::SHUT_RDWR) };
+        ensure!(ended == 0, std::io::Error::last_os_error());
     }
     Ok(())
 }

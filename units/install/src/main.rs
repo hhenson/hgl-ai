@@ -69,6 +69,10 @@ struct Profile {
     monitor: u16,
     memory_mib: u32,
     file_mib: u32,
+    /// How many consumers a stream may have. The server's own default is 1000, and the
+    /// bridge keeps one on `NOTE` for each worker (hgl-ai#5403).
+    #[serde(default = "stream_consumers")]
+    stream_consumers: u32,
     /// How long the hub may take to read its configuration again.
     #[serde(default = "reload_seconds")]
     reload_seconds: u32,
@@ -92,6 +96,9 @@ struct Profile {
     remove_deploy_agents: Vec<String>,
 }
 
+fn stream_consumers() -> u32 {
+    10_000
+}
 fn reload_seconds() -> u32 {
     30
 }
@@ -183,6 +190,10 @@ impl Profile {
         ensure!(
             (64..=4096).contains(&self.memory_mib) && (64..=65536).contains(&self.file_mib),
             "JetStream limits outside pilot bounds"
+        );
+        ensure!(
+            (1000..=100_000).contains(&self.stream_consumers),
+            "stream_consumers must be 1000 to 100000"
         );
         ensure!(
             (1..=3600).contains(&self.reload_seconds),
@@ -286,20 +297,32 @@ async fn dispatch(args: &[&str], json: bool) -> Result<ExitCode> {
             ["doctor"] => doctor::run(&client::Host::open()?).await?,
             ["doctor", "backup", src, pin, rest @ ..] => {
                 use hgl_ai_kit::{Clock, UtcClock};
-                let limit = match rest {
-                    [] => forge::backup::MAX_AGE_SECS,
-                    ["--max-age-secs", limit] => limit.parse()?,
-                    _ => anyhow::bail!("see help doctor"),
-                };
-                (
-                    vec![forge::backup::doctor_check(
-                        src.as_ref(),
-                        pin,
-                        UtcClock.now().timestamp(),
-                        limit,
-                    )],
-                    false,
-                )
+                let (mut limit, mut scratch) = (forge::backup::MAX_AGE_SECS, None);
+                let mut rest = rest;
+                loop {
+                    rest = match rest {
+                        [] => break,
+                        ["--max-age-secs", secs, more @ ..] => {
+                            limit = secs.parse()?;
+                            more
+                        }
+                        ["--verify-restore", dir, more @ ..] => {
+                            scratch = Some(*dir);
+                            more
+                        }
+                        _ => anyhow::bail!("see help doctor"),
+                    };
+                }
+                let mut checks = vec![forge::backup::doctor_check(
+                    src.as_ref(),
+                    pin,
+                    UtcClock.now().timestamp(),
+                    limit,
+                )];
+                if let Some(dir) = scratch {
+                    checks.push(forge::backup::practise(src.as_ref(), pin, dir.as_ref()));
+                }
+                (checks, false)
             }
             _ => anyhow::bail!("see help doctor"),
         };
@@ -349,6 +372,12 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["install", "restore", src, dst, sha] => {
             return forge::backup::transfer(src.as_ref(), dst.as_ref(), Some(sha));
+        }
+        ["install", "restore", src, dst, sha, "--replace"] => {
+            return forge::backup::replace(src.as_ref(), dst.as_ref(), sha);
+        }
+        ["install", "prune-backups", dir, "--keep", keep] => {
+            return forge::backup::prune(dir.as_ref(), keep.parse()?);
         }
         ["install"] | ["install", "prepare"] => Mode::Prepare,
         ["install", "apply"] => Mode::Apply,
@@ -644,7 +673,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-pairs < FILE\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-pairs < FILE\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
             );
             return Ok(());
         }

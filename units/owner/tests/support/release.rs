@@ -347,3 +347,72 @@ async fn a_closed_release_question_sends_no_note() {
     assert!(fleet.sent("note.").is_empty());
     assert!(fleet.events().is_empty());
 }
+
+/// A release question's rendered context uses `record_kib` rather than `text_kib`, so a 128 KiB
+/// release note and a long list of what is missing stay whole in the record before the owner
+/// decides.
+#[tokio::test]
+async fn a_long_release_note_and_missing_list_stay_whole_in_the_record() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    let mut body = example("ask-with-something-missing");
+    let missing: Vec<String> = (1..=100)
+        .map(|n| format!("Missing check {n}: proof did not finish."))
+        .collect();
+    let note = format!("## 0.9.42\n\n{}END-OF-NOTE", "x".repeat(131_072 - 24));
+    body["release"]["missing"] = json!(missing);
+    body["release"]["note"] = json!(note);
+    let asked = fleet.release_says(&mut up, "ask-1", body).await;
+    assert_eq!(asked, Handled::Done);
+
+    let t = fleet.thread(Q).await;
+    assert!(t["cut"].is_null(), "expected unshortened record");
+    let card = t["context"].as_str().unwrap();
+    assert!(card.contains("- Missing check 100: proof did not finish."));
+    assert!(card.ends_with("END-OF-NOTE"));
+
+    let reply = fleet
+        .says_v2("console", "r-1", in_session(choose("yes")))
+        .await;
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    let answered = fleet.thread(Q).await;
+    assert_eq!(answered["state"], "answered");
+    assert!(answered["cut"].is_null());
+    let card = answered["context"].as_str().unwrap();
+    assert!(card.ends_with("END-OF-NOTE"));
+}
+
+/// Past `record_kib`, a release question's context is shortened at its end so the record stays
+/// within `record_kib` (and an override close still fits), while `thread show` reads it whole.
+#[tokio::test]
+async fn a_release_context_past_record_kib_is_shortened_and_show_reads_it_whole() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    let mut body = example("ask-with-something-missing");
+    let note = format!("## 0.9.42\n\n{}END-OF-HUGE", "x".repeat(300 << 10));
+    body["release"]["note"] = json!(note);
+    let asked = fleet.release_says(&mut up, "ask-1", body).await;
+    assert_eq!(asked, Handled::Done);
+
+    let t = fleet.thread(Q).await;
+    assert_eq!(t["cut"], true);
+    let encoded = t.to_string().len();
+    assert!(encoded <= 256 << 10, "{encoded}");
+    let card = t["context"].as_str().unwrap();
+    assert!(card.len() > 16 << 10);
+    assert!(card.contains("- The proof on windows-x86_64 failed."));
+    assert!(card.contains("shortened in the record"));
+    assert!(!card.contains("END-OF-HUGE"));
+
+    let full = fleet.show(&["show", Q]).await.unwrap().value;
+    assert!(full["cut"].is_null());
+    let text = full["context"].as_str().unwrap();
+    assert!(text.ends_with("END-OF-HUGE"));
+
+    let close = json!({ "way": "close", "item": { "id": Q }, "reason": "superseded" });
+    let reply = fleet
+        .request("operator", "req.owner.override", "o-1", close)
+        .await;
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    assert_eq!(fleet.thread(Q).await["state"], "closed");
+}

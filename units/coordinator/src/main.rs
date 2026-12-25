@@ -1,5 +1,5 @@
 use anyhow::Result;
-use hgl_ai_coordinator::{Dispatch, Live, Settings, Tuning, one_more, step, why};
+use hgl_ai_coordinator::{Dispatch, Kept, Live, Settings, Tuning, one_more, step, why};
 use hgl_ai_kit::{
     Service, UtcClock, command,
     hub::nats::NatsHub,
@@ -93,19 +93,20 @@ async fn serve(path: PathBuf) -> Result<()> {
     anyhow::ensure!(config.bind_seconds > 0, "invalid bind_seconds");
     let hub: Arc<dyn hgl_ai_kit::Hub> = Arc::new(connect(&config.hub).await?);
     let service = Service::new("coordinator", env!("CARGO_PKG_VERSION"), hub.clone());
+    let kept = Kept::default();
     let dispatch = Dispatch {
         notes: Arc::new(hgl_ai_coordinator::Inbox),
         landing: toml::from_str(&std::fs::read_to_string(config.landing)?)?,
         bind_seconds: config.bind_seconds,
         tuning: Live::at(path.clone()),
-        kept: Default::default(),
+        kept: kept.clone(),
     };
     let running = dispatch.start(service).await?;
     // Parked rows wake when their task timeline catches up (wake.rs).
     tokio::select! {
         done = running.join() => done?,
-        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone())) => match never {},
-        watched = hgl_ai_coordinator::watch(hub, Live::at(path)) => {
+        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        watched = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => {
             watched?;
             anyhow::bail!("the wait watch ended");
         }

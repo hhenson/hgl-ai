@@ -60,7 +60,10 @@ message, request, health check or start. The health check `inputs` names what is
 
 `evt.release.question` becomes a thread as a seat's question does (`src/release.rs`,
 hgl-ai#4346). Its `seat` is `release`. Its `context` is made from the parts of the release,
-with what is missing first, and a `context` of the question's own comes after them.
+with what is missing first, and a `context` of the question's own comes after them. Its
+`context` is bounded by `record_kib` rather than `text_kib`, so a long release note or list
+of what is missing stays in the record for the page; anything past `record_kib` is shortened
+at its end, and `thread show` reads it whole.
 
 - **A yes is taken from the console alone, with `session`,** the name of a session that a passkey
   opened (`req.owner.answer.v2`). From Slack, relayed, or from a page that gives no session it is
@@ -95,8 +98,8 @@ with what is missing first, and a `context` of the question's own comes after th
   The event of a rule that the gate set gives no second one: it has the gate's `request`.
 
 `decide`, `correct` and `strike` go as an answer does, with `evt.owner.decided` in step 4 and no
-note. What the event says is fixed in the pending document before the record is written. An
-answer has its own event and none of these.
+note. What the event says, and the last event's place before it, are fixed in the pending document
+before the record is written. An answer has its own event and none of these.
 
 ## The gate
 
@@ -118,8 +121,9 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 - **The ends:** `done`, `declined`, `refused` with its reason, `replaced` (not by one that is
   refused), `closed` with its thread. A note that is dropped makes its `pass` refused.
 - **A stop:** the act is written down as it goes out before the record says `doing`, under an id made
-  from the thread's and the proposal's. It goes out again as it was written down, and nothing is
-  compared. One that has its end goes out no more.
+  from the thread's and the proposal's, with the last event's place before a decision's event. It goes
+  out again as it was written down, and nothing is compared; a decision's event is looked for on the
+  hub from that place before it goes out again. One that has its end goes out no more.
 - **`rule` and `way`** change one key of the rules (`req.rules.set`); a hold is a rule, and `way` is for
   the keys of `ways` alone. `by`, `thread`, `tapped` and the revision are the unit's, not the model's.
   - The card has `key`, `now` and `then`, read here. At the tap that key is read again. With the same
@@ -188,8 +192,18 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 It is taken as an `accept` is: from the page with a passkey session, or relayed. The act's row must
 let it, in the column `asked`. One that cannot be done is refused before anything is written. Where
 it names no thread it gets a conversation of its own, and no seat gets a note of it. An issue or a
-comment that it files links that thread. A button for a rule or a
-way is refused for now: it does not say which value its page showed.
+comment that it files links that thread.
+
+A button for a `rule` or a `way` goes out as a tapped card does, with `by` as `owner`, also in an
+entry that says who made it.
+
+- **What its page showed** is the key's value at the request's `if_revision`. Where `if_revision` is
+  not a revision, the hub no longer has it, or the key has another value now, the button is refused.
+  A change of another key since then spoils nothing. Without `if_revision` it is for the value of
+  now; the console always names one.
+- **Changed after that check:** nothing goes out, and the card waits for a tap with the value of now.
+  The button is refused where it still waits for its answer.
+- **A change of `powers`** needs `touched_at`, as a tap does.
 
 ## How each act does by its own cards
 
@@ -458,10 +472,10 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
-| `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
+| `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says and the last event's place before it |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
-| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
+| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
 | `doc.owner.closing.<request>` | The record that a `close` writes, the revision that it writes over, and the seat waiting on an open question that it closes |
 | `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
@@ -528,7 +542,7 @@ shows the values in force.
 | `decisions_kept` | 50 | 1 to 500 | The decisions in a record, those written last |
 | `changes_kept` | 50 | 1 to 500 | The changes in a record, those recorded last |
 | `proposals_kept` | 50 | 1 to 500 | The proposals in a record, the oldest that have ended dropped first; with as many open, one more is refused |
-| `text_kib` | 16 | 1 to 64 | One text in a record, and the links of one message |
+| `text_kib` | 16 | 1 to 64 | One text in a record, and the links of one message (a release question's `context` uses `record_kib` instead) |
 | `record_kib` | 256 | 64 to 384 | A whole record |
 | `quote_kib` | 256 | 1 to 384 | The question, and the option, as a note quotes them |
 | `answer_wait_seconds` | 300 | 5 to 3600 | A command's wait for the unit |
@@ -545,6 +559,29 @@ shows the values in force.
 | `acts_cards` | 20 | 1 to 500 | The last cards of an act that `doc.owner.acts` counts, and that are enough for an offer; a change shows with the next write of a thread |
 
 `[owner] console_url`, with no default, is the console's address, for the link to a thread.
+
+`[owner] forge_url`, with no default, is the forge's address with the owner of its repositories
+(`https://forge.example/team`), for the links to issues. It is read again as the others are.
+
+## Links to issues
+
+With `forge_url`, `repo#n` becomes `[repo#n](<forge_url>/repo/issues/n)` (`src/links.rs`) in the text
+of `thread show`, also with `--at`, and of `thread since`, and in the notes with the owner's words.
+Without it nothing is rewritten.
+
+- **It stays as it is** in code, in an address and in a link of Markdown, as a part of a path, where
+  a cut has left it in doubt, and where it is a seat (`impl-demo#12`). So a repository whose name
+  begins with `impl-`, `review-`, `debug-`, `test-` or `pin-` gets no links.
+- **What is recorded has no links added:** documents, events and the value of `--json`, but for the
+  `lines` of `since`. Nor have `thread list`, whose columns are for programs too, and the rows of
+  `find`.
+- A note that would be too long with its links goes out without them.
+- **A bare `#n` is refused,** with `forge_url` or without: in a seat's question (its title, issue,
+  context, question, options, reason and example), and in `--title`, `--line` and `--issue` of
+  `hgl-ai thread`. Code, addresses, links and headings may have one. The owner's own words are never refused for it, nor is
+  a release's question, which quotes the titles of what landed.
+- The seat hears nothing of a refused question: it is in the unit's log only. `hgl-ai ask` refuses it
+  first once it has the same check (hgl-ai#5351).
 
 ## Source in v2
 
@@ -564,7 +601,7 @@ From units: `schema.rs`, `build.rs` and the shape of
 ## Left of hgl-ai#2397
 
 - The rules for a question's text (package B23): one example, 2 to 4 options and a
-  recommendation, the word limit, full forge links in place of bare numbers.
+  recommendation, the word limit.
 - The asking seat's own commands, `hgl-ai ask`, `ask reply` and `ask withdraw`, are the roles
   unit's (hgl-ai#3860).
 

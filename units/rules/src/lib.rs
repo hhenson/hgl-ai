@@ -14,6 +14,7 @@ pub mod screen;
 mod store;
 pub mod usage_dispatch;
 mod validate;
+mod view;
 mod ways;
 
 use hgl_ai_kit::{
