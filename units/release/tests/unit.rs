@@ -350,8 +350,10 @@ fn a_proof_by_integration_is_read_and_not_yet_served() {
         assert!(got.contains("does not serve"), "{got}");
     }
     let beside = run.replace("true", "true, status = \"ci\"");
+    // The contract refuses this one too from hgl-ai#5152 on, and it is asked first: by whose
+    // words it is refused is not held here.
+    refused(&with(&run.replace("true", "false")));
     for (rows, why) in [
-        (run.replace("true", "false"), "`true` or absent"),
         (beside, "not both"),
         (format!("{run}, {run}"), "proof platforms"),
         (format!("{run}, {build}, {build}"), "proof platforms"),

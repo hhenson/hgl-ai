@@ -16,6 +16,9 @@ pub(super) struct Known {
     pub(super) leaving: Arc<tokio::sync::Mutex<()>>,
     /// Nobody here follows them any more.
     left: std::sync::atomic::AtomicBool,
+    /// How often this builder has begun to wait for the end of a process.
+    #[cfg(test)]
+    pub(super) waits: tokio::sync::watch::Sender<usize>,
 }
 
 /// What the others held as this builder started. They take no new build, as this one has
@@ -169,9 +172,13 @@ impl Worker {
     async fn freed(&self, h: &dyn Hub, held: Held) -> Result<()> {
         let id = held.build.clone();
         let left = held.released().await;
-        if let Some(process) = left.context("cannot wait for the build of another builder")? {
+        if let Some(left) = left.context("cannot wait for the build of another builder")? {
             tracing::warn!(%id, "the builder of this build is gone");
-            self.end_left(h, &process).await?;
+            // Until then the file stays: if this builder ends meanwhile, the next one must
+            // not take the build for one that nobody has.
+            self.end_left(h, &left.process).await?;
+            let removed = left.remove();
+            removed.context("cannot remove the file of a build whose builder is gone")?;
         }
         Ok(())
     }
@@ -215,6 +222,8 @@ impl Worker {
     /// Once `process` is gone, end the commands that it left. After that the places and
     /// checkouts of its builds are free.
     async fn end_left(&self, h: &dyn Hub, process: &str) -> Result<()> {
+        #[cfg(test)]
+        self.beside.waits.send_modify(|waits| *waits += 1);
         let ended = self.live.ended(process).await;
         ended.context("cannot wait for the end of another builder")?;
         let Some(pid) = live::pid(process) else {

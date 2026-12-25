@@ -150,6 +150,44 @@ async fn a_build_of_a_dying_process_is_not_settled_before_that_is_gone() {
     assert_eq!(worker.slots.available_permits(), 1);
 }
 
+/// The builder that follows it ends too, before the process is gone.
+#[tokio::test]
+async fn a_build_of_a_dying_process_is_still_held_for_the_next_builder() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let first = worker(root.path()).await;
+    let old = Live::new(root.path());
+    assert!(old.take(FIRST).unwrap());
+    save(&h, FIRST, "running").await;
+    old.lose(FIRST);
+    let before = get(h.as_ref(), FIRST).await.unwrap();
+    let beside = begin(&first, &h).await;
+    let mut waits = first.beside.waits.subscribe();
+    // For the process, and for its build.
+    let both = async { waits.wait_for(|waits| *waits == 2).await.map(drop) };
+    following(&first, &h, beside, both).await.unwrap();
+    let others = Live::new(root.path()).others().unwrap();
+    let builds: Vec<_> = others.builds.iter().map(|held| &held.build).collect();
+    assert_eq!(builds, [FIRST]);
+    drop(others);
+
+    let next = worker(root.path()).await;
+    let beside = begin(&next, &h).await;
+    let now = get(h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(now.revision, before.revision);
+    assert!(next.held_beside(FIRST));
+    let mut settled = next.finished.subscribe();
+    drop(old);
+    let ended = following(&next, &h, beside, settled.changed()).await;
+    ended.unwrap();
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["reason"], "builder restarted", "{row}");
+    let told = memory.stored();
+    let told = told.iter().filter(|s| s.subject == "evt.builder.not_run");
+    assert_eq!(told.count(), 1);
+    assert!(Live::new(root.path()).others().unwrap().builds.is_empty());
+}
+
 /// The commands of that process may still write in the roots that all share.
 #[tokio::test]
 async fn no_build_starts_until_the_commands_of_a_killed_process_are_ended() {

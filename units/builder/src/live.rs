@@ -5,8 +5,9 @@
 //! one for each build that it runs, named by the build's ID and with the name of the
 //! process's file in it. All are held with `flock`, which goes with the process, so a crash
 //! leaves nothing that looks live. Whoever lets a build go empties its file first: one that
-//! still names its process was left by a process that is gone. The file of such a process
-//! stays until its commands are ended ([`Live::forget`]), also over a crash meanwhile.
+//! still names its process was left by a process that is gone. The files of such a process
+//! and of its builds stay until its commands are ended ([`Live::forget`], [`Left`]), also
+//! over a crash meanwhile.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -63,15 +64,38 @@ pub(crate) struct Held {
     file: File,
 }
 
+/// The file of a build whose process is gone, or is going, and did not let it go itself.
+/// Dropped, it stays for the next look.
+pub(crate) struct Left {
+    /// The name of that process.
+    pub(crate) process: String,
+    path: PathBuf,
+    lock: FileLock,
+}
+
+impl Left {
+    /// Remove the file. Only once the commands of the process are ended.
+    pub(crate) fn remove(self) -> io::Result<()> {
+        drop_stale(&self.path, &self.lock)
+    }
+}
+
 impl Held {
-    /// Wait until no process holds it. The name of its process, if that is gone and did not
-    /// let it go itself.
-    pub(crate) async fn released(self) -> io::Result<Option<String>> {
+    /// Wait until no process holds it. `None`: its process has let it go, and the file is
+    /// removed.
+    pub(crate) async fn released(self) -> io::Result<Option<Left>> {
         lock::apart(move || {
             let lock = FileLock::lock_open(self.file)?;
             let process = lock.read(NAME_BYTES)?.trim().to_owned();
-            drop_stale(&self.path, &lock)?;
-            Ok(Some(process).filter(|name| !name.is_empty()))
+            if process.is_empty() {
+                drop_stale(&self.path, &lock)?;
+                return Ok(None);
+            }
+            Ok(Some(Left {
+                process,
+                path: self.path,
+                lock,
+            }))
         })
         .await?
     }
@@ -353,7 +377,15 @@ mod tests {
         let process = others.processes.pop().unwrap();
         let at = others.builds.iter().position(|held| held.build == A);
         let held = others.builds.remove(at.unwrap());
-        assert_eq!(held.released().await.unwrap(), Some(process.clone()));
+        let left = held.released().await.unwrap().unwrap();
+        assert_eq!(left.process, process);
+        // Its follower is cut off before the commands are ended.
+        drop(left);
+        let mut others = new.others().unwrap();
+        let at = others.builds.iter().position(|held| held.build == A);
+        let held = others.builds.remove(at.unwrap());
+        let left = held.released().await.unwrap().unwrap();
+        left.remove().unwrap();
         let mut ended = Box::pin(new.ended(&process));
         assert!(futures::poll!(&mut ended).is_pending());
         // The other order: its own file goes first.
@@ -408,10 +440,19 @@ mod tests {
         // As the kernel does for a process that is killed.
         drop(old);
         ended.await.unwrap();
-        for (build, wait) in waits {
-            let left = wait.await.unwrap();
-            assert_eq!(left, (build == B).then(|| process.clone()), "{build}");
-        }
+        // Side by side: the first of two has the file until it removes it.
+        let waits = waits.into_iter().map(|(build, wait)| {
+            let process = &process;
+            async move {
+                let left = wait.await.unwrap();
+                let name = left.as_ref().map(|left| &left.process);
+                assert_eq!(name, (build == B).then_some(process), "{build}");
+                if let Some(left) = left {
+                    left.remove().unwrap();
+                }
+            }
+        });
+        futures::future::join_all(waits).await;
         assert!(next.take(B).unwrap());
     }
 }
