@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use serde_json::Value;
+
 use crate::build::{AdmissionWait, BuildStatus, SlotUse, StepStatus, Summary};
 
 /// Errors and failing tests shown in the text and kept on the hub.
@@ -423,6 +425,67 @@ pub fn human_bytes(b: u64) -> String {
     }
 }
 
+/// Columns as wide as their widest cell, two spaces apart.
+fn table<const N: usize>(head: [&str; N], rows: &[[String; N]]) -> String {
+    let head = head.map(str::to_owned);
+    let lines = || std::iter::once(&head).chain(rows);
+    let wide = |i: usize| lines().map(|l| l[i].chars().count()).max().unwrap_or(0);
+    let widths: [usize; N] = std::array::from_fn(wide);
+    let line = |cells: &[String; N]| {
+        let mut o = String::new();
+        for (cell, width) in cells.iter().zip(widths) {
+            let _ = write!(o, "{cell:<width$}  ");
+        }
+        o.trim_end().to_owned()
+    };
+    lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// The text of `build list`, from the filtered build rows.
+pub fn list(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no matching builds".into();
+    }
+    let cell = |v: &Value| match v {
+        Value::Null => "-".to_owned(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "-".to_owned()
+            } else {
+                crate::redact::single_line(trimmed, 100)
+            }
+        }
+        v => crate::redact::single_line(&v.to_string(), 100),
+    };
+    let head = [
+        "ID",
+        "STATUS",
+        "REPO",
+        "UNIT",
+        "PLATFORM",
+        "HOST",
+        "PURPOSE",
+        "STARTED",
+    ];
+    let lines: Vec<[String; 8]> = rows
+        .iter()
+        .map(|r| {
+            [
+                cell(&r["id"]),
+                cell(&r["status"]),
+                cell(&r["repo"]),
+                cell(&r["unit"]),
+                cell(&r["platform"]),
+                cell(&r["host"]),
+                cell(&r["purpose"]),
+                cell(&r["started_at"]),
+            ]
+        })
+        .collect();
+    table(head, &lines)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::build::{BuildStatus, Summary};
@@ -469,5 +532,54 @@ mod tests {
         );
         s.status = BuildStatus::Pass;
         assert!(!super::render(&s).contains("waiting:"));
+    }
+
+    #[test]
+    fn list_formats_an_aligned_table_and_handles_empty_or_missing_fields() {
+        assert_eq!(super::list(&[]), "no matching builds");
+        let rows = [
+            serde_json::json!({
+                "id": "20261221-124032-5d415f",
+                "status": "pass",
+                "repo": "hgl-ai",
+                "unit": "builder",
+                "platform": "linux",
+                "host": "host-a",
+                "purpose": "gate",
+                "started_at": "20261221T124201Z"
+            }),
+            serde_json::json!({
+                "id": "20261221-124100-abcdef",
+                "status": "queued",
+                "repo": "demo",
+                "unit": "",
+                "platform": "macos",
+                "host": "host-b\nnext",
+                "purpose": "artifact"
+            }),
+        ];
+        let out = super::list(&rows);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        for col in [
+            "ID",
+            "STATUS",
+            "REPO",
+            "UNIT",
+            "PLATFORM",
+            "HOST",
+            "PURPOSE",
+            "STARTED",
+        ] {
+            assert!(lines[0].contains(col), "{out}");
+        }
+        let purpose_col = lines[0].find("PURPOSE").unwrap();
+        let started_col = lines[0].find("STARTED").unwrap();
+        assert_eq!(lines[1].find("gate"), Some(purpose_col), "{out}");
+        assert_eq!(lines[2].find("artifact"), Some(purpose_col), "{out}");
+        assert_eq!(lines[1].find("20261221T124201Z"), Some(started_col), "{out}");
+        assert_eq!(&lines[2][started_col..], "-", "{out}");
+        assert!(lines[2].contains(r"host-b\nnext"), "{out}");
+        assert!(lines[2].contains(" - "), "{out}");
     }
 }

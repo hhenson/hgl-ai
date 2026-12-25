@@ -88,6 +88,9 @@ impl Command for Build {
             }
             return display(value);
         }
+        if cmd == "list" {
+            Filter::parse(args)?;
+        }
         let own_identity = matches!(
             cmd.as_str(),
             "serve" | "shell" | "drain" | "resume" | "handover" | "retire" | "waits"
@@ -136,7 +139,8 @@ hgl-ai build COMMAND
 run --request FILE                     ask for a build
 again BUILD                            ask again for a build that did not run
 status BUILD                           its record, and the command that gets past its state
-list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]
+list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM]
+     [--host HOST] [--purpose PURPOSE] [--limit N]
                                        the builds; with --limit the N newest, newest first
 speed [UNIT]                           the times of the builds that passed
 log BUILD [--step STEP] [--bytes FROM-TO]  the log of a step, first of one that failed
@@ -577,7 +581,8 @@ fn untaken(id: &str, claim: &Value) -> Value {
     }
     row
 }
-const LIST: &str = "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]";
+const LIST: &str = "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] \
+    [--host HOST] [--purpose PURPOSE] [--limit N]";
 /// The builds that `list` is to show.
 #[derive(Debug, Default)]
 struct Filter {
@@ -585,6 +590,8 @@ struct Filter {
     repo: Option<String>,
     status: Option<BuildStatus>,
     platform: Option<Platform>,
+    host: Option<String>,
+    purpose: Option<String>,
     limit: Option<usize>,
 }
 impl Filter {
@@ -603,12 +610,15 @@ impl Filter {
                 continue;
             }
             let flag = arg.as_str();
-            if !matches!(flag, "--repo" | "--status" | "--platform" | "--limit") {
+            if !matches!(
+                flag,
+                "--repo" | "--status" | "--platform" | "--host" | "--purpose" | "--limit"
+            ) {
                 return Err(Usage(format!("unknown option {flag}; {LIST}")));
             }
             let value = args
                 .next()
-                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
                 .ok_or_else(|| Usage(format!("{flag} needs a value; {LIST}")))?;
             let bad = |want: &str| Usage(format!("{flag} {value}: expected {want}"));
             match flag {
@@ -626,6 +636,16 @@ impl Filter {
                         .map_err(|_| bad("linux, macos or windows"))?;
                     once(&mut filter.platform, flag, platform)?;
                 }
+                "--host" => once(&mut filter.host, flag, value.clone())?,
+                "--purpose" => {
+                    if !matches!(
+                        value.as_str(),
+                        "iterate" | "ready" | "gate" | "custom" | "release" | "artifact"
+                    ) {
+                        return Err(bad("iterate, ready, gate, custom, release or artifact"));
+                    }
+                    once(&mut filter.purpose, flag, value.clone())?;
+                }
                 _ => {
                     let limit = value.parse::<usize>().ok().filter(|n| *n > 0);
                     let limit = limit.ok_or_else(|| bad("a whole number from 1"))?;
@@ -641,6 +661,8 @@ impl Filter {
             ("repo", self.repo.as_deref()),
             ("status", self.status.map(BuildStatus::as_str)),
             ("platform", self.platform.map(Platform::as_str)),
+            ("host", self.host.as_deref()),
+            ("purpose", self.purpose.as_deref()),
         ];
         rows.retain(|r| {
             wanted
@@ -849,7 +871,8 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             for row in rows.iter_mut().filter_map(Value::as_object_mut) {
                 row.remove("files");
             }
-            display(rows.into())
+            let text = crate::render::list(&rows);
+            Ok(Done::new(rows.into(), text))
         }
         "speed" => {
             let mut rows = records(h).await?;
@@ -1205,7 +1228,7 @@ mod tests {
         }
     }
 
-    /// hgl-ai#5379
+    /// hgl-ai#5379, hgl-ai#5506
     #[tokio::test]
     async fn list_shows_the_builds_that_every_filter_wants() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -1214,24 +1237,25 @@ mod tests {
         let op = hub.connect("operator");
         let id = |n: usize| format!("20261218-16000{n}-7a6b5c");
         // Not in the order of their times.
-        for (n, repo, unit, platform, status) in [
-            (3, "demo", "kit", "linux", "fail"),
-            (0, "demo", "kit", "linux", "pass"),
-            (2, "other", "kit", "macos", "not-run"),
-            (1, "demo", "app", "macos", "fail"),
+        for (n, repo, unit, platform, status, host, purpose) in [
+            (3, "demo", "kit", "linux", "fail", "host-a", "gate"),
+            (0, "demo", "kit", "linux", "pass", "host-b", "iterate"),
+            (2, "other", "kit", "macos", "not-run", "host-a", "ready"),
+            (1, "demo", "app", "macos", "fail", "host-b", "gate"),
         ] {
             let row = json!({"id":id(n),"repo":repo,"unit":unit,"platform":platform,
-                "status":status,"files":{"unit.toml":""}});
+                "status":status,"host":host,"purpose":purpose,
+                "started_at":format!("20261218T16000{n}Z"),"files":{"unit.toml":""}});
             let name = format!("doc.builder.build.{}", id(n));
             builder.doc_create(&name, row).await.unwrap();
         }
         // No builder has taken 4 and 5. The claim of 3 has its build.
-        for (n, repo, platform) in [
-            (4, "demo", "linux"),
-            (5, "other", "macos"),
-            (3, "demo", "linux"),
+        for (n, repo, platform, host) in [
+            (4, "demo", "linux", "host-a"),
+            (5, "other", "macos", "host-b"),
+            (3, "demo", "linux", "host-a"),
         ] {
-            let claim = json!({"host":"host-a","asked":{"event":{"body":{
+            let claim = json!({"host":host,"asked":{"event":{"body":{
                 "repo":repo,"unit":"release","platform":platform}}}});
             builder.doc_create(&claim_doc(&id(n)), claim).await.unwrap();
         }
@@ -1252,8 +1276,18 @@ mod tests {
             ("--status queued", &[4, 5]),
             ("--platform macos", &[1, 2, 5]),
             ("--platform windows", &[]),
+            ("--host host-a", &[2, 3, 4]),
+            ("--host host-b", &[0, 1, 5]),
+            ("--host host-c", &[]),
+            ("--purpose gate", &[1, 3]),
+            ("--purpose iterate", &[0]),
+            ("--purpose ready", &[2]),
+            ("--purpose artifact", &[4, 5]),
+            ("--purpose custom", &[]),
             ("--repo demo --status queued", &[4]),
             ("release --platform macos", &[5]),
+            ("--host host-a --purpose gate", &[3]),
+            ("--host host-b --purpose artifact", &[5]),
             ("--repo demo --status fail --platform linux kit", &[3]),
         ] {
             // Without `--limit` the order is the hub's.
@@ -1267,6 +1301,8 @@ mod tests {
             ("--limit 3", &[5, 4, 3]),
             ("--limit 99", &[5, 4, 3, 2, 1, 0]),
             ("kit --limit 2", &[3, 2]),
+            ("--host host-a --limit 2", &[4, 3]),
+            ("--purpose gate --limit 1", &[3]),
             ("--limit 2 --repo demo --platform linux", &[4, 3]),
         ] {
             let want: Vec<_> = want.iter().map(|n| id(*n)).collect();
@@ -1274,7 +1310,108 @@ mod tests {
         }
     }
 
-    /// hgl-ai#5379
+    /// hgl-ai#5506
+    #[tokio::test]
+    async fn list_renders_a_table_without_json_and_preserves_json_array() {
+        let (hub, _, relay) = turn().await;
+        let builder = hub.connect("builder");
+        let run = async |args: &[&str]| {
+            let raw: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let env = relay.env();
+            tokio::task::spawn_blocking(move || {
+                let mut stdin: &[u8] = &[];
+                let mut ctx = hgl_ai_kit::command::parse(&raw, &mut stdin).unwrap();
+                ctx.host_file = Some("no-such-host-file.toml".into());
+                ctx.env = env;
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = hgl_ai_kit::command::run_parsed(
+                    &Build,
+                    &raw,
+                    Ok(ctx),
+                    &mut stdin,
+                    &mut out,
+                    &mut err,
+                );
+                let out = String::from_utf8(out).unwrap();
+                let err = String::from_utf8(err).unwrap();
+                (code, out, err)
+            })
+            .await
+            .unwrap()
+        };
+        let (code, out, err) = run(&["build", "list"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out.trim(), "no matching builds");
+        let (code, out, err) = run(&["build", "list", "--json"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!([]));
+
+        let first = "20261218-160000-7a6b5c";
+        let second = "20261218-160001-7a6b5d";
+        let third = "20261218-160002-7a6b5e";
+        builder
+            .doc_create(
+                &format!("doc.builder.build.{first}"),
+                json!({"v":1,"id":first,"repo":"demo","unit":"builder","purpose":"ready",
+                    "host":"host-a","platform":"linux","arch":"x86_64","executor":"local",
+                    "status":"pass","started_at":"20261218T160000Z","log_dir":"","steps":[],
+                    "files":{"unit.toml":""}}),
+            )
+            .await
+            .unwrap();
+        builder
+            .doc_create(
+                &format!("doc.builder.build.{second}"),
+                json!({"v":1,"id":second,"repo":"hgl-ai","unit":"kit","purpose":"gate",
+                    "host":"host-b","platform":"macos","arch":"aarch64","executor":"local",
+                    "status":"fail","started_at":"20261218T160001Z","log_dir":"","steps":[]}),
+            )
+            .await
+            .unwrap();
+        builder
+            .doc_create(
+                &claim_doc(third),
+                json!({"host":"host-a","asked":{"event":{"body":{
+                    "repo":"demo","unit":"release","platform":"linux"}}}}),
+            )
+            .await
+            .unwrap();
+
+        let (code, out, err) = run(&["build", "list", "--limit", "3"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(!out.trim_start().starts_with('['), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4, "{out}");
+        let host_col = lines[0].find("HOST").unwrap();
+        let purpose_col = lines[0].find("PURPOSE").unwrap();
+        let started_col = lines[0].find("STARTED").unwrap();
+        assert!(lines[1].starts_with(third), "{out}");
+        assert_eq!(&lines[1][started_col..], "-", "{out}");
+        assert!(lines[2].starts_with(second), "{out}");
+        assert_eq!(lines[2].find("host-b"), Some(host_col), "{out}");
+        assert_eq!(lines[2].find("gate"), Some(purpose_col), "{out}");
+        assert!(lines[3].starts_with(first), "{out}");
+        assert_eq!(lines[3].find("ready"), Some(purpose_col), "{out}");
+        assert_eq!(lines[3].find("20261218T160000Z"), Some(started_col), "{out}");
+
+        let (code, out, err) = run(&["build", "list", "--limit", "3", "--json"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let rows = parsed.as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, [third, second, first]);
+        assert!(rows.iter().all(|r| r["files"].is_null()));
+
+        let (code, out, err) = run(&["build", "list", "--host", "host-z"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out.trim(), "no matching builds");
+        let (code, out, err) = run(&["build", "list", "--host", "host-z", "--json"]).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!([]));
+    }
+
+    /// hgl-ai#5379, hgl-ai#5506
     #[tokio::test]
     async fn list_refuses_a_bad_filter_as_usage() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -1287,6 +1424,20 @@ mod tests {
             (&["--limit"], "--limit needs a value"),
             (&["--repo", "--status", "fail"], "--repo needs a value"),
             (&["--repo", ""], "--repo needs a value"),
+            (&["--host"], "--host needs a value"),
+            (&["--host", ""], "--host needs a value"),
+            (&["--host", "   "], "--host needs a value"),
+            (&["--host", "--status", "fail"], "--host needs a value"),
+            (&["--host", "a", "--host", "b"], "--host is given twice"),
+            (&["--purpose"], "--purpose needs a value"),
+            (&["--purpose", ""], "--purpose needs a value"),
+            (&["--purpose", "   "], "--purpose needs a value"),
+            (&["--purpose", "--host", "a"], "--purpose needs a value"),
+            (&["--purpose", "bogus"], "--purpose bogus: expected"),
+            (
+                &["--purpose", "gate", "--purpose", "ready"],
+                "--purpose is given twice",
+            ),
             (&["--status", "not_run"], "--status not_run: expected"),
             (&["--platform", "amiga"], "--platform amiga: expected"),
             (&["--repo", "a", "--repo", "a"], "--repo is given twice"),
@@ -1303,8 +1454,13 @@ mod tests {
             (&["--flaky"], "unknown option --flaky"),
             (&["-n", "3"], "unknown option -n"),
         ] {
-            let args: Vec<_> = args.iter().map(|a| a.to_string()).collect();
-            let why = client(&op, "list", &args, None).await.unwrap_err();
+            let owned: Vec<_> = args.iter().map(|a| a.to_string()).collect();
+            let why = client(&op, "list", &owned, None).await.unwrap_err();
+            assert!(why.is::<Usage>(), "{args:?}: {why:#}");
+            assert!(why.to_string().starts_with(want), "{args:?}: {why:#}");
+            let mut full = vec!["list"];
+            full.extend_from_slice(args);
+            let why = command(BTreeMap::new(), &full).await.unwrap_err();
             assert!(why.is::<Usage>(), "{args:?}: {why:#}");
             assert!(why.to_string().starts_with(want), "{args:?}: {why:#}");
         }

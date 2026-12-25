@@ -788,11 +788,14 @@ it has asked for nothing since, is answered with the new result too (#3847). The
 override's record (`evt.builder.override`) names those builds in `after.answers`,
 and in `after.again` the old ones that this builder could not answer: run `build
 again` for each.
-`list` takes `--repo REPO`, `--status STATUS`, `--platform PLATFORM` and `--limit N`
-(#5379). A build is shown if it fits UNIT and each filter given, also a landed artifact
-that no builder has taken yet, whose status is `queued`. `--limit N` gives the N newest
-of these by the time in the ID, newest first; without it the order is not fixed. A bad
-value, a repeated flag or an unknown option is a usage error.
+`list` takes `--repo REPO`, `--status STATUS`, `--platform PLATFORM`, `--host HOST`,
+`--purpose PURPOSE` and `--limit N` (#5379, #5506). A build is shown if it fits UNIT and
+each filter given, also a landed artifact that no builder has taken yet, whose status is
+`queued`. Without `--json` it prints an aligned table (`ID`, `STATUS`, `REPO`, `UNIT`,
+`PLATFORM`, `HOST`, `PURPOSE`, `STARTED`) or `no matching builds` when none match; with
+`--json` it prints the JSON array of matching records. `--limit N` gives the N newest of
+these by the time in the ID, newest first; without it the order is not fixed. A bad value,
+a repeated flag or an unknown option is a usage error.
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,
