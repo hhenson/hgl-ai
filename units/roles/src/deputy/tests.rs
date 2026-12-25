@@ -360,6 +360,7 @@ fn the_prompt_has_its_parts_in_order_and_says_what_it_may_not_do() {
         "hgl-ai ask reply c-39470001 --link",
         "\"I don't know\" and who could find out",
         "hgl-ai status",
+        "hgl-ai issues show REPO#N",
         "hgl-ai rules show",
         "hgl-ai build log",
         "hgl-ai test log",

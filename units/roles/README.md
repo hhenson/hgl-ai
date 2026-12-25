@@ -431,9 +431,11 @@ The run has the turn in `HGL_AI_TURN_ID` and the repository in
 | 1 | refused, with the reason whole. It can say that the issue was made without its label |
 | 10 | no answer: the same command again is safe |
 
-The implementor's prompt names this, `hgl-ai issues find`, `hgl-ai build log` and
-`hgl-ai test log` where the run has a relay. A reviewer names follow-ups in the
-receipt, and its prompt has none of them.
+The implementor's prompt names this, `hgl-ai issues find`, `hgl-ai issues show`,
+`hgl-ai build log` and `hgl-ai test log` where the run has a relay. A reviewer names
+follow-ups in the receipt. Of these its prompt has only `hgl-ai issues show`, to read
+an issue that a line names (#5160). It needs a bridge that sends `req.forge.find` as
+version 2 for every role (#5149).
 
 ## Opening a record
 
@@ -749,7 +751,7 @@ The prompt has, in this order:
 | --- | --- |
 | the core's layer and the deputy's | the [context layers](#context-layers) |
 | the owner's ways of working | `ways` of the request, [above](#the-owners-ways-of-working) |
-| the standing instructions and the commands | `skills/deputy.md`, `skills/deputy-commands.md` |
+| the standing instructions and the commands | `skills/deputy.md`, `skills/issue-show.md`, `skills/deputy-commands.md` |
 | the thread's record, and how many messages it leaves out | `owner_thread` of the request |
 | what was done since the seat's last turn | `req.owner.find` from `since`, up to `since_bytes` |
 | the note, and the owner's later messages that wait | the note, the record |
