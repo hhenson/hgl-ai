@@ -18,6 +18,7 @@ use serde_json::{Value, json, to_value};
 use crate::{
     event::{Refused, refuse},
     index::{Entry, Held, Line},
+    links::Links,
     model::{self, ChangeKind, Decision, Via, derived, parse_issue},
     text::{self, Found, places, terms},
 };
@@ -419,15 +420,16 @@ fn hits(e: &Entry, q: &Query, words: &[String], bounds: &Bounds, mut room: usize
     order.into_iter().map(|n| all[n].2.take()).collect()
 }
 
-/// What a person reads of an answer to `req.owner.find`. The text is others' words.
-pub fn printed(v: &Value) -> String {
+/// What a person reads of an answer to `req.owner.find`. The text is others' words. The messages of
+/// a place have a link for each `repo#n` where the forge's address is known.
+pub fn printed(v: &Value, forge: Option<&str>) -> String {
     match v["thread"].as_str() {
-        Some(thread) => text::plain(&printed_place(thread, v), true),
+        Some(thread) => text::plain(&printed_place(thread, v, forge), true),
         None => printed_rows(v),
     }
 }
 
-fn printed_place(thread: &str, v: &Value) -> String {
+fn printed_place(thread: &str, v: &Value, forge: Option<&str>) -> String {
     let all = v["messages"].as_array().into_iter().flatten();
     let all: Vec<_> = all
         .filter_map(|m| model::Message::deserialize(m).ok())
@@ -440,7 +442,10 @@ fn printed_place(thread: &str, v: &Value) -> String {
     let mut s = more(&v["older"], "older", id(all.first()));
     for m in &all {
         let gap = if s.is_empty() { "" } else { "\n" };
-        s.push_str(&format!("{gap}[{}] {}", id(Some(m)), m.shown()));
+        let seats = [Some(&m.sender), m.fate.taken_by.as_ref()];
+        let links = Links::new(forge, seats.into_iter().flatten().map(String::as_str));
+        let shown = links.text(&m.shown());
+        s.push_str(&format!("{gap}[{}] {shown}", id(Some(m))));
     }
     let newer = more(&v["newer"], "newer", id(all.last()));
     if !newer.is_empty() {

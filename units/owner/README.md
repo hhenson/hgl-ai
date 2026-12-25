@@ -188,8 +188,18 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 It is taken as an `accept` is: from the page with a passkey session, or relayed. The act's row must
 let it, in the column `asked`. One that cannot be done is refused before anything is written. Where
 it names no thread it gets a conversation of its own, and no seat gets a note of it. An issue or a
-comment that it files links that thread. A button for a rule or a
-way is refused for now: it does not say which value its page showed.
+comment that it files links that thread.
+
+A button for a `rule` or a `way` goes out as a tapped card does, with `by` as `owner`, also in an
+entry that says who made it.
+
+- **What its page showed** is the key's value at the request's `if_revision`. Where `if_revision` is
+  not a revision, the hub no longer has it, or the key has another value now, the button is refused.
+  A change of another key since then spoils nothing. Without `if_revision` it is for the value of
+  now; the console always names one.
+- **Changed after that check:** nothing goes out, and the card waits for a tap with the value of now.
+  The button is refused where it still waits for its answer.
+- **A change of `powers`** needs `touched_at`, as a tap does.
 
 ## How each act does by its own cards
 
@@ -546,6 +556,29 @@ shows the values in force.
 
 `[owner] console_url`, with no default, is the console's address, for the link to a thread.
 
+`[owner] forge_url`, with no default, is the forge's address with the owner of its repositories
+(`https://forge.example/team`), for the links to issues. It is read again as the others are.
+
+## Links to issues
+
+With `forge_url`, `repo#n` becomes `[repo#n](<forge_url>/repo/issues/n)` (`src/links.rs`) in the text
+of `thread show`, also with `--at`, and of `thread since`, and in the notes with the owner's words.
+Without it nothing is rewritten.
+
+- **It stays as it is** in code, in an address and in a link of Markdown, as a part of a path, where
+  a cut has left it in doubt, and where it is a seat (`impl-demo#12`). So a repository whose name
+  begins with `impl-`, `review-`, `debug-`, `test-` or `pin-` gets no links.
+- **What is recorded has no links added:** documents, events and the value of `--json`, but for the
+  `lines` of `since`. Nor have `thread list`, whose columns are for programs too, and the rows of
+  `find`.
+- A note that would be too long with its links goes out without them.
+- **A bare `#n` is refused,** with `forge_url` or without: in a seat's question (its title, issue,
+  context, question, options, reason and example), and in `--title`, `--line` and `--issue` of
+  `hgl-ai thread`. Code, addresses, links and headings may have one. The owner's own words are never refused for it, nor is
+  a release's question, which quotes the titles of what landed.
+- The seat hears nothing of a refused question: it is in the unit's log only. `hgl-ai ask` refuses it
+  first once it has the same check (hgl-ai#5351).
+
 ## Source in v2
 
 Copied at `96f595fd1f04a002f9e6fa3b825232375ef8ba10`.
@@ -564,7 +597,7 @@ From units: `schema.rs`, `build.rs` and the shape of
 ## Left of hgl-ai#2397
 
 - The rules for a question's text (package B23): one example, 2 to 4 options and a
-  recommendation, the word limit, full forge links in place of bare numbers.
+  recommendation, the word limit.
 - The asking seat's own commands, `hgl-ai ask`, `ask reply` and `ask withdraw`, are the roles
   unit's (hgl-ai#3860).
 

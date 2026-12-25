@@ -445,6 +445,53 @@ async fn a_question_is_passed_on_in_the_owners_words() {
     assert!(leftovers(&gate.fleet).await.is_empty());
 }
 
+/// A passed note has its links up to the last byte that the hub takes, and past it goes out
+/// without them.
+#[tokio::test]
+async fn links_never_make_a_passed_note_too_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.toml");
+    std::fs::write(
+        &path,
+        "[owner]\nforge_url = \"https://forge.example/team\"\n",
+    )
+    .unwrap();
+    let mut gate = Gate::with(Live::at(&path)).await;
+    let c = gate.thread.clone();
+    let words = |n: usize| format!("{}{}", "demo#12 ".repeat(20), "w".repeat(n));
+    let most = MAX_MESSAGE_BYTES - store::ENVELOPE_ROOM;
+    let mut fill = 1;
+    for (n, linked) in [(2, true), (3, true), (4, false)] {
+        let (said, id) = (format!("r-{n}"), format!("p-{n}"));
+        gate.fleet.said(&said, say(&c, &words(fill))).await;
+        // Of each round the owner's own note comes first, then the one passed on.
+        gate.fleet.notes(2 * n - 2).await;
+        gate.proposes(pass(&id, "seat-arc", &said)).await;
+        let p = gate.proposal(&id).await;
+        assert_eq!(p["state"], "done", "{id}: {}", p["reason"]);
+        let notes = gate.fleet.notes(2 * n - 1).await;
+        let (_, env, body) = &notes[2 * n - 2];
+        assert_eq!(env["to"], "seat-arc");
+        let text = body["text"].as_str().unwrap();
+        assert_eq!(
+            text.contains("](https://forge.example/team/"),
+            linked,
+            "{id}"
+        );
+        assert!(text.contains(&"w".repeat(fill)));
+        let size = body.to_string().len();
+        match n {
+            // The next one is as long as can be with its links, and the last a byte longer.
+            2 => fill += most - size,
+            3 => {
+                assert_eq!(size, most);
+                fill += 1;
+            }
+            _ => assert!(size < most),
+        }
+    }
+}
+
 /// A seat answers in the deputy's thread once a question of it was passed to that seat.
 #[tokio::test]
 async fn a_seat_that_was_asked_may_answer() {

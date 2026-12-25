@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    links::Links,
     model::{Act, Change, Decision, Message, Proposal, Thread, decision_line, signed},
     store, text,
 };
@@ -133,8 +134,14 @@ impl New<'_> {
     }
 }
 
-/// The list from `start` on, of at most `most` lines.
-pub async fn since(hub: &dyn Hub, start: &Start, most: usize) -> store::Result<Done> {
+/// The list from `start` on, of at most `most` lines, with a link for each `repo#n` where the
+/// address `forge` is known.
+pub async fn since(
+    hub: &dyn Hub,
+    start: &Start,
+    most: usize,
+    forge: Option<&str>,
+) -> store::Result<Done> {
     let now = hub.clock().now();
     let (threads, bad) = store::list(hub).await?;
     let none = Given::default();
@@ -148,7 +155,9 @@ pub async fn since(hub: &dyn Hub, start: &Start, most: usize) -> store::Result<D
             None => New::From(&from),
             Some(given) => given.threads.get(&t.id).map_or(New::All, New::Beside),
         };
-        news(t, new)
+        let links = Links::of(forge, t);
+        let news = news(t, new).into_iter();
+        news.map(|(at, line)| (at, links.text(&line))).collect()
     };
     // The newest first.
     let mut news: Vec<(String, String)> = threads.iter().flat_map(new).collect();
@@ -163,7 +172,10 @@ pub async fn since(hub: &dyn Hub, start: &Start, most: usize) -> store::Result<D
             bad.len()
         ));
     }
-    lines.extend(threads.iter().flat_map(cards));
+    lines.extend(threads.iter().flat_map(|t| {
+        let links = Links::of(forge, t);
+        cards(t).map(move |line| links.text(&line))
+    }));
 
     let now = utc_stamp(now);
     let first = lines.len();

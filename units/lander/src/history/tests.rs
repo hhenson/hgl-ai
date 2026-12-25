@@ -1365,6 +1365,38 @@ async fn rebuilt_evidence_honors_page_bytes_head_pages_index_rows_and_missing_ra
     assert_eq!(h2.missing(), [(2, 6), (8, 8)]);
 }
 
+/// hgl-ai#5254.
+#[tokio::test]
+async fn a_page_with_conflicting_rows_is_not_reused_when_mended() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    for _ in 0..3 {
+        let m = event(&hub, "evt.forge.pr", 1).await;
+        h.take(&m, &page(BIG)).await.unwrap();
+    }
+    let page = format!("{PAGES}{}", h.head.pages[0]);
+    put_away_all(&hub, &mut h).await;
+    hub.remove(&Place::new(hub::EVENTS, 1));
+    hub.remove(&Place::new(hub::EVENTS, 2));
+    // Add a second, conflicting decodable row at the aged-out EVT 1.
+    spoil(&hub, &page, |doc| {
+        let rows = doc["facts"].as_array_mut().unwrap();
+        let mut alt = rows[0].clone();
+        alt["message"]["body"]["pr"] = json!(99);
+        rows.push(alt);
+    })
+    .await;
+    spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
+    let mut h = load(&hub).await;
+    assert!(h.mended().is_some());
+    assert_eq!(h.missing(), [(1, 1)]);
+    assert_eq!(seen(&mut h, 1).await, (vec![2, 3], vec![(4, h.through())]));
+    // Once the rewritten page is in the index too, reading it still succeeds.
+    put_away_all(&hub, &mut h).await;
+    let mut h = load(&hub).await;
+    assert_eq!(seen(&mut h, 1).await, (vec![2, 3], vec![(4, h.through())]));
+}
+
 /// hgl-ai#5259. The hub has none of the places that the lander acknowledged.
 #[tokio::test]
 async fn a_lost_head_is_no_first_start_where_the_acknowledged_places_aged_out() {

@@ -226,7 +226,8 @@ impl Index {
         for (id, revision) in old {
             let name = format!("{NODES}{id}");
             if let Err(e) = self.hub.doc_delete(&name, revision).await {
-                tracing::warn!(why = %e, "old evidence index not deleted");
+                let why = crate::redact::redact(&e.to_string());
+                tracing::warn!(%why, "old evidence index not deleted");
             }
         }
     }

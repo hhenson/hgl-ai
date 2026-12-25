@@ -284,12 +284,13 @@ impl Unit for Owner {
                 done
             }
             PROPOSED => {
-                let console = self.live.console();
-                let done = gate::proposed(hub, msg, &limits, console.as_deref()).await;
+                let (console, forge) = (self.live.console(), self.live.forge());
+                let (console, forge) = (console.as_deref(), forge.as_deref());
+                let done = gate::proposed(hub, msg, &limits, console, forge).await;
                 self.work.wake();
                 done
             }
-            _ => store::deliver(hub, msg, &limits).await,
+            _ => store::deliver(hub, msg, &limits, self.live.forge().as_deref()).await,
         };
         let done = match done {
             // It can take back what a card did.

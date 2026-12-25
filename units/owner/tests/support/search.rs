@@ -308,7 +308,7 @@ async fn the_lines_of_the_day_stand_among_the_threads() {
     assert!(v["next"].is_null());
 
     let v = fleet.finds(json!({})).await;
-    let text = printed(&v);
+    let text = printed(&v, None);
     let first = text.lines().map(|l| l.split('\t').nth(1).unwrap());
     assert_eq!(
         first.collect::<Vec<_>>(),
@@ -386,7 +386,7 @@ async fn the_messages_around_a_place() {
         [long.as_str(), "message 2!", "message 3!", "message 4!"]
     );
     assert_eq!((&v["older"], &v["newer"]), (&json!(1), &json!(65)));
-    let text = printed(&v);
+    let text = printed(&v, None);
     assert!(text.starts_with(&format!("(1 older: hgl-ai thread show {c} --at r-1)")));
     assert!(text.ends_with(&format!("(65 newer: hgl-ai thread show {c} --at r-4)\n")));
     // By default, and at most, the setting's number on each side.
@@ -707,7 +707,9 @@ async fn the_commands_search() {
             let command::Cmd::Find(order) = command::parse(args).unwrap() else {
                 panic!("{args:?}")
             };
-            order.find(hub, Duration::hours(1), printed).await
+            order
+                .find(hub, Duration::hours(1), |v| printed(v, None))
+                .await
         };
         let done = run(&["thread", "find", "two weeks", "cadence"])
             .await
