@@ -1414,7 +1414,16 @@ mod tests {
         base = add_contract(
             base,
             "contracts/seat/cmd.seat.run.v1",
-            json!({"type": "object", "description": "Run turn. Level: the model's."}),
+            json!({
+                "type": "object",
+                "description": "Run turn. Level: the model's.",
+                "properties": {"result": {"properties": {"session_id": {"type": "string"}}}}
+            }),
+        );
+        base = add_contract(
+            base,
+            "contracts/bridge/seat-parts.v1",
+            json!({"type": "object", "properties": {"name": {"type": "string"}}}),
         );
         let state_cases = [
             (
@@ -1443,6 +1452,11 @@ mod tests {
                 "Level: the task's.",
             ),
             (
+                "contracts/roles/file.roles.checkpoint.v1",
+                json!({"$ref": "./handoff.v1.schema.json"}),
+                "Level: the task's.",
+            ),
+            (
                 "contracts/seat/cmd.seat.export.v1",
                 json!({"type": "object", "properties": {"request": {"properties": {"binding": {"type": "integer"}}}}}),
                 "Level: the model's.",
@@ -1450,6 +1464,11 @@ mod tests {
             (
                 "contracts/seat/cmd.seat.resume.v1",
                 json!({"$ref": "./cmd.seat.run.v1.schema.json"}),
+                "Level: the model's.",
+            ),
+            (
+                "contracts/seat/cmd.seat.resume.v2",
+                json!({"$ref": "./cmd.seat.run.v1.schema.json#/properties/result/properties/session_id"}),
                 "Level: the model's.",
             ),
             (
@@ -1478,6 +1497,10 @@ mod tests {
         let empty = json!({"type": "object"});
         for (id, sch) in [
             ("contracts/demo/evt.demo.other.v1", empty.clone()),
+            (
+                "contracts/demo/evt.demo.control.v1",
+                json!({"type": "object", "properties": {"control": {"$ref": "../bridge/seat-parts.v1.schema.json#/properties/name"}}}),
+            ),
             (
                 "contracts/demo/doc.demo.host.v1",
                 json!({"type": "object", "required": ["host"], "properties": {"host": {"type": "string"}}}),
