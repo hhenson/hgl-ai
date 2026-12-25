@@ -1,6 +1,9 @@
 //! Bounded human-readable build summaries, shared by the CLI and bridge receipts.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+
+use serde_json::Value;
 
 use crate::build::{AdmissionWait, BuildStatus, SlotUse, StepStatus, Summary};
 
@@ -407,6 +410,191 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     o
 }
 
+const SPEED_COLUMNS: [(&str, bool); 6] = [
+    ("GROUP", false),
+    ("COUNT", true),
+    ("P50", true),
+    ("P90", true),
+    ("MAX", true),
+    ("HOSTS", false),
+];
+
+const RESOURCE_COLUMNS: [(&str, bool); 9] = [
+    ("HOST", false),
+    ("POOL", true),
+    ("RESERVE", true),
+    ("PARALLEL", true),
+    ("MIN_JOBS", true),
+    ("SDK_JOBS", true),
+    ("ARTIFACTS", true),
+    ("REV", false),
+    ("STATUS", false),
+];
+
+/// One group's summary row for the human-readable `build speed` table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeedRow {
+    pub group: String,
+    pub count: usize,
+    pub median_ms: Option<f64>,
+    pub p90_ms: Option<u64>,
+    pub max_ms: Option<u64>,
+    pub hosts: BTreeSet<String>,
+}
+
+/// Concise human-readable table for `hgl-ai build speed`.
+pub fn speed(rows: &[SpeedRow]) -> String {
+    if rows.is_empty() {
+        return "no matching passed builds\n".into();
+    }
+    let cells: Vec<[String; 6]> = rows
+        .iter()
+        .map(|row| {
+            let p50 = row
+                .median_ms
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map_or_else(|| "-".into(), |v| ms(v.round() as u64));
+            let p90 = row.p90_ms.map_or_else(|| "-".into(), ms);
+            let max = row.max_ms.map_or_else(|| "-".into(), ms);
+            let hosts = if row.hosts.is_empty() {
+                "-".into()
+            } else {
+                let list: Vec<_> = row.hosts.iter().map(String::as_str).collect();
+                list.join(", ")
+            };
+            let group = row.group.clone();
+            let count = row.count.to_string();
+            [group, count, p50, p90, max, hosts]
+        })
+        .collect();
+    format_table(&SPEED_COLUMNS, &cells)
+}
+
+/// Concise human-readable table for `hgl-ai builder resources [HOST]`.
+pub fn resources(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no builder resources\n".into();
+    }
+    let cells: Vec<[String; 9]> = rows
+        .iter()
+        .map(|row| {
+            let host = row["host"].as_str().unwrap_or("-").to_owned();
+            let in_force = row["in_force"].as_object();
+            let figures = in_force
+                .and_then(|m| m.get("figures"))
+                .and_then(Value::as_object);
+            let fig = |key: &str| figures.and_then(|f| f.get(key));
+            let pool = in_force
+                .and_then(|m| m.get("pool_bytes"))
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), size);
+            let res = fig("step_reserve_gib")
+                .and_then(number_unit_g)
+                .unwrap_or_else(|| "-".into());
+            let par = fig("step_max_parallel")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), limit_or_unlimited);
+            let min = fig("step_min_jobs")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), |n| n.to_string());
+            let sdk = fig("step_sdk_jobs")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), limit_or_unlimited);
+            let art = fig("step_artifacts_mib")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), mib_or_unlimited);
+            let rev = in_force
+                .and_then(|m| m.get("rules_revision"))
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".into(), |r| format!("r{r}"));
+            let status = resource_status(row, in_force.is_some());
+            [host, pool, res, par, min, sdk, art, rev, status]
+        })
+        .collect();
+    format_table(&RESOURCE_COLUMNS, &cells)
+}
+
+fn number_unit_g(v: &Value) -> Option<String> {
+    if let Some(n) = v.as_u64() {
+        return Some(format!("{n}G"));
+    }
+    v.as_f64().map(|n| format!("{n}G"))
+}
+
+fn limit_or_unlimited(n: u64) -> String {
+    if n == 0 {
+        "unlimited".into()
+    } else {
+        n.to_string()
+    }
+}
+
+fn mib_or_unlimited(n: u64) -> String {
+    if n == 0 {
+        "unlimited".into()
+    } else {
+        format!("{n}M")
+    }
+}
+
+fn resource_status(row: &Value, has_in_force: bool) -> String {
+    let mut notes = Vec::new();
+    if let Some(refused) = row["refused"].as_object() {
+        let error = refused
+            .get("error")
+            .and_then(Value::as_str)
+            .map_or_else(|| "invalid rules".into(), |s| cut(s, 80));
+        match refused.get("rules_revision").and_then(Value::as_u64) {
+            Some(rev) => notes.push(format!("refused (r{rev}): {error}")),
+            None => notes.push(format!("refused: {error}")),
+        }
+    }
+    if let Some(unknown) = row["unknown"].as_array() {
+        let names: Vec<_> = unknown.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            notes.push(format!("unknown: {}", names.join(", ")));
+        }
+    }
+    if !notes.is_empty() {
+        return notes.join("; ");
+    }
+    if has_in_force {
+        "ok".into()
+    } else {
+        "none".into()
+    }
+}
+
+fn format_table<const N: usize>(columns: &[(&str, bool); N], rows: &[[String; N]]) -> String {
+    let mut widths = columns.map(|(header, _)| header.len());
+    for row in rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.len());
+        }
+    }
+    let mut out = String::new();
+    let write_row = |out: &mut String, cols: [&str; N]| {
+        for (i, &col) in cols.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            if i + 1 == N {
+                out.push_str(col);
+            } else if columns[i].1 {
+                let _ = write!(out, "{col:>w$}", w = widths[i]);
+            } else {
+                let _ = write!(out, "{col:<w$}", w = widths[i]);
+            }
+        }
+        out.push('\n');
+    };
+    write_row(&mut out, columns.map(|(header, _)| header));
+    for row in rows {
+        write_row(&mut out, row.each_ref().map(String::as_str));
+    }
+    out
+}
+
 /// `1.2G`, `340M`, `12K`, `512B`.
 pub fn human_bytes(b: u64) -> String {
     // Decimal units, as `min_free_gb` and the free space beside them (`df -H`).
@@ -469,5 +657,83 @@ mod tests {
         );
         s.status = BuildStatus::Pass;
         assert!(!super::render(&s).contains("waiting:"));
+    }
+
+    #[test]
+    fn speed_table_renders_groups_durations_hosts_and_empty() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(super::speed(&[]), "no matching passed builds\n");
+        let rows = vec![
+            super::SpeedRow {
+                group: "demo/builder/linux-x86_64".into(),
+                count: 10,
+                median_ms: Some(5500.0),
+                p90_ms: Some(9000),
+                max_ms: Some(10_000),
+                hosts: BTreeSet::from(["host-a".into(), "host-b".into()]),
+            },
+            super::SpeedRow {
+                group: "demo/tester/macos-aarch64".into(),
+                count: 1,
+                median_ms: Some(125_000.0),
+                p90_ms: Some(125_000),
+                max_ms: Some(125_000),
+                hosts: BTreeSet::new(),
+            },
+        ];
+        let want = "\
+GROUP                      COUNT    P50    P90    MAX  HOSTS
+demo/builder/linux-x86_64     10   5.5s   9.0s    10s  host-a, host-b
+demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
+";
+        assert_eq!(super::speed(&rows), want);
+    }
+
+    #[test]
+    fn resources_table_renders_limits_refusals_and_empty() {
+        use serde_json::{Value, json};
+
+        assert_eq!(super::resources(&[]), "no builder resources\n");
+        let parse = |raw: &str| serde_json::from_str::<Value>(raw).unwrap();
+        let rows = vec![
+            parse(include_str!(
+                "../../../contracts/builder/doc.builder.resources.v1.examples/ok/none-in-force-yet.json"
+            )),
+            parse(include_str!(
+                "../../../contracts/builder/doc.builder.resources.v1.examples/ok/refused.json"
+            )),
+            parse(include_str!(
+                "../../../contracts/builder/doc.builder.resources.v1.examples/ok/no-pool.json"
+            )),
+            json!({
+                "host": "build-4",
+                "owner": 3,
+                "in_force": {
+                    "figures": {
+                        "step_reserve_gib": 12.5,
+                        "step_max_parallel": 0,
+                        "step_min_jobs": 0,
+                        "step_sdk_jobs": 0,
+                        "step_artifacts_mib": 0
+                    },
+                    "pool_bytes": 64u64 << 30,
+                    "since": "20261224T093000Z",
+                    "rules_revision": 9,
+                    "set": {}
+                },
+                "refused": null,
+                "unknown": [],
+                "retry": "30s"
+            }),
+        ];
+        let want = "\
+HOST     POOL  RESERVE   PARALLEL  MIN_JOBS   SDK_JOBS  ARTIFACTS  REV   STATUS
+build-1     -        -          -         -          -          -  -     refused: the step pool cannot be read
+build-2  116G      12G          8         2          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
+build-3     -        -          -         -          -       256M  -     ok
+build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
+";
+        assert_eq!(super::resources(&rows), want);
     }
 }

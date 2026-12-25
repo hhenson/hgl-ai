@@ -793,6 +793,14 @@ again` for each.
 that no builder has taken yet, whose status is `queued`. `--limit N` gives the N newest
 of these by the time in the ID, newest first; without it the order is not fixed. A bad
 value, a repeated flag or an unknown option is a usage error.
+`speed [UNIT]` takes `--repo REPO`, `--unit UNIT`, `--platform PLATFORM` (`linux`,
+`macos`, `windows`, or `<os>-<arch>`) and `--limit N` (#5451). It summarizes matching
+passed builds that were neither reused, replaced nor run with `without`, taking the N
+newest by the time in the ID when `--limit` is given; a bad value, a repeated flag or
+unit, or an unknown option is a usage error. Without `--json`, `speed` prints a table
+of group (`repo/unit/platform-arch`), count, p50, p90, max duration and hosts, and
+`resources [HOST]` prints a table of each host's pool, reserve, parallel steps, job
+and artifact limits, rules revision and status; `--json` keeps their JSON shapes.
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,
