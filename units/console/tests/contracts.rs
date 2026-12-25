@@ -77,6 +77,24 @@ fn the_page_knows_each_act_of_the_deputy() {
     assert_eq!(serde_json::json!(page), act["enum"]);
 }
 
+/// The page has words for each cause why an account gets no work, and for no other.
+#[test]
+fn the_page_knows_each_cause_of_an_account() {
+    let model = include_str!("../web/model.js");
+    let list = model.split_once("export const CAUSES = {\n").unwrap().1;
+    let list = list.split_once("\n};").unwrap().0;
+    let page: Vec<&str> = (list.lines())
+        .map(|line| line.trim().split_once(':').unwrap().0.trim_matches('"'))
+        .collect();
+    let schema = &CONTRACTS["coordinator/doc.coordinator.accounts.v1.schema.json"];
+    let accounts: serde_json::Value = serde_json::from_str(schema).unwrap();
+    let props = &accounts["properties"]["accounts"]["additionalProperties"]["properties"];
+    let cause = &props["cause"]["enum"];
+    let model_cause = &props["models"]["additionalProperties"]["properties"]["cause"]["enum"];
+    assert_eq!(serde_json::json!(page), *cause);
+    assert_eq!(serde_json::json!(page), *model_cause);
+}
+
 /// The search that is sent for a reader, and what unit owner gives.
 #[test]
 fn a_search_and_its_result() {

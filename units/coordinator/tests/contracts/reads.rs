@@ -62,11 +62,17 @@ async fn handled(
     m: &Message,
     places: usize,
 ) -> (Vec<String>, [usize; 5]) {
+    let (calls, looks) = spent(p, ctx, d, m).await;
+    within(&calls, looks, places);
+    (calls, looks)
+}
+
+/// The same, however often it looked.
+async fn spent(p: &Player, ctx: &Ctx, d: &Dispatch, m: &Message) -> (Vec<String>, [usize; 5]) {
     let (counting, calls) = counted(ctx);
     let (done, looks) = looks(p, ONCE, d.handle(&counting, m)).await;
     assert_eq!(done, Handled::Done);
     let calls = std::mem::take(&mut *calls.lock().unwrap());
-    within(&calls, looks, places);
     (calls, looks)
 }
 
@@ -219,23 +225,24 @@ async fn over(p: &Player) {
     }
 }
 
-/// The hub calls and the looks at the held sets for a task that gets the last place,
-/// for one that gets none, and for rules that make no room.
-async fn after_the_first(closed: bool) -> [(usize, [usize; 5]); 3] {
+/// The hub calls and the looks at the held sets for each event after the first: rules
+/// that change while no task waits, a task that gets the last place, one that gets none,
+/// and rules that make no room.
+async fn after_the_first(closed: bool) -> [(usize, [usize; 5]); 4] {
     let (p, unit, ctx, m) = setup().await;
     roomy(&p, 2).await;
     if closed {
         over(&p).await;
     }
     let answering = p.answer_requests(&unit).await;
-    // Rules that change read all there is.
     let d = dispatch();
     assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
     let known = written(&p, 0).await;
-    let first = room_for(&p, 2, 200).await;
-    assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
-
     let cost = |(calls, looks): (Vec<String>, _)| (calls.len(), looks);
+    let second = room_for(&p, 2, 200).await;
+    let (calls, looks) = spent(&p, &ctx, &d, &second).await;
+    assert_eq!(reads(&calls).get(ROWS), None, "the rows are here already");
+    let second = cost((calls, looks));
     let last = label(&p, &m, 201, ("hgl-ai", 101)).await;
     let given = cost(handled(&p, &ctx, &d, &last, 1).await);
     assert_eq!(assigned(&p), [FIRST, 101]);
@@ -246,7 +253,7 @@ async fn after_the_first(closed: bool) -> [(usize, [usize; 5]); 3] {
     let none = cost(handled(&p, &ctx, &d, &rules, 0).await);
     assert_eq!(assigned(&p), [FIRST, 101]);
     assert!(answering.findings().is_empty());
-    [given, refused, none]
+    [second, given, refused, none]
 }
 
 #[tokio::test]

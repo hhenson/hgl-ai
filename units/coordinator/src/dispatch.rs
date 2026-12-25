@@ -78,10 +78,10 @@ pub struct Settings {
 
 #[async_trait]
 pub trait Notes: Send + Sync {
-    // Only the played controller has a non-assigning inbox until #2947
-    // and its readers land. Keep the order pending in the live service.
-    fn escalation(&self, _body: Value) -> Option<hgl_ai_kit::Draft> {
-        None
+    /// Draft `note.escalate.v1` for an `escalate` decision. Overridden only in
+    /// tests that replay pending orders from before it was sent.
+    fn escalation(&self, body: Value) -> Option<hgl_ai_kit::Draft> {
+        Some(hgl_ai_kit::Draft::new("note.escalate", body))
     }
 
     async fn send(
@@ -523,7 +523,7 @@ impl Journal {
         let loaded;
         let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
             Some((mut journal, revision)) => {
-                loaded = reading.loaded(Some((revision, &journal.row)))?;
+                loaded = reading.loaded(hub, Some((revision, &journal.row))).await?;
                 if journal.row.task != *task {
                     journal.row.archive(hub, revision).await?;
                     journal.row = Row::read(hub, task).await?;
@@ -531,7 +531,7 @@ impl Journal {
                 (journal, Some(revision))
             }
             None => {
-                loaded = reading.loaded(None)?;
+                loaded = reading.loaded(hub, None).await?;
                 let row = Row::read(hub, task).await?;
                 (
                     Self {
@@ -1027,7 +1027,7 @@ impl Handling<'_> {
         let rules = rules(hub).await?;
         let reads = self.tuning.get().history_reads;
         let mut open = Vec::new();
-        for row in rows.iter().filter(|r| !r.work.ended) {
+        for row in &rows {
             let mut review = row.review.clone();
             review.writers.recover(hub, &row.task, None, reads).await?;
             open.push((&row.task, review));
@@ -1356,10 +1356,9 @@ impl Handling<'_> {
     /// `task`: the place is one of `tasks_in_hand`. A task that waits for it
     /// can have another word, as where its account is spent too.
     async fn fill_moved(&self, hub: &dyn Hub, trigger: u64, task: bool) -> Result<()> {
-        let Some((mut all, _)) = self.reading.rows(hub).await? else {
+        let Some((all, _)) = self.reading.rows(hub).await? else {
             return Ok(());
         };
-        all.retain(|r| !r.work.ended);
         let reviews = all.iter().any(|r| r.routing.waits_for_room());
         let room = |r: &Row| r.wants_room && (task || r.parked == Some(For::Room));
         // The review of a landed change is not among the reviews above.
@@ -1767,7 +1766,7 @@ impl Handling<'_> {
         // Work in hand goes before a new task.
         let held = again::held(&BIND, hub).await?;
         let served = |r: &Row| !self.landing.followed(&r.task.repo);
-        let resumes = |r: &Row| r.followed && !r.work.ended && served(r);
+        let resumes = |r: &Row| r.followed && served(r);
         let stopped = all.iter().filter(|r| r.stopped() || resumes(r));
         let stopped = stopped.filter(|r| !held.contains(&r.task));
         let stopped: Vec<_> = stopped.map(|r| r.task.clone()).collect();
@@ -1801,11 +1800,11 @@ impl Handling<'_> {
         let mut listed: BTreeSet<_> = listed.map(|r| r.task.clone()).collect();
         // A cut can have come between a refusal and its park.
         let untold = |r: &&std::sync::Arc<Row>| r.unassigned.as_ref().is_some_and(|u| !u.told);
-        let open = rows.iter().filter(|r| !r.work.ended);
-        let owed: Vec<_> = open.filter(untold).map(|r| r.task.clone()).collect();
+        let owed = rows.iter().filter(untold);
+        let owed: Vec<_> = owed.map(|r| r.task.clone()).collect();
         let mut waiting: Vec<_> = rows
             .into_iter()
-            .filter(|r| !r.work.ended && !held.contains(&r.task))
+            .filter(|r| !held.contains(&r.task))
             .filter(|r| match &r.pending {
                 // A cut delivery of this same event left it.
                 Some(step) => step.delivery() == trigger,

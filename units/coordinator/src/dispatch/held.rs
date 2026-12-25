@@ -55,26 +55,37 @@ impl<T: Shape> Set<T> {
 }
 
 impl<T: Shape> Following<T> {
+    /// Take in what was written since. The kit gives the whole map and not what
+    /// changed in it, so one pass over the two finds that by the pointers alone.
+    /// With nothing written there is no pass.
     fn take(&mut self, now: HeldDocs) {
         if Arc::ptr_eq(&self.docs, &now) {
             return;
         }
-        let was = std::mem::replace(&mut self.docs, now);
-        let gone = was.iter().filter(|(key, _)| !self.docs.contains_key(*key));
-        let gone = gone.map(|(key, old)| (key, Some(old), None));
-        let written = self.docs.iter().filter_map(|(key, new)| {
-            let old = was.get(key);
-            let same = old.is_some_and(|old| Arc::ptr_eq(old, new));
-            (!same).then_some((key, old, Some(new)))
-        });
         // A message that still has the shape keeps it as it was.
         let shape = Arc::make_mut(&mut self.shape);
-        for (key, old, new) in gone.chain(written) {
-            self.bad.remove(key);
+        let bad = &mut self.bad;
+        let mut change = |key: &String, old: Option<&Arc<Doc>>, new: Option<&Arc<Doc>>| {
+            bad.remove(key);
             if let Err(why) = shape.change(key, old.map(|old| &**old), new) {
-                self.bad.insert(key.clone(), why.to_string());
+                bad.insert(key.clone(), why.to_string());
+            }
+        };
+        // Both are in the order of the keys.
+        let mut was = self.docs.iter().peekable();
+        for (key, new) in now.iter() {
+            while let Some((gone, old)) = was.next_if(|(old, _)| *old < key) {
+                change(gone, Some(old), None);
+            }
+            let old = was.next_if(|(old, _)| *old == key).map(|(_, old)| old);
+            if !old.is_some_and(|old| Arc::ptr_eq(old, new)) {
+                change(key, old, Some(new));
             }
         }
+        for (gone, old) in was {
+            change(gone, Some(old), None);
+        }
+        self.docs = now;
     }
 }
 
@@ -445,6 +456,31 @@ mod tests {
         write(&hub, pull, json!({"repo":"demo","number":40,"closed":true})).await;
         let (pulls, _) = set.newest(&hub).await.unwrap();
         assert_eq!(pulls.open().count(), 0);
+    }
+
+    /// One is deleted, one is written and one is new, before, between and after those
+    /// that stay.
+    #[tokio::test]
+    async fn each_change_is_found_among_what_stays() {
+        let hub = client("state");
+        let key = |n: u64| format!("doc.state.pr.demo.{n}");
+        let pull = |n: u64| json!({"repo":"demo","number":n});
+        for n in [1, 3, 5, 7, 9] {
+            write(&hub, &key(n), pull(n)).await;
+        }
+        let set = Set::<Pulls>::default();
+        set.newest(&hub).await.unwrap();
+        for n in [1, 5, 9] {
+            let at = hub.doc_get(&key(n)).await.unwrap().unwrap().revision;
+            hub.doc_delete(&key(n), at).await.unwrap();
+        }
+        write(&hub, &key(7), pull(70)).await;
+        for n in [0, 4, 8] {
+            write(&hub, &key(n), pull(n)).await;
+        }
+        let (pulls, _) = set.newest(&hub).await.unwrap();
+        let open: Vec<_> = pulls.open().map(|open| open.number).collect();
+        assert_eq!(open, [0, 3, 4, 70, 8]);
     }
 
     /// As before the sets: a task's document that names none stops the reading.

@@ -648,6 +648,7 @@ impl Handling<'_> {
         // What was issued before the end is on record before it.
         // The task is over, so nothing new goes out here.
         self.hand_back(hub, j, rev, 0).await?;
+        self.tell_controller(hub, j, rev).await?;
         if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.told.take()) {
             self.record_told(hub, &j.row.task, &order).await?;
             *rev = j.save(hub, Some(*rev)).await?;
