@@ -777,3 +777,117 @@ async fn an_activation_installs_the_plan_until_the_unit_has_a_recipe() {
         assert_eq!(data.unwrap().recipe.unwrap().steps[0].name, step);
     }
 }
+
+/// hgl-ai#5668: `activate` installs a first unit's plan on every builder host so another
+/// host can route a Ready request on, while a build on an unlisted platform stays refused.
+#[tokio::test]
+async fn an_activation_of_a_linux_first_unit_passes_on_mac_and_routes_ready_to_linux() {
+    let home = Home::new().await;
+    home.approve();
+    let mac = Site::new(&home.memory, MAC).await;
+    let main = home.main();
+    for (site, host) in [(&home.site, LINUX), (&mac, MAC)] {
+        let lane = &site.worker.lane;
+        site.give(&home.origin, HOME, &format!("{host}={HOME}"), &main);
+        lane.refresh_recipe(HOME, "fresh").unwrap();
+        let installed = lane.cfg.installed_recipes(HOME).join("fresh");
+        let text = fs::read_to_string(installed).unwrap();
+        assert!(text.contains("scripts/pack.sh"));
+    }
+
+    // A Ready that the Mac takes from the shared consumer goes to Linux.
+    let head = home.fresh(&[]);
+    home.site
+        .give(&home.origin, HOME, &format!("{LINUX}={HOME}=12"), &head);
+    let mut draft = ready(FIRST);
+    draft.body["repo"] = HOME.into();
+    draft.body["unit"] = "fresh".into();
+    draft.body["head"] = head.clone().into();
+    let about = draft.about.as_mut().unwrap();
+    about.repo = Some(HOME.into());
+    about.head = Some(head.clone());
+    let bridge = home.memory.connect("bridge.host-b");
+    let mut passer = mac.serve().await;
+    let until = bridge.clock().now() + chrono::Duration::minutes(1);
+    let ask = bridge.request(draft, until);
+    let serve = async {
+        passer.wait(|s| !s.passed.is_empty()).await;
+        home.site.serve().await
+    };
+    let (answer, linux) = tokio::join!(ask, serve);
+    let answer = reply(answer);
+    assert_eq!(answer.env.sender, format!("builder.{LINUX}"));
+    assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+    home.site.worker.drained().await;
+    let saved = get(home.site.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(saved["host"], LINUX);
+    assert_eq!(saved["status"], "pass", "{saved}");
+    assert!(mac.worker.active.lock().unwrap().is_empty());
+    passer.stop().await.unwrap();
+    linux.stop().await.unwrap();
+
+    // A gate or Ready build on the Mac itself is still refused.
+    let mac_prepare = |purpose: &str, id: &str, head: &str| {
+        let base = home.main();
+        let at = if purpose == "gate" {
+            git(&home.origin, &["switch", "-qC", "merged", "main"]);
+            git(
+                &home.origin,
+                &["merge", "-q", "--no-ff", "-m", "gate", head],
+            );
+            let merged = git(&home.origin, &["rev-parse", "HEAD"]);
+            git(&home.origin, &["switch", "-q", "main"]);
+            merged
+        } else {
+            head.to_owned()
+        };
+        mac.give(&home.origin, HOME, &format!("{MAC}={HOME}=12"), &at);
+        let asked = if purpose == "gate" {
+            let mut ask = gate(HOME, id, head, &base);
+            ask.body["unit"] = "fresh".into();
+            ask.body["platform"] = "macos".into();
+            ask.body["arch"] = "aarch64".into();
+            json!({"request": ask.to_json()})
+        } else {
+            let mut b = super::super::ask(HOME, id, head);
+            b["unit"] = "fresh".into();
+            b["purpose"] = purpose.into();
+            b["platform"] = "macos".into();
+            b["arch"] = "aarch64".into();
+            json!({"request": {"body": b}})
+        };
+        let lane = &mac.worker.lane;
+        let row = mac.worker.initial(mac.h.as_ref(), id, asked);
+        let prepared = lane.prepare(&row, &[], &Default::default());
+        let err = prepared.err().unwrap();
+        assert!(lane.free_owned(id).unwrap());
+        format!("{err:#}")
+    };
+    for (purpose, id) in [("ready", SECOND), ("gate", THIRD)] {
+        let why = mac_prepare(purpose, id, &head);
+        assert!(why.contains("does not list macos-arm64"), "{purpose}: {why}");
+    }
+
+    // Activate also passes on Mac when the plan's steps name Linux alone, still refuses
+    // an empty platform list, and a build on Mac still refuses a plan with no macOS step.
+    let mac_lane = &mac.worker.lane;
+    let linux_only = recipe(
+        "fresh",
+        "[[step]]\nname='compile'\nplatforms=['linux']\nrun='sh scripts/pack.sh'\n",
+    );
+    home.land(&[(&format!("{PLANS}/fresh/recipe.toml"), &linux_only)]);
+    let main = home.main();
+    mac.give(&home.origin, HOME, &format!("{MAC}={HOME}"), &main);
+    mac_lane.refresh_recipe(HOME, "fresh").unwrap();
+    let empty = "name='fresh'\nplatforms=[]\n";
+    home.land(&[(&format!("{PLANS}/fresh/unit.toml"), empty)]);
+    let main = home.main();
+    mac.give(&home.origin, HOME, &format!("{MAC}={HOME}"), &main);
+    let why = mac_lane.refresh_recipe(HOME, "fresh").unwrap_err();
+    assert!(why.to_string().contains("lists no platforms"), "{why}");
+    let both = "name='fresh'\nplatforms=['linux-x86_64','macos-arm64']\n";
+    home.land(&[(&format!("{PLANS}/fresh/unit.toml"), both)]);
+    let head = home.fresh(&[("recipe.toml", Some(&linux_only)), ("unit.toml", Some(both))]);
+    let why = mac_prepare("ready", SECOND, &head);
+    assert!(why.contains("has no step for macos-arm64"), "{why}");
+}
