@@ -672,7 +672,9 @@ fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, false)?;
-    check(&Input::read(ctx, &options, false)?)?.finish()
+    check(&Input::read(ctx, &options, false)?)?
+        .only(&options.rules)
+        .finish()
 }
 
 /// The deployment literals in the head's files of the three v3 directories.

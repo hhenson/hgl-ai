@@ -402,6 +402,39 @@ fn table(head: &[&str], rows: &[Vec<String>]) -> String {
     lines().map(line).collect::<Vec<_>>().join("\n")
 }
 
+/// A value of a row as one line, `-` where the row has none.
+fn cell(v: &Value) -> String {
+    match v {
+        Value::Null => "-".to_owned(),
+        Value::String(s) => cut(s, 220),
+        v => v.to_string(),
+    }
+}
+
+/// The columns of `test list`, by their fields' names.
+const RUN: [(&str, &str); 8] = [
+    ("ID", "id"),
+    ("STATUS", "status"),
+    ("REPO", "repo"),
+    ("UNIT", "unit"),
+    ("PLATFORM", "platform"),
+    ("HOST", "host"),
+    ("PURPOSE", "purpose"),
+    ("STARTED AT", "started_at"),
+];
+
+/// The text of `test list`, from the run documents.
+pub fn runs(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no matching test runs".into();
+    }
+    let lines: Vec<_> = rows
+        .iter()
+        .map(|row| RUN.map(|(_, name)| cell(&row[name])).to_vec())
+        .collect();
+    table(&RUN.map(|(title, _)| title), &lines)
+}
+
 /// The text of `test flakes`.
 pub fn flakes(groups: &Groups) -> String {
     let rows: Vec<_> = ranked(groups)
@@ -456,11 +489,6 @@ pub fn resources(rows: &[Value]) -> String {
     if rows.is_empty() {
         return "no tester has shown its figures".into();
     }
-    let cell = |v: &Value| match v {
-        Value::Null => "-".to_owned(),
-        Value::String(s) => cut(s, 220),
-        v => v.to_string(),
-    };
     let mut head = vec!["HOST", "FOR STEPS"];
     head.extend(FIGURES.map(|(title, _)| title));
     head.push("SINCE");

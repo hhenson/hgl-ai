@@ -1,13 +1,21 @@
 # checks
 
 The repository's own rules, by tool (`design/v3/3-contracts.md`, **checks**). A command
-on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers`. It
+on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers|health`. It
 builds no unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`:
 a run reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives,
 and prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
 finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
 `lock-lag`, `layer-near-cap`): it is reported and does not fail the run, since units land
 one at a time and a layer near its cap only calls for a back-test.
+
+`--rule RULE` reports only the findings of that rule, and only they count toward the exit.
+Give it more than once for more rules: `hgl-ai checks units --rule recipe --rule tests`.
+Every command below but `health` takes it. It is for work on one rule: the last line
+names the rules (`units (only recipe): pass`), and the exit says nothing of the others, so
+no gate and no caller that selects by the exit passes it. The name is not compared with
+the table: one that the command does not have finds nothing and passes. An empty name is
+exit 2, and with `--request` the option is refused, as `--root` and `--base` are.
 
 | Command | Rules |
 | --- | --- |
@@ -16,6 +24,14 @@ one at a time and a layer near its cap only calls for a back-test.
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
+| `health` | `git`, `one-area`, `schemas` (`health.v1` diagnostics; `--json` or plain text) |
+
+`hgl-ai checks health [--json]` (and `hgl-ai-checks health [--json]`) reports local unit
+readiness without reading a checkout: `git` runs `git --version` for `change`/`contracts`
+diffing, `one-area` validates the embedded `one-area.tsv` exception table, and `schemas`
+verifies the built-in contract schemas, embedded `protocol.tsv`, and schema comparator
+initialize cleanly. Exit 0 passes, 1 reports a failing check (with its `fix`), and 2
+(`Usage`) refuses extra arguments or `--request`.
 
 `closed-list` refuses, inside a major version, a new value in an `enum`, a new branch in a
 `oneOf`, and an `enum` or a `const` that goes: a reader with the old schema refuses the new
@@ -110,7 +126,7 @@ directory with a refused name whole.
 
 ## Context layers
 
-`hgl-ai checks layers [--root DIR] FILE...` checks each named context layer file whole
+`hgl-ai checks layers [--root DIR] [--rule RULE]... FILE...` checks each named context layer file whole
 (`design/v3/2-architecture.md`, "The file of a layer"), whether or not the change touches
 it. It reads only the named files and never reads the hub; for a repository path named as
 a record it checks only that the path exists. It prints each layer's token count and cap

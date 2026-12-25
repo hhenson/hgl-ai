@@ -3,6 +3,7 @@
 pub mod agent;
 mod end;
 mod files;
+pub mod health;
 pub mod limits;
 pub mod local;
 pub mod mac;
@@ -29,7 +30,7 @@ pub use restart::Boot;
 pub use round::serve;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub use service::{Deploy, Options, command};
+pub use service::{Deploy, Options, command, override_ways};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::PathBuf;

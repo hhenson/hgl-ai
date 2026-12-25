@@ -93,6 +93,12 @@ pub struct Args {
     /// other profiles have them. Alone it selects the seat sandbox, on both systems.
     #[arg(long)]
     terminal: bool,
+    /// Validate flags, limits, admission, and sandbox plan without running the command.
+    #[arg(long)]
+    dry_run: bool,
+    /// With --dry-run, emit the resolved plan as JSON on stdout.
+    #[arg(long, requires = "dry_run")]
+    json: bool,
     /// The command and its arguments.
     #[arg(value_name = "CMD", required = true, allow_hyphen_values = true, value_parser = clap::value_parser!(OsString))]
     command: Vec<OsString>,
@@ -184,6 +190,31 @@ fn run(args: Args) -> std::io::Result<i32> {
             return Ok(code);
         }
     };
+    if args.dry_run {
+        let plan = hgl_ai_cap::dry_run::inspect(
+            &spec,
+            &soft,
+            hgl_ai_cap::dry_run::SandboxInput {
+                profile: args.profile,
+                writable: &args.writable,
+                readable: &args.readable,
+                sockets: args.sockets.as_deref(),
+                terminal: args.terminal,
+            },
+            &executable,
+            &args.command,
+        )?;
+        let output = if args.json {
+            plan.to_json()?
+        } else {
+            plan.format_human()
+        };
+        return match writeln!(std::io::stdout(), "{output}") {
+            Ok(()) => Ok(0),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+            Err(e) => Err(e),
+        };
+    }
     let launch = sandbox::Launch::prepare(
         args.profile,
         &args.writable,
@@ -233,10 +264,14 @@ struct HealthArgs {
     /// Host configuration file (defaults to HGL_AI_HOST_FILE or XDG config).
     #[arg(long, value_name = "PATH", overrides_with = "host_file")]
     host_file: Option<PathBuf>,
+    /// Check readiness for a specific sandbox profile.
+    #[arg(long, value_name = "NAME", overrides_with = "profile")]
+    profile: Option<Profile>,
 }
 
 /// Recognize `cap health ...`, `[--json] cap health ...`, `cap [--json] health ...`,
-/// and `[--json] health ...` without disturbing `cap SIZE ...` or hidden subcommands.
+/// and `[--json] health ...` (with optional `--host-file` / `--profile` before or after
+/// `health`) without disturbing `cap SIZE ...` or hidden subcommands.
 fn extract_health_args(raw: &[OsString]) -> Option<Vec<OsString>> {
     let mut i = 0;
     let mut saw_cap = false;
@@ -252,14 +287,15 @@ fn extract_health_args(raw: &[OsString]) -> Option<Vec<OsString>> {
             i += 1;
             continue;
         }
-        if arg == "--host-file" {
+        if arg == "--host-file" || arg == "--profile" {
             let value = raw.get(i + 1)?;
             prefix.push(arg.clone());
             prefix.push(value.clone());
             i += 2;
             continue;
         }
-        if arg.as_bytes().starts_with(b"--host-file=") {
+        if arg.as_bytes().starts_with(b"--host-file=") || arg.as_bytes().starts_with(b"--profile=")
+        {
             prefix.push(arg.clone());
             i += 1;
             continue;
@@ -277,7 +313,8 @@ fn extract_health_args(raw: &[OsString]) -> Option<Vec<OsString>> {
 }
 
 fn run_health(args: HealthArgs) -> ExitCode {
-    let checks = hgl_ai_cap::health::collect(args.host_file.as_deref());
+    let host_file = args.host_file.as_deref();
+    let checks = hgl_ai_cap::health::collect_for_profile(host_file, args.profile);
     let failed = hgl_ai_kit::way::any_fail(&checks);
     let output = if args.json {
         hgl_ai_cap::health::report(&checks).to_string()
@@ -351,6 +388,84 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("{PREFIX}: {}", e.to_string().escape_debug());
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn extract_health_args_recognizes_profile_before_and_after_health() {
+        let parse = |args: &[&str]| {
+            let extracted = extract_health_args(&os(args)).unwrap();
+            HealthArgs::try_parse_from(extracted).unwrap()
+        };
+
+        let plain = parse(&["cap", "health"]);
+        assert!(!plain.json);
+        assert!(plain.host_file.is_none());
+        assert!(plain.profile.is_none());
+
+        let after_split = parse(&["cap", "health", "--json", "--profile", "source"]);
+        assert!(after_split.json);
+        assert_eq!(after_split.profile, Some(Profile::Source));
+
+        let after_inline = parse(&["cap", "health", "--profile=fetch"]);
+        assert_eq!(after_inline.profile, Some(Profile::Fetch));
+
+        let before_split = parse(&["cap", "--profile", "build", "health", "--json"]);
+        assert!(before_split.json);
+        assert_eq!(before_split.profile, Some(Profile::Build));
+
+        let args = ["--profile=seat", "cap", "--host-file=host.toml", "health"];
+        let before_inline = parse(&args);
+        assert_eq!(before_inline.profile, Some(Profile::Seat));
+        assert_eq!(before_inline.host_file, Some(PathBuf::from("host.toml")));
+
+        let bare = parse(&["--profile", "reviewer", "health"]);
+        assert_eq!(bare.profile, Some(Profile::Reviewer));
+
+        // Alias support and last-flag-wins override semantics.
+        let alias_args = ["cap", "--profile", "seat", "health", "--profile=builder"];
+        let alias = parse(&alias_args);
+        assert_eq!(alias.profile, Some(Profile::Build));
+        let tester = parse(&["cap", "health", "--profile", "tester"]);
+        assert_eq!(tester.profile, Some(Profile::Test));
+    }
+
+    #[test]
+    fn extract_health_args_ignores_non_health_invocations() {
+        for args in [
+            &["cap", "1G", "--", "true"][..],
+            &["cap", "--profile", "build", "1G", "--", "true"][..],
+            &["cap", "--profile=build", "1G", "--", "health"][..],
+            &["cap", "--profile", "health", "1G", "--", "true"][..],
+            &["cap", "--profile", "health"][..],
+            &["cap", "--profile"][..],
+        ] {
+            assert!(extract_health_args(&os(args)).is_none(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn health_args_rejects_invalid_and_missing_profile_names() {
+        for args in [
+            &["cap", "health", "--profile", "bogus"][..],
+            &["cap", "health", "--profile=bogus"][..],
+            &["cap", "--profile", "bogus", "health"][..],
+            &["cap", "--profile", "health", "health"][..],
+            &["cap", "health", "--profile"][..],
+        ] {
+            let extracted = extract_health_args(&os(args)).unwrap();
+            let res = HealthArgs::try_parse_from(extracted);
+            let err = res.err().unwrap();
+            assert!(err.use_stderr(), "{args:?}: {err}");
         }
     }
 }

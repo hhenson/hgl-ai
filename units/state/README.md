@@ -30,14 +30,31 @@ returns the masked day document.
 `doc.state.usual.*` when `REPO` is omitted) and renders usual durations per
 step and unit; with `--json` it returns the masked document for one repository
 or an array of documents across repositories.
+`hgl-ai status hosts [--host HOST]` reads `doc.state.host.*` (or the single
+`doc.state.host.<host>` when `--host` is given) and renders each host's power,
+current-boot drain/upgrade state, active/live seats (excluding cleared and
+released workers), memory, free disk (`unknown` when unmeasured), update stamp
+and unreadable document count (including unreadable seats affecting load); with
+`--json` it returns `hosts`, `unreadable` and `errors` with secrets masked.
+`hgl-ai status seats [--host HOST] [--role ROLE]` reads `doc.state.seat.*`,
+filtering by host and/or role, and renders each seat's host, role,
+runtime/model, state, active turn, wait/hold and unreadable document count;
+with `--json` it returns `seats`, `unreadable` and `errors` with secrets masked.
 `status REPO#N` begins with a line on the task: its state, pull request, landing
 and what it has cost so far, as usage stated it: the tokens, and the amount where
 one is known. With `--json` the rows stay a list without that line; the figure is
 `cost` in `hgl-ai state get task.REPO.N`.
 Status lists set-aside message IDs and places without their bodies.
 JSON output masks secrets and otherwise keeps every value whole.
-In a control seat's turn a command goes by the turn's relay and reads no host
-file (hgl-ai#3672). The bridge refuses `state override` there.
+`hgl-ai state health [--json]` (or `hgl-ai-state health [--json]`) runs offline
+diagnostic checks without connecting to the hub: `settings` verifies `[state.hub]`
+in the host file, `credential` verifies that its credential file exists and is
+readable, and `schemas` verifies that the built-in contract schemas compile cleanly.
+With `--json` it emits `health.v1` JSON. `hgl-ai state health` refuses extra
+arguments and `--request` with a usage error.
+In a control seat's turn hub commands go by the turn's relay and read no host
+file (hgl-ai#3672), while `state health` always runs offline against the local
+host file. The bridge refuses `state override` there.
 
 `hgl-ai state override rebuild KEY --reason "..." [--thread ID] [--id ID]`
 folds one document again, or a whole thread or timeline ("Recovery and limits",

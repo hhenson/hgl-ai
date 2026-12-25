@@ -206,7 +206,11 @@ impl Bundle {
         let path = if host.home == host.base {
             let bin = arg(&host.commands().join("bin"))?;
             let local = arg(&host.home.join(".local/bin"))?;
-            let cargo = arg(&host.home.join(".cargo/bin"))?;
+            let mut cargo = arg(&host.home.join(".cargo/bin"))?;
+            // As `mac::single_path` has it. A seat's own home has no toolchain.
+            if host.role == Role::Single {
+                cargo = format!("{}:{cargo}", arg(&host.home.join("toolchain/bin"))?);
+            }
             format!(
                 r#"bin={bin}
 gitdir=
@@ -619,13 +623,18 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         cfg.insert(name.into(), table.into());
         self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
         self.program(exe.clone(), p)?;
-        let path = if host.role == Role::Build {
+        let path = if host.role.builds() {
             mac::environment(host)?
         } else {
             format!("export PATH={}", shell_quote(&service_path(&host.home)))
         };
+        let prepare = if host.role.builds() && name == "tester" {
+            mac::scratch_disk(&p.settings)?
+        } else {
+            String::new()
+        };
         let launcher = format!(
-            "#!/bin/sh\nset -eu\n[ \"$#\" -eq 0 ] || exit 2\numask 077\nexport HGL_AI_HOST_FILE={}\n{env}{path}\nexec {}{args}\n",
+            "#!/bin/sh\nset -eu\n[ \"$#\" -eq 0 ] || exit 2\numask 077\nexport HGL_AI_HOST_FILE={}\n{env}{path}\n{prepare}exec {}{args}\n",
             arg(&config)?,
             arg(&exe)?
         );
@@ -767,6 +776,18 @@ impl Ready {
     pub(super) fn launches(&self, host: &Host, app: &str) -> bool {
         let of = ["bin", "services/bin"].map(|dir| host.base.join(dir).join(app));
         self.pending.iter().any(|(path, _)| of.contains(path))
+    }
+
+    /// Whether this replaces a program or a launcher of the command `name`.
+    pub(super) fn replaces_command(&self, host: &Host, name: &str) -> bool {
+        let root = host.commands();
+        let unit = root.join("units").join(name).join("bin");
+        let of = [
+            host.base.join("bin").join(name),
+            root.join("bin").join(name),
+        ];
+        let mut moved = self.moved.keys().map(|key| host.home.join(key));
+        moved.any(|path| of.contains(&path) || path.starts_with(&unit))
     }
 
     /// The services of which this replaces the program or its launcher, and
@@ -1579,5 +1600,58 @@ if [ "$1" = builder ]; then checks change; fi
             assert!(!cmd.arg("other").run()?.success());
         }
         Ok(settings)
+    }
+
+    #[test]
+    fn linux_tester_launcher_omits_macos_ramdisk_commands() -> Result<()> {
+        let dir = OwnedDir::new("linux-scratch")?;
+        let home = dir.path().canonicalize()?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        let base = home.join("service");
+        for p in ["", "test", "bin", "nats"] {
+            files::directory(&base.join(p), true)?;
+        }
+        let host = Host {
+            file: base.join("host.toml"),
+            base: base.clone(),
+            role: Role::Hub,
+            home: home.clone(),
+            managed: Managed::new(&home, home.metadata()?.uid()),
+            _lock: files::DirectoryLock::acquire(File::open(&base)?)?,
+            previous: None,
+            tables: toml::Table::new(),
+            record_limit: crate::managed::READ_LIMIT,
+            expired: Default::default(),
+        };
+        let s: Stage = toml::from_str(
+            "host='one'\nmachine='test'\nuser='worker'\nendpoint='nats://127.0.0.1:4222'\n[program]\n[tree]\nclone_url='https://example.invalid/{repo}'\n",
+        )?;
+        let code = "#!/bin/sh\nexit 0\n";
+        let path = home.join("tester");
+        fs::write(&path, code)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let mut settings_table = toml::Table::new();
+        settings_table.insert("scratch".into(), "/srv/scratch".into());
+        settings_table.insert("scratch_memory_gib".into(), toml::Value::Integer(16));
+        let program = Program {
+            includes: vec![],
+            replace: false,
+            path,
+            manifest: "unit.toml".into(),
+            sha256: digest(code.as_bytes()),
+            settings: settings_table,
+        };
+        let mut bundle = Bundle::default();
+        let mut settings = Settings::default();
+        bundle.service(&host, &s, "tester", "tester", &program, &mut settings)?;
+        bundle.install(&host, &mut settings)?;
+        let cfg_text = fs::read_to_string(base.join("services/tester.toml"))?;
+        let cfg: toml::Table = toml::from_str(&cfg_text)?;
+        assert_eq!(cfg["tester"]["scratch"].as_str(), Some("/srv/scratch"));
+        assert_eq!(cfg["tester"]["scratch_memory_gib"].as_integer(), Some(16));
+        let launcher = fs::read_to_string(base.join("bin/tester"))?;
+        assert!(!launcher.contains("hdiutil"), "{launcher}");
+        assert!(!launcher.contains("diskutil"), "{launcher}");
+        Ok(())
     }
 }

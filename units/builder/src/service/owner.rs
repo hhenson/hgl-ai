@@ -380,23 +380,50 @@ impl Worker {
         }
     }
 
-    /// Free the checkouts whose user is an ended build. A former builder took such a one
-    /// after this one had read the record, and could not give it back.
-    pub(super) async fn free_left(&self, h: &dyn Hub) -> Result<()> {
+    /// The builds that have a checkout on this host, by tree's own list.
+    async fn list_build_users(&self) -> Result<BTreeSet<String>> {
         let lane = self.lane.clone();
-        for id in tokio::task::spawn_blocking(move || lane.build_users()).await?? {
+        tokio::task::spawn_blocking(move || lane.build_users()).await?
+    }
+
+    /// Hold checkouts of ended builds from `users`, removing those settled here.
+    async fn hold_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<bool> {
+        let mut handled = Vec::new();
+        let mut held = false;
+        for id in users.iter() {
             // A shell is such a user too. It has no record.
-            let Some(d) = h.doc_get(&key(&id)).await? else {
+            let Some(d) = h.doc_get(&key(id)).await? else {
+                handled.push(id.clone());
                 continue;
             };
             if d.value["host"] == self.lane.cfg.host
                 && !pending(&d.value)
-                && !self.held_beside(&id)
-                && !self.active.lock().unwrap().contains_key(&id)
+                && !self.held_beside(id)
+                && !self.active.lock().unwrap().contains_key(id)
             {
                 self.kept.hold(&d.value);
+                handled.push(id.clone());
+                held = true;
             }
         }
+        for id in handled {
+            users.remove(&id);
+        }
+        Ok(held)
+    }
+
+    async fn free_listed(&self, h: &dyn Hub, users: &mut BTreeSet<String>) -> Result<()> {
+        if self.hold_listed(h, users).await? {
+            self.free_kept(h, None).await;
+        }
+        Ok(())
+    }
+
+    /// Free the checkouts whose user is an ended build. A former builder took such a one
+    /// after this one had read the record, and could not give it back.
+    pub(super) async fn free_left(&self, h: &dyn Hub) -> Result<()> {
+        let mut users = self.list_build_users().await?;
+        let _ = self.hold_listed(h, &mut users).await?;
         self.free_kept(h, None).await;
         Ok(())
     }
@@ -483,7 +510,9 @@ impl Worker {
         self.forget_gone(&beside);
         // Tried again with the kept checkouts. One that cannot be freed must not keep the
         // builder from starting.
-        if let Err(error) = self.lane.reclaim_shells(None) {
+        let lane = self.lane.clone();
+        let shells = tokio::task::spawn_blocking(move || lane.reclaim_shells(None));
+        if let Err(error) = shells.await.unwrap_or_else(|e| Err(e.into())) {
             tracing::warn!(%error, "cannot free the checkout of a shell yet");
         }
         let mut ownership = h.doc_watch(&owner).await?;
@@ -504,10 +533,25 @@ impl Worker {
         };
         alive::drop_old(h.as_ref(), &self.lane.cfg.host).await?;
         let mut late = h.doc_watch(&late_doc(&self.lane.cfg.host)).await?;
+        // Read the working copies before reconciling or dispatching queued builds
+        // (hgl-ai#5257), then free checkouts of builds already ended and of any that
+        // reconciliation ends.
+        let mut listed = self.list_build_users().await;
+        let mut checkouts = match &mut listed {
+            Ok(users) => self.looked("checkouts", self.free_listed(h.as_ref(), users).await),
+            Err(_) => false,
+        };
         self.reconcile_runs(h.clone()).await?;
+        checkouts |= match listed {
+            Ok(mut users) => {
+                let freed = self.free_listed(h.as_ref(), &mut users).await;
+                self.looked("checkouts", freed)
+            }
+            Err(error) => self.looked("checkouts", Err(error)),
+        };
         let mut look = Look {
             queue: false,
-            checkouts: self.looked("checkouts", self.free_left(h.as_ref()).await),
+            checkouts,
         };
         self.signs.lock().await.owner = epoch;
         self.shows.send_replace(Some(epoch));

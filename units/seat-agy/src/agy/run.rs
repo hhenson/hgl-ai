@@ -330,7 +330,7 @@ pub async fn run(
         agy: &cfg.program,
         env: &spec.env,
         dir: &dir.join(super::auth::NATIVE),
-        timeout: cfg.usage_timeout,
+        timeout: cfg.usage_timeout(),
         cleanup: cfg.cleanup(),
     };
     if let Err(e) = super::usage::probe(&src).await {

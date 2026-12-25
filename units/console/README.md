@@ -5,11 +5,11 @@ Everybody who reaches it reads it. For an owner who signed in with a passkey it 
 of the chat, the answer to a question, the tap on a proposal, and a change of a way of working. For any reader it sends
 a search of the threads, which changes nothing.
 
-- Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
+- Provides nothing of its own; the kit's `health` with the checks below, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
   only the fields that it shows (`SOURCES` in `src/feed.rs`).
-- Commands: `hgl-ai console serve`, `health`, `passkeys [remove ID]`, `sessions [--all]`,
-  `sessions revoke ID`, `override skip|unskip MESSAGE --reason ...`.
+- Commands: `hgl-ai console serve`, `health [--json]`, `passkeys [remove ID]`, `sessions [--all]`,
+  `sessions revoke <ID | --user USER | --all>`, `override skip|unskip MESSAGE --reason ...`.
 
 ## The page
 
@@ -266,14 +266,20 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 
   Without a device that can sign in: `hgl-ai console passkeys`, then `passkeys remove ID`, as
   the console's login or root, with its host file in `HGL_AI_HOST_FILE`.
-- **One sign-in alone:** `hgl-ai console sessions` lists those that the hub has, each with its
+- **Sign-ins:** `hgl-ai console sessions` lists those that the hub has, each with its
   ID, user, `via`, passkey, begin, end and state, and `--all` those too whose time is over.
-  The state is by the time alone. `sessions revoke ID` ends one: it is written to `dir` as a
-  sign-out, so a console that runs refuses its cookie from the next request on, and its document
-  is deleted. The passkey stays and can sign in again: for a lost device remove that. Run both
-  as `passkeys` above; they reach the hub by `[console.hub]`. The ID is the document's hash,
-  which opens nothing. Without a `dir` only the document is deleted, and the answer says so
-  (`signed_out` is false). `--json` gives the same fields.
+  The state is by the time alone. `sessions revoke ID` ends one, `sessions revoke --user USER`
+  ends every sign-in of `USER`, and `sessions revoke --all` ends every sign-in: each is written
+  to `dir` as a sign-out (and a revocation generation cutoff for `--user` or `--all`, covering
+  in-memory sign-ins not yet on the hub while letting later sign-ins proceed even in the same
+  second), so a console that runs refuses its cookie from the next request on, and its document is
+  deleted. The passkey stays and can sign in again: for a lost device remove that. Run both as
+  `passkeys` above; they reach the hub by `[console.hub]`. The ID is the document's hash, which
+  opens nothing. Without a `dir` only the document is deleted, and the answer says so
+  (`signed_out` is false). `--json` gives the same fields (`revoked`, `signed_out` and `sessions`
+  for `--user` and `--all`, where `revoked` and `sessions` count the stored hub documents deleted,
+  while `signed_out: true` means the cutoff in `dir` also rejects matching in-memory sessions not
+  yet written to the hub).
 - **While `passkeys.json` or `signed-out.json` in `dir` cannot be read,** nobody is let in and no
   session ends. The health check `sign-in` names the file.
 - **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's
@@ -530,6 +536,22 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `keys_again_seconds` | 60 | 1 to 3600 | Between two fetches for a signing key that is not among them |
 | `clock_leeway_seconds` | 60 | 0 to 300 | By how much a provider's clock may differ |
 | `apple_secret_seconds` | 300 | 60 to 3600 | How long a client secret made for Apple is valid |
+
+## Health of a host
+
+`hgl-ai console health` checks what the console needs of its host. Run it as the
+console's login: it judges what that login can read. It asks no hub, changes no file and shows
+nothing of a secret. The service that runs answers `req.console.health` with its own state.
+`--json` gives `health.v1`. It ends with 1 if a check fails, and with 0 if one only warns.
+
+| Check | Warns | Fails |
+| --- | --- | --- |
+| `settings` | A value of `[console]` or below it is not taken, or `port`, which `serve` needs, is not set | The host file cannot be read |
+| `host-file` | | Others can change the file or the way to it, or it cannot be looked at |
+| `credential` | | `[console.hub]` is not complete, or its `credential` is no file that can be read |
+| `sign-in` | `dir` does not exist yet, or there are `users` and no `dir`, or `host-file` fails | `dir` or a file in it is open to group or others, or cannot be read |
+
+Without a host file that can be read, the last two are left out.
 
 ## Source in v2
 

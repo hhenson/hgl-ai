@@ -5,7 +5,7 @@
 use super::session::{self, Lock};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write as _},
     path::Path,
     time::{Duration, Instant},
@@ -22,6 +22,8 @@ pub type Good = BTreeMap<String, Duration>;
 #[derive(Debug, Clone, Default)]
 pub struct Kept {
     good: Good,
+    /// Settings whose duration must be greater than zero.
+    positive: BTreeSet<&'static str>,
     /// Why the host file's value is not used, by the setting's name.
     bad: BTreeMap<&'static str, String>,
     /// Why the kept values could not be read or replaced, if so: the value in force may
@@ -37,18 +39,39 @@ fn usable(d: &Duration) -> bool {
 impl Kept {
     /// Take the host file's value of `name`: anything but a duration is bad.
     pub fn set(&mut self, name: &'static str, value: Option<&Value>, default: Duration) {
+        self.set_with(name, value, default, false);
+    }
+
+    /// Like [`Self::set`], but zero is bad too.
+    pub fn set_positive(&mut self, name: &'static str, value: Option<&Value>, default: Duration) {
+        self.positive.insert(name);
+        self.set_with(name, value, default, true);
+    }
+
+    fn set_with(
+        &mut self,
+        name: &'static str,
+        value: Option<&Value>,
+        default: Duration,
+        positive: bool,
+    ) {
         let parsed = match value {
             None => Some(default),
             Some(Value::String(s)) => hgl_ai_kit::settings::parse_duration(s),
             Some(v) => hgl_ai_kit::settings::parse_duration(&v.to_string()),
         };
-        match parsed.filter(usable) {
+        match parsed.filter(|d| usable(d) && (!positive || !d.is_zero())) {
             Some(d) => {
                 self.good.insert(name.into(), d);
             }
             None => {
                 let v = value.map(Value::to_string).unwrap_or_default();
-                self.bad.insert(name, format!("not a duration: {v}"));
+                let why = if parsed.is_some_and(|d| positive && d.is_zero()) {
+                    format!("not a positive duration: {v}")
+                } else {
+                    format!("not a duration: {v}")
+                };
+                self.bad.insert(name, why);
             }
         }
     }
@@ -70,7 +93,8 @@ impl Kept {
     /// Use the values of `last` for bad ones that have none yet.
     pub fn fall_back(&mut self, last: Good) {
         for (name, d) in last {
-            if self.bad.contains_key(name.as_str()) && usable(&d) {
+            let ok = usable(&d) && (!self.positive.contains(name.as_str()) || !d.is_zero());
+            if self.bad.contains_key(name.as_str()) && ok {
                 self.good.entry(name).or_insert(d);
             }
         }

@@ -230,7 +230,7 @@ impl SeatAgy<'_> {
             (n > 0 && n <= MAX_CODE as usize).then_some(code)
         };
         let signed = runtime(async {
-            let give_up = tokio::time::sleep(login::TIMEOUT);
+            let give_up = login::deadline(cfg);
             login::login(cfg, account, by, give_up, shown, pasted).await
         })?;
         written.into_inner()?;
@@ -690,9 +690,10 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
     };
     let cleanup = cfg.cleanup();
     let in_force = format!(
-        "usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}, \
+        "usage_timeout {:?}, login_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}, \
          keep_transcripts {}",
-        cfg.usage_timeout,
+        cfg.usage_timeout(),
+        cfg.login_timeout(),
         cleanup.gone,
         cleanup.drain,
         in_words(cfg.keep_transcripts())
@@ -1233,7 +1234,7 @@ mod tests {
             "[seat-agy]\naccount = \"agy-a\"\nlogins = \"{}\"\nkeep_transcripts = \"3d\"\n",
             root.display()
         );
-        std::fs::write(&host, text).unwrap();
+        std::fs::write(&host, &text).unwrap();
         let ctx = Ctx {
             env: [("HOME".into(), home.clone().into())].into(),
             host_file: Some(host),
@@ -1245,10 +1246,31 @@ mod tests {
         };
         let settings = health("settings").unwrap();
         assert_eq!(settings.level, CheckLevel::Ok);
+        assert!(settings.detail.contains("usage_timeout 120s"));
+        assert!(settings.detail.contains("login_timeout 900s"));
         assert!(settings.detail.contains("keep_transcripts 3d"));
         assert_eq!(health("transcripts"), None);
         assert_eq!(health("logins-root"), None);
         assert!(!root.exists());
+
+        // Bad usage_timeout or login_timeout warns while showing the times in force.
+        let bad_host = format!(
+            "[seat-agy]\naccount = \"agy-a\"\nlogins = \"{}\"\nusage_timeout = \"0s\"\nlogin_timeout = \"soon\"\n",
+            root.display()
+        );
+        std::fs::write(ctx.host_file.as_ref().unwrap(), bad_host).unwrap();
+        let settings = health("settings").unwrap();
+        assert_eq!(settings.level, CheckLevel::Warn);
+        assert!(
+            settings
+                .detail
+                .contains("usage_timeout: not a positive duration")
+        );
+        assert!(settings.detail.contains("login_timeout: not a duration"));
+        assert!(settings.detail.contains("usage_timeout 120s"));
+        assert!(settings.detail.contains("login_timeout 900s"));
+        assert!(!root.exists());
+        std::fs::write(ctx.host_file.as_ref().unwrap(), &text).unwrap();
 
         let elsewhere = home.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();

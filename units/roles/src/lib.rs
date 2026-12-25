@@ -16,6 +16,7 @@ mod distil;
 mod endpoint;
 mod escalate;
 mod git;
+pub mod health;
 #[cfg(test)]
 #[path = "../tests/support/inputs.rs"]
 mod inputs;
@@ -254,6 +255,14 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
+    fn checks(&self, ctx: &hgl_ai_kit::command::Ctx) -> Vec<hgl_ai_kit::way::Check> {
+        let env = if ctx.env.is_empty() {
+            &self.env
+        } else {
+            &ctx.env
+        };
+        health::checks(env, ctx.host_file.as_deref())
+    }
     fn words(&self, id: &str) -> Vec<String> {
         match id {
             "cmd.roles.turn.v2" => vec!["roles".into(), "turn".into()],
@@ -275,6 +284,9 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         input: &mut dyn std::io::BufRead,
         out: &mut dyn std::io::Write,
     ) -> anyhow::Result<hgl_ai_kit::command::Done> {
+        if let Some(done) = health::try_run(self, ctx) {
+            return done;
+        }
         let env = if ctx.env.is_empty() {
             &self.env
         } else {
@@ -362,10 +374,14 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             && args[..at].iter().all(|word| word == "roles")
         {
             rt.block_on(test_writer::send_in_turn(env, &args[at + 1..]))
+        } else if let Some(at) = args.iter().take(2).position(|word| word == "run-build")
+            && args[..at].iter().all(|word| word == "roles")
+        {
+            rt.block_on(debug::build_in_turn(env, &args[at + 1..]))
         } else {
             anyhow::bail!(
-                "expected roles turn, roles merge-again, roles run-tests, note send, ask, act, \
-                 issue new or record"
+                "expected roles turn, roles health, roles merge-again, roles run-tests, roles \
+                 run-build, note send, ask, act, issue new or record"
             )
         }
     }

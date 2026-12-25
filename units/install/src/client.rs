@@ -6,6 +6,7 @@ mod load;
 pub(crate) mod mac;
 mod pins;
 mod program;
+pub(crate) mod single_user;
 use crate::{
     files,
     managed::Managed,
@@ -839,7 +840,7 @@ impl Host {
         );
         let mut cmd = Cmd::new(path.to_str().context("bad program path")?)
             .cwd(&self.home)
-            .env("PATH", self.service_path())
+            .env("PATH", self.seat_path())
             .env("HOME", self.home.display().to_string())
             .env("HGL_AI_HOST_FILE", self.file.display().to_string())
             .bounded_output(1 << 20);
@@ -849,9 +850,19 @@ impl Host {
         Ok(cmd)
     }
 
-    /// Where the services of this home find their tools.
+    /// Where a staged command finds its tools: a vendor CLI is found here just when the
+    /// bridge's launcher finds it.
+    fn seat_path(&self) -> String {
+        match self.role {
+            Role::Single => mac::single_path(&self.home),
+            _ => self.service_path(),
+        }
+    }
+
+    /// Where the services of this home find their tools. On a person's own Mac these are
+    /// the workers: the bridge and its roles have [`mac::single_path`].
     pub fn service_path(&self) -> String {
-        if self.role == Role::Build {
+        if self.role.builds() {
             mac::service_path(&self.home)
         } else {
             service_path(&self.home)
@@ -1174,7 +1185,14 @@ impl Host {
             );
         }
         let mut contracts = None;
-        if self.role == Role::Build {
+        // A person's own Mac can do without the workers, and then without a toolchain.
+        let workers = {
+            let staged = settings.program.keys().chain(s.program.keys());
+            let mut units = staged.filter_map(|role| role.split('.').next());
+            units.any(|unit| crate::requests::WORKERS.contains(&unit))
+        };
+        let builds = self.role == Role::Build || self.role == Role::Single && workers;
+        if builds {
             mac::toolchain(self)?;
             if let Some(given) = &s.contracts {
                 contracts = Some(mac::Contracts::check(self, given)?);
@@ -1305,7 +1323,7 @@ impl Host {
                     self.issued_for(role)?;
                     self.keeps_places(&input.settings)?;
                 }
-                if self.role == Role::Build {
+                if self.role.builds() && name != "bridge" {
                     let tree = contracts.as_ref().context("missing contract tree")?;
                     settings.contracts.insert(name.into(), tree.sha.clone());
                     let work = self.base.join(launch::work_root(name));
@@ -1381,7 +1399,8 @@ impl Host {
             bundle.program(self.base.join("bin").join(role), input)?;
             settings.program.insert(role.clone(), input.sha256.clone());
         }
-        if self.role == Role::Seat && settings.program.contains_key("bridge") {
+        if matches!(self.role, Role::Seat | Role::Single) && settings.program.contains_key("bridge")
+        {
             let bridge = self
                 .tables
                 .entry("bridge".to_string())
@@ -1426,7 +1445,7 @@ impl Host {
         let [programs, tables] = ready.replaced(self);
         for app in &programs {
             ensure!(
-                self.role == Role::Hub || !mac::handed_over(self, app)?,
+                matches!(self.role, Role::Hub | Role::Single) || !mac::handed_over(self, app)?,
                 "{app} runs from its protected directory, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
                 self.base.join("services/bin").join(app).display()
             );
@@ -1435,19 +1454,31 @@ impl Host {
                 "{app} runs as a pair, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
                 self.base.join("services/bin").join(app).display()
             );
-            let how = if self.role == Role::Hub {
-                format!("systemctl --user stop hgl-v3-{app}.service")
-            } else {
-                format!("empty queue-{app} and stop the launchd job org.hgl-ai.v3.{app}")
+            let how = match self.role {
+                Role::Hub => format!("systemctl --user stop hgl-v3-{app}.service"),
+                Role::Single => format!("install stop {app} --single-user"),
+                Role::Seat | Role::Build => {
+                    format!("empty queue-{app} and stop the launchd job org.hgl-ai.v3.{app}")
+                }
             };
             ensure!(
                 stopped(self, app),
                 "{app} is not seen stopped. Before its program is replaced: {how}"
             );
         }
+        // cap alone holds what these services run, and only apply looks whether it does.
+        if self.role == Role::Single && ready.replaces_command(self, "cap") {
+            for app in single_user::SERVICES {
+                ensure!(
+                    stopped(self, app),
+                    "{app} is not seen stopped. Before cap is replaced: install stop --single-user"
+                );
+            }
+        }
         // launchd starts a job that was asked for once its program is there.
         let jobs: &[&str] = match self.role {
-            Role::Hub => &[],
+            // A person's own Mac has no queue: apply alone starts a service there.
+            Role::Hub | Role::Single => &[],
             Role::Seat => &["bridge", crate::hub::DEPLOY],
             Role::Build => &crate::requests::WORKERS,
         };
@@ -1480,7 +1511,7 @@ impl Host {
             report!("load.volumes: {shown}. The bridge takes them at its next sample");
         }
         // The operator can add a tool later, so a missing one refuses nothing.
-        if self.role == Role::Build {
+        if builds {
             let tools = build_home::tools(&self.system(), self, &settings.build_home);
             if let Some(fix) = tools.fix {
                 report!("WARNING: {}: {}. To do: {fix}", tools.name, tools.detail);
