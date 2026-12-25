@@ -1,4 +1,5 @@
 use super::*;
+use crate::program::executable;
 use std::process::Command;
 
 // Simulate GCC subprogram selection even when testing on a Mac. The compiler
@@ -198,15 +199,13 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
 /// hgl-ai#4609: a step finds the real compiler first. It is the one that the step hashed.
 #[test]
 fn the_hashed_clang_of_apple_is_cached_by_its_own_path_and_no_other_is() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let launcher = publish(&root).unwrap();
     for dir in ["apple", "other"] {
         let clang = root.join(dir).join("clang++");
         fs::create_dir(root.join(dir)).unwrap();
-        fs::write(&clang, "#!/bin/sh\necho compiled\n").unwrap();
-        fs::set_permissions(&clang, fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&clang, "#!/bin/sh\necho compiled\n");
     }
     for (dir, apple, cached) in [
         ("apple", Some("apple"), true),
@@ -238,17 +237,14 @@ fn the_hashed_clang_of_apple_is_cached_by_its_own_path_and_no_other_is() {
 /// hgl-ai#2173, hgl-ai#2178: no header list of an earlier compile decides a hit.
 #[test]
 fn every_cached_compile_is_keyed_on_its_preprocessed_source() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let clang = root.join("clang++");
-    fs::write(
+    executable(
         &clang,
         "#!/bin/sh\necho \"$CCACHE_NODIRECT $CCACHE_NOHASHDIR \
          ${CCACHE_DEPEND-no} ${CCACHE_DIRECT-no} ${CCACHE_HASHDIR-no}\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&clang, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     for flag in ["-MD", "-MMD"] {
         // env stands in for ccache and runs the compiler with what it was given.
         let out = Command::new("/bin/bash")
