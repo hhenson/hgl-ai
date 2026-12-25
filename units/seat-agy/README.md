@@ -79,6 +79,24 @@ account’s existing sessions after the native login is removed.
 Cargo’s executable path and the Rust toolchain stay available. Cargo state,
 Git configuration and GitHub CLI configuration follow the binding home.
 
+## Health
+
+`health` starts no CLI. Beside the settings, the CLI and the native login’s safety it
+shows (#5472):
+
+- `logins`: a warning when the native login is safe but has no sign-in token. With no
+  CLI version at hand, a token that either CLI layout reads counts.
+- `logins-root`: a failure when the binding root is a symlink, no directory, or
+  writable by group or others. One that is not there yet is no fault.
+- `imports`: a warning with the bindings of the selected account whose unfinished
+  import blocks export and turns. Health takes no lock, so an import that is running
+  can show.
+- `ending`: a warning when `sessions/.ending/` has entries. This adaptor’s `forget`
+  does not write there and nothing here clears it.
+- `bindings`: a warning when the bindings cannot be read.
+
+The last four are there only when something is wrong.
+
 ## The transcript of an ended task
 
 `forget` moves the conversations of the binding (`<id>.db`, earlier `<id>.pb`) to
