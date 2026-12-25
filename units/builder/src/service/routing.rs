@@ -63,13 +63,14 @@ pub(super) fn away(h: &dyn Hub, r: &mut Value, builder: &BuilderRecord, reason: 
 }
 
 /// Leave out each builder that can make no new checkout, where another one that could serve
-/// has its platform and CPU.
-fn prefer_able(rows: &mut Vec<BuilderRecord>, refusing: &BTreeSet<String>) {
+/// has its platform and CPU. The one that a request was `passed` to stays: it compares
+/// itself with the others.
+fn prefer_able(rows: &mut Vec<BuilderRecord>, refusing: &BTreeSet<String>, passed: Option<&str>) {
     let refuses = |row: &BuilderRecord| refusing.contains(&row.label);
     let able: Vec<_> = rows.iter().filter(|r| !refuses(r)).cloned().collect();
     rows.retain(|row| {
         let equal = |r: &BuilderRecord| r.platform == row.platform && r.arch == row.arch;
-        !refuses(row) || !able.iter().any(equal)
+        !refuses(row) || passed == Some(row.label.as_str()) || !able.iter().any(equal)
     });
 }
 
@@ -357,9 +358,13 @@ impl Worker {
         if rows.is_empty() {
             return Ok(Placement::Unsupported);
         }
+        let passed = match target {
+            Target::Passed(here) => Some(here),
+            _ => None,
+        };
         // For a release the inputs come first (below).
         if b["unit"] != "release" {
-            prefer_able(&mut rows, &refusing);
+            prefer_able(&mut rows, &refusing, passed);
         }
         // A peer may have seen SDK requirements we haven't fetched yet.
         // Sibling affinity alone cannot undo its election. Releases still
@@ -419,7 +424,7 @@ impl Worker {
                 packages[format!("{}-{arch}", r.platform.as_str())].is_object()
             };
             if b["unit"] == "release" && !missing && rows.iter().all(known) {
-                prefer_able(&mut rows, &refusing);
+                prefer_able(&mut rows, &refusing, passed);
             }
             // Keep a still-eligible owner with the best package affinity.
             // Load changes alone must not bounce an election between peers.

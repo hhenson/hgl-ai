@@ -544,13 +544,53 @@ async fn fewer_packages_of_the_same_commit_do_not_take_a_passed_request() {
     }
 }
 
+/// `worker` beside a command that may still write anywhere, so it can make no new checkout.
+async fn refusing(worker: &Worker) -> Worker {
+    use crate::exec::record::{Container, Record, Records};
+    let mut lane = Lane::for_shell(worker.lane.cfg.clone()).await.unwrap();
+    let records = Records::new(lane.cfg.root.join("records"));
+    let record = Record {
+        nonce: "a".repeat(32),
+        what: "fetch".into(),
+        owner: 1,
+        container: Container::Session {
+            sid: Some(std::process::id()),
+            leader: Some(1),
+        },
+        roots: vec!["/".into()],
+        boot: crate::procs::boot_id(),
+        slice: None,
+    };
+    drop(records.create(record).unwrap());
+    let local = Local::new(
+        lane.cfg.root.clone(),
+        Default::default(),
+        Default::default(),
+    );
+    lane.exec = Arc::new(local.on_platform(Platform::Linux).beside_service());
+    lane.arch = "x86_64".into();
+    lane.look_new();
+    assert!(lane.refuses());
+    Worker::new(lane)
+}
+
 /// Both have the package `demo` when the request is passed on. What the peer has or makes
 /// of the package `extra` by its admission decides, with the recipe known here or not. An
-/// SDK that the peer lacks keeps the request here while the recipe is not known.
+/// SDK that the peer lacks keeps the request here while the recipe is not known. That this
+/// builder can make no new checkout by now (hgl-ai#3219) changes nothing in that. A peer
+/// that can make none is not named.
 #[tokio::test(start_paused = true)]
 async fn a_passed_artifact_request_goes_by_the_packages_at_its_admission() {
     let (version, extra, head) = ("b".repeat(40), "c".repeat(40), "a".repeat(40));
-    for (known, sdk) in [(false, false), (true, false), (false, true)] {
+    for (known, sdk, refuses) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some(LINUX)),
+        (true, false, Some(LINUX)),
+        (false, false, Some(MAC)),
+        (true, false, Some(MAC)),
+    ] {
         for (status, made, better) in [
             (None, &extra, false),
             (Some("pass"), &extra, true),
@@ -559,8 +599,17 @@ async fn a_passed_artifact_request_goes_by_the_packages_at_its_admission() {
         ] {
             let (memory, _) = fleet();
             let a = Site::new(&memory, LINUX).await;
-            let _b = Site::new(&memory, MAC).await;
+            let b = Site::new(&memory, MAC).await;
             let mut worker = pair(&a, "x86_64").await;
+            if refuses == Some(MAC) {
+                let holds = crate::waits::Waits::default().alive_for;
+                alive::give(b.h.as_ref(), MAC, 0, holds, true, true)
+                    .await
+                    .unwrap();
+            }
+            if refuses == Some(LINUX) {
+                worker = refusing(&worker).await;
+            }
             if sdk {
                 let mut lane = Lane::for_shell(worker.lane.cfg.clone()).await.unwrap();
                 let sdks = [("own".into(), "sdk".into())].into();
@@ -592,8 +641,10 @@ async fn a_passed_artifact_request_goes_by_the_packages_at_its_admission() {
             let id = "20261218-163500-4c2a22";
             let ask = passed(h, id, &head).await;
             let answer = worker.request(a.h.clone(), &ask).await;
-            let case = format!("known={known} sdk={sdk} status={status:?} made={made}");
-            if better && !sdk {
+            let case = format!(
+                "known={known} sdk={sdk} refuses={refuses:?} status={status:?} made={made}"
+            );
+            if better && !sdk && refuses != Some(MAC) {
                 let Err(why) = answer else {
                     panic!("{case}: accepted")
                 };

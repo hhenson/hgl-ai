@@ -1687,7 +1687,7 @@ mod execution {
             };
             let free = worker.slots.available_permits();
             let held = if late {
-                Some(worker.main_tree.acquire().await.unwrap())
+                Some(worker.slots.try_main().unwrap())
             } else {
                 replace().await;
                 None
@@ -1709,7 +1709,7 @@ mod execution {
                     drop(held);
                 }
                 says(SECOND).await;
-                assert_eq!(worker.main_tree.available_permits(), 1);
+                assert!(worker.slots.try_main().is_some());
                 assert_eq!(worker.slots.available_permits(), free);
                 let mut done = next.clone();
                 done["status"] = "pass".into();
