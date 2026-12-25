@@ -1256,21 +1256,36 @@ reviewed file the same way.
 
 ## The shared landing window
 
-`install window FILE [--to v2|v3|none [--reconciled COMMIT]]`, run as root, is for a `main`
-that v2 and v3 share (#2674, #2413). One stack at a time may land there. Without `--to` it only
-says who has the right to move `main`, who can use it now, and what is not in order. It makes
-and deletes one temporary administrator on the forge, as `install landing` does.
+`install window FILE [--to v2|v3|none [--reconciled COMMIT] [--despite REASON]]`, run as
+root, is for a `main` that v2 and v3 share (#2674, #2413). One stack at a time may land there.
+Without `--to` it only says who has the right to move `main`, who can use it now, and what is
+not in order. It makes and deletes one temporary administrator on the forge, as `install
+landing` does.
 
 With `--to` it changes one thing: the protection of `main`. It stops and starts nothing, and
 moves no mark. What an operator has to do first is a `DO:` line, and what it could not find
 out a `NOT KNOWN:` line. Either one holds every write back.
 
-**It cannot give v2 the window yet.** For that v3's lander has to state, under its lease, that
-nothing is left to settle at the mark on the forge. No contract has that result (#5425). An
-empty queue, a healthy service and `followed` do not show it: an override that is under way has
-no ask. Until then `--to v2` and `--to none` say so. That v3's lander owes this is kept in the
-record, whoever is on the lists of `main` later, and holds without a record too. A look works,
-and so does `--to v3`, also where both have the right: v3's lander settles its own first.
+**`--to v2` and `--to none` refuse as long as v3's lander states no result.** It has to state,
+under its lease, that nothing is left to settle at the mark on the forge. No contract has that
+yet (#5425), and the queue, the health check and `followed` do not show it: an override that is
+under way has no ask. That v3's lander owes this is kept in the record, whoever is on the lists
+of `main` later, and holds without a record too. `--to v3` works, also where both have the
+right: v3's lander settles its own first.
+
+**`--despite REASON`** is the operator's way past that, with `--to v2` or `--to none`. It goes on
+only if v3's lander has stated nothing, and
+
+- its queue is there and has no open ask,
+- its health check `landing` names nothing of the repository, or it is stopped,
+- the mark is as the receiver left it, and is not gone, and
+- it is stopped, or `followed = true` is set for the repository.
+
+It goes past nothing else. The record keeps who, when, why and what the three showed, for the
+last 50 times. The run prints what is not proven: a push that is still on its way finds no
+right on `main`, but a landing from just before can be stated late. So v3 gets the window back
+only once its lander has stated a landing with the actual `main`. A later change needs a new
+word.
 
 **No write is made unless both stacks are stopped for the repository.** First the right goes
 from the stack that has it, then the other one gets it. So a run can end anywhere: at each
@@ -1279,7 +1294,7 @@ moment at most one can land, and mostly none.
 | Stopped | Means |
 | --- | --- |
 | v2 | Each copy in `settings` has the repository on this forge, lists it, and has `lander_serves`, `train` and `coordinator_lands` off. Each of `runners` is down, or started after those files last changed, so it can go on for other repositories. Each of `stopped` is down and disabled, and what such a timer starts is over. Each of `scripts` is where it was, with no right to it (`chmod 0`), and no process names it or has it open. v2's own `doctor --landing-released` says that no lease is held and nothing is left to recover, on the hub that `hub` names. |
-| v3 | `followed = true` for the repository in the landing rules that v3 has pinned, no open ask, and for `--to v2` and `--to none` the result of its lander (above). |
+| v3 | `followed = true` for the repository in the landing rules that v3 has pinned, no open ask, and for `--to v2` and `--to none` the result of its lander, or `--despite` (above). |
 
 1. Stop new asks for the stack that has the window, and let the open ones end or drop them.
 2. Stop both for the repository, as in the table. In v2 it stays listed.
@@ -1288,8 +1303,9 @@ moment at most one can land, and mostly none.
 4. Let that stack take `main` into its records, and refresh the checks that rest on an earlier
    one. Then run the command again with `--reconciled` and that commit. If `main` has moved
    since v3's last window, v3's lander has to have stated a landing with the actual `main` as
-   well, and so it has where v2 had the right beside v3. It does so for each merge of a pull request while it follows. After a push without one
-   v3 waits for the next merge.
+   well, and so it has where v2 had the right beside v3 or after `--despite`. It does so for
+   each merge of a pull request while it follows. After a push without one v3 waits for the
+   next merge.
 5. Switch the stack on: v2 by its own checks, v3 by taking `followed` out with `--policy`. As
    long as it is off, each run checks it again.
 

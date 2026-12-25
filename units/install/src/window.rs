@@ -13,9 +13,10 @@ use crate::{
     doctor, linux, pair, reader,
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{EventStep, Hub, Place, key_token};
+use hgl_ai_kit::{Check, EventStep, Hub, Place, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const PUSH: &str = "push_whitelist_usernames";
 const MERGE: &str = "merge_whitelist_usernames";
@@ -53,6 +54,48 @@ impl std::fmt::Display for Holder {
             V3 => "v3",
             Holder::None => "neither",
         })
+    }
+}
+
+/// What the operator asks for, after `install window FILE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Words<'a> {
+    pub to: Option<Holder>,
+    pub reconciled: Option<&'a str>,
+    /// Why to go on although v3's lander states no result.
+    pub despite: Option<&'a str>,
+}
+
+impl<'a> Words<'a> {
+    pub fn read(words: &[&'a str]) -> Result<Self> {
+        let mut out = Self::default();
+        for pair in words.chunks(2) {
+            let fits = match pair {
+                ["--to", to] if out.to.is_none() => {
+                    out.to = Holder::read(to);
+                    out.to.is_some()
+                }
+                ["--reconciled", main] => out.reconciled.replace(*main).is_none(),
+                ["--despite", why] => out.despite.replace(*why).is_none(),
+                _ => false,
+            };
+            ensure!(fits, "unknown words after FILE, see help install");
+        }
+        ensure!(
+            out.to.is_some() || words.is_empty(),
+            "--reconciled and --despite need --to"
+        );
+        if let Some(why) = out.despite {
+            ensure!(
+                out.to != Some(V3),
+                "--despite is for --to v2 and --to none. v3's lander settles its own pushes"
+            );
+            ensure!(
+                !why.trim().is_empty() && why.len() <= 500 && !why.contains(char::is_control),
+                "--despite needs its reason, one line of at most 500 bytes"
+            );
+        }
+        Ok(out)
     }
 }
 
@@ -106,6 +149,9 @@ pub struct Lander {
     pub asks: Option<usize>,
     /// No contract has it yet (hgl-ai#5425), so [`lander`] never gives one.
     pub recovery: Option<Recovery>,
+    /// What its health check `landing` says of the repository, or why that is not known. Only
+    /// one that runs is asked.
+    pub trouble: Option<String>,
     /// `main` after the newest landing that it has stated since [`Ask::after`].
     pub recorded: Option<String>,
     /// The newest place of the hub's events.
@@ -126,6 +172,24 @@ pub struct Look<'a> {
     pub v3: &'a Lander,
     /// The `main` that the operator says the incoming stack's own records have.
     pub reconciled: Option<&'a str>,
+    /// Who goes on without a result of v3's lander, and why.
+    pub despite: Option<(&'a str, &'a str)>,
+}
+
+/// The operator's word in the place of a result that v3's lander did not state.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Despite {
+    pub who: String,
+    /// Seconds since 1970.
+    pub at: i64,
+    pub why: String,
+    pub to: Holder,
+    pub main: String,
+    /// What the three sources showed then.
+    pub queue: String,
+    pub health: String,
+    pub mark: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -149,7 +213,7 @@ pub struct Record {
     /// shows is no proof that it is over. Only a forge that started later is.
     pub late: Option<i64>,
     /// v3 had the right, or may have had it, and its lander has not stated since then that
-    /// nothing is left. No other change of the rule ends that.
+    /// nothing is left. Only that ends it, or the operator's word in `despite`.
     pub owes: bool,
     /// `main` and the mark when both were found stopped, until the window is there.
     pub closed: Option<(String, String)>,
@@ -167,6 +231,8 @@ pub struct Record {
     /// The place of the hub's events when v3's last window was closed.
     pub place: Option<u64>,
     pub windows: Vec<Window>,
+    /// Each time that the operator went on without a result of v3's lander.
+    pub despite: Vec<Despite>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -347,12 +413,14 @@ impl Record {
             left: None,
             place: None,
             windows: Vec::new(),
+            despite: Vec::new(),
         }
     }
 
     /// What keeps v3 from being stopped for the repository. `owes`: a push of its lander can
-    /// be left, and this change would let another land, or nobody.
-    fn v3_halt(&self, v3: &Lander, owes: bool, mark: Option<&Mark>) -> Halt {
+    /// be left, and this change would let another land, or nobody. `despite`: the operator
+    /// takes that on, where the lander states nothing and nothing shows a push under way.
+    fn v3_halt(&self, v3: &Lander, owes: bool, despite: bool, mark: Option<&Mark>) -> Halt {
         let mut halt = Halt {
             lands: v3.running && !v3.followed,
             act: Vec::new(),
@@ -368,7 +436,9 @@ impl Record {
                 .push("the hub has no queue of this repository from v3's lander".into()),
             None => (),
         }
-        if !v3.followed {
+        // By the operator's word one that is stopped is enough. That its manager does not
+        // answer is in `unknown`.
+        if !v3.followed && !(despite && !v3.running) {
             halt.act.push(
                 "set `followed = true` for the repository in the landing rules, by install \
                  landing FILE --policy"
@@ -379,9 +449,18 @@ impl Record {
             return halt;
         }
         match (&v3.recovery, mark) {
+            (None, _) if despite => {
+                if let Some(why) = &v3.trouble {
+                    halt.act.push(format!(
+                        "v3's lander reports: {why}. --despite does not go past that. Let it \
+                         settle"
+                    ));
+                }
+            }
             (None, _) => halt.unknown.push(
                 "whether a push of v3's lander is still to be settled. The lander states no \
-                 result of its recovery yet (hgl-ai#5425), so v3 keeps its right"
+                 result of its recovery yet (hgl-ai#5425), so v3 keeps its \
+                 right. The operator can go on with --despite REASON"
                     .into(),
             ),
             (Some(r), Some(m)) if r.mark == m.at && r.receiver == m.receiver => (),
@@ -428,7 +507,11 @@ impl Record {
         let last = self.windows.last().map(|w| w.holder);
         self.owes |= has[1];
         let owes = self.owes && to != V3;
-        let halts = [look.v2.clone(), self.v3_halt(look.v3, owes, mark)];
+        let excused = look.despite.filter(|_| owes && look.v3.recovery.is_none());
+        let halts = [
+            look.v2.clone(),
+            self.v3_halt(look.v3, owes, look.despite.is_some(), mark),
+        ];
         let mut verdict = Verdict {
             next: Next::Wait,
             rights: Vec::new(),
@@ -578,7 +661,31 @@ impl Record {
             // Else the mark stays one of the receiver before, also in v3's own window.
             self.guard = look.guard.ok().map(|is| (is.to_owned(), named.to_owned()));
         }
-        // What the lander owed was just shown to be settled.
+        if let Some((who, why)) = excused {
+            verdict.notes.push(
+                "NOT PROVEN: that no push of v3's lander is on its way. Its queue does not have \
+                 an override's, and its health can come before its first look. One that comes \
+                 after the rule has changed finds no right on main. One that landed before that \
+                 is stated late, when v3 serves the repository again"
+                    .into(),
+            );
+            self.despite.push(Despite {
+                who: who.into(),
+                at: now,
+                why: why.into(),
+                to,
+                main: seen.main.clone(),
+                queue: "no open ask".into(),
+                health: match look.v3.running {
+                    true => "it names nothing of the repository".into(),
+                    false => "the lander is stopped, so it was not asked".into(),
+                },
+                mark: mark.map_or("there is none".into(), |m| m.at.clone()),
+            });
+            let over = self.despite.len().saturating_sub(WINDOWS);
+            self.despite.drain(..over);
+        }
+        // What the lander owed was just shown to be settled, or the operator took it on.
         self.owes &= !owes;
         if there {
             if moving {
@@ -590,12 +697,12 @@ impl Record {
         // First nobody, then the one. So no moment has two.
         let write = if closing { Holder::None } else { to };
         if closing && has[1] {
-            if owes && !has[0] && last != Some(V2) {
+            if owes && excused.is_none() && !has[0] && last != Some(V2) {
                 // v3 alone could land up to here, and its lander has settled all of it.
                 self.place = look.v3.tail;
                 self.left = Some(seen.main.clone());
             } else if self.place.is_none() {
-                // v2 could move main as well. Nothing says up to where v3 knows it, but its
+                // v2 could move main as well, or a landing is still to be stated. Nothing says up to where v3 knows it, but its
                 // own statements, from the first one on.
                 self.place = Some(0);
             }
@@ -721,12 +828,33 @@ async fn shown(host: &Host, ask: &Ask, out: &mut Lander) -> Result<()> {
     if let Some(doc) = hub.doc_get(&format!("doc.lander.queue.{key}")).await? {
         out.asks = Some(queue(&doc.value, name)?);
     }
+    // An ask to one that is stopped would wait on the hub for its start. Only `--despite` goes
+    // by this, so an answer that fails holds nothing else up.
+    if out.running {
+        let wait = Duration::from_secs(s.limits.health_seconds.into());
+        let checks = doctor::service_within(&hub, "lander", None, wait).await;
+        out.trouble = match checks.and_then(|checks| trouble(&checks, name)) {
+            Ok(trouble) => trouble,
+            Err(e) => Some(format!("its health is not known: {e:#}")),
+        };
+    }
     let tail = hub.events_tail().await?;
     out.tail = Some(tail.seq);
     if let Some(after) = ask.after.filter(|after| *after <= tail.seq) {
         out.recorded = recorded(&hub, name, Place::new(&tail.stream, after), &tail).await?;
     }
     Ok(())
+}
+
+/// What the health check `landing` says of a repository, among the others.
+fn trouble(checks: &[Check], name: &str) -> Result<Option<String>> {
+    let mut rows = checks.iter().filter(|c| c.name == "lander landing");
+    let row = rows.next().context("it has no check `landing`")?;
+    ensure!(rows.next().is_none(), "it has `landing` twice");
+    let own = format!("{name}: ");
+    let mut each = row.detail.split(" | ");
+    let own = each.find_map(|why| why.strip_prefix(&own));
+    Ok(own.map(str::to_owned))
 }
 
 /// The open asks of a `doc.lander.queue.v1`.

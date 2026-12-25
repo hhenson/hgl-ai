@@ -13,7 +13,7 @@ one at a time and a layer near its cap only calls for a back-test.
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps` |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 
@@ -38,8 +38,40 @@ added task- or worker-state contract (across contract kinds, including schemas t
 task/worker state fields or `$ref` state targets, or a new major version of a contract that
 declared `Level:`) must carry a valid one.
 
+`recipe` also enforces the page 5 platform and release-list rules when `recipe.toml` is
+valid (`design/v3/5-build-and-change.md`):
+- Each platform in a unit's `unit.toml` `platforms`, each platform on which
+  `units/release/release.toml` carries that unit, and (for `release`) each package's
+  `made_on` platform must have a non-omitted pull-request step in the unit's `recipe.toml`
+  for that OS and architecture that reaches a non-no-op command (and, when `src/` or
+  `pack.sh` is tracked in the unit, runs `cargo build`/`cargo rustc` without help/version
+  flags, or a tracked `.sh`/`.ps1` script under the unit in `cwd = "."` via `sh`/`bash`/
+  `pwsh` without shell flags such as `-n` or `-c`, including via terminal `exec`), or be
+  recorded in `left_out` (`what = "platform"`).
+- When `units/release/release.toml` has `[[release.platform]]` rows, each carried unit's
+  `recipe.toml` must cover pull-request, main and release triggers (in one step or split
+  across steps) in `cwd = "."` with `target` equal to the release target, not omitted by
+  `left_out`, no build-altering `env`, and a `cargo build` (or `cargo rustc`) command
+  (preceded only by plain `cargo` commands, with any leading `set` limited to `-e`/`-u`/`-x`
+  and `-o errexit`/`nounset`/`pipefail`/`xtrace`) passing `--target` and the exact release
+  `options` (allowing only output-formatting flags, preserving the order of repeated
+  override flags such as `--config`), or record the target (`what = "target"`) or platform
+  (`what = "platform"`) in `left_out`.
+- When `units/release/release.toml` has `[[release.package]]` rows,
+  `units/release/recipe.toml` must cover pull-request, main and release triggers on
+  `made_on` in `cwd = "."` with `package` equal to the package name, not omitted by
+  `left_out`, and a reachable `cargo build`/`cargo rustc` (without help/version flags)
+  or tracked `.sh`/`.ps1` unit script command via `sh`/`bash`/`pwsh` (including via
+  terminal `exec`), or record the package (`what = "package"`) or `made_on` platform
+  (`what = "platform"`) in `left_out`.
+
+`release-list` checks `units/release/release.toml` for TOML syntax, required `release`
+entries (`version` with `scheme` and `tag`, `trigger` with `kind`), `sync` entries with
+`repo`, valid `platform` and `package` rows, and that every unit carried in
+`[[release.platform]]` exists under `units/`.
+
 `recipe` also refuses the recipe of a unit with the feature `integration` where, on a platform
-of its `unit.toml`, no step of a pull request runs exactly
+of its `unit.toml` that has an applicable pull-request step, no step of a pull request runs exactly
 `cargo clippy --all-targets --all-features --locked -- -D warnings` and fails with it: a lint
 error in the integration tests would land (hgl-ai#4320, hgl-ai#4712). Such a step runs in the
 unit's directory, has no `target` or `package`, and holds only plain `cargo` commands, joined
@@ -176,8 +208,7 @@ of `crates/`.
 
 Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
 crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
-on other real time and real processes in tests (a later task of this unit). The platform
-and release list checks of page 5 come with the release unit.
+on other real time and real processes in tests (a later task of this unit).
 
 Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every
 example of the unit's contracts through the kit; `cargo test --features integration`

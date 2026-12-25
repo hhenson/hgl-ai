@@ -6,7 +6,7 @@
 use super::{Plan as Landing, *};
 use crate::{
     access::window::{Change, Request, Seen, Step},
-    window::{Ask, Halt, Holder, Lander, Look, Next, Record, Rules, Side},
+    window::{Ask, Halt, Holder, Lander, Look, Next, Record, Rules, Side, Words},
 };
 use hgl_ai_kit::{Clock, UtcClock};
 use serde_json::Value;
@@ -233,7 +233,7 @@ pub(super) fn record_name(repository: &str) -> String {
 }
 
 impl Owner<'_> {
-    pub fn window(&self, file: &Path, to: Option<Holder>, main: Option<&str>) -> Result<()> {
+    pub fn window(&self, file: &Path, words: Words) -> Result<()> {
         self.as_root()?;
         let file = File::read(file, self.uid)?;
         let plan = Landing::read(&file.landing, self.uid)?;
@@ -245,12 +245,12 @@ impl Owner<'_> {
             file.repository
         );
         ensure!(
-            main.is_none_or(is_commit),
+            words.reconciled.is_none_or(is_commit),
             "--reconciled needs a full commit"
         );
         let left = RefCell::new(None);
         let system = plan.limits.within(self.sys);
-        let result = self.with(&system).turn(&file, &plan, (to, main), &left);
+        let result = self.with(&system).turn(&file, &plan, words, &left);
         ended(result, left.take())
     }
 
@@ -288,9 +288,16 @@ impl Owner<'_> {
         &self,
         file: &File,
         plan: &Landing,
-        (to, reconciled): (Option<Holder>, Option<&str>),
+        words: Words,
         left: &RefCell<Option<String>>,
     ) -> Result<()> {
+        let Words {
+            to,
+            reconciled,
+            despite,
+        } = words;
+        // Root runs this. Who that is, sudo says.
+        let who = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
         let limit = wait(&plan.step_wait)?;
         let rules = file.rules(&plan.receiver.lander)?;
         let repo = file.repository.as_str();
@@ -419,6 +426,7 @@ impl Owner<'_> {
                 v2: &v2,
                 v3: &v3,
                 reconciled,
+                despite: despite.map(|why| (who.as_str(), why)),
             };
             let holder = to.unwrap_or_else(|| {
                 let may = |stack| rules.may(stack, &forge.rule);
@@ -1184,6 +1192,7 @@ mod tests {
         started: Cell<i64>,
         /// What the check of the receiver finds, as the forge's user.
         unguarded: Cell<Option<&'static str>>,
+        despite: Cell<Option<&'static str>>,
     }
 
     const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
@@ -1312,6 +1321,7 @@ mod tests {
                 administrators: Default::default(),
                 lose: Default::default(),
                 unguarded: Default::default(),
+                despite: Default::default(),
                 started: Default::default(),
                 lander: RefCell::new(Lander {
                     running: true,
@@ -1353,7 +1363,14 @@ mod tests {
                 installer: self.host.file("installer"),
             };
             crate::MESSAGES.set(Some(vec![]));
-            let done = owner.window(&self.host.file("window.toml"), to, main);
+            let done = {
+                let words = Words {
+                    to,
+                    reconciled: main,
+                    despite: self.despite.get(),
+                };
+                owner.window(&self.host.file("window.toml"), words)
+            };
             let said = crate::MESSAGES.take().unwrap().join("\n");
             assert_eq!(self.administrators.get(), 0, "{said}");
             match done {
@@ -1430,6 +1447,35 @@ mod tests {
         let said = w.go(None, None).unwrap_err();
         assert!(said.contains("BOTH v2 AND v3 HAVE THE RIGHT"), "{said}");
         assert!(said.contains("The right to move it: v2 and v3."), "{said}");
+    }
+
+    #[test]
+    fn a_whole_run_by_the_operators_word_is_recorded_and_says_what_it_does_not_prove() {
+        let w = Whole::new();
+        let v2 = Some(Holder::V2);
+        w.follow(true);
+        let said = w.go(v2, Some(C1)).unwrap_err();
+        assert!(said.contains("--despite REASON"), "{said}");
+        let record = w
+            .host
+            .file(&format!("base{STATE}/{}", record_name(&w.repo)));
+        assert!(!fs::read_to_string(&record).is_ok_and(|t| t.contains("urgent")));
+        w.despite.set(Some("an urgent fix of v2"));
+        w.lander.borrow_mut().trouble = Some("no new mark".into());
+        let said = w.go(v2, Some(C1)).unwrap_err();
+        assert!(said.contains("v3's lander reports: no new mark"), "{said}");
+        assert!(w.writes.borrow().is_empty());
+        w.lander.borrow_mut().trouble = None;
+        let said = w.go(v2, Some(C1)).unwrap();
+        assert!(said.contains("NOT PROVEN: that no push"), "{said}");
+        assert!(said.contains("v2 has the landing window"), "{said}");
+        let kept: Record = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+        let [word] = &kept.despite[..] else {
+            panic!("{:?}", kept.despite)
+        };
+        assert_eq!(word.why, "an urgent fix of v2");
+        assert!(!word.who.is_empty() && word.at > 0);
+        assert_eq!((word.to, word.mark.as_str()), (Holder::V2, "m1"));
     }
 
     #[test]

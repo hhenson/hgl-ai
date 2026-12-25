@@ -15,6 +15,7 @@ struct World {
     now: i64,
     forge_since: i64,
     reconciled: Option<&'static str>,
+    despite: Option<&'static str>,
     record: Record,
 }
 
@@ -95,6 +96,7 @@ impl World {
             now: 7,
             forge_since: 1,
             reconciled: Some("c1"),
+            despite: None,
             record: Record::new("o/one"),
         }
     }
@@ -127,6 +129,7 @@ impl World {
             v2: &self.v2,
             v3: &self.v3,
             reconciled: self.reconciled,
+            despite: self.despite.map(|why| ("operator", why)),
         };
         self.record.judge(&self.rules, &look, to, self.now)
     }
@@ -648,4 +651,136 @@ async fn only_a_whole_read_says_which_landing_is_the_newest() {
     hub.publish(landed("two", 'f')).await.unwrap();
     memory.remove(&place);
     assert_eq!(read(0).await, None);
+}
+
+#[test]
+fn the_operators_word_goes_past_a_silent_lander_and_past_nothing_else() {
+    // v3 with the right, followed or stopped, and no result of its lander.
+    let silent = |followed: bool| {
+        let mut w = World::new();
+        (w.v3.followed, w.v3.running) = (followed, followed);
+        w
+    };
+    type Change = fn(&mut World);
+    let refused: [(&str, Change); 10] = [
+        ("states no result of its recovery yet", |w| w.despite = None),
+        ("1 open land asks", |w| w.v3.asks = Some(1)),
+        ("has no queue of this repository", |w| w.v3.asks = None),
+        ("v3's lander reports: not settled", |w| {
+            w.v3.trouble = Some("not settled".into());
+        }),
+        // It serves the repository, so it can push at any time.
+        ("set `followed = true`", |w| {
+            (w.v3.followed, w.v3.running) = (false, true);
+        }),
+        ("whether it runs", |w| {
+            w.v3.unknown = vec!["v3's lander: nobody says whether it runs".into()];
+        }),
+        // Where it does answer, its answer counts.
+        ("another mark or repository", |w| {
+            w.v3.recovery = recovered("m0")
+        }),
+        ("v3's mark is gone", |w| {
+            (w.record.mark, w.seen.mark) = (Some("m1".into()), None);
+        }),
+        ("the hook is another", |w| {
+            w.guard = Err("the hook is another")
+        }),
+        ("v2: switch it off", |w| w.v2 = on()),
+    ];
+    for followed in [true, false] {
+        for to in [V2, Holder::None] {
+            for (why, change) in refused {
+                let mut w = silent(followed);
+                w.despite = Some("urgent");
+                change(&mut w);
+                says(&w.judge(to), why);
+                assert!(w.record.despite.is_empty() && w.record.owes, "{why}");
+            }
+            let mut w = silent(followed);
+            w.despite = Some("urgent");
+            let verdict = w.judge(to);
+            assert_eq!(verdict.next, Next::Write(Holder::None));
+            assert!(verdict.notes[0].starts_with("NOT PROVEN: "));
+            w.store(Holder::None);
+            let (_, verdict) = w.run(to);
+            assert_eq!(verdict.next, Next::Done);
+            // Once, for the whole change.
+            let health = match followed {
+                true => "it names nothing of the repository",
+                false => "the lander is stopped, so it was not asked",
+            };
+            let word = Despite {
+                who: "operator".into(),
+                at: 7,
+                why: "urgent".into(),
+                to,
+                main: "c1".into(),
+                queue: "no open ask".into(),
+                health: health.into(),
+                mark: "m1".into(),
+            };
+            assert_eq!(w.record.despite, [word]);
+        }
+    }
+}
+
+#[test]
+fn after_the_operators_word_v3_has_to_state_its_main_itself() {
+    let mut w = World::stopped();
+    (w.v3.recovery, w.despite) = (None, Some("urgent"));
+    assert_eq!(w.run(V2).1.next, Next::Done);
+    // The window is v2's from then on, with no further word.
+    w.despite = None;
+    assert_eq!(w.judge(V2).next, Next::Done);
+    // A push that was on its way finds no right.
+    w.late = Some("m1".into());
+    assert!(!w.arrives());
+    let (writes, verdict) = w.run(V3);
+    assert_eq!(writes, [Holder::None]);
+    says(&verdict, "whether v3's lander has recorded that main");
+    w.v3.recorded = Some("c1".into());
+    assert_eq!(w.run(V3).1.next, Next::Done);
+    // v3 has the right again, so the next change needs a result or another word.
+    says(&w.judge(V2), "states no result of its recovery yet");
+}
+
+#[test]
+fn the_words_of_the_command() {
+    let read = |words: &[&'static str]| Words::read(words);
+    assert_eq!(read(&[]).unwrap(), Words::default());
+    let all = Words {
+        to: Some(V2),
+        reconciled: Some("c1"),
+        despite: Some("urgent"),
+    };
+    let words = ["--to", "v2", "--despite", "urgent", "--reconciled", "c1"];
+    assert_eq!(read(&words).unwrap(), all);
+    read(&["--to", "none", "--despite", "urgent"]).unwrap();
+    for bad in [
+        &["--to"][..],
+        &["--to", "v4"],
+        &["--to", "v2", "--to", "v3"],
+        &["--despite", "urgent"],
+        &["--to", "v3", "--despite", "urgent"],
+        &["--to", "v2", "--despite"],
+        &["--to", "v2", "--despite", " "],
+        &["--to", "v2", "--despite", "two\nlines"],
+        &["--to", "v2", "--despite", "a", "--despite", "b"],
+    ] {
+        assert!(read(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn the_health_of_another_repository_is_no_trouble() {
+    let row = |detail: &str| [Check::ok("lander landing", detail)];
+    let both = row("one: no new mark; see it | two: behind");
+    let of = |name: &str| trouble(&both, name).unwrap();
+    assert_eq!(of("one").as_deref(), Some("no new mark; see it"));
+    assert_eq!(of("two").as_deref(), Some("behind"));
+    assert_eq!(of("on"), None);
+    let quiet = row("no landing deferred by an error");
+    assert_eq!(trouble(&quiet, "one").unwrap(), None);
+    assert!(trouble(&[], "one").is_err());
 }

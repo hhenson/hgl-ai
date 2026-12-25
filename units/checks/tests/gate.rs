@@ -90,7 +90,11 @@ impl Gate {
             );
             repo.write(
                 &format!("units/{unit}/recipe.toml"),
-                &format!("repo = \"hgl-ai\"\nunit = \"{unit}\"\n\n[[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n"),
+                &format!(
+                    "repo = \"hgl-ai\"\nunit = \"{unit}\"\n\n\
+                     [[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n\n\
+                     [[step]]\nname = \"compile\"\nrun = \"cargo build --locked\"\n"
+                ),
             );
             repo.write(
                 &format!("units/{unit}/tests.toml"),
@@ -430,6 +434,22 @@ fn a_new_sleep_in_test_code_is_rejected_by_its_rule() {
     let marked = waits.replace("TICK);", "TICK); // test-sleeps: exception: a fixture");
     let gate = Gate::new();
     gate.change(&[(LIB, &marked)]);
+    gate.accepts();
+}
+
+#[test]
+fn a_recipe_missing_a_unit_platform_is_rejected_by_the_gate_unless_left_out() {
+    let gate = Gate::new();
+    let missing = "repo = \"hgl-ai\"\nunit = \"tree\"\n\
+        [[step]]\nname = \"compile\"\nrun = \"cargo build --locked\"\nplatforms = [\"macos\"]\n";
+    gate.change(&[("units/tree/recipe.toml", missing)]);
+    gate.rejects("recipe", "units/tree/recipe.toml");
+    let left_out = format!(
+        "{missing}\
+         [[left_out]]\nwhat = \"platform\"\nplatform = \"linux\"\narch = \"x86_64\"\n\
+         by = \"owner\"\non = \"2026-12-25\"\nwhy = \"macos only\"\n"
+    );
+    gate.change(&[("units/tree/recipe.toml", &left_out)]);
     gate.accepts();
 }
 
