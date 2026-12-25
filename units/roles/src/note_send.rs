@@ -281,6 +281,10 @@ pub struct Outbox {
     pub ready: Option<(Choice, Said)>,
     /// How a test writer's turn ends.
     pub tests: Option<crate::test_writer::End>,
+    /// The threads that a woken deputy found for the subject of its event.
+    pub found: std::collections::BTreeSet<String>,
+    /// Every thread that its searches returned.
+    pub searched: std::collections::BTreeSet<String>,
 }
 
 pub struct TurnHandler<'a> {
@@ -339,7 +343,7 @@ impl TurnHandler<'_> {
         } else {
             crate::said::NO_NOTE
         };
-        ensure!(!j.owners_words(), no_note);
+        ensure!(!j.owners_words() && !j.woken(), no_note);
         if j.triage.is_some() {
             return self.count(d);
         }
