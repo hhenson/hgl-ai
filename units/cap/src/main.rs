@@ -11,6 +11,8 @@ use hgl_ai_cap::{
     admission::{self, Host, Inside, Nested, Share},
 };
 use std::ffi::OsString;
+use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
@@ -219,7 +221,101 @@ fn run(args: Args) -> std::io::Result<i32> {
     hgl_ai_cap::run_command(&spec, method, &cmd, soft, launch.as_ref(), share.as_ref())
 }
 
+#[derive(Parser)]
+#[command(
+    name = "hgl-ai cap health",
+    about = "Check cap settings, enforcement method and sandbox readiness."
+)]
+struct HealthArgs {
+    /// Emit health.v1 JSON on stdout.
+    #[arg(long, overrides_with = "json")]
+    json: bool,
+    /// Host configuration file (defaults to HGL_AI_HOST_FILE or XDG config).
+    #[arg(long, value_name = "PATH", overrides_with = "host_file")]
+    host_file: Option<PathBuf>,
+}
+
+/// Recognize `cap health ...`, `[--json] cap health ...`, `cap [--json] health ...`,
+/// and `[--json] health ...` without disturbing `cap SIZE ...` or hidden subcommands.
+fn extract_health_args(raw: &[OsString]) -> Option<Vec<OsString>> {
+    let mut i = 0;
+    let mut saw_cap = false;
+    let mut prefix = Vec::new();
+    while let Some(arg) = raw.get(i) {
+        if arg == "cap" && !saw_cap {
+            saw_cap = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--json" {
+            prefix.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--host-file" {
+            let value = raw.get(i + 1)?;
+            prefix.push(arg.clone());
+            prefix.push(value.clone());
+            i += 2;
+            continue;
+        }
+        if arg.as_bytes().starts_with(b"--host-file=") {
+            prefix.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "health" {
+            let mut out = Vec::with_capacity(1 + prefix.len() + (raw.len() - i - 1));
+            out.push(OsString::from("hgl-ai cap health"));
+            out.extend(prefix);
+            out.extend_from_slice(&raw[i + 1..]);
+            return Some(out);
+        }
+        return None;
+    }
+    None
+}
+
+fn run_health(args: HealthArgs) -> ExitCode {
+    let checks = hgl_ai_cap::health::collect(args.host_file.as_deref());
+    let failed = hgl_ai_kit::way::any_fail(&checks);
+    let output = if args.json {
+        hgl_ai_cap::health::report(&checks).to_string()
+    } else {
+        hgl_ai_cap::health::format_human(&checks)
+    };
+    let code = if failed {
+        eprintln!("{PREFIX}: a check failed");
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
+    match writeln!(std::io::stdout(), "{output}") {
+        Ok(()) => code,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => code,
+        Err(e) => {
+            eprintln!("{PREFIX}: {}", e.to_string().escape_debug());
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(health_args) = extract_health_args(&raw) {
+        let args = match HealthArgs::try_parse_from(health_args) {
+            Ok(args) => args,
+            Err(e) if !e.use_stderr() => e.exit(),
+            Err(e) => {
+                eprintln!(
+                    "{PREFIX}: {}",
+                    e.to_string().lines().next().unwrap_or("invalid arguments")
+                );
+                return ExitCode::from(2);
+            }
+        };
+        return run_health(args);
+    }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() => e.exit(),
