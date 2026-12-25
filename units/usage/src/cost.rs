@@ -159,26 +159,14 @@ struct TurnEntry {
     round_end: Option<RoundEndMeta>,
 }
 
-/// Apply one run into `runs` in deterministic EVT `(place, event_id)` order.
-/// Returns `Ok(true)` if the retained map changed, `Ok(false)` if already retained,
-/// or `Err` if the incoming run overflows the sum of earlier EVT runs.
-fn insert_run_ordered(
-    runs: &mut BTreeMap<String, RunInfo>,
-    event_id: &str,
-    run: &RunInfo,
-) -> Result<bool, String> {
-    if runs.contains_key(event_id) {
-        return Ok(false);
-    }
-    let mut ordered: Vec<(String, RunInfo)> =
-        runs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    ordered.push((event_id.to_owned(), run.clone()));
+/// Compute the deterministic EVT-ordered subset of `runs` whose token sums fit in `u64`.
+fn retained_runs(runs: &BTreeMap<String, RunInfo>) -> BTreeMap<String, RunInfo> {
+    let mut ordered: Vec<(&String, &RunInfo)> = runs.iter().collect();
     ordered.sort_by(|(a_id, a), (b_id, b)| a.place.cmp(&b.place).then_with(|| a_id.cmp(b_id)));
 
     let mut retained = BTreeMap::new();
     let mut sum_in: Option<u64> = None;
     let mut sum_out: Option<u64> = None;
-    let mut kept_incoming = false;
     for (eid, info) in ordered {
         let next_in = match (sum_in, info.tokens.0) {
             (Some(a), Some(b)) => a.checked_add(b).map(Some),
@@ -191,50 +179,58 @@ fn insert_run_ordered(
         if let (Some(ni), Some(no)) = (next_in, next_out) {
             sum_in = ni;
             sum_out = no;
-            if eid == event_id {
-                kept_incoming = true;
-            }
-            retained.insert(eid, info);
+            retained.insert(eid.clone(), info.clone());
         }
     }
-    if !kept_incoming {
-        return Err("the tokens are too many to count".into());
+    retained
+}
+
+/// Record `run` as a candidate and return whether it is retained in EVT `(place, event_id)` order.
+fn record_run_candidate(
+    runs: &mut BTreeMap<String, RunInfo>,
+    event_id: &str,
+    run: &RunInfo,
+) -> bool {
+    runs.entry(event_id.to_owned())
+        .or_insert_with(|| run.clone());
+    retained_runs(runs).contains_key(event_id)
+}
+
+/// Sum tokens across `retained` runs. Because `doc.usage.cost.v1` has no partial-reading flag,
+/// a side stays `None` (`null`) unless every retained run of the turn reported a known reading
+/// for that side (and at least one retained run exists).
+fn sum_tokens(retained: &BTreeMap<String, RunInfo>) -> Result<Tokens, String> {
+    if retained.is_empty() {
+        return Ok(Tokens(None, None));
     }
-    *runs = retained;
-    Ok(true)
+    let mut input: Option<u64> = Some(0);
+    let mut output: Option<u64> = Some(0);
+    for run in retained.values() {
+        input = match (input, run.tokens.0) {
+            (Some(a), Some(b)) => {
+                let next = a
+                    .checked_add(b)
+                    .ok_or_else(|| "the tokens are too many to count".to_owned())?;
+                Some(next)
+            }
+            _ => None,
+        };
+        output = match (output, run.tokens.1) {
+            (Some(a), Some(b)) => {
+                let next = a
+                    .checked_add(b)
+                    .ok_or_else(|| "the tokens are too many to count".to_owned())?;
+                Some(next)
+            }
+            _ => None,
+        };
+    }
+    Ok(Tokens(input, output))
 }
 
 impl TurnEntry {
-    /// Sum tokens across runs. Because `doc.usage.cost.v1` has no partial-reading flag, a
-    /// side stays `None` (`null`) unless every run of the turn reported a known reading for
-    /// that side (and at least one run exists).
-    fn tokens(&self) -> Result<Tokens, String> {
-        if self.runs.is_empty() {
-            return Ok(Tokens(None, None));
-        }
-        let mut input: Option<u64> = Some(0);
-        let mut output: Option<u64> = Some(0);
-        for run in self.runs.values() {
-            input = match (input, run.tokens.0) {
-                (Some(a), Some(b)) => {
-                    let next = a
-                        .checked_add(b)
-                        .ok_or_else(|| "the tokens are too many to count".to_owned())?;
-                    Some(next)
-                }
-                _ => None,
-            };
-            output = match (output, run.tokens.1) {
-                (Some(a), Some(b)) => {
-                    let next = a
-                        .checked_add(b)
-                        .ok_or_else(|| "the tokens are too many to count".to_owned())?;
-                    Some(next)
-                }
-                _ => None,
-            };
-        }
-        Ok(Tokens(input, output))
+    fn retained(&self) -> BTreeMap<String, RunInfo> {
+        retained_runs(&self.runs)
     }
 
     fn apply_end(&mut self, end: &TurnEnd) -> bool {
@@ -245,8 +241,8 @@ impl TurnEntry {
         new
     }
 
-    fn apply_run(&mut self, event_id: &str, run: &RunInfo) -> Result<bool, String> {
-        insert_run_ordered(&mut self.runs, event_id, run)
+    fn record_run(&mut self, event_id: &str, run: &RunInfo) -> bool {
+        record_run_candidate(&mut self.runs, event_id, run)
     }
 
     fn apply_round_end(&mut self, meta: &RoundEndMeta) -> bool {
@@ -268,13 +264,15 @@ impl TurnEntry {
             self.apply_round_end(re);
         }
         for (eid, run) in &more.runs {
-            let _ = self.apply_run(eid, run);
+            self.runs
+                .entry(eid.clone())
+                .or_insert_with(|| run.clone());
         }
     }
 
     fn explicit_pr(&self) -> Option<u64> {
         self.end.as_ref().and_then(|end| end.pr).or_else(|| {
-            self.runs
+            self.retained()
                 .iter()
                 .filter_map(|(eid, r)| Some((r.place, eid, r.pr?)))
                 .min_by(|(ap, aid, _), (bp, bid, _)| ap.cmp(bp).then_with(|| aid.cmp(bid)))
@@ -300,10 +298,10 @@ impl TurnEntry {
                 best = f;
             }
         }
-        for (eid, run) in &self.runs {
+        for (eid, run) in self.retained() {
             let f = Folded {
                 place: run.place,
-                id: eid.clone(),
+                id: eid,
             };
             if f > best {
                 best = f;
@@ -321,13 +319,13 @@ impl TurnEntry {
         let Some(end) = &self.end else {
             return Ok(None);
         };
-        let tokens = self.tokens()?;
-        let first_run = self
-            .runs
+        let retained = self.retained();
+        let tokens = sum_tokens(&retained)?;
+        let first_run = retained
             .iter()
             .min_by(|(a_id, a), (b_id, b)| a.place.cmp(&b.place).then_with(|| a_id.cmp(b_id)))
             .map(|(_, run)| run);
-        let ran = !end.not_started || !self.runs.is_empty();
+        let ran = !end.not_started || !retained.is_empty();
         let mut row = json!({
             "id": id,
             "seat": end.seat,
@@ -447,6 +445,18 @@ impl PrState {
         }
     }
 
+    /// Inferred tasks currently excluded because at least one explicit task is present.
+    fn inactive_inferred_tasks(&self) -> Vec<u64> {
+        if self.explicit_tasks.is_empty() {
+            return Vec::new();
+        }
+        self.inferred_tasks
+            .keys()
+            .copied()
+            .filter(|issue| !self.explicit_tasks.contains_key(issue))
+            .collect()
+    }
+
     fn escaped_count(&self) -> usize {
         self.direct_escaped.len()
             + self
@@ -487,10 +497,13 @@ struct RoundEndInfo {
 struct TaskCostState {
     repo: String,
     issue: u64,
-    /// PRs in `repo` linked to this task.
+    /// Active PRs in `repo` linked to this task.
     #[serde(default)]
     prs: BTreeSet<u64>,
-    /// Branch head SHAs known for each linked PR.
+    /// PRs whose explicit task binding excluded this task, blocking stale inferred links.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    revoked_inferred_prs: BTreeSet<u64>,
+    /// Branch head SHAs known for each actively linked PR.
     #[serde(default)]
     pr_heads: BTreeMap<u64, BTreeSet<String>>,
     /// Turns of this task, keyed by turn id.
@@ -1291,7 +1304,7 @@ async fn record_landed_head(
     pr: u64,
     place: u64,
     is_merge_commit: bool,
-) -> Result<HeadState> {
+) -> Result<BTreeMap<u64, u64>> {
     let name = head_state_name(repo, sha)?;
     loop {
         let (doc, mut state) = load::<HeadState>(hub, &name).await?;
@@ -1314,7 +1327,7 @@ async fn record_landed_head(
                 .or_insert(place);
         }
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
-            return Ok(state);
+            return Ok(state.tasks);
         }
     }
 }
@@ -1339,12 +1352,7 @@ async fn record_task_head(
     }
 }
 
-async fn record_escaped_head(
-    hub: &dyn Hub,
-    repo: &str,
-    sha: &str,
-    esc: &Folded,
-) -> Result<HeadState> {
+async fn record_escaped_head(hub: &dyn Hub, repo: &str, sha: &str, esc: &Folded) -> Result<()> {
     let name = head_state_name(repo, sha)?;
     loop {
         let (doc, mut state) = load::<HeadState>(hub, &name).await?;
@@ -1353,44 +1361,52 @@ async fn record_escaped_head(
             .entry(esc.id.clone())
             .or_insert_with(|| esc.clone());
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
-            return Ok(state);
+            return Ok(());
         }
     }
 }
 
-async fn sync_head_escapes(
-    hub: &dyn Hub,
-    repo: &str,
-    head_state: &HeadState,
-) -> Result<Result<(), String>> {
-    if head_state.escaped.is_empty() {
-        return Ok(Ok(()));
-    }
-    let winners: BTreeMap<&String, Option<u64>> = head_state
-        .escaped
-        .iter()
-        .map(|(eid, f)| (eid, head_state.resolve_escape(f.place)))
-        .collect();
-    for pr in head_state.all_landed_prs() {
-        let res = apply_pr_update(hub, repo, pr, |state| {
-            for (eid, esc_folded) in &head_state.escaped {
-                if winners[eid] == Some(pr) {
-                    state
-                        .head_escaped
-                        .entry(eid.clone())
-                        .or_insert_with(|| esc_folded.clone());
-                } else {
-                    state.head_escaped.remove(eid);
-                }
+async fn sync_head_escapes(hub: &dyn Hub, repo: &str, sha: &str) -> Result<Result<(), String>> {
+    let head_key = head_state_name(repo, sha)?;
+    'reconcile: loop {
+        let (head_doc, head_state) = load::<HeadState>(hub, &head_key).await?;
+        let head_rev = head_doc.as_ref().map(|d| d.revision);
+        if head_state.escaped.is_empty() {
+            return Ok(Ok(()));
+        }
+        let winners: BTreeMap<&String, Option<u64>> = head_state
+            .escaped
+            .iter()
+            .map(|(eid, f)| (eid, head_state.resolve_escape(f.place)))
+            .collect();
+        for pr in head_state.all_landed_prs() {
+            let current_rev = hub.doc_get(&head_key).await?.map(|d| d.revision);
+            if current_rev != head_rev {
+                continue 'reconcile;
             }
-            Ok(())
-        })
-        .await?;
-        if let Err(why) = res {
-            return Ok(Err(why));
+            let res = apply_pr_update(hub, repo, pr, |state| {
+                for (eid, esc_folded) in &head_state.escaped {
+                    if winners[eid] == Some(pr) {
+                        state
+                            .head_escaped
+                            .entry(eid.clone())
+                            .or_insert_with(|| esc_folded.clone());
+                    } else {
+                        state.head_escaped.remove(eid);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            if let Err(why) = res {
+                return Ok(Err(why));
+            }
+        }
+        let latest_rev = hub.doc_get(&head_key).await?.map(|d| d.revision);
+        if latest_rev == head_rev {
+            return Ok(Ok(()));
         }
     }
-    Ok(Ok(()))
 }
 
 async fn link_task_pr(
@@ -1399,29 +1415,55 @@ async fn link_task_pr(
     issue: u64,
     pr: u64,
     heads: &BTreeSet<String>,
+    explicit: bool,
 ) -> Result<BTreeSet<u64>> {
     let name = task_state_name(repo, issue)?;
     loop {
         let (doc, mut state) = load::<TaskCostState>(hub, &name).await?;
-        let mut changed = state.repo != repo || state.issue != issue;
         state.repo = repo.to_owned();
         state.issue = issue;
-        changed |= state.prs.insert(pr);
+        if explicit {
+            state.revoked_inferred_prs.remove(&pr);
+        } else if state.revoked_inferred_prs.contains(&pr) {
+            return Ok(BTreeSet::new());
+        }
+        state.prs.insert(pr);
         if !heads.is_empty() {
             let entry = state.pr_heads.entry(pr).or_default();
             for sha in heads {
-                changed |= entry.insert(sha.clone());
+                entry.insert(sha.clone());
             }
         }
-        let siblings: BTreeSet<u64> = if changed {
-            state.prs.iter().copied().filter(|&p| p != pr).collect()
-        } else {
-            BTreeSet::new()
-        };
+        // Always return all sibling PRs so a retry after a failed sibling publish still
+        // republishes every affected sibling (no-op when already up to date).
+        let siblings: BTreeSet<u64> = state.prs.iter().copied().filter(|&p| p != pr).collect();
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
             return Ok(siblings);
         }
     }
+}
+
+async fn unlink_task_pr(hub: &dyn Hub, repo: &str, issue: u64, pr: u64) -> Result<BTreeSet<u64>> {
+    let name = task_state_name(repo, issue)?;
+    loop {
+        let (doc, mut state) = load::<TaskCostState>(hub, &name).await?;
+        state.repo = repo.to_owned();
+        state.issue = issue;
+        state.revoked_inferred_prs.insert(pr);
+        state.prs.remove(&pr);
+        state.pr_heads.remove(&pr);
+        let remaining: BTreeSet<u64> = state.prs.iter().copied().filter(|&p| p != pr).collect();
+        if put(hub, &name, doc.as_ref(), json!(state)).await? {
+            return Ok(remaining);
+        }
+    }
+}
+
+struct PrTaskLink {
+    is_active: bool,
+    is_explicit: bool,
+    inactive_inferred: Vec<u64>,
+    heads: BTreeSet<String>,
 }
 
 async fn link_pr_task(
@@ -1431,7 +1473,7 @@ async fn link_pr_task(
     issue: u64,
     link_place: u64,
     explicit: bool,
-) -> Result<()> {
+) -> Result<PrTaskLink> {
     let name = pr_state_name(repo, pr)?;
     loop {
         let (doc, mut state) = load::<PrState>(hub, &name).await?;
@@ -1442,10 +1484,35 @@ async fn link_pr_task(
         } else {
             state.link_inferred_task(issue, link_place);
         }
+        let is_active = state.active_tasks().contains_key(&issue);
+        let is_explicit = state.explicit_tasks.contains_key(&issue);
+        let inactive_inferred = state.inactive_inferred_tasks();
+        let heads = state.heads.clone();
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
-            return Ok(());
+            return Ok(PrTaskLink {
+                is_active,
+                is_explicit,
+                inactive_inferred,
+                heads,
+            });
         }
     }
+}
+
+async fn link_explicit_pr(
+    hub: &dyn Hub,
+    repo: &str,
+    pr: u64,
+    issue: u64,
+    link_place: u64,
+) -> Result<BTreeSet<u64>> {
+    let link = link_pr_task(hub, repo, pr, issue, link_place, true).await?;
+    let mut affected = link_task_pr(hub, repo, issue, pr, &link.heads, true).await?;
+    for old_issue in link.inactive_inferred {
+        let remaining = unlink_task_pr(hub, repo, old_issue, pr).await?;
+        affected.extend(remaining);
+    }
+    Ok(affected)
 }
 
 async fn set_control_target(
@@ -1493,10 +1560,10 @@ async fn record_control_run(
     loop {
         let (doc, mut state) = load::<ControlDayState>(hub, &name).await?;
         let link = state.turns.entry(turn.to_owned()).or_default();
-        if let Err(why) = insert_run_ordered(&mut link.runs, event_id, run) {
-            return Ok(Err(why));
-        }
-        if let Some(t) = target {
+        let accepted = record_run_candidate(&mut link.runs, event_id, run);
+        if accepted
+            && let Some(t) = target
+        {
             let replace = link
                 .target
                 .as_ref()
@@ -1505,11 +1572,17 @@ async fn record_control_run(
                 link.target = Some((run.place, t.clone()));
             }
         }
-        let resolved = link
-            .target
-            .as_ref()
-            .map(|(_, t)| (t.clone(), link.runs.clone()));
+        let resolved = if accepted {
+            link.target
+                .as_ref()
+                .map(|(_, t)| (t.clone(), link.runs.clone()))
+        } else {
+            None
+        };
         if put(hub, &name, doc.as_ref(), json!(state)).await? {
+            if !accepted {
+                return Ok(Err("the tokens are too many to count".into()));
+            }
             return Ok(Ok(resolved));
         }
     }
@@ -1520,19 +1593,19 @@ fn turn_applies_to_pr(entry: &TurnEntry, pr_state: &PrState, task_state: &TaskCo
     if let Some(target_pr) = entry.explicit_pr() {
         return target_pr == pr_state.pr;
     }
-    // 2. A turn whose committed head is known on specific PR(s) of the task belongs there.
+    // 2. A turn whose committed head is known on specific active PR(s) of the task belongs there.
     if let Some(sha) = entry.written_head() {
         let matched: Vec<u64> = task_state
             .pr_heads
             .iter()
-            .filter(|(_, heads)| heads.contains(sha))
+            .filter(|(pr, heads)| task_state.prs.contains(pr) && heads.contains(sha))
             .map(|(&pr, _)| pr)
             .collect();
         if !matched.is_empty() {
             return matched.contains(&pr_state.pr);
         }
     }
-    // 3. Unassigned fallback: once a PR lands and the task has another PR, post-landing
+    // 3. Unassigned fallback: once a PR lands and the task has another active PR, post-landing
     //    turns do not leak back onto the already-landed PR.
     if let Some(landed) = &pr_state.landed
         && task_state.prs.len() > 1
@@ -1542,11 +1615,11 @@ fn turn_applies_to_pr(entry: &TurnEntry, pr_state: &PrState, task_state: &TaskCo
         {
             return false;
         }
-        if entry.end.is_none()
-            && !entry.runs.is_empty()
-            && entry.runs.values().all(|r| r.place > landed.place)
-        {
-            return false;
+        if entry.end.is_none() {
+            let retained = entry.retained();
+            if !retained.is_empty() && retained.values().all(|r| r.place > landed.place) {
+                return false;
+            }
         }
     }
     true
@@ -1658,23 +1731,33 @@ where
     F: FnMut(&mut PrState) -> Result<(), String>,
 {
     let pr_key = pr_state_name(repo, pr)?;
-    let (issues, heads): (Vec<u64>, BTreeSet<String>) = loop {
+    let (active_issues, inactive_inferred, heads) = loop {
         let (doc, mut state) = load::<PrState>(hub, &pr_key).await?;
         state.repo = repo.to_owned();
         state.pr = pr;
         if let Err(why) = update(&mut state) {
             return Ok(Err(why));
         }
-        let issues: Vec<u64> = state.active_tasks().keys().copied().collect();
+        let active_issues: Vec<(u64, bool)> = state
+            .active_tasks()
+            .keys()
+            .copied()
+            .map(|i| (i, state.explicit_tasks.contains_key(&i)))
+            .collect();
+        let inactive_inferred = state.inactive_inferred_tasks();
         let heads = state.heads.clone();
         if put(hub, &pr_key, doc.as_ref(), json!(state)).await? {
-            break (issues, heads);
+            break (active_issues, inactive_inferred, heads);
         }
     };
     let mut siblings = BTreeSet::new();
-    for issue in issues {
-        let more = link_task_pr(hub, repo, issue, pr, &heads).await?;
+    for (issue, explicit) in active_issues {
+        let more = link_task_pr(hub, repo, issue, pr, &heads, explicit).await?;
         siblings.extend(more);
+    }
+    for old_issue in inactive_inferred {
+        let remaining = unlink_task_pr(hub, repo, old_issue, pr).await?;
+        siblings.extend(remaining);
     }
     if let Err(why) = publish_pr(hub, repo, pr).await? {
         return Ok(Err(why));
@@ -1692,20 +1775,34 @@ async fn link_writer_heads(
     task: &Task,
     writer_heads: &[(String, u64)],
 ) -> Result<BTreeSet<u64>> {
-    let mut linked = BTreeSet::new();
+    let mut affected = BTreeSet::new();
     for (sha, place) in writer_heads {
         let head_prs = record_task_head(hub, task, sha, *place).await?;
         for (head_pr, pr_place) in head_prs {
             let link_place = (*place).max(pr_place);
-            link_pr_task(hub, &task.repo, head_pr, task.issue, link_place, false).await?;
-            let mut single = BTreeSet::new();
-            single.insert(sha.clone());
-            let siblings = link_task_pr(hub, &task.repo, task.issue, head_pr, &single).await?;
-            linked.insert(head_pr);
-            linked.extend(siblings);
+            let link =
+                link_pr_task(hub, &task.repo, head_pr, task.issue, link_place, false).await?;
+            if link.is_active {
+                let mut heads = link.heads;
+                heads.insert(sha.clone());
+                let siblings = link_task_pr(
+                    hub,
+                    &task.repo,
+                    task.issue,
+                    head_pr,
+                    &heads,
+                    link.is_explicit,
+                )
+                .await?;
+                affected.insert(head_pr);
+                affected.extend(siblings);
+            } else {
+                let remaining = unlink_task_pr(hub, &task.repo, task.issue, head_pr).await?;
+                affected.extend(remaining);
+            }
         }
     }
-    Ok(linked)
+    Ok(affected)
 }
 
 async fn apply_task_update<F>(
@@ -1723,6 +1820,7 @@ where
         state.repo = task.repo.clone();
         state.issue = task.issue;
         if let Some((pr, _)) = explicit_pr {
+            state.revoked_inferred_prs.remove(&pr);
             state.prs.insert(pr);
         }
         let writer_heads = match update(&mut state) {
@@ -1735,7 +1833,8 @@ where
         }
     };
     if let Some((pr, link_place)) = explicit_pr {
-        link_pr_task(hub, &task.repo, pr, task.issue, link_place, true).await?;
+        let more = link_explicit_pr(hub, &task.repo, pr, task.issue, link_place).await?;
+        all_prs.extend(more);
     }
     let head_linked = link_writer_heads(hub, task, &writer_heads).await?;
     all_prs.extend(head_linked);
@@ -1783,7 +1882,7 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
                 let entry = state.turns.entry(turn.clone()).or_default();
                 entry.apply_end(end);
                 for (eid, run) in &pending_runs {
-                    let _ = entry.apply_run(eid, run);
+                    entry.record_run(eid, run);
                 }
                 if let Some(re) = matched
                     && end.can_write
@@ -1864,7 +1963,7 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
                 let entry = state.direct_turns.entry(turn.clone()).or_default();
                 entry.apply_end(end);
                 for (eid, run) in &pending_runs {
-                    let _ = entry.apply_run(eid, run);
+                    entry.record_run(eid, run);
                 }
                 Ok(())
             })
@@ -1878,12 +1977,37 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
             folded,
         } => {
             let explicit_pr = pr.map(|pr| (pr, folded.place));
-            apply_task_update(hub, task, explicit_pr, |state| {
+            let tkey = task_state_name(&task.repo, task.issue)?;
+            let (mut all_prs, accepted) = loop {
+                let (doc, mut state) = load::<TaskCostState>(hub, &tkey).await?;
+                state.repo = task.repo.clone();
+                state.issue = task.issue;
                 let entry = state.turns.entry(turn.clone()).or_default();
-                entry.apply_run(&folded.id, run)?;
-                Ok(Vec::new())
-            })
-            .await
+                let accepted = entry.record_run(&folded.id, run);
+                if accepted
+                    && let Some((pr, _)) = explicit_pr
+                {
+                    state.revoked_inferred_prs.remove(&pr);
+                    state.prs.insert(pr);
+                }
+                let prs = state.prs.clone();
+                if put(hub, &tkey, doc.as_ref(), json!(state)).await? {
+                    break (prs, accepted);
+                }
+            };
+            if !accepted {
+                return Ok(Err("the tokens are too many to count".into()));
+            }
+            if let Some((pr, link_place)) = explicit_pr {
+                let more = link_explicit_pr(hub, &task.repo, pr, task.issue, link_place).await?;
+                all_prs.extend(more);
+            }
+            for pr in all_prs {
+                if let Err(why) = publish_pr(hub, &task.repo, pr).await? {
+                    return Ok(Err(why));
+                }
+            }
+            Ok(Ok(()))
         }
         What::ControlRun {
             seat,
@@ -1903,7 +2027,9 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
                 (ControlTarget::Pr { repo, pr }, runs) => {
                     apply_pr_update(hub, &repo, pr, |state| {
                         let entry = state.direct_turns.entry(turn.clone()).or_default();
-                        entry.runs = runs.clone();
+                        for (eid, info) in &runs {
+                            entry.record_run(eid, info);
+                        }
                         Ok(())
                     })
                     .await
@@ -1913,7 +2039,9 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
                     let explicit_pr = pr.map(|pr| (pr, folded.place));
                     apply_task_update(hub, &task, explicit_pr, |state| {
                         let entry = state.turns.entry(turn.clone()).or_default();
-                        entry.runs = runs.clone();
+                        for (eid, info) in &runs {
+                            entry.record_run(eid, info);
+                        }
                         Ok(Vec::new())
                     })
                     .await
@@ -1996,8 +2124,8 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
                 .await;
             }
             if let Some(sha) = head {
-                let head_state = record_escaped_head(hub, repo, sha, folded).await?;
-                return sync_head_escapes(hub, repo, &head_state).await;
+                record_escaped_head(hub, repo, sha, folded).await?;
+                return sync_head_escapes(hub, repo, sha).await;
             }
             Ok(Ok(()))
         }
@@ -2009,10 +2137,9 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
             landed,
             folded,
         } => {
-            let head_state = record_landed_head(hub, repo, head, *pr, folded.place, false).await?;
+            let head_tasks = record_landed_head(hub, repo, head, *pr, folded.place, false).await?;
             let mc = &landed.merge_commit;
-            let merge_state = record_landed_head(hub, repo, mc, *pr, folded.place, true).await?;
-            let head_tasks = head_state.tasks.clone();
+            let _ = record_landed_head(hub, repo, mc, *pr, folded.place, true).await?;
             let applied = apply_pr_update(hub, repo, *pr, |state| {
                 state.heads.insert(head.clone());
                 if let Some(issue) = *issue {
@@ -2034,10 +2161,10 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
             if let Err(why) = applied {
                 return Ok(Err(why));
             }
-            if let Err(why) = sync_head_escapes(hub, repo, &head_state).await? {
+            if let Err(why) = sync_head_escapes(hub, repo, head).await? {
                 return Ok(Err(why));
             }
-            sync_head_escapes(hub, repo, &merge_state).await
+            sync_head_escapes(hub, repo, mc).await
         }
     }
 }

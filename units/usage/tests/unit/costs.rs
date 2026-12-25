@@ -833,14 +833,20 @@ async fn publish_pr_retries_when_output_advances_concurrently() {
     );
     let m2 = b.publish("bridge.host-a", at, d2).await;
 
-    // Hold the first instance right before writing the output document.
-    let gate = b.bus.gate("put:doc.usage.cost.demo.40");
+    // Gate the second private PR read (inside `publish_pr`, after `apply_pr_update` saves
+    // rcpt-1) right after snapshotting `doc.usage.cost-pr.demo.40`. On code that read the
+    // output revision after the private snapshot, the slow instance would read the newer
+    // output revision and overwrite review_rounds = 2 back to 1.
+    let update_read = b.bus.gate("get:doc.usage.cost-pr.demo.40");
+    let publish_read = b.bus.gate("get:doc.usage.cost-pr.demo.40");
     let ctx1 = b.ctx.clone();
     let slow = tokio::spawn(async move {
         let svc1 = UsageService::default();
         svc1.handle(&ctx1, &m1).await
     });
-    gate.reached().await;
+    update_read.reached().await;
+    update_read.open();
+    publish_read.reached().await;
 
     // Second instance folds rcpt-2 and advances the output document to review_rounds = 2.
     let svc2 = UsageService::default();
@@ -848,7 +854,7 @@ async fn publish_pr_retries_when_output_advances_concurrently() {
     assert_eq!(b.cost("demo", 40).await.unwrap()["review_rounds"], 2);
 
     // Release the slow publisher: CAS conflict retries and preserves review_rounds = 2.
-    gate.open();
+    publish_read.open();
     assert_eq!(slow.await.unwrap(), Handled::Done);
     assert_eq!(b.cost("demo", 40).await.unwrap()["review_rounds"], 2);
 }
@@ -973,4 +979,255 @@ async fn invalid_cost_events_are_refused() {
         );
     }
     assert!(b.cost("demo", 40).await.is_none());
+}
+
+/// Three runs in EVT order (MAX,0), (1,MAX), (0,1) converge to MAX/1 folded at 3 under
+/// every delivery permutation because rejected runs are preserved as candidates.
+#[tokio::test]
+async fn three_run_overflow_converges_across_all_delivery_orders() {
+    let at = "20261219T120000Z";
+    let t_id = "20261219T083000Z-host-a-impl-demo-12-1-1";
+    let task12 = || about("demo", Some(12), None, None);
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut expected: Option<Value> = None;
+    for order in orders {
+        let b = bench();
+        let turn_about = about("demo", Some(12), Some(40), None);
+        let body = worker_turn(t_id, "implementor", "impl", 12, None);
+        let d = event("evt.bridge.turn", 2, "ovf3-turn", turn_about, body);
+        b.give("bridge.host-a", at, d).await;
+
+        let runs = [
+            ("ovf3-r1", json!(u64::MAX), json!(0)),
+            ("ovf3-r2", json!(1), json!(u64::MAX)),
+            ("ovf3-r3", json!(0), json!(1)),
+        ];
+        let mut msgs = Vec::new();
+        for (id, inp, out) in runs {
+            let body = worker_run(t_id, "impl", 12, inp, out);
+            let d = event("evt.roles.run", 2, id, task12(), body);
+            msgs.push(b.publish("bridge.host-a", at, d).await);
+        }
+        for idx in order {
+            let _ = b.svc.handle(&b.ctx, &msgs[idx]).await;
+        }
+        let doc = b.cost("demo", 40).await.unwrap();
+        assert_eq!(doc["turns"][0]["input_tokens"], u64::MAX, "{order:?}");
+        assert_eq!(doc["turns"][0]["output_tokens"], 1, "{order:?}");
+        assert_eq!(doc["folded"]["id"], "ovf3-r3", "{order:?}");
+        if let Some(first) = &expected {
+            assert_eq!(&doc, first, "{order:?}");
+        } else {
+            expected = Some(doc);
+        }
+    }
+}
+
+/// Failing the sibling publication write after saving the task-PR link still republishes
+/// the sibling on redelivery and removes the stale turn.
+#[tokio::test]
+async fn sibling_republication_recovers_on_retry() {
+    let b = bench();
+    let at = "20261219T120000Z";
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let open40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+    let d = event("evt.forge.pr", 1, "open-40", open40, opened.clone());
+    b.give("forge", at, d).await;
+
+    let t_id = "20261219T083000Z-host-a-impl-demo-12-1-1";
+    let body = worker_turn(t_id, "implementor", "impl", 12, Some(HEAD_2));
+    let t12 = about("demo", Some(12), None, None);
+    let d = event("evt.bridge.turn", 2, "t-40", t12, body);
+    b.give("bridge.host-a", at, d).await;
+    assert_eq!(b.cost("demo", 40).await.unwrap()["turns"][0]["id"], t_id);
+
+    // Cut the sibling write to PR 40 when PR 41 opens at HEAD_2.
+    b.bus.cut("doc.usage.cost.demo.40", 0);
+    let open41 = about("demo", Some(12), Some(41), Some(HEAD_2));
+    let d = event("evt.forge.pr", 1, "open-41", open41, opened);
+    let m_open41 = b.publish("forge", at, d).await;
+    let first = b.svc.handle(&b.ctx, &m_open41).await;
+    assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+    // PR 41 is already published while PR 40 still holds the stale turn.
+    assert_eq!(b.cost("demo", 41).await.unwrap()["turns"][0]["id"], t_id);
+    assert_eq!(b.cost("demo", 40).await.unwrap()["turns"][0]["id"], t_id);
+
+    // Redelivery sees the saved link and still republishes sibling PR 40.
+    assert_eq!(b.svc.handle(&b.ctx, &m_open41).await, Handled::Done);
+    assert!(
+        b.cost("demo", 40).await.unwrap()["turns"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(b.cost("demo", 41).await.unwrap()["turns"][0]["id"], t_id);
+}
+
+/// An inactive branch-head inference on another issue's PR must not alter a task's active
+/// PR fallback or head-matching, regardless of arrival order (including late explicit bind).
+#[tokio::test]
+async fn inactive_inferred_link_does_not_alter_other_pr_costs() {
+    let at = "20261219T120000Z";
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let t_post = "20261219T090000Z-host-a-impl-demo-12-2-1";
+    let t_writer = "20261219T100000Z-host-a-impl-demo-12-3-1";
+    let task12 = || about("demo", Some(12), None, None);
+
+    let mut pr40_docs = Vec::new();
+    for mode in ["open-then-write", "write-then-open", "late-explicit"] {
+        let b = bench();
+        let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+        let land40 = landed_body(MERGE_1);
+        let d = event("evt.lander.landed", 1, "land-40", a40, land40);
+        b.give("lander", at, d).await;
+
+        let post = worker_turn(t_post, "implementor", "impl", 12, None);
+        let d = event("evt.bridge.turn", 2, "t-post", task12(), post);
+        b.give("bridge.host-a", at, d).await;
+
+        let open_issue = if mode == "late-explicit" {
+            None
+        } else {
+            Some(13)
+        };
+        let a41 = about("demo", open_issue, Some(41), Some(HEAD_2));
+        let d_open = event("evt.forge.pr", 1, "open-41", a41, opened.clone());
+        let m_open = b.publish("forge", at, d_open).await;
+        let writer = worker_turn(t_writer, "implementor", "impl", 12, Some(HEAD_2));
+        let d_write = event("evt.bridge.turn", 2, "t-writer", task12(), writer);
+        let m_write = b.publish("bridge.host-a", at, d_write).await;
+
+        match mode {
+            "open-then-write" => {
+                assert_eq!(b.svc.handle(&b.ctx, &m_open).await, Handled::Done);
+                assert_eq!(b.svc.handle(&b.ctx, &m_write).await, Handled::Done);
+            }
+            "write-then-open" => {
+                assert_eq!(b.svc.handle(&b.ctx, &m_write).await, Handled::Done);
+                assert_eq!(b.svc.handle(&b.ctx, &m_open).await, Handled::Done);
+            }
+            "late-explicit" => {
+                assert_eq!(b.svc.handle(&b.ctx, &m_open).await, Handled::Done);
+                assert_eq!(b.svc.handle(&b.ctx, &m_write).await, Handled::Done);
+                let rcpt_about = about("demo", Some(13), Some(41), Some(HEAD_2));
+                let mut rcpt = receipt_body(41, HEAD_2, "clean");
+                rcpt["reviewer"]["issue"] = json!(13);
+                let d_rcpt = event("evt.roles.receipt", 2, "rcpt-41", rcpt_about, rcpt);
+                b.give("bridge.host-a", at, d_rcpt).await;
+            }
+            _ => unreachable!(),
+        }
+
+        let p40 = b.cost("demo", 40).await.unwrap();
+        let p41 = b.cost("demo", 41).await.unwrap();
+        let ids40: Vec<&str> = p40["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids40, [t_post, t_writer], "{mode}");
+        assert_eq!(p41["task"], json!({"repo": "demo", "issue": 13}), "{mode}");
+        assert!(p41["turns"].as_array().unwrap().is_empty(), "{mode}");
+        pr40_docs.push(p40);
+    }
+    assert_eq!(pr40_docs[0], pr40_docs[1]);
+    assert_eq!(pr40_docs[1], pr40_docs[2]);
+}
+
+/// Concurrent control runs without `about` merge into private turn state rather than
+/// letting a slower handler overwrite a newer run snapshot.
+#[tokio::test]
+async fn concurrent_control_runs_do_not_regress_turn_totals() {
+    let b = bench();
+    let at = "20261219T120000Z";
+    let t_dep = "20261219T120000Z-host-a-deputy-1-1";
+    let mut dep_turn = example("bridge/evt.bridge.turn.v2.examples/ok/ended-deputy.json");
+    dep_turn["id"] = json!(t_dep);
+    let pr40 = about("demo", None, Some(40), None);
+    let d = event("evt.bridge.turn", 2, "dep-end", pr40, dep_turn);
+    b.give("bridge.host-a", at, d).await;
+
+    let mut r1 = example("roles/evt.roles.run.v2.examples/ok/v3-with-turn.json");
+    r1["turn"] = json!(t_dep);
+    r1["input_tokens"] = json!(500);
+    r1["output_tokens"] = json!(80);
+    let mut r2 = r1.clone();
+    r2["input_tokens"] = json!(200);
+    r2["output_tokens"] = json!(30);
+    let d1 = bare_event("evt.roles.run", 2, "dep-r1", r1);
+    let d2 = bare_event("evt.roles.run", 2, "dep-r2", r2);
+    let m1 = b.publish("bridge.host-a", at, d1).await;
+    let m2 = b.publish("bridge.host-a", at, d2).await;
+
+    // Pause run 1 inside `apply_pr_update` after it captured its single-run snapshot.
+    let gate = b.bus.gate("get:doc.usage.cost-pr.demo.40");
+    let ctx1 = b.ctx.clone();
+    let slow = tokio::spawn(async move {
+        let svc1 = UsageService::default();
+        svc1.handle(&ctx1, &m1).await
+    });
+    gate.reached().await;
+
+    let svc2 = UsageService::default();
+    assert_eq!(svc2.handle(&b.ctx, &m2).await, Handled::Done);
+    let mid = b.cost("demo", 40).await.unwrap();
+    assert_eq!(mid["turns"][0]["input_tokens"], 700);
+    assert_eq!(mid["turns"][0]["output_tokens"], 110);
+
+    gate.open();
+    assert_eq!(slow.await.unwrap(), Handled::Done);
+    let after = b.cost("demo", 40).await.unwrap();
+    assert_eq!(after["turns"][0]["input_tokens"], 700);
+    assert_eq!(after["turns"][0]["output_tokens"], 110);
+}
+
+/// Concurrent head-only escape and newer landing reconcile against the latest head revision
+/// so a stale escape snapshot cannot double-count the defect onto the earlier landed PR.
+#[tokio::test]
+async fn concurrent_escape_and_landing_reconcile_against_latest_head() {
+    let b = bench();
+    let at = "20261219T120000Z";
+    let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+    let land40 = landed_body(MERGE_1);
+    let d = event("evt.lander.landed", 1, "land-40", a40, land40);
+    b.give("lander", at, d).await;
+
+    // Publish landing 41 at place 2 and head-only escape at place 3, then deliver escape first
+    // and pause it after reading the head with only landing 40.
+    let a41 = about("demo", Some(13), Some(41), Some(HEAD_1));
+    let land41 = landed_body(MERGE_2);
+    let d_land41 = event("evt.lander.landed", 1, "land-41", a41, land41);
+    let m_land41 = b.publish("lander", at, d_land41).await;
+    let a_esc = about("demo", Some(99), None, Some(HEAD_1));
+    let esc_body = json!({"text": "bug"});
+    let d_esc = event("evt.roles.escaped", 1, "esc-1", a_esc, esc_body);
+    let m_esc = b.publish("bridge.host-a", at, d_esc).await;
+
+    let gate = b.bus.gate("get:doc.usage.cost-pr.demo.40");
+    let ctx1 = b.ctx.clone();
+    let slow = tokio::spawn(async move {
+        let svc1 = UsageService::default();
+        svc1.handle(&ctx1, &m_esc).await
+    });
+    gate.reached().await;
+
+    // Second handler records landing 41 (later than 40, earlier than esc-1) and moves esc-1.
+    let svc2 = UsageService::default();
+    assert_eq!(svc2.handle(&b.ctx, &m_land41).await, Handled::Done);
+    assert!(b.cost("demo", 40).await.unwrap().get("escaped").is_none());
+    assert_eq!(b.cost("demo", 41).await.unwrap()["escaped"], 1);
+
+    // Resuming the first handler must reconcile against the latest head revision.
+    gate.open();
+    assert_eq!(slow.await.unwrap(), Handled::Done);
+    assert!(b.cost("demo", 40).await.unwrap().get("escaped").is_none());
+    assert_eq!(b.cost("demo", 41).await.unwrap()["escaped"], 1);
 }

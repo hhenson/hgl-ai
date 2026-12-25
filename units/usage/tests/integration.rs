@@ -11,7 +11,8 @@ use hgl_ai_kit::testing::{
     hub_process::OwnedDir,
     layout::{LaidOut, Layout},
 };
-use hgl_ai_kit::{About, Draft, Hub, UtcClock};
+use hgl_ai_kit::{About, Ctx, Draft, Handled, Hub, Unit, UtcClock};
+use hgl_ai_usage::UsageService;
 use serde_json::{Value, json};
 
 #[path = "support/inputs.rs"]
@@ -442,16 +443,16 @@ async fn live_pr_cost_over_a_restart() {
         .id("pr-open-40")
         .about(about(None, Some(40), Some(head1)));
     forge.publish(draft).await.unwrap();
-    let draft = Draft::new("evt.bridge.turn", impl_turn.clone())
+    let draft = Draft::new("evt.bridge.turn", impl_turn)
         .v(2)
         .id("turn-impl-1")
         .about(about(Some(12), None, None));
-    bridge.publish(draft).await.unwrap();
+    let turn_r = bridge.publish(draft).await.unwrap();
     let draft = Draft::new("evt.roles.run", impl_run)
         .v(2)
         .id("run-impl-1")
         .about(about(Some(12), None, None));
-    bridge.publish(draft).await.unwrap();
+    let run_r = bridge.publish(draft).await.unwrap();
     let draft = Draft::new("evt.roles.receipt", rcpt1)
         .v(2)
         .id("rcpt-1")
@@ -480,16 +481,16 @@ async fn live_pr_cost_over_a_restart() {
         .id("rcpt-2")
         .about(about(Some(12), Some(40), Some(head2)));
     bridge.publish(draft).await.unwrap();
-    let draft = Draft::new("evt.lander.landed", landed.clone())
+    let draft = Draft::new("evt.lander.landed", landed)
         .id("land-40")
         .about(about(Some(12), Some(40), Some(head2)));
-    lander.publish(draft).await.unwrap();
+    let land_r = lander.publish(draft).await.unwrap();
     let draft = Draft::new("evt.roles.escaped", json!({"text": "escaped after land"}))
         .id("esc-1")
         .about(about(Some(99), None, Some(merge_commit)));
-    bridge.publish(draft).await.unwrap();
+    let esc_r = bridge.publish(draft).await.unwrap();
 
-    let _restarted = serve();
+    let restarted = serve();
     let last = loop {
         let doc = writes.next().await.unwrap().unwrap();
         if doc.value["folded"]["id"] == "esc-1" {
@@ -515,25 +516,41 @@ async fn live_pr_cost_over_a_restart() {
     assert_eq!(turns[1]["input_tokens"], Value::Null);
     assert_eq!(turns[1]["output_tokens"], Value::Null);
 
-    // Replay previously folded turn and landing events after restart and synchronize on a
-    // sentinel PR: doc.usage.cost.demo.40 must keep the exact same value and revision.
-    let mut sentinel = usage.doc_watch("doc.usage.cost.demo.99").await.unwrap();
-    let draft = Draft::new("evt.bridge.turn", impl_turn)
-        .v(2)
-        .id("turn-impl-replay")
-        .about(about(Some(12), None, None));
-    bridge.publish(draft).await.unwrap();
-    let draft = Draft::new("evt.lander.landed", landed)
-        .id("land-40-replay")
-        .about(about(Some(12), Some(40), Some(head2)));
-    lander.publish(draft).await.unwrap();
-    let opened = body("forge/evt.forge.pr.v1.examples/ok/opened.json");
-    let sentinel_head = "1111111111111111111111111111111111111111";
-    let draft = Draft::new("evt.forge.pr", opened)
-        .id("pr-open-99")
-        .about(about(None, Some(99), Some(sentinel_head)));
-    forge.publish(draft).await.unwrap();
-    let _ = sentinel.next().await.unwrap().unwrap();
+    // Stop the daemon and replay exact original events (original envelope IDs and places)
+    // both directly through `UsageService::handle` and via a fresh daemon history backfill:
+    // `doc.usage.cost.demo.40` must keep the exact same value and revision.
+    drop(restarted);
+    let replay_hub: Arc<dyn Hub> = Arc::new(live.connect("usage", clock()).await.unwrap());
+    let ctx = Ctx {
+        unit: "usage".into(),
+        hub: replay_hub,
+    };
+    let replay_svc = UsageService::default();
+    for receipt in [&turn_r, &run_r, &land_r, &esc_r] {
+        let orig = usage.read_at(&receipt.place).await.unwrap().unwrap();
+        assert_eq!(orig.place, receipt.place);
+        assert_eq!(replay_svc.handle(&ctx, &orig).await, Handled::Done);
+    }
+    let after_direct = usage
+        .doc_get("doc.usage.cost.demo.40")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_direct.value, last.value);
+    assert_eq!(after_direct.revision, last.revision);
+
+    let hist = usage
+        .doc_get("doc.usage.cost-history")
+        .await
+        .unwrap()
+        .unwrap();
+    usage
+        .doc_delete("doc.usage.cost-history", hist.revision)
+        .await
+        .unwrap();
+    let mut replayed = usage.doc_watch("doc.usage.cost-history").await.unwrap();
+    let _replayed = serve();
+    let _ = replayed.next().await.unwrap().unwrap();
 
     let after = usage
         .doc_get("doc.usage.cost.demo.40")
