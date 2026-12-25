@@ -6,7 +6,7 @@
 use super::{Plan as Landing, *};
 use crate::{
     access::window::{Change, Request, Seen, Step},
-    window::{Ask, Halt, Holder, Lander, Look, Next, Record, Rules, Side, Words},
+    window::{Ask, Guard, Halt, Holder, Lander, Look, Next, Record, Rules, Side, Words},
 };
 use hgl_ai_kit::{Clock, UtcClock};
 use serde_json::Value;
@@ -386,6 +386,12 @@ impl Owner<'_> {
 
         let saved = self.record(repo)?;
         let mut record = saved.unwrap_or_else(|| Record::new(repo));
+        // `Open` has just seen to it that no earlier run's administrator is there any more.
+        let before = record.clone();
+        record.begin(UtcClock.now().timestamp());
+        if record != before {
+            self.note(&record_name(repo), &serde_json::to_string_pretty(&record)?)?;
+        }
         for _ in 0..ROUNDS {
             self.go_on()?;
             // The stacks first: what they do after this shows in the forge's answer, and the
@@ -413,16 +419,18 @@ impl Owner<'_> {
                 let git = self.as_user(&forge.user, Some(&pid), "/").arg(this);
                 let ask = serde_json::to_string(&guard)?;
                 let said = self.ask(git, &["window-guard"], ask, limit);
-                let said = said.and_then(|all| all.last().cloned().context("it says nothing"));
+                let said = said.and_then(|all| -> Result<Guard> {
+                    let last = all.last().context("it says nothing")?;
+                    Ok(serde_json::from_str(last)?)
+                });
                 said.map_err(|e| format!("{e:#}"))
             };
             let forge_since = self.started(&plan.receiver.service)?;
             let forge = seen(ask_forge(Step::Look, None)?)?;
             let look = Look {
                 forge: &forge,
-                guard: guarded.as_deref().map_err(String::as_str),
+                guard: guarded.as_ref().map_err(String::as_str),
                 forge_since,
-                write_wait: limit.as_secs().try_into()?,
                 v2: &v2,
                 v3: &v3,
                 reconciled,
@@ -510,7 +518,7 @@ impl Owner<'_> {
                 ),
                 Next::Write(who) => {
                     self.go_on()?;
-                    let fields = rules.fields(who, &forge.rule);
+                    let fields = rules.fields(who);
                     let change = Change {
                         seen: forge,
                         fields: fields.clone(),
@@ -520,11 +528,8 @@ impl Owner<'_> {
                     let first = first.unwrap_or_default();
                     let unsent = first.strip_prefix("unsent: ");
                     // Nothing of it can come later if it had an answer or was never sent. Else
-                    // it was sent before now, and what the forge shows says nothing of it.
-                    record.late = match unsent.is_some() || first == "answered" {
-                        true => None,
-                        false => Some(UtcClock.now().timestamp()),
-                    };
+                    // the next run says when it can no longer be sent.
+                    record.late = unsent.is_none() && first != "answered";
                     self.note(&record_name(repo), &serde_json::to_string_pretty(&record)?)?;
                     if let Some(why) = unsent {
                         bail!("{why}. Run the same command again");
@@ -537,7 +542,7 @@ impl Owner<'_> {
                         )
                     })?;
                     ensure!(
-                        record.late.is_none(),
+                        !record.late,
                         "the change of the rule of main in {repo} had no answer. Both stacks are \
                          stopped there and have to stay so. Run the same command again: it says \
                          what to do first"
@@ -1246,7 +1251,11 @@ mod tests {
                     let said = serde_json::json!({"ok": false, "error": why});
                     return Ok(Output::success(said.to_string()));
                 }
-                "receiver-1".into()
+                let guard = Guard {
+                    is: "receiver-1".into(),
+                    mark: self.seen.borrow().mark.as_ref().map(|m| m.at.clone()),
+                };
+                serde_json::to_string(&guard).unwrap()
             } else if line.contains(" -p ExecMainStartTimestamp ") {
                 let at = format!("ExecMainStartTimestamp=@{}\n", self.started.get());
                 return Ok(Output::success(at));

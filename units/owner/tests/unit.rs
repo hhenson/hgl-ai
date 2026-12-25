@@ -1736,6 +1736,78 @@ async fn a_stopped_unit_finishes_a_decision() {
     }
 }
 
+/// The process ends right before or right after `evt.owner.decided` is published, and starts
+/// again once the hub no longer knows the event's id: one that is on the hub is not published
+/// again.
+#[tokio::test]
+async fn a_decision_event_goes_out_once_also_after_a_day() {
+    let kind = "evt.owner.decided";
+    for kind_of in ["decide", "correct", "strike"] {
+        for cut in ["before publish", "before place", "before clear"] {
+            let fleet = Fleet::new().await;
+            let up = fleet.start().await;
+            let c = fleet.said("r-0", start("The wording")).await;
+            let body = match kind_of {
+                "decide" => decide(&c, "Release weekly."),
+                "correct" => {
+                    let d = fleet.decides("r-a", decide(&c, "Release weekly.")).await;
+                    correct(&c, &d, json!({ "line": "Release every two weeks." }))
+                }
+                _ => {
+                    let d = fleet.decides("r-a", decide(&c, "Release weekly.")).await;
+                    strike(&c, &d)
+                }
+            };
+            // Every event is read. The service is stopped, so nothing goes on with the input
+            // before the next start.
+            fleet.check("h-1", "inputs").await;
+            up.stop().await.unwrap();
+            let tries = || {
+                let all = fleet.bus.sent_calls();
+                all.iter().filter(|(subject, _)| subject == kind).count()
+            };
+            let before = tries();
+            let record = format!("doc.owner.thread.{c}");
+            let sent = cut != "before publish";
+            // The record, then the event's place on it, then the pending document's end.
+            match cut {
+                "before publish" => fleet.bus.cut(kind, 0),
+                "before place" => fleet.bus.cut(&record, 1),
+                _ => fleet.bus.cut("doc.owner.pending.r-1", 2),
+            }
+            let request = json!({ "env": { "id": "r-1", "kind": "req.owner.answer", "v": 1,
+                "time": "20261218T182000Z", "sender": "console" }, "body": body });
+            let place = Place::new("REQ", 1);
+            let request = Message::decode(request.to_string().as_bytes(), place).unwrap();
+            let limits = Live::default().refresh().limits();
+            let taken = store::take(fleet.owner().as_ref(), &request, &limits, None).await;
+            let stopped = matches!(taken, Ok(store::Outcome::Unfinished(_)));
+            assert!(stopped, "{kind_of} {cut}: {taken:?}");
+            assert_eq!(tries(), before + usize::from(sent), "{kind_of} {cut}");
+            assert_eq!(fleet.pending().await.len(), 1, "{kind_of} {cut}");
+
+            // Others go on meanwhile.
+            fleet
+                .seat_says(worker(), "q-4567cdef", "ask-2", ask())
+                .await;
+            fleet.clock.advance(Duration::hours(25));
+            let up = fleet.start().await;
+            assert!(fleet.pending().await.is_empty(), "{kind_of} {cut}");
+            // The hub in memory knows an id for ever, so the tries are counted.
+            assert_eq!(tries(), before + 1, "{kind_of} {cut}");
+            let own = fleet.bus.stored().into_iter().rfind(|m| m.subject == kind);
+            let place = own.unwrap().place.seq;
+            assert_eq!(fleet.thread(&c).await["seq"], place, "{kind_of} {cut}");
+
+            // Asked again after its end, it does not go out again either.
+            fleet.owner_says("console", "r-1", body).await;
+            assert_eq!(tries(), before + 1, "{kind_of} {cut}");
+            assert!(fleet.pending().await.is_empty(), "{kind_of} {cut}");
+            up.stop().await.unwrap();
+        }
+    }
+}
+
 /// A change of the rules that names a thread is on it, once; one that names none, or a
 /// thread that is not here, is on none.
 #[tokio::test]

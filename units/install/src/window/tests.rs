@@ -11,6 +11,8 @@ struct World {
     v2: Halt,
     v3: Lander,
     guard: Result<&'static str, &'static str>,
+    /// The receiver has followed the mark that is there.
+    took: bool,
     rules: Rules,
     now: i64,
     forge_since: i64,
@@ -92,6 +94,7 @@ impl World {
                 ..Lander::default()
             },
             guard: Ok("receiver-1"),
+            took: true,
             rules: rules(),
             now: 7,
             forge_since: 1,
@@ -121,11 +124,15 @@ impl World {
     }
 
     fn judge(&mut self, to: Holder) -> Verdict {
+        let at = self.seen.mark.as_ref().map(|m| m.at.clone());
+        let guard = self.guard.map(|is| Guard {
+            is: is.into(),
+            mark: at.filter(|_| self.took),
+        });
         let look = Look {
             forge: &self.seen,
-            guard: self.guard,
+            guard: guard.as_ref().map_err(|why| *why),
             forge_since: self.forge_since,
-            write_wait: 10,
             v2: &self.v2,
             v3: &self.v3,
             reconciled: self.reconciled,
@@ -138,17 +145,18 @@ impl World {
     fn store(&mut self, holder: Holder) {
         // Nothing can land at a write, whichever way it ends.
         assert!(self.enabled().is_empty());
-        for (key, value) in rules().fields(holder, &self.seen.rule).as_object().unwrap() {
+        for (key, value) in rules().fields(holder).as_object().unwrap() {
             self.seen.rule[key] = value.clone();
         }
         assert!(self.enabled().len() < 2);
-        self.record.late = None;
+        self.record.late = false;
         self.restart();
     }
 
     fn restart(&mut self) {
         let text = serde_json::to_string(&self.record).unwrap();
         self.record = serde_json::from_str(&text).unwrap();
+        self.record.begin(self.now);
     }
 
     /// Run until nothing more can be written: the writes, and the last verdict.
@@ -201,8 +209,8 @@ fn a_fix_of_v2_gets_the_window_and_v3_gets_it_back() {
     assert_eq!(writes, [Holder::None, V2]);
     assert_eq!(verdict.next, Next::Done);
     for (key, now) in [
-        (PUSH, json!(["owner", "v2-bot"])),
-        (MERGE, json!(["owner", "v2-bot"])),
+        (PUSH, json!(["v2-bot"])),
+        (MERGE, json!(["v2-bot"])),
         (CONTEXTS, json!(["license"])),
         ("required_approvals", json!(2)),
         ("require_signed_commits", json!(true)),
@@ -241,8 +249,8 @@ fn a_fix_of_v2_gets_the_window_and_v3_gets_it_back() {
     w.reconciled = Some("c2");
     let (writes, verdict) = w.run(V3);
     assert_eq!((writes, verdict.next), (vec![V3], Next::Done));
-    assert_eq!(w.seen.rule[PUSH], json!(["owner", "v3-lander"]));
-    assert_eq!(w.seen.rule[MERGE], json!(["owner"]));
+    assert_eq!(w.seen.rule[PUSH], json!(["v3-lander"]));
+    assert_eq!(w.seen.rule[MERGE], json!([]));
     assert_eq!(w.seen.rule[CONTEXTS], json!(["license"]));
     w.v3.followed = false;
     assert_eq!(w.enabled(), [V3]);
@@ -327,6 +335,9 @@ fn main_that_moved_at_either_write_stops_the_run() {
         // It is not enough to run again: v2's records have to have that main.
         says(&w.judge(V2), "--reconciled c9");
         w.reconciled = Some("c9");
+        // And the lander's result has to be of the mark that is there.
+        says(&w.judge(V2), "another mark or repository");
+        w.v3.recovery = recovered("m9");
         assert_eq!(w.run(V2).1.next, Next::Done);
         assert_eq!(w.record.v2_main.as_deref(), Some("c9"));
     }
@@ -370,17 +381,17 @@ fn a_run_that_ends_at_any_write_is_finished_by_the_next() {
                 w.restart();
                 // It could still come, as long as the forge runs on.
                 says(&w.judge(V2), "Restart the forge's service");
-                // It may be sent late, so a restart before that is none.
-                w.forge_since = w.now + 10;
-                says(&w.judge(V2), "Wait 10 s");
-                w.now += 100;
+                // One in the same second may have been before the administrator was gone.
+                w.forge_since = w.now;
+                says(&w.judge(V2), "Restart the forge's service");
+                w.now += 10;
                 w.forge_since = w.now;
                 assert_eq!(w.judge(V2).next, Next::Write(holder));
             }
             w.store(holder);
         }
         assert_eq!(w.judge(V2).next, Next::Done);
-        assert_eq!(w.seen.rule[PUSH], json!(["owner", "v2-bot"]));
+        assert_eq!(w.seen.rule[PUSH], json!(["v2-bot"]));
         assert_eq!(w.record.intent, None);
     }
 }
@@ -391,9 +402,9 @@ fn a_write_that_arrives_late_leaves_one_holder_or_none() {
     for late in [V2, V3, Holder::None] {
         for now in [V2, V3, Holder::None] {
             let first = World::new().seen.rule;
-            let sent = rules().fields(late, &first);
+            let sent = rules().fields(late);
             let mut rule = first.clone();
-            for fields in [rules().fields(now, &first), sent] {
+            for fields in [rules().fields(now), sent] {
                 for (key, value) in fields.as_object().unwrap() {
                     rule[key] = value.clone();
                 }
@@ -414,7 +425,7 @@ fn a_turn_can_change_its_mind_between_the_writes() {
     assert_eq!((writes, verdict.next), (vec![V3], Next::Done));
     let (writes, verdict) = w.run(Holder::None);
     assert_eq!((writes, verdict.next), (vec![Holder::None], Next::Done));
-    assert_eq!(w.seen.rule[PUSH], json!(["owner"]));
+    assert_eq!(w.seen.rule[PUSH], json!([]));
 }
 
 #[test]
@@ -467,6 +478,9 @@ fn a_repair_that_took_the_window_for_v2_alone_is_closed_first() {
             says(&w.judge(to), "states no result of its recovery yet");
         }
     }
+    // What v3 was known to have before that counts no more, though main is the same.
+    says(&w.judge(V3), "whether v3's lander has recorded that main");
+    w.v3.recorded = Some("c1".into());
     assert_eq!(w.run(V3).0, [V3]);
 }
 
@@ -499,6 +513,12 @@ fn another_receiver_needs_another_mark() {
         receiver: "r2".into(),
         mark: "m2".into(),
     });
+    // A renewed receiver has forgotten what it took, also with no record of the one before.
+    w.took = false;
+    says(&w.judge(V2), "did not take v3's mark itself");
+    w.record.guard = None;
+    says(&w.judge(V2), "did not take v3's mark itself");
+    w.took = true;
     assert_eq!(w.run(V2).1.next, Next::Done);
 }
 
@@ -554,35 +574,44 @@ fn a_stack_that_could_not_write_or_whose_status_is_not_seen_gets_no_window() {
 fn a_person_changes_the_statuses_and_no_write_has_them() {
     let mut w = World::stopped();
     w.rules.v2.statuses = vec!["gate".into()];
-    says(&w.judge(V2), "does not require the status gate of v2");
+    // v3 loses its right first, and what its window requires stays until then.
+    let (writes, verdict) = w.run(V2);
+    assert_eq!(writes, [Holder::None]);
+    says(&verdict, "does not require the status gate of v2");
     w.seen.rule[CONTEXTS] = json!(["license", "gate"]);
     w.seen.rule["enable_status_check"] = json!(false);
     says(&w.judge(V2), "does not require the status gate of v2");
     w.seen.rule["enable_status_check"] = json!(true);
     assert_eq!(w.run(V2).1.next, Next::Done);
+    let (writes, verdict) = w.run(V3);
+    assert_eq!(writes, [Holder::None]);
     says(
-        &w.judge(V3),
+        &verdict,
         "requires the status gate, which v3 does not write",
     );
     w.seen.rule[CONTEXTS] = json!(["license"]);
     assert_eq!(w.run(V3).1.next, Next::Done);
     for holder in [V2, V3, Holder::None] {
-        let fields = w.rules.fields(holder, &w.seen.rule);
+        let fields = w.rules.fields(holder);
         assert!(fields.get(CONTEXTS).is_none() && fields.get("enable_status_check").is_none());
     }
 }
 
 #[test]
-fn a_kept_user_gets_no_new_right_and_statuses_stay_while_neither_lands() {
-    let rule = json!({
-        PUSH: ["Owner", "v2-bot"], MERGE: ["v2-bot"],
-        "enable_status_check": true, CONTEXTS: ["gate"],
-    });
-    let none = rules().fields(Holder::None, &rule);
-    assert_eq!((&none[PUSH], &none[MERGE]), (&json!(["Owner"]), &json!([])));
-    assert!(none.get(CONTEXTS).is_none() && none.get("required_approvals").is_none());
-    let v3 = rules().fields(V3, &rule);
-    assert_eq!(v3[MERGE], json!([]));
+fn a_kept_user_is_no_stranger_and_is_never_sent() {
+    let mut w = World::stopped();
+    let verdict = w.judge(V2);
+    assert_eq!(verdict.next, Next::Write(Holder::None));
+    // Sent again it would undo that somebody took it off in that moment.
+    assert!(verdict.notes[0].contains("owner (push_whitelist_usernames), owner (merge"));
+    for holder in [V2, V3, Holder::None] {
+        assert!(!w.rules.fields(holder).to_string().contains("owner"));
+    }
+    w.store(Holder::None);
+    assert_eq!(w.run(V2).1.next, Next::Done);
+    // A person puts it back, and the window is in order all the same.
+    w.seen.rule[PUSH] = json!(["Owner", "v2-bot"]);
+    assert_eq!(w.judge(V2).next, Next::Done);
     // The forge's own order of names, and an empty list that it leaves out.
     let stored = json!({"a": ["V3-lander", "owner"], "b": true});
     let same = json!({"a": ["owner", "v3-lander"], "b": true, "c": [], "d": false});
@@ -662,7 +691,7 @@ fn the_operators_word_goes_past_a_silent_lander_and_past_nothing_else() {
         w
     };
     type Change = fn(&mut World);
-    let refused: [(&str, Change); 10] = [
+    let refused: [(&str, Change); 12] = [
         ("states no result of its recovery yet", |w| w.despite = None),
         ("1 open land asks", |w| w.v3.asks = Some(1)),
         ("has no queue of this repository", |w| w.v3.asks = None),
@@ -683,6 +712,9 @@ fn the_operators_word_goes_past_a_silent_lander_and_past_nothing_else() {
         ("v3's mark is gone", |w| {
             (w.record.mark, w.seen.mark) = (Some("m1".into()), None);
         }),
+        // Nor does a first run take a mark that was never there for one.
+        ("--despite needs v3's mark", |w| w.seen.mark = None),
+        ("did not take v3's mark itself", |w| w.took = false),
         ("the hook is another", |w| {
             w.guard = Err("the hook is another")
         }),
@@ -702,6 +734,7 @@ fn the_operators_word_goes_past_a_silent_lander_and_past_nothing_else() {
             let verdict = w.judge(to);
             assert_eq!(verdict.next, Next::Write(Holder::None));
             assert!(verdict.notes[0].starts_with("NOT PROVEN: "));
+            assert!(w.record.owes);
             w.store(Holder::None);
             let (_, verdict) = w.run(to);
             assert_eq!(verdict.next, Next::Done);
@@ -726,6 +759,42 @@ fn the_operators_word_goes_past_a_silent_lander_and_past_nothing_else() {
 }
 
 #[test]
+fn the_operators_word_is_for_one_change_and_has_to_hold_up_to_its_end() {
+    let mut w = World::stopped();
+    (w.v3.recovery, w.despite) = (None, Some("urgent"));
+    assert_eq!(w.judge(V2).next, Next::Write(Holder::None));
+    w.store(Holder::None);
+    // Each step asks again, also in the next run.
+    w.v3.trouble = Some("not settled".into());
+    says(&w.judge(V2), "v3's lander reports: not settled");
+    w.v3.trouble = None;
+    w.v3.asks = None;
+    says(&w.judge(V2), "has no queue of this repository");
+    w.v3.asks = Some(0);
+    w.despite = None;
+    says(&w.judge(V2), "states no result of its recovery yet");
+    // Another target is another change, with its own line in the record.
+    w.despite = Some("no hurry");
+    assert_eq!(w.run(Holder::None).1.next, Next::Done);
+    w.despite = None;
+    says(&w.judge(V2), "states no result of its recovery yet");
+    w.despite = Some("urgent again");
+    assert_eq!(w.run(V2).1.next, Next::Done);
+    let words: Vec<_> = w
+        .record
+        .despite
+        .iter()
+        .map(|d| (d.why.as_str(), d.to))
+        .collect();
+    let all = [
+        ("urgent", V2),
+        ("no hurry", Holder::None),
+        ("urgent again", V2),
+    ];
+    assert_eq!(words, all);
+}
+
+#[test]
 fn after_the_operators_word_v3_has_to_state_its_main_itself() {
     let mut w = World::stopped();
     (w.v3.recovery, w.despite) = (None, Some("urgent"));
@@ -739,6 +808,14 @@ fn after_the_operators_word_v3_has_to_state_its_main_itself() {
     let (writes, verdict) = w.run(V3);
     assert_eq!(writes, [Holder::None]);
     says(&verdict, "whether v3's lander has recorded that main");
+    w.v3.recorded = Some("c1".into());
+    assert_eq!(w.run(V3).1.next, Next::Done);
+    // What was known of v3 before such a word does not count after it.
+    assert_eq!(w.record.v3_main.as_deref(), Some("c1"));
+    w.despite = Some("urgent");
+    assert_eq!(w.run(V2).1.next, Next::Done);
+    (w.despite, w.v3.recorded) = (None, None);
+    says(&w.run(V3).1, "whether v3's lander has recorded that main");
     w.v3.recorded = Some("c1".into());
     assert_eq!(w.run(V3).1.next, Next::Done);
     // v3 has the right again, so the next change needs a result or another word.
@@ -774,13 +851,25 @@ fn the_words_of_the_command() {
 
 #[test]
 fn the_health_of_another_repository_is_no_trouble() {
-    let row = |detail: &str| [Check::ok("lander landing", detail)];
+    let row = |detail: &str| [Check::warn("lander landing", detail, "see it")];
     let both = row("one: no new mark; see it | two: behind");
     let of = |name: &str| trouble(&both, name).unwrap();
     assert_eq!(of("one").as_deref(), Some("no new mark; see it"));
     assert_eq!(of("two").as_deref(), Some("behind"));
     assert_eq!(of("on"), None);
-    let quiet = row("no landing deferred by an error");
+    // One that is not ok and names nothing could be of any repository.
+    for unclear in [
+        "",
+        "the hub does not answer",
+        "one: behind | x",
+        "a b: behind",
+    ] {
+        assert!(trouble(&row(unclear), "three").is_err(), "{unclear}");
+    }
+    let quiet = [Check::ok(
+        "lander landing",
+        "no landing deferred by an error",
+    )];
     assert_eq!(trouble(&quiet, "one").unwrap(), None);
     assert!(trouble(&[], "one").is_err());
 }

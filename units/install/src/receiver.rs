@@ -485,6 +485,13 @@ pub fn guards(r: &Request) -> Result<()> {
             repo.name
         );
         let said = r.receive(&r.file(), &r.state, &["state", &repo.id.to_string()])?;
+        // It follows a ref from the first push on that it took since `init` or `renew`.
+        let mark = said.lines().find_map(|l| {
+            let (now, last) = l
+                .strip_prefix("refs/lander/mark: now ")?
+                .split_once(", last ")?;
+            (now == last && now.len() == 40).then(|| now.to_owned())
+        });
         let said = said.lines().last().unwrap_or("nothing");
         ensure!(
             said == SETTLED,
@@ -519,7 +526,8 @@ pub fn guards(r: &Request) -> Result<()> {
         );
         let inode = repo.dir.metadata()?.ino();
         let is = digest(format!("{}\n{}\n{inode}", repo.id, seed.trim()).as_bytes());
-        report!("{is}");
+        let guard = serde_json::to_string(&crate::window::Guard { is, mark })?;
+        report!("{guard}");
         for (hook, phase) in HOOKS {
             let path = repo.dir.join("hooks").join(hook);
             let text = r.old_hook(&path)?;

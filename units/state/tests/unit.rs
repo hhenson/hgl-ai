@@ -9163,3 +9163,141 @@ async fn the_line_of_an_escalate_block_or_park_has_its_reason() {
         assert!(cut.len() <= 200 && cut.ends_with('\u{2026}'), "{cut}");
     }
 }
+
+async fn listed(c: &Ctx, args: &[&str]) -> anyhow::Result<hgl_ai_kit::command::Done> {
+    let args: Vec<_> = ["state", "list"].iter().chain(args).copied().collect();
+    let args: Vec<_> = args.into_iter().map(String::from).collect();
+    command::run(c.hub.as_ref(), &args).await
+}
+async fn store(c: &Ctx, key: &str, value: Value) {
+    let key = format!("doc.state.{key}");
+    c.hub.doc_create(&key, value).await.unwrap();
+}
+
+#[tokio::test]
+async fn state_list_gives_the_documents_of_each_kind() {
+    let (_, c) = context();
+    let keys = [
+        "host.host-a",
+        "seat.worker.impl.demo.7",
+        "unit.state",
+        "task.demo.7",
+        "pr.demo.8",
+        "timeline.demo.7",
+        "thread.demo.7",
+        "usual.demo",
+        "day.2026-12-22",
+    ];
+    for key in keys {
+        store(&c, key, json!({"of":key})).await;
+    }
+    for key in keys {
+        let kind = key.split('.').next().unwrap();
+        let shown = listed(&c, &[kind]).await.unwrap();
+        assert_eq!(shown.text, format!("{key}\n"));
+        let rows = shown.value.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{kind}");
+        assert_eq!(rows[0]["key"], key);
+        assert_eq!(rows[0]["value"], json!({"of":key}));
+        // What is listed is what `state get` takes and gives.
+        let args = ["state", "get", key].map(String::from);
+        let got = command::run(c.hub.as_ref(), &args).await.unwrap();
+        assert_eq!(rows[0], got.value);
+    }
+}
+
+#[tokio::test]
+async fn state_list_filters_by_prefix_and_can_be_empty() {
+    let (_, c) = context();
+    let none = listed(&c, &["task"]).await.unwrap();
+    assert_eq!((none.value, none.text.as_str()), (json!([]), ""));
+    for key in ["task.demo.12", "task.demo.7", "task.demo-b.1"] {
+        store(&c, key, json!({})).await;
+    }
+    for (prefix, text) in [
+        ("demo.", "task.demo.12\ntask.demo.7\n"),
+        ("demo.1", "task.demo.12\n"),
+        ("demo-", "task.demo-b.1\n"),
+        ("other", ""),
+        ("no such", ""),
+    ] {
+        let shown = listed(&c, &["task", "--prefix", prefix]).await.unwrap();
+        assert_eq!(shown.text, text, "{prefix}");
+        assert_eq!(shown.value.as_array().unwrap().len(), text.lines().count());
+    }
+}
+
+#[tokio::test]
+async fn state_list_leaves_out_withdrawn_documents_and_later_parts() {
+    let (_, c) = context();
+    for kind in ["thread.demo", "timeline.demo", "unit"] {
+        store(&c, &format!("{kind}.7"), json!({"parts":2})).await;
+        store(&c, &format!("{kind}.7.2"), json!({"part":2})).await;
+        store(&c, &format!("{kind}.8"), json!({"withdrawn":true})).await;
+        let shown = listed(&c, &[kind.split('.').next().unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(shown.text, format!("{kind}.7\n"));
+        assert_eq!(shown.value[0]["value"]["parts"], 2);
+    }
+}
+
+#[tokio::test]
+async fn state_list_leaves_out_a_timeline_that_state_get_refuses() {
+    use hgl_ai_kit::Hub;
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({"timeline_kept":"5m"}))
+        .await
+        .unwrap();
+    let closed = example("evt.forge.issue.v1", "closed");
+    apply(&Projector::default(), &c, closed, 1).await;
+    let key = "timeline.hgl-ai.2385\n";
+    assert_eq!(listed(&c, &["timeline"]).await.unwrap().text, key);
+    clock.advance(chrono::Duration::minutes(5));
+    assert_eq!(listed(&c, &["timeline"]).await.unwrap().text, "");
+    assert_eq!(
+        listed(&c, &["task"]).await.unwrap().text,
+        "task.hgl-ai.2385\n"
+    );
+}
+
+#[tokio::test]
+async fn state_list_masks_secrets() {
+    let (_, c) = context();
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let title = format!("uses {secret}");
+    store(&c, "thread.demo.7", json!({"rows":[{"title":title}]})).await;
+    let shown = listed(&c, &["thread"]).await.unwrap();
+    assert_eq!(
+        shown.value[0]["value"]["rows"][0]["title"],
+        "uses [redacted]"
+    );
+    assert!(!shown.text.contains(&secret));
+}
+
+#[tokio::test]
+async fn state_list_refuses_unknown_kinds_and_malformed_flags_as_usage() {
+    let (_, c) = context();
+    let malformed: [&[&str]; 9] = [
+        &[],
+        &["event"],
+        &["tasks"],
+        &["--prefix", "demo"],
+        &["task", "--prefix"],
+        &["task", "--prefix", "--prefix"],
+        &["task", "--prefix", "a", "--prefix", "b"],
+        &["task", "--other", "a"],
+        &["task", "demo"],
+    ];
+    for args in malformed {
+        let e = listed(&c, args).await.unwrap_err();
+        assert!(e.is::<hgl_ai_kit::command::Usage>(), "{args:?}: {e}");
+        let kinds = "host, seat, unit, task, pr, timeline, thread, usual, day";
+        assert!(e.to_string().contains(kinds), "{args:?}: {e}");
+    }
+}

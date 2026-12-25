@@ -619,6 +619,155 @@ async fn a_command_in_a_turn_goes_by_the_relay_and_serve_does_not() {
     service.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn show_sections_and_diff_revisions() {
+    let layout = layout();
+    let live = LaidOut::start(&layout, &["rules", "operator"]).await;
+    let dir = OwnedDir::new("rules-show-diff").unwrap();
+    for who in ["rules", "operator"] {
+        let key = dir.path().join(format!("{who}.key"));
+        fs::write(&key, live.credential(who).render()).unwrap();
+        fs::write(
+            dir.path().join(who),
+            format!(
+                "[rules.hub]\nurl = {:?}\ncredential = {:?}\n",
+                live.url(),
+                key
+            ),
+        )
+        .unwrap();
+    }
+    let binary = |who: &str| {
+        let mut cmd = Command::new(program());
+        cmd.env("HGL_AI_HOST_FILE", dir.path().join(who));
+        cmd
+    };
+    let op = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
+    let mut up = op
+        .consume("rules-show-diff", &["evt.rules.up".into()])
+        .await
+        .unwrap();
+    let _daemon = Daemon(binary("rules").arg("serve").spawn().unwrap());
+    let started = up.next().await.unwrap().unwrap();
+    started.ack().await.unwrap();
+
+    let run_json = |args: &[&str]| -> Value {
+        let out = binary("operator")
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let run_text = |args: &[&str]| -> String {
+        let out = binary("operator").args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let initial = run_json(&["rules", "show"]);
+    let rev1 = initial["revision"].to_string();
+    let empty_repos = run_text(&["rules", "show", "repos"]);
+    assert_eq!(empty_repos.trim(), "no repositories");
+    let limits = run_text(&["rules", "show", "limits"]);
+    assert!(limits.contains("turn_timeout: 2h"), "{limits}");
+
+    let rev2_doc = run_json(&[
+        "rules",
+        "set",
+        "repos",
+        r#"["hgl-ai","hgl-compiler"]"#,
+        "--reason",
+        "add repos",
+    ]);
+    let rev2 = rev2_doc["revision"].to_string();
+    run_json(&[
+        "rules",
+        "set",
+        "ways.short",
+        r#"{"text":"Short. token=cli12345","roles":["all"]}"#,
+        "--reason",
+        "add way",
+    ]);
+    let mut updated_limits = initial["document"]["stall_limits"].clone();
+    updated_limits["turn_timeout"] = json!("3h");
+    let updated_limits = updated_limits.to_string();
+    run_json(&[
+        "rules",
+        "set",
+        "stall_limits",
+        &updated_limits,
+        "--reason",
+        "longer turn",
+    ]);
+    run_json(&["hold", "set", "--host", "host-a", "--reason", "check"]);
+
+    let repos_text = run_text(&["rules", "show", "repos"]);
+    assert_eq!(repos_text.trim(), "hgl-ai\nhgl-compiler");
+    let repos_json = run_json(&["rules", "show", "repos"]);
+    assert_eq!(repos_json["repos"], json!(["hgl-ai", "hgl-compiler"]));
+    let old_repos = run_text(&["rules", "show", "repos", "--revision", &rev1]);
+    assert_eq!(old_repos.trim(), "no repositories");
+    let holds_text = run_text(&["rules", "show", "holds"]);
+    assert!(
+        holds_text.contains("every seat on host-a (except controller and deputy): check"),
+        "{holds_text}"
+    );
+    assert_eq!(run_text(&["rules", "show", "deputy"]).trim(), "no deputy");
+
+    // Diff against live revision by default, with redaction in both JSON and text.
+    let diff_json = run_json(&["rules", "diff", &rev1]);
+    assert_eq!(diff_json["from"], initial["revision"]);
+    assert_eq!(
+        diff_json["changed"],
+        json!([{
+            "key": "stall_limits.turn_timeout",
+            "path": ["stall_limits", "turn_timeout"],
+            "from": "2h",
+            "to": "3h"
+        }])
+    );
+    let diff_json_str = diff_json.to_string();
+    assert!(!diff_json_str.contains("cli12345"), "{diff_json_str}");
+    assert!(diff_json_str.contains("[redacted]"), "{diff_json_str}");
+
+    let diff_text = run_text(&["rules", "diff", &rev1]);
+    assert!(!diff_text.contains("cli12345"), "{diff_text}");
+    assert!(diff_text.contains("+ repos:"), "{diff_text}");
+    assert!(
+        diff_text.contains("~ stall_limits.turn_timeout: \"2h\" -> \"3h\""),
+        "{diff_text}"
+    );
+
+    // Explicit identical revision diff.
+    let same = run_json(&["rules", "diff", &rev2, &rev2]);
+    assert_eq!(same["added"], json!([]));
+    assert_eq!(same["removed"], json!([]));
+    assert_eq!(same["changed"], json!([]));
+    let none = format!("no differences between revision {rev2} and revision {rev2}");
+    assert_eq!(run_text(&["rules", "diff", &rev2, &rev2]).trim(), none);
+
+    // Unknown revision fails cleanly.
+    let bad = binary("operator")
+        .args(["rules", "diff", "9999"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("unknown rules revision"), "{stderr}");
+}
+
 // Public contracts only, under the consuming unit's own identity.
 async fn published(reader: &dyn Hub, reply: &Value, fixture: &Value) -> Value {
     use hgl_ai_rules::RULES;

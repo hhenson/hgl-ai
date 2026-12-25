@@ -169,6 +169,11 @@ impl Request {
         let ready = || -> Result<_> {
             let change = self.change.as_ref().context("no change")?;
             let api = self.door.api(sys)?;
+            // A part of a run that was killed would find the next one's administrator here.
+            ensure!(
+                api.admin.name == self.door.administrator,
+                "another run has its administrator here by now. Nothing was written"
+            );
             let now = self.look(&api)?;
             ensure!(
                 now == change.seen,
@@ -444,6 +449,16 @@ mod tests {
             assert!(why.contains("Nothing was written"), "{why}");
             assert_eq!(forge.writes.get(), 0);
         }
+    }
+
+    #[test]
+    fn a_part_of_an_earlier_run_does_not_write_as_the_next_ones_administrator() {
+        let (_dir, forge, r) = setup();
+        let mut late = change(&r, step(&forge, &r).unwrap());
+        late.door.administrator = "hgl-v3-tmp-0".into();
+        let why = step(&forge, &late).unwrap_err();
+        assert!(why.starts_with("unsent: another run"), "{why}");
+        assert_eq!(forge.writes.get(), 0);
     }
 
     #[test]

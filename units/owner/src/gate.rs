@@ -209,6 +209,10 @@ enum Out {
     Decision {
         decision: Decision,
         event: Value,
+        /// The last place among the events before the decision's event was first published: it is
+        /// looked for after it ([`store::published`]). `None`: written before this was kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u64>,
     },
 }
 
@@ -1009,7 +1013,11 @@ async fn decision(hub: &dyn Hub, t: &Thread, s: &Proposed, id: &str) -> Result<O
     after.decisions.push(decision.clone());
     let event = store::decided(hub, &ev, t, &after).await?;
     let event = event.ok_or_else(|| refuse("it is no decision"))?;
-    Ok(Out::Decision { decision, event })
+    Ok(Out::Decision {
+        decision,
+        event,
+        after: None,
+    })
 }
 
 /// Show the card of the landing `s` again with the head `now`: a new proposal that waits for a
@@ -1076,9 +1084,9 @@ async fn begin(
         }
         there => there,
     };
-    let doing = match there {
+    let (doing, resumed) = match there {
         // It goes out as it was written down: nothing is looked at again.
-        Some(doing) => doing,
+        Some(doing) => (doing, true),
         None => {
             let Some((t, _)) = thread_doc(hub, thread).await? else {
                 return Err(HubError::Invalid(format!("there is no thread {thread}")).into());
@@ -1121,15 +1129,26 @@ async fn begin(
                             body["tapped"] = json!(true);
                         }
                     }
-                    let doing = Doing {
+                    if let Out::Decision { after, .. } = &mut out {
+                        *after = Some(hub.events_tail().await?.seq);
+                    }
+                    let mut doing = Doing {
                         by,
                         user,
                         id: act,
                         tries: s.tries,
                         out,
                     };
-                    create(hub, &name, &doing).await?;
-                    doing
+                    if create(hub, &name, &doing).await? {
+                        (doing, false)
+                    } else if let Some(there) = read::<Doing>(hub, &name).await? {
+                        (there, true)
+                    } else {
+                        if let Out::Decision { after, .. } = &mut doing.out {
+                            *after = None;
+                        }
+                        (doing, true)
+                    }
                 }
                 Err(Error::Refused(why)) => {
                     let end = End {
@@ -1163,7 +1182,7 @@ async fn begin(
         forget(hub, &name).await?;
         return Ok(not_asked(thread, &now));
     }
-    tell(hub, thread, id, &doing, limits).await?;
+    tell(hub, thread, id, &doing, resumed, limits).await?;
     Ok(None)
 }
 
@@ -1206,7 +1225,16 @@ async fn not_gone(hub: &dyn Hub, thread: &str, id: &str) -> Result<()> {
 }
 
 /// Send the note or the event of `doing`, and end the proposal. A request is [`send`]'s.
-async fn tell(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing, limits: &Limits) -> Result<()> {
+/// `resumed`: `doing` was there already, so an earlier run may have published a decision's event,
+/// longer ago than the hub knows an id again.
+async fn tell(
+    hub: &dyn Hub,
+    thread: &str,
+    id: &str,
+    doing: &Doing,
+    resumed: bool,
+    limits: &Limits,
+) -> Result<()> {
     match &doing.out {
         Out::Write { .. } | Out::Rule { .. } | Out::Ask(_) => return Ok(()),
         Out::Note(note) => {
@@ -1226,7 +1254,11 @@ async fn tell(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing, limits: &Lim
             }
             hub.send_note_to(&note.seat, draft).await?;
         }
-        Out::Decision { decision, event } => {
+        Out::Decision {
+            decision,
+            event,
+            after,
+        } => {
             if let Some(older) = &decision.replaces {
                 let newer = DecisionRef {
                     thread: thread.to_owned(),
@@ -1234,16 +1266,28 @@ async fn tell(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing, limits: &Lim
                 };
                 store::replace(hub, older, &newer, limits).await?;
             }
-            let mut draft = Draft::new(DECIDED, event.clone()).id(derived("event", &doing.id));
-            if let Some((repo, issue)) = decision.issue.as_deref().and_then(parse_issue) {
-                draft = draft.about(About {
-                    repo: Some(repo),
-                    issue: Some(issue),
-                    ..About::default()
-                });
-            }
-            let sent = hub.publish(draft).await?;
-            store::placed(hub, thread, sent.place.seq).await?;
+            let event_id = derived("event", &doing.id);
+            let after = after.unwrap_or_default();
+            let seq = match resumed {
+                true => store::published(hub, DECIDED, &event_id, after).await?,
+                false => None,
+            };
+            let seq = match seq {
+                Some(seq) => seq,
+                None => {
+                    let mut draft = Draft::new(DECIDED, event.clone()).id(event_id);
+                    let about = decision.issue.as_deref().and_then(parse_issue);
+                    if let Some((repo, issue)) = about {
+                        draft = draft.about(About {
+                            repo: Some(repo),
+                            issue: Some(issue),
+                            ..About::default()
+                        });
+                    }
+                    hub.publish(draft).await?.place.seq
+                }
+            };
+            store::placed(hub, thread, seq).await?;
         }
     }
     end(hub, thread, id, doing, Ok(None), limits).await
@@ -2345,7 +2389,7 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
             (draft, &a.body)
         }
         Out::Note(_) | Out::Decision { .. } => {
-            tell(hub, thread, id, &doing, limits).await?;
+            tell(hub, thread, id, &doing, true, limits).await?;
             return Ok(Sent::Ended);
         }
     };

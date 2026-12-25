@@ -502,13 +502,14 @@ const told = (docs, line) => ({
 export function ways(docs, past = {}) {
   const now = docs[RULES]?.ways ?? {};
   const said = (line) => ({ line, ...told(docs, line) });
+  const masked = (id) => id.includes("[redacted]");
   const before = (id, line) => {
     const all = (past[id] ?? []).toReversed();
     return (line && equal(all[0]?.line, line) ? all.slice(1) : all).filter((v) => v.line).map((v) => ({ ...said(v.line), from: time(v.at), same: equal(v.line, line) }));
   };
-  const lines = Object.entries(now).map(([id, line]) => ({ id, ...said(line), earlier: before(id, line) }));
+  const lines = Object.entries(now).map(([id, line]) => ({ id, masked: masked(id), ...said(line), earlier: before(id, line) }));
   const gone = Object.entries(past).filter(([id, all]) => !now[id] && all.some((v) => v.line))
-    .map(([id, all]) => ({ id, out: all.at(-1).line ? null : time(all.at(-1).at), earlier: before(id, null) }))
+    .map(([id, all]) => ({ id, masked: masked(id), out: all.at(-1).line ? null : time(all.at(-1).at), earlier: before(id, null) }))
     .sort((a, b) => (b.out ?? Infinity) - (a.out ?? Infinity) || text(a.id, b.id));
   return { lines, gone, full: lines.length >= MOST_WAYS };
 }
@@ -1477,4 +1478,288 @@ export function clock(ms, now, days, locale = []) {
   if (at.toDateString() === today.toDateString()) return time;
   if (Math.abs(ms - now) < days * 86_400_000) return `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
   return `${at.toLocaleDateString(locale, { dateStyle: "medium" })}, ${time}`;
+}
+
+// ---- Rules (schedules, screen rules, repository and fleet limits) ---------------------
+
+const REDACT_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
+  /\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,}/g,
+  /\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,}/g,
+  /\b(?:(?:AKIA|ASIA)[A-Z0-9]{16}|S[UAON][A-Z2-7]{54,56})\b/g,
+  /\b(?:https?|nats|tls):\/\/[^\s/:@]+:[^\s/@]+@/gi,
+  /\b(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret(?:[_-]access[_-]key)?|authorization)|seed)["']?[ \t]*[:=]{1,2}>?[ \t]*(?:(?:Bearer|Basic|Digest|Negotiate|token)[ \t]+)*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;)\]}]+)/gi,
+  /\b(?:Bearer|Basic)[ \t]+[^\s,;)\]}]{12,}/gi,
+  new RegExp(["(?:/(?:", "ho", "me|Us", "ers)/|[A-Z]:\\\\Us", "ers\\\\)[^\\s\"'<>]+"].join(""), "gi"),
+];
+
+/** Defense-in-depth redaction of known secrets and home paths in rule text. */
+export function redact(value) {
+  if (typeof value !== "string" || !value) return "";
+  let out = value;
+  for (const pattern of REDACT_PATTERNS) out = out.replace(pattern, "[redacted]");
+  return out;
+}
+
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+function duration(secs) {
+  if (typeof secs !== "number" || !Number.isFinite(secs)) return "";
+  const sign = secs < 0 ? "-" : "";
+  const n = Math.abs(secs);
+  if (n === 0) return "0s";
+  if (n % 86_400 === 0) return `${sign}${n / 86_400}d`;
+  if (n % 3_600 === 0) return `${sign}${n / 3_600}h`;
+  if (n % 60 === 0) return `${sign}${n / 60}m`;
+  return `${sign}${n}s`;
+}
+
+function dayMask(bits) {
+  if (typeof bits !== "number" || bits <= 0) return "";
+  const active = WEEKDAYS.map((_, i) => (bits & (1 << i) ? i : -1)).filter((i) => i >= 0);
+  if (!active.length) return "";
+  if (active.length === 7) return "daily";
+  const ranges = [];
+  let [start, end] = [active[0], active[0]];
+  for (const i of active.slice(1)) {
+    if (i === end + 1) end = i;
+    else {
+      ranges.push(start === end ? WEEKDAYS[start] : `${WEEKDAYS[start]}-${WEEKDAYS[end]}`);
+      [start, end] = [i, i];
+    }
+  }
+  ranges.push(start === end ? WEEKDAYS[start] : `${WEEKDAYS[start]}-${WEEKDAYS[end]}`);
+  return ranges.join(", ");
+}
+
+const minuteOfDay = (m) =>
+  typeof m === "number" && Number.isFinite(m)
+    ? `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`
+    : "";
+
+function scheduleSpec(spec) {
+  const s = spec?.schedule;
+  if (!s || typeof s !== "object") return { kind: "", text: "" };
+  if (s.every && typeof s.every === "object") {
+    const { period, offset = 0 } = s.every;
+    const base = `every ${duration(period)}`;
+    const shift = offset > 0 ? ` +${duration(offset)}` : offset < 0 ? ` ${duration(offset)}` : "";
+    return { kind: "every", text: `${base}${shift}`.trim() };
+  }
+  if (s.cron && typeof s.cron === "object") {
+    const parts = ["cron", redact(s.cron.expr), redact(s.cron.tz)].filter(Boolean);
+    return { kind: "cron", text: parts.join(" ") };
+  }
+  if (s.at && typeof s.at === "object") {
+    const secs = s.at.at;
+    if (typeof secs !== "number" || !Number.isFinite(secs)) return { kind: "at", text: "at" };
+    const date = new Date(secs * 1000);
+    const stamp = Number.isNaN(date.getTime()) ? `${secs}s` : date.toISOString().replace(".000Z", "Z");
+    return { kind: "at", text: `at ${stamp}` };
+  }
+  if (s.window && typeof s.window === "object") {
+    const spans = (Array.isArray(s.window.spans) ? s.window.spans : []).map((sp) => {
+      const days = dayMask(sp?.days);
+      const span = [minuteOfDay(sp?.start), minuteOfDay(sp?.end)].filter(Boolean).join("-");
+      return [days, span].filter(Boolean).join(" ");
+    }).filter(Boolean);
+    const tz = redact(s.window.tz);
+    const except = (Array.isArray(s.window.except) ? s.window.except : [])
+      .map((d) => redact(String(d).trim()))
+      .filter(Boolean);
+    const body = spans.join("; ");
+    const zone = tz ? ` (${tz})` : "";
+    const skip = except.length ? `, except ${except.join(", ")}` : "";
+    return { kind: "window", text: `window ${body}${zone}${skip}`.trim() };
+  }
+  return { kind: "", text: redact(JSON.stringify(s)) };
+}
+
+const SCREEN_STATES = {
+  active: { order: 0, says: "Active", mark: "good" },
+  shadow: { order: 1, says: "Shadow", mark: "work" },
+  expired: { order: 2, says: "Expired", mark: "warn" },
+  retired: { order: 3, says: "Retired", mark: "" },
+};
+
+function screenStatus(rule, now) {
+  if (rule?.retired_at) return "retired";
+  const exp = time(rule?.expires);
+  if (exp !== null && exp <= now) return "expired";
+  return rule?.mode === "act" ? "active" : "shadow";
+}
+
+const STALL_LABELS = {
+  stale_after: "Stale task tree",
+  turn_timeout: "Turn timeout",
+  disk_alert_every: "Disk alert repeat",
+  controller_inbox_overdue: "Controller inbox overdue",
+  controller_inbox_alert_every: "Controller inbox alert repeat",
+  operator_silent: "Operator silent",
+  idle_intake_controller: "Idle intake (controller)",
+  idle_intake_owner: "Idle intake (owner)",
+  table_stale: "State table stale",
+  build_request_grace: "Build request grace",
+  backlog_max_age: "Backlog max age",
+  stale_bridge: "Bridge heartbeat stale",
+  stuck_bridge: "Bridge drain stuck",
+  queued_build: "Build queued",
+  shutdown_requeues: "Shutdown requeues window",
+  ready_stalled: "Ready stalled",
+  nightly: "Nightly overdue",
+  min_free_gb: "Minimum free disk",
+  scheduler_stale: "Scheduler heartbeat stale",
+  target_budget_gb: "Build directory budget",
+  schedule_missed: "Schedule missed",
+  restart_hold: "Restart hold",
+  reboot_pending: "Reboot pending",
+  not_run_wait: "Not-run wait",
+  not_run_tries: "Not-run retries",
+  forge_aside: "Forge record set aside",
+  handover: "Worker handover",
+  unbound_work: "Unbound ready work",
+  bound_after_task: "Worker bound after task",
+  round_end_owed: "Round end owed",
+};
+
+function limitValue(key, raw) {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "number") return key.endsWith("_gb") ? `${raw} GB` : String(raw);
+  return redact(String(raw).trim());
+}
+
+/**
+ * Schedules, screen rules, repository limits and fleet limits from `doc.rules.rules`.
+ * Absent or empty sections yield empty lists without assuming optional fields are present.
+ */
+export function rules(docs, now = Date.now()) {
+  const doc = docs?.[RULES];
+  if (!doc || typeof doc !== "object") {
+    return { schedules: [], screen: [], repos: [], limits: [], counts: { active: 0, shadow: 0, expired: 0, retired: 0 } };
+  }
+
+  const schedules = Object.entries(doc.schedules ?? {})
+    .filter(([, entry]) => entry && typeof entry === "object")
+    .map(([key, entry]) => {
+      const name = redact(entry.name || key);
+      const spec = scheduleSpec(entry.spec);
+      return {
+        name,
+        kind: spec.kind,
+        schedule: spec.text,
+        notAfter: duration(entry.spec?.not_after),
+        grace: duration(entry.spec?.grace),
+        by: redact(entry.by),
+        at: entry.at ?? null,
+      };
+    })
+    .sort((a, b) => text(a.name, b.name));
+
+  const counts = { active: 0, shadow: 0, expired: 0, retired: 0 };
+  const screen = Object.entries(doc.screen_rules ?? {})
+    .filter(([, r]) => r && typeof r === "object")
+    .map(([key, r]) => {
+      const status = screenStatus(r, now);
+      counts[status] += 1;
+      const meta = SCREEN_STATES[status];
+      return {
+        id: redact(r.id || key),
+        mode: r.mode === "act" ? "act" : "shadow",
+        status,
+        says: meta.says,
+        mark: meta.mark,
+        kinds: Array.isArray(r.kinds) ? r.kinds.map(redact).filter(Boolean) : [],
+        roles: Array.isArray(r.roles) ? r.roles.map(redact).filter(Boolean) : [],
+        when: redact(r.when),
+        action: redact(r.action),
+        does: redact(r.does),
+        checks: redact(r.checks),
+        reply: redact(r.reply),
+        escalate: redact(r.escalate),
+        cites: redact(r.cites),
+        expires: r.expires ?? null,
+        retiredAt: r.retired_at ?? null,
+        actThread: typeof r.act_thread === "string" ? redact(r.act_thread) : null,
+        shadowReason: redact(r.shadow_reason),
+      };
+    })
+    .sort((a, b) => SCREEN_STATES[a.status].order - SCREEN_STATES[b.status].order || text(a.id, b.id));
+
+  const fleet = doc.fleet && typeof doc.fleet === "object" ? doc.fleet : {};
+  const triage = doc.triage && typeof doc.triage === "object" ? doc.triage : {};
+  const openPrs = fleet.open_prs && typeof fleet.open_prs === "object" ? fleet.open_prs : {};
+  const nightly = new Set(Array.isArray(fleet.nightly_repos) ? fleet.nightly_repos : []);
+  const triageRepos = new Set(Array.isArray(triage.repos) ? triage.repos : []);
+  const startLabels = doc.start_labels && typeof doc.start_labels === "object" ? doc.start_labels : {};
+  const freezes = doc.freezes && typeof doc.freezes === "object" ? doc.freezes : {};
+  const queuePriority = Array.isArray(doc.queue_priority) ? doc.queue_priority : [];
+  const configured = Array.isArray(doc.repos) ? [...new Set(doc.repos)] : [];
+  const seen = new Set(configured);
+  const extras = [...new Set([
+    ...queuePriority,
+    ...Object.keys(openPrs),
+    ...nightly,
+    ...triageRepos,
+    ...Object.keys(startLabels),
+    ...Object.keys(freezes),
+  ])].filter((name) => !seen.has(name)).sort(text);
+  const repos = [...configured, ...extras].map((raw) => {
+    const rank = queuePriority.indexOf(raw);
+    const f = freezes[raw] && typeof freezes[raw] === "object" ? freezes[raw] : null;
+    const untilMs = f?.until ? time(f.until) : null;
+    return {
+      name: redact(raw),
+      priority: rank >= 0 ? rank + 1 : null,
+      openPrs: typeof openPrs[raw] === "number" ? openPrs[raw] : null,
+      nightly: nightly.has(raw),
+      triage: triageRepos.has(raw),
+      startLabels: Array.isArray(startLabels[raw]) ? startLabels[raw].map(redact).filter(Boolean) : [],
+      freeze: f ? {
+        reason: redact(f.reason),
+        by: redact(f.by),
+        at: f.at ?? null,
+        until: f.until ?? null,
+        active: untilMs === null || untilMs > now,
+      } : null,
+    };
+  });
+
+  const limits = [];
+  if (typeof doc.tasks_in_hand === "number") {
+    limits.push({ key: "tasks_in_hand", name: "Tasks in hand", value: String(doc.tasks_in_hand), scope: "fleet" });
+  }
+  if (typeof fleet.feature_intake === "boolean") {
+    limits.push({ key: "fleet.feature_intake", name: "Feature intake", value: fleet.feature_intake ? "on" : "off", scope: "fleet" });
+  }
+  if (typeof fleet.idle_intake_minutes === "number") {
+    limits.push({ key: "fleet.idle_intake_minutes", name: "Idle intake", value: `${fleet.idle_intake_minutes} min`, scope: "fleet" });
+  }
+  if (typeof fleet.priority_idle_minutes === "number") {
+    limits.push({ key: "fleet.priority_idle_minutes", name: "Priority idle intake", value: `${fleet.priority_idle_minutes} min`, scope: "fleet" });
+  }
+  if (typeof fleet.status_post_every === "string" && fleet.status_post_every.trim()) {
+    limits.push({ key: "fleet.status_post_every", name: "Status post every", value: redact(fleet.status_post_every.trim()), scope: "fleet" });
+  }
+  if (typeof triage.new_issues === "number") {
+    limits.push({ key: "triage.new_issues", name: "Triage after new issues", value: String(triage.new_issues), scope: "triage" });
+  }
+  if (typeof triage.schedule === "string" && triage.schedule.trim()) {
+    limits.push({ key: "triage.schedule", name: "Triage schedule", value: redact(triage.schedule.trim()), scope: "triage" });
+  }
+  const drains = fleet.builder_drains && typeof fleet.builder_drains === "object" ? fleet.builder_drains : {};
+  for (const [label, reason] of Object.entries(drains).sort(([a], [b]) => text(a, b))) {
+    limits.push({ key: `fleet.builder_drains.${redact(label)}`, name: `Builder drain: ${redact(label)}`, value: redact(String(reason ?? "")), scope: "fleet" });
+  }
+  const stalls = doc.stall_limits && typeof doc.stall_limits === "object" ? doc.stall_limits : {};
+  for (const [key, raw] of Object.entries(stalls).sort(([a], [b]) => text(a, b))) {
+    if (raw === null || raw === undefined) continue;
+    limits.push({
+      key: `stall_limits.${redact(key)}`,
+      name: STALL_LABELS[key] ?? redact(key),
+      value: limitValue(key, raw),
+      scope: "stall",
+    });
+  }
+
+  return { schedules, screen, repos, limits, counts };
 }

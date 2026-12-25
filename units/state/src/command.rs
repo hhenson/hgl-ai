@@ -14,6 +14,10 @@ use hgl_ai_kit::{
 
 /// State's own ways. The kit adds its two to every service.
 pub(crate) const WAYS: &[&str] = &["rebuild"];
+/// The kinds of published documents. Any other `doc.state.*` is state's own.
+const KINDS: &[&str] = &[
+    "host", "seat", "unit", "task", "pr", "timeline", "thread", "usual", "day",
+];
 /// The names of a task's state in `doc.state.task.v1`.
 const STATES: [&str; 10] = [
     "QUEUED",
@@ -28,6 +32,7 @@ const STATES: [&str; 10] = [
     "DONE",
 ];
 const USAGE: &str = "status [--repo REPO] [--state STATE] | status REPO#N | state get KEY | \
+    state list KIND [--prefix PREFIX] | \
     state override [WAY ITEM --reason REASON [--thread ID] [--id ID]]";
 
 pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<Value>> {
@@ -103,16 +108,22 @@ async fn later_part(hub: &dyn Hub, name: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Whether the rules no longer keep the timeline whose first part is `first`.
+fn past_keeping(first: &Value, rules: &Value, now: hgl_ai_kit::Time) -> bool {
+    parse_stamp(text(&first["done_at"]))
+        .is_some_and(|done| (now - done).num_seconds() >= kept(rules))
+}
+
 /// Why an ended task's timeline is no longer shown, in words for a person.
 /// `first` is the timeline's first part.
 pub(crate) async fn expired(hub: &dyn Hub, first: &Value) -> Result<Option<String>> {
-    let Some(done) = parse_stamp(text(&first["done_at"])) else {
+    if parse_stamp(text(&first["done_at"])).is_none() {
         return Ok(None);
-    };
+    }
     let Some(rules) = rules(hub, "doc.rules.rules").await? else {
         return Ok(None);
     };
-    if (hub.clock().now() - done).num_seconds() < kept(&rules) {
+    if !past_keeping(first, &rules, hub.clock().now()) {
         return Ok(None);
     }
     let rule = match rules["timeline_kept"].as_str() {
@@ -144,23 +155,30 @@ async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
     Ok(doc)
 }
 
+/// Whether `name`, without `doc.state.`, is of a later part of a document.
+fn is_later_part(name: &str) -> bool {
+    let names = name.split('.').count();
+    match name.split('.').next() {
+        Some("unit") => names == 3,
+        Some("timeline" | "thread") => names == 4,
+        _ => false,
+    }
+}
+
 /// The document, and the first part if the key names a later one.
 async fn read(hub: &dyn Hub, key: &str) -> Result<(hgl_ai_kit::Doc, Option<hgl_ai_kit::Doc>)> {
     let name = key.strip_prefix("doc.state.").unwrap_or(key);
     ensure!(
-        matches!(
-            name.split('.').next(),
-            Some(
-                "host" | "seat" | "unit" | "task" | "pr" | "timeline" | "thread" | "usual" | "day"
-            )
-        ),
+        name.split('.')
+            .next()
+            .is_some_and(|kind| KINDS.contains(&kind)),
         "unknown state key"
     );
     let names = name.split('.').count();
     let of_unit = name.starts_with("unit.");
     let of_task = name.starts_with("timeline.") || name.starts_with("thread.");
-    let unit_part = of_unit && names == 3;
-    let task_part = of_task && names == 4;
+    let unit_part = of_unit && is_later_part(name);
+    let task_part = of_task && is_later_part(name);
     let count = |first: &Value| first["parts"].as_u64().unwrap_or(1);
     let stored = hub.doc_get(&format!("doc.state.{name}")).await?;
     let Some(doc) = stored.filter(|d| d.value["withdrawn"] != true) else {
@@ -241,6 +259,68 @@ async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
         }
     }
     Ok(values)
+}
+
+/// The kind and the prefix that `state list` was given.
+fn list_request<'a>(args: &[&'a str]) -> Result<(&'a str, &'a str)> {
+    let usage = |why: String| {
+        let kinds = KINDS.join(", ");
+        Usage(format!(
+            "{why}: state list KIND [--prefix PREFIX], where KIND is one of {kinds}"
+        ))
+    };
+    let [kind, options @ ..] = args else {
+        return Err(usage("no kind".into()).into());
+    };
+    if !KINDS.contains(kind) {
+        return Err(usage(format!("unknown kind {kind:?}")).into());
+    }
+    match options {
+        [] => Ok((*kind, "")),
+        ["--prefix"] => Err(usage("--prefix needs a value".into()).into()),
+        ["--prefix", prefix] if prefix.starts_with("--") => {
+            Err(usage("--prefix needs a value".into()).into())
+        }
+        ["--prefix", prefix] => Ok((*kind, *prefix)),
+        ["--prefix", _, other, ..] | [other, ..] => {
+            Err(usage(format!("unexpected argument {other:?}")).into())
+        }
+    }
+}
+
+/// The documents of one kind that `state get` shows, one entry each: a later part
+/// is counted in the `parts` of its first.
+async fn list(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
+    let (kind, prefix) = list_request(args)?;
+    let rules = if kind == "timeline" {
+        rules(hub, "doc.rules.rules").await?
+    } else {
+        None
+    };
+    let under = format!("doc.state.{kind}.");
+    let mut listed = Vec::new();
+    let mut lines = String::new();
+    for name in hub.doc_keys(&under).await? {
+        let key = name.strip_prefix("doc.state.").unwrap_or(&name);
+        if !name[under.len()..].starts_with(prefix) || is_later_part(key) {
+            continue;
+        }
+        let Some(doc) = hub.doc_get(&name).await? else {
+            continue;
+        };
+        if doc.value["withdrawn"] == true
+            || rules
+                .as_ref()
+                .is_some_and(|rules| past_keeping(&doc.value, rules, hub.clock().now()))
+        {
+            continue;
+        }
+        writeln!(lines, "{}", single_line(key, 512))?;
+        let mut entry = json!({"key":key,"revision":doc.revision,"value":doc.value});
+        mask(&mut entry);
+        listed.push(entry);
+    }
+    Ok(Done::new(Value::Array(listed), lines))
 }
 
 /// `state override` alone lists the ways.
@@ -441,6 +521,7 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                 text,
             ))
         }
+        ["state", "list", rest @ ..] | ["list", rest @ ..] => list(hub, rest).await,
         ["state", "override", rest @ ..] | ["override", rest @ ..] => {
             send_override(hub, rest).await
         }

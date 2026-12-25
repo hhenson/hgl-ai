@@ -35,7 +35,8 @@ enum Lack {
     Nothing,
     /// The row is newer.
     Row,
-    /// The row differs and is of the same second, so either can be the newer one.
+    /// The row differs and is of the same second, so either can be the newer one. Or the item
+    /// was removed from the copy since the list was asked for.
     Unsure,
 }
 
@@ -309,7 +310,11 @@ impl Texts {
     fn lacks(&self, repo: &str, number: u64, row: &Value) -> Result<Lack> {
         let at = time(row, "updated_at")?;
         let held = self.held();
-        let entry = held.get(repo).and_then(|h| h.items.get(&number));
+        let held = held.get(repo);
+        if held.is_some_and(|h| h.removed.contains(&number)) {
+            return Ok(Lack::Unsure);
+        }
+        let entry = held.and_then(|h| h.items.get(&number));
         let Some(e) = entry.filter(|e| at <= e.updated_at) else {
             return Ok(Lack::Row);
         };
@@ -350,6 +355,7 @@ impl Texts {
                         files.remove(number)?;
                         if let Some(held) = self.held().get_mut(name) {
                             held.items.remove(&number);
+                            held.removed.insert(number);
                         }
                         return Ok(());
                     }
@@ -433,6 +439,9 @@ impl Texts {
             let path = format!("{api}/issues?state=all");
             let what = "issues of the copy";
             let renames = self.renames(name);
+            if let Some(held) = self.held().get_mut(name) {
+                held.removed.clear();
+            }
             let (rows, count) = self.page(clock, repo, what, &path, page).await?;
             let fewer = total.replace(count).is_some_and(|t| count < t);
             for row in &rows {
