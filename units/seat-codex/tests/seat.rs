@@ -1231,20 +1231,14 @@ async fn a_timed_out_login_respects_configured_login_timeout() {
     let _open = held_fifo(&h.root.join("helper"));
     let (shown_tx, shown_rx) = tokio::sync::oneshot::channel();
     let mut shown_tx = Some(shown_tx);
-    let attempt = login::login(
-        &cfg,
-        "codex-b",
-        "device",
-        login::deadline(&cfg),
-        |line| {
-            if line["line"] != "code" {
-                return;
-            }
-            if let Some(tx) = shown_tx.take() {
-                let _ = tx.send(());
-            }
-        },
-    );
+    let attempt = login::login(&cfg, "codex-b", "device", login::deadline(&cfg), |line| {
+        if line["line"] != "code" {
+            return;
+        }
+        if let Some(tx) = shown_tx.take() {
+            let _ = tx.send(());
+        }
+    });
     tokio::pin!(attempt);
     tokio::select! {
         r = &mut attempt => panic!("ended before showing code: {r:?}"),
