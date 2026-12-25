@@ -1,0 +1,421 @@
+//! Reading `doc.rules.v2` for the watcher: every limit comes from here, and none is kept
+//! in code (design/v3/3-contracts.md, watcher card).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::TimeDelta;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::schema;
+
+/// The single rules document key (`doc.rules.rules`).
+pub const RULES_KEY: &str = "doc.rules.rules";
+
+/// Parse v2's `parse_duration` form: `<digits>[s|m|h|d]`, bare seconds, trimmed.
+/// Returns `None` for invalid text or zero (schema requires minimum 1 second for limits).
+pub fn parse_duration(raw: &str) -> Option<TimeDelta> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (digits, mult) = match s.as_bytes().last().copied()? {
+        b's' => (&s[..s.len() - 1], 1_i64),
+        b'm' => (&s[..s.len() - 1], 60_i64),
+        b'h' => (&s[..s.len() - 1], 3600_i64),
+        b'd' => (&s[..s.len() - 1], 86_400_i64),
+        b if b.is_ascii_digit() => (s, 1_i64),
+        _ => return None,
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = digits.parse().ok()?;
+    let secs = n.checked_mul(mult)?;
+    (secs > 0).then(|| TimeDelta::seconds(secs))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Rules {
+    #[serde(default)]
+    pub stall_limits: StallLimitsRaw,
+    #[serde(default)]
+    pub fleet: FleetRules,
+    #[serde(default)]
+    pub dispatch_hold: Holds,
+    #[serde(default)]
+    pub schedules: BTreeMap<String, ScheduleDef>,
+    #[serde(default)]
+    pub implementor_pool: ImplementorPool,
+    #[serde(default)]
+    pub repos: Vec<String>,
+    #[serde(default)]
+    pub freezes: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub tasks_in_hand: Option<u64>,
+    #[serde(default)]
+    pub accounts: BTreeMap<String, AccountRule>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelRule>,
+    #[serde(default)]
+    pub mix: Vec<MixRow>,
+    #[serde(default)]
+    pub seat: Vec<SeatRule>,
+}
+
+impl Rules {
+    pub fn from_value(value: &Value) -> Result<Self, String> {
+        if !schema::accepts("doc.rules.v2", value) {
+            return Err("not doc.rules.v2".into());
+        }
+        serde_json::from_value(value.clone()).map_err(|e| format!("invalid doc.rules.v2: {e}"))
+    }
+
+    pub fn limits(&self) -> Limits {
+        let s = &self.stall_limits;
+        let dur = |raw: &Option<String>| raw.as_deref().and_then(parse_duration);
+        Limits {
+            stale_bridge: dur(&s.stale_bridge),
+            stuck_bridge: dur(&s.stuck_bridge),
+            queued_build: dur(&s.queued_build),
+            shutdown_requeues: dur(&s.shutdown_requeues),
+            turn_timeout: dur(&s.turn_timeout),
+            ready_stalled: dur(&s.ready_stalled),
+            operator_silent: dur(&s.operator_silent),
+            nightly: dur(&s.nightly),
+            controller_inbox_overdue: dur(&s.controller_inbox_overdue),
+            controller_inbox_alert_every: dur(&s.controller_inbox_alert_every),
+            idle_intake_controller: dur(&s.idle_intake_controller),
+            idle_intake_owner: dur(&s.idle_intake_owner),
+            disk_alert_every: dur(&s.disk_alert_every),
+            min_free_gb: s.min_free_gb,
+            target_budget_gb: s.target_budget_gb,
+            scheduler_stale: dur(&s.scheduler_stale),
+            schedule_missed: dur(&s.schedule_missed),
+            restart_hold: dur(&s.restart_hold),
+            reboot_pending: dur(&s.reboot_pending),
+            not_run_wait: dur(&s.not_run_wait),
+            forge_aside: dur(&s.forge_aside),
+            handover: dur(&s.handover),
+            unbound_work: dur(&s.unbound_work),
+            bound_after_task: dur(&s.bound_after_task),
+            round_end_owed: dur(&s.round_end_owed),
+            priority_idle: self
+                .fleet
+                .priority_idle_minutes
+                .filter(|&m| m > 0)
+                .map(|m| TimeDelta::minutes(i64::from(m))),
+            idle_intake: self
+                .fleet
+                .idle_intake_minutes
+                .filter(|&m| m > 0)
+                .map(|m| TimeDelta::minutes(i64::from(m))),
+        }
+    }
+
+    pub fn controller_name(&self) -> &str {
+        self.seat
+            .iter()
+            .find(|s| s.role == "controller")
+            .map_or("controller", |s| s.name.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StallLimitsRaw {
+    pub stale_bridge: Option<String>,
+    pub stuck_bridge: Option<String>,
+    pub queued_build: Option<String>,
+    pub shutdown_requeues: Option<String>,
+    pub turn_timeout: Option<String>,
+    pub ready_stalled: Option<String>,
+    pub operator_silent: Option<String>,
+    pub nightly: Option<String>,
+    pub controller_inbox_overdue: Option<String>,
+    pub controller_inbox_alert_every: Option<String>,
+    pub idle_intake_controller: Option<String>,
+    pub idle_intake_owner: Option<String>,
+    pub disk_alert_every: Option<String>,
+    pub min_free_gb: Option<u64>,
+    pub target_budget_gb: Option<u64>,
+    pub scheduler_stale: Option<String>,
+    pub schedule_missed: Option<String>,
+    pub restart_hold: Option<String>,
+    pub reboot_pending: Option<String>,
+    pub not_run_wait: Option<String>,
+    pub forge_aside: Option<String>,
+    pub handover: Option<String>,
+    pub unbound_work: Option<String>,
+    pub bound_after_task: Option<String>,
+    pub round_end_owed: Option<String>,
+}
+
+/// Resolved stall limits from `doc.rules.v2`. Absent rows mean no limit is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub stale_bridge: Option<TimeDelta>,
+    pub stuck_bridge: Option<TimeDelta>,
+    pub queued_build: Option<TimeDelta>,
+    pub shutdown_requeues: Option<TimeDelta>,
+    pub turn_timeout: Option<TimeDelta>,
+    pub ready_stalled: Option<TimeDelta>,
+    pub operator_silent: Option<TimeDelta>,
+    pub nightly: Option<TimeDelta>,
+    pub controller_inbox_overdue: Option<TimeDelta>,
+    pub controller_inbox_alert_every: Option<TimeDelta>,
+    pub idle_intake_controller: Option<TimeDelta>,
+    pub idle_intake_owner: Option<TimeDelta>,
+    pub disk_alert_every: Option<TimeDelta>,
+    pub min_free_gb: Option<u64>,
+    pub target_budget_gb: Option<u64>,
+    pub scheduler_stale: Option<TimeDelta>,
+    pub schedule_missed: Option<TimeDelta>,
+    pub restart_hold: Option<TimeDelta>,
+    pub reboot_pending: Option<TimeDelta>,
+    pub not_run_wait: Option<TimeDelta>,
+    pub forge_aside: Option<TimeDelta>,
+    pub handover: Option<TimeDelta>,
+    pub unbound_work: Option<TimeDelta>,
+    pub bound_after_task: Option<TimeDelta>,
+    pub round_end_owed: Option<TimeDelta>,
+    pub priority_idle: Option<TimeDelta>,
+    pub idle_intake: Option<TimeDelta>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FleetRules {
+    #[serde(default)]
+    pub bridge_hosts: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub builder_drains: BTreeMap<String, String>,
+    #[serde(default)]
+    pub open_prs: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub priority_idle_minutes: Option<u32>,
+    #[serde(default)]
+    pub idle_intake_minutes: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ImplementorPool {
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Holds {
+    #[serde(default)]
+    pub next: u64,
+    #[serde(default)]
+    pub holds: Vec<Hold>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hold {
+    pub id: u64,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub seats: Vec<String>,
+    pub reason: String,
+    pub by: String,
+    pub at: String,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub restart: bool,
+    #[serde(default)]
+    pub covers: Option<HoldCovers>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldCovers {
+    pub kind: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub task: Option<TaskRef>,
+    #[serde(default)]
+    pub seat: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TaskRef {
+    pub repo: String,
+    pub issue: u64,
+}
+
+impl Hold {
+    /// Whether this v2/v3 hold covers a standing seat on `host`.
+    pub fn covers_seat(&self, host: &str, seat: &str, controller: &str) -> bool {
+        if let Some(covers) = &self.covers {
+            return match covers.kind.as_str() {
+                "fleet" => true,
+                "host" => covers.host.as_deref() == Some(host),
+                "seat" => covers
+                    .seat
+                    .as_ref()
+                    .and_then(|s| s["name"].as_str())
+                    .is_some_and(|name| name == seat),
+                _ => false,
+            };
+        }
+        if self.host.as_deref().is_some_and(|h| h != host) {
+            return false;
+        }
+        if self.restart {
+            return true;
+        }
+        if self.seats.is_empty() {
+            seat != controller
+        } else {
+            self.seats.iter().any(|s| s == seat)
+        }
+    }
+
+    /// Whether this hold stops binding a worker of `role` for `task`.
+    pub fn covers_work(&self, task: &TaskRef, role: &str) -> bool {
+        if let Some(covers) = &self.covers {
+            return match covers.kind.as_str() {
+                "fleet" => true,
+                "role" => covers.role.as_deref() == Some(role),
+                "task" => covers.task.as_ref() == Some(task),
+                _ => false,
+            };
+        }
+        self.host.is_none() && self.seats.is_empty() && !self.restart
+    }
+
+    pub fn describe(&self) -> String {
+        let scope = if self.seats.is_empty() {
+            "every seat".to_owned()
+        } else {
+            format!("seats {}", self.seats.join(", "))
+        };
+        let on = match &self.host {
+            Some(host) => format!(" on {host}"),
+            None => String::new(),
+        };
+        format!(
+            "#{} {scope}{on}: {} (by {} at {})",
+            self.id, self.reason, self.by, self.at
+        )
+    }
+}
+
+impl Holds {
+    pub fn holding(&self, host: &str, seat: &str, controller: &str) -> Option<&Hold> {
+        self.holds
+            .iter()
+            .find(|h| h.covers_seat(host, seat, controller))
+    }
+
+    pub fn holding_work(&self, task: &TaskRef, role: &str) -> Option<&Hold> {
+        self.holds.iter().find(|h| h.covers_work(task, role))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduleDef {
+    pub name: String,
+    pub spec: ScheduleSpec,
+    pub by: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduleSpec {
+    pub schedule: ScheduleKind,
+    pub not_after: u64,
+    pub grace: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleKind {
+    Every {
+        period: i64,
+        offset: i64,
+    },
+    At {
+        at: i64,
+    },
+    Cron {
+        expr: String,
+        tz: String,
+    },
+    Window {
+        tz: String,
+        spans: Vec<Value>,
+        #[serde(default)]
+        except: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AccountRule {
+    pub host: String,
+    pub user: String,
+    pub runtime: String,
+    #[serde(default)]
+    pub workers: Option<u64>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelLimit>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelLimit {
+    pub workers: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelRule {
+    pub family: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MixRow {
+    pub role: String,
+    pub class: String,
+    #[serde(default)]
+    pub models: Vec<MixOffer>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MixOffer {
+    pub model: String,
+    #[serde(default)]
+    pub accounts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SeatRule {
+    pub name: String,
+    pub role: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_v2_duration_forms() {
+        assert_eq!(parse_duration("30s"), Some(TimeDelta::seconds(30)));
+        assert_eq!(parse_duration("5m"), Some(TimeDelta::minutes(5)));
+        assert_eq!(parse_duration("2h"), Some(TimeDelta::hours(2)));
+        assert_eq!(parse_duration("1d"), Some(TimeDelta::days(1)));
+        assert_eq!(parse_duration(" 120 "), Some(TimeDelta::seconds(120)));
+        assert_eq!(parse_duration("0s"), None);
+        assert_eq!(parse_duration(""), None);
+        assert_eq!(parse_duration("5w"), None);
+        assert_eq!(parse_duration("-5m"), None);
+    }
+}

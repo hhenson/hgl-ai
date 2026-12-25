@@ -1,0 +1,1587 @@
+//! Unit tests for `units/watcher/` (no wall clock, no real processes, no sleeps).
+//!
+//! Carries the v2 logic tests from `fleet_health`, `fleet_priority`, `coord/fleet_health`,
+//! `coord/idle`, `coord/repo_idle`, `coord/operator`, `disk_watch`, `host_disk`,
+//! `timer/engine`, `install/doctor`, and `buildwatch`, plus every v3 stall kind and the
+//! unit's own proof (stalls on tick, none with limits raised).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use futures::StreamExt;
+use hgl_ai_kit::clock::{ScriptedClock, parse_stamp, utc_stamp};
+use hgl_ai_kit::hub::memory::MemoryHub;
+use hgl_ai_kit::{Clock, Draft, Hub};
+use hgl_ai_watcher::checks::buildwatch::{BuildCandidate, NotRunCause, candidate};
+use hgl_ai_watcher::checks::idle::{IdleSnapshot, RepoCursor};
+use hgl_ai_watcher::checks::operator::{LandAsk, OperatorInbox, Seen};
+use hgl_ai_watcher::checks::scheduler_logic::{
+    Hb, ScheduleState, SchedulerCheck, build_hb, scheduler_check_at,
+};
+use hgl_ai_watcher::checks::{
+    FirstSeen, check_forge_aside, check_not_run_wait, check_ready_stalled,
+    check_restart_and_reboot, check_scheduler_stale, check_schedules_missed, check_unread_inbox,
+    check_v3_workers, next_slot_after,
+};
+use hgl_ai_watcher::disk::{
+    self, AlertState, DiskLevel, HostDisk, HostTree, host_disks, human_bytes, largest, level,
+    over_budget,
+};
+use hgl_ai_watcher::fleet_health::priority_join::{
+    EndedInfo, SequencePriority, Shared as PriorityShared, TaskRecords, TreeInfo, join,
+};
+use hgl_ai_watcher::fleet_health::{
+    BridgeInstance, BuildStatus, BuilderRecord, BuilderRestarts, EvidenceGap, Finding,
+    HealthLimits, HostRecord, NightlyProblem, OutgoingBuilder, Platform, Power, PriorityAssignment,
+    RestartWindow, SeatActivity, SeatHeld, SeatRecord, SeatTurn, ShutdownRequeue, Snapshot,
+    Summary, TaskKey, assigned_idle_incident, check_builder, evaluate,
+};
+use hgl_ai_watcher::ledger::{self, LEDGER_KEY, Ledger};
+use hgl_ai_watcher::rules::{FleetRules, Hold, Holds, Limits, Rules, ScheduleKind};
+use hgl_ai_watcher::{command as cmd, schema, service};
+use serde_json::{Value, json};
+
+fn t(stamp: &str) -> DateTime<Utc> {
+    parse_stamp(stamp).unwrap()
+}
+
+fn default_health_limits() -> HealthLimits {
+    HealthLimits {
+        heartbeat_limit: Some(TimeDelta::minutes(5)),
+        drain_limit: Some(TimeDelta::minutes(30)),
+        requeue_window: Some(TimeDelta::hours(1)),
+        queue_limit: Some(TimeDelta::minutes(15)),
+        turn_timeout: Some(Duration::from_secs(7200)),
+        priority_idle: Some(TimeDelta::minutes(30)),
+        nightly: Some(TimeDelta::days(1)),
+    }
+}
+
+fn bridge_policy() -> FleetRules {
+    FleetRules {
+        bridge_hosts: BTreeMap::from([(
+            "bridge-a".into(),
+            BTreeSet::from(["w1".into(), "w2".into()]),
+        )]),
+        ..FleetRules::default()
+    }
+}
+
+fn seat_rec(name: &str) -> SeatRecord {
+    SeatRecord {
+        seat: name.into(),
+        role: "implementor".into(),
+        turn: None,
+        held: None,
+        activity: None,
+    }
+}
+
+fn bridge_rec(host: &str, id: &str, at: DateTime<Utc>, seats: &[&str]) -> HostRecord {
+    HostRecord {
+        host: host.into(),
+        main_node: false,
+        power: Power::Awake,
+        bridge: Some(BridgeInstance {
+            running_version: String::new(),
+            running_commit: None,
+            started_at: String::new(),
+            id: id.into(),
+            pid: 42,
+            upgrading: false,
+            draining_since: None,
+        }),
+        seats: seats.iter().map(|n| seat_rec(n)).collect(),
+        memcap_gb: 32,
+        work_root_free_gb: 100,
+        min_free_gb: None,
+        free_measured: true,
+        updated_at: utc_stamp(at),
+    }
+}
+
+fn builder_rec(label: &str) -> BuilderRecord {
+    BuilderRecord {
+        label: label.into(),
+        reachable: true,
+        state: "active".into(),
+        image_digest: None,
+        outgoing: None,
+        restart_window: None,
+        restarts: None,
+    }
+}
+
+fn run_rec(id: &str, status: BuildStatus, started: DateTime<Utc>) -> Summary {
+    Summary {
+        id: id.into(),
+        repo: "demo".into(),
+        host: "builder-a".into(),
+        status,
+        started_at: utc_stamp(started),
+    }
+}
+
+// --- v2 fleet_health tests ---
+
+#[test]
+fn healthy_fleet_produces_no_findings() {
+    let now = t("20261208T120000Z");
+    let snapshot = Snapshot {
+        bridges: vec![bridge_rec("bridge-a", "ab", now, &["w1", "w2"])],
+        builders: vec![builder_rec("builder-a")],
+        runs: vec![run_rec(
+            "20261208-100100-abcdef",
+            BuildStatus::Running,
+            now - TimeDelta::minutes(119),
+        )],
+        ..Snapshot::default()
+    };
+    let findings = evaluate(&bridge_policy(), &default_health_limits(), &snapshot, now);
+    assert!(findings.is_empty());
+}
+
+#[test]
+fn missing_policy_host_ignores_monitor_and_counts_seats_served_elsewhere() {
+    let now = t("20261208T120000Z");
+    let mut monitor = bridge_rec("bridge-a", "", now, &[]);
+    monitor.bridge = None;
+    monitor.memcap_gb = 0;
+    monitor.main_node = true;
+    let snapshot = Snapshot {
+        bridges: vec![monitor, bridge_rec("bridge-b", "ac", now, &["w2"])],
+        ..Snapshot::default()
+    };
+    let findings = evaluate(&bridge_policy(), &default_health_limits(), &snapshot, now);
+    assert_eq!(
+        findings,
+        vec![Finding::MissingBridge {
+            host: "bridge-a".into(),
+            unserved_seats: vec!["w1".into()],
+        }]
+    );
+    let stall = findings[0].to_stall(&default_health_limits(), now);
+    assert!(schema::accepts("evt.watcher.stall.v2", &stall.body));
+}
+
+#[test]
+fn five_minutes_is_stale_and_fresh_successor_restores_coverage() {
+    let now = t("20261208T120000Z");
+    let at = now - TimeDelta::minutes(5);
+    let mut snapshot = Snapshot {
+        bridges: vec![bridge_rec("bridge-a", "ab", at, &["w1", "w2"])],
+        ..Snapshot::default()
+    };
+    let limits = default_health_limits();
+    let findings = evaluate(&bridge_policy(), &limits, &snapshot, now);
+    assert_eq!(
+        findings,
+        vec![Finding::StaleBridge {
+            host: "bridge-a".into(),
+            last_heartbeat: at,
+            unserved_seats: vec!["w1".into(), "w2".into()],
+        }]
+    );
+    assert!(schema::accepts(
+        "evt.watcher.stall.v2",
+        &findings[0].to_stall(&limits, now).body
+    ));
+    snapshot.bridges.push(bridge_rec(
+        "bridge-a",
+        "ac",
+        at + TimeDelta::seconds(1),
+        &["w1", "w2"],
+    ));
+    assert!(evaluate(&bridge_policy(), &limits, &snapshot, now).is_empty());
+}
+
+#[test]
+fn drain_and_upgrade_are_stuck_only_after_limit() {
+    let now = t("20261208T120000Z");
+    let limits = default_health_limits();
+    for upgrading in [false, true] {
+        let since = now - TimeDelta::minutes(30);
+        let mut outgoing = bridge_rec("bridge-a", "ab", now, &["w1"]);
+        let instance = outgoing.bridge.as_mut().unwrap();
+        instance.upgrading = upgrading;
+        instance.draining_since = Some(utc_stamp(since));
+        let mut snapshot = Snapshot {
+            bridges: vec![outgoing, bridge_rec("bridge-a", "ac", now, &["w2"])],
+            ..Snapshot::default()
+        };
+        assert!(evaluate(&bridge_policy(), &limits, &snapshot, now).is_empty());
+        let since = since - TimeDelta::seconds(1);
+        snapshot.bridges[0].bridge.as_mut().unwrap().draining_since = Some(utc_stamp(since));
+        let findings = evaluate(&bridge_policy(), &limits, &snapshot, now);
+        assert_eq!(
+            findings,
+            vec![Finding::StuckBridge {
+                host: "bridge-a".into(),
+                instance: "ab".into(),
+                upgrading,
+                since,
+                last_heartbeat: now,
+                unserved_seats: vec!["w1".into()],
+            }]
+        );
+        assert!(schema::accepts(
+            "evt.watcher.stall.v2",
+            &findings[0].to_stall(&limits, now).body
+        ));
+    }
+}
+
+#[test]
+fn builder_drains_restart_window_restarts_requeues_and_builds() {
+    let now = t("20261208T120000Z");
+    let limits = default_health_limits();
+    let mut policy = bridge_policy();
+    let mut unknown = builder_rec("unknown");
+    unknown.state = "draining".into();
+    let mut planned = builder_rec("planned");
+    planned.state = "draining".into();
+    planned.reachable = false;
+    policy
+        .builder_drains
+        .insert("planned".into(), "maintenance".into());
+    let mut deploy = builder_rec("deploy");
+    deploy.state = "draining".into();
+    deploy.outgoing = Some(OutgoingBuilder { pid: 23, jobs: 1 });
+    let snapshot = Snapshot {
+        bridges: vec![bridge_rec("bridge-a", "ab", now, &["w1", "w2"])],
+        builders: vec![unknown, planned, deploy],
+        ..Snapshot::default()
+    };
+    let findings = evaluate(&policy, &limits, &snapshot, now);
+    assert_eq!(
+        findings,
+        vec![
+            Finding::NonActiveBuilder {
+                builder: "unknown".into(),
+                state: "draining".into()
+            },
+            Finding::UnreachableBuilder {
+                builder: "planned".into()
+            },
+        ]
+    );
+    for f in &findings {
+        assert!(schema::accepts(
+            "evt.watcher.stall.v2",
+            &f.to_stall(&limits, now).body
+        ));
+    }
+
+    // Restart window suppresses unreachable only inside [starts_at, ends_at).
+    let mut remote = builder_rec("remote");
+    remote.state = "draining".into();
+    remote.reachable = false;
+    remote.restart_window = Some(RestartWindow {
+        starts_at: now,
+        ends_at: now + TimeDelta::minutes(30),
+    });
+    let mut out = Vec::new();
+    check_builder(&FleetRules::default(), &remote, now - TimeDelta::seconds(1), &mut out);
+    assert_eq!(out.len(), 1);
+    out.clear();
+    check_builder(&FleetRules::default(), &remote, now, &mut out);
+    assert!(out.is_empty());
+    check_builder(&FleetRules::default(), &remote, now + TimeDelta::minutes(30), &mut out);
+    assert_eq!(out.len(), 1);
+
+    // Rising restart count >= 2 faults an idle builder.
+    let mut restarted = builder_rec("builder-a");
+    restarted.restarts = Some(BuilderRestarts::Systemd {
+        unit: "builder.service".into(),
+        nrestarts: 1,
+    });
+    let mut snap = Snapshot {
+        builders: vec![restarted],
+        ..Snapshot::default()
+    };
+    assert!(evaluate(&FleetRules::default(), &limits, &snap, now).is_empty());
+    snap.builders[0].restarts = Some(BuilderRestarts::Systemd {
+        unit: "builder.service".into(),
+        nrestarts: 2,
+    });
+    let findings = evaluate(&FleetRules::default(), &limits, &snap, now);
+    assert_eq!(findings.len(), 1);
+    assert!(schema::accepts(
+        "evt.watcher.stall.v2",
+        &findings[0].to_stall(&limits, now).body
+    ));
+
+    // Requeue window counts distinct builds per builder.
+    let ev = |builder: &str, id: &str, age: i64| ShutdownRequeue {
+        builder: builder.into(),
+        build_id: id.into(),
+        at: now - TimeDelta::seconds(age),
+    };
+    let mut snap = Snapshot {
+        shutdown_requeues: vec![
+            ev("builder-a", "20261208-115800-000001", 120),
+            ev("builder-a", "20261208-115800-000001", 60),
+            ev("builder-a", "20261208-105900-000002", 3601),
+            ev("builder-b", "20261208-115959-000003", 1),
+        ],
+        ..Snapshot::default()
+    };
+    assert!(evaluate(&FleetRules::default(), &limits, &snap, now).is_empty());
+    snap.shutdown_requeues
+        .push(ev("builder-a", "20261208-110000-000004", 3600));
+    let findings = evaluate(&FleetRules::default(), &limits, &snap, now);
+    assert_eq!(
+        findings,
+        vec![Finding::ShutdownRequeues {
+            builder: "builder-a".into(),
+            build_ids: vec![
+                "20261208-110000-000004".into(),
+                "20261208-115800-000001".into(),
+            ],
+        }]
+    );
+    assert!(schema::accepts(
+        "evt.watcher.stall.v2",
+        &findings[0].to_stall(&limits, now).body
+    ));
+
+    // Queued build > 15m and overdue running build > turn_timeout / local recipe timeout.
+    let cutoff = now - TimeDelta::minutes(15);
+    let snap = Snapshot {
+        runs: vec![
+            run_rec(
+                "20261208-114459-000001",
+                BuildStatus::Queued,
+                cutoff - TimeDelta::seconds(1),
+            ),
+            run_rec("20261208-114500-000002", BuildStatus::Queued, cutoff),
+            run_rec(
+                "20261208-095959-000003",
+                BuildStatus::Running,
+                now - TimeDelta::seconds(7201),
+            ),
+            run_rec(
+                "20261208-112959-000004",
+                BuildStatus::Running,
+                now - TimeDelta::seconds(1801),
+            ),
+        ],
+        local_run_timeouts: BTreeMap::from([(
+            "20261208-112959-000004".into(),
+            Duration::from_secs(1800),
+        )]),
+        ..Snapshot::default()
+    };
+    let findings = evaluate(&FleetRules::default(), &limits, &snap, now);
+    assert_eq!(findings.len(), 3);
+    for f in &findings {
+        assert!(schema::accepts(
+            "evt.watcher.stall.v2",
+            &f.to_stall(&limits, now).body
+        ));
+    }
+
+    // Nightly finding converts cleanly to evt.watcher.stall.v2.
+    let nightly = Finding::Nightly {
+        repo: "demo".into(),
+        due: 1_766_016_000,
+        platform: Platform::Macos,
+        head: None,
+        build_id: None,
+        problem: NightlyProblem::MissingStart,
+        refusal: None,
+    };
+    assert!(schema::accepts(
+        "evt.watcher.stall.v2",
+        &nightly.to_stall(&limits, now).body
+    ));
+}
+
+// --- v2 priority idle + fleet_priority::join tests ---
+
+#[test]
+fn priority_idle_threshold_clock_holds_and_missing_evidence() {
+    let now = t("20261209T120000Z");
+    let ago = |mins: i64, secs: i64| now - TimeDelta::minutes(mins) - TimeDelta::seconds(secs);
+    let limits = default_health_limits();
+    let rec = |name: &str, last: Option<DateTime<Utc>>| SeatRecord {
+        seat: name.into(),
+        role: "implementor".into(),
+        turn: None,
+        held: None,
+        activity: Some(SeatActivity {
+            observed_since: utc_stamp(ago(120, 0)),
+            last_turn_ended_at: last.map(utc_stamp),
+        }),
+    };
+    let host_with = |name: &str, at: DateTime<Utc>, seats: Vec<SeatRecord>| HostRecord {
+        seats,
+        ..bridge_rec(name, "h.1", at, &[])
+    };
+    let assign = |name: &str, issue: u64, assigned_at: DateTime<Utc>| PriorityAssignment {
+        task: TaskKey {
+            repo: "demo".into(),
+            issue,
+        },
+        seat: name.into(),
+        priority: "label priority".into(),
+        assignment: "note #7".into(),
+        assigned_at,
+        hold: None,
+        waits: Vec::new(),
+    };
+    let run = |bridges: Vec<HostRecord>, priority: Vec<PriorityAssignment>| {
+        let snap = Snapshot {
+            bridges,
+            priority,
+            ..Snapshot::default()
+        };
+        evaluate(&FleetRules::default(), &limits, &snap, now)
+    };
+
+    // Inclusive at 30m, healthy at 29m59s.
+    let at_n = run(
+        vec![host_with("h", now, vec![rec("w1", Some(ago(30, 0)))])],
+        vec![assign("w1", 365, ago(90, 0))],
+    );
+    assert_eq!(at_n.len(), 1);
+    assert_eq!(at_n[0].incident_key(), "assigned-idle:w1:demo#365:note #7");
+    assert!(schema::accepts(
+        "evt.watcher.stall.v2",
+        &at_n[0].to_stall(&limits, now).body
+    ));
+    assert!(
+        run(
+            vec![host_with("h", now, vec![rec("w1", Some(ago(29, 59)))])],
+            vec![assign("w1", 365, ago(90, 0))],
+        )
+        .is_empty()
+    );
+
+    // Running turn suppresses idle.
+    let mut busy = rec("w1", Some(ago(300, 0)));
+    busy.turn = Some(SeatTurn {
+        task: Some(TaskKey {
+            repo: "demo".into(),
+            issue: 365,
+        }),
+        review: false,
+        started_at: utc_stamp(ago(240, 0)),
+    });
+    assert!(
+        run(
+            vec![host_with("h", now, vec![busy])],
+            vec![assign("w1", 365, ago(400, 0))],
+        )
+        .is_empty()
+    );
+
+    // Covering hold suppresses idle.
+    let mut held = rec("w1", Some(ago(60, 0)));
+    held.held = Some(SeatHeld {
+        id: Some(3),
+        reason: "maintenance".into(),
+        queued: 1,
+    });
+    assert!(
+        run(
+            vec![host_with("h", now, vec![held])],
+            vec![assign("w1", 365, ago(90, 0))],
+        )
+        .is_empty()
+    );
+
+    // Missing activity evidence reports PriorityActivityUnknown after threshold.
+    let mut no_act = rec("w1", None);
+    no_act.activity = None;
+    let unknown = run(
+        vec![host_with("h", now, vec![no_act])],
+        vec![assign("w1", 365, ago(30, 0))],
+    );
+    assert!(matches!(
+        &unknown[..],
+        [Finding::PriorityActivityUnknown { .. }]
+    ));
+    assert!(schema::accepts(
+        "evt.watcher.stall.v2",
+        &unknown[0].to_stall(&limits, now).body
+    ));
+    assert_eq!(
+        assigned_idle_incident(
+            "w1",
+            &TaskKey {
+                repo: "demo".into(),
+                issue: 365
+            },
+            "note #7"
+        ),
+        "assigned-idle:w1:demo#365:note #7"
+    );
+
+    // Evidence gap produces PriorityEvidenceUnavailable.
+    let snap = Snapshot {
+        priority_gaps: vec![EvidenceGap {
+            reference: "demo#366".into(),
+            detail: "could not read".into(),
+        }],
+        ..Snapshot::default()
+    };
+    let gaps = evaluate(&FleetRules::default(), &limits, &snap, now);
+    assert_eq!(gaps.len(), 1);
+    assert!(schema::accepts(
+        "evt.watcher.stall.v2",
+        &gaps[0].to_stall(&limits, now).body
+    ));
+}
+
+#[test]
+fn fleet_priority_join_rules() {
+    let hosts = vec![bridge_rec("host-a", "h.1", t("20261209T120000Z"), &["w1"])];
+    let mut holds = Holds::default();
+    let tree = |seq: Option<u64>, handoff: Option<u64>| TreeInfo {
+        host: "host-a".into(),
+        seat: "w1".into(),
+        task: TaskKey {
+            repo: "demo".into(),
+            issue: 365,
+        },
+        review: false,
+        created_at: "20261209T100000Z".into(),
+        seq,
+        handoff_seq: handoff,
+    };
+    let shared = PriorityShared {
+        controller: "controller",
+        hosts: &hosts,
+        holds: &holds,
+    };
+    let a = join(
+        &shared,
+        &tree(Some(5), Some(9)),
+        TaskRecords {
+            open_issue: true,
+            priority_labels: vec!["priority".into()],
+            handoff_at: Some("20261209T113000Z".into()),
+            ..TaskRecords::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(a.priority, "label priority");
+    assert_eq!(a.assignment, "note #9");
+    assert_eq!(a.assigned_at, t("20261209T113000Z"));
+
+    // Ended assignment is stale until a later handoff.
+    assert!(
+        join(
+            &shared,
+            &tree(Some(5), Some(9)),
+            TaskRecords {
+                ended: Some(EndedInfo { seq: 9 }),
+                open_issue: true,
+                priority_labels: vec!["priority".into()],
+                ..TaskRecords::default()
+            }
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        join(
+            &shared,
+            &tree(Some(5), Some(12)),
+            TaskRecords {
+                ended: Some(EndedInfo { seq: 9 }),
+                open_issue: true,
+                sequence: Some(SequencePriority {
+                    level: "p1".into(),
+                    source: "owner".into(),
+                }),
+                ..TaskRecords::default()
+            }
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    // Hold on host-a is recorded; hold on host-b is not.
+    holds.holds.push(Hold {
+        id: 4,
+        host: Some("host-b".into()),
+        seats: Vec::new(),
+        reason: "other".into(),
+        by: "controller".into(),
+        at: "20261209T110000Z".into(),
+        until: None,
+        restart: false,
+        covers: None,
+    });
+    let shared2 = PriorityShared {
+        controller: "controller",
+        hosts: &hosts,
+        holds: &holds,
+    };
+    assert_eq!(
+        join(
+            &shared2,
+            &tree(Some(5), None),
+            TaskRecords {
+                open_issue: true,
+                priority_labels: vec!["priority".into()],
+                ..TaskRecords::default()
+            }
+        )
+        .unwrap()
+        .unwrap()
+        .hold,
+        None
+    );
+    holds.holds.push(Hold {
+        id: 5,
+        host: Some("host-a".into()),
+        seats: vec!["w1".into()],
+        reason: "deploy".into(),
+        by: "controller".into(),
+        at: "20261209T110000Z".into(),
+        until: None,
+        restart: false,
+        covers: None,
+    });
+    let shared3 = PriorityShared {
+        controller: "controller",
+        hosts: &hosts,
+        holds: &holds,
+    };
+    assert!(
+        join(
+            &shared3,
+            &tree(Some(5), None),
+            TaskRecords {
+                open_issue: true,
+                priority_labels: vec!["priority".into()],
+                ..TaskRecords::default()
+            }
+        )
+        .unwrap()
+        .unwrap()
+        .hold
+        .is_some()
+    );
+}
+
+// --- v2 disk_watch + host_disk tests ---
+
+#[test]
+fn disk_levels_alert_state_largest_and_over_budget() {
+    assert_eq!(level(500, 200), None);
+    assert_eq!(level(399, 200), Some(DiskLevel::Low));
+    assert_eq!(level(199, 200), Some(DiskLevel::Critical));
+    assert_eq!(level(0, 0), None);
+
+    let hour = Duration::from_secs(3600);
+    let mut st = AlertState::default();
+    assert!(!st.due(None, 0, hour));
+    assert!(st.due(Some(DiskLevel::Low), 0, hour));
+    st.delivered(Some(DiskLevel::Low), 100);
+    assert!(!st.due(Some(DiskLevel::Low), 3699, hour));
+    assert!(st.due(Some(DiskLevel::Low), 3700, hour));
+    assert!(st.due(Some(DiskLevel::Critical), 101, hour));
+    st.delivered(Some(DiskLevel::Critical), 101);
+    assert!(st.due(Some(DiskLevel::Low), 102, hour));
+    assert!(st.due(None, 102, hour));
+
+    let now = t("20261130T120000Z");
+    let mk = |host: &str, free: u64, min: Option<u64>, at: &str, measured: bool| HostRecord {
+        host: host.into(),
+        work_root_free_gb: free,
+        min_free_gb: min,
+        free_measured: measured,
+        updated_at: at.into(),
+        ..HostRecord::default()
+    };
+    let disks = host_disks(
+        &[
+            mk("hub", 500, Some(200), "20261130T115000Z", true),
+            mk("hub", 300, Some(200), "20261130T115900Z", true),
+            mk("old", 1, Some(200), "20261130T100000Z", true),
+            mk("legacy", 150, None, "20261130T115900Z", true),
+            mk("off", 0, Some(0), "20261130T115900Z", true),
+            mk("unread", 0, Some(200), "20261130T115900Z", false),
+        ],
+        100,
+        now,
+        Some(TimeDelta::minutes(30)),
+    );
+    assert_eq!(
+        disks,
+        vec![
+            HostDisk {
+                host: "hub".into(),
+                free_gb: 300,
+                min_free_gb: 200,
+                updated_at: Some("20261130T115900Z".into()),
+            },
+            HostDisk {
+                host: "legacy".into(),
+                free_gb: 150,
+                min_free_gb: 100,
+                updated_at: Some("20261130T115900Z".into()),
+            },
+        ]
+    );
+
+    // largest and over_budget compare `build_bytes` from `doc.state.host.trees`.
+    let trees = vec![
+        HostTree {
+            host: "h".into(),
+            label: "h=demo=1".into(),
+            size_bytes: 9_000_000_000,
+            build_bytes: Some(3_000_000_000),
+        },
+        HostTree {
+            host: "h".into(),
+            label: "h=demo=2".into(),
+            size_bytes: 5_000_000_000,
+            build_bytes: Some(60_000_000_000),
+        },
+        HostTree {
+            host: "h".into(),
+            label: "h=demo=3".into(),
+            size_bytes: 70_000_000_000,
+            build_bytes: None,
+        },
+    ];
+    assert_eq!(largest(&trees, 2)[0].0, "h=demo=3");
+    assert_eq!(over_budget(&trees, 50, 5), vec![("h=demo=2".into(), 60_000_000_000)]);
+    assert_eq!(human_bytes(60_000_000_000), "60.0 GB");
+}
+
+// --- v2 coord/idle + coord/repo_idle + coord/operator + buildwatch + timer/doctor tests ---
+
+#[test]
+fn idle_snapshot_and_repo_cursor_behavior() {
+    let start = t("20260401T080000Z");
+    let mut host = bridge_rec("host-a", "h.1", start, &["w1", "w2"]);
+    let mut snap = IdleSnapshot::default();
+    let max_gap = Some(TimeDelta::minutes(10));
+    let busy = BTreeSet::from(["w2".into()]);
+    let excl = BTreeSet::new();
+    snap.observe(start, max_gap, &[host.clone()], &busy, &excl);
+    assert_eq!(snap.seats.keys().cloned().collect::<Vec<_>>(), vec!["w1"]);
+
+    // Turn ends idleness; sleep ends idleness; gap restarts idleness.
+    host.seats[0].turn = Some(SeatTurn {
+        task: None,
+        review: false,
+        started_at: utc_stamp(start),
+    });
+    snap.observe(start + TimeDelta::minutes(5), max_gap, &[host.clone()], &busy, &excl);
+    assert!(snap.seats.is_empty());
+    host.seats[0].turn = None;
+    snap.observe(start + TimeDelta::minutes(10), max_gap, &[host.clone()], &busy, &excl);
+    assert_eq!(snap.seats["w1"].since, "20260401T081000Z");
+
+    // Excluded seat drops immediately.
+    let excl_w1 = BTreeSet::from(["w1".into()]);
+    snap.observe(start + TimeDelta::minutes(15), max_gap, &[host], &busy, &excl_w1);
+    assert!(!snap.seats.contains_key("w1"));
+
+    // RepoCursor resets on inactive observation or gap.
+    let mut cursor = RepoCursor::default();
+    let gap = TimeDelta::seconds(120);
+    assert!(cursor.observe(start, true, gap, 1));
+    assert!(cursor.observe(start + TimeDelta::minutes(1), false, gap, 2));
+    assert!(cursor.active.is_none());
+    assert!(!cursor.observe(start, true, gap, 1));
+    assert!(cursor.observe(start + TimeDelta::minutes(2), true, gap, 3));
+    assert!(cursor.observe(start + TimeDelta::minutes(5), true, gap, 4));
+    assert_eq!(cursor.active.unwrap().since, start + TimeDelta::minutes(5));
+}
+
+#[test]
+fn operator_inbox_tracks_silent_asks_and_resolution() {
+    let start = t("20261206T000000Z");
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ask = |seq: u64| LandAsk {
+        seq,
+        repo: "alpha".into(),
+        pr: 7,
+        head: head.into(),
+        asked_at: "20261206T000000Z".into(),
+    };
+    let silent = TimeDelta::minutes(20);
+    let at = OperatorInbox::observe(
+        "s1".into(),
+        vec![ask(10)],
+        start + TimeDelta::seconds(1200),
+        (9, None),
+        |_| Seen::Current,
+        None,
+    );
+    assert_eq!(at.due(silent).count(), 0);
+    let mut over = OperatorInbox::observe(
+        "s1".into(),
+        vec![ask(10)],
+        start + TimeDelta::seconds(1201),
+        (9, None),
+        |_| Seen::Unknown,
+        Some(&at),
+    );
+    assert_eq!(over.due(silent).map(|a| a.seq).collect::<Vec<_>>(), vec![10]);
+    over.resolve(10);
+    let after = OperatorInbox::observe(
+        "s1".into(),
+        vec![ask(10)],
+        start + TimeDelta::seconds(1800),
+        (9, None),
+        |_| Seen::Unknown,
+        Some(&over),
+    );
+    assert!(after.open.is_empty());
+    let mut alerted = OperatorInbox::observe(
+        "s1".into(),
+        vec![ask(11)],
+        start + TimeDelta::seconds(1800),
+        (9, None),
+        |_| Seen::Current,
+        None,
+    );
+    alerted.mark_alerted(11);
+    assert_eq!(alerted.due(silent).count(), 0);
+}
+
+#[test]
+fn scheduler_logic_and_buildwatch_candidate() {
+    let st = ScheduleState {
+        name: "watch".into(),
+        next: Some(300),
+    };
+    assert!(!st.is_overdue(200));
+    assert!(st.is_overdue(305));
+    let hb = build_hb("host-1:7", 3, 200, std::slice::from_ref(&st));
+    assert_eq!(
+        scheduler_check_at(None, &[], 1000, 120),
+        SchedulerCheck::Missing { schedules: 0 }
+    );
+    assert_eq!(
+        scheduler_check_at(Some(&hb), std::slice::from_ref(&st), 250, 120),
+        SchedulerCheck::Ok {
+            instance: "host-1:7".into(),
+            lease: 3,
+            armed: 1,
+        }
+    );
+    assert_eq!(
+        scheduler_check_at(
+            Some(&Hb { at: 305, ..hb.clone() }),
+            std::slice::from_ref(&st),
+            310,
+            120
+        ),
+        SchedulerCheck::Overdue {
+            instance: "host-1:7".into(),
+            overdue: vec!["watch".into()],
+        }
+    );
+    assert!(matches!(
+        scheduler_check_at(Some(&hb), &[st], 200 + 121, 120),
+        SchedulerCheck::Stale { age: 121, .. }
+    ));
+
+    // next_slot_after for Every and At.
+    assert_eq!(
+        next_slot_after(&ScheduleKind::Every { period: 300, offset: 0 }, 300),
+        Some(600)
+    );
+    assert_eq!(next_slot_after(&ScheduleKind::At { at: 500 }, 400), Some(500));
+    assert_eq!(next_slot_after(&ScheduleKind::At { at: 500 }, 500), None);
+
+    // buildwatch candidate filter.
+    let repos = vec!["alpha".into()];
+    let good = BuildCandidate {
+        id: "20261218-120000-abcdef".into(),
+        repo: "alpha".into(),
+        status: BuildStatus::Fail,
+        not_run_cause: None,
+        dirty: false,
+    };
+    assert!(candidate(&repos, "20261218-120000-abcdef", &good));
+    assert!(!candidate(
+        &repos,
+        "20261218-120000-abcdef",
+        &BuildCandidate {
+            status: BuildStatus::NotRun,
+            not_run_cause: Some(NotRunCause::InvalidRequest),
+            ..good.clone()
+        }
+    ));
+    assert!(!candidate(
+        &repos,
+        "20261218-120000-abcdef",
+        &BuildCandidate {
+            dirty: true,
+            ..good
+        }
+    ));
+}
+
+// --- v3 stall kinds + ledger + end-to-end service on MemoryHub ---
+
+#[test]
+fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised() {
+    let now = t("20261220T120000Z");
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let main = "dd89230b3cad6c215c3fa63ace259db25906413a";
+    let mut rules_val = json!({
+        "dispatch_hold": {
+            "next": 10,
+            "holds": [{
+                "id": 6,
+                "host": "host-a",
+                "reason": "kernel reboot",
+                "by": "deploy",
+                "at": "20261220T100000Z",
+                "restart": true
+            }]
+        },
+        "schedules": {
+            "nightly": {
+                "name": "nightly",
+                "spec": { "schedule": { "every": { "period": 300, "offset": 0 } }, "not_after": 300, "grace": 60 },
+                "by": "owner",
+                "at": "20261220T110000Z"
+            }
+        },
+        "tasks_in_hand": 4,
+        "accounts": {
+            "acct-a": { "host": "host-a", "user": "hgl", "runtime": "claude", "workers": 4 }
+        },
+        "models": {
+            "model-a": { "family": "claude" }
+        },
+        "mix": [{
+            "role": "impl",
+            "class": "standard",
+            "models": [{ "model": "model-a", "accounts": ["acct-a"] }]
+        }],
+        "stall_limits": {
+            "stale_bridge": "5m",
+            "stuck_bridge": "30m",
+            "ready_stalled": "15m",
+            "operator_silent": "20m",
+            "not_run_wait": "10m",
+            "scheduler_stale": "2m",
+            "schedule_missed": "10m",
+            "restart_hold": "15m",
+            "reboot_pending": "15m",
+            "forge_aside": "10m",
+            "controller_inbox_overdue": "20m",
+            "controller_inbox_alert_every": "1h",
+            "min_free_gb": 200,
+            "disk_alert_every": "1h",
+            "unbound_work": "15m",
+            "bound_after_task": "15m",
+            "handover": "15m",
+            "round_end_owed": "15m"
+        }
+    });
+    let rules = Rules::from_value(&rules_val).unwrap();
+    let limits = rules.limits();
+
+    // 1. ready_stalled (review + landing)
+    let prs = vec![
+        json!({
+            "repo": "demo", "number": 10, "head": head, "draft": false,
+            "waits": { "on": "review", "since": "20261220T110000Z" },
+            "unread_ready": { "head": head, "at": "20261220T110000Z" },
+            "folded": { "place": 1, "id": "e1" }
+        }),
+        json!({
+            "repo": "demo", "number": 11, "head": head, "draft": false,
+            "waits": { "on": "landing", "since": "20261220T110000Z" },
+            "folded": { "place": 2, "id": "e2" }
+        }),
+        json!({
+            "repo": "demo", "number": 12, "head": head, "draft": false,
+            "gate_main": main,
+            "waits": {
+                "on": "gate", "since": "20261220T110000Z", "result": "not-run",
+                "main": main,
+                "platforms": [
+                    { "work": "build", "platform": "linux-arm64", "id": "20261220-110000-0a0b0c", "reason": "no builder", "cause": "no-builder" }
+                ]
+            },
+            "gate_held": [
+                { "work": "build", "platform": "linux-x86_64", "id": "20261220-100000-ffffff", "reason": "old main", "main": head, "since": "20261220T100000Z" }
+            ],
+            "folded": { "place": 3, "id": "e3" }
+        }),
+    ];
+    let ready = check_ready_stalled(&prs, &limits, now);
+    assert_eq!(ready.len(), 2);
+    assert!(ready.iter().all(|s| schema::accepts("evt.watcher.stall.v2", &s.body)));
+    assert!(ready.iter().any(|s| s.body["on"] == "landing"));
+    assert!(ready.iter().any(|s| s.body.get("on").is_none()));
+
+    // 2. not_run_wait: build, run (v2 seat + v3 parts), and gate (ignores gate_held)
+    let seats = vec![
+        json!({
+            "seat": "impl-1", "role": "implementor", "runtime": "codex", "family": "gpt", "model": "model-a",
+            "waits": { "on": "build", "result": "not-run", "ask": "a1", "build_id": "20261220-110000-111111", "builder": "b1", "reason": "none", "since": "20261220T110000Z" },
+            "folded": { "place": 1, "id": "s1" }
+        }),
+        json!({
+            "parts": { "kind": "worker", "role": "impl", "repo": "demo", "issue": 20 },
+            "role": "implementor", "runtime": "claude", "family": "claude", "model": "model-a",
+            "task": { "repo": "demo", "issue": 20 },
+            "binding": { "number": 1, "host": "host-a", "account": "acct-a", "model": "model-a" },
+            "waits": { "on": "test", "result": "not-run", "ask": "a2", "run_id": "20261220-110000-222222", "tester": "t1", "reason": "none", "since": "20261220T110000Z" },
+            "folded": { "place": 2, "id": "s2" }
+        }),
+        json!({
+            "parts": { "kind": "worker", "role": "impl", "repo": "demo", "issue": 21 },
+            "role": "implementor", "runtime": "claude", "family": "claude", "model": "model-a",
+            "task": { "repo": "demo", "issue": 21 },
+            "binding": { "number": 1, "host": "host-a", "account": "acct-a", "model": "model-a" },
+            "state": "cleared",
+            "pending": [{ "number": 1, "host": "host-b" }],
+            "folded": { "place": 3, "id": "s3" }
+        }),
+        json!({
+            "parts": { "kind": "control", "name": "controller" },
+            "role": "controller", "runtime": "claude", "family": "claude", "model": "model-a",
+            "state": "waiting",
+            "waits": { "on": "seat", "since": "20261220T110000Z" },
+            "folded": { "place": 4, "id": "s4" }
+        }),
+    ];
+    let not_run = check_not_run_wait(&seats, &prs, &limits, now);
+    assert_eq!(not_run.len(), 3);
+    for s in &not_run {
+        assert!(schema::accepts("evt.watcher.stall.v2", &s.body), "{}", s.body);
+    }
+    let gate_stall = not_run.iter().find(|s| s.body["target"] == "gate").unwrap();
+    assert_eq!(gate_stall.gate_ids, vec!["20261220-110000-0a0b0c"]);
+    assert!(gate_stall.body.get("seat").is_none());
+    assert!(gate_stall.body.get("parts").is_none());
+
+    // 3. scheduler_stale (stale & missing) and schedule_missed
+    let mut fs = FirstSeen::new();
+    let stale_hb = json!({
+        "instance": "host-1:9", "lease": 4, "at": "20261220T115000Z",
+        "schedules": 1, "armed": 1, "overdue": 0
+    });
+    let s_stale = check_scheduler_stale(Some(&stale_hb), &limits, now, &mut fs).unwrap();
+    assert!(schema::accepts("evt.watcher.stall.v2", &s_stale.body));
+    let s_missing = check_scheduler_stale(None, &limits, now, &mut fs).unwrap();
+    assert!(schema::accepts("evt.watcher.stall.v2", &s_missing.body));
+    assert_eq!(s_missing.body["instance"], Value::Null);
+    let missed = check_schedules_missed(&rules, &limits, &BTreeMap::new(), now);
+    assert_eq!(missed.len(), 1);
+    assert!(schema::accepts("evt.watcher.stall.v2", &missed[0].body));
+
+    // 4. restart_hold, reboot_pending, disk
+    let hosts = vec![json!({
+        "host": "host-a",
+        "boot": "20261220T040000Z",
+        "work_root_free_gb": 50,
+        "min_free_gb": 200,
+        "free_measured": true,
+        "updated_at": "20261220T115900Z",
+        "drain": { "hold": 6, "boot": "20261220T040000Z", "outcome": "stopped" },
+        "folded": { "place": 10, "id": "h1" }
+    })];
+    let rr = check_restart_and_reboot(&rules, &hosts, &limits, now, &mut fs);
+    assert_eq!(rr.len(), 2);
+    assert!(rr.iter().all(|s| schema::accepts("evt.watcher.stall.v2", &s.body)));
+    let disks = disk::check_hosts(&hosts, &limits, now);
+    assert_eq!(disks.len(), 1);
+    assert_eq!(disks[0].body["level"], "critical");
+    assert!(schema::accepts("evt.watcher.stall.v2", &disks[0].body));
+
+    // 5. forge_aside
+    let forge = json!({
+        "unit": "forge",
+        "overrides": [{ "request": "ov-1", "way": "skip", "outcome": "done", "place": { "stream": "EVT", "seq": 100 }, "time": "20261220T110000Z" }],
+        "aside": [{
+            "message": { "env": { "id": "msg-1", "kind": "evt.lander.landed", "v": 1, "time": "20261220T105900Z", "sender": "lander" }, "body": {} },
+            "place": { "stream": "EVT", "seq": 99 },
+            "since": { "stream": "EVT", "seq": 100 },
+            "skip": "ov-1"
+        }],
+        "folded": { "place": 100, "id": "ov-1" }
+    });
+    let fa = check_forge_aside(Some(&forge), &limits, now, &mut fs);
+    assert_eq!(fa.len(), 1);
+    assert!(schema::accepts("evt.watcher.stall.v2", &fa[0].body));
+
+    // 6. unread_inbox
+    let inbox = check_unread_inbox(&seats, &[], &rules, &limits, now);
+    assert_eq!(inbox.len(), 1);
+    assert!(schema::accepts("evt.watcher.stall.v2", &inbox[0].body));
+
+    // 7. v3 workers: unbound_work, bound_after_task, handover_open, round_end_owed
+    let tasks = vec![
+        json!({
+            "repo": "demo", "issue": 100,
+            "queue": { "priority": false, "created_at": "2026-12-20T11:00:00Z" },
+            "folded": { "place": 1, "id": "t1" }
+        }),
+        json!({
+            "repo": "demo", "issue": 21,
+            "closed_at": "2026-12-20T11:00:00Z",
+            "state": { "name": "DONE", "since": "20261220T110000Z", "place": 2 },
+            "folded": { "place": 2, "id": "t2" }
+        }),
+        json!({
+            "repo": "demo", "issue": 20,
+            "state": { "name": "WAITING", "for": "push", "detail": "round end", "since": "20261220T110000Z", "place": 3 },
+            "workers": [{
+                "worker": { "kind": "worker", "role": "impl", "repo": "demo", "issue": 20 },
+                "number": 2, "host": "host-b", "account": "acct-a", "model": "model-a"
+            }],
+            "folded": { "place": 3, "id": "t3" }
+        }),
+    ];
+    let v3 = check_v3_workers(&tasks, &seats, &rules, &limits, now, &mut fs);
+    let kinds: BTreeSet<&str> = v3.iter().map(|s| s.body["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        BTreeSet::from(["unbound_work", "bound_after_task", "handover_open", "round_end_owed"])
+    );
+    for s in &v3 {
+        assert!(schema::accepts("evt.watcher.stall.v2", &s.body), "{}", s.body);
+    }
+
+    // Raising every limit in doc.rules clears every timed stall!
+    for k in [
+        "ready_stalled",
+        "operator_silent",
+        "not_run_wait",
+        "scheduler_stale",
+        "schedule_missed",
+        "restart_hold",
+        "reboot_pending",
+        "forge_aside",
+        "controller_inbox_overdue",
+        "unbound_work",
+        "bound_after_task",
+        "handover",
+        "round_end_owed",
+    ] {
+        rules_val["stall_limits"][k] = json!("10d");
+    }
+    let raised = Rules::from_value(&rules_val).unwrap().limits();
+    assert!(check_ready_stalled(&prs, &raised, now).is_empty());
+    assert!(check_not_run_wait(&seats, &prs, &raised, now).is_empty());
+    assert!(check_scheduler_stale(Some(&stale_hb), &raised, now, &mut fs).is_none());
+    assert!(check_schedules_missed(&rules, &raised, &BTreeMap::new(), now).is_empty());
+    assert!(check_restart_and_reboot(&rules, &hosts, &raised, now, &mut fs).is_empty());
+    assert!(check_forge_aside(Some(&forge), &raised, now, &mut fs).is_empty());
+    assert!(check_unread_inbox(&seats, &[], &rules, &raised, now).is_empty());
+    assert!(check_v3_workers(&tasks, &seats, &rules, &raised, now, &mut fs).is_empty());
+}
+
+/// Gate `not_run_wait` ledger rule: deduplicates same ids, reopens when a new work id
+/// appears on the same `(repo, pr, head, main)` without the wait ending, and drops when gone.
+#[tokio::test]
+async fn gate_not_run_wait_reopens_on_new_work_id_and_deduplicates_replays() {
+    let clock = ScriptedClock::new(t("20261220T120000Z"));
+    let mem = MemoryHub::new(Arc::new(clock.clone()));
+    let hub = mem.connect("watcher");
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let main = "dd89230b3cad6c215c3fa63ace259db25906413a";
+    let limits = Limits {
+        not_run_wait: Some(TimeDelta::minutes(5)),
+        ..Limits::default()
+    };
+    let make_pr = |ids: &[&str]| {
+        let platforms: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                json!({
+                    "work": "build", "platform": "linux-arm64", "id": id,
+                    "reason": "no builder", "cause": "no-builder"
+                })
+            })
+            .collect();
+        vec![json!({
+            "repo": "demo", "number": 42, "head": head, "draft": false,
+            "waits": {
+                "on": "gate", "since": "20261220T110000Z", "result": "not-run",
+                "main": main, "platforms": platforms
+            },
+            "folded": { "place": 1, "id": "p1" }
+        })]
+    };
+    let mut sub = mem
+        .connect("state")
+        .consume("gate-check", &["evt.watcher.stall".to_owned()])
+        .await
+        .unwrap();
+
+    // Tick 1: work A -> publishes once.
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    let s1 = check_not_run_wait(
+        &[],
+        &make_pr(&["20261220-110000-aaaaaa"]),
+        &limits,
+        clock.now(),
+    );
+    assert_eq!(
+        ledger::publish_stalls(&hub, &mut l, rev, &s1, clock.now(), false)
+            .await
+            .unwrap(),
+        1
+    );
+    let d1 = sub.next().await.unwrap().unwrap();
+    d1.ack().await.unwrap();
+    let id1 = d1.message.unwrap().env.id;
+
+    // Tick 2: same work A -> silent.
+    clock.advance(TimeDelta::minutes(5));
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    assert_eq!(
+        ledger::publish_stalls(&hub, &mut l, rev, &s1, clock.now(), false)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Tick 3: new work B joins without wait ending -> reopens with a new event id.
+    clock.advance(TimeDelta::minutes(5));
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    let s3 = check_not_run_wait(
+        &[],
+        &make_pr(&["20261220-110000-aaaaaa", "20261220-111000-bbbbbb"]),
+        &limits,
+        clock.now(),
+    );
+    assert_eq!(
+        ledger::publish_stalls(&hub, &mut l, rev, &s3, clock.now(), false)
+            .await
+            .unwrap(),
+        1
+    );
+    let d2 = sub.next().await.unwrap().unwrap();
+    d2.ack().await.unwrap();
+    assert_ne!(d2.message.unwrap().env.id, id1);
+
+    // Tick 4: only work B remains (A settled) -> already named, silent!
+    clock.advance(TimeDelta::minutes(5));
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    let s4 = check_not_run_wait(
+        &[],
+        &make_pr(&["20261220-111000-bbbbbb"]),
+        &limits,
+        clock.now(),
+    );
+    assert_eq!(
+        ledger::publish_stalls(&hub, &mut l, rev, &s4, clock.now(), false)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Tick 5: wait clears -> ledger drops key.
+    clock.advance(TimeDelta::minutes(5));
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    assert_eq!(
+        ledger::publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
+            .await
+            .unwrap(),
+        0
+    );
+    let (saved, _) = ledger::load(&hub).await.unwrap();
+    assert!(saved.active.is_empty());
+}
+
+/// Multi-part `doc.state.unit.forge` assembly and `withdrawn: true` handling.
+#[tokio::test]
+async fn multipart_forge_unit_document_is_assembled_and_withdrawn_ignored() {
+    let clock = ScriptedClock::new(t("20261220T120000Z"));
+    let mem = MemoryHub::new(Arc::new(clock));
+    let state = mem.connect("state");
+    let watcher = mem.connect("watcher");
+    let set_id = "a".repeat(64);
+    let part1 = json!({
+        "unit": "forge",
+        "parts": 2,
+        "set_id": set_id,
+        "overrides": [{ "request": "ov-1", "way": "skip", "outcome": "done", "place": { "stream": "EVT", "seq": 10 }, "time": "20261220T110000Z" }],
+        "aside": [],
+        "folded": { "place": 10, "id": "ov-1" }
+    });
+    let part2 = json!({
+        "unit": "forge",
+        "part": 2,
+        "set_id": set_id,
+        "overrides": [],
+        "aside": [{
+            "message": { "env": { "id": "m-part2", "kind": "evt.lander.landed", "v": 1, "time": "20261220T105000Z", "sender": "lander" }, "body": {} },
+            "place": { "stream": "EVT", "seq": 9 },
+            "since": { "stream": "EVT", "seq": 10 },
+            "skip": "ov-1"
+        }],
+        "folded": { "place": 10, "id": "ov-1" }
+    });
+    state.doc_create("doc.state.unit.forge", part1).await.unwrap();
+    state.doc_create("doc.state.unit.forge.2", part2).await.unwrap();
+    let merged = ledger::read_unit_doc(&watcher, "forge")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged["aside"].as_array().unwrap().len(), 1);
+    assert_eq!(merged["aside"][0]["message"]["env"]["id"], "m-part2");
+}
+
+/// Service proof on MemoryHub: tick publishes one stall per condition, second tick stays
+/// silent, raised limits clear, host write triggers `scheduler_stale` without a tick, and
+/// `watcher check` is read-only.
+#[tokio::test]
+async fn service_tick_host_trigger_raised_limits_and_check_command() {
+    let clock = ScriptedClock::new(t("20261220T120000Z"));
+    let mem = MemoryHub::new(Arc::new(clock.clone()));
+    let rules_hub = mem.connect("rules");
+    let state_hub = mem.connect("state");
+    let sched_hub = mem.connect("scheduler");
+    let watcher_hub: Arc<dyn Hub> = Arc::new(mem.connect("watcher"));
+
+    let rules = json!({
+        "stall_limits": {
+            "scheduler_stale": "2m",
+            "ready_stalled": "15m"
+        }
+    });
+    let r_rev = rules_hub.doc_create("doc.rules.rules", rules).await.unwrap();
+    let hb_rev = sched_hub
+        .doc_create(
+            "doc.scheduler.heartbeat",
+            json!({
+                "instance": "host-1:42",
+                "lease": 1,
+                "at": "20261220T115900Z",
+                "schedules": 1,
+                "armed": 1,
+                "overdue": 0
+            }),
+        )
+        .await
+        .unwrap();
+    let host_rev = state_hub
+        .doc_create(
+            "doc.state.host.host-a",
+            json!({
+                "host": "host-a",
+                "updated_at": "20261220T115900Z",
+                "folded": { "place": 1, "id": "h1" }
+            }),
+        )
+        .await
+        .unwrap();
+    state_hub
+        .doc_create(
+            "doc.state.pr.demo.5",
+            json!({
+                "repo": "demo", "number": 5,
+                "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+                "draft": false,
+                "waits": { "on": "review", "since": "20261220T110000Z" },
+                "folded": { "place": 2, "id": "p5" }
+            }),
+        )
+        .await
+        .unwrap();
+
+    // `watcher check` finds ready_stalled, publishes nothing, writes no ledger.
+    let err = cmd::run_check(watcher_hub.as_ref()).await.unwrap_err();
+    let with_val = err.downcast_ref::<hgl_ai_kit::command::WithValue>().unwrap();
+    assert_eq!(with_val.value.as_array().unwrap().len(), 1);
+    assert_eq!(with_val.value[0]["kind"], "ready_stalled");
+    assert!(watcher_hub.doc_get(LEDGER_KEY).await.unwrap().is_none());
+
+    // Start the watcher service.
+    let mut stalls = state_hub
+        .consume("test-stalls", &["evt.watcher.stall".to_owned()])
+        .await
+        .unwrap();
+    let mut running = service::start(watcher_hub.clone()).await.unwrap();
+
+    // Tick 1: publishes ready_stalled once (heartbeat is fresh at 115900Z).
+    let tick = |seq: u64, at: DateTime<Utc>| {
+        json!({
+            "schedule": "watch",
+            "seq": seq,
+            "due": utc_stamp(at),
+            "not_after": utc_stamp(at + TimeDelta::minutes(5)),
+        })
+    };
+    sched_hub
+        .publish(Draft::new("evt.scheduler.tick", tick(1, clock.now())).id("tick-1"))
+        .await
+        .unwrap();
+    let d = stalls.next().await.unwrap().unwrap();
+    d.ack().await.unwrap();
+    assert_eq!(d.message.unwrap().body["kind"], "ready_stalled");
+
+    // Advance clock past scheduler_stale (5m) and write a doc.state.host update with NO tick!
+    clock.advance(TimeDelta::minutes(5));
+    state_hub
+        .doc_update(
+            "doc.state.host.host-a",
+            json!({
+                "host": "host-a",
+                "updated_at": utc_stamp(clock.now()),
+                "folded": { "place": 3, "id": "h2" }
+            }),
+            host_rev,
+        )
+        .await
+        .unwrap();
+    let d_hb = stalls.next().await.unwrap().unwrap();
+    d_hb.ack().await.unwrap();
+    assert_eq!(d_hb.message.unwrap().body["kind"], "scheduler_stale");
+
+    // Raise limits and refresh heartbeat: check is healthy (exit 0) and tick clears ledger.
+    let _ = sched_hub
+        .doc_update(
+            "doc.scheduler.heartbeat",
+            json!({
+                "instance": "host-1:42",
+                "lease": 1,
+                "at": utc_stamp(clock.now()),
+                "schedules": 1,
+                "armed": 1,
+                "overdue": 0
+            }),
+            hb_rev,
+        )
+        .await
+        .unwrap();
+    rules_hub
+        .doc_update(
+            "doc.rules.rules",
+            json!({
+                "stall_limits": {
+                    "scheduler_stale": "10d",
+                    "ready_stalled": "10d"
+                }
+            }),
+            r_rev,
+        )
+        .await
+        .unwrap();
+    let done = cmd::run_check(watcher_hub.as_ref()).await.unwrap();
+    assert_eq!(done.value, json!([]));
+    assert_eq!(done.text, "fleet healthy\n");
+
+    sched_hub
+        .publish(Draft::new("evt.scheduler.tick", tick(2, clock.now())).id("tick-2"))
+        .await
+        .unwrap();
+    running
+        .wait(|s| s.handled.iter().any(|(_, id, _)| id == "tick-2"))
+        .await;
+    let (saved, _) = ledger::load(watcher_hub.as_ref()).await.unwrap();
+    assert!(saved.active.is_empty());
+
+    running.stop().await.unwrap();
+}
+
+/// Ledger reconciliation: recurrence after clearing gets a new event_id, healthy tick
+/// creates no ledger document.
+#[tokio::test]
+async fn ledger_suppresses_repeats_and_reissues_after_clearing() {
+    let clock = ScriptedClock::new(t("20261220T120000Z"));
+    let mem = MemoryHub::new(Arc::new(clock.clone()));
+    let hub = mem.connect("watcher");
+
+    // Healthy tick writes no ledger.
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    assert_eq!(
+        ledger::publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(hub.doc_get(LEDGER_KEY).await.unwrap().is_none());
+
+    // Fault appears -> published once, second tick silent, clears, returns -> new id.
+    let stall = Finding::MissingBridge {
+        host: "host-a".into(),
+        unserved_seats: vec!["w1".into()],
+    }
+    .to_stall(&HealthLimits::default(), clock.now());
+    let one = std::slice::from_ref(&stall);
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    assert_eq!(
+        ledger::publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
+            .await
+            .unwrap(),
+        1
+    );
+    let first_id = l.active[&stall.key].event_id.clone();
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    assert_eq!(
+        ledger::publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
+            .await
+            .unwrap(),
+        0
+    );
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    assert_eq!(
+        ledger::publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(l.active.is_empty());
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    assert_eq!(
+        ledger::publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_ne!(l.active[&stall.key].event_id, first_id);
+}
+
+/// Ledger unit struct check for `Ledger::reconcile` level transitions and repeat cadence.
+#[test]
+fn ledger_reconcile_handles_disk_level_changes_and_repeat_cadence() {
+    let mut ledger = Ledger::default();
+    let t0 = t("20261220T120000Z");
+    let low = hgl_ai_watcher::stall::Stall {
+        key: "disk:host-a".into(),
+        gate_ids: Vec::new(),
+        repeat_every: Some(TimeDelta::hours(1)),
+        level_tag: Some("low".into()),
+        about: None,
+        body: json!({ "kind": "disk", "host": "host-a", "level": "low" }),
+        summary: "low".into(),
+    };
+    assert!(ledger.reconcile(std::slice::from_ref(&low), t0));
+    let id1 = ledger.active["disk:host-a"].event_id.clone();
+    ledger.active.get_mut("disk:host-a").unwrap().notified = true;
+    ledger.active.get_mut("disk:host-a").unwrap().notified_at = Some(utc_stamp(t0));
+
+    // Before 1h: stays notified.
+    assert!(!ledger.reconcile(std::slice::from_ref(&low), t0 + TimeDelta::minutes(59)));
+    assert!(ledger.active["disk:host-a"].notified);
+
+    // At 1h: re-arms for repeat.
+    assert!(ledger.reconcile(std::slice::from_ref(&low), t0 + TimeDelta::hours(1)));
+    assert!(!ledger.active["disk:host-a"].notified);
+    assert_ne!(ledger.active["disk:host-a"].event_id, id1);
+    ledger.active.get_mut("disk:host-a").unwrap().notified = true;
+    ledger.active.get_mut("disk:host-a").unwrap().notified_at =
+        Some(utc_stamp(t0 + TimeDelta::hours(1)));
+
+    // Level escalates to critical: re-arms immediately even 1 minute later.
+    let mut crit = low;
+    crit.level_tag = Some("critical".into());
+    assert!(ledger.reconcile(&[crit], t0 + TimeDelta::minutes(61)));
+    assert!(!ledger.active["disk:host-a"].notified);
+}

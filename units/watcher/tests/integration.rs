@@ -1,0 +1,305 @@
+#![cfg(feature = "integration")]
+//! Real `hgl-ai-watcher` executable against a live JetStream hub, with every other unit
+//! played from contract examples.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use hgl_ai_kit::clock::utc_stamp;
+use hgl_ai_kit::testing::{
+    hub_process::OwnedDir,
+    layout::{LaidOut, Layout},
+};
+use hgl_ai_kit::{Draft, Hub, UtcClock};
+use hgl_ai_watcher::schema;
+use serde_json::{Value, json};
+
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
+
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn example(path: &str) -> Value {
+    serde_json::from_str(&CONTRACTS[path]).unwrap()
+}
+
+fn layout() -> Layout {
+    let hubs: Vec<_> = CONTRACTS
+        .iter()
+        .filter(|(name, _)| name.ends_with("/hub.toml"))
+        .map(|(name, text)| (name.clone(), text.clone()))
+        .collect();
+    Layout::from_files(&hubs).unwrap()
+}
+
+fn program() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        dir.with_file_name("bin").join("hgl-ai-watcher")
+    } else {
+        env!("CARGO_BIN_EXE_hgl-ai-watcher").into()
+    }
+}
+
+#[tokio::test]
+async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
+    let layout = layout();
+    let live = LaidOut::start(
+        &layout,
+        &["watcher", "scheduler", "rules", "state", "operator"],
+    )
+    .await;
+    let dir = OwnedDir::new("watcher").unwrap();
+    let cred = dir.path().join("watcher.creds");
+    fs::write(&cred, live.credential("watcher").render()).unwrap();
+    let op_cred = dir.path().join("operator.creds");
+    fs::write(&op_cred, live.credential("operator").render()).unwrap();
+    let settings = dir.path().join("settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            "[watcher.hub]\nurl = {url:?}\ncredential = {cred:?}\n\
+             [hub]\nurl = {url:?}\ncredential = {op_cred:?}\n",
+            url = live.url(),
+        ),
+    )
+    .unwrap();
+    let command = || {
+        let mut c = Command::new(program());
+        c.env("HGL_AI_HOST_FILE", &settings);
+        c
+    };
+
+    // Offline CLI checks: bare group word exits 2, override lists ways without hub.
+    let offline = |args: &[&str]| {
+        Command::new(program())
+            .env("HGL_AI_HOST_FILE", dir.path().join("missing.toml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let bare = offline(&["watcher"]);
+    assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+    let ways = offline(&["override"]);
+    assert!(ways.status.success(), "{ways:?}");
+    assert_eq!(String::from_utf8(ways.stdout).unwrap(), "skip\nunskip\n");
+
+    let clock = || Arc::new(UtcClock);
+    let rules_hub = live.connect("rules", clock()).await.unwrap();
+    let state_hub = live.connect("state", clock()).await.unwrap();
+    let sched_hub = live.connect("scheduler", clock()).await.unwrap();
+    let watcher_hub = live.connect("watcher", clock()).await.unwrap();
+
+    // Populate an example picture with multiple things past their limits.
+    let mut rules = example("rules/doc.rules.v2.examples/ok/fleet.json");
+    rules["stall_limits"]["not_run_wait"] = json!("1m");
+    rules["stall_limits"]["forge_aside"] = json!("1m");
+    rules["stall_limits"]["restart_hold"] = json!("1m");
+    rules["stall_limits"]["reboot_pending"] = json!("1m");
+    rules["stall_limits"]["bound_after_task"] = json!("1m");
+    rules["stall_limits"]["scheduler_stale"] = json!("1m");
+    rules["stall_limits"]["ready_stalled"] = json!("1m");
+    rules["stall_limits"]["stuck_bridge"] = json!("1m");
+    let rules_rev = rules_hub
+        .doc_create("doc.rules.rules", rules.clone())
+        .await
+        .unwrap();
+
+    let hb = example("scheduler/doc.scheduler.heartbeat.v1.examples/ok/live.json");
+    sched_hub
+        .doc_create("doc.scheduler.heartbeat", hb)
+        .await
+        .unwrap();
+    let host = example("state/doc.state.host.v1.examples/ok/draining.json");
+    state_hub
+        .doc_create("doc.state.host.build-1", host)
+        .await
+        .unwrap();
+    let pr_gate = example("state/doc.state.pr.v1.examples/ok/gate-not-run.json");
+    state_hub
+        .doc_create("doc.state.pr.demo.2420", pr_gate)
+        .await
+        .unwrap();
+    let pr_review = example("state/doc.state.pr.v1.examples/ok/with-task.json");
+    state_hub
+        .doc_create("doc.state.pr.demo.2410", pr_review)
+        .await
+        .unwrap();
+    let seat_build = example("state/doc.state.seat.v2.examples/ok/waits-build-not-run.json");
+    state_hub
+        .doc_create("doc.state.seat.impl-1", seat_build)
+        .await
+        .unwrap();
+    let seat_cleared = example("state/doc.state.seat.v2.examples/ok/v3-worker-cleared.json");
+    state_hub
+        .doc_create("doc.state.seat.worker.impl.demo.2448", seat_cleared)
+        .await
+        .unwrap();
+    let forge_aside = example("state/doc.state.unit.v1.examples/ok/one-aside.json");
+    state_hub
+        .doc_create("doc.state.unit.forge", forge_aside)
+        .await
+        .unwrap();
+
+    // `watcher check --json` prints what a tick would publish and publishes nothing.
+    let check_out = command().args(["--json", "check"]).output().unwrap();
+    assert_eq!(check_out.status.code(), Some(1), "{check_out:?}");
+    let checked: Vec<Value> = serde_json::from_slice(&check_out.stdout).unwrap();
+    let checked_kinds: BTreeSet<String> = checked
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap().to_owned())
+        .collect();
+    for expected in [
+        "scheduler_stale",
+        "stuck_bridge",
+        "restart_hold",
+        "reboot_pending",
+        "ready_stalled",
+        "not_run_wait",
+        "forge_aside",
+    ] {
+        assert!(
+            checked_kinds.contains(expected),
+            "missing {expected} in {checked_kinds:?}"
+        );
+    }
+    assert!(
+        watcher_hub
+            .doc_get("doc.watcher.ledger")
+            .await
+            .unwrap()
+            .is_none(),
+        "watcher check must not write the ledger"
+    );
+
+    let mut stalls_stream = state_hub
+        .consume("watch-test", &["evt.watcher.stall".to_owned()])
+        .await
+        .unwrap();
+    let daemon = Daemon(command().arg("serve").spawn().unwrap());
+    let limit = Duration::from_secs(30);
+
+    // Send a watcher tick; expect every stalled condition once, valid under the schema.
+    let now_stamp = utc_stamp(chrono::Utc::now());
+    let tick = json!({
+        "schedule": "watch",
+        "seq": 1,
+        "due": now_stamp,
+        "not_after": utc_stamp(chrono::Utc::now() + chrono::TimeDelta::minutes(5)),
+    });
+    sched_hub
+        .publish(Draft::new("evt.scheduler.tick", tick).id("tick-watch-live-1"))
+        .await
+        .unwrap();
+
+    let mut seen_kinds = BTreeSet::new();
+    for _ in 0..checked.len() {
+        // test-sleeps: exception: generous hang guard around live stall event wait
+        let delivery = tokio::time::timeout(limit, stalls_stream.next())
+            .await
+            .expect("timed out waiting for evt.watcher.stall")
+            .unwrap()
+            .unwrap();
+        delivery.ack().await.unwrap();
+        let msg = delivery.message.unwrap();
+        assert_eq!(msg.env.kind, "evt.watcher.stall");
+        assert_eq!(msg.env.v, 2);
+        assert!(
+            schema::accepts("evt.watcher.stall.v2", &msg.body),
+            "invalid stall body: {}",
+            msg.body
+        );
+        seen_kinds.insert(msg.body["kind"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(seen_kinds, checked_kinds);
+
+    // Wait until the ledger records every stall notified before restarting the daemon.
+    let mut ledger_watch = watcher_hub.doc_watch("doc.watcher.ledger").await.unwrap();
+    loop {
+        // test-sleeps: exception: generous hang guard around live ledger notified watch
+        let doc = tokio::time::timeout(limit, ledger_watch.next())
+            .await
+            .expect("timed out waiting for ledger notified")
+            .unwrap()
+            .unwrap();
+        let all_notified = doc.value["active"]
+            .as_object()
+            .is_some_and(|m| !m.is_empty() && m.values().all(|f| f["notified"] == true));
+        if all_notified {
+            break;
+        }
+    }
+    drop(daemon);
+    let _restarted = Daemon(command().arg("serve").spawn().unwrap());
+
+    // Raise every limit far above the picture's ages, then tick again: ledger clears.
+    let mut raised = rules.clone();
+    for key in [
+        "stale_bridge",
+        "stuck_bridge",
+        "ready_stalled",
+        "operator_silent",
+        "not_run_wait",
+        "forge_aside",
+        "restart_hold",
+        "reboot_pending",
+        "bound_after_task",
+        "scheduler_stale",
+        "controller_inbox_overdue",
+    ] {
+        raised["stall_limits"][key] = json!("99999d");
+    }
+    raised["fleet"]["bridge_hosts"] = json!({});
+    raised["fleet"]["priority_idle_minutes"] = json!(999_999);
+    rules_hub
+        .doc_update("doc.rules.rules", raised, rules_rev)
+        .await
+        .unwrap();
+
+    // `watcher check` is now healthy (exit 0, []).
+    let healthy_out = command().args(["--json", "check"]).output().unwrap();
+    assert!(healthy_out.status.success(), "{healthy_out:?}");
+    let healthy_json: Value = serde_json::from_slice(&healthy_out.stdout).unwrap();
+    assert_eq!(healthy_json, json!([]));
+
+    let tick2 = json!({
+        "schedule": "watch",
+        "seq": 2,
+        "due": utc_stamp(chrono::Utc::now() + chrono::TimeDelta::seconds(10)),
+        "not_after": utc_stamp(chrono::Utc::now() + chrono::TimeDelta::minutes(10)),
+    });
+    sched_hub
+        .publish(Draft::new("evt.scheduler.tick", tick2).id("tick-watch-live-2"))
+        .await
+        .unwrap();
+
+    // Wait for the ledger document to clear active stalls.
+    loop {
+        // test-sleeps: exception: generous hang guard around live ledger clear watch
+        let doc = tokio::time::timeout(limit, ledger_watch.next())
+            .await
+            .expect("timed out waiting for ledger clear")
+            .unwrap()
+            .unwrap();
+        if doc.value["active"]
+            .as_object()
+            .is_some_and(|m| m.is_empty())
+        {
+            break;
+        }
+    }
+}
