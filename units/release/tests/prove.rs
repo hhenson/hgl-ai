@@ -9,7 +9,7 @@ use hgl_ai_kit::{
 };
 use hgl_ai_release::{
     prepare::{Act, Asked, Started},
-    service, status,
+    status,
 };
 use serde_json::{Value, json};
 
@@ -3153,10 +3153,7 @@ async fn an_event_for_a_run_that_cannot_be_read_is_passed_by() {
         let old = unit.doc_get(key).await.unwrap().unwrap();
         let bad = json!({ "run": 1 });
         unit.doc_update(key, bad, old.revision).await.unwrap();
-        let hub = std::sync::Arc::new(bench.unit());
-        let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
-            .await
-            .unwrap();
+        let mut running = bench.start().await;
         for (id, number) in [("closed-1", 700), ("closed-2", 701)] {
             let body = json!({
                 "kind": "issue-closed", "number": number, "closed_at": "2026-12-24T06:00:00Z",
@@ -3196,10 +3193,7 @@ async fn the_service_takes_the_events_of_the_proofs() {
     case.open(700, "A key is lost", &["release-blocker"]);
     let run = case.prepare().await;
     let bench = &case.bench;
-    let hub = std::sync::Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
-        .await
-        .unwrap();
+    let mut running = bench.start().await;
     let publish = async |who: &str, id: &str, whole: Value| publish(bench, who, id, whole).await;
     let state = |id: String, state: &'static str| {
         move |hub: &hgl_ai_kit::hub::memory::MemoryHub| {

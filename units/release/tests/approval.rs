@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use chrono::Duration;
 use futures::StreamExt as _;
 use hgl_ai_kit::{
-    Draft, Hub, Message, Running,
+    Draft, Hub, Message, Running, Time,
     hub::{About, new_id},
     way::Level,
 };
@@ -22,7 +22,7 @@ use hgl_ai_release::{
     prepare::{Act, Asked, Preparer, Started},
     revoked::Rules,
     schema, service,
-    sources::{Github, Tagged, WorkflowRun},
+    sources::{Github, Opened, Tagged, WorkflowRun},
     status,
 };
 use serde_json::{Value, json};
@@ -1062,7 +1062,8 @@ async fn service_handles_evt_owner_answer_end_to_end() {
         Arc::new(case.bench.world.clone()),
         Rules::new(Some(case.bench.file())),
     );
-    let _running = service::start(hub, preparer, syncer, Installed::new(None))
+    let intake = case.bench.intake();
+    let _running = service::start(hub, preparer, syncer, intake, Installed::new(None))
         .await
         .unwrap();
 
@@ -1166,6 +1167,10 @@ impl Github for HookGithub {
 
     async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> anyhow::Result<()> {
         self.inner.rehearse(repo, workflow, branch).await
+    }
+
+    async fn opened(&self, repo: &str, from: Time) -> anyhow::Result<Vec<Opened>> {
+        self.inner.opened(repo, from).await
     }
 }
 

@@ -3,8 +3,9 @@
 //! needs first (hgl-ai#4351), its proofs, reviews and blockers (hgl-ai#4352), the client of
 //! GitHub (hgl-ai#4349), the sync of GitHub with the forge (hgl-ai#4350), the rehearsal on
 //! GitHub (hgl-ai#4353), the setting `approval`, the recheck and the question to the owner
-//! where one is needed (hgl-ai#4354), one alert for each stop (hgl-ai#4564), and the
-//! operator's ways past one (hgl-ai#4783, hgl-ai#4985). It tags and publishes nothing yet.
+//! where one is needed (hgl-ai#4354), one alert for each stop (hgl-ai#4564), the operator's
+//! ways past one (hgl-ai#4783, hgl-ai#4985), and the intake of what the public opens on GitHub
+//! (hgl-ai#4359). It tags and publishes nothing yet.
 pub mod ask;
 pub mod command;
 pub mod cut;
@@ -13,6 +14,7 @@ pub mod forge;
 pub mod git;
 pub mod github;
 pub mod installed;
+pub mod intake;
 pub mod issue;
 pub mod list;
 pub mod plan;

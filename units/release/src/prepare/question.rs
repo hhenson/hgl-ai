@@ -777,10 +777,9 @@ impl Preparer {
                     continue;
                 }
                 let item = match change.pr {
-                    Some(pr) => format!(
-                        "{UNREVIEWED_PREFIX}{repo}#{pr} ({})",
-                        short(&change.commit)
-                    ),
+                    Some(pr) => {
+                        format!("{UNREVIEWED_PREFIX}{repo}#{pr} ({})", short(&change.commit))
+                    }
                     None => format!(
                         "{UNREVIEWED_PREFIX}{} (no pull request)",
                         short(&change.commit)

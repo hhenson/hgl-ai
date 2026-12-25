@@ -1,8 +1,9 @@
 //! The `release` service: the kit's `health`, `up` and `override` with `skip` and
 //! `unskip`, and with the unit's own `base`; `req.release.run`; and the events that start a run or
-//! move one on, or start the sync. An event of a landing or a review is kept, and one of a
+//! move one on, or start the sync and the intake. An event of a landing or a review is kept, and one of a
 //! build, a test run or an issue makes the runs be looked at. The runs themselves are
-//! [`Preparer`]'s and the sync is [`Syncer`]'s, and both go on beside the messages.
+//! [`Preparer`]'s, the sync is [`Syncer`]'s and what comes in from GitHub is [`Intake`]'s, and all
+//! go on beside the messages.
 
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use hgl_ai_kit::{
 use crate::{
     ask::is_unit,
     installed::Installed,
+    intake::Intake,
     list::{self, List},
     prepare::{Act, Asked, Preparer, Started, Word},
     proof,
@@ -29,14 +31,15 @@ use crate::{
 
 /// The tick that prepares what is due.
 const TICK: &str = "release-prepare";
-/// The tick that syncs GitHub with the forge.
+/// The tick that syncs GitHub with the forge, and takes in what the public opened there.
 const SYNC_TICK: &str = "github-sync";
 
 struct Release {
     preparer: Arc<Preparer>,
     syncer: Arc<Syncer>,
+    intake: Arc<Intake>,
     installed: Installed,
-    drives: [tokio::task::JoinHandle<()>; 2],
+    drives: [tokio::task::JoinHandle<()>; 3],
 }
 
 impl Drop for Release {
@@ -87,6 +90,7 @@ impl Unit for Release {
         let mut checks = vec![self.installed.check(&self.preparer.list)];
         checks.extend(self.preparer.checks());
         checks.extend(self.syncer.checks());
+        checks.extend(self.intake.checks());
         checks
     }
 
@@ -118,9 +122,10 @@ impl Unit for Release {
                         tried(failed, now, until)
                     }
                     // Done beside the messages. A stop of the service before its end loses
-                    // nothing: the next start syncs.
+                    // nothing: the next start does both.
                     Some(SYNC_TICK) => {
                         self.syncer.ask_all();
+                        self.intake.ask_all();
                         Handled::Done
                     }
                     _ => Handled::Done,
@@ -215,9 +220,10 @@ impl Unit for Release {
                     }
                 }
             }
-            Some("sync") => match self.syncer.ask(repo) {
-                Ok(_) => Reply::accepted(),
-                Err(why) => Reply::refused(line(&why)),
+            // Both ways, each where its settings name the repository.
+            Some("sync") => match (self.syncer.ask(repo), self.intake.ask(repo)) {
+                (Err(why), false) => Reply::refused(line(&why)),
+                _ => Reply::accepted(),
             },
             _ => Reply::refused("the action is not known here"),
         }
@@ -248,22 +254,25 @@ impl Unit for Release {
     }
 }
 
-/// Start the service. Its open runs go on at once, and so does the sync.
+/// Start the service. Its open runs go on at once, and so do the sync and the intake.
 pub async fn start(
     hub: Arc<dyn Hub>,
     preparer: Preparer,
     syncer: Syncer,
+    intake: Intake,
     installed: Installed,
 ) -> hub::Result<Running> {
-    let syncer = Arc::new(syncer);
+    let (syncer, intake) = (Arc::new(syncer), Arc::new(intake));
     let preparer = Arc::new(preparer.beside(syncer.clone()));
     let drives = [
         tokio::spawn(preparer.clone().drive()),
         tokio::spawn(syncer.clone().drive()),
+        tokio::spawn(intake.clone().drive()),
     ];
     let unit = Release {
         preparer,
         syncer,
+        intake,
         installed,
         drives,
     };
