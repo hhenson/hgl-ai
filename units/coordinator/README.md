@@ -131,14 +131,23 @@ newest are read from the hub each time. Two rules keep new work from an old read
   has not ended. A refusal, a park, a word to the controller and a request that is out
   stand.
 
-So a message that sends no new work reads each prefix once, and each piece of new work
+So a message that sends no new work asks for each prefix once, and each piece of new work
 adds at most two readings, however many tasks wait or have a request out. A question to
 the owner that opens between the last reading and the send can still be missed.
 
 The tasks' rows stay in memory between messages. They are good for one revision of
 `doc.coordinator.pool`, which each save moves on. If the pool is at another revision,
-another instance wrote, and all rows are read again. A message still reads each closed
-pull request and finished task once.
+another instance wrote, and all rows are read again.
+
+The other units' documents stay in memory too, in one held set of the kit
+(`Hub::doc_hold`) for each of `doc.bridge.seat.`, `doc.state.task.`, `doc.state.pr.`,
+`doc.owner.thread.` and `doc.usage.account.` (#4861, `src/dispatch/held.rs`). Each reading
+asks the set anew, and gets all that the hub had then: a set that is behind holds the
+message up, and is never used as it was. A document is parsed when it changes. The open
+pull requests, the tasks with a slot, the tasks with a worker that is not cleared and the
+open questions are kept as lists, so no step walks what is closed, and after the first
+event a message costs the same whatever the history holds. A snapshot has the cleared
+workers only of a task with another worker in force, a reservation or the step itself.
 
 ### Room
 
@@ -422,7 +431,8 @@ where it gives anything, and the document states what ends last of it.
 A watcher (`src/accounts.rs`) writes the document beside the decisions, and only
 when it says something else. It looks when the rules, a reading, a seat's
 bindings, the pool, the list of sign-outs and spent turns or that of open binds
-(`doc.coordinator.binds`) change. It also looks
+(`doc.coordinator.binds`) change, and takes the seats and the readings from the sets that
+the messages use. It also looks
 when time alone does: a reset, the start or end of a reservation, a hold's end,
 or a reading that passes a guard's `max_age_s`. A look that fails is logged and
 tried again after `accounts_look_seconds`, and neither stops the unit nor holds

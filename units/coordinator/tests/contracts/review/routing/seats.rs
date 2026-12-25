@@ -263,9 +263,9 @@ async fn a_repeated_statement_wakes_a_task_that_waits_for_the_seat() {
     assert!(answering.findings().is_empty());
 }
 
-/// A listing does not wait for one document before it asks for the next.
+/// The rows of the tasks with a worker are read with none waiting for the one before.
 #[tokio::test]
-async fn a_listing_reads_its_documents_side_by_side() {
+async fn the_rows_are_read_side_by_side() {
     // As many as the host file allows, or the default of 64.
     for (tuning, allowed) in [("document_reads = 3", 3..=3), ("", 40..=64)] {
         let file = HostFile::new(&format!("document-reads-{}", allowed.end()));
