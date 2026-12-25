@@ -324,6 +324,45 @@ fn a_list_that_contradicts_itself_is_refused() {
     assert!(matches!(&chain.releases[2].prepare, Some(Prepare::After(a)) if a == "a"));
 }
 
+/// The reader takes a proof by the unit `integration`; the unit's own list may not have it
+/// yet (hgl-ai#5177).
+#[test]
+fn a_proof_by_integration_is_read_and_not_yet_served() {
+    let with = |rows: &str| tagged("a", &format!("proof = [{rows}]"));
+    let build = r#"{ platform = "linux-x86_64" }"#;
+    let run = r#"{ platform = "linux-x86_64", integration = true }"#;
+    for (rows, wanted) in [
+        (
+            run.to_owned(),
+            json!([{ "platform": "linux-x86_64", "integration": true }]),
+        ),
+        (
+            format!("{build}, {run}"),
+            json!([
+                { "platform": "linux-x86_64" },
+                { "platform": "linux-x86_64", "integration": true },
+            ]),
+        ),
+    ] {
+        let list = list(&with(&rows));
+        assert_eq!(json!(list.releases[0].proof), wanted);
+        let got = format!("{:#}", list.served().unwrap_err());
+        assert!(got.contains("does not serve"), "{got}");
+    }
+    let beside = run.replace("true", "true, status = \"ci\"");
+    for (rows, why) in [
+        (run.replace("true", "false"), "`true` or absent"),
+        (beside, "not both"),
+        (format!("{run}, {run}"), "proof platforms"),
+        (format!("{run}, {build}, {build}"), "proof platforms"),
+    ] {
+        let got = refused(&with(&rows));
+        assert!(got.contains(why), "{why}: {got}");
+    }
+    list(&with(build)).served().unwrap();
+    list(OWN).served().unwrap();
+}
+
 /// Each check after publication is a step of its own, by a name that the run, `settle` and
 /// the published event all take (hgl-ai#4665).
 #[test]
