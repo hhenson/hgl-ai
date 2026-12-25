@@ -198,8 +198,10 @@ note that it sent, needs the read of the notes. If it consumes none, a row gives
 `target = { kind = "stream", stream = "NOTE" }`, `access = "r"`.
 
 The hub in memory holds a unit to the same reads once `Player::limit_reads` gives it a
-`unit.toml`, with the rows that `MemoryHub::rights` took. A read row of `stream-info` or
-`canary` gives the hub's right, but no mark: the kit's client still refuses it.
+`unit.toml`. Of the rows that `MemoryHub::rights` took it counts those that give each read of
+what they name: a `stream` of `EVT` or `NOTE`, and `keys` with `>`. Any other read row, as
+`by-sequence`, gives some reads on NATS and none in memory. One of `stream-info` or `canary`
+gives the hub's right, but no mark: the kit's client still refuses it.
 
 ## The contracts in the program
 

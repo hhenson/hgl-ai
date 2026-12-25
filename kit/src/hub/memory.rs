@@ -168,8 +168,9 @@ struct State {
     gates: Vec<(String, Gate)>,
     /// The filters that an identity or unit is limited to read, beyond its own names.
     reads: Vec<(String, Vec<String>)>,
-    /// What the `access` rows of a unit add to such a limit. They limit nothing by themselves.
-    row_reads: Vec<(String, Vec<String>)>,
+    /// The filter that an `access` row of a unit adds to such a limit. It limits nothing by
+    /// itself.
+    row_reads: Vec<(String, String)>,
     /// Each read refused: the identity and the name or filter.
     refused: Vec<(String, String)>,
     /// The units that take their requests here, where they are limited.
@@ -298,11 +299,24 @@ impl State {
     fn limits(&self, identity: &str) -> Option<Vec<&str>> {
         let limited = (self.reads.iter()).any(|(who, _)| self.names(who, identity));
         limited.then(|| {
-            let rows = self.reads.iter().chain(&self.row_reads);
-            rows.filter(|(who, _)| self.names(who, identity))
-                .flat_map(|(_, filters)| filters.iter().map(String::as_str))
+            let own = self
+                .reads
+                .iter()
+                .flat_map(|(who, fs)| fs.iter().map(move |f| (who, f)));
+            let rows = self.row_reads.iter().map(|(who, f)| (who, f));
+            own.chain(rows)
+                .filter(|(who, _)| self.names(who, identity))
+                .map(|(_, f)| f.as_str())
                 .collect()
         })
+    }
+
+    /// The subject of the message that `stream` holds with the id `id`, and the message where
+    /// it can be read. An id outlives its message ([`MemoryHub::remove`]).
+    fn held(&self, stream: &'static str, id: &str) -> Option<(String, Option<Message>)> {
+        let (_, order) = self.ids.get(&(stream, id.to_owned()))?;
+        let m = self.messages.iter().find(|m| m.order == *order)?;
+        Some((m.subject.clone(), m.decode().ok()))
     }
 
     fn reads_notes(&self, identity: &str) -> bool {
@@ -474,10 +488,13 @@ impl MemoryHub {
     }
 
     /// The rights of one `hub.toml` read as JSON (`file.hub.v1`): its unit's identity, or
-    /// the operator's, each `request` row, and each `access` row that writes a subject or
-    /// reads: a read is added to the unit's limit, where it has one ([`Self::reads`]).
+    /// the operator's, each `request` row, and each `access` row that writes a subject.
+    /// A row that reads all of [`EVENTS`] or [`NOTES`] as a `stream`, or every key of a
+    /// unit's bucket as `keys`, is added to the unit's limit, where it has one
+    /// ([`Self::reads`]): on NATS each read of the trait goes through with these two. Every
+    /// other target gives some reads only, as `by-sequence` no consumer, and adds none here.
     pub fn rights(&self, hub_toml: &Value) {
-        use crate::testing::layout::{StreamRow, Target};
+        use crate::testing::layout::Target;
 
         let who = hub_toml["unit"].as_str();
         if let (Some(unit), Some(identity)) = (who, hub_toml["identity"].as_str()) {
@@ -497,11 +514,6 @@ impl MemoryHub {
                 self.lock().only.push(row);
             }
         }
-        // The hub in memory has these two, whatever the common file says.
-        let streams = [(EVENTS, "evt.>"), (NOTES, "note.>")].map(|(name, subject)| StreamRow {
-            name: name.into(),
-            subjects: vec![subject.into()],
-        });
         for row in hub_toml["access"].as_array().into_iter().flatten() {
             let writes = row["access"].as_str().is_some_and(|a| a.contains('w'));
             if let (Some(who), Some(subject), true) =
@@ -510,10 +522,16 @@ impl MemoryHub {
                 self.grant(who, subject);
             }
             let reads = row["access"].as_str().is_some_and(|a| a.contains('r'));
-            if let (Some(who), true, Ok(target)) = (who, reads, Target::deserialize(&row["target"]))
-            {
-                let filters = target.read_filters(&streams);
-                self.lock().row_reads.push((who.to_owned(), filters));
+            let filter = match Target::deserialize(&row["target"]) {
+                Ok(Target::Stream { stream }) if stream == EVENTS => Some("evt.>".to_owned()),
+                Ok(Target::Stream { stream }) if stream == NOTES => Some("note.>".to_owned()),
+                Ok(Target::Keys { bucket, keys }) if keys == ">" => {
+                    bucket.strip_prefix("doc_").map(|u| format!("doc.{u}.>"))
+                }
+                _ => None,
+            };
+            if let (Some(who), true, Some(filter)) = (who, reads, filter) {
+                self.lock().row_reads.push((who.to_owned(), filter));
             }
         }
     }
@@ -1540,27 +1558,28 @@ impl Hub for MemoryClient {
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        let state = self.hub.lock();
-        let event = state.ids.get(&(EVENTS, id.to_owned()));
-        // As on NATS: of the notes, one that reads none is told nothing, or is refused.
-        if event.is_none() && !state.reads_notes(&self.identity) {
-            let writes = state.may_write(&self.identity, "note.x");
-            drop(state);
-            return match writes {
-                true => self.check_read("note.>").map(|()| None),
-                false => Ok(None),
+        for stream in [EVENTS, NOTES] {
+            let (found, reads_notes, writes_notes) = {
+                let state = self.hub.lock();
+                let who = &self.identity;
+                let writes = state.may_write(who, "note.x");
+                (state.held(stream, id), state.reads_notes(who), writes)
             };
+            // As on NATS: of the notes, one that reads none is told nothing, or is refused.
+            if stream == NOTES && !reads_notes {
+                return match writes_notes {
+                    true => self.check_read("note.>").map(|()| None),
+                    false => Ok(None),
+                };
+            }
+            if let Some((subject, message)) = found {
+                self.check_read(&subject)?;
+                if message.is_some() {
+                    return Ok(message);
+                }
+            }
         }
-        let found = event
-            .or_else(|| state.ids.get(&(NOTES, id.to_owned())))
-            .and_then(|(_, order)| state.messages.iter().find(|m| m.order == *order))
-            .map(|m| (m.subject.clone(), m.decode().ok()));
-        drop(state);
-        let Some((subject, message)) = found else {
-            return Ok(None);
-        };
-        self.check_read(&subject)?;
-        Ok(message)
+        Ok(None)
     }
 
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
@@ -2350,48 +2369,72 @@ mod tests {
             let hub: Arc<dyn Hub> = Arc::new(hub.connect(id));
             hub
         };
-        hub_suite::fetches_by_the_reads_of_its_unit(connect).await;
+        let remove = async |place: &Place| hub.remove(place);
+        hub_suite::fetches_by_the_reads_of_its_unit(connect, remove).await;
         // Each refusal is found by the player, that of an id with no message too.
         let refused = |who: &str, what: &str| (who.to_owned(), what.to_owned());
         assert_eq!(
             hub.refused_reads(),
             [
                 refused("sender", "note.>"),
-                refused("reader", "evt.teller.other")
+                refused("reader", "evt.teller.other"),
+                refused("sender", "doc.teller.a.x"),
             ]
         );
     }
 
-    /// Each `access` row that reads is added to the unit's limit, as `Layout::reads_of` adds
-    /// it; it limits no unit that has no other limit, and one of a write adds no read.
+    /// A row adds its read to its own unit's limit, and limits no unit that has none. One
+    /// that writes adds no read, nor does one with which NATS gives some reads and not others.
     #[tokio::test]
-    async fn a_row_adds_its_read_to_a_limit() {
+    async fn a_row_adds_a_read_that_is_whole_on_nats() {
         let (hub, _clock) = MemoryHub::scripted();
         hub.rights(&json!({ "unit": "keeper", "identity": "keeper" }));
         let keeper = hub.connect("keeper");
-        for name in ["a.x", "b.x"] {
-            let name = format!("doc.keeper.{name}");
-            keeper.doc_create(&name, json!(1)).await.unwrap();
-        }
+        let doc = "doc.keeper.a.x";
+        keeper.doc_create(doc, json!(1)).await.unwrap();
         let event = Draft::new("evt.keeper.x", json!({})).id("x");
-        keeper.publish(event).await.unwrap();
-        let row = |target: Value, access: &str| json!({ "target": target, "access": access });
-        hub.rights(&json!({ "unit": "reader", "identity": "reader", "access": [
-            row(json!({ "kind": "keys", "bucket": "doc_keeper", "keys": "a.>" }), "r"),
-            row(json!({ "kind": "keys", "bucket": "doc_keeper", "keys": "b.>" }), "w"),
-            row(json!({ "kind": "by-sequence", "stream": "EVT" }), "r"),
-        ]}));
-        let reader = hub.connect("reader");
-        assert!(reader.doc_get("doc.keeper.b.x").await.is_ok());
-        hub.reads("reader", &[]);
-        assert!(reader.doc_get("doc.keeper.a.x").await.unwrap().is_some());
-        assert!(denied(&reader.doc_get("doc.keeper.b.x").await));
-        assert!(reader.fetch("x").await.unwrap().is_some());
-        // The rows are the unit's own.
+        let event = keeper.publish(event).await.unwrap().place;
+        let keys =
+            |kind: &str, keys: &str| json!({ "kind": kind, "bucket": "doc_keeper", "keys": keys });
+        let of = |kind: &str, stream: &str| json!({ "kind": kind, "stream": stream });
+        let feed = |kind: &str| json!({ "kind": kind, "stream": "EVT", "consumer": "c" });
+        let last = json!({ "kind": "last-for-subject", "stream": "EVT",
+            "subject": "evt.keeper.x" });
+        // The target and the access of a row; whether it adds the document, and the event.
+        let rows = [
+            (keys("keys", ">"), "r", true, false),
+            (keys("keys", ">"), "rw", true, false),
+            (keys("keys", ">"), "w", false, false),
+            (keys("keys", "a.>"), "r", false, false),
+            (keys("direct-keys", ">"), "r", false, false),
+            (of("stream", "EVT"), "r", false, true),
+            (of("stream", "KV_doc_keeper"), "r", false, false),
+            (of("by-sequence", "EVT"), "r", false, false),
+            (of("by-sequence", "KV_doc_keeper"), "r", false, false),
+            (feed("feed"), "r", false, false),
+            (feed("provisioned-feed"), "r", false, false),
+            (last, "r", false, false),
+        ];
+        for (i, (target, access, reads_doc, reads_event)) in rows.into_iter().enumerate() {
+            let what = format!("{access} {target}");
+            // A target that the layout cannot read would add nothing for another reason.
+            crate::testing::layout::Target::deserialize(&target).expect(&what);
+            let unit = format!("reader{i}");
+            hub.rights(&json!({ "unit": unit, "identity": unit,
+                "access": [{ "target": target, "access": access }] }));
+            let reader = hub.connect(&unit);
+            assert!(reader.doc_get(doc).await.is_ok(), "{what}");
+            hub.reads(&unit, &[]);
+            assert_eq!(denied(&reader.doc_get(doc).await), !reads_doc, "{what}");
+            assert_eq!(denied(&reader.fetch("x").await), !reads_event, "{what}");
+            assert_eq!(
+                denied(&reader.read_at(&event).await),
+                !reads_event,
+                "{what}"
+            );
+        }
         hub.reads("other", &[]);
-        assert!(denied(
-            &hub.connect("other").doc_get("doc.keeper.a.x").await
-        ));
+        assert!(denied(&hub.connect("other").doc_get(doc).await));
     }
 
     /// A prefix that ends inside a token reaches its siblings: an exact name read does not

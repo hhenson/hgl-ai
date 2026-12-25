@@ -213,7 +213,11 @@ async fn a_fetch_goes_by_the_reads_of_a_layout_with_units() {
         let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, clock).await.unwrap());
         hub
     };
-    hub_suite::fetches_by_the_reads_of_its_unit(connect).await;
+    let events = hub.admin().get_stream("EVT").await.unwrap();
+    let remove = async |place: &Place| {
+        events.delete_message(place.seq).await.unwrap();
+    };
+    hub_suite::fetches_by_the_reads_of_its_unit(connect, remove).await;
 }
 
 /// A bounded read leaves no consumer behind and moves none, with the rights that the
