@@ -44,13 +44,17 @@ impl Command for Tree {
         let ["tree", cmd, args @ ..] = words.as_slice() else {
             return Err(usage().into());
         };
+        let legacy_remove = |args: &[&str]| {
+            matches!(
+                args,
+                [a, b, c] | [a, b, c, "--review"]
+                    if ![a, b, c].iter().any(|w| w.starts_with("--"))
+            )
+        };
         let valid = match *cmd {
             "list" => args.iter().all(|a| matches!(*a, "--local" | "--stale")),
             "free" | "make" | "copy" => args.is_empty(),
-            "remove" => matches!(
-                args,
-                [_] | [_, "--salvage"] | [_, _, _] | [_, _, _, "--review"]
-            ),
+            "remove" => crate::retire::RemoveAsk::read(args).is_some() || legacy_remove(args),
             "set-branch" => args.len() == 2,
             "reopen" => matches!(args, [_, "--reason", _]),
             "override" => Ask::read(args).is_some(),
@@ -82,9 +86,14 @@ impl Command for Tree {
             ("set-branch", [key, branch]) => trees.change_branch(key, branch),
             ("reopen", [key, _, reason]) => trees.reopen(key, reason),
             ("override", args) => trees.release(&Ask::read(args).ok_or_else(usage)?),
-            ("remove", [key] | [key, "--salvage"]) => trees.remove_place(key, args.len() == 2),
-            ("remove", [seat, repo, issue, ..]) => {
-                trees.legacy_remove(seat, repo, issue, args.len() == 4)
+            ("remove", args) => {
+                if let Some(ask) = crate::retire::RemoveAsk::read(args) {
+                    trees.remove_asked(&ask)
+                } else if let [seat, repo, issue, ..] = args {
+                    trees.legacy_remove(seat, repo, issue, args.len() == 4)
+                } else {
+                    return Err(usage().into());
+                }
             }
             _ => return Err(usage().into()),
         };
@@ -242,6 +251,18 @@ impl Trees {
         }
         for p in self.places()? {
             let _held = self.inspect_lock(&p.root)?;
+            let life = if p.task.is_some() {
+                match p.life() {
+                    Ok(life) if !life.unknown => Some(life.life),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::warn!(key = %p.key, "the life of a place: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             for tree in self.past(&p, p.trees(self))? {
                 let mut row = if let Some(task) = &tree.task {
                     // As in v2, keep partial trees visible with the identity
@@ -259,6 +280,9 @@ impl Trees {
                     .suffix
                     .unwrap_or(if tree.task.is_some() { "task" } else { "main" })
                     .into();
+                if let Some(life) = life {
+                    row["life"] = life.into();
+                }
                 match place::user_at(&tree.dir) {
                     Ok(Some(user)) => row["user"] = json!(user),
                     Ok(None) => {}

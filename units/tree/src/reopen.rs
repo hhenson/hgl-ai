@@ -144,7 +144,7 @@ impl Place {
             return false;
         };
         match read(&self.retired().join(LIFE)) {
-            Ok(Some(own)) => own["life"].as_u64().is_none_or(|own| own == life),
+            Ok(Some(own)) => own["life"].as_u64().is_none_or(|own| own <= life),
             _ => true,
         }
     }
@@ -215,13 +215,48 @@ impl Place {
             // The directory shows its files. The list can be long, and each life adds one.
             copies.retain(|name, _| name == "dir");
         }
-        why["after"] = json!({"life":now.life,"result":result,"old":mark["old"],
+        let mut after = json!({"life":now.life,"result":result,"old":mark["old"],
             "saved":mark["saved"],"files":mark["files"],"kept":mark["kept"]});
+        if let Some(ids) = mark.get("ids") {
+            after["ids"] = ids.clone();
+        }
+        why["after"] = after;
         now.life = life.unwrap_or(now.life);
         now.unknown = false;
         now.opened.push(why);
         self.keep_life(&now)?;
         Ok(now)
+    }
+
+    /// What removals of this place in earlier lives saved and is still there, each as
+    /// `tree remove`'s `salvage` named it.
+    pub(crate) fn earlier_saved(&self) -> Result<Vec<String>> {
+        let life = self.life()?;
+        let mut found = Vec::new();
+        for record in life.opened.iter().map(|o| &o["after"]) {
+            let mut added = false;
+            for path in keep::saved_paths(record) {
+                if there(Path::new(&path)) {
+                    if !found.contains(&path) {
+                        found.push(path);
+                    }
+                    added = true;
+                }
+            }
+            if !added {
+                for file in record["files"].as_array().into_iter().flatten() {
+                    if let Some(path) = file["path"].as_str()
+                        && there(Path::new(path))
+                    {
+                        let path = path.to_owned();
+                        if !found.contains(&path) {
+                            found.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -298,7 +333,7 @@ impl Trees {
     /// operator: save it, and mark the place anew. A reopening by hand waits until someone
     /// dealt with what is saved, since it may name unsaved work. The renewal is over with
     /// [`Place::end_renewal`].
-    pub(crate) fn renew_mark(&self, p: &Place) -> Result<Value> {
+    pub(crate) fn renew_mark(&self, p: &Place, id: Option<&str>) -> Result<Value> {
         let mark = p.mark();
         let life = p.life_left();
         let number = read(&p.numbered()).ok().flatten();
@@ -335,8 +370,14 @@ impl Trees {
                 )?
             }
         };
-        let receipt = json!({"key":p.key,"dir":p.root,"branch":life.branch,"local_branch":null,
+        let mut receipt = json!({"key":p.key,"dir":p.root,"branch":life.branch,"local_branch":null,
             "freed_bytes":0,"trees":[],"salvage":salvage,"deregistered":false,"marked":true});
+        if !life.unknown {
+            receipt["life"] = life.life.into();
+        }
+        if let Some(id) = id {
+            receipt["id"] = id.into();
+        }
         publish(
             &mark,
             &json!({"result":receipt,"old":null,"life":life.life,"unknown":life.unknown,
