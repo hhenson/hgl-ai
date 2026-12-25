@@ -4799,6 +4799,10 @@ fn health_command_reports_healthy_host_plain_and_json() {
     assert!(lines[3].starts_with("ok   git:"), "{out}");
     assert!(lines[4].starts_with("ok   locks:"), "{out}");
 
+    fn check_name(c: &serde_json::Value) -> &str {
+        c["name"].as_str().unwrap()
+    }
+
     for args in [&["tree", "health", "--json"][..], &["health", "--json"][..]] {
         let (code, out, err) = call(args);
         assert_eq!((code, err.as_str()), (0, ""), "{args:?}: {out}");
@@ -4806,8 +4810,7 @@ fn health_command_reports_healthy_host_plain_and_json() {
         assert_eq!(v["unit"], "tree");
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
         let checks = v["checks"].as_array().unwrap();
-        let name = |c: &serde_json::Value| c["name"].as_str().unwrap();
-        let names: Vec<_> = checks.iter().map(name).collect();
+        let names: Vec<_> = checks.iter().map(check_name).collect();
         assert_eq!(names, ["settings", "work-root", "git", "locks"]);
         assert!(checks.iter().all(|c| c["level"] == "ok"), "{v}");
     }

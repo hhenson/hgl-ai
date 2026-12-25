@@ -2712,6 +2712,10 @@ mod tests {
             "ok   locks: no stale locks or temporary directories"
         );
 
+        fn check_name(c: &Value) -> &str {
+            c["name"].as_str().unwrap()
+        }
+
         // Both `tree health --json` and bare `health --json` match health.v1.
         for args in [&["tree", "health", "--json"][..], &["health", "--json"][..]] {
             let (code, out, err) = run_stub_health(&stub, &host, args, "");
@@ -2720,8 +2724,7 @@ mod tests {
             assert_eq!(v["unit"], "tree");
             assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
             let checks = v["checks"].as_array().unwrap();
-            let name = |c: &Value| c["name"].as_str().unwrap();
-            let names: Vec<_> = checks.iter().map(name).collect();
+            let names: Vec<_> = checks.iter().map(check_name).collect();
             assert_eq!(names, ["settings", "work-root", "git", "locks"]);
             assert!(checks.iter().all(|c| c["level"] == "ok"), "{v}");
             assert!(checks.iter().all(|c| c.get("fix").is_none()), "{v}");
