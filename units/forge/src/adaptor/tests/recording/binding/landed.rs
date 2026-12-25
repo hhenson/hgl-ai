@@ -593,6 +593,31 @@ async fn what_somebody_did_already_is_not_done_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_issue_that_is_gone_ends_the_landing_and_is_not_read_again() {
+    let mut rig = Rig::bound().await;
+    rig.forge(|f| f.issue = Value::Null);
+    rig.hear(event(Some(12))).await;
+    for _ in 0..2 {
+        assert_eq!(rig.written(), [COMMENT, PULL]);
+        assert_eq!(rig.trouble(), QUIET);
+        assert!(!rig.ingress.landings.holds("demo", 12));
+        let item = ("demo".to_owned(), 12);
+        assert!(!rig.ingress.deferred.items().contains_key(&item));
+        rig.restart().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pull_request_that_is_named_as_the_issue_is_not_closed() {
+    let rig = Rig::bound().await;
+    rig.forge(|f| f.issue["pull_request"] = json!({"merged":false}));
+    rig.hear(event(Some(12))).await;
+    assert_eq!(rig.written(), [COMMENT, PULL]);
+    assert_eq!(rig.states(), ["closed", "open"]);
+    assert_eq!(rig.trouble(), LEFT);
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_adaptors_own_comment_counts_and_a_moved_branch_is_told() {
     let rig = Rig::bound().await;
     let quoted = format!("> <!-- forge-landed-{MERGE} -->");
@@ -1162,6 +1187,40 @@ async fn an_unskip_after_a_lost_answer_tells_the_issue_as_closed() {
     assert_eq!(rig.written(), written);
     assert_eq!(rig.trouble(), QUIET);
     running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unskip_tells_no_longer_of_an_issue_that_is_gone() {
+    // Whether the hub's answer to the settlement is lost.
+    for lost in [false, true] {
+        let mut rig = Rig::bound().await;
+        rig.stop();
+        let mut ingress = start(&rig.bus, &rig.state);
+        let faults = Arc::new(FailReads::new(ingress.hub.clone()));
+        Arc::get_mut(&mut ingress).unwrap().hub = faults.clone();
+        rig.ingress = ingress;
+        let running = serve(&rig, event(Some(12))).await;
+        rig.forge(|f| f.write_answers = vec![Some(403)]);
+        landings::once(&rig.ingress).await;
+        assert_eq!(ask(&rig.bus, "skip").await, "done");
+        landings::once(&rig.ingress).await;
+        assert_eq!(rig.trouble(), LEFT);
+
+        rig.forge(|f| f.issue = Value::Null);
+        if lost {
+            let key = crate::fact::digest(&("demo", 40, MERGE));
+            let key = format!("doc.forge.landed.{key}");
+            faults.answers.lock().unwrap().push_back((key, true));
+            assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+            assert!(faults.answers.lock().unwrap().is_empty());
+        }
+        assert_eq!(ask(&rig.bus, "unskip").await, "done");
+        assert_eq!(rig.trouble(), QUIET, "{lost}");
+        running.stop().await.unwrap();
+        // Nor does a start.
+        rig.restart().await;
+        assert_eq!(rig.trouble(), QUIET, "{lost}");
+    }
 }
 
 /// A try waits for the forge. The same landing, given again, does not wait for that try.
