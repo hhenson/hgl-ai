@@ -191,6 +191,42 @@ fn the_pool_charges_a_running_sdk_installer_what_it_holds_until_it_ends() {
     assert_eq!(name.unwrap(), "first\n");
 }
 
+/// hgl-ai#5015: an installation holds its memory in the pool, so cap must not ask its own
+/// ledger for it again. Without a pool, cap asks.
+#[cfg(target_os = "linux")]
+#[test]
+fn both_installer_runs_tell_cap_whether_the_pool_holds_their_memory() {
+    use crate::{
+        driver::admission::Host,
+        exec::{Executor, local::Local},
+    };
+    for (pool, told) in [
+        (Some(Host::new(64 << 30, 8, true)), "1\n1\n"),
+        (None, "unset\nunset\n"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        // The cap of tests/support notes here what each installer run tells it.
+        fs::write(root.join("pooled"), "").unwrap();
+        let service = root.join("service");
+        let upstream = Upstream::new(&root.join("upstream"), &service);
+        let sdk = root.join("sdk");
+        fs::create_dir(&sdk).unwrap();
+        let local = Local::new(service, keys(&sdk), Default::default());
+        let (ws, opts) = job(&root, &upstream, pool.map(|host| host.build()));
+        let recipe = format!(
+            "repo='demo'\n{}[[step]]\nname='sdk'\nrun='true'\n",
+            upstream.release(TAG, "first")
+        );
+        let recipe = crate::Recipe::parse(&recipe).unwrap();
+        let compiler = Some(upstream.urls["hgl-compiler"].as_str());
+        let cancel = Default::default();
+        let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &cancel, &mut |_| ());
+        assert_eq!(made.unwrap().unwrap().0, TAG);
+        assert_eq!(fs::read_to_string(root.join("pooled")).unwrap(), told);
+    }
+}
+
 /// hgl-ai#3810: cap grants no directory that is absent, and gives a fetch no program of
 /// the account's home.
 #[cfg(target_os = "linux")]

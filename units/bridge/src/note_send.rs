@@ -2491,6 +2491,24 @@ mod relay_tests {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
+    /// The contract leaves other fields open: one that a question has is no ask here.
+    #[tokio::test(start_paused = true)]
+    async fn a_proposal_with_the_type_of_an_ask_keeps_the_receipts_of_its_thread() {
+        let (p, mut handler) = relay(deputy::ROLE);
+        handler.thread = Some("c-1234abcd".into());
+        let mut proposals = proposals(&p);
+        proposals.truncate(2);
+        proposals[1]["body"]["type"] = json!("ask");
+        let mut sent = Vec::new();
+        for message in &proposals {
+            sent.push(handler.send(message).await.unwrap());
+        }
+        for (message, first) in proposals.iter().zip(&sent) {
+            assert_eq!(handler.send(message).await.unwrap(), *first);
+        }
+        assert_eq!(p.hub.stored().len(), 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_proposal_with_a_note_or_for_another_thread_is_refused() {
         let (p, mut handler) = relay(deputy::ROLE);

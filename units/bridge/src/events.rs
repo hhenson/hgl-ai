@@ -325,7 +325,8 @@ impl Event {
         // A confirmed new ask starts a fresh cycle on just this thread.
         if !refused && self.leaves_receipt() && next["turn"]["id"] == self.turn {
             let thread = self.about.ask.as_deref().context("missing thread")?;
-            if self.body["type"] == "ask" {
+            // A proposal's contract leaves `type` open, so the kind decides too.
+            if self.kind == "evt.roles.question" && self.body["type"] == "ask" {
                 if let Some(receipts) = next["turn"]
                     .get_mut("question_receipts")
                     .and_then(Value::as_object_mut)

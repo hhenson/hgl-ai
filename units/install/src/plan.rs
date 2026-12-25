@@ -294,6 +294,100 @@ impl Retirement {
 // only after a new bucket is verified, so an interrupted run can go on.
 pub const BUCKETS: &str = "buckets";
 
+/// The record of a deploy agent that loses its key, before its host's name. It stays until
+/// the hub refuses the key.
+const REVOKING: &str = "revoking-";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revocation {
+    issuer: String,
+    host: String,
+    key: String,
+}
+
+impl Revocation {
+    fn record(root: &Path, host: &str) -> PathBuf {
+        root.join(format!("{REVOKING}{host}"))
+    }
+
+    fn file(root: &Path, host: &str) -> PathBuf {
+        let name = format!("{}.cred", hub::agent_on(host));
+        root.join("credentials").join(name)
+    }
+
+    /// The key of the agent on `host` as `issuer` gave it out. None once it is removed.
+    fn issued(paths: &Paths, issuer: &str, host: &str) -> Result<Option<Credential>> {
+        let file = Self::file(&paths.root, host);
+        if !present(file.parent().unwrap())? {
+            return Ok(None);
+        }
+        let Some(text) = paths.managed.read(&file)? else {
+            return Ok(None);
+        };
+        let key =
+            Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid deploy agent key"))?;
+        let origin = format!("# issued by {issuer} for {}\n", hub::agent_on(host));
+        ensure!(
+            key.identity == hub::DEPLOY && text == format!("{origin}{}", key.render()),
+            "foreign deploy agent key"
+        );
+        Ok(Some(key))
+    }
+
+    /// The end of the agent on `host`, with whether its record is still to be written. None
+    /// if there is nothing left to end.
+    fn begin(paths: &Paths, issuer: &str, host: &str) -> Result<Option<(Self, bool)>> {
+        let issued = Self::issued(paths, issuer, host)?.map(|key| key.public_key());
+        if let Some(text) = paths.managed.read(&Self::record(&paths.root, host))? {
+            let found: Self =
+                toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid revocation record"))?;
+            ensure!(
+                found.host == host && found.issuer == issuer,
+                "foreign revocation record"
+            );
+            ensure!(
+                issued.is_none_or(|key| key == found.key),
+                "the key of a deploy agent changed during its revocation"
+            );
+            return Ok(Some((found, false)));
+        }
+        Ok(issued.map(|key| {
+            let (issuer, host) = (issuer.to_owned(), host.to_owned());
+            (Self { issuer, host, key }, true)
+        }))
+    }
+}
+
+/// The other hosts whose deploy agent `conf` admits, by the key files here. The hub's own
+/// file cannot name them, as all have one identity.
+pub fn agents(managed: &Managed, root: &Path, conf: &str) -> Result<Vec<String>> {
+    let creds = root.join("credentials");
+    if !present(&creds)? {
+        return Ok(vec![]);
+    }
+    managed.dir(&creds)?;
+    let admitted = hub::keys(conf);
+    let mut out = vec![];
+    for entry in fs::read_dir(&creds)? {
+        let name = entry?.file_name();
+        let Some(host) = name.to_str().and_then(|name| {
+            let name = name.strip_prefix(hub::AGENT)?.strip_prefix('.')?;
+            name.strip_suffix(".cred")
+        }) else {
+            continue;
+        };
+        let text = managed.read(&creds.join(&name))?;
+        let key = Credential::parse(&text.context("a deploy agent key disappeared")?)
+            .map_err(|_| anyhow::anyhow!("invalid deploy agent key"))?;
+        if admitted.contains(&(key.identity.as_str(), key.public_key().as_str())) {
+            out.push(host.to_owned());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 type Names = std::collections::BTreeSet<String>;
 
 fn with_buckets(layout: &Layout) -> impl Iterator<Item = &String> {
@@ -327,6 +421,7 @@ struct Plan {
     recorded: bool,
     adding: Names,
     retiring: Vec<Retirement>,
+    revoking: Vec<Revocation>,
     keys: Keys,
     conf: String,
     files: Vec<(PathBuf, String)>,
@@ -475,6 +570,8 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
             .filter(|h| h != host)
             .collect(),
         remove_hosts: vec![],
+        deploy_agents: agents(&managed, &root, &text)?,
+        remove_deploy_agents: vec![],
     };
     Ok((hub::checked_name(&text)?, profile))
 }
@@ -649,6 +746,12 @@ impl Plan {
                     "complete pending host removal first"
                 );
             }
+            if let Some(h) = entry.file_name().to_string_lossy().strip_prefix(REVOKING) {
+                ensure!(
+                    p.remove_deploy_agents.iter().any(|v| v == h),
+                    "complete the pending removal of the deploy agent of {h} first: name it in remove_deploy_agents"
+                );
+            }
         }
         for h in &p.remove_hosts {
             let path = root.join(format!("retiring-{h}"));
@@ -685,8 +788,24 @@ impl Plan {
             retiring.push(intent);
         }
         let (mut users, mut apart) = (Vec::new(), Vec::new());
-        let principals = hub::principals(layout, &p.hosts())?;
+        let mut revoking = Vec::new();
+        for h in &p.remove_deploy_agents {
+            if let Some((intent, new)) = Revocation::begin(paths, &admin.public_key(), h)? {
+                if new {
+                    files.push((Revocation::record(root, h), toml::to_string(&intent)?));
+                }
+                revoking.push(intent);
+            }
+        }
+        let mut principals = hub::principals(layout, &p.hosts())?;
+        principals.extend(hub::remote_agents(layout, &p.deploy_agents)?);
         if let Some(old) = &old {
+            for h in agents(managed, root, old)? {
+                ensure!(
+                    p.deploy_agents.contains(&h) || p.remove_deploy_agents.contains(&h),
+                    "the deploy agent of {h} has a key. Keep it in deploy_agents, or end it by remove_deploy_agents"
+                );
+            }
             for identity in old
                 .lines()
                 .filter_map(|l| l.split_once("  # ").map(|(_, id)| id))
@@ -710,6 +829,8 @@ impl Plan {
             }
             let origin = format!("# issued by {} for {principal}\n", admin.public_key());
             let file = creds.join(format!("{principal}.cred"));
+            // Its identity has other keys, so the lines of that say nothing of this one.
+            let remote = principal.starts_with(&hub::agent_on(""));
             let label = format!("  # {id}");
             let prior: Vec<_> = old
                 .as_deref()
@@ -729,7 +850,7 @@ impl Plan {
                     key.identity == id && text == format!("{origin}{}", key.render()),
                     "foreign identity file"
                 );
-                if !prior.is_empty() {
+                if !prior.is_empty() && !remote {
                     ensure!(
                         prior.iter().any(|line|line.contains(&format!(r#"nkey: "{}","#, key.public_key()))),
                         "identity key mismatch"
@@ -739,8 +860,11 @@ impl Plan {
             } else {
                 // Root took it away again (hgl-ai#4193). Such a key asks nothing.
                 let back = hub::APART.contains(&&*principal);
-                ensure!(prior.is_empty() || back, "missing issued key, restore it");
-                if !prior.is_empty() {
+                ensure!(
+                    prior.is_empty() || back || remote,
+                    "missing issued key, restore it"
+                );
+                if !prior.is_empty() && back {
                     report!(
                         "{principal} has no key here, and root keeps none for this hub: it gets \
                          a new one of this login. The earlier key ends"
@@ -760,6 +884,16 @@ impl Plan {
             users,
             apart,
         };
+        let ended: Vec<_> = revoking.iter().map(|intent| intent.key.clone()).collect();
+        if let Some(old) = &old {
+            let users = keys.users.iter().map(Credential::public_key);
+            let known: Names = users.chain(ended.iter().cloned()).collect();
+            let lost = |(id, key): &(&str, &str)| *id == hub::DEPLOY && !known.contains(*key);
+            ensure!(
+                !hub::keys(old).iter().any(lost),
+                "missing issued key of a deploy agent, restore it"
+            );
+        }
         let conf = keys.render(layout, p, root)?;
         let (conf, change) = match &old {
             Some(old) => {
@@ -767,7 +901,7 @@ impl Plan {
                 // it is still the one in force.
                 let names: Vec<_> = journal.iter().flat_map(|names| names.lines()).collect();
                 let earlier = names.split_last().map(|(_, earlier)| earlier);
-                let next = hub::next(old, &conf, earlier.unwrap_or_default(), takes)?;
+                let next = hub::next(old, &conf, earlier.unwrap_or_default(), takes, &ended)?;
                 (next.conf, next.change)
             }
             None => (conf, Change::default()),
@@ -855,6 +989,7 @@ impl Plan {
             recorded,
             adding: new,
             retiring,
+            revoking,
             keys,
             conf,
             files,
@@ -883,6 +1018,7 @@ impl Plan {
                 && self.dirs.is_empty()
                 && self.adding.is_empty()
                 && self.retiring.is_empty()
+                && self.revoking.is_empty()
                 && self.change.settings.is_empty()
                 && !self.change.ends
                 && old == Some(hub::keys(&self.conf)),
@@ -919,7 +1055,12 @@ impl Plan {
         why.extend(hosts.map(|host| format!("the host {host} is removed")));
         let creds = paths.root.join("credentials");
         let joins = |path: &Path| {
-            path.parent() == Some(&creds) || services().any(|role| *path == paths.unit(role))
+            let revokes = self.revoking.iter();
+            path.parent() == Some(&creds)
+                || revokes
+                    .map(|intent| Revocation::record(&paths.root, &intent.host))
+                    .any(|record| *path == record)
+                || services().any(|role| *path == paths.unit(role))
         };
         let files = self.files.iter().map(|(path, _)| path);
         let missing = files.filter(|path| !joins(path)).chain(&self.dirs);
@@ -1177,6 +1318,12 @@ async fn carry_out(
             "new identity {unit}: gets its own key and an empty bucket, existing keys and data stay"
         );
     }
+    for intent in &plan.revoking {
+        report!(
+            "the deploy agent of {} loses its key, every other key stays",
+            intent.host
+        );
+    }
     let busy = host.busy();
     if mode == Mode::Rights {
         plan.check_only_rights(before.as_deref(), &name)?;
@@ -1289,6 +1436,10 @@ async fn carry_out(
                 ensure!(!plan.retiring.is_empty(), "no matching pending removal");
             } else {
                 ensure!(plan.retiring.is_empty(), "pending host removal");
+                ensure!(
+                    plan.revoking.is_empty(),
+                    "pending removal of a deploy agent: run install apply"
+                );
             }
         }
     }
@@ -1357,6 +1508,29 @@ async fn carry_out(
         lock.sync_all()?;
     }
     plan.keys.access(&host.url(), &layout).await?;
+    if mode == Mode::Apply {
+        for intent in &plan.revoking {
+            let record = Revocation::record(&paths.root, &intent.host);
+            ensure!(
+                paths.managed.read(&record)? == Some(toml::to_string(intent)?),
+                "changed revocation record"
+            );
+            // The key goes only once the hub refuses it, so an interruption can be retried.
+            if let Some(key) = Revocation::issued(paths, &intent.issuer, &intent.host)? {
+                ensure!(key.public_key() == intent.key, "changed deploy agent key");
+                hub::refused(&host.url(), &key).await?;
+                let file = Revocation::file(&paths.root, &intent.host);
+                paths.managed.remove_temp(&file)?;
+                paths.managed.dir(file.parent().unwrap())?.sync_all()?;
+            }
+            paths.managed.remove_temp(&record)?;
+            lock.sync_all()?;
+            report!(
+                "the hub refuses the key of the deploy agent of {}",
+                intent.host
+            );
+        }
+    }
     let req = js.get_stream("REQ").await?;
     if matches!(mode, Mode::Apply | Mode::RecoverRemoval) {
         for intent in &plan.retiring {
