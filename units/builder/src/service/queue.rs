@@ -37,6 +37,8 @@ struct Held {
     used: usize,
     /// By how many it is stopped: no build may start while any does. See [`Places::pause`].
     stopped: usize,
+    /// No build may start any more. See [`Places::close`].
+    closed: bool,
     /// By how many. A build of another builder can have freed its checkout, and is counted
     /// until it ends.
     trees: BTreeMap<Tree, usize>,
@@ -194,7 +196,11 @@ impl Asker<'_> {
         let mut got = None;
         self.places.0.send_if_modified(|held| {
             let own = (self.asked, For::Slot);
-            if held.free <= 0 || held.stopped > 0 || held.order().first() != Some(&own) {
+            if held.free <= 0
+                || held.stopped > 0
+                || held.closed
+                || held.order().first() != Some(&own)
+            {
                 return false;
             }
             held.free -= 1;
@@ -243,6 +249,7 @@ impl Places {
             free: free.try_into().unwrap_or(isize::MAX),
             used: 0,
             stopped: 0,
+            closed: false,
             trees: Default::default(),
             last: 0,
             line: Default::default(),
@@ -277,16 +284,31 @@ impl Places {
 
     /// Start no build from now on. Those that have a place go on.
     pub(super) fn pause(&self) -> Stopped {
-        self.close();
+        self.0.send_modify(|held| held.stopped += 1);
         Stopped(self.clone())
     }
 
     /// Start no build any more: what others hold is no longer known.
     pub(super) fn close(&self) {
-        self.0.send_modify(|held| held.stopped += 1);
+        self.0.send_modify(|held| held.closed = true);
     }
 
-    /// Wait until no build may start.
+    /// Wait for [`Places::close`].
+    pub(super) async fn closed(&self) {
+        let mut changes = self.0.subscribe();
+        let closed = changes.wait_for(|held| held.closed).await.map(drop);
+        closed.expect("the sender lives in self");
+    }
+
+    /// Wait until a build is in the line.
+    #[cfg(test)]
+    pub(super) async fn asked(&self) {
+        let mut changes = self.0.subscribe();
+        let asked = changes.wait_for(|held| !held.line.is_empty()).await;
+        asked.map(drop).expect("the sender lives in self");
+    }
+
+    /// Wait until no build may start for now.
     #[cfg(test)]
     pub(super) async fn paused(&self) {
         let mut changes = self.0.subscribe();

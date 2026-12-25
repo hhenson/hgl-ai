@@ -1,7 +1,7 @@
 //! The task portions of v2 prompt::build.
 use crate::{
-    base::Layer,
-    deputy::{News, Read, waiting},
+    base::{Base, Read},
+    deputy::{self, News, waiting},
     job::Job,
     limits::{COMMENT_BYTES, Limits, SINCE_BYTES},
     redact::{escape, redact, single_line},
@@ -464,39 +464,54 @@ pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
     s
 }
 
-/// The base comes before all else, with the same bytes in every session of its versions.
-fn layers(base: &[Layer], s: &mut String) {
-    for layer in base {
+/// The layers come before all else of a prompt. The same text gives the same bytes in every
+/// session, so the head of a layer names its blob and not the commit, which moves with each
+/// landing (hgl-ai#5108). A session that goes on is told what changed, and nothing else.
+pub fn start(base: &Base) -> String {
+    let mut s = String::new();
+    if let Some(why) = &base.unplaced {
+        let what = if base.goes_on {
+            "Whether the layers of the core and of your role changed is not known"
+        } else {
+            "The layers of the core and of your role are not at hand"
+        };
+        let _ = writeln!(s, "{what}: {why}\n");
+    }
+    for layer in &base.layers {
         let (name, file, repo) = (&layer.name, layer.place.file(), &layer.place.repo);
+        let had = base.goes_on && layer.version.is_some();
         let _ = match &layer.read {
-            Ok((commit, text)) => {
+            Ok(Read::Same { .. }) => Ok(()),
+            Ok(Read::Whole { blob, text, .. }) => {
                 let text = text.trim_end();
+                let instead = if base.goes_on {
+                    ". It takes the place of any text of it that you were given"
+                } else {
+                    ""
+                };
                 writeln!(
                     s,
-                    "Context: {name}, `{file}` in {repo} at {commit}\n{text}\n"
+                    "Context: {name}, `{file}` in {repo}, blob {blob}{instead}\n{text}\n"
                 )
             }
+            Ok(Read::Change { blob, diff, .. }) => writeln!(
+                s,
+                "Context: {name}, `{file}` in {repo}, is now blob {blob}. This changed in the text that you were given\n{}\n",
+                diff.trim_end()
+            ),
+            Err(why) if had => writeln!(s, "Whether {name} changed is not known: {why}\n"),
             Err(why) => writeln!(s, "The text of {name} is not at hand: {why}\n"),
         };
     }
+    s
 }
 
 /// The deputy's turn for the owner's words in a thread (hgl-ai#3961). What others wrote is
 /// in JSON, so no text of it passes for the role's.
-pub fn deputy(j: &Job, read: &Read, limits: &Limits, relay: bool) -> String {
+pub fn deputy(j: &Job, read: &deputy::Read, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
     let thread = crate::said::thread(j).unwrap_or_default();
-    let mut s = String::new();
-    match &read.base {
-        Ok(base) => layers(base, &mut s),
-        Err(why) => {
-            let why = single_line(why, 300);
-            let _ = writeln!(
-                s,
-                "The layers of the core and of your role are not at hand: {why}\n"
-            );
-        }
-    }
+    let mut s = start(&read.base);
     if let Some(ways) = j.ways.as_ref().filter(|w| !w.lines.is_empty()) {
         let _ = writeln!(
             s,
@@ -656,8 +671,7 @@ pub fn lines(j: &Job, limits: &Limits) -> String {
         },
         None => "a place that is not known".into(),
     };
-    let mut s = String::new();
-    layers(j.base.get().map_or(&[][..], Vec::as_slice), &mut s);
+    let mut s = j.base.get().map(start).unwrap_or_default();
     if let Some(topics) = j.topics.as_ref().filter(|t| !t.is_empty()) {
         s.push_str("Your open topics\n");
         for topic in topics {
@@ -682,9 +696,15 @@ pub fn lines(j: &Job, limits: &Limits) -> String {
     s
 }
 
-/// A control seat's last turn on a task, for the layer of its role (hgl-ai#3424).
-pub fn distil(j: &Job, place: &crate::distil::Place, limits: &Limits) -> String {
+/// A control seat's last turn on a task, for the layer of its role (hgl-ai#3424). `has`:
+/// whether the session has the text of that layer as it is now.
+pub fn distil(j: &Job, place: &crate::distil::Place, has: bool, limits: &Limits) -> String {
     let b = &j.binding;
+    let text = if has {
+        "This session was given the text of the layer, and each change of it since. Propose nothing that it has already. If a line is to take the place of one there, give that one as it stands in `replaces`."
+    } else {
+        "This session does not have the current text of the layer: a copy that you were given earlier can be out of date. If a line is to take the place of one that you know to be there, give that one in `replaces`."
+    };
     let mut s = format!(
         "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nTask {}#{} is over, as the note below says, and this is your last turn on it: your session on it is then forgotten. The layer of your role is `{}` in the repository `{}`. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
         j.serves(),
@@ -697,7 +717,7 @@ pub fn distil(j: &Job, place: &crate::distil::Place, limits: &Limits) -> String 
         j.issue(),
         place.path,
         place.repo,
-        include_str!("../skills/distil.md")
+        include_str!("../skills/distil.md").replace("{text}", text)
     );
     s.push_str(&crate::relay::lookups());
     context(j, limits, &mut s);
@@ -738,11 +758,20 @@ pub fn triage(j: &Job, limits: &Limits, commit: &str) -> String {
     s
 }
 
-/// The designer's read of a contract change (hgl-ai#2692).
+/// The designer's read of a change (hgl-ai#2692), with a text of its own for one that
+/// touches no contract (hgl-ai#5143).
 pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
+    let (what, items) = if scope.contract {
+        (
+            "contract change",
+            include_str!("../skills/read-contract.md"),
+        )
+    } else {
+        ("change", include_str!("../skills/read-change.md"))
+    };
     let mut s = format!(
-        "You are seat `{}` (designer) on host `{}`, running {} with {} model `{}`.\nThe coordinator asks you to read the contract change {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
+        "You are seat `{}` (designer) on host `{}`, running {} with {} model `{}`.\nThe coordinator asks you to read the {what} {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
         j.serves(),
         b.host,
         b.runtime,
@@ -755,6 +784,7 @@ pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) ->
         r.head,
         scope.main
     );
+    s.push_str(items);
     s.push_str(include_str!("../skills/read.md"));
     let answer = json!({"kind":"contract-read","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});

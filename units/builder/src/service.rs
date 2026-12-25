@@ -107,9 +107,10 @@ fn work(r: &Value) -> &str {
 #[derive(Debug, thiserror::Error)]
 #[error("build id is already taken")]
 struct IdTaken;
-/// A release that had left the queue is in it again.
+/// A build that had left the queue is in it again: a release whose input was replaced, or
+/// one that waited for a place when the last was given.
 #[derive(Debug, thiserror::Error)]
-#[error("a release input was replaced")]
+#[error("the build is queued again")]
 struct QueuedAgain;
 /// Whether `old` on `host` is the build that `r` asks for.
 fn same_build(old: &Value, r: &Value, host: &str) -> bool {
@@ -755,8 +756,8 @@ impl Worker {
         }
         Ok(replaced && self.replaced_among(h, r, &rows).await?.is_some())
     }
-    /// Free the checkout of the release `d` and queue it again as `waiting`, its record from
-    /// the claim of its place: its packages are then chosen anew. `claim` is the document of
+    /// Free the checkout of the build `d` and queue it again as `waiting`, its record from
+    /// the claim of its place: the packages of a release are then chosen anew. `claim` is the document of
     /// the inputs that it leads, which are no longer its own. Gives the error that ends this
     /// attempt.
     async fn queue_again(
@@ -963,7 +964,29 @@ impl Worker {
             // the inputs again before acting on its vacated claim.
             let _held = match slot.take() {
                 Some(slot) => (None, slot),
-                None => self.slots.both(asked, turn, tree, cancel).await?,
+                None => {
+                    let both = self.slots.both(asked, turn, tree, cancel);
+                    let both = tokio::select! {
+                        biased;
+                        both = both => Some(both?),
+                        () = self.slots.closed() => None,
+                    };
+                    let Some(both) = both else {
+                        // No place is given here any more. The next start takes it from the
+                        // queue. What closed the places can be a hub that is away.
+                        let again = self.insist(h.as_ref(), id, || async {
+                            if get(h.as_ref(), id).await?.value["status"] == "queued" {
+                                // An earlier try took effect, and its answer was lost.
+                                return anyhow::Ok(QueuedAgain.into());
+                            }
+                            let (mut d, claim) = (d.clone(), Some(name.as_str()));
+                            self.queue_again(h.as_ref(), &mut d, waiting.clone(), claim)
+                                .await
+                        });
+                        return Err(again.await?);
+                    };
+                    both
+                }
             };
             if released {
                 // The files of a program can have gone in the meantime. Then another one

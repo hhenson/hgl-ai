@@ -270,6 +270,11 @@ impl Worker {
                 Ok(done) => return Ok(done),
                 Err(error) => {
                     tracing::warn!(?error, "cannot end what another builder left yet");
+                    if self.shutdown.is_cancelled() {
+                        // The takeover heeds the stop, so it may never succeed. A build that
+                        // waits for a place again must not hold up the stop.
+                        self.slots.close();
+                    }
                     self.kept_pause(h).await;
                 }
             }

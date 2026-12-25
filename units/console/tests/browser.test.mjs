@@ -1,7 +1,7 @@
 // A browser that ends or hangs is a failure that says where, and leaves nothing that keeps node
 // from its end (hgl-ai#4314). Run by tests/integration.rs with node. It needs no browser.
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { mock, test } from "node:test";
@@ -46,6 +46,28 @@ test("a browser that ends at once is reported with its words", async (t) => {
   await assert.rejects(open(chrome, "."), /the browser ended: 3\nno socket for you/);
   assert.equal(await listens(), false);
   await chrome.close();
+});
+
+test("a browser has room for its socket however long TMPDIR is, and leaves nothing there", { skip: process.platform !== "linux" && "the short path is Linux's" }, async (t) => {
+  // The directory that Chrome makes for its socket. The tester's sandbox allows no socket.
+  const program = script(t, 'mkdir "$TMPDIR/com.google.Chrome.abcdef" && echo "at $TMPDIR" >&2; exit 3');
+  const far = join(dirname(program), "d".repeat(120));
+  mkdirSync(far);
+  const { TMPDIR } = process.env;
+  t.after(() => {
+    if (TMPDIR === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = TMPDIR;
+  });
+  process.env.TMPDIR = far;
+  const chrome = start(program);
+  const said = await chrome.call("Browser.getVersion").then(() => "", (e) => e.message);
+  assert.match(said, /^at .+$/m);
+  const [, given] = /^at (.+)$/m.exec(said);
+  assert.ok(`${given}/com.google.Chrome.abcdef/SingletonSocket`.length <= 107, given);
+  const [profile] = readdirSync(far);
+  assert.ok(existsSync(join(far, profile, "com.google.Chrome.abcdef")));
+  await chrome.close();
+  assert.deepEqual(readdirSync(far), []);
 });
 
 test("a browser that does not start is reported", async (t) => {

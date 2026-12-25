@@ -12,6 +12,8 @@ home=@HOME@
 units=@UNITS@
 helper=@HELPER@
 helper_sha=@HELPER_SHA@
+reboot=@REBOOT@
+reboot_sha=@REBOOT_SHA@
 library=/Library
 daemons=$library/LaunchDaemons
 rules=/private/etc/sudoers.d
@@ -128,6 +130,22 @@ make_unit() {
     for file in $files; do
         kept "$unit/$file" "$dir/$file" 644 || fail "$dir/$file is gone"
     done
+}
+
+# The helper of a planned restart, beside the one of deploy itself. The agent never replaces it.
+place_reboot() {
+    file=$units/deploy/hgl-ai-reboot
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+        take "$reboot" "$tmp/reboot" "$reboot_sha"
+        chmod 755 "$tmp/reboot"
+        sync
+        mv "$tmp/reboot" "$file"
+        echo "made $file"
+    fi
+    # Before the right to run it as root is given.
+    protected_file "$file" 755
+    sum=$(shasum -a 256 < "$file")
+    [ "${sum%% *}" = "$reboot_sha" ] || fail "$file is another helper"
 }
 
 # What launchd has as job $1: `state` is absent, idle or running, that with its `pid`. The job
@@ -263,6 +281,7 @@ lockf -t 0 8 || fail 'a stage of this login is under way'
 kept guard "$guard" 644 || take "$home/services/deploy.toml" "$tmp/settings" @SETTINGS_SHA@
 make_unit bridge @BRIDGE_SHA@ @BRIDGE_RELEASE@ 'profile labels service-user manager_seconds a.plist b.plist'
 make_unit deploy @DEPLOY_SHA@ @DEPLOY_RELEASE@ 'profile'
+place_reboot
 exec 8<&-
 keep rules "$rules/hgl-v3-mac-units" 440
 

@@ -180,6 +180,58 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     assert_eq!(follower["reused"]["from"], THIRD);
 }
 
+/// hgl-ai#4955: it had let its place go to wait for another build, which gave no result.
+/// Then the owner task ends, and with it what this builder knows of the others' places.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    fs::write(site.fixture.root.join("list.json"), "[]").unwrap();
+    site.submit(FIRST).await;
+    let old = site.ended(FIRST).await;
+    assert_eq!(old["status"], "pass", "{old}");
+    site.worker.drained().await;
+    let inputs = field(&old, "fingerprint").unwrap();
+    let h = site.h.as_ref();
+    owner::replace(h, inputs, json!({"id":THIRD}))
+        .await
+        .unwrap();
+    let mut leader = site.ask(THIRD);
+    leader["host"] = "host-b".into();
+    leader["status"] = "running".into();
+    leader["fingerprint"] = inputs.into();
+    let revision = h.doc_create(&key(THIRD), leader.clone()).await.unwrap();
+
+    let slots = &site.worker.slots;
+    let gate = site.memory.gate(&format!("get:{inputs}"));
+    site.submit(SECOND).await;
+    gate.reached().await;
+    // It has the only place, and lets it go to wait for THIRD.
+    assert_eq!(slots.available_permits(), 0);
+    gate.open();
+    let _busy = slots.acquire().await.unwrap();
+    leader["status"] = "not-run".into();
+    leader["published"] = true.into();
+    h.doc_update(&key(THIRD), leader, revision).await.unwrap();
+    slots.asked().await;
+
+    let other = crate::live::Live::new(&site.worker.lane.cfg.root);
+    other.begin().unwrap();
+    drop(site.worker.look_beside(h).await.unwrap());
+    // No build ends, and nothing fences this one.
+    site.worker.quiesce();
+    site.worker.drained().await;
+    let row = site.saved(SECOND).await;
+    assert_eq!(row["status"], "queued", "{row}");
+    assert!(row["taking_tree"].is_null(), "{row}");
+    assert!(h.doc_get(inputs).await.unwrap().is_none());
+
+    let next = Worker::new(Lane::new(site.fixture.lane.cfg.clone()).await.unwrap());
+    next.reconcile_runs(site.h.clone()).await.unwrap();
+    next.drained().await;
+    let row = site.saved(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
+}
+
 /// hgl-ai#3229: a handover through `builder serve`, both on one root. The outgoing one
 /// has the root to the end of its last step, and an admission beside it counts that step.
 #[cfg(target_os = "linux")]

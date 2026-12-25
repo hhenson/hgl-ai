@@ -197,11 +197,20 @@ impl Live {
         }
     }
 
+    /// Let the file of the build `id` go as the system does for a process that is killed.
+    #[cfg(test)]
+    pub(crate) fn lose(&self, id: &str) {
+        drop(self.own().builds.remove(id).expect("it is held"));
+    }
+
     /// What other processes hold now, and which of them are gone. The file of a build that
-    /// nobody holds is removed.
+    /// nobody holds is removed, unless its process still held its own file: the system lets
+    /// the files of a killed process go one after the other, and the look can come between.
+    /// Such a build counts as held, so that its process is waited for first.
     pub(crate) fn others(&self) -> io::Result<Others> {
         let own = self.own();
         let mut others = Others::default();
+        let mut stale = Vec::new();
         for name in names(&self.dir)? {
             let process = pid(&name).is_some();
             let mine = match &own.process {
@@ -220,7 +229,17 @@ impl Live {
                     let build = name;
                     others.builds.push(Held { build, path, file });
                 }
-                Found::Stale(stale) => drop_stale(&path, &stale)?,
+                Found::Stale(lock) => stale.push((name, path, lock)),
+            }
+        }
+        for (build, path, lock) in stale {
+            // The process of any other is in `gone`, or its commands are ended already.
+            let process = lock.read(NAME_BYTES)?;
+            if others.processes.iter().any(|name| name == process.trim()) {
+                let file = lock.into_file()?;
+                others.builds.push(Held { build, path, file });
+            } else {
+                drop_stale(&path, &lock)?;
             }
         }
         // The system has given its pid to another builder, so nothing of it is left, and
@@ -318,6 +337,32 @@ mod tests {
         live.forget("process.1.0");
         live.forget("notes");
         assert!(!place("process.1.0").exists() && place("notes").exists());
+    }
+
+    /// The look comes between the two files of a process that is being killed.
+    #[tokio::test]
+    async fn a_build_counts_as_held_until_its_dying_process_is_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let (old, new) = (Live::new(d.path()), Live::new(d.path()));
+        assert!(old.take(A).unwrap() && old.take(B).unwrap());
+        old.lose(A);
+        // Another look changes nothing: the file stays until somebody follows the build.
+        assert_eq!(new.others().unwrap().builds.len(), 2);
+        let mut others = new.others().unwrap();
+        assert!(others.gone.is_empty());
+        let process = others.processes.pop().unwrap();
+        let at = others.builds.iter().position(|held| held.build == A);
+        let held = others.builds.remove(at.unwrap());
+        assert_eq!(held.released().await.unwrap(), Some(process.clone()));
+        let mut ended = Box::pin(new.ended(&process));
+        assert!(futures::poll!(&mut ended).is_pending());
+        // The other order: its own file goes first.
+        old.own().process = None;
+        ended.await.unwrap();
+        let others = new.others().unwrap();
+        assert_eq!(others.gone, [process]);
+        assert_eq!(others.builds.len(), 1);
+        assert_eq!(others.builds[0].build, B);
     }
 
     #[test]

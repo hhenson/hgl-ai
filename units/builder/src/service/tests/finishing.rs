@@ -123,6 +123,33 @@ async fn an_end_waits_until_another_process_has_let_the_build_go() {
     }
 }
 
+/// The look at the start comes while the system still ends that process: the build's file is
+/// free already, and the process's own is not.
+#[tokio::test]
+async fn a_build_of_a_dying_process_is_not_settled_before_that_is_gone() {
+    let (_memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let old = Live::new(root.path());
+    assert!(old.take(FIRST).unwrap());
+    save(&h, FIRST, "running").await;
+    old.lose(FIRST);
+    let before = get(h.as_ref(), FIRST).await.unwrap();
+    let beside = begin(&worker, &h).await;
+    let now = get(h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(now.revision, before.revision);
+    assert!(worker.held_beside(FIRST));
+    assert_eq!(worker.slots.available_permits(), 0);
+
+    let mut settled = worker.finished.subscribe();
+    drop(old);
+    let ended = following(&worker, &h, beside, settled.changed()).await;
+    ended.unwrap();
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["reason"], "builder restarted", "{row}");
+    assert_eq!(worker.slots.available_permits(), 1);
+}
+
 /// The commands of that process may still write in the roots that all share.
 #[tokio::test]
 async fn no_build_starts_until_the_commands_of_a_killed_process_are_ended() {
