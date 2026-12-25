@@ -62,6 +62,7 @@ impl Command for Program {
         if let Some(done) = crate::command::ways(&ctx.args) {
             return Ok(done);
         }
+        crate::command::check_args(&ctx.args)?;
         let settings = || -> Result<HubSettings> {
             Ok(settings::load_from::<Settings>(&ctx.host_file()?, "state")?.hub)
         };
