@@ -881,6 +881,7 @@ impl SeatRt {
         let topics = if deputy { &none } else { &before["topics"] };
         let now = bus.hub.clock().now();
         let mut job = Job::new(&cfg, topics, state.revision, msg, d.delivered, now);
+        let thread = deputy::thread_of(msg).map(str::to_owned);
         let mut again = false;
         if deputy {
             deputy::complete(bus, &mut job, msg, &before).await?;
@@ -933,13 +934,14 @@ impl SeatRt {
         job.publish(bus).await?;
         let (decision, rx) = mpsc::channel(4);
         let warning = Arc::new(Mutex::new(None));
-        let relay = crate::note_send::Handler::new(
+        let mut relay = crate::note_send::Handler::new(
             bus.direct(),
             cfg.clone(),
             self.doc.clone(),
             (job.id.clone(), job.id.clone()),
             warning.clone(),
         );
+        relay.thread = thread;
         self.running = Some(RunningTurn {
             id: job.id.clone(),
             job: job.id.clone(),

@@ -282,7 +282,8 @@ hgl-ai bridge status [--json]
 
 `bridge end` sends `req.bridge.run` (`src/ending.rs`, #4388): it ends one running turn, or
 one wait for a build or a test run. A control seat's wait names its task too. A turn that
-runs nowhere is an error, since nothing was ended.
+runs nowhere is an error, since nothing was ended. Unit **owner** sends the same request for an
+act of a thread (#3971): from it only an end is taken, of a run or a wait, with no `warning`.
 
 `bridge status` (`src/status.rs`, #4379) reads the hub alone, so it needs no bridge to
 answer. It has each host with its seats, and each note that waits, with its `--at`, why, and
@@ -499,8 +500,11 @@ and writes no handoff.
   stays in the document until all this is done, where a control seat else keeps its newest
   alone. A seat that is served no more settles this before its release, also after a stop in
   between: `doc.bridge.recovery.<seat>` says whose that is.
-- **It may send** `evt.roles.question` of type `message`, `evt.roles.run`, `req.owner.find`, `req.forge.find` and
-  the two requests for a log, and nothing else.
+- **It may send** `evt.roles.question` of type `message`, `evt.roles.proposed`, `evt.roles.run`,
+  `req.owner.find`, `req.forge.find` and the two requests for a log, and nothing else.
+- **A proposal** (`evt.roles.proposed`, #3971) is the deputy's alone. The bridge writes the id of
+  the turn's note into it as `note`, and refuses one in which the role wrote a `note`, or that
+  names another thread than that note's. It is staged and sent again as a message is.
 - **It may read,** beside what every role reads, `doc.usage.account.*`, `doc.usage.seat.*`,
   `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes` and
   `doc.coordinator.accounts`. Every other document of these units is private: among them

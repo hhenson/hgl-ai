@@ -97,7 +97,7 @@ fn row_of(rules: &Value, msg: &Message) -> String {
 }
 
 /// The thread that a note's words are in.
-fn thread_of(msg: &Message) -> Option<&str> {
+pub(super) fn thread_of(msg: &Message) -> Option<&str> {
     let asked = msg.env.about.as_ref().and_then(|a| a.ask.as_deref());
     let thread = msg.body["thread"].as_str().or(asked)?;
     note_send::is_thread(thread, &json!("message")).then_some(thread)
