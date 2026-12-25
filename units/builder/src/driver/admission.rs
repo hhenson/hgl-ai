@@ -1938,8 +1938,11 @@ pub(crate) struct Ledger {
     fail_writes: std::sync::atomic::AtomicBool,
     /// Gets the path of each peer's file once it is listed, before this pool looks at it.
     #[cfg(test)]
-    listed: Option<Box<dyn Fn(&std::path::Path) + Send + Sync>>,
+    listed: Option<Listed>,
 }
+
+#[cfg(test)]
+type Listed = Box<dyn Fn(&std::path::Path) + Send + Sync>;
 
 /// A pool's ledger record: its reserved bytes in decimal and a newline.
 fn record(reserved: u64) -> Vec<u8> {
