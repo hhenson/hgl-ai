@@ -555,7 +555,9 @@ each one before it is sent, with its issue, and a skip does not take it out. Bef
 event is written, the forge is asked for those, and before the issues of a correction are fixed,
 for the earlier ones on other issues: where one is found, the correction goes too. While the
 forge does not answer, or for `settle_s` of `[forge.write]` after one was sent that it does not
-show, the event is not written and `unskip` is refused: ask again later.
+show, the event is not written and `unskip` is refused: ask again later. So it is while a
+later event is on another of its issues and still to be written on its own: that one is written
+or skipped first.
 
 ```toml
 [forge.decided]

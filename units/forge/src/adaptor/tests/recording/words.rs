@@ -1319,3 +1319,84 @@ async fn a_try_that_a_skip_overtakes_leaves_no_trace_of_a_comment() {
     assert_eq!(rig.owed(), None);
     running.stop().await.unwrap();
 }
+
+/// A decision on demo#12, and the correction that moves it to demo#13.
+fn moved() -> Vec<(&'static str, Value)> {
+    let first = with(decision("dec-1"), json!({"issue":"demo#12"}));
+    let moved = json!({"what":"corrected","issue":"demo#13","was_issue":"demo#12"});
+    let moved = with(decision("dec-1"), moved);
+    vec![("blocked", first), ("moved", moved)]
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unskip_waits_until_a_later_one_is_on_its_own_issue() {
+    let (mut rig, running, _) = skipped(moved()).await;
+    rig.forge(|f| {
+        f.gone = 13;
+        f.answers.clear();
+    });
+    rig.go();
+    rig.idle().await;
+    assert_eq!((rig.at(12).len(), rig.all()), (1, 1));
+    // The old issue has the correction, and the new one does not.
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    // Now that one takes it too, and the answer is lost.
+    rig.forge(|f| {
+        f.gone = 0;
+        f.answers = [None].into();
+    });
+    rig.later().await;
+    assert_eq!((rig.at(12).len(), rig.at(13).len()), (1, 1));
+    assert!(rig.owed().is_some());
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    has(&rig.at(12)[1], &[&not_newest(13)]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_was_skipped_before_its_own_issue_had_it_is_where_it_was_written() {
+    let (mut rig, running, _) = skipped(moved()).await;
+    rig.forge(|f| {
+        f.gone = 13;
+        f.answers.clear();
+    });
+    rig.go();
+    rig.idle().await;
+    assert_eq!(ask_for(&rig.bus, "skip", "moved").await, "done");
+    rig.later().await;
+    assert_eq!(rig.owed(), None);
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    assert_eq!((rig.at(12).len(), rig.all()), (2, 2));
+    has(&rig.at(12)[1], &[&not_newest(12)]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_answer_on_its_own_issue_is_not_forgotten_for_another_issue() {
+    // The old issue answers, or its answer is lost too.
+    for answers in [vec![None], vec![None, None]] {
+        let (mut rig, mut running, _) = skipped(moved()).await;
+        rig.forge(|f| f.answers = answers.into());
+        rig.go();
+        rig.idle().await;
+        assert_eq!((rig.at(12).len(), rig.at(13).len()), (1, 1));
+        assert_eq!(ask_for(&rig.bus, "skip", "moved").await, "done");
+        rig.later().await;
+        assert_eq!(rig.owed(), None);
+        // The new issue cannot be read, so nothing says that the old one holds.
+        rig.forge(|f| f.gone = 13);
+        assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+        assert_eq!(rig.all(), 2);
+        rig.forge(|f| f.gone = 0);
+        // A strike that names no issue finds both.
+        rig.rule(30).await;
+        let struck = with(decision("dec-1"), json!({"what":"struck"}));
+        publish(&rig, &mut running, "struck", struck).await;
+        assert_eq!(rig.owed(), None);
+        assert_eq!((rig.at(12).len(), rig.at(13).len()), (2, 2));
+        assert_eq!(rig.at(30).len(), 1);
+        assert_eq!(ask(&rig.bus, "unskip").await, "done");
+        has(&rig.at(12)[2], &[&not_newest(30)]);
+        running.stop().await.unwrap();
+    }
+}

@@ -40,6 +40,8 @@ const HUB: &str = "the hub could not be read or written";
 const BEHIND: &str = "it waits for an earlier one on the same issue or of the same decision";
 const UNSURE: &str = "another comment of the same decision was sent, and the forge does not \
     say yet whether it is there";
+const PART: &str = "a later event of the same decision is not on its own issue yet: that one is \
+    written or skipped first";
 /// The most that `quoted` may be.
 const MOST_QUOTED: usize = 20_000;
 
@@ -182,7 +184,9 @@ struct Placed {
 struct Begun {
     event: String,
     at: At,
-    /// The issues that it was sent to, in any try.
+    /// Its own issue, where it holds. The others only have it too.
+    first: Issue,
+    /// The issues that it was sent to or found on, in any try.
     to: Vec<Issue>,
     /// When it was last sent.
     sent: Time,
@@ -240,31 +244,35 @@ impl<'a> Words<'a> {
         self.known.placed.as_ref().filter(|p| p.at > *at)
     }
 
-    /// Before the comment of this event is sent there.
-    async fn begin(&mut self, event: &str, at: &At, on: &Issue) -> Result<(), HubError> {
+    /// The comment of this event is about to be sent there, or was found there.
+    async fn begin(&mut self, of: Of<'_>, on: &Issue, sending: bool) -> Result<(), HubError> {
         let mut known = self.known.clone();
-        if known.placed.as_ref().is_some_and(|p| p.at >= *at) {
+        if known.placed.as_ref().is_some_and(|p| p.at >= *of.at) {
             return Ok(());
         }
-        let sent = self.hub.clock().now();
-        match known.begun.iter_mut().find(|begun| begun.at == *at) {
+        let now = self.hub.clock().now();
+        match known.begun.iter_mut().find(|begun| begun.at == *of.at) {
             Some(begun) => {
-                begun.sent = sent;
+                if sending {
+                    begun.sent = now;
+                }
                 if !begun.to.contains(on) {
                     begun.to.push(on.clone());
                 }
             }
             None => known.begun.push(Begun {
-                event: event.to_owned(),
-                at: at.clone(),
+                event: of.event.to_owned(),
+                at: of.at.clone(),
+                first: of.first.clone(),
                 to: vec![on.clone()],
-                sent,
+                sent: now,
             }),
         }
         self.save(known).await
     }
 
-    /// The forge has it there.
+    /// The forge has it on its own issue. Only that settles where the decision is: until
+    /// then each issue that may have the comment stays in `begun`.
     async fn place(&mut self, on: &Issue, at: &At) -> Result<(), HubError> {
         let mut known = self.known.clone();
         known.begun.retain(|begun| begun.at > *at);
@@ -296,31 +304,58 @@ impl<'a> Words<'a> {
         others.map(|(b, on)| (b.clone(), on.clone())).collect()
     }
 
-    /// Ask the forge for each comment that may be there and is of a later event than this
-    /// and than the newest known one. An error: it cannot be said yet which is the newest.
-    async fn reconcile(&mut self, ingress: &Ingress, at: &At) -> Result<(), String> {
+    /// Whether this event is still to be written on all its issues.
+    async fn is_open(&self, event: &str) -> Result<bool, String> {
+        let doc = self.hub.doc_get(&doc_name(event)).await.map_err(|_| HUB)?;
+        let item = doc.and_then(|doc| serde_json::from_value::<Item>(doc.value).ok());
+        Ok(item.is_some_and(|item| !item.settled && !item.skipped))
+    }
+
+    /// Where the newest comment is, if it is of a later event than this. The forge is asked
+    /// for each that may be there and is newer than the newest known one. An error: it
+    /// cannot be said yet.
+    async fn newest(&mut self, ingress: &Ingress, at: &At) -> Result<Option<Issue>, String> {
         let from = self.later(at).map_or(at, |placed| &placed.at);
         let begun = self.known.begun.iter().filter(|begun| begun.at > *from);
         let mut begun: Vec<Begun> = begun.cloned().collect();
         begun.sort_by(|a, b| b.at.cmp(&a.at));
         for begun in begun {
-            let mut unsure = None;
-            for issue in &begun.to {
+            let first = &begun.first;
+            if begun.to.contains(first) && self.there(ingress, &begun, first).await? {
+                let placed = self.place(first, &begun.at).await;
+                placed.map_err(|_| HUB)?;
+                return Ok(Some(first.clone()));
+            }
+            let (mut found, mut unsure) = (None, None);
+            for issue in begun.to.iter().filter(|issue| *issue != first) {
                 match self.there(ingress, &begun, issue).await {
-                    Ok(true) => {
-                        let placed = self.place(issue, &begun.at).await;
-                        return placed.map_err(|_| HUB.into());
-                    }
+                    Ok(true) => found = found.or(Some(issue)),
                     Ok(false) => (),
                     Err(why) => unsure = Some(why),
                 }
+            }
+            if let Some(issue) = found {
+                // Its own issue may still get it. Once it is skipped, this is where it is.
+                if self.is_open(&begun.event).await? {
+                    return Err(PART.into());
+                }
+                return Ok(Some(issue.clone()));
             }
             if let Some(why) = unsure {
                 return Err(why);
             }
         }
-        Ok(())
+        Ok(self.later(at).map(|placed| placed.on.clone()))
     }
+}
+
+/// The event that a comment is of.
+#[derive(Clone, Copy)]
+struct Of<'a> {
+    event: &'a str,
+    at: &'a At,
+    /// Its own issue.
+    first: &'a Issue,
 }
 
 /// What is read of an event.
@@ -876,10 +911,21 @@ async fn record(
         }
     }
     if let Some(words) = &words {
+        let mut unsure = Vec::new();
         for (begun, on) in &earlier {
-            if !item.to.contains(on) && words.there(ingress, begun, on).await? {
-                item.to.push(on.clone());
+            if item.to.contains(on) {
+                continue;
             }
+            match words.there(ingress, begun, on).await {
+                Ok(true) => item.to.push(on.clone()),
+                Ok(false) => (),
+                Err(why) => unsure.push((on, why)),
+            }
+        }
+        // Another one can have been found there.
+        let mut unsure = unsure.into_iter();
+        if let Some((_, why)) = unsure.find(|(on, _)| !item.to.contains(on)) {
+            return Err(why);
         }
     }
     let all = item.to.iter().cloned();
@@ -889,8 +935,7 @@ async fn record(
     }
     let mut later = None;
     if let Some(words) = &mut words {
-        words.reconcile(ingress, &at).await?;
-        later = words.later(&at).map(|placed| placed.on.clone());
+        later = words.newest(ingress, &at).await?;
     }
     let marker = marker(&entry.id);
     let mut owed = None;
@@ -943,31 +988,38 @@ async fn record(
         &figures,
     );
     let text = format!("{text}\n\n{marker}");
-    let mut noted = later.is_some();
+    let noted = later.is_some();
     for (issue, lacks) in free {
-        if let Some(lacks) = lacks {
-            let words = words.as_mut().filter(|_| !noted);
-            match post(
-                &lacks,
-                &text,
-                held.as_deref_mut(),
-                words,
-                (entry.id.as_str(), &at),
-            )
-            .await
-            {
-                Ok(()) => (),
-                Err(Failed::Forge(why)) => {
-                    owed.get_or_insert(why);
-                    continue;
+        let own = to.first().unwrap_or(issue);
+        let of = Of {
+            event: &entry.id,
+            at: &at,
+            first: own,
+        };
+        let mut words = words.as_mut().filter(|_| !noted);
+        match lacks {
+            Some(lacks) => {
+                let words = words.as_deref_mut().map(|words| (words, of));
+                match post(&lacks, &text, held.as_deref_mut(), words).await {
+                    Ok(()) => (),
+                    Err(Failed::Forge(why)) => {
+                        owed.get_or_insert(why);
+                        continue;
+                    }
+                    Err(Failed::Hub(why)) => return Err(why),
                 }
-                Err(Failed::Hub(why)) => return Err(why),
+            }
+            None => {
+                if let Some(words) = &mut words {
+                    words.begin(of, issue, false).await.map_err(away)?;
+                }
             }
         }
         // At once, as a skip can end it before the others have it.
-        if !noted && let Some(words) = &mut words {
+        if let Some(words) = words
+            && issue == own
+        {
             words.place(issue, &at).await.map_err(away)?;
-            noted = true;
         }
         if let Some(key) = key {
             decisions.written(key, issue, hub.clock().now());
@@ -1063,8 +1115,7 @@ async fn post(
     lacks: &Lacks<'_>,
     text: &str,
     mut held: Option<&mut ready::Held<'_>>,
-    words: Option<&mut Words<'_>>,
-    (event, at): (&str, &At),
+    words: Option<(&mut Words<'_>, Of<'_>)>,
 ) -> Result<(), Failed> {
     let Lacks { issue, repo, path } = lacks;
     let body = json!({"body":text});
@@ -1075,8 +1126,8 @@ async fn post(
         // sent, and nothing may say that it was.
         held.writing().await.map_err(away)?;
     }
-    if let Some(words) = words {
-        let begun = words.begin(event, at, issue).await;
+    if let Some((words, of)) = words {
+        let begun = words.begin(of, issue, true).await;
         begun.map_err(|_| Failed::Hub(HUB.into()))?;
     }
     let write = landings::write(repo, Method::Post, path, &body, &what);
