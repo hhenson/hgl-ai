@@ -20,9 +20,12 @@
 
 use futures::future::join_all;
 use hgl_ai_kit::{
-    About, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
+    About, Doc, Draft, EventStep, Hub, HubError, Message, Place, Revision, Seat,
     clock::{parse_stamp, utc_stamp},
-    hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
+    hub::{
+        EVENTS,
+        nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
+    },
     redact::redact,
 };
 use serde::{Deserialize, Serialize};
@@ -135,6 +138,10 @@ pub(crate) struct Carried {
     /// owner's message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<String>,
+    /// The last place among the events before the words' own event was first published: it is
+    /// looked for after it ([`published`]). `None`: written before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
 }
 
 pub(crate) fn encode<T: Serialize>(v: &T) -> Value {
@@ -1881,10 +1888,17 @@ async fn steps(
         answer: kind == ANSWER,
         model,
         proposal: None,
+        after: Some(hub.events_tail().await?.seq),
     };
-    let note = derived("note", &event);
-    if how.as_ref().is_none_or(|how| how.release.is_none()) {
-        create(hub, &format!("{NOTE}{note}"), &carried).await?;
+    let name = format!("{NOTE}{}", derived("note", &event));
+    // It was there: an earlier run may have published the event, longer ago than the hub
+    // knows an id again.
+    if !create(hub, &name, &carried).await? {
+        let after = read::<Carried>(hub, &name).await?.and_then(|c| c.after);
+        if let Some(seq) = published(hub, kind, &event, after.unwrap_or_default()).await? {
+            placed(hub, &taken.thread, seq).await?;
+            return Ok(taken);
+        }
     }
     let mut draft = Draft::new(kind, body).id(event);
     if let Some(about) = how.and_then(|o| o.about) {
@@ -1893,6 +1907,26 @@ async fn steps(
     let sent = hub.publish(draft).await?;
     placed(hub, &taken.thread, sent.place.seq).await?;
     Ok(taken)
+}
+
+/// The place of the event `id` of `kind` among those after the place `after`. `None`: the hub
+/// holds none, so it was not published, or is past the age of the events.
+async fn published(hub: &dyn Hub, kind: &str, id: &str, after: u64) -> Result<Option<u64>> {
+    let through = hub.events_tail().await?;
+    let filters = [kind.to_owned()];
+    let mut at = Place::new(EVENTS, after);
+    loop {
+        let step = hub.event_next(&filters, &at, &through).await?;
+        if let EventStep::Event(m) = &step
+            && m.env.id == id
+        {
+            return Ok(Some(m.place.seq));
+        }
+        match step.place() {
+            Some(place) => at = place.clone(),
+            None => return Ok(None),
+        }
+    }
 }
 
 /// The record's `seq`: its place in the events' stream once the owner's event has one.
