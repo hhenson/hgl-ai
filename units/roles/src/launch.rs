@@ -358,11 +358,23 @@ impl Run {
         ending.is_some_and(|ending| ending["kind"] == "start-failed")
     }
     /// Cap says that it ran no adaptor, or the adaptor that it ran no model, whatever else
-    /// ended the run: no model read the prompt.
-    fn unread(&self, cap: &Value) -> bool {
+    /// ended the run, and nothing contradicts it: no model read the prompt. `code` is cap's
+    /// own exit.
+    fn unread(&self, code: Option<i32>, cap: &Value) -> bool {
+        let Some(code) = code.filter(|code| cap["status"] == *code) else {
+            return false;
+        };
+        if self.launched {
+            return false;
+        }
+        if cap["started"] == false {
+            return code != 0
+                && !self.adaptor_output
+                && cap["command_status"] == code
+                && cap["stopped"] == false;
+        }
         let ended = self.result["ended"]["kind"].as_str();
-        (cap["started"] == false && !self.adaptor_output)
-            || matches!(ended, Some("cannot-start" | "spawn-failed"))
+        matches!(ended, Some("cannot-start" | "spawn-failed"))
     }
     fn validate_adaptor(&mut self, code: i32) -> Result<()> {
         let r = &self.result;
@@ -633,7 +645,8 @@ pub async fn launch(
         done=control.beside(turn,limits,out,stop)=>done,
         err=endpoint.serve(handler,bridge.as_ref())=>{stop();child.wait().await?;err?;bail!("listener stopped");}
     };
-    let unread = cap.is_ok() && run.unread(&cap_result);
+    let exit = status.as_ref().ok().and_then(|status| status.code());
+    let unread = cap.is_ok() && seat.is_ok() && run.unread(exit, &cap_result);
     let ended = (|| -> Result<i32> {
         if let Some(reason) = end {
             run.ending = Some(json!({"kind":"controller-ended","reason":reason}));
@@ -647,7 +660,9 @@ pub async fn launch(
         run.validate_adaptor(code)?;
         Ok(code)
     })();
-    if let (true, Some(before)) = (unread || run.not_started(), marked.get()) {
+    // A start that failed with usage can have shown it: the mark stays.
+    let unread = unread || (run.not_started() && !run.launched);
+    if let (true, Some(before)) = (unread, marked.get()) {
         handler.trees.mark_merge(dir, before)?;
     }
     let code = ended?;
@@ -712,7 +727,7 @@ mod tests {
             let mut run = Run::default();
             let cap = json!({"started":false,"status":code,"command_status":code,
                 "memory_limit":limit=="memory","time_limit":limit=="time","stopped":false});
-            assert!(run.unread(&cap));
+            assert!(run.unread(Some(code), &cap));
             run.complete_cap(Some(code), cap, None).unwrap_err();
             assert_eq!(run.ending.unwrap(), json!({"kind":"limit","limit":limit}));
         }
@@ -726,9 +741,35 @@ mod tests {
             };
             let cap = json!({"started":false,"status":code,"command_status":command,
                 "memory_limit":false,"time_limit":false,"stopped":stopped});
+            assert!(!run.unread(Some(code), &cap));
             let err = run.complete_cap(Some(code), cap, None).unwrap_err();
             run.failed(err);
             assert_eq!(run.ending.unwrap()["kind"], "crashed");
+        }
+    }
+    #[test]
+    fn a_non_start_beside_usage_or_another_exit_is_no_proof() {
+        for (started, tokens, exit, unread) in [
+            (true, 0, 1, true),
+            (true, 8, 1, false),
+            (true, 0, 2, false),
+            (false, 0, 1, false),
+            (false, 8, 1, false),
+        ] {
+            let mut run = Run {
+                adaptor_output: true,
+                ..Run::default()
+            };
+            let line = json!({"line":"result","result_ok":false,"input_tokens":tokens,
+                "ended":{"kind":"spawn-failed","why":"waiting failed"}});
+            run.observe(line).unwrap();
+            let cap = json!({"started":started,"status":1,"command_status":1,
+                "memory_limit":false,"time_limit":false,"stopped":false});
+            assert_eq!(
+                run.unread(Some(exit), &cap),
+                unread,
+                "{started} {tokens} {exit}"
+            );
         }
     }
     #[test]

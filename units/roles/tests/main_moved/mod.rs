@@ -218,14 +218,17 @@ fn a_turn_that_takes_main_starts_with_the_conflict_and_settles_it() {
 #[test]
 fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
     // The others have no lines in a patch, and Git merges their text all the same. The last
-    // ones are moved with their marks, one of them to a name with another size of marks.
+    // ones are moved with their marks, two of them to a name with another size of marks. In
+    // the size of the very last, a quote in another file looks like a mark.
     let hidden = Some("both -diff\nmoved -diff\n");
     let wide = Some("both -diff conflict-marker-size=10\nmoved -diff\n");
+    let narrow = Some("both -diff conflict-marker-size=1\nmoved -diff\n");
     for (attributes, moves, marked) in [
         (None, "", "both"),
         (hidden, "", "both"),
         (hidden, "mv both moved;", "moved"),
         (wide, "mv both moved;", "moved"),
+        (narrow, "mv both moved;", "moved"),
     ] {
         let f = Fixture::new();
         let main = if let Some(attributes) = attributes {
@@ -249,7 +252,7 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
 
         f.model(
             "cat own >../../../kept; test ! -e moved || mv moved both; \
-             cp both ../../../seen; echo settled >both",
+             cp both ../../../seen; echo settled >both; echo '> A note' >note.md",
         );
         j["owed"] = json!({"turn":"evt-first","refusal":refusal});
         j["turn_id"] = LATER.into();
@@ -258,7 +261,7 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
         f.pushed(&r);
         let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
         assert_eq!(said("kept"), "fix\n");
-        assert!(said("seen").contains("\nmain\n>>>>>>>"));
+        assert!(said("seen").contains("\nmain\n>"));
         assert!(f.told().contains("- both: both sides changed it"));
         assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
         assert!(f.rev("HEAD^1:moved").is_none());
@@ -266,6 +269,7 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
         assert_eq!(f.rev("HEAD^1^"), Some(before));
         assert_eq!(f.at(&["show", "HEAD:both"]), "settled\n");
         assert_eq!(f.at(&["show", "HEAD:own"]), "fix\n");
+        assert_eq!(f.at(&["show", "HEAD:note.md"]), "> A note\n");
     }
 }
 

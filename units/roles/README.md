@@ -188,14 +188,14 @@ end of the merge, so no other Git moves the branch in between. Otherwise the
 prompt says why the branch goes on without it (#4879). The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a
-file that `.gitattributes` keeps out of the diff, under any name and in each
-size that Git wrote in the merge. A conflict without markers takes the file as
+file that `.gitattributes` keeps out of the diff. A marker has the size set for
+its file, or is a line that Git wrote in the merge, in any file. A conflict without markers takes the file as
 it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown is undone, and so is an untouched one unless the last run
 that was shown it ended well, which the journal records. A model is shown it
 when its started run has the whole prompt, unless cap or the adaptor then says
-that no model started, whatever ended the run. Undoing it puts back the files
+that no model started and nothing contradicts it, such as token usage. Undoing it puts back the files
 of the merge alone, and any other change in the checkout stays. The role holds
 Git's `index.lock` from the checks until the new index is in place. It moves
 each file to `undo` beside the checkout and looks at it again before it goes.

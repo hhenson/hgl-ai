@@ -948,8 +948,9 @@ fn conflict_markers_that_a_plain_text_diff_does_not_show_are_refused() {
         e.turn_end().unwrap();
         let before = e.head();
         e.shown(&base);
-        let sizes = &e.record().merging.unwrap().markers["c.txt"];
-        assert_eq!(sizes, &BTreeSet::from([7]), "{attributes}");
+        let markers = e.record().merging.unwrap().markers;
+        let wrote = ["<<<<<<< HEAD".to_owned(), format!(">>>>>>> {base}")];
+        assert_eq!(markers, BTreeSet::from(wrote), "{attributes}");
         let pushed = e.pushes();
         // The markers alone take more than the limit of `rules`.
         let mut rules = rules();
@@ -976,7 +977,7 @@ fn conflict_markers_that_a_plain_text_diff_does_not_show_are_refused() {
 }
 
 #[test]
-fn the_size_of_a_conflict_is_that_of_its_whole_set_of_markers() {
+fn the_markers_of_a_conflict_are_those_of_its_whole_set() {
     let base = "a".repeat(40);
     let conflict = |n: usize, path: &str| {
         let of = |c: &str| c.repeat(n);
@@ -987,19 +988,31 @@ fn the_size_of_a_conflict_is_that_of_its_whole_set_of_markers() {
             of(">")
         )
     };
+    let ends = |n: usize, path: &str| {
+        let (ours, theirs) = ("<".repeat(n), ">".repeat(n));
+        [
+            format!("{ours} HEAD{path}"),
+            format!("{theirs} {base}{path}"),
+        ]
+    };
     let quote = format!("> {base}\n< HEAD\n> {base}\n");
-    for (text, sizes) in [
+    let whole = format!("{quote}{}", conflict(7, ""));
+    let three = "||||||| 0a1b2c3\nbase\n||||||| a cell\n=======\n";
+    let three = conflict(7, "").replace("=======\n", three);
+    let two = format!("{}{}", conflict(8, ":a.txt"), conflict(10, ""));
+    let mut with_base = ends(7, "").to_vec();
+    with_base.push("||||||| 0a1b2c3".into());
+    for (text, lines) in [
         (String::new(), vec![]),
-        (quote.clone(), vec![]),
-        (format!("{quote}{}", conflict(7, "")), vec![7]),
-        (conflict(7, "").replace('\n', "\r\n"), vec![7]),
-        (
-            format!("{}{}", conflict(8, ":a.txt"), conflict(10, "")),
-            vec![8, 10],
-        ),
+        (quote, vec![]),
+        (whole, ends(7, "").to_vec()),
+        (conflict(1, ""), ends(1, "").to_vec()),
+        (conflict(7, "").replace('\n', "\r\n"), ends(7, "").to_vec()),
+        (three, with_base),
+        (two, [ends(8, ":a.txt"), ends(10, "")].concat()),
     ] {
-        let found: Vec<_> = conflict_sizes(&text, &base).into_iter().collect();
-        assert_eq!(found, sizes, "{text}");
+        let lines = BTreeSet::from_iter(lines);
+        assert_eq!(conflict_markers(&text, &base), lines, "{text}");
     }
 }
 

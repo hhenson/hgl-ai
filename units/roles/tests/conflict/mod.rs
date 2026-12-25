@@ -386,6 +386,38 @@ fn a_run_that_never_started_was_not_shown_the_merge() {
     }
 }
 
+/// hgl-ai#4879: a start that is denied beside signs of a run can have shown the merge. What
+/// was settled is committed, and stands in the way of no later turn.
+#[test]
+fn a_denied_start_that_something_contradicts_keeps_the_settled_merge() {
+    let spent = r#"echo '{"line":"result","result_ok":false,"input_tokens":8,"ended":{"kind":"spawn-failed","why":"waiting failed"}}'"#;
+    let mut other: Value = serde_json::from_str(&cap_without_start(1, false)).unwrap();
+    other["command_status"] = json!(2);
+    for (says, cap, ending) in [
+        (spent, Some(cap_without_start(1, false)), "crashed"),
+        (spent, None, "start-failed"),
+        (":", Some(other.to_string()), "crashed"),
+    ] {
+        let f = Fixture::new();
+        let main = f.conflicting();
+        script(
+            &f.root.join("bin/seat-claude"),
+            &format!(
+                "if [ \"$1\" = where ]; then exec location/program \"$@\"; fi\ncat >prompt\necho settled >\"$9/both\"\n{says}\nexit 1"
+            ),
+        );
+        if let Some(cap) = cap {
+            fs::write(f.root.join("cap-reply"), cap).unwrap();
+        }
+        let r = f.turn(&f.sent_back(&main));
+        assert_eq!(r["failure"]["ending"]["kind"], ending, "{r}");
+        f.pushed(&r);
+        assert_eq!(f.rev("HEAD^2"), Some(main));
+        assert_eq!(f.show("HEAD:both"), "settled\n");
+        assert_eq!(f.rev("MERGE_HEAD"), None);
+    }
+}
+
 /// hgl-ai#4879: the branch moved between the refusal and the note's turn.
 #[test]
 fn a_late_conflict_of_another_head_is_not_merged() {

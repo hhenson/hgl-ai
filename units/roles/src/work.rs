@@ -202,18 +202,15 @@ pub struct Merging {
     /// The branch's head when the merge began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// The sizes of the markers that Git wrote in each conflicted file, by its path in
-    /// [`path_key`]'s form. The attribute can change while the merge waits.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub markers: MarkerSizes,
+    /// The marker lines that Git wrote in the conflicted files. A worker can move a file, and
+    /// the attribute for their size can change while the merge waits.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub markers: BTreeSet<String>,
     /// Where it conflicts: the local files and directories that were ignored before it.
     /// What settles a `.gitignore` can bare them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
 }
-
-/// See [`Merging::markers`].
-pub type MarkerSizes = BTreeMap<String, BTreeSet<usize>>;
 
 /// What files hold, with their kinds, by path.
 pub type Prints = BTreeMap<String, String>;
@@ -1593,7 +1590,7 @@ impl Trees {
         excluded: Option<std::collections::BTreeSet<Vec<u8>>>,
         pins: Option<&[Want]>,
         behind: &Behind,
-        written: &MarkerSizes,
+        written: &BTreeSet<String>,
         ignored: &[String],
     ) -> Result<std::result::Result<Option<Journal>, Refused>> {
         let index_hash = file_hash(&git_dir.join("index"))?;
@@ -1957,14 +1954,14 @@ impl Trees {
 
     /// The staged change against `base`: hygiene files and lines, sizes, conflict markers.
     /// What a merge takes unchanged from its other side is not this branch's to answer for.
-    /// `written` are the markers' sizes in the files of the role's own merge.
+    /// `written` are the marker lines that the role's own merge wrote.
     #[allow(clippy::too_many_arguments)]
     fn check_staged(
         &self,
         src: &Path,
         base: &str,
         merge: &[String],
-        written: &MarkerSizes,
+        written: &BTreeSet<String>,
         rules: &Rules,
         env: &[(&str, &OsStr)],
         excluded: &mut std::collections::BTreeSet<Vec<u8>>,
@@ -2004,12 +2001,12 @@ impl Trees {
                 excluded.insert(path);
             }
         }
-        // In a merge, conflict markers of the path's own size (`conflict-marker-size`) and of
-        // each size that Git wrote in it, for a worker can move the file to a name of another
-        // size. Also in one that Git shows as binary (`-diff`): a text merge writes them there
+        // In a merge, conflict markers of the path's own size (`conflict-marker-size`), and the
+        // very lines that Git wrote in it, for a worker can move the file to a name of another
+        // size. Another file's size alone says nothing here: in size 1 a Markdown quote is a
+        // marker. Also in one that Git shows as binary (`-diff`): a text merge writes them there
         // too. One over the size limit is refused already, and can be more than the memory
         // holds.
-        let wrote: BTreeSet<_> = written.values().flatten().copied().collect();
         let mut markers = Named::default();
         let paths = changed.difference(&oversize).filter(|_| merging);
         let paths: Vec<_> = paths.cloned().collect();
@@ -2018,7 +2015,7 @@ impl Trees {
             let sizes = self.marker_sizes(src, &names, env)?;
             for (path, line, text) in self.own_lines(src, base, theirs, Some(chunk), env)? {
                 let own = sizes.get(&path).copied().unwrap_or(7);
-                if wrote.iter().chain([&own]).any(|n| is_marker(&text, *n)) {
+                if is_marker(&text, own) || written.contains(text.trim_end_matches('\r')) {
                     markers.push(&format!("{}:{line}", String::from_utf8_lossy(&path)));
                     excluded.insert(path);
                 }
@@ -2263,7 +2260,7 @@ impl Trees {
             undoing: false,
             restoring: None,
             head: Some(head),
-            markers: MarkerSizes::new(),
+            markers: BTreeSet::new(),
             ignored: vec![],
         });
         write_work(dir, rec)?;
@@ -2317,15 +2314,15 @@ impl Trees {
         Ok(not)
     }
 
-    /// The sizes of the markers in each conflicted file, as the merge of `base` left it in
-    /// `tree`: Git's own form of the file, whatever encoding the checkout has it in.
-    fn written_markers(&self, src: &Path, tree: &str, base: &str) -> Result<MarkerSizes> {
+    /// The marker lines in the conflicted files, as the merge of `base` left them in `tree`:
+    /// Git's own form of the file, whatever encoding the checkout has it in.
+    fn written_markers(&self, src: &Path, tree: &str, base: &str) -> Result<BTreeSet<String>> {
         let out = self.git.run_bytes_env(
             src,
             args(&["diff", "--name-only", "--diff-filter=U", "-z"]),
             &[],
         )?;
-        let mut sizes = MarkerSizes::new();
+        let mut lines = BTreeSet::new();
         for path in crate::nul_paths(&out) {
             let file = src.join(os_path(path));
             if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
@@ -2335,12 +2332,9 @@ impl Trees {
             blob.push(os_path(path));
             let show: [std::ffi::OsString; 3] = ["cat-file".into(), "blob".into(), blob];
             let text = self.git.run_bytes_env(src, show, &[])?;
-            let found = conflict_sizes(&String::from_utf8_lossy(&text), base);
-            if !found.is_empty() {
-                sizes.insert(path_key(path), found);
-            }
+            lines.extend(conflict_markers(&String::from_utf8_lossy(&text), base));
         }
-        Ok(sizes)
+        Ok(lines)
     }
 
     /// Record whether a model was shown the waiting merge, and whether its run ended well.
@@ -3461,29 +3455,56 @@ fn is_marker(text: &str, size: usize) -> bool {
     })
 }
 
-/// The marker sizes of the conflicts in `text` that a merge of `base` wrote: each has all of
-/// `<<< HEAD`, `===` and `>>> base` in one size and in this order.
-fn conflict_sizes(text: &str, base: &str) -> BTreeSet<usize> {
+/// The lines `<<< HEAD`, `>>> base` and `||| ancestor` of the conflicts in `text` that a merge
+/// of `base` wrote: each has all of `<<< HEAD`, `===` and `>>> base` in one size and in this
+/// order.
+fn conflict_markers(text: &str, base: &str) -> BTreeSet<String> {
     let run = |line: &str, c: char| line.chars().take_while(|x| *x == c).count();
-    let named = |line: &str, size: usize, name: &str| {
-        let label = line[size..].strip_prefix(' ');
-        let after = label.and_then(|label| label.strip_prefix(name));
-        // Git adds the path where the two sides have the file under different names.
-        size > 0 && after.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+    // Git adds the path where the two sides have the file under different names.
+    let named = |label: &str, name: &str| {
+        let after = label.strip_prefix(name);
+        after.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
     };
-    let (mut open, mut half) = (BTreeSet::new(), BTreeSet::new());
-    let mut sizes = BTreeSet::new();
+    // Git's names for what the two sides come from, the first an abbreviated commit.
+    let ancestor = |label: &str| {
+        let id = label.split(':').next().unwrap_or_default();
+        (id.len() >= 4 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            || ["merged common ancestors", "empty tree"]
+                .iter()
+                .any(|name| named(label, name))
+    };
+    let (mut open, mut half, mut sizes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut lines = Vec::new();
     for line in text.lines() {
-        let (ours, mid, theirs) = (run(line, '<'), run(line, '='), run(line, '>'));
-        if named(line, ours, "HEAD") {
-            open.insert(ours);
-        } else if mid == line.len() && open.contains(&mid) {
+        let mid = run(line, '=');
+        if mid > 0 && mid == line.len() && open.contains(&mid) {
             half.insert(mid);
-        } else if named(line, theirs, base) && half.contains(&theirs) {
-            sizes.insert(theirs);
+            continue;
         }
+        let Some(c) = line.chars().next().filter(|c| "<>|".contains(*c)) else {
+            continue;
+        };
+        let size = run(line, c);
+        let Some(label) = line[size..].strip_prefix(' ') else {
+            continue;
+        };
+        let wrote = match c {
+            '<' => named(label, "HEAD"),
+            '>' => named(label, base),
+            _ => ancestor(label),
+        };
+        if !wrote {
+            continue;
+        }
+        if c == '<' {
+            open.insert(size);
+        } else if c == '>' && half.contains(&size) {
+            sizes.insert(size);
+        }
+        lines.push((size, line));
     }
-    sizes
+    lines.retain(|(size, _)| sizes.contains(size));
+    lines.into_iter().map(|(_, line)| line.to_owned()).collect()
 }
 
 /// The pathspecs of everything but `paths`, for the end of a command; nothing where there
