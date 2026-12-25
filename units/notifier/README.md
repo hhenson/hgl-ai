@@ -11,7 +11,8 @@ and the report follow ("Left", below).
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
   `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`,
-  `evt.scheduler.tick.v1`, every `evt.<unit>.override` (`override-record.v1`) and `doc.rules.v2`.
+  `evt.scheduler.tick.v1`, every `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`,
+  and `doc.state.{pr.v1,seat.v2,host.v1,task.v1}`.
 - Commands: `hgl-ai notifier serve`, `health`, `wakes`, `override skip|unskip MESSAGE --reason ...`.
 
 ## What is sent
@@ -40,20 +41,29 @@ without the reason is left out: `hgl-ai release status` shows it.
 An `evt.watcher.stall.v2` that matches an `urgent` row in `doc.rules.v2` (such as a critical
 `disk` stall or a `ready_stalled` pull request waiting `on` `landing`) is pushed at once and
 tracked in `doc.notifier.stalls`, this unit's own document, keyed by the stalled subject rather
-than by `env.id`.
+than by `env.id` (including `since` for `not_run_wait` build/run stalls and tracking named work
+`ids` for `not_run_wait` gate stalls so fresh work alerts immediately). Retained metadata is
+bounded so oversized unknown fields on an event cannot evict active deduplication state.
 
 - **Deduplication and backoff.** Repeated events for the same active stall are suppressed until
   its repeat wait elapses. The first wait is `stall_repeat_min_seconds` (or
   `doc.rules.stall_limits.disk_alert_every` for `disk`,
-  `controller_inbox_alert_every` for `unread_inbox`), and each repeat doubles up to
-  `stall_repeat_max_seconds`.
+  `controller_inbox_alert_every` for `unread_inbox`, clamped to 7 days), and each repeat doubles
+  up to `stall_repeat_max_seconds`. Where a `wakes` row at stage `instead` holds the item for
+  the deputy, no reminder goes out while the hold is active and the repeat wait starts after the
+  hold ends.
 - **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
-  past `not_after`), any tracked stall that was reported during the preceding watch cycle, still
-  matches `urgent`, and has passed its repeat wait is pushed again under a deterministic item id
-  derived from the tick id and stall key, so tick redelivery never duplicates it.
-- **Resolution.** When a `watch` tick arrives and a tracked stall was not reported during the
-  preceding watch cycle, it is cleared from `doc.notifier.stalls` and no further notification is
-  sent unless it recurs.
+  past `not_after`), each tracked stall is verified against its current `doc.state.*` document
+  where one backs it (`doc.state.pr`, `doc.state.seat`, `doc.state.host`, `doc.state.task`). If
+  current state confirms it is still active, it still matches `urgent`, and its repeat wait has
+  elapsed, it is pushed again under a deterministic synthetic item id (`stall-<digest>`) with
+  the stall event's truthful `source` provenance. For stalls without a backing state document,
+  re-notification waits for a fresh `evt.watcher.stall` observation past the repeat wait rather
+  than pushing from a pre-tick report.
+- **Resolution.** When `doc.state.*` shows a tracked stall has cleared (or, without a backing
+  state document, a full `watch` cycle passes with no report), any unsent reminder items for it
+  are marked `dropped` before it is removed from `doc.notifier.stalls`, so channel recovery
+  never delivers a stale reminder.
 - The health check `stalls` reports how many active stalls are tracked.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON

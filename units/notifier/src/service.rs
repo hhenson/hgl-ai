@@ -4,7 +4,10 @@
 //! that waits for the deputy is counted first, and its item has the end of the wait as the
 //! time of its first attempt: that it goes out rests on nothing that comes later.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use chrono::Duration;
@@ -230,8 +233,42 @@ impl Notify {
         Ok(())
     }
 
-    /// On a `watch` tick, re-push active urgent stalls whose repeat wait elapsed and clear
-    /// stalls that did not appear during the previous watch cycle.
+    /// Drop unsent reminder items of a stall that has resolved, so channel recovery never
+    /// delivers a stale "still open" notification (after `withdrawn`).
+    async fn drop_reminders(&self, hub: &dyn Hub, ids: &[String]) -> hub::Result<()> {
+        for id in ids {
+            let name = format!("{PREFIX}{id}");
+            loop {
+                let Some(doc) = hub.doc_get(&name).await? else {
+                    self.queue.remove(&name);
+                    break;
+                };
+                let Ok(mut item) = serde_json::from_value::<Item>(doc.value) else {
+                    break;
+                };
+                if item.state != ItemState::Unsent {
+                    self.queue.remove(&name);
+                    break;
+                }
+                item.state = ItemState::Dropped;
+                item.next_at = None;
+                let value = to_value(&item).expect("an item is JSON");
+                match hub.doc_update(&name, value, doc.revision).await {
+                    Ok(_) => {
+                        self.queue.remove(&name);
+                        break;
+                    }
+                    Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// On a `watch` tick, verify active urgent stalls against current `doc.state.*`, drop
+    /// unsent reminders for stalls that resolved, and re-push state-confirmed stalls whose
+    /// repeat wait elapsed and whose previous item is no longer held for the deputy.
     async fn on_tick(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         if msg.body["schedule"].as_str() != Some(stall::WATCH_SCHEDULE) {
             return Handled::Done;
@@ -258,30 +295,55 @@ impl Notify {
         };
         let at = msg.accepted_at().unwrap_or(now);
         let settings = self.live.refresh();
-        let due: Vec<(String, stall::ActiveStall)> = ledger
-            .active
-            .iter()
-            .filter(|(_, entry)| {
-                entry.seen_in_cycle
-                    && at >= entry.next_push
-                    && rows.iter().any(|r| r.matches(STALL, &entry.body))
-            })
-            .map(|(k, entry)| (k.clone(), entry.clone()))
-            .collect();
+        let mut due: Vec<(String, stall::ActiveStall)> = Vec::new();
+        let mut resolved: BTreeSet<String> = BTreeSet::new();
+        let mut to_drop: Vec<String> = Vec::new();
+        for (k, entry) in &ledger.active {
+            let still_urgent = rows.iter().any(|r| r.matches_fields(STALL, &entry.fields));
+            if !still_urgent {
+                resolved.insert(k.clone());
+                to_drop.extend(entry.reminders.iter().cloned());
+                continue;
+            }
+            match stall::check_state(hub, entry, &rules).await {
+                Ok(stall::StateCheck::Resolved) => {
+                    resolved.insert(k.clone());
+                    to_drop.extend(entry.reminders.iter().cloned());
+                }
+                Ok(stall::StateCheck::Active) => {
+                    let name = format!("{PREFIX}{}", entry.last_item);
+                    if !self.queue.is_held(&name, now) && at >= entry.next_push {
+                        due.push((k.clone(), entry.clone()));
+                    }
+                }
+                Ok(stall::StateCheck::Unknown) => {
+                    if !entry.seen_in_cycle {
+                        resolved.insert(k.clone());
+                        to_drop.extend(entry.reminders.iter().cloned());
+                    }
+                }
+                Err(e) => return Handled::Stuck(e.to_string()),
+            }
+        }
+        if let Err(e) = self.drop_reminders(hub, &to_drop).await {
+            return Handled::Stuck(e.to_string());
+        }
+        let mut pushed: BTreeMap<String, String> = BTreeMap::new();
         for (key, entry) in &due {
-            let item = Item::stall_reminder(&msg.env.id, msg.place.seq, key, entry, &settings, now);
+            let item = Item::stall_reminder(&msg.env.id, key, entry, &settings, now);
+            let item_id = item.id.clone();
             if let Err(e) = self.tell_item(hub, item, None, now).await {
                 return Handled::Stuck(e.to_string());
             }
+            pushed.insert(key.clone(), item_id);
         }
-        let pushed: BTreeSet<&str> = due.iter().map(|(k, _)| k.as_str()).collect();
         match stall::finish_tick(
             hub,
             &msg.env.id,
             at,
+            &resolved,
             &pushed,
             &rules,
-            &rows,
             &settings.tuning,
         )
         .await
@@ -485,9 +547,11 @@ impl Unit for Notify {
             Err(e) => return Handled::Stuck(e.to_string()),
         };
         let taken = self.waker.take(&rules, msg, item, fresh).await;
+        let mut applied_hold = None;
         if waits {
             // Where the wait could not be recorded, it goes at once.
             let hold = taken.as_ref().ok().cloned().flatten();
+            applied_hold = hold.clone();
             if let Err(e) = self.tell_with(hub, msg, repeat, hold).await {
                 return Handled::Stuck(e.to_string());
             }
@@ -499,7 +563,17 @@ impl Unit for Notify {
         }
         if let Some((at, pushed)) = stall_record {
             let tuning = self.live.refresh().tuning;
-            match stall::record(hub, msg, urgent, pushed, at, &rules, &tuning).await {
+            let input = stall::RecordInput {
+                msg,
+                urgent,
+                pushed,
+                repeat,
+                at,
+                hold: applied_hold.as_ref(),
+                rules: &rules,
+                tuning: &tuning,
+            };
+            match stall::record(hub, input).await {
                 Ok(()) => {}
                 Err(HubError::Invalid(why)) => tracing::error!("{why}"),
                 Err(e) => return Handled::Stuck(e.to_string()),

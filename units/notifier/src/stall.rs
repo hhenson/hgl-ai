@@ -1,6 +1,6 @@
 //! Stalls (`evt.watcher.stall.v2`) and their re-notification on later `watch` ticks
 //! (`evt.scheduler.tick.v1`): initial urgent push, deduplication, doubling repeat wait,
-//! and clearing once a watch cycle passes without the stall.
+//! current-state verification via `doc.state.*`, and clearing once resolved.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,14 +8,15 @@ use hgl_ai_kit::{
     About, Check, Hub, HubError, Message, Revision, Time,
     adaptor::stamp::sha256_hex,
     clock::compact,
-    hub::{self, nats::MAX_MESSAGE_BYTES},
+    hub::{self, key_token, nats::MAX_MESSAGE_BYTES},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 
 use crate::{
-    item::{Row, short},
+    item::{short, shown},
     settings::Tuning,
+    wake::Hold,
 };
 
 pub const KIND: &str = "evt.watcher.stall";
@@ -26,14 +27,126 @@ pub const RECORD: &str = "doc.notifier.stalls";
 
 const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
+const MAX_FIELDS: usize = 32;
+const MAX_FIELD_NAME: usize = 64;
+const MAX_FIELD_VALUE: usize = 320;
+const MAX_IDS: usize = 64;
+const MAX_REMINDERS: usize = 64;
 
-/// One active urgent stall tracked across `watch` ticks.
+const PRIORITY_FIELDS: [&str; 13] = [
+    "kind",
+    "level",
+    "on",
+    "target",
+    "host",
+    "repo",
+    "seat",
+    "builder",
+    "role",
+    "problem",
+    "state",
+    "priority",
+    "schedule",
+];
+
+/// Current state backing an active stall, checked on `watch` ticks so reminders rely on
+/// live evidence rather than silence alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StateTarget {
+    PrReady {
+        doc_key: String,
+        head: String,
+        on: String,
+    },
+    PrGate {
+        doc_key: String,
+        head: String,
+        main: String,
+    },
+    SeatNotRun {
+        doc_key: String,
+        on: String,
+        work_id: String,
+        since: String,
+    },
+    SeatBoundAfterTask {
+        doc_key: String,
+    },
+    SeatHandover {
+        doc_key: String,
+        to: u64,
+    },
+    HostDisk {
+        doc_key: String,
+        level: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_free_gb: Option<u64>,
+    },
+    HostReboot {
+        doc_key: String,
+        boot: String,
+    },
+    TaskUnbound {
+        doc_key: String,
+        role: String,
+    },
+    #[default]
+    None,
+}
+
+impl StateTarget {
+    fn doc_key(&self) -> Option<&str> {
+        match self {
+            Self::PrReady { doc_key, .. }
+            | Self::PrGate { doc_key, .. }
+            | Self::SeatNotRun { doc_key, .. }
+            | Self::SeatBoundAfterTask { doc_key }
+            | Self::SeatHandover { doc_key, .. }
+            | Self::HostDisk { doc_key, .. }
+            | Self::HostReboot { doc_key, .. }
+            | Self::TaskUnbound { doc_key, .. } => Some(doc_key.as_str()),
+            Self::None => None,
+        }
+    }
+}
+
+/// Result of verifying an active stall against current `doc.state.*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateCheck {
+    /// Current state confirms the stall is still open.
+    Active,
+    /// Current state confirms the stall has resolved.
+    Resolved,
+    /// No state document is available to decide; rely on fresh watcher events.
+    Unknown,
+}
+
+/// One active urgent stall tracked across `watch` ticks. All retained fields are bounded
+/// so large unknown fields on incoming events cannot bloat or evict deduplication state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActiveStall {
     pub event_id: String,
-    pub body: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_seq: Option<u64>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<About>,
+    #[serde(default)]
+    pub target: StateTarget,
+    #[serde(default)]
+    pub state_backed: bool,
+    /// For `not_run_wait` gate stalls: work ids already named so new work triggers a fresh alert.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_ids: Vec<String>,
+    /// Latest notification item id created for this stall (checked for active `instead` holds).
+    pub last_item: String,
+    /// Reminder item ids created while active, dropped if still unsent once resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reminders: Vec<String>,
     #[serde(with = "compact")]
     pub first_seen: Time,
     #[serde(with = "compact")]
@@ -67,26 +180,58 @@ pub enum Decision {
     Push { repeat: bool },
 }
 
+/// Parameters for committing a handled `evt.watcher.stall` into `doc.notifier.stalls`.
+pub struct RecordInput<'a> {
+    pub msg: &'a Message,
+    pub urgent: bool,
+    pub pushed: bool,
+    pub repeat: bool,
+    pub at: Time,
+    pub hold: Option<&'a Hold>,
+    pub rules: &'a Value,
+    pub tuning: &'a Tuning,
+}
+
 fn bytes(v: &impl Serialize) -> usize {
     serde_json::to_vec(v).expect("a stall ledger is JSON").len()
 }
 
-fn push_seen(list: &mut Vec<String>, id: &str) {
-    list.push(id.to_owned());
-    let over = list.len().saturating_sub(KEPT);
-    list.drain(..over);
+fn push_capped(list: &mut Vec<String>, id: String, limit: usize) {
+    if !list.contains(&id) {
+        list.push(id);
+        let over = list.len().saturating_sub(limit);
+        list.drain(..over);
+    }
+}
+
+fn add_wait(at: Time, wait: chrono::Duration) -> Time {
+    at.checked_add_signed(wait).unwrap_or(at)
 }
 
 impl Ledger {
-    fn fit(&mut self, most: usize) {
+    /// Keep the ledger within `most` bytes while preserving active deduplication state and
+    /// never evicting `keep_key`.
+    fn fit(&mut self, most: usize, keep_key: Option<&str>) {
         if bytes(self) <= most {
             return;
         }
+        // First shed reminder history and long detail text on other stalls so active
+        // deduplication entries stay intact.
+        for (k, entry) in &mut self.active {
+            if keep_key == Some(k.as_str()) {
+                continue;
+            }
+            entry.reminders.clear();
+            if entry.detail.len() > 80 {
+                entry.detail = shown(&entry.detail, 80);
+            }
+        }
         let mut dropped = 0_usize;
-        while bytes(self) > most && !self.active.is_empty() {
+        while bytes(self) > most {
             let oldest = self
                 .active
                 .iter()
+                .filter(|(k, _)| keep_key != Some(k.as_str()))
                 .min_by_key(|(_, entry)| entry.last_seen)
                 .map(|(k, _)| k.clone());
             let Some(oldest) = oldest else {
@@ -113,13 +258,17 @@ pub async fn load(hub: &dyn Hub) -> hub::Result<(Ledger, Option<Revision>)> {
     Ok((ledger, Some(doc.revision)))
 }
 
-async fn change(hub: &dyn Hub, mut f: impl FnMut(&mut Ledger) -> bool) -> hub::Result<Ledger> {
+async fn change(
+    hub: &dyn Hub,
+    keep_key: Option<&str>,
+    mut f: impl FnMut(&mut Ledger) -> bool,
+) -> hub::Result<Ledger> {
     loop {
         let (mut ledger, at) = load(hub).await?;
         if !f(&mut ledger) {
             return Ok(ledger);
         }
-        ledger.fit(MOST_BYTES);
+        ledger.fit(MOST_BYTES, keep_key);
         let value = to_value(&ledger).expect("a stall ledger is JSON");
         let written = match at {
             Some(at) => hub.doc_update(RECORD, value, at).await,
@@ -131,6 +280,29 @@ async fn change(hub: &dyn Hub, mut f: impl FnMut(&mut Ledger) -> bool) -> hub::R
             Err(e) => return Err(e),
         }
     }
+}
+
+fn gate_ids(b: &Value) -> Vec<String> {
+    if text(b, "kind") != "not_run_wait" || text(b, "target") != "gate" {
+        return Vec::new();
+    }
+    b["ids"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+                .take(MAX_IDS)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn has_new_gate_id(b: &Value, named_ids: &[String]) -> bool {
+    let ids = gate_ids(b);
+    !ids.is_empty() && ids.iter().any(|id| !named_ids.contains(id))
 }
 
 /// Decide whether an incoming `evt.watcher.stall` should push an item to the owner.
@@ -150,61 +322,91 @@ pub(crate) async fn decide(
     let k = key(&msg.body);
     match ledger.active.get(&k) {
         None => Ok(Decision::Push { repeat: false }),
+        Some(entry) if has_new_gate_id(&msg.body, &entry.named_ids) => {
+            Ok(Decision::Push { repeat: false })
+        }
         Some(entry) if at >= entry.next_push => Ok(Decision::Push { repeat: true }),
         Some(_) => Ok(Decision::Suppress),
     }
 }
 
 /// Record a handled `evt.watcher.stall` in `doc.notifier.stalls`.
-pub async fn record(
-    hub: &dyn Hub,
-    msg: &Message,
-    urgent: bool,
-    pushed: bool,
-    at: Time,
-    rules: &Value,
-    tuning: &Tuning,
-) -> hub::Result<()> {
+pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
+    let msg = input.msg;
     let k = key(&msg.body);
-    let about = about(msg);
-    let kind = text(&msg.body, "kind");
-    let rule_every = rule_every_secs(rules, kind);
-    change(hub, |ledger| {
+    let target = state_target(&msg.body);
+    let state_backed = match target.doc_key() {
+        Some(doc_key) => hub.doc_get(doc_key).await?.is_some(),
+        None => false,
+    };
+    let clean_about = about(msg);
+    let on = crate::item::about(clean_about.as_ref());
+    let summary = shown(&detail(&on, &msg.body), input.tuning.title_chars as usize);
+    let fields = extract_fields(&msg.body);
+    let kind = text(&msg.body, "kind").to_owned();
+    let rule_every = rule_every_secs(input.rules, &kind);
+    let ids = gate_ids(&msg.body);
+    let base = input.hold.map_or(input.at, |h| h.until.max(input.at));
+    change(hub, Some(&k), |ledger| {
         if ledger.seen_events.contains(&msg.env.id) {
             return false;
         }
-        push_seen(&mut ledger.seen_events, &msg.env.id);
-        if !urgent {
+        push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
+        if !input.urgent {
             return true;
         }
         match ledger.active.get_mut(&k) {
             Some(entry) => {
+                let new_work =
+                    !ids.is_empty() && ids.iter().any(|id| !entry.named_ids.contains(id));
+                for id in &ids {
+                    push_capped(&mut entry.named_ids, id.clone(), MAX_IDS);
+                }
                 entry.event_id = msg.env.id.clone();
-                entry.body = msg.body.clone();
-                entry.about = about.clone();
-                entry.last_seen = at;
+                entry.event_seq = Some(msg.place.seq);
+                entry.fields = fields.clone();
+                entry.detail = summary.clone();
+                entry.about = clean_about.clone();
+                entry.target = target.clone();
+                entry.state_backed |= state_backed;
+                entry.last_seen = input.at;
                 entry.seen_in_cycle = true;
-                if pushed {
-                    entry.pushed = entry.pushed.saturating_add(1);
-                    entry.last_pushed = at;
-                    entry.next_push = at + tuning.stall_backoff(entry.pushed, rule_every);
+                if input.pushed {
+                    entry.last_item = msg.env.id.clone();
+                    if new_work || !input.repeat {
+                        entry.pushed = 1;
+                    } else {
+                        entry.pushed = entry.pushed.saturating_add(1);
+                        push_capped(&mut entry.reminders, msg.env.id.clone(), MAX_REMINDERS);
+                    }
+                    entry.last_pushed = input.at;
+                    let wait = input.tuning.stall_backoff(entry.pushed, rule_every);
+                    entry.next_push = add_wait(base, wait);
                 }
             }
             None => {
-                let count = u32::from(pushed);
-                let next = at + tuning.stall_backoff(count.max(1), rule_every);
+                let count = u32::from(input.pushed).max(1);
+                let wait = input.tuning.stall_backoff(count, rule_every);
                 ledger.active.insert(
                     k.clone(),
                     ActiveStall {
                         event_id: msg.env.id.clone(),
-                        body: msg.body.clone(),
-                        about: about.clone(),
-                        first_seen: at,
-                        last_seen: at,
+                        event_seq: Some(msg.place.seq),
+                        kind: kind.clone(),
+                        fields: fields.clone(),
+                        detail: summary.clone(),
+                        about: clean_about.clone(),
+                        target: target.clone(),
+                        state_backed,
+                        named_ids: ids.clone(),
+                        last_item: msg.env.id.clone(),
+                        reminders: Vec::new(),
+                        first_seen: input.at,
+                        last_seen: input.at,
                         seen_in_cycle: true,
-                        pushed: count.max(1),
-                        last_pushed: at,
-                        next_push: next,
+                        pushed: count,
+                        last_pushed: input.at,
+                        next_push: add_wait(base, wait),
                     },
                 );
             }
@@ -215,33 +417,154 @@ pub async fn record(
     .map(drop)
 }
 
-/// Advance the active stall ledger at the end of a `watch` tick: clear stalls not seen
-/// during the previous cycle (resolved), reset the cycle flag on those still active, and
-/// schedule the next repeat wait for any that were re-pushed on this tick.
+/// Check current `doc.state.*` evidence for an active stall.
+pub async fn check_state(
+    hub: &dyn Hub,
+    entry: &ActiveStall,
+    rules: &Value,
+) -> hub::Result<StateCheck> {
+    let Some(doc_key) = entry.target.doc_key() else {
+        return Ok(StateCheck::Unknown);
+    };
+    let Some(doc) = hub.doc_get(doc_key).await? else {
+        return Ok(if entry.state_backed {
+            StateCheck::Resolved
+        } else {
+            StateCheck::Unknown
+        });
+    };
+    let v = &doc.value;
+    let state = match &entry.target {
+        StateTarget::PrReady { head, on, .. } => {
+            if v["head"].as_str() == Some(head.as_str())
+                && v["waits"]["on"].as_str() == Some(on.as_str())
+            {
+                StateCheck::Active
+            } else {
+                StateCheck::Resolved
+            }
+        }
+        StateTarget::PrGate { head, main, .. } => {
+            let w = &v["waits"];
+            let has_platforms = w["platforms"].as_array().is_some_and(|a| !a.is_empty());
+            if v["head"].as_str() == Some(head.as_str())
+                && w["on"] == "gate"
+                && w["result"] == "not-run"
+                && w["main"].as_str() == Some(main.as_str())
+                && has_platforms
+            {
+                StateCheck::Active
+            } else {
+                StateCheck::Resolved
+            }
+        }
+        StateTarget::SeatNotRun {
+            on, work_id, since, ..
+        } => {
+            let w = &v["waits"];
+            let id_field = if on == "build" { "build_id" } else { "run_id" };
+            if w["on"].as_str() == Some(on.as_str())
+                && w["result"] == "not-run"
+                && w[id_field].as_str() == Some(work_id.as_str())
+                && w["since"].as_str() == Some(since.as_str())
+            {
+                StateCheck::Active
+            } else {
+                StateCheck::Resolved
+            }
+        }
+        StateTarget::SeatBoundAfterTask { .. } => {
+            let no_pending = v["pending"].as_array().is_none_or(Vec::is_empty);
+            if v["state"] == "released" && no_pending {
+                StateCheck::Resolved
+            } else {
+                StateCheck::Active
+            }
+        }
+        StateTarget::SeatHandover { to, .. } => {
+            let bound = v["state"] == "bound"
+                && v["binding"]["number"].as_u64().is_some_and(|n| n >= *to);
+            if bound {
+                StateCheck::Resolved
+            } else {
+                StateCheck::Active
+            }
+        }
+        StateTarget::HostDisk {
+            level, min_free_gb, ..
+        } => {
+            let min = v["min_free_gb"]
+                .as_u64()
+                .or(*min_free_gb)
+                .or_else(|| rules["stall_limits"]["min_free_gb"].as_u64());
+            let measured = v["free_measured"].as_bool();
+            let free = v["work_root_free_gb"].as_u64();
+            match (measured, free, min) {
+                (Some(true), Some(free), Some(min)) if min > 0 => {
+                    let still = if level == "critical" {
+                        free < min
+                    } else {
+                        free < min.saturating_mul(2)
+                    };
+                    if still {
+                        StateCheck::Active
+                    } else {
+                        StateCheck::Resolved
+                    }
+                }
+                _ => StateCheck::Unknown,
+            }
+        }
+        StateTarget::HostReboot { boot, .. } => match v["boot"].as_str() {
+            Some(current) if current != boot => StateCheck::Resolved,
+            Some(_) => StateCheck::Active,
+            None => StateCheck::Unknown,
+        },
+        StateTarget::TaskUnbound { role, .. } => {
+            let closed = v.get("closed_at").is_some_and(|c| !c.is_null());
+            let bound = v["workers"].as_array().is_some_and(|workers| {
+                workers
+                    .iter()
+                    .any(|w| w["worker"]["role"].as_str() == Some(role.as_str()))
+            });
+            if closed || bound {
+                StateCheck::Resolved
+            } else {
+                StateCheck::Active
+            }
+        }
+        StateTarget::None => StateCheck::Unknown,
+    };
+    Ok(state)
+}
+
+/// Commit a processed `watch` tick: remove resolved stalls, reset the cycle flag on those
+/// still active, and record reminder ids and next repeat waits for pushed stalls.
 pub async fn finish_tick(
     hub: &dyn Hub,
     tick_id: &str,
     at: Time,
-    pushed_keys: &BTreeSet<&str>,
+    resolved: &BTreeSet<String>,
+    pushed: &BTreeMap<String, String>,
     rules: &Value,
-    rows: &[Row],
     tuning: &Tuning,
 ) -> hub::Result<()> {
-    change(hub, |ledger| {
+    change(hub, None, |ledger| {
         if ledger.seen_ticks.iter().any(|id| id == tick_id) {
             return false;
         }
-        push_seen(&mut ledger.seen_ticks, tick_id);
-        ledger.active.retain(|_, entry| {
-            entry.seen_in_cycle && rows.iter().any(|r| r.matches(KIND, &entry.body))
-        });
+        push_capped(&mut ledger.seen_ticks, tick_id.to_owned(), KEPT);
+        ledger.active.retain(|k, _| !resolved.contains(k));
         for (k, entry) in &mut ledger.active {
             entry.seen_in_cycle = false;
-            if pushed_keys.contains(k.as_str()) {
+            if let Some(item_id) = pushed.get(k) {
                 entry.pushed = entry.pushed.saturating_add(1);
                 entry.last_pushed = at;
-                let rule_every = rule_every_secs(rules, text(&entry.body, "kind"));
-                entry.next_push = at + tuning.stall_backoff(entry.pushed, rule_every);
+                entry.last_item = item_id.clone();
+                push_capped(&mut entry.reminders, item_id.clone(), MAX_REMINDERS);
+                let rule_every = rule_every_secs(rules, &entry.kind);
+                let wait = tuning.stall_backoff(entry.pushed, rule_every);
+                entry.next_push = add_wait(at, wait);
             }
         }
         true
@@ -300,31 +623,206 @@ pub fn rule_every_secs(rules: &Value, kind: &str) -> Option<u64> {
     parse_duration(limits.get(field)?.as_str()?)
 }
 
-/// What the stall is about, falling back to `body.task` or `body.repo`/`body.pr` when the
-/// envelope omits `about`.
+fn scalar_string(v: &Value) -> Option<String> {
+    let s = match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(_) | Value::Number(_) => v.to_string(),
+        _ => return None,
+    };
+    (s.len() <= MAX_FIELD_VALUE).then_some(s)
+}
+
+/// Extract bounded top-level scalar fields for `urgent` rule matching, ignoring large
+/// unknown extra fields so they never bloat `doc.notifier.stalls`.
+fn extract_fields(body: &Value) -> BTreeMap<String, String> {
+    let Some(map) = body.as_object() else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for name in PRIORITY_FIELDS {
+        if let Some(val) = map.get(name).and_then(scalar_string) {
+            out.insert(name.to_owned(), val);
+        }
+    }
+    for (k, v) in map {
+        if out.len() >= MAX_FIELDS {
+            break;
+        }
+        if k.len() <= MAX_FIELD_NAME
+            && !out.contains_key(k)
+            && let Some(val) = scalar_string(v)
+        {
+            out.insert(k.clone(), val);
+        }
+    }
+    out
+}
+
+fn seat_doc_key(b: &Value, field: &str) -> Option<String> {
+    if let Some(seat) = b[field].as_str() {
+        return Some(format!("doc.state.seat.{}", key_token(seat).ok()?));
+    }
+    let parts = &b[field];
+    match text(parts, "kind") {
+        "worker" => {
+            let role = key_token(text(parts, "role")).ok()?;
+            let repo = key_token(text(parts, "repo")).ok()?;
+            let issue = parts["issue"].as_u64()?;
+            Some(format!("doc.state.seat.worker.{role}.{repo}.{issue}"))
+        }
+        "control" => {
+            let name = key_token(text(parts, "name")).ok()?;
+            Some(format!("doc.state.seat.control.{name}"))
+        }
+        "topic" => {
+            let name = key_token(text(parts, "name")).ok()?;
+            let repo = key_token(text(parts, "repo")).ok()?;
+            let issue = parts["issue"].as_u64()?;
+            Some(format!("doc.state.seat.topic.{name}.{repo}.{issue}"))
+        }
+        _ => None,
+    }
+}
+
+fn state_target(b: &Value) -> StateTarget {
+    match text(b, "kind") {
+        "ready_stalled" => {
+            let Ok(repo) = key_token(text(b, "repo")) else {
+                return StateTarget::None;
+            };
+            let Some(pr) = b["pr"].as_u64() else {
+                return StateTarget::None;
+            };
+            let on = match text(b, "on") {
+                "" => "review",
+                on => on,
+            };
+            StateTarget::PrReady {
+                doc_key: format!("doc.state.pr.{repo}.{pr}"),
+                head: text(b, "head").to_owned(),
+                on: on.to_owned(),
+            }
+        }
+        "not_run_wait" => match text(b, "target") {
+            "gate" => {
+                let Ok(repo) = key_token(text(b, "repo")) else {
+                    return StateTarget::None;
+                };
+                let Some(pr) = b["pr"].as_u64() else {
+                    return StateTarget::None;
+                };
+                StateTarget::PrGate {
+                    doc_key: format!("doc.state.pr.{repo}.{pr}"),
+                    head: text(b, "head").to_owned(),
+                    main: text(b, "main").to_owned(),
+                }
+            }
+            "build" => {
+                let doc_key = seat_doc_key(b, "seat").or_else(|| seat_doc_key(b, "parts"));
+                let Some(doc_key) = doc_key else {
+                    return StateTarget::None;
+                };
+                StateTarget::SeatNotRun {
+                    doc_key,
+                    on: "build".into(),
+                    work_id: text(b, "build_id").to_owned(),
+                    since: text(b, "since").to_owned(),
+                }
+            }
+            "run" => {
+                let doc_key = seat_doc_key(b, "seat").or_else(|| seat_doc_key(b, "parts"));
+                let Some(doc_key) = doc_key else {
+                    return StateTarget::None;
+                };
+                StateTarget::SeatNotRun {
+                    doc_key,
+                    on: "test".into(),
+                    work_id: text(b, "run_id").to_owned(),
+                    since: text(b, "since").to_owned(),
+                }
+            }
+            _ => StateTarget::None,
+        },
+        "bound_after_task" => match seat_doc_key(b, "worker") {
+            Some(doc_key) => StateTarget::SeatBoundAfterTask { doc_key },
+            None => StateTarget::None,
+        },
+        "handover_open" => match (seat_doc_key(b, "worker"), b["to"].as_u64()) {
+            (Some(doc_key), Some(to)) => StateTarget::SeatHandover { doc_key, to },
+            _ => StateTarget::None,
+        },
+        "disk" => match key_token(text(b, "host")) {
+            Ok(host) => StateTarget::HostDisk {
+                doc_key: format!("doc.state.host.{host}"),
+                level: text(b, "level").to_owned(),
+                min_free_gb: b["min_free_gb"].as_u64(),
+            },
+            Err(_) => StateTarget::None,
+        },
+        "reboot_pending" => match (key_token(text(b, "host")), b["boot"].as_str()) {
+            (Ok(host), Some(boot)) if !boot.is_empty() && boot.len() <= 128 => {
+                StateTarget::HostReboot {
+                    doc_key: format!("doc.state.host.{host}"),
+                    boot: boot.to_owned(),
+                }
+            }
+            _ => StateTarget::None,
+        },
+        "unbound_work" => {
+            let repo = key_token(text(&b["task"], "repo"));
+            let issue = b["task"]["issue"].as_u64();
+            match (repo, issue) {
+                (Ok(repo), Some(issue)) => StateTarget::TaskUnbound {
+                    doc_key: format!("doc.state.task.{repo}.{issue}"),
+                    role: text(b, "role").to_owned(),
+                },
+                _ => StateTarget::None,
+            }
+        }
+        _ => StateTarget::None,
+    }
+}
+
+fn bound_opt(s: Option<&str>, max: usize) -> Option<String> {
+    s.filter(|s| s.len() <= max).map(str::to_owned)
+}
+
+fn strip_about(a: &About) -> About {
+    About {
+        repo: bound_opt(a.repo.as_deref(), 128),
+        issue: a.issue,
+        pr: a.pr,
+        head: bound_opt(a.head.as_deref(), 64),
+        ask: bound_opt(a.ask.as_deref(), 160),
+        ..About::default()
+    }
+}
+
+/// What the stall is about, stripped of unknown `extra` fields and falling back to
+/// `body.task` or `body.repo`/`body.pr` when the envelope omits `about`.
 pub fn about(msg: &Message) -> Option<About> {
     if let Some(a) = &msg.env.about
         && (a.ask.is_some() || a.pr.is_some() || a.issue.is_some())
     {
-        return Some(a.clone());
+        return Some(strip_about(a));
     }
     let b = &msg.body;
     if let (Some(repo), Some(issue)) = (b["task"]["repo"].as_str(), b["task"]["issue"].as_u64()) {
         return Some(About {
-            repo: Some(repo.to_owned()),
+            repo: bound_opt(Some(repo), 128),
             issue: Some(issue),
             ..About::default()
         });
     }
     if let (Some(repo), Some(pr)) = (b["repo"].as_str(), b["pr"].as_u64()) {
         return Some(About {
-            repo: Some(repo.to_owned()),
+            repo: bound_opt(Some(repo), 128),
             pr: Some(pr),
-            head: b["head"].as_str().map(str::to_owned),
+            head: bound_opt(b["head"].as_str(), 64),
             ..About::default()
         });
     }
-    msg.env.about.clone()
+    msg.env.about.as_ref().map(strip_about)
 }
 
 fn text<'a>(v: &'a Value, field: &str) -> &'a str {
@@ -378,7 +876,9 @@ fn seat_parts_display(v: &Value) -> String {
 }
 
 /// Canonical deduplication key for an `evt.watcher.stall` body, naming the stalled thing
-/// rather than moving counters or event ids.
+/// rather than moving counters or event ids. Matches `evt.watcher.stall.v2`'s `not_run_wait`
+/// keying (`seat`/`parts` + work id + `since` for build/run; `repo`, `pr`, `head`, `main`
+/// with tracked `named_ids` for gate).
 pub fn key(b: &Value) -> String {
     let raw = match text(b, "kind") {
         "nightly" => format!(
@@ -436,14 +936,22 @@ pub fn key(b: &Value) -> String {
                     Some(seat) => seat.to_owned(),
                     None => seat_parts_key(&b["parts"]),
                 };
-                format!("not_run_wait:build:{who}:{}", text(b, "build_id"))
+                format!(
+                    "not_run_wait:build:{who}:{}:{}",
+                    text(b, "build_id"),
+                    text(b, "since")
+                )
             }
             "run" => {
                 let who = match b["seat"].as_str() {
                     Some(seat) => seat.to_owned(),
                     None => seat_parts_key(&b["parts"]),
                 };
-                format!("not_run_wait:run:{who}:{}", text(b, "run_id"))
+                format!(
+                    "not_run_wait:run:{who}:{}:{}",
+                    text(b, "run_id"),
+                    text(b, "since")
+                )
             }
             "gate" => format!(
                 "not_run_wait:gate:{}#{}:{}:{}",
@@ -480,7 +988,11 @@ pub fn key(b: &Value) -> String {
 /// Human-readable one-line title for an `evt.watcher.stall` body (before masking/cutting).
 pub fn title(on: &str, b: &Value, repeat: bool) -> String {
     let prefix = if repeat { "stall still open" } else { "stall" };
-    let detail = match text(b, "kind") {
+    format!("{prefix}: {}", detail(on, b))
+}
+
+fn detail(on: &str, b: &Value) -> String {
+    match text(b, "kind") {
         "nightly" => {
             let mut s = format!(
                 "nightly {} {} {}",
@@ -693,8 +1205,7 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
             text(b, "since")
         ),
         other => format!("{other} on {on}"),
-    };
-    format!("{prefix}: {detail}")
+    }
 }
 
 fn joined_list(v: &Value) -> String {
@@ -724,6 +1235,10 @@ mod tests {
         assert_eq!(parse_duration("0s"), None);
         assert_eq!(parse_duration(""), None);
         assert_eq!(parse_duration("1w"), None);
+        assert_eq!(
+            parse_duration("10000000000000000"),
+            Some(10_000_000_000_000_000)
+        );
     }
 
     #[test]
@@ -757,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn stall_keys_group_repeats_and_distinguish_targets() {
+    fn stall_keys_group_repeats_and_distinguish_targets_and_since() {
         let a = json!({
             "kind": "ready_stalled", "repo": "hgl-ai", "pr": 2410,
             "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
@@ -776,28 +1291,66 @@ mod tests {
         });
         assert_eq!(key(&a), key(&b));
         assert_ne!(key(&a), key(&landing));
-        let disk_low = json!({ "kind": "disk", "host": "host-a", "level": "low" });
-        let disk_crit = json!({ "kind": "disk", "host": "host-a", "level": "critical" });
-        assert_ne!(key(&disk_low), key(&disk_crit));
+
+        let build1 = json!({
+            "kind": "not_run_wait", "target": "build", "seat": "impl-1",
+            "build_id": "20261218-164830-8a0f32", "since": "20261218T164830Z"
+        });
+        let build2 = json!({
+            "kind": "not_run_wait", "target": "build", "seat": "impl-1",
+            "build_id": "20261218-164830-8a0f32", "since": "20261218T170000Z"
+        });
+        assert_ne!(key(&build1), key(&build2));
+
+        let run1 = json!({
+            "kind": "not_run_wait", "target": "run", "seat": "impl-1",
+            "run_id": "20261218-165500-3c9e01", "since": "20261218T165500Z"
+        });
+        let run2 = json!({
+            "kind": "not_run_wait", "target": "run", "seat": "impl-1",
+            "run_id": "20261218-165500-3c9e01", "since": "20261218T171000Z"
+        });
+        assert_ne!(key(&run1), key(&run2));
     }
 
     #[test]
-    fn ledger_fit_drops_oldest_active_stalls() {
+    fn extract_fields_drops_oversized_unknown_fields() {
+        let huge = json!({
+            "kind": "disk",
+            "host": "host-a",
+            "level": "critical",
+            "extra_blob": "x".repeat(500_000),
+        });
+        let fields = extract_fields(&huge);
+        assert_eq!(fields.get("kind").map(String::as_str), Some("disk"));
+        assert_eq!(fields.get("host").map(String::as_str), Some("host-a"));
+        assert_eq!(fields.get("level").map(String::as_str), Some("critical"));
+        assert!(!fields.contains_key("extra_blob"));
+    }
+
+    #[test]
+    fn ledger_fit_preserves_kept_key_and_sheds_detail_before_dropping() {
         let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
         let mut ledger = Ledger::default();
-        for n in 0..20_i64 {
+        for n in 0..10_i64 {
             let at = start + chrono::Duration::minutes(n);
             ledger.active.insert(
                 format!("k-{n:02}"),
                 ActiveStall {
                     event_id: format!("e-{n}"),
-                    body: json!({
-                        "kind": "disk",
-                        "host": "h",
-                        "level": "critical",
-                        "pad": "x".repeat(500),
-                    }),
+                    event_seq: Some(n as u64 + 1),
+                    kind: "disk".into(),
+                    fields: BTreeMap::from([
+                        ("kind".into(), "disk".into()),
+                        ("level".into(), "critical".into()),
+                    ]),
+                    detail: "x".repeat(200),
                     about: None,
+                    target: StateTarget::None,
+                    state_backed: false,
+                    named_ids: Vec::new(),
+                    last_item: format!("e-{n}"),
+                    reminders: vec![format!("stall-{n:016}")],
                     first_seen: at,
                     last_seen: at,
                     seen_in_cycle: true,
@@ -807,9 +1360,8 @@ mod tests {
                 },
             );
         }
-        ledger.fit(4000);
-        assert!(bytes(&ledger) <= 4000);
-        assert!(!ledger.active.contains_key("k-00"));
-        assert!(ledger.active.contains_key("k-19"));
+        ledger.fit(2500, Some("k-00"));
+        assert!(bytes(&ledger) <= 2500);
+        assert!(ledger.active.contains_key("k-00"));
     }
 }

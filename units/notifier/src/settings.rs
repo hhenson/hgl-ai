@@ -20,6 +20,8 @@ use crate::{
 };
 
 const FIX: &str = "correct [notifier] in the host file, no restart is needed";
+/// Upper bound on stall repeat intervals (7 days), preventing duration overflow.
+pub const MAX_STALL_REPEAT_SECS: u64 = 604_800;
 
 /// `[notifier.tuning]`, each figure with a default and a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,13 +162,14 @@ impl Tuning {
     }
 
     /// The wait after push number `pushed` (from 1) before an active stall is pushed again.
-    /// `rule_every_secs` overrides the base wait when `doc.rules.stall_limits` names one.
+    /// `rule_every_secs` overrides the base wait when `doc.rules.stall_limits` names one,
+    /// clamped to `1..=MAX_STALL_REPEAT_SECS` so a large rule value never overflows.
     pub fn stall_backoff(&self, pushed: u32, rule_every_secs: Option<u64>) -> chrono::Duration {
         let min = rule_every_secs
             .unwrap_or(u64::from(self.stall_repeat_min_seconds))
-            .max(1);
-        let max = u64::from(self.stall_repeat_max_seconds).max(min);
-        let doubled = min.saturating_mul(1 << pushed.saturating_sub(1).min(32));
+            .clamp(1, MAX_STALL_REPEAT_SECS);
+        let max = u64::from(self.stall_repeat_max_seconds).clamp(min, MAX_STALL_REPEAT_SECS);
+        let doubled = min.saturating_mul(1_u64 << pushed.saturating_sub(1).min(32));
         chrono::Duration::seconds(doubled.min(max) as i64)
     }
 
@@ -516,6 +519,10 @@ mod tests {
             ..t
         };
         assert_eq!(capped.stall_backoff(4, Some(300)).num_seconds(), 300);
+        let huge = 10_000_000_000_000_000;
+        let max = MAX_STALL_REPEAT_SECS as i64;
+        assert_eq!(t.stall_backoff(1, Some(huge)).num_seconds(), max);
+        assert_eq!(t.stall_backoff(u32::MAX, Some(u64::MAX)).num_seconds(), max);
     }
 
     #[test]

@@ -156,30 +156,30 @@ impl Item {
     }
 
     /// A re-notification item for an active stall that is still open on `tick_id`.
+    /// Preserves the synthetic per-tick item id while recording the stall event's
+    /// truthful `source` provenance.
     pub fn stall_reminder(
         tick_id: &str,
-        seq: u64,
         stall_key: &str,
         entry: &ActiveStall,
         settings: &Settings,
         now: Time,
     ) -> Self {
         let id = stall::reminder_id(tick_id, stall_key);
-        let on = about(entry.about.as_ref());
         let title = shown(
-            &stall::title(&on, &entry.body, true),
+            &format!("stall still open: {}", entry.detail),
             settings.tuning.title_chars as usize,
         );
         let link = settings.link(entry.about.as_ref());
         Self {
-            id: id.clone(),
+            id,
             title,
             priority: Priority::Urgent,
             link,
             source: Some(Source {
                 kind: stall::KIND.into(),
-                id,
-                seq: Some(seq),
+                id: entry.event_id.clone(),
+                seq: entry.event_seq,
             }),
             asked: None,
             state: ItemState::Unsent,
@@ -285,6 +285,15 @@ impl Row {
         };
         self.event == kind && self.when.iter().all(has)
     }
+
+    /// Match against pre-extracted bounded scalar fields (used for tracked stalls).
+    pub fn matches_fields(&self, kind: &str, fields: &BTreeMap<String, String>) -> bool {
+        self.event == kind
+            && self
+                .when
+                .iter()
+                .all(|(field, values)| fields.get(field).is_some_and(|v| values.contains(v)))
+    }
 }
 
 /// `evt.x.y field=a|b`.
@@ -309,7 +318,7 @@ pub fn rows(rules: &Value) -> Result<Vec<Row>, String> {
 }
 
 /// `demo#12`, with the pull request where there is one.
-fn about(about: Option<&About>) -> String {
+pub(crate) fn about(about: Option<&About>) -> String {
     let Some(a) = about else {
         return "the fleet".into();
     };

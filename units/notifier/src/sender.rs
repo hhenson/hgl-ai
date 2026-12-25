@@ -93,6 +93,11 @@ impl Queue {
         held.map(|(name, _)| name.clone()).collect()
     }
 
+    /// Whether the item `name` still waits for the deputy's answer.
+    pub(crate) fn is_held(&self, name: &str, now: Time) -> bool {
+        self.entries().get(name).is_some_and(|e| e.waits(now))
+    }
+
     /// The deputy has answered: it waits no longer.
     pub(crate) fn release(&self, name: &str, now: Time) {
         self.change(name, |e| (e.held, e.next_at) = (None, now));
