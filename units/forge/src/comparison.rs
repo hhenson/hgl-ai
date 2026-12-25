@@ -1,5 +1,7 @@
 //! Changed paths from immutable trees, including both sides of a rename.
-use super::{ForgejoForge, MAX_JSON, MAX_LIST, Result, http, invalid, not_found, resp, sha_at};
+use super::{
+    ForgejoForge, ListError, MAX_JSON, MAX_LIST, Result, http, invalid, not_found, resp, sha_at,
+};
 use crate::fact::exact_commit;
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,6 +20,8 @@ pub struct Figures {
     pub max_boundary: usize,
     /// Most pages read for the commit range or for a tree listing.
     pub max_pages: usize,
+    /// Most bytes read in one HTTP reply of a comparison.
+    pub max_page_bytes: usize,
     /// Most bytes read across all pages of the commit range or of a tree listing.
     pub max_bytes: usize,
 }
@@ -27,6 +31,7 @@ impl Default for Figures {
         Self {
             max_boundary: DEFAULT_MAX_BOUNDARY,
             max_pages: http::MAX_PAGES,
+            max_page_bytes: MAX_JSON,
             max_bytes: MAX_LIST,
         }
     }
@@ -34,7 +39,11 @@ impl Default for Figures {
 
 impl Figures {
     pub(crate) fn valid(self) -> Result<Self> {
-        if self.max_boundary == 0 || self.max_pages == 0 || self.max_bytes == 0 {
+        if self.max_boundary == 0
+            || self.max_pages == 0
+            || self.max_page_bytes == 0
+            || self.max_bytes == 0
+        {
             return Err(invalid("a figure of [forge.comparison] is 0"));
         }
         Ok(self)
@@ -46,11 +55,13 @@ impl std::fmt::Display for Figures {
         let Self {
             max_boundary,
             max_pages,
+            max_page_bytes,
             max_bytes,
         } = self;
         write!(
             f,
-            "max_boundary {max_boundary}, max_pages {max_pages}, max_bytes {max_bytes}"
+            "max_boundary {max_boundary}, max_pages {max_pages}, \
+             max_page_bytes {max_page_bytes}, max_bytes {max_bytes}"
         )
     }
 }
@@ -107,13 +118,25 @@ struct TreeEntry {
 impl ForgejoForge {
     /// Commits reachable from `from` and not from `not`: their count, or `None` when either
     /// commit is unknown.
-    async fn count_commits(&self, api: &str, from: &str, not: &str) -> Result<Option<usize>> {
+    async fn count_commits(
+        &self,
+        api: &str,
+        from: &str,
+        not: &str,
+        max_page_bytes: usize,
+    ) -> Result<Option<usize>> {
         let url = self.url(&format!(
             "{api}/commits?sha={from}&not={not}&limit=1&stat=false&verification=false&files=false"
         ));
         let Some(reply) = self
-            .fetch(&url, http::JSON, MAX_JSON, "commit count")
-            .await?
+            .fetch(&url, http::JSON, max_page_bytes, "commit count")
+            .await
+            .map_err(|err| match err {
+                crate::Error::ResponseTooLarge => incomplete(format!(
+                    "commit count reply exceeds [forge.comparison] max_page_bytes ({max_page_bytes})"
+                )),
+                other => other,
+            })?
         else {
             return Ok(None);
         };
@@ -137,8 +160,17 @@ impl ForgejoForge {
 
     /// Whether `ancestor` is reachable from `descendant`, or an incomplete comparison if
     /// either commit is unknown on the forge.
-    async fn is_ancestor(&self, api: &str, ancestor: &str, descendant: &str) -> Result<bool> {
-        match self.count_commits(api, ancestor, descendant).await? {
+    async fn is_ancestor(
+        &self,
+        api: &str,
+        ancestor: &str,
+        descendant: &str,
+        max_page_bytes: usize,
+    ) -> Result<bool> {
+        match self
+            .count_commits(api, ancestor, descendant, max_page_bytes)
+            .await?
+        {
             Some(0) => Ok(true),
             Some(_) => Ok(false),
             None => Err(incomplete("merge base candidate is unknown")),
@@ -161,9 +193,21 @@ impl ForgejoForge {
                     "{api}/commits?sha={head}&not={base}&stat=false&verification=false&files=false"
                 ),
                 limits.max_pages,
+                limits.max_page_bytes,
                 limits.max_bytes,
             )
-            .await?
+            .await
+            .map_err(|err| match err {
+                ListError::PageTooLarge => incomplete(format!(
+                    "comparison commits page exceeds [forge.comparison] max_page_bytes ({})",
+                    limits.max_page_bytes,
+                )),
+                ListError::ListTooLarge(bytes) => incomplete(format!(
+                    "comparison commits is {bytes} bytes, exceeding [forge.comparison] max_bytes ({})",
+                    limits.max_bytes,
+                )),
+                ListError::Other(err) => err,
+            })?
             .ok_or_else(|| not_found("comparison commits"))?;
         let mut seen = BTreeSet::new();
         let mut out = Vec::with_capacity(list.len());
@@ -224,7 +268,10 @@ impl ForgejoForge {
         let mut proven = vec![false; boundary.len()];
         proven[0] = true;
         for (i, &candidate) in boundary.iter().enumerate().skip(1) {
-            if self.is_ancestor(api, candidate, boundary[best]).await? {
+            if self
+                .is_ancestor(api, candidate, boundary[best], limits.max_page_bytes)
+                .await?
+            {
                 proven[i] = true;
             } else {
                 best = i;
@@ -233,7 +280,11 @@ impl ForgejoForge {
             }
         }
         for (&candidate, &ok) in boundary.iter().zip(&proven) {
-            if !ok && !self.is_ancestor(api, candidate, boundary[best]).await? {
+            if !ok
+                && !self
+                    .is_ancestor(api, candidate, boundary[best], limits.max_page_bytes)
+                    .await?
+            {
                 return Err(incomplete("no unique merge base"));
             }
         }
@@ -258,7 +309,17 @@ impl ForgejoForge {
                 "{api}/git/trees/{sha}?per_page={TREE_PAGE}&page={page}{}",
                 if recursive { "&recursive=true" } else { "" }
             ));
-            let Some(reply) = self.fetch(&url, http::JSON, MAX_JSON, what).await? else {
+            let Some(reply) = self
+                .fetch(&url, http::JSON, limits.max_page_bytes, what)
+                .await
+                .map_err(|err| match err {
+                    crate::Error::ResponseTooLarge => incomplete(format!(
+                        "tree page exceeds [forge.comparison] max_page_bytes ({})",
+                        limits.max_page_bytes,
+                    )),
+                    other => other,
+                })?
+            else {
                 if page == 1 {
                     return Ok(None);
                 }

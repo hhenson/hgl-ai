@@ -8,7 +8,15 @@ checkout and clonefile copy, and the local tree commands. Only the kit is linked
 The binary takes the words after `hgl-ai`, including `tree`. Its host file's
 `[tree]` table supplies `host`, absolute `work_root` and `clone_url` with a
 `{repo}` placeholder. Optional `branch_prefix` defaults to empty and
-`stale_after` to `3d`. `list [--local] [--stale] [--repo REPO] [--seat SEAT]
+`stale_after` to `3d`. `health [--json]` is local and read-only; it reports
+`health.v1` JSON under `--json` and concise check lines in plain text for
+`settings` (`[tree]` table fields), `work-root` (existence, directory type,
+and write access), `git` (`git --version`), and `locks` (warns on stale/orphan
+lock files, locks with unknown status, or leftover temporary directories under
+`work_root` without modifying trees or removing locks; active Git locks held by
+a running process are not flagged as stale), rejecting extra arguments or
+`--request` before reading any request payload with usage exit 2.
+`list [--local] [--stale] [--repo REPO] [--seat SEAT]
 [--kind task|review|test|debug|gate|main] [--limit N] [--json]` is local;
 staleness uses age only. `--repo` matches the repository of task, review and
 main trees; `--seat` matches a legacy tree's seat or the seat of the turn

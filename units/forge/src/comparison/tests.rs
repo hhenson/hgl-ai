@@ -497,6 +497,7 @@ async fn configurable_comparison_limits_are_enforced_and_reject_zero() {
     let defaults = Figures::default();
     assert_eq!(defaults.max_boundary, 64);
     assert_eq!(defaults.max_pages, crate::http::MAX_PAGES);
+    assert_eq!(defaults.max_page_bytes, crate::MAX_JSON);
     assert_eq!(defaults.max_bytes, crate::MAX_LIST);
     assert!(defaults.valid().is_ok());
     for zero in [
@@ -506,6 +507,10 @@ async fn configurable_comparison_limits_are_enforced_and_reject_zero() {
         },
         Figures {
             max_pages: 0,
+            ..defaults
+        },
+        Figures {
+            max_page_bytes: 0,
             ..defaults
         },
         Figures {
@@ -558,12 +563,81 @@ async fn configurable_comparison_limits_are_enforced_and_reject_zero() {
     assert!(why.contains(&format!("max_bytes ({limit})")), "{why}");
     assert!(why.contains(&whole.len().to_string()), "{why}");
 
-    // Commit range exceeding max_bytes refuses as ResponseTooLarge.
+    // Commit range exceeding max_bytes reports accumulated bytes and limit.
+    let range_body = json!([commit(HEAD, &[MAIN])]).to_string();
     let fx = forgejo(comparison());
     let tiny = Figures {
         max_bytes: 10,
         ..defaults
     };
     let err = fx.compare_with(MAIN, HEAD, tiny).await.unwrap_err();
-    assert!(matches!(err, crate::Error::ResponseTooLarge), "{err:?}");
+    let crate::Error::IncompleteComparison(why) = err else {
+        panic!("expected incomplete comparison, got {err:?}");
+    };
+    assert!(why.contains(&range_body.len().to_string()), "{why}");
+    assert!(why.contains("max_bytes (10)"), "{why}");
+
+    // Single commit page exceeding max_page_bytes names max_page_bytes (not max_bytes),
+    // and raising max_page_bytes unblocks it.
+    let fx = forgejo(comparison());
+    let small_page = Figures {
+        max_page_bytes: 10,
+        ..defaults
+    };
+    let err = fx.compare_with(MAIN, HEAD, small_page).await.unwrap_err();
+    let crate::Error::IncompleteComparison(why) = err else {
+        panic!("expected incomplete comparison, got {err:?}");
+    };
+    assert!(why.contains("max_page_bytes (10)"), "{why}");
+    assert!(!why.contains("max_bytes"), "{why}");
+
+    // Ancestry reply exceeding max_page_bytes names max_page_bytes.
+    let two = json!([commit(HEAD, &[&sha('1'), &sha('2')])]).to_string();
+    let reply_body = json!([commit(&sha('1'), &[])]).to_string();
+    let big_reply = format!("{reply_body}{}", " ".repeat(two.len()));
+    let fx = forgejo(script().page(&range_url(MAIN, HEAD), &two, 1, None).reply(
+        &count_url(&sha('1'), &sha('2')),
+        200,
+        &big_reply,
+        Some(1),
+        None,
+    ));
+    let count_limit = Figures {
+        max_page_bytes: two.len(),
+        ..defaults
+    };
+    let err = fx.compare_with(MAIN, HEAD, count_limit).await.unwrap_err();
+    let crate::Error::IncompleteComparison(why) = err else {
+        panic!("expected incomplete comparison, got {err:?}");
+    };
+    let expected = format!("max_page_bytes ({})", two.len());
+    assert!(why.contains(&expected), "{why}");
+    assert!(!why.contains("max_bytes"), "{why}");
+
+    // Tree page exceeding max_page_bytes names max_page_bytes, and raising it succeeds.
+    let tree_limit = Figures {
+        max_page_bytes: whole.len() - 1,
+        ..defaults
+    };
+    let fx = forgejo(comparison().ok(&tree_url(MAIN, 1, true), &whole));
+    let err = fx.compare_with(MAIN, HEAD, tree_limit).await.unwrap_err();
+    let crate::Error::IncompleteComparison(why) = err else {
+        panic!("expected incomplete comparison, got {err:?}");
+    };
+    let expected = format!("max_page_bytes ({})", whole.len() - 1);
+    assert!(why.contains(&expected), "{why}");
+    assert!(!why.contains("max_bytes"), "{why}");
+
+    let empty = tree(HEAD, 1, 0, &[]);
+    let fx = forgejo(
+        comparison()
+            .ok(&tree_url(MAIN, 1, true), &whole)
+            .ok(&tree_url(HEAD, 1, true), &empty),
+    );
+    let enough_page = Figures {
+        max_page_bytes: whole.len(),
+        ..defaults
+    };
+    let files = fx.compare_with(MAIN, HEAD, enough_page).await.unwrap();
+    assert_eq!(files, ["a.rs"]);
 }

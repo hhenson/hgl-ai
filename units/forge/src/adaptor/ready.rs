@@ -1251,8 +1251,9 @@ async fn publish(
             crate::Error::ResponseTooLarge => refuse(
                 Cause::Comparison,
                 format!(
-                    "cannot prove a whole Ready comparison: response exceeds the size limit ([forge.comparison] max_bytes = {})",
-                    comparison.max_bytes
+                    "cannot prove a whole Ready comparison: response exceeds the size limit \
+                     ([forge.comparison] max_page_bytes = {}, max_bytes = {})",
+                    comparison.max_page_bytes, comparison.max_bytes
                 ),
             ),
             _ => unread("the comparison with main"),

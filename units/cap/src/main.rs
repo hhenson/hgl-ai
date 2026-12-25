@@ -93,6 +93,12 @@ pub struct Args {
     /// other profiles have them. Alone it selects the seat sandbox, on both systems.
     #[arg(long)]
     terminal: bool,
+    /// Validate flags, limits, admission, and sandbox plan without running the command.
+    #[arg(long)]
+    dry_run: bool,
+    /// With --dry-run, emit the resolved plan as JSON on stdout.
+    #[arg(long, requires = "dry_run")]
+    json: bool,
     /// The command and its arguments.
     #[arg(value_name = "CMD", required = true, allow_hyphen_values = true, value_parser = clap::value_parser!(OsString))]
     command: Vec<OsString>,
@@ -184,6 +190,31 @@ fn run(args: Args) -> std::io::Result<i32> {
             return Ok(code);
         }
     };
+    if args.dry_run {
+        let plan = hgl_ai_cap::dry_run::inspect(
+            &spec,
+            &soft,
+            hgl_ai_cap::dry_run::SandboxInput {
+                profile: args.profile,
+                writable: &args.writable,
+                readable: &args.readable,
+                sockets: args.sockets.as_deref(),
+                terminal: args.terminal,
+            },
+            &executable,
+            &args.command,
+        )?;
+        let output = if args.json {
+            plan.to_json()?
+        } else {
+            plan.format_human()
+        };
+        return match writeln!(std::io::stdout(), "{output}") {
+            Ok(()) => Ok(0),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+            Err(e) => Err(e),
+        };
+    }
     let launch = sandbox::Launch::prepare(
         args.profile,
         &args.writable,

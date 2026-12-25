@@ -92,6 +92,19 @@ fn pull_ref(number: u64) -> String {
     format!("refs/pull/{number}/head")
 }
 
+/// Distinguishes per-page and total byte-budget refusals in [`ForgejoForge::list_bounded`].
+enum ListError {
+    Other(Error),
+    PageTooLarge,
+    ListTooLarge(usize),
+}
+
+impl From<Error> for ListError {
+    fn from(err: Error) -> Self {
+        Self::Other(err)
+    }
+}
+
 #[derive(Clone)]
 struct ForgejoForge {
     owner: String,
@@ -192,8 +205,12 @@ impl ForgejoForge {
     /// As [`Self::list`]; `Ok(None)` when the first page is HTTP 404. Not for a timeline,
     /// whose count is of the page alone: [`Self::timeline_opt`] reads that.
     async fn list_opt(&self, what: &str, relative: &str) -> Result<Option<Vec<Value>>> {
-        self.list_bounded(what, relative, http::MAX_PAGES, MAX_LIST)
+        self.list_bounded(what, relative, http::MAX_PAGES, MAX_JSON, MAX_LIST)
             .await
+            .map_err(|err| match err {
+                ListError::PageTooLarge | ListError::ListTooLarge(_) => Error::ResponseTooLarge,
+                ListError::Other(err) => err,
+            })
     }
 
     async fn list_bounded(
@@ -201,11 +218,12 @@ impl ForgejoForge {
         what: &str,
         relative: &str,
         max_pages: usize,
+        max_page_bytes: usize,
         max_bytes: usize,
-    ) -> Result<Option<Vec<Value>>> {
+    ) -> std::result::Result<Option<Vec<Value>>, ListError> {
         let path = relative.split('?').next().unwrap_or_default();
         if path.trim_end_matches('/').ends_with("/timeline") {
-            return Err(invalid("a timeline cannot be read as a counted list"));
+            return Err(invalid("a timeline cannot be read as a counted list").into());
         }
         let sep = if relative.contains('?') { '&' } else { '?' };
         let first = self.url(&format!("{relative}{sep}limit={PAGE_LIMIT}"));
@@ -228,56 +246,61 @@ impl ForgejoForge {
                     &url,
                     http::JSON,
                     Some(&authorization),
-                    MAX_JSON,
+                    max_page_bytes,
                 ))
-                .await?;
+                .await
+                .map_err(|err| match err {
+                    Error::ResponseTooLarge => ListError::PageTooLarge,
+                    other => ListError::Other(other),
+                })?;
             if !read_status(what, &reply)? {
                 if page_number != 1 {
-                    return Err(Error::ListingChanged(what.into()));
+                    return Err(Error::ListingChanged(what.into()).into());
                 }
                 return Ok(None);
             }
             bytes = bytes.saturating_add(reply.body.len());
             if bytes > max_bytes {
-                return Err(Error::ResponseTooLarge);
+                return Err(ListError::ListTooLarge(bytes));
             }
             let count = reply
                 .header("x-total-count")
                 .and_then(|t| t.trim().parse::<usize>().ok())
                 .ok_or_else(|| resp(what, "no X-Total-Count; the list cannot be shown complete"))?;
             if total.replace(count).is_some_and(|prev| prev != count) {
-                return Err(Error::ListingChanged(what.into()));
+                return Err(Error::ListingChanged(what.into()).into());
             }
             let page = match serde_json::from_str::<Value>(&reply.body) {
                 Ok(Value::Array(page)) => page,
                 // Some endpoints give an empty list as `null`.
                 Ok(Value::Null) if count == 0 => Vec::new(),
-                _ => return Err(resp(what, "page is not a JSON array")),
+                _ => return Err(resp(what, "page is not a JSON array").into()),
             };
             if page.is_empty() && items.len() < count {
-                return Err(Error::ListingChanged(what.into()));
+                return Err(Error::ListingChanged(what.into()).into());
             }
             for item in page {
                 if let Some(id) = item.get("id").and_then(Value::as_u64)
                     && !ids.insert(id)
                 {
-                    return Err(Error::ListingChanged(what.into()));
+                    return Err(Error::ListingChanged(what.into()).into());
                 }
                 items.push(item);
             }
             if items.len() > count {
-                return Err(Error::ListingChanged(what.into()));
+                return Err(Error::ListingChanged(what.into()).into());
             }
             if items.len() == count {
                 break;
             }
         }
         if Some(items.len()) != total {
-            return Err(Error::PageLimit(format!(
+            let err = Error::PageLimit(format!(
                 "{what} ({} of {} after {max_pages} pages)",
                 items.len(),
                 total.unwrap_or(0),
-            )));
+            ));
+            return Err(err.into());
         }
         Ok(Some(items))
     }

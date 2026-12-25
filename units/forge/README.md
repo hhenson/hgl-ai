@@ -120,6 +120,7 @@ quoted = 300  # so many characters of a quoted name or list stand in a refusal
 [forge.comparison]
 max_boundary = 64        # most merge base candidates in base..head
 max_pages = 1000         # most pages read for the commit range or a tree listing
+max_page_bytes = 8388608 # most bytes read in one HTTP reply of a comparison
 max_bytes = 67108864     # most bytes across all pages of the commit range or a tree listing
 ```
 

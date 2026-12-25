@@ -17,6 +17,8 @@ pub enum Role {
     Hub,
     Seat,
     Build,
+    /// The one stack of a person's own Mac (`single_user`).
+    Single,
 }
 
 const SEAT: [&str; 3] = ["logins", "queue-bridge", "queue-deploy"];
@@ -42,6 +44,12 @@ pub(super) fn adopt(root: &File) -> Result<Role> {
         }
         Ok(false)
     };
+    if any(&[single_user::MARK])? {
+        for name in single_user::DIRS {
+            private(root, name)?;
+        }
+        return Ok(Role::Single);
+    }
     match (any(&SEAT)?, any(&BUILD)?) {
         (true, true) => anyhow::bail!("this home has directories of both the seat and build roles"),
         (false, true) => {
@@ -90,6 +98,11 @@ fn requested(root: &File, job: &str) -> Result<bool> {
 }
 
 impl Role {
+    /// Whether a home of this role can have the builder and the tester of a Mac.
+    pub(crate) fn builds(self) -> bool {
+        matches!(self, Role::Build | Role::Single)
+    }
+
     /// Whether this home takes the program of `unit`.
     pub(super) fn takes(self, unit: &str, service: bool, per_host: bool) -> Result<()> {
         let worker = WORKERS.contains(&unit);
@@ -112,6 +125,10 @@ impl Role {
                     "{unit} has one identity for the whole fleet, and it runs on Linux. A second one needs a host identity (hgl-ai#2680)"
                 );
             }
+            Role::Single => ensure!(
+                !service || single_user::SERVICES.contains(&unit) && per_host,
+                "{unit} does not run on a single-user Mac, which has the bridge, the builder and the tester of its own host"
+            ),
         }
         Ok(())
     }
@@ -128,6 +145,11 @@ impl Role {
                     || s.landing.is_some()
                     || !s.program.keys().all(|name| worker(name) || tool(name))
             }
+            Role::Single => {
+                let service = |name: &String| crate::hub::APPLICATIONS.contains(&name.as_str());
+                let own = |name: &String| single_user::SERVICES.contains(&name.as_str());
+                s.landing.is_some() || s.program.keys().any(|name| service(name) && !own(name))
+            }
         };
         ensure!(!foreign, "the host file is of another role's home");
         Ok(())
@@ -135,21 +157,28 @@ impl Role {
 
     /// Refuse the inputs of the other role, before anything is read or made.
     pub(super) fn inputs(self, s: &Stage) -> Result<()> {
-        if self != Role::Build {
+        if !self.builds() {
             ensure!(
                 s.contracts.is_none() && s.build_home.is_none(),
                 "[contracts] and [build_home] are for the home of the build role"
             );
             return Ok(());
         }
+        let shared = s.tree.as_ref().is_some_and(|t| t.shared_places);
         ensure!(
-            s.landing.is_none()
-                && s.skills.is_empty()
-                && s.manifests.is_empty()
-                && s.limits.is_none()
-                && s.load.is_none()
-                && s.worker.is_none()
-                && s.tree.as_ref().is_none_or(|t| !t.shared_places),
+            self != Role::Single
+                || (s.landing.is_none() && s.manifests.is_empty() && s.worker.is_none() && !shared),
+            "landing, manifests, the workers' login and shared places do not belong on a single-user Mac"
+        );
+        ensure!(
+            self != Role::Build
+                || s.landing.is_none()
+                    && s.skills.is_empty()
+                    && s.manifests.is_empty()
+                    && s.limits.is_none()
+                    && s.load.is_none()
+                    && s.worker.is_none()
+                    && !shared,
             "landing, the workers' login, skills, manifests, limits, load and shared places do not belong in the home of the build role"
         );
         let mut units = s.program.keys().filter_map(|role| role.split('.').next());
@@ -220,6 +249,13 @@ export PATH="$bin:$toolchain:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{tools}
 pub(super) fn service_path(home: &Path) -> String {
     let h = home.display();
     format!("{h}/.local/bin/v3/bin:{h}/toolchain/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/cargo/bin")
+}
+
+/// The path of the bridge and its roles on a person's own Mac, which `Bundle::role` writes
+/// too. cap grants a seat the toolchain and `.cargo/bin`, and not the workers' `cargo/bin`.
+pub(super) fn single_path(home: &Path) -> String {
+    let h = home.display();
+    format!("{h}/.local/bin/v3/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/toolchain/bin:{h}/.cargo/bin")
 }
 
 /// The files of a contract tree by their path in it. An installed one is
@@ -382,12 +418,15 @@ enum Job {
     Unknown,
 }
 
+/// The first value of `key` in what `launchctl print` says: that of the job itself.
+pub(super) fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut rows = text.lines().filter_map(|l| l.trim().split_once(" = "));
+    rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
+}
+
 /// The bootstrap's own reading of `launchctl print` (`loaded` there).
 fn printed(text: &str, program: &Path, user: &str) -> Job {
-    let field = |key: &str| {
-        let mut rows = text.lines().filter_map(|l| l.trim().split_once(" = "));
-        rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
-    };
+    let field = |key: &str| field(text, key);
     let Some(state) = field("state") else {
         return Job::Unknown;
     };
@@ -454,6 +493,9 @@ fn local(sys: &dyn System, host: &Host, user: &str, app: &str) -> (Job, Option<b
 }
 
 pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
+    if host.role == Role::Single {
+        return single_user::stopped(sys, host, app);
+    }
     identity("id", "-un").is_ok_and(|user| local(sys, host, &user, app).2 == Local::Stopped)
 }
 
@@ -507,7 +549,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
 
 /// The worker's report on its own settings, asked of its program and not of
 /// the hub.
-fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
+pub(super) fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
     let group = if app == "tester" { "test" } else { app };
     let run = || -> Result<Vec<Check>> {
         let exe = host.base.join("services/bin").join(app);
@@ -541,6 +583,10 @@ pub(super) mod home {
     pub const BUILD_DIRS: &str =
         "work logs cache credentials bin cargo queue-builder queue-tester toolchain toolchain/bin";
 
+    /// Those of `install prepare --single-user`, and the person's own toolchain.
+    pub const SINGLE_DIRS: &str =
+        "single-user work logs cache credentials bin cargo logins toolchain toolchain/bin";
+
     pub struct Home {
         pub dir: OwnedDir,
         pub path: PathBuf,
@@ -551,6 +597,16 @@ pub(super) mod home {
         Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
     }
 
+    /// Set a mode with a bit above 0777, and say whether it is there: Seatbelt can drop such
+    /// a bit without an error, or refuse it.
+    pub fn keeps(path: &Path, mode: u32) -> Result<bool> {
+        match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(false),
+            done => done?,
+        }
+        Ok(path.metadata()?.mode() & 0o7777 == mode)
+    }
+
     impl Home {
         pub fn new(dirs: &str) -> Result<Self> {
             let dir = OwnedDir::new("mac")?;
@@ -559,7 +615,7 @@ pub(super) mod home {
             for name in dirs.split(' ') {
                 files::directory(&path.join(name), true)?;
             }
-            if dirs == BUILD_DIRS {
+            if dirs.ends_with("toolchain/bin") {
                 for tool in ["cargo", "rustc"] {
                     put(&path.join("toolchain/bin").join(tool), "#!/bin/sh\n", 0o755)?;
                 }
@@ -585,6 +641,7 @@ mod tests {
         assert_eq!(Home::new(SEAT_DIRS)?.open()?.role, Role::Seat);
         let build = Home::new(BUILD_DIRS)?;
         assert_eq!(build.open()?.role, Role::Build);
+        assert_eq!(Home::new(SINGLE_DIRS)?.open()?.role, Role::Single);
         for (role, dirs, other) in [
             ("seat", SEAT_DIRS, "queue-tester"),
             ("build", BUILD_DIRS, "logins"),
@@ -1134,6 +1191,195 @@ echo confined
             );
             f.launch(app, SYSTEM_PATH)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn one_persons_stack_takes_the_bridge_and_both_workers() -> Result<()> {
+        use single_user::tests::{Mac, login};
+        let f = Fixture::new(SINGLE_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let home = &f.home.path;
+        assert_eq!(f.home.open()?.role, Role::Single);
+        let tools = f.tools()?;
+        for (more, why) in [
+            (f.table("deploy", "x", "")?, "does not run on a single-user"),
+            (f.table("rules", "x", "")?, "does not run on a single-user"),
+            (
+                "[landing]\npath='/p'\nsha256='0'\n".into(),
+                "do not belong on a single-user Mac",
+            ),
+        ] {
+            f.refused(&layout, &format!("{tools}{more}"), why)?;
+        }
+        assert!(!home.join("host.toml").exists());
+
+        // The bridge alone needs no toolchain, and the workers do.
+        let cargo = home.join("toolchain/bin/cargo");
+        fs::remove_file(&cargo)?;
+        let code = "#!/bin/sh\necho \"$PATH ${CARGO_HOME-none}\"\ncommand -v vendor\n\
+                    command -v own || echo none\ncommand -v made\n";
+        f.stage(&layout, &f.table("bridge.one", code, "")?, false)?;
+        // A seat has the same tools at its sign-in, in doctor and in a turn of the bridge.
+        for (dir, tool) in [
+            (".cargo", "vendor"),
+            ("cargo", "own"),
+            ("toolchain", "made"),
+        ] {
+            fs::create_dir_all(home.join(dir).join("bin"))?;
+            put(&home.join(dir).join("bin").join(tool), "#!/bin/sh\n", 0o755)?;
+        }
+        let host = f.home.open()?;
+        let cmd = host.command(&host.settings()?, "bridge")?;
+        drop(host);
+        let path = cmd.env.iter().find(|(name, _)| name == "PATH");
+        let path = &path.context("no PATH")?.1;
+        assert!(cmd.env.iter().all(|(name, _)| name != "CARGO_HOME"));
+        let at = home.display();
+        assert_eq!(
+            f.launch("bridge", SYSTEM_PATH)?,
+            format!("{path} none\n{at}/.cargo/bin/vendor\nnone\n{at}/toolchain/bin/made\n")
+        );
+        let all = tools + &f.workers("", "")?;
+        f.refused(&layout, &all, "no cargo in toolchain/bin")?;
+        put(&cargo, "#!/bin/sh\n", 0o755)?;
+        f.stage(&layout, &all, false)?;
+        let state = f.state()?;
+        f.stage(&layout, &all, false)?;
+        assert_eq!(f.state()?, state);
+        assert!(fs::read_to_string(home.join("host.toml"))?.contains("[bridge.hub]"));
+        for app in single_user::SERVICES {
+            f.launch(app, SYSTEM_PATH)?;
+        }
+
+        // Stage starts nothing. Apply does, and adds only the empty logs to the stack.
+        let person = home.parent().context("home")?;
+        files::directory(&person.join("Library"), true)?;
+        let mac = Mac::new(person);
+        let login = login(&f.home.open()?)?;
+        let apply = || -> Result<()> {
+            let host = f.home.open()?;
+            login.apply(&mac, &host, &host.settings()?, None)
+        };
+        apply()?;
+        let applied = f.state()?;
+        let (logs, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = applied
+            .clone()
+            .into_iter()
+            .partition(|(path, _)| path.starts_with(home.join("logs")));
+        assert_eq!(rest, state);
+        let empty = |app: &str| logs[&home.join(format!("logs/{app}.log"))].1.is_empty();
+        assert!(logs.len() == 3 && single_user::SERVICES.into_iter().all(empty));
+        let state = applied;
+        let agents = person.join("Library/LaunchAgents");
+        assert_eq!(fs::read_dir(&agents)?.count(), 3);
+
+        // A program is replaced once its service is stopped.
+        let new = f.table("bridge.one", "#!/bin/sh\necho new\n", "replace=true\n")?;
+        let replace = || f.stage_by(&layout, &new, |h, app| single_user::stopped(&mac, h, app));
+        let e = replace().err().context("it runs")?.to_string();
+        assert!(e.contains("install stop bridge --single-user"), "{e}");
+        assert_eq!(f.state()?, state);
+        login.stop(&mac, &["bridge"])?;
+        replace()?;
+        assert_eq!(fs::read_dir(&agents)?.count(), 2);
+        apply()?;
+        assert_eq!(fs::read_dir(&agents)?.count(), 3);
+
+        // cap holds what all of them run, so none may be there while it is replaced.
+        let new = f.table("cap", &format!("{CAP}# new\n"), "replace=true\n")?;
+        let replace = || f.stage_by(&layout, &new, |h, app| single_user::stopped(&mac, h, app));
+        for left in single_user::SERVICES {
+            let state = f.state()?;
+            let e = replace().err().context("one runs")?.to_string();
+            assert!(e.contains(left) && e.contains("cap is replaced"), "{e}");
+            assert_eq!(f.state()?, state);
+            login.stop(&mac, &[left])?;
+        }
+        replace()?;
+        apply()?;
+        assert_eq!(fs::read_dir(&agents)?.count(), 3);
+        Ok(())
+    }
+
+    /// The shell of a LaunchAgent, with this system's `stat`.
+    #[test]
+    fn a_service_writes_to_no_log_but_a_private_file_of_its_own() -> Result<()> {
+        let script = if cfg!(target_os = "macos") {
+            single_user::LOGGED.to_owned()
+        } else {
+            // There %h is the number of links, and %A the mode in letters.
+            let look = "look() {\nform=$(echo \"$1\" | sed 's/%l/%h/; s/%Sp/%A/')\n\
+                        stat -c \"$form\" \"${2:--}\"\n}\n";
+            look.to_owned() + &single_user::LOGGED.replace("/usr/bin/stat -f", "look")
+        };
+        let dir = Home::new(SINGLE_DIRS)?;
+        let (log, own) = (dir.path.join("logs/x.log"), dir.path.join("own"));
+        let run = || -> Result<()> {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script.as_str(), "service"]).arg(&dir.path);
+            // It runs in the stack, not in its logs.
+            cmd.args([
+                "x",
+                "/bin/sh",
+                "-c",
+                "[ -d logs ] && echo out; echo err >&2",
+            ]);
+            // A refusal is no failure, or launchd would try again.
+            ensure!(cmd.run()?.success(), "it failed");
+            Ok(())
+        };
+        run()?;
+        run()?;
+        assert_eq!(fs::read_to_string(&log)?, "out\nerr\nout\nerr\n");
+        assert_eq!(log.metadata()?.mode() & 0o777, 0o600);
+        fs::remove_file(&log)?;
+
+        std::os::unix::fs::symlink(&own, &log)?;
+        run()?;
+        assert!(!own.exists());
+        put(&own, "mine", 0o600)?;
+        run()?;
+        fs::remove_file(&log)?;
+        fs::hard_link(&own, &log)?;
+        run()?;
+        assert_eq!(fs::read_to_string(&own)?, "mine");
+        fs::remove_file(&log)?;
+        for mode in [0o644, 0o4600] {
+            put(&log, "", 0o600)?;
+            let kept = keeps(&log, mode)?;
+            assert!(kept || mode > 0o777, "{mode:o}");
+            if kept {
+                run()?;
+                assert_eq!(fs::read_to_string(&log)?, "", "{mode:o}");
+            }
+            fs::remove_file(&log)?;
+        }
+
+        // A directory in the place of `logs`, or of the stack, that is a link or not private.
+        let (logs, kept) = (dir.path.join("logs"), dir.path.join("kept"));
+        fs::rename(&logs, &kept)?;
+        std::os::unix::fs::symlink(&kept, &logs)?;
+        run()?;
+        fs::remove_file(&logs)?;
+        fs::rename(&kept, &logs)?;
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o755))?;
+        run()?;
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o700))?;
+        // A restore can leave out the empty directory that cap knows the stack by.
+        let mark = dir.path.join(single_user::MARK);
+        fs::remove_dir(&mark)?;
+        run()?;
+        files::directory(&mark, true)?;
+        let moved = dir.path.with_extension("moved");
+        fs::rename(&dir.path, &moved)?;
+        std::os::unix::fs::symlink(&moved, &dir.path)?;
+        run()?;
+        fs::remove_file(&dir.path)?;
+        fs::rename(&moved, &dir.path)?;
+        assert_eq!(fs::read_dir(&logs)?.count(), 0);
+        run()?;
+        assert_eq!(fs::read_to_string(&log)?, "out\nerr\n");
         Ok(())
     }
 

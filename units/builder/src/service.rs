@@ -2044,7 +2044,8 @@ impl Worker {
             self.stop(h, field(r, "id")?).await?;
         }
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
-        self.lane.remove_ended_place(&place)?;
+        let lane = self.lane.clone();
+        tokio::task::spawn_blocking(move || lane.remove_ended_place(&place)).await??;
         self.drop_task_outputs(h, repo, issue).await
     }
     async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
