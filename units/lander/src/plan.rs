@@ -315,12 +315,11 @@ impl Gate<'_> {
             "platform":os,
             "arch":arch
         });
-        let mut about = self.ask.about();
-        about.ask = Some(self.ask.request.clone());
+        let tag = ask_tag(self.ask, self.after);
         Ok(Draft::new("req.builder.run", body)
             .v(2)
-            .id(format!("gate-{}", &digest[..24]))
-            .about(about))
+            .id(format!("gate-{tag}-{}", &digest[..24]))
+            .about(self.ask.about()))
     }
 
     fn statements<'a>(&'a self, unit: &'a str, kind: &'a str) -> impl Iterator<Item = &'a Value> {
@@ -519,7 +518,7 @@ impl Gate<'_> {
                 let recorded_ids = recorded_for(hub, self.ask).await?;
                 let found = find_recorded_retry(
                     hub,
-                    (self.originals, &recorded_ids),
+                    &recorded_ids,
                     self.ask,
                     main,
                     (self.unit, platform),
@@ -643,6 +642,13 @@ fn build_id_of(ask: &LandAsk, digest: &str) -> String {
     format!("{}-{}", ask.asked_at.format("%Y%m%d-%H%M%S"), &digest[..6])
 }
 
+/// Stable prefix in `req.builder.run`'s envelope `id` binding every attempt and retry of
+/// `(ask.request, visit_after)` without changing `env.about`.
+fn ask_tag(ask: &LandAsk, visit_after: u64) -> String {
+    let key = format!("{}\0{visit_after}", ask.request);
+    format!("{:x}", Sha256::digest(key))[..16].to_owned()
+}
+
 /// Build IDs recorded on the hub with `ask`'s `asked_at` timestamp prefix.
 pub(crate) async fn recorded_for(hub: &dyn Hub, ask: &LandAsk) -> Result<BTreeSet<String>> {
     let stem = format!("{BUILD}.");
@@ -675,16 +681,17 @@ async fn is_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
 
 /// Find a recorded non-replaced build of `(ask, main, unit, platform)` from a retry request
 /// whose earlier attempt was late or refused and left no build record. Matches the recorded
-/// request identity (`asked.request.env.about.ask == ask.request`) directly with no retry
+/// request identity (`gate-<ask_tag>-...` in `asked.request.env.id`) directly with no retry
 /// count cap.
 async fn find_recorded_retry(
     hub: &dyn Hub,
-    (originals, recorded_ids): (&[&Message], &BTreeSet<String>),
+    recorded_ids: &BTreeSet<String>,
     ask: &LandAsk,
     main: &str,
     (unit, platform): (&str, &str),
     (visit_after, skip): (u64, &BTreeSet<String>),
 ) -> Result<Option<(String, Draft)>> {
+    let req_prefix = format!("gate-{}-", ask_tag(ask, visit_after));
     for id in recorded_ids {
         if skip.contains(id) {
             continue;
@@ -695,8 +702,10 @@ async fn find_recorded_retry(
         let req = &doc.value["asked"]["request"];
         let env = &req["env"];
         let body = &req["body"];
-        if env["about"]["ask"] != ask.request
-            || body["id"] != *id
+        let Some(req_id) = env["id"].as_str().filter(|s| s.starts_with(&req_prefix)) else {
+            continue;
+        };
+        if body["id"] != *id
             || body["repo"] != ask.repo
             || body["head"] != ask.head
             || body["base"] != main
@@ -708,27 +717,10 @@ async fn find_recorded_retry(
         if doc_replaced(hub, &doc.value).await? {
             continue;
         }
-        let earlier_visit = originals.iter().copied().any(|m| {
-            is_service(&m.env.sender, "builder")
-                && matches!(
-                    m.env.kind.as_str(),
-                    "evt.builder.built" | "evt.builder.not_run"
-                )
-                && m.body["id"] == *id
-                && !current_visit(m, originals, visit_after)
-        });
-        if earlier_visit {
-            continue;
-        }
-        let Some(req_id) = env["id"].as_str() else {
-            continue;
-        };
-        let mut about = ask.about();
-        about.ask = Some(ask.request.clone());
         let draft = Draft::new("req.builder.run", body.clone())
             .v(2)
             .id(req_id)
-            .about(about);
+            .about(ask.about());
         return Ok(Some((id.clone(), draft)));
     }
     Ok(None)
@@ -771,7 +763,7 @@ pub(crate) async fn started_on(
         if event_for(&id).is_none() && !recorded_ids.contains(&id) {
             let found = find_recorded_retry(
                 hub,
-                (originals, recorded_ids),
+                recorded_ids,
                 ask,
                 main,
                 (unit, platform),
