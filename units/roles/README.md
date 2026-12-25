@@ -686,7 +686,9 @@ The note has no commit. The role reads it through its bridge from
 `doc.builder.build.<id>`, for a test run by the `build` of `doc.tester.run.<id>`, so
 the turn needs `--prepared-v1`. `tree copy` then puts the tree at that commit, or for a
 gate's build at the merge of the two commits that its record names. Without a record,
-or with one of another task or of a build that has not ended, the turn is `prep-failed`.
+or with one that does not show that the work is of this task, or of a build that has not
+ended, the turn is `prep-failed`. In a gate's request the body's `issue` is the pull request,
+so a gate's build is known by `about`: its issue, or the pull request that the note names.
 
 Cap runs it in the profile `debugger`, with the checkout and the session writable, the
 tree's `build` directory readable, so that it can run what is built, and `--terminal`. The
@@ -703,10 +705,13 @@ the checkout back to its commit and empties each submodule's directory, which `t
 fills again. A proposed change is a diff in the report. `HOST=REPO=N=debug.json` in the
 role's state directory says what a killed turn left. The next turn, or a round end that is
 owed alone, takes that out first and states it as `owed_end`. It first asks `tree copy`
-again for the same user: only where tree gives the copy, or refuses it as `not-clean`, does
-no other user have it. `tree free` counts as done where it answers, or names another holder.
-After any other refusal the record stays. Where the tree is not given back after a run, the
-report still goes out and `round_end` says `pushed: false`, so the bridge has it tried again.
+again for the same user. Where tree refuses that, the role takes the edits out only if
+`tree list` names the dead turn as the tree's user. Where it names another user, or has no
+such tree, the record is closed and the files stay. Where it names nobody, the files and the
+record stay: after `in-use` the turn is `busy`, else it fails with the operator's way out.
+`tree free` counts as done where it answers, or names another holder. Where the tree is not
+given back after a run, the turn fails with `round_end` at `pushed: false`, so the bridge has
+it tried again. The report and the done still go out.
 
 Not here yet: builds and tests of the debugger's own edits, and the probe branch that
 they need (workflow 10).

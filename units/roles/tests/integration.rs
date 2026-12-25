@@ -159,6 +159,8 @@ tree)
     elif [ "$2" = copy ]; then
         if [ -f copy-answer ]; then cat copy-answer; exit 1; fi
         exec copy/program "$@"
+    elif [ "$2" = list ]; then
+        cat list-answer
     elif [ -f make-answer ]; then
         # A refusal that tree's examples do not have.
         cat make-answer; exit 1

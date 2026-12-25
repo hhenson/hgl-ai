@@ -92,6 +92,18 @@ pub async fn request(
         .arg("--request")
         .arg(req.path())
         .arg("--json");
+    answered(cmd, program, words, stop).await
+}
+
+/// `hgl-ai tree list --json`: the row of each tree of this host.
+pub async fn trees(env: &Env, stop: &Stop) -> Result<Value> {
+    let words = ["tree", "list"];
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(words).arg("--json");
+    answered(cmd, "hgl-ai", &words, stop).await
+}
+
+async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
     let out = crate::child::output(&mut cmd, stop, None)
         .await
         .with_context(|| format!("running {program}"))?

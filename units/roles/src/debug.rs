@@ -114,10 +114,17 @@ fn asks(seat: &Value, j: &Job) -> bool {
 /// The part of `tree copy`'s request that says where the tree is put: at the commit of the
 /// build, or at the merge that a gate's build made of the two that its record names.
 fn placed(j: &Job, build: &str, record: &Value) -> Result<Value> {
-    let named = &record["asked"]["request"]["env"]["about"]["issue"];
+    let asked = &record["asked"]["request"];
+    let about = &asked["env"]["about"];
+    let ours = match (&about["issue"], record["purpose"] == "gate") {
+        // In a gate's request the body's `issue` is the pull request.
+        (Value::Null, true) => j.pr().is_some_and(|pr| about["pr"] == pr),
+        (Value::Null, false) => asked["body"]["issue"] == j.issue(),
+        (issue, _) => *issue == j.issue(),
+    };
     ensure!(
-        record["repo"] == j.repo() && (named.is_null() || *named == j.issue()),
-        "build {build} is not of this task"
+        record["repo"] == j.repo() && ours,
+        "the record of build {build} does not show that it is of this task"
     );
     ensure!(
         matches!(
@@ -138,16 +145,32 @@ fn placed(j: &Job, build: &str, record: &Value) -> Result<Value> {
     })
 }
 
+/// The build that a test run tested. A run that names no task was started by its build, and
+/// [`placed`] checks whose that is.
+fn tested(j: &Job, run: &str, record: &Value) -> Result<String> {
+    let of_task = |named: &Value| {
+        (named["repo"].is_null() || named["repo"] == j.repo())
+            && (named["issue"].is_null() || named["issue"] == j.issue())
+    };
+    ensure!(
+        record["repo"] == j.repo()
+            && of_task(&record["asked"]["request"]["env"]["about"])
+            && of_task(&record["notify_parts"]),
+        "run {run} is not of this task"
+    );
+    let build = record["build"].as_str().filter(|s| build_id(s));
+    Ok(build
+        .with_context(|| format!("run {run} names no build"))?
+        .into())
+}
+
 /// Read where the tree goes from the records of the work that was asked about.
 async fn place(bridge: &Bridge, j: &Job, asked: &Asked) -> Result<Value> {
     let mut build = asked.work.clone();
     if asked.field == "run" {
         let run = document(bridge, &format!("doc.tester.run.{}", asked.work)).await?;
         ensure!(!run.is_null(), "there is no record of run {}", asked.work);
-        let tested = run["build"].as_str().filter(|s| build_id(s));
-        build = tested
-            .with_context(|| format!("run {} names no build", asked.work))?
-            .into();
+        build = tested(j, &asked.work, &run)?;
     }
     let record = document(bridge, &format!("doc.builder.build.{build}")).await?;
     ensure!(!record.is_null(), "there is no record of build {build}");
@@ -165,6 +188,17 @@ struct Use {
     git: Option<PathBuf>,
     /// Whether the tree can still have edits or the user.
     open: bool,
+}
+
+/// Who has the debug tree, as `tree list` says.
+enum Holder {
+    /// The user of the role's record.
+    Ours,
+    Other,
+    /// Tree names nobody: it can be free, or its claim cannot be read.
+    Unnamed,
+    /// There is no such tree.
+    Gone,
 }
 
 /// The tree of one turn, with that record.
@@ -208,40 +242,58 @@ impl Tree {
         ask["at"].as_str().or(ask["merge"]["head"].as_str())
     }
 
+    async fn holder(&self, env: &Env, control: &mut Control<'_>) -> Result<Holder> {
+        let stop = control.stop.clone();
+        let rows = control.step(launch::trees(env, &stop)).await?;
+        let rows = rows.as_array().context("tree gave no list")?;
+        let Some(row) = rows.iter().find(|row| row["key"] == self.key) else {
+            return Ok(Holder::Gone);
+        };
+        let ours = &self.now.ask["user"];
+        // The ID of a turn is of that turn alone.
+        Ok(match &row["user"] {
+            Value::Null => Holder::Unnamed,
+            user if user["kind"] == ours["kind"] && user["turn"] == ours["turn"] => Holder::Ours,
+            _ => Holder::Other,
+        })
+    }
+
     /// End what a killed turn left, if anything. Its claim can have been released since, and
-    /// another user can have the tree: then its files are theirs.
+    /// another user can have the tree or have worked in it. So nothing is taken out unless
+    /// tree says that the dead turn has the tree, which then keeps every other user off it.
     async fn recover(&mut self, env: &Env, control: &mut Control<'_>) -> Result<()> {
         if !self.now.open {
             return Ok(());
         }
-        if self.trees().is_some() {
-            // Tree asks who has the tree before it looks at the files. So where it gives the
-            // copy to the same user once more, or finds edits in it, no other user has it.
-            // One with edits it gives to nobody, so none comes before they are out.
-            let stop = control.stop.clone();
-            let ask = self.now.ask.clone();
-            let copy = launch::request(env, "hgl-ai", &["tree", "copy"], &ask, &stop);
-            if let Err(e) = control.step(copy).await {
-                let code = e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str());
-                match code {
-                    Some("not-clean") => {}
-                    // Nothing is left of it but, at most, the claim.
-                    Some("removed") => return self.free(env, control).await,
-                    // `tree free` says who has it.
-                    None if e.is::<launch::InUse>() => return self.free(env, control).await,
-                    _ => {
-                        let why = format!("the debug tree of an earlier turn is not cleared: {e}");
-                        let place = self.key.trim_end_matches("=debug");
-                        bail!(way::with(&why, &way::renew(place)));
-                    }
+        if self.trees().is_none() {
+            // No run got the tree, or the place is gone.
+            return self.free(env, control).await;
+        }
+        // A copy without edits is given to its user again, with the claim.
+        let stop = control.stop.clone();
+        let ask = self.now.ask.clone();
+        let copy = launch::request(env, "hgl-ai", &["tree", "copy"], &ask, &stop);
+        if let Err(e) = control.step(copy).await {
+            match self.holder(env, control).await? {
+                Holder::Ours => {}
+                Holder::Other | Holder::Gone => return self.close(),
+                // Another command held the place's lock: the next try can tell.
+                Holder::Unnamed if e.is::<launch::InUse>() => return Err(e),
+                Holder::Unnamed => {
+                    let why = format!(
+                        "nobody is known to have the debug tree of an earlier turn, so its files \
+                         stay: {e}"
+                    );
+                    let place = self.key.trim_end_matches("=debug");
+                    bail!(way::with(&why, &way::renew(place)));
                 }
             }
         }
         self.end(env, control).await
     }
 
-    /// Take the edits out and give the tree back. Its user is this turn, or [`Tree::recover`]
-    /// has seen that no other has it. No process of a run may be left.
+    /// Take the edits out and give the tree back. The user of the record has it.
+    /// No process of a run may be left.
     async fn end(&mut self, env: &Env, control: &mut Control<'_>) -> Result<()> {
         if !self.now.open {
             return Ok(());
@@ -263,6 +315,11 @@ impl Tree {
                 return Err(e);
             }
         }
+        self.close()
+    }
+
+    /// The record's user has nothing in the tree any more.
+    fn close(&mut self) -> Result<()> {
         let now = std::mem::take(&mut self.now);
         self.keep(Use { open: false, ..now })
     }
@@ -415,8 +472,9 @@ pub async fn turn(
     if let Err(e) = ended {
         tracing::warn!("the debug tree is not given back: {e:#}");
         if result["outcome"] == "clean" {
+            // As any turn that owes its round end. What it has to say goes out all the same.
             let why = format!("the debug tree is not given back: {e:#}");
-            result["why"] = json!(single_line(&why, 512));
+            fail(j, &mut result, &why, None);
         }
         // The bridge takes a round end only of a turn that it gave leave.
         if prepared {
@@ -714,6 +772,47 @@ mod tests {
             *bad.pointer_mut(path).unwrap() = value;
             assert!(placed(&j, BUILD, &bad).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn the_records_show_that_the_work_is_of_the_task() {
+        let mut v = of_build();
+        let head = "a".repeat(40);
+        let build = |purpose: &str, about: Value, issue: u64| {
+            json!({"repo":"demo","status":"fail","purpose":purpose,"head":head,
+                "base_sha":head,"asked":{"request":{"env":{"about":about},
+                "body":{"issue":issue}}}})
+        };
+        let j = Job::parse(&v).unwrap();
+        // Without the envelope's issue the body's counts, but in a gate that is the pull request.
+        assert!(placed(&j, BUILD, &build("iterate", json!({}), 12)).is_ok());
+        assert!(placed(&j, BUILD, &build("iterate", json!({}), 13)).is_err());
+        let by_pr = |issue| build("gate", json!({"pr":40}), issue);
+        assert!(placed(&j, BUILD, &by_pr(12)).is_err());
+        assert!(placed(&j, BUILD, &build("gate", json!({"issue":12,"pr":40}), 40)).is_ok());
+        assert!(placed(&j, BUILD, &build("gate", json!({"issue":13,"pr":40}), 40)).is_err());
+        let event = json!({"repo":"demo","status":"pass","purpose":"artifact","head":head,
+            "asked":{"event":{"kind":"evt.lander.landed"}}});
+        assert!(placed(&j, BUILD, &event).is_err());
+        v["notes"][0]["note"]["env"]["about"]["pr"] = json!(40);
+        let j = Job::parse(&v).unwrap();
+        assert!(placed(&j, BUILD, &by_pr(40)).is_ok());
+
+        let of = |about: Value, parts: Value| {
+            let run = json!({"repo":"demo","build":BUILD,"notify_parts":parts,
+                "asked":{"request":{"env":{"about":about}}}});
+            tested(&j, RUN, &run)
+        };
+        let (own, other) = (
+            json!({"repo":"demo","issue":12}),
+            json!({"repo":"demo","issue":13}),
+        );
+        assert_eq!(of(own.clone(), own.clone()).unwrap(), BUILD);
+        assert_eq!(of(Value::Null, Value::Null).unwrap(), BUILD);
+        assert!(of(other.clone(), Value::Null).is_err());
+        assert!(of(Value::Null, other).is_err());
+        assert!(tested(&j, RUN, &json!({"repo":"other","build":BUILD})).is_err());
+        assert!(tested(&j, RUN, &json!({"repo":"demo"})).is_err());
     }
 
     #[test]

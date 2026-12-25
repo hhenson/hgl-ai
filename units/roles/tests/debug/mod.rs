@@ -196,7 +196,7 @@ fn a_build_of_another_task_starts_no_run() {
     };
     let r = f.while_held_with(&of_build(), &ARGS, first, |_| panic!("a run"));
     assert_eq!(r["outcome"], "prep-failed", "{r}");
-    names(&r, "is not of this task", &[]);
+    names(&r, "does not show that it is of this task", &[]);
     assert!(f.copy.runs().is_empty() && f.cap.runs().is_empty());
 }
 
@@ -236,6 +236,19 @@ impl Fixture {
         fs::write(file, answer.to_string()).unwrap();
     }
 
+    /// Tree lists the debug tree with `user`.
+    fn listed(&self, user: Option<&Value>) {
+        let mut list = contract("tree/cmd.tree.list.v1.examples/ok/main-and-copies.json");
+        let rows = list["result"].as_array_mut().unwrap();
+        let row = rows.iter_mut().find(|row| row["key"] == KEY).unwrap();
+        if let Some(user) = user {
+            row["user"] = user.clone();
+        }
+        let errors = check("cmd.tree.list.v1", &list);
+        assert!(errors.is_empty(), "{errors:?}");
+        fs::write(self.root.join("list-answer"), list["result"].to_string()).unwrap();
+    }
+
     fn paid(&self) -> Value {
         json!({"turn":"evt-1","head":self.head(),"commits":[],"pushed":true})
     }
@@ -243,24 +256,26 @@ impl Fixture {
 
 #[test]
 fn what_a_killed_turn_left_is_taken_out_by_the_owed_round_end() {
-    // The claim is still the dead turn's, or tree says that the copy has edits.
-    for dirty in [false, true] {
+    // Tree gives the copy again, or says that it has edits, or another command holds the
+    // place's lock for that moment alone.
+    for refused in [None, Some("not-clean"), Some("in-use")] {
         let f = Fixture::debugger();
         let refs = f.git.run(&f.forge, ["show-ref"]).unwrap();
         let ask = f.killed();
-        if dirty {
-            f.refuses("copy", &json!({"code":"not-clean","error":"file"}));
+        if let Some(code) = refused {
+            f.refuses("copy", &json!({"code":code,"error":"no copy"}));
+            f.listed(Some(&ask["user"]));
         }
         for _ in 0..2 {
             let r = f.turn(&owed_alone());
-            assert_eq!(r["outcome"], "clean", "{r}");
+            assert_eq!(r["outcome"], "clean", "{refused:?}: {r}");
             assert_eq!(r["owed_end"], f.paid());
             f.as_before(&refs);
         }
         // The second time nothing was left to free.
         assert_eq!(f.free.runs().len(), 1);
         assert_eq!(f.free.runs()[0]["request"]["user"], ask["user"]);
-        if !dirty {
+        if refused.is_none() {
             assert_eq!(f.copy.runs().len(), 1);
             assert_eq!(f.copy.runs()[0]["request"], ask);
         }
@@ -269,39 +284,37 @@ fn what_a_killed_turn_left_is_taken_out_by_the_owed_round_end() {
 }
 
 #[test]
-fn a_tree_that_another_user_has_is_left_alone() {
+fn a_tree_that_the_dead_turn_is_not_known_to_have_is_left_alone() {
     let f = Fixture::debugger();
     f.killed();
-    let trial = || fs::read_to_string(f.debug_src().join("file")).unwrap();
-    // Only the place's lock was held: who has the tree is not known.
-    let busy = json!({"code":"in-use","error":"another command holds the place lock"});
-    f.refuses("copy", &busy);
-    f.refuses("free", &busy);
-    let r = f.turn(&owed_alone());
+    let turn = |code: &str| {
+        f.refuses("copy", &json!({"code":code,"error":"no copy"}));
+        let r = f.turn(&owed_alone());
+        // The files are there still, and nobody's claim was ended.
+        let file = fs::read_to_string(f.debug_src().join("file")).unwrap();
+        assert_eq!(file, "trial", "{code}");
+        assert!(f.debug_src().join("left").exists() && f.free.runs().is_empty());
+        (r, read(f.record_file())["open"] == true)
+    };
+    // Nobody is named. That is no proof, whatever kept tree from giving the copy.
+    f.listed(None);
+    let (r, open) = turn("in-use");
     assert_eq!(r["outcome"], "busy", "{r}");
-    assert!(r.get("owed_end").is_none());
-    assert_eq!(
-        (trial().as_str(), &read(f.record_file())["open"]),
-        ("trial", &json!(true))
-    );
-    // A refusal that names nobody proves nothing either.
-    f.refuses("free", &json!({"code":"bad-request","error":"invalid key"}));
-    let r = f.turn(&owed_alone());
+    assert!(open && r.get("owed_end").is_none());
+    let (r, open) = turn("not-clean");
     assert_eq!(r["outcome"], "prep-failed", "{r}");
-    assert_eq!(
-        (trial().as_str(), &read(f.record_file())["open"]),
-        ("trial", &json!(true))
+    names(
+        &r,
+        "nobody is known to have",
+        &["tree remove host-b=demo=12 "],
     );
-
-    let held = contract("tree/cmd.tree.free.v1.examples/ok/in-use-by-a-build.json");
-    f.refuses("free", &held["result"]);
-    let r = f.turn(&owed_alone());
+    assert!(open && r.get("owed_end").is_none());
+    // Another user has it: the dead turn owes nothing there.
+    f.listed(Some(&json!({"kind":"build","build":BUILD})));
+    let (r, open) = turn("in-use");
     assert_eq!(r["outcome"], "clean", "{r}");
     assert_eq!(r["owed_end"], f.paid());
-    assert_eq!(
-        (trial().as_str(), &read(f.record_file())["open"]),
-        ("trial", &json!(false))
-    );
+    assert!(!open);
 }
 
 #[test]
@@ -310,7 +323,8 @@ fn a_tree_that_is_not_given_back_leaves_the_round_end_owed() {
     let busy = json!({"code":"in-use","error":"another command holds the place lock"});
     f.refuses("free", &busy);
     let r = f.debugs(&of_run());
-    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(r["outcome"], "failed", "{r}");
+    names(&r, "the debug tree is not given back", &[]);
     assert!(find(&r, "note.report").is_some() && find(&r, "evt.roles.done").is_some());
     assert_eq!(
         r["round_end"],
