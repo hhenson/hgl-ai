@@ -18,8 +18,8 @@ pub const REQUIRED_LANDLOCK_ABI: u32 = 6;
 /// Detected enforcement method without spawning external commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MethodProbe {
-    /// Linux systemd user scope is reachable.
-    Scope,
+    /// Linux static prerequisites for systemd user scopes are met (launch probe not run).
+    ScopeUnconfirmed,
     /// Linux fallback to per-process `RLIMIT_AS` + sampled watchdog, with reason.
     LinuxRlimit(String),
     /// macOS native per-process `RLIMIT_AS` + sampled watchdog.
@@ -43,7 +43,10 @@ pub enum SandboxProbe {
         landlock_abi: Result<u32, String>,
         seccomp_arch: bool,
         seccomp_status: Option<(u32, Option<u32>)>,
-        sockets: Result<(), String>,
+        seccomp_install: Result<(), String>,
+        sockets_kernel: Result<(), String>,
+        sockets_listener: Result<(), String>,
+        sockets_unix: Result<(), String>,
     },
     MacOs {
         exec_path: &'static str,
@@ -54,55 +57,73 @@ pub enum SandboxProbe {
     Unsupported(&'static str),
 }
 
-fn first_line(text: &str) -> &str {
-    text.lines().next().unwrap_or_default()
+/// Escape control characters and Unicode line separators so displayed paths or errors
+/// cannot forge check lines or inject terminal control sequences.
+fn sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            out.extend(ch.escape_debug());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sanitize_check(mut check: Check) -> Check {
+    check.detail = sanitize(&check.detail);
+    check.fix = check.fix.map(|f| sanitize(&f));
+    check
+}
+
+fn display_path(path: &Path) -> String {
+    sanitize(&path.display().to_string())
 }
 
 /// Inspect `[cap]` host settings at `host_file`, or fall back to the default host file.
 pub fn check_settings(host_file: Option<&Path>) -> Check {
     if let Some(path) = host_file {
-        return match inspect(path) {
-            SettingsLoad::Loaded(settings) => Check::ok(
-                "settings",
-                format!("{} ({})", settings.summary(), path.display()),
-            ),
+        let shown = display_path(path);
+        return sanitize_check(match inspect(path) {
+            SettingsLoad::Loaded(settings) => {
+                Check::ok("settings", format!("{} ({shown})", settings.summary()))
+            }
             SettingsLoad::Absent(settings) => Check::warn(
                 "settings",
                 format!(
-                    "host file not found at {}; defaults active: {}",
-                    path.display(),
+                    "host file not found at {shown}; defaults active: {}",
                     settings.summary()
                 ),
                 "create the host file or check --host-file",
             ),
             SettingsLoad::Invalid(why) => Check::fail(
                 "settings",
-                first_line(&why),
+                sanitize(&why),
                 "correct [cap] in the host file",
             ),
-        };
+        });
     }
 
-    match hgl_ai_kit::settings::default_path() {
-        Ok(path) => match inspect(&path) {
-            SettingsLoad::Loaded(settings) => Check::ok(
-                "settings",
-                format!("{} ({})", settings.summary(), path.display()),
-            ),
-            SettingsLoad::Absent(settings) => Check::ok(
-                "settings",
-                format!(
-                    "defaults (no host file at {}); {}",
-                    path.display(),
-                    settings.summary()
+    sanitize_check(match hgl_ai_kit::settings::default_path() {
+        Ok(path) => {
+            let shown = display_path(&path);
+            match inspect(&path) {
+                SettingsLoad::Loaded(settings) => {
+                    Check::ok("settings", format!("{} ({shown})", settings.summary()))
+                }
+                SettingsLoad::Absent(settings) => {
+                    let summary = settings.summary();
+                    let detail = format!("defaults (no host file at {shown}); {summary}");
+                    Check::ok("settings", detail)
+                }
+                SettingsLoad::Invalid(why) => Check::fail(
+                    "settings",
+                    sanitize(&why),
+                    "correct [cap] in the host file",
                 ),
-            ),
-            SettingsLoad::Invalid(why) => Check::fail(
-                "settings",
-                first_line(&why),
-                "correct [cap] in the host file",
-            ),
-        },
+            }
+        }
         Err(err) => Check::warn(
             "settings",
             format!(
@@ -111,19 +132,19 @@ pub fn check_settings(host_file: Option<&Path>) -> Check {
             ),
             "set HGL_AI_HOST_FILE, XDG_CONFIG_HOME or HOME, or pass --host-file",
         ),
-    }
+    })
 }
 
 fn check_method(probe: &MethodProbe) -> Check {
     match probe {
-        MethodProbe::Scope => Check::ok(
+        MethodProbe::ScopeUnconfirmed => Check::ok(
             "method",
-            "scope (user systemd bus reachable, systemd-run on PATH)",
+            "scope (unconfirmed: executable systemd-run and user bus reachable; no launch probe)",
         ),
         MethodProbe::LinuxRlimit(why) => Check::warn(
             "method",
             format!("rlimit ({why})"),
-            "start user systemd and ensure systemd-run is on PATH for scope limits",
+            "start user systemd and ensure executable systemd-run is on PATH for scope limits",
         ),
         MethodProbe::MacOsRlimit => Check::ok(
             "method",
@@ -143,7 +164,10 @@ fn check_sandbox(probe: &SandboxProbe) -> Vec<Check> {
             landlock_abi,
             seccomp_arch,
             seccomp_status,
-            sockets,
+            seccomp_install,
+            sockets_kernel,
+            sockets_listener,
+            sockets_unix,
         } => {
             let landlock = match landlock_abi {
                 Ok(abi) if *abi >= REQUIRED_LANDLOCK_ABI => Check::ok(
@@ -169,17 +193,28 @@ fn check_sandbox(probe: &SandboxProbe) -> Vec<Check> {
                     "run on x86_64 or aarch64",
                 )
             } else {
-                match seccomp_status {
-                    Some((mode, Some(filters))) => Check::ok(
+                match (seccomp_status, seccomp_install) {
+                    (Some((mode, Some(filters))), Ok(())) => Check::ok(
                         "seccomp",
-                        format!("supported ({arch}, mode={mode}, filters={filters})"),
+                        format!(
+                            "supported ({arch}, kernel mode={mode}, filters={filters}; \
+                             filter install available)"
+                        ),
                     ),
-                    Some((mode, None)) => Check::fail(
+                    (Some((mode, Some(filters))), Err(why)) => Check::fail(
+                        "seccomp",
+                        format!(
+                            "kernel configured ({arch}, mode={mode}, filters={filters}), \
+                             but SYS_seccomp filter install failed here: {why}"
+                        ),
+                        "remove or relax any enclosing seccomp filter blocking SYS_seccomp",
+                    ),
+                    (Some((mode, None)), _) => Check::fail(
                         "seccomp",
                         format!("CONFIG_SECCOMP_FILTER unavailable ({arch}, mode={mode})"),
                         "enable CONFIG_SECCOMP_FILTER in the kernel",
                     ),
-                    None => Check::fail(
+                    (None, _) => Check::fail(
                         "seccomp",
                         format!("unavailable in /proc/self/status ({arch})"),
                         "enable CONFIG_SECCOMP and CONFIG_SECCOMP_FILTER in the kernel",
@@ -187,12 +222,31 @@ fn check_sandbox(probe: &SandboxProbe) -> Vec<Check> {
                 }
             };
 
-            let sockets = match sockets {
-                Ok(()) => Check::ok("sockets", "--sockets supported (PIDFD_THREAD available)"),
-                Err(why) => Check::warn(
+            let sockets = match (sockets_kernel, sockets_listener, sockets_unix) {
+                (Err(why), _, _) => Check::warn(
                     "sockets",
-                    format!("--sockets unavailable: {why}"),
+                    format!("kernel PIDFD_THREAD unavailable: {why}"),
                     "upgrade to Linux 6.9 or later for --sockets",
+                ),
+                (Ok(()), Err(why), _) => Check::warn(
+                    "sockets",
+                    format!(
+                        "kernel PIDFD_THREAD supported, but --sockets unavailable here: \
+                         seccomp listener refused ({why})"
+                    ),
+                    "run outside an enclosing sandbox that restricts seccomp listeners",
+                ),
+                (Ok(()), Ok(()), Err(why)) => Check::warn(
+                    "sockets",
+                    format!(
+                        "kernel PIDFD_THREAD supported, but --sockets unavailable here: \
+                         AF_UNIX sockets restricted ({why})"
+                    ),
+                    "run outside an enclosing sandbox that denies AF_UNIX sockets",
+                ),
+                (Ok(()), Ok(()), Ok(())) => Check::ok(
+                    "sockets",
+                    "--sockets supported (kernel PIDFD_THREAD and context listener available)",
                 ),
             };
 
@@ -264,12 +318,82 @@ fn parse_proc_seccomp(status: &str) -> Option<(u32, Option<u32>)> {
 }
 
 #[cfg(target_os = "linux")]
+fn find_executable_on_path(name: &str) -> Result<std::path::PathBuf, &'static str> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(path) = std::env::var_os("PATH") else {
+        return Err("systemd-run not found on PATH");
+    };
+    let mut saw_non_executable = false;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if let Ok(meta) = candidate.metadata() {
+            if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                return Ok(candidate);
+            }
+            saw_non_executable = true;
+        }
+    }
+    if saw_non_executable {
+        Err("systemd-run on PATH is not executable")
+    } else {
+        Err("systemd-run not found on PATH")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn connect_unix_nonblocking(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: zero-initialized sockaddr_un is valid before writing sun_family and sun_path.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bus socket path is invalid or too long",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = src as libc::c_char;
+    }
+    // SAFETY: creates a nonblocking, close-on-exec Unix stream socket.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh owned descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    // SAFETY: addr is initialized for `len` bytes and owned is an open socket descriptor.
+    let rc = unsafe {
+        libc::connect(
+            owned.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            len as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+#[cfg(target_os = "linux")]
 fn probe_method() -> MethodProbe {
     use std::os::unix::fs::FileTypeExt as _;
-    use std::os::unix::net::{UnixDatagram, UnixStream};
+    use std::os::unix::net::UnixDatagram;
 
-    if crate::find_on_path("systemd-run").is_none() {
-        return MethodProbe::LinuxRlimit("systemd-run not found on PATH".into());
+    if let Err(reason) = find_executable_on_path("systemd-run") {
+        return MethodProbe::LinuxRlimit(reason.into());
     }
     if UnixDatagram::unbound().is_err() {
         return MethodProbe::LinuxRlimit("Unix sockets restricted (sandboxed)".into());
@@ -278,13 +402,19 @@ fn probe_method() -> MethodProbe {
     if !std::fs::metadata(&bus).is_ok_and(|m| m.file_type().is_socket()) {
         return MethodProbe::LinuxRlimit(format!(
             "user systemd bus socket not found at {}",
-            bus.display()
+            display_path(&bus)
         ));
     }
-    if let Err(err) = UnixStream::connect(&bus) {
-        return MethodProbe::LinuxRlimit(format!("user systemd bus not reachable: {err}"));
+    if let Err(err) = connect_unix_nonblocking(&bus) {
+        let busy = matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINPROGRESS));
+        let msg = if busy {
+            "user systemd bus busy (nonblocking connect would block)".into()
+        } else {
+            format!("user systemd bus not reachable: {err}")
+        };
+        return MethodProbe::LinuxRlimit(msg);
     }
-    MethodProbe::Scope
+    MethodProbe::ScopeUnconfirmed
 }
 
 #[cfg(target_os = "macos")]
@@ -299,18 +429,28 @@ fn probe_method() -> MethodProbe {
 
 #[cfg(target_os = "linux")]
 fn probe_sandbox() -> SandboxProbe {
-    let landlock_abi = crate::sandbox::landlock_abi().map_err(|e| e.to_string());
-    let seccomp_arch = crate::sandbox::seccomp_arch_supported();
+    use crate::sandbox;
+
+    let landlock_abi = sandbox::landlock_abi().map_err(|e| e.to_string());
+    let seccomp_arch = sandbox::seccomp_arch_supported();
     let seccomp_status = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|text| parse_proc_seccomp(&text));
-    let sockets = crate::sandbox::sockets_supported().map_err(|e| e.to_string());
+    let seccomp_install = sandbox::seccomp_filter_installable().map_err(|e| e.to_string());
+    let sockets_kernel = sandbox::sockets_supported().map_err(|e| e.to_string());
+    let sockets_listener = sandbox::seccomp_listener_installable().map_err(|e| e.to_string());
+    let sockets_unix = std::os::unix::net::UnixDatagram::unbound()
+        .map(drop)
+        .map_err(|e| e.to_string());
     SandboxProbe::Linux {
         arch: std::env::consts::ARCH,
         landlock_abi,
         seccomp_arch,
         seccomp_status,
-        sockets,
+        seccomp_install,
+        sockets_kernel,
+        sockets_listener,
+        sockets_unix,
     }
 }
 
@@ -349,8 +489,9 @@ fn probe_sandbox() -> SandboxProbe {
 
 /// Evaluate health checks from supplied probe inputs without touching OS state.
 pub fn evaluate(settings: Check, method: MethodProbe, sandbox: SandboxProbe) -> Vec<Check> {
-    let mut checks = vec![settings, check_method(&method)];
-    checks.extend(check_sandbox(&sandbox));
+    let mut checks = vec![sanitize_check(settings)];
+    checks.push(sanitize_check(check_method(&method)));
+    checks.extend(check_sandbox(&sandbox).into_iter().map(sanitize_check));
     checks
 }
 
@@ -369,7 +510,7 @@ pub fn format_human(checks: &[Check]) -> String {
     let mut out = format!("{UNIT} {VERSION}");
     for check in checks {
         out.push('\n');
-        out.push_str(&check.line());
+        out.push_str(&sanitize_check(check.clone()).line());
     }
     out
 }
@@ -385,6 +526,24 @@ mod tests {
         assert_eq!(parse_proc_seccomp(status), Some((2, Some(1))));
         assert_eq!(parse_proc_seccomp("Seccomp:\t0\n"), Some((0, None)));
         assert_eq!(parse_proc_seccomp("Name:\tcap\n"), None);
+    }
+
+    #[test]
+    fn control_characters_in_paths_are_escaped_in_details_and_human_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let forged = dir.path().join("host\nFAIL method: forged\x1b[31m.toml");
+        std::fs::write(&forged, "[cap]\ntotal_gib = 100\n").unwrap();
+
+        let check = check_settings(Some(&forged));
+        assert_eq!(check.level, Level::Ok);
+        let d = &check.detail;
+        assert!(!d.contains('\n'), "{d}");
+        assert!(!d.contains('\x1b'), "{d}");
+        assert!(d.contains("\\nFAIL method: forged"), "{d}");
+
+        let text = format_human(&[check]);
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(!text.contains('\x1b'), "{text}");
     }
 
     #[test]
@@ -478,35 +637,66 @@ mod tests {
     fn linux_probes_classify_method_landlock_seccomp_and_sockets() {
         let ok = evaluate(
             Check::ok("settings", "defaults"),
-            MethodProbe::Scope,
+            MethodProbe::ScopeUnconfirmed,
             SandboxProbe::Linux {
                 arch: "x86_64",
                 landlock_abi: Ok(6),
                 seccomp_arch: true,
                 seccomp_status: Some((2, Some(1))),
-                sockets: Ok(()),
+                seccomp_install: Ok(()),
+                sockets_kernel: Ok(()),
+                sockets_listener: Ok(()),
+                sockets_unix: Ok(()),
             },
         );
         assert!(!way::any_fail(&ok));
         assert!(ok.iter().all(|c| c.level == Level::Ok), "{ok:?}");
+        assert!(ok[1].detail.contains("unconfirmed"), "{}", ok[1].detail);
 
-        let degraded = evaluate(
+        // Outer filter blocking SYS_seccomp fails seccomp even when /proc shows filters.
+        let blocked_seccomp = evaluate(
             Check::ok("settings", "defaults"),
-            MethodProbe::LinuxRlimit("systemd-run not found on PATH".into()),
+            MethodProbe::LinuxRlimit("systemd-run on PATH is not executable".into()),
             SandboxProbe::Linux {
                 arch: "x86_64",
                 landlock_abi: Ok(5),
                 seccomp_arch: true,
-                seccomp_status: Some((0, None)),
-                sockets: Err("--sockets needs Linux 6.9 or later".into()),
+                seccomp_status: Some((2, Some(1))),
+                seccomp_install: Err("Invalid argument (os error 22)".into()),
+                sockets_kernel: Ok(()),
+                sockets_listener: Err("Permission denied (os error 13)".into()),
+                sockets_unix: Ok(()),
             },
         );
-        assert!(way::any_fail(&degraded));
-        let by_name = |name: &str| degraded.iter().find(|c| c.name == name).unwrap();
+        assert!(way::any_fail(&blocked_seccomp));
+        let by_name = |name: &str| blocked_seccomp.iter().find(|c| c.name == name).unwrap();
         assert_eq!(by_name("method").level, Level::Warn);
         assert_eq!(by_name("landlock").level, Level::Fail);
         assert_eq!(by_name("seccomp").level, Level::Fail);
+        assert!(by_name("seccomp").detail.contains("SYS_seccomp"));
         assert_eq!(by_name("sockets").level, Level::Warn);
+        assert!(by_name("sockets").detail.contains("seccomp listener"));
+
+        // Enclosing sandbox denying AF_UNIX warns on sockets while noting kernel PIDFD_THREAD.
+        let sandboxed_unix = evaluate(
+            Check::ok("settings", "defaults"),
+            MethodProbe::LinuxRlimit("Unix sockets restricted (sandboxed)".into()),
+            SandboxProbe::Linux {
+                arch: "x86_64",
+                landlock_abi: Ok(6),
+                seccomp_arch: true,
+                seccomp_status: Some((2, Some(1))),
+                seccomp_install: Ok(()),
+                sockets_kernel: Ok(()),
+                sockets_listener: Ok(()),
+                sockets_unix: Err("Permission denied (os error 13)".into()),
+            },
+        );
+        assert!(!way::any_fail(&sandboxed_unix));
+        let sockets = sandboxed_unix.iter().find(|c| c.name == "sockets").unwrap();
+        assert_eq!(sockets.level, Level::Warn);
+        assert!(sockets.detail.contains("PIDFD_THREAD supported"));
+        assert!(sockets.detail.contains("AF_UNIX"));
     }
 
     #[test]

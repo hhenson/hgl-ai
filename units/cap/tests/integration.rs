@@ -3573,24 +3573,27 @@ fn cap_health_cli_matches_health_v1_contract() {
     std::fs::write(&invalid_file, "[cap]\ntotal_gib = 0\n").unwrap();
 
     // Valid settings with `--json` and explicit `--host-file`.
+    // Derive the expected exit status from reported checks so settings and schema
+    // validation still run if the live platform sandbox is degraded (e.g. Landlock ABI < 6).
     let out = Command::new(binary())
         .args(["cap", "health", "--json", "--host-file"])
         .arg(&valid_file)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        err(&out)
-    );
-    assert!(out.stderr.is_empty(), "{}", err(&out));
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     let errors = schemas.check("health.v1", &value);
     assert!(errors.is_empty(), "{errors:?}: {value}");
     assert_eq!(value["unit"], "cap");
     assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
     let checks = value["checks"].as_array().unwrap();
+    let live_any_fail = checks.iter().any(|c| c["level"] == "fail");
+    assert_eq!(
+        out.status.code(),
+        Some(if live_any_fail { 1 } else { 0 }),
+        "stdout={value} stderr={}",
+        err(&out)
+    );
+    assert_eq!(out.stderr.is_empty(), !live_any_fail, "{}", err(&out));
     let find = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap();
     let settings = find("settings");
     assert_eq!(settings["level"], "ok");
@@ -3624,8 +3627,13 @@ fn cap_health_cli_matches_health_v1_contract() {
         .arg(&valid_file)
         .output()
         .unwrap();
-    assert!(human.status.success(), "{}", err(&human));
-    assert!(human.stderr.is_empty(), "{}", err(&human));
+    assert_eq!(
+        human.status.code(),
+        Some(if live_any_fail { 1 } else { 0 }),
+        "{}",
+        err(&human)
+    );
+    assert_eq!(human.stderr.is_empty(), !live_any_fail, "{}", err(&human));
     let text = String::from_utf8(human.stdout).unwrap();
     assert!(text.starts_with("cap "), "{text}");
     assert!(text.contains("\nok   settings: "), "{text}");
@@ -3636,9 +3644,19 @@ fn cap_health_cli_matches_health_v1_contract() {
         .env(hgl_ai_kit::settings::HOST_FILE_ENV, &valid_file)
         .output()
         .unwrap();
-    assert!(via_env.status.success(), "{}", err(&via_env));
     let env_val: Value = serde_json::from_slice(&via_env.stdout).unwrap();
     assert!(schemas.check("health.v1", &env_val).is_empty());
+    let env_fail = env_val["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["level"] == "fail");
+    assert_eq!(
+        via_env.status.code(),
+        Some(if env_fail { 1 } else { 0 }),
+        "{}",
+        err(&via_env)
+    );
     let env_detail = env_val["checks"][0]["detail"].as_str().unwrap();
     assert!(env_detail.contains("total_gib=256"));
 
@@ -3650,9 +3668,19 @@ fn cap_health_cli_matches_health_v1_contract() {
             .arg(&valid_file)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{argv:?}: {}", err(&out));
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(schemas.check("health.v1", &v).is_empty(), "{argv:?}: {v}");
+        let any_fail = v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["level"] == "fail");
+        assert_eq!(
+            out.status.code(),
+            Some(if any_fail { 1 } else { 0 }),
+            "{argv:?}: {}",
+            err(&out)
+        );
     }
 
     // Invalid [cap] settings: exit 1, valid health.v1 JSON with failing settings check.
@@ -3690,4 +3718,178 @@ fn cap_health_cli_matches_health_v1_contract() {
     assert!(usage.stdout.is_empty());
     let usage_err = err(&usage);
     assert!(usage_err.starts_with("hgl-ai cap: "), "{usage_err}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn cap_health_detects_outer_seccomp_and_nonblocking_bus_and_nonexec_systemd_run() {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host_file = dir.path().join("host.toml");
+    std::fs::write(&host_file, "[cap]\n").unwrap();
+
+    // 1. An outer seccomp filter returning EINVAL on SYS_seccomp fails the seccomp check
+    // even though /proc/self/status still shows Seccomp: 2 and a positive filter count.
+    let op = |code: u32, k: u32, jf: u8| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    let block_seccomp = [
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            libc::SYS_seccomp as u32,
+            1,
+        ),
+        op(
+            libc::BPF_RET | libc::BPF_K,
+            libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
+            0,
+        ),
+        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
+    ];
+    let mut cmd = Command::new(binary());
+    cmd.args(["cap", "health", "--json", "--host-file"])
+        .arg(&host_file);
+    // SAFETY: only prctl in the child on a filter owned by the closure.
+    unsafe {
+        cmd.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: block_seccomp.len() as u16,
+                filter: block_seccomp.as_ptr().cast_mut(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = val["checks"].as_array().unwrap();
+    let seccomp = checks.iter().find(|c| c["name"] == "seccomp").unwrap();
+    assert_eq!(seccomp["level"], "fail", "{seccomp}");
+    assert!(seccomp["detail"].as_str().unwrap().contains("SYS_seccomp"));
+    let sockets = checks.iter().find(|c| c["name"] == "sockets").unwrap();
+    assert_eq!(sockets["level"], "warn", "{sockets}");
+    assert!(sockets["detail"].as_str().unwrap().contains("listener"));
+
+    // 2. Non-executable `systemd-run` on PATH reports rlimit (not scope).
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir(&bin_dir).unwrap();
+    let fake_sr = bin_dir.join("systemd-run");
+    std::fs::write(&fake_sr, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&fake_sr, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = Command::new(binary())
+        .args(["cap", "health", "--json", "--host-file"])
+        .arg(&host_file)
+        .env("PATH", &bin_dir)
+        .output()
+        .unwrap();
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let method = val["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "method")
+        .unwrap();
+    assert_eq!(method["level"], "warn", "{method}");
+    let method_detail = method["detail"].as_str().unwrap();
+    assert!(method_detail.contains("not executable"), "{method}");
+
+    // 3. A listening bus socket with a full accept queue must not hang `cap health`.
+    if confined() {
+        return;
+    }
+    std::fs::set_permissions(&fake_sr, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bus_path = dir.path().join("bus");
+    if bus_path.as_os_str().as_bytes().len() >= 107 {
+        return;
+    }
+    let make_addr = |p: &Path| {
+        // SAFETY: zeroed sockaddr_un is valid.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = p.as_os_str().as_bytes();
+        for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
+            *dst = src as libc::c_char;
+        }
+        let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+        (addr, len as libc::socklen_t)
+    };
+    // SAFETY: creating a local Unix listener for this test.
+    let listen_fd =
+        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(listen_fd >= 0);
+    // SAFETY: listen_fd is a fresh descriptor.
+    let listener = unsafe { OwnedFd::from_raw_fd(listen_fd) };
+    let (addr, len) = make_addr(&bus_path);
+    // SAFETY: valid sockaddr_un and open socket.
+    assert_eq!(
+        unsafe {
+            libc::bind(
+                listener.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                len,
+            )
+        },
+        0
+    );
+    // SAFETY: open bound socket with backlog 1.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        // SAFETY: nonblocking client socket to fill the accept queue.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(fd >= 0);
+        // SAFETY: fd is a fresh descriptor.
+        let client = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: valid sockaddr_un and open socket.
+        let rc = unsafe {
+            libc::connect(
+                client.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                len,
+            )
+        };
+        if rc == 0 {
+            clients.push(client);
+        } else {
+            break;
+        }
+    }
+    let out = Command::new(binary())
+        .args(["cap", "health", "--json", "--host-file"])
+        .arg(&host_file)
+        .env("PATH", &bin_dir)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    drop(clients);
+    drop(listener);
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let method = val["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "method")
+        .unwrap();
+    assert_eq!(method["level"], "warn", "{method}");
+    let detail = method["detail"].as_str().unwrap();
+    assert!(detail.contains("busy"), "{method}");
 }

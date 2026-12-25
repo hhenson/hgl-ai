@@ -163,13 +163,16 @@ fn cap_health_reports_match_health_v1_schema() {
     .unwrap();
     let valid_linux = report(&evaluate(
         check_settings(Some(&host_file)),
-        MethodProbe::Scope,
+        MethodProbe::ScopeUnconfirmed,
         SandboxProbe::Linux {
             arch: "x86_64",
             landlock_abi: Ok(6),
             seccomp_arch: true,
             seccomp_status: Some((2, Some(1))),
-            sockets: Ok(()),
+            seccomp_install: Ok(()),
+            sockets_kernel: Ok(()),
+            sockets_listener: Ok(()),
+            sockets_unix: Ok(()),
         },
     ));
     let errors = contracts.check("health.v1", &valid_linux);
@@ -187,8 +190,11 @@ fn cap_health_reports_match_health_v1_schema() {
             arch: "x86_64",
             landlock_abi: Ok(5),
             seccomp_arch: true,
-            seccomp_status: Some((0, Some(0))),
-            sockets: Err("--sockets needs Linux 6.9 or later".into()),
+            seccomp_status: Some((2, Some(1))),
+            seccomp_install: Err("Invalid argument (os error 22)".into()),
+            sockets_kernel: Ok(()),
+            sockets_listener: Err("Permission denied (os error 13)".into()),
+            sockets_unix: Err("Permission denied (os error 13)".into()),
         },
     ));
     let errors = contracts.check("health.v1", &invalid_linux);

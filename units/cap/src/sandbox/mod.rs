@@ -23,7 +23,10 @@ mod metadata;
 #[cfg(target_os = "linux")]
 pub(crate) use broker::supported as sockets_supported;
 #[cfg(target_os = "linux")]
-pub(crate) use filter::arch_supported as seccomp_arch_supported;
+pub(crate) use filter::{
+    arch_supported as seccomp_arch_supported, probe_filter_install as seccomp_filter_installable,
+    probe_listener_install as seccomp_listener_installable,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{Refusal, landlock_abi};
 #[cfg(target_os = "linux")]
